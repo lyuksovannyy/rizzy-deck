@@ -108,7 +108,14 @@ run() {
   "$@" || stop "This command failed: $(quoted "$@")"
 }
 
-# The same for a line with a pipe in it.
+# The same for what the other steps can do without: a failure is only told to the caller.
+try() {
+  say "  \$ $(quoted "$@")"
+  [[ "$DRY" == no ]] || return 0
+  "$@"
+}
+
+# The same as "run" for a line with a pipe in it.
 run_line() {
   say "  \$ $1"
   [[ "$DRY" == no ]] || return 0
@@ -170,7 +177,7 @@ MANAGER=""
 UNKNOWN=""  # why FAMILY is empty
 
 detect() {
-  local name id
+  local name id related
   case "$(uname -s)" in
     Darwin)
       OS=macos
@@ -185,15 +192,18 @@ detect() {
       ;;
   esac
   id="$(os_value ID)"
+  related="$(os_value ID_LIKE)"
   SYSTEM="$(os_value PRETTY_NAME)"
   SYSTEM="${SYSTEM:-${id:-an unknown Linux}}"
+  # These name Fedora, Arch or SUSE as relatives, but have other packages or a read-only system.
   case "$id" in
-    # These name Fedora, Arch or SUSE as relatives, but have other packages or a read-only system.
     rhel | centos | rocky | almalinux | ol | amzn)
       UNKNOWN="the packages of $SYSTEM differ from those of Fedora"
       return
       ;;
-    steamos | opensuse-microos | opensuse-aeon | opensuse-kalpa | sle-micro | sl-micro)
+  esac
+  case " $id $related " in
+    *" steamos "* | *microos* | *-micro* | *" opensuse-aeon "* | *" opensuse-kalpa "*)
       UNKNOWN="the system of $SYSTEM is read-only"
       return
       ;;
@@ -202,7 +212,7 @@ detect() {
     UNKNOWN="the system of $SYSTEM is read-only; build in a container such as toolbox or distrobox"
     return
   fi
-  for name in $id $(os_value ID_LIKE); do
+  for name in $id $related; do
     case "$name" in
       arch) FAMILY=arch MANAGER=pacman ;;
       debian | ubuntu) FAMILY=debian MANAGER=apt-get ;;
@@ -223,6 +233,15 @@ detect() {
       UNKNOWN="$SYSTEM is too old: its PipeWire is older than 0.3.65. Ubuntu 24.04 and Debian 12 work"
       ;;
   esac
+  # Before 16, several packages of Leap and SLES have other names or are not there.
+  if [[ "$FAMILY" == suse ]]; then
+    case "$(os_value VERSION_ID)" in
+      12 | 12.* | 15 | 15.* | 42.*)
+        FAMILY=""
+        UNKNOWN="$SYSTEM is too old: it lacks some of the packages. Leap 16 and Tumbleweed work"
+        ;;
+    esac
+  fi
 }
 
 # What a build needs, for whoever has to find the packages alone.
@@ -331,10 +350,23 @@ MISSING=""
 TOOLS=yes # Apple's command line tools
 RUSTUP=no
 TOOLCHAIN=no
+STANDARD=yes # Rust's standard library for the processor of this Mac
+
+# What the app is built for. Under Rosetta "uname -m" names the wrong processor.
+mac_target() {
+  if [[ -n "${TARGET:-}" ]]; then
+    printf '%s' "$TARGET"
+  elif [[ "$(sysctl -n hw.optional.arm64 2>/dev/null || true)" == 1 ]]; then
+    printf '%s' aarch64-apple-darwin
+  else
+    printf '%s' x86_64-apple-darwin
+  fi
+}
 
 look_for_rust() {
   RUSTUP=no
   TOOLCHAIN=no
+  STANDARD=yes
   # A shell that was open during the installation does not have it in its PATH yet.
   command -v rustup >/dev/null || PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
   command -v rustup >/dev/null || return 0
@@ -342,6 +374,13 @@ look_for_rust() {
   case "$NL$(rustup toolchain list 2>/dev/null || true)" in
     *"$NL$CHANNEL"*) TOOLCHAIN=yes ;;
   esac
+  # An Intel rustup that was moved to a newer Mac brings only the library for Intel.
+  if [[ "$OS" == macos && "$TOOLCHAIN" == yes ]]; then
+    case "$NL$(rustup target list --installed --toolchain "$CHANNEL" 2>/dev/null || true)$NL" in
+      *"$NL$(mac_target)$NL"*) ;;
+      *) STANDARD=no ;;
+    esac
+  fi
 }
 
 look_for_deps() {
@@ -366,7 +405,9 @@ plan_deps() {
   else
     say "  Packages   everything that the build needs is installed"
   fi
-  if [[ "$TOOLCHAIN" == yes ]]; then
+  if [[ "$STANDARD" == no ]]; then
+    say "  Rust       $CHANNEL is installed, but not its library for $(mac_target)"
+  elif [[ "$TOOLCHAIN" == yes ]]; then
     say "  Rust       $CHANNEL is installed"
   elif [[ "$RUSTUP" == yes ]]; then
     say "  Rust       $CHANNEL, through your rustup"
@@ -406,7 +447,13 @@ do_deps() {
     fi
   fi
   if [[ "$TOOLCHAIN" == no ]]; then
-    run rustup toolchain install "$CHANNEL" --profile minimal -c rustfmt -c clippy
+    if [[ "$OS" == macos ]]; then
+      run rustup toolchain install "$CHANNEL" --profile minimal -c rustfmt -c clippy --target "$(mac_target)"
+    else
+      run rustup toolchain install "$CHANNEL" --profile minimal -c rustfmt -c clippy
+    fi
+  elif [[ "$STANDARD" == no ]]; then
+    run rustup target add --toolchain "$CHANNEL" "$(mac_target)"
   else
     say "  Nothing to install; Rust $CHANNEL is there."
   fi
@@ -417,13 +464,20 @@ do_deps() {
 
 PROFILE=release
 
+# Whether target_dir can tell. The cargo of rustup would first download the whole toolchain if it is not
+# there yet, and a dry run does not ask cargo at all. Needs look_for_rust.
+knows_target_dir() {
+  [[ -n "${CARGO_TARGET_DIR:-}" || "$OS" == macos ]] ||
+    [[ "$DRY" == no && ("$RUSTUP" == no || "$TOOLCHAIN" == yes) ]]
+}
+
 # Where the build goes. Cargo's own configuration can say so, too, and only cargo knows it.
 target_dir() {
   local dir="${CARGO_TARGET_DIR:-}"
   if [[ "$OS" == macos ]]; then
     dir="${dir:-$HOME/.cache/rizzy-deck/target}"
-  elif [[ -z "$dir" && "$DRY" == no ]] && command -v cargo >/dev/null; then
-    dir="$(cargo metadata --format-version 1 --no-deps 2>/dev/null |
+  elif [[ -z "$dir" ]] && knows_target_dir && command -v cargo >/dev/null; then
+    dir="$(RUSTUP_AUTO_INSTALL=0 cargo metadata --format-version 1 --no-deps 2>/dev/null |
       sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p' || true)"
   fi
   dir="${dir:-$ROOT/target}"
@@ -463,10 +517,12 @@ do_build() {
   fi
   check_libraries
   if [[ "$OS" == macos ]]; then
+    [[ "$DRY" == yes || "$STANDARD" == yes ]] ||
+      stop "Rust has no standard library for $(mac_target). $SELF --deps installs it."
     if [[ "$DEBUG" == yes ]]; then
-      run scripts/bundle-macos.sh --debug
+      run env "TARGET=$(mac_target)" scripts/bundle-macos.sh --debug
     else
-      run scripts/bundle-macos.sh
+      run env "TARGET=$(mac_target)" scripts/bundle-macos.sh
     fi
   elif [[ "$DEBUG" == yes ]]; then
     run cargo build --locked -p rizzy-deck
@@ -559,7 +615,7 @@ data_places() {
 }
 
 do_uninstall() {
-  local app autostart
+  local app autostart build files
   STEP="removing"
   title "Remove Rizzy Deck"
   if [[ "$OS" == macos ]]; then
@@ -567,12 +623,19 @@ do_uninstall() {
     if [[ "$DRY" == no && ! -d "$app" ]]; then
       say "  There is no $app; nothing to remove."
     else
+      say "  macOS keeps the permissions of the app. To forget them as well, answer no and run this first,"
+      say "  because it needs the app to be there: tccutil reset All dev.rizzy.deck"
+      if [[ -d "$FAKE$app/Contents/Library/SystemExtensions" ]]; then
+        say "  This app has a camera extension, which macOS keeps apart from it. To remove that, too, answer no"
+        say "  and move the app to the Trash in the Finder, which offers it. This shows what is left:"
+        say "  systemextensionsctl list"
+      fi
       ask "Remove $app?" y || exit 0
       quit_app "$app"
       run rm -rf "$app"
     fi
     autostart="$HOME/Library/LaunchAgents/dev.rizzy.deck.plist"
-    note "macOS keeps the permissions of the app. This forgets them: tccutil reset All dev.rizzy.deck"
+    note "If Rizzy Deck is still listed in System Settings > Privacy & Security, remove it there."
   else
     if [[ "$DRY" == no && ! -e "${DESTDIR:-}$PREFIX/bin/rizzy-deck" &&
       ! -e "${DESTDIR:-}$PREFIX/share/applications/rizzy-deck.desktop" ]]; then
@@ -584,9 +647,14 @@ do_uninstall() {
     autostart="${XDG_CONFIG_HOME:-$HOME/.config}/autostart/rizzy-deck.desktop"
     note "If it still runs, quit it from the tray."
     [[ ! -e "$FAKE$RULE_FILE" ]] || undo_uinput
-    [[ ! -e "$FAKE/etc/modprobe.d/v4l2loopback.conf" ]] || undo_camera
+    files="$(camera_files)"
+    # shellcheck disable=SC2086 # a list of names
+    [[ -z "$files" ]] || undo_camera $files
     case " $(id -nG "$(id -un)") " in *" input "*) undo_input ;; esac
   fi
+  look_for_rust
+  build="$(target_dir)"
+  [[ ! -d "$build" ]] || note "The build is still in $build. Delete that folder if nothing else is built there."
   [[ ! -e "$autostart" ]] || note "The app added itself to the login. Remove that with: rm $(quoted "$autostart")"
   title "Your settings and content are still there"
   data_places
@@ -666,8 +734,27 @@ check_encoders() {
   esac
 }
 
+has_brew() { command -v brew >/dev/null; }
+
+needs_brew() { # what is missing without it
+  say "  It comes through Homebrew, which is not installed. Get it from https://brew.sh and run"
+  say "  $SELF --optional again, or install this yourself."
+  skipped "$1 (needs Homebrew)"
+}
+
+# Where the app looks, too. A new Homebrew is in the PATH only after a change to the profile.
+find_brew() {
+  local dir
+  for dir in /opt/homebrew/bin /usr/local/bin /opt/local/bin; do
+    case ":$PATH:" in
+      *":$FAKE$dir:"*) ;;
+      *) [[ ! -d "$FAKE$dir" ]] || PATH="$PATH:$FAKE$dir" ;;
+    esac
+  done
+}
+
 step_ffmpeg() {
-  local package=ffmpeg
+  local package=ffmpeg sure=""
   STEP="installing ffmpeg"
   title "ffmpeg, for recording and instant replay"
   if command -v ffmpeg >/dev/null; then
@@ -683,19 +770,31 @@ step_ffmpeg() {
     fi
     say "  Yours is ffmpeg-free, which lacks some encoders. RPM Fusion is set up and has the full one."
     if ask "Replace ffmpeg-free with ffmpeg?" y; then
-      run sudo dnf swap ffmpeg-free ffmpeg --allowerasing
+      [[ "$YES" == no ]] || sure=-y
+      run sudo dnf swap ${sure:+"$sure"} ffmpeg-free ffmpeg --allowerasing
       undo "ffmpeg:" "sudo dnf swap ffmpeg ffmpeg-free --allowerasing"
     else
       skipped "the full ffmpeg"
     fi
     return
   fi
+  if [[ "$OS" == macos ]] && ! has_brew; then
+    say "  Everything else works without it."
+    needs_brew "ffmpeg: nothing can be recorded without it"
+    return
+  fi
   if [[ "$FAMILY" == fedora ]] && ! fusion; then package=ffmpeg-free; fi
   # Leap has two that both provide "ffmpeg".
   if [[ "$FAMILY" == suse && "$(os_value ID)" == opensuse-leap ]]; then package=ffmpeg-7; fi
   say "  Everything else works without it. It installs the package $package."
+  if [[ "$FAMILY" == fedora ]] && fusion; then
+    # Those of other programs, without ffmpeg-free itself. They conflict with the ones of RPM Fusion.
+    say "  It is that of RPM Fusion. If Fedora's own libraries (libavcodec-free and so on) are there, it takes"
+    say "  their place."
+    sure=--allowerasing
+  fi
   if ask "Install ffmpeg?" y; then
-    install_packages "$package"
+    install_packages ${sure:+"$sure"} "$package"
     undo "ffmpeg:" "$(removal "$package")"
     check_encoders
   else
@@ -712,6 +811,16 @@ step_ocr() {
   if [[ -z "$packages" ]]; then
     say "  It is there already, with your languages: $(ocr_languages)."
     return
+  fi
+  if [[ "$OS" == macos ]]; then
+    if command -v tesseract >/dev/null && [[ -n "$(missing_packages tesseract)" ]]; then
+      say "  It is there already, but not from Homebrew. \"tesseract --list-langs\" shows its languages."
+      return
+    elif ! has_brew; then
+      say "  This version of Rizzy Deck does not read text yet; it is for a coming one."
+      needs_brew "tesseract: not needed yet"
+      return
+    fi
   fi
   say "  This version of Rizzy Deck does not read text yet; it is for a coming one. The languages are"
   say "  those of your system and English: $(ocr_languages)."
@@ -862,12 +971,13 @@ step_uinput() {
     return
   fi
   undo_uinput
-  if [[ ! -e "$FAKE/dev/uinput" ]]; then
+  run sudo udevadm control --reload
+  # Not /dev/uinput: that is there before the module is, and udev knows no device behind it then.
+  if [[ ! -e "$FAKE/sys/class/misc/uinput" ]]; then
     say "  The kernel module uinput is not loaded. It is loaded now and at every start."
     system_file /etc/modules-load.d/uinput.conf uinput || true
     run sudo modprobe uinput
   fi
-  run sudo udevadm control --reload
   run sudo udevadm trigger --action=add /dev/uinput
 }
 
@@ -901,8 +1011,21 @@ step_input() {
   fi
 }
 
-undo_camera() {
-  undo "The virtual camera:" "sudo modprobe -r v4l2loopback; sudo rm -f /etc/modprobe.d/v4l2loopback.conf /etc/modules-load.d/v4l2loopback.conf"
+CAMERA_OPTIONS=/etc/modprobe.d/v4l2loopback.conf
+CAMERA_LOAD=/etc/modules-load.d/v4l2loopback.conf
+
+undo_camera() { # the files of this script
+  undo "The virtual camera, if nothing else uses v4l2loopback:" "sudo modprobe -r v4l2loopback${1:+; sudo rm -f $*}"
+}
+
+# The files that an earlier run wrote. The second one has nothing in it that tells who wrote it.
+camera_files() {
+  local files=""
+  if grep -qs 'card_label="Rizzy Deck Camera"' "$FAKE$CAMERA_OPTIONS"; then files="$CAMERA_OPTIONS"; fi
+  if [[ "$(cat "$FAKE$CAMERA_LOAD" 2>/dev/null || true)" == v4l2loopback ]]; then
+    files="$files${files:+ }$CAMERA_LOAD"
+  fi
+  printf '%s' "$files"
 }
 
 # The packages of the module for the running kernel; empty if this script cannot tell.
@@ -921,7 +1044,7 @@ camera_packages() {
 }
 
 step_camera() {
-  local packages="" number=10 options file others=""
+  local packages="" number=10 options others loads files
   STEP="setting up the virtual camera"
   title "The virtual camera, for calls and browsers"
   if [[ -d "$FAKE/sys/module/v4l2loopback" ]]; then
@@ -948,15 +1071,23 @@ step_camera() {
     say "  It installs: $packages"
   fi
   others="$(grep -ls v4l2loopback "$FAKE"/etc/modprobe.d/*.conf 2>/dev/null || true)"
+  loads="$(grep -lsx v4l2loopback "$FAKE"/etc/modules-load.d/*.conf 2>/dev/null || true)"
+  files="$(camera_files)"
   while [[ -e "$FAKE/dev/video$number" ]]; do number=$((number + 1)); done
   options="devices=1 video_nr=$number card_label=\"Rizzy Deck Camera\" exclusive_caps=1"
   if [[ -n "$others" ]]; then
     # shellcheck disable=SC2086 # one line for all of them
     say "  Options for the module are there already and stay:" $others
   else
-    say "  It adds two files, for the options and for loading the module at every start:"
-    say "    /etc/modprobe.d/v4l2loopback.conf: options v4l2loopback $options"
-    say "    /etc/modules-load.d/v4l2loopback.conf: v4l2loopback"
+    say "  It adds a file with the options:"
+    say "    $CAMERA_OPTIONS: options v4l2loopback $options"
+  fi
+  if [[ -n "$loads" ]]; then
+    # shellcheck disable=SC2086 # one line for all of them
+    say "  It is loaded at every start already, by:" $loads
+  else
+    say "  It adds a file that loads the module at every start:"
+    say "    $CAMERA_LOAD: v4l2loopback"
   fi
   say "  With Secure Boot, a module that was built here has to be signed with a key that you enroll."
   if ! ask "Set up the virtual camera with this kernel module?" n; then
@@ -971,12 +1102,16 @@ step_camera() {
     # Otherwise RPM Fusion's modules are built at the next start.
     [[ "$FAMILY" != fedora ]] || run sudo akmods
   fi
+  [[ -n "$others" ]] || files="$files $CAMERA_OPTIONS"
+  if [[ -z "$loads" && ! -e "$FAKE$CAMERA_LOAD" ]]; then files="$files $CAMERA_LOAD"; fi
+  # shellcheck disable=SC2086 # a list of names
+  undo_camera $files
   if [[ -z "$others" ]]; then
-    undo_camera
-    file=/etc/modprobe.d/v4l2loopback.conf
-    system_file "$file" "options v4l2loopback $options" || note "$file was left as it is."
-    file=/etc/modules-load.d/v4l2loopback.conf
-    system_file "$file" v4l2loopback || note "$file was left as it is."
+    system_file "$CAMERA_OPTIONS" "options v4l2loopback $options" || note "$CAMERA_OPTIONS was left as it is."
+  fi
+  if [[ -z "$loads" ]]; then
+    system_file "$CAMERA_LOAD" v4l2loopback ||
+      note "$CAMERA_LOAD was left as it is, so the camera may be gone after a restart."
   fi
   run sudo modprobe v4l2loopback
 }
@@ -988,17 +1123,24 @@ desktop_notes() {
   esac
 }
 
-step_brew_cask() { # cask, title, what it is for, question
+step_brew_cask() { # cask, title, what it is for, question, where it puts something
   STEP="installing $1"
   title "$2"
-  if [[ -z "$(missing_packages "$1")" ]]; then
+  # It can also be from the project's own download, over which Homebrew does not install.
+  if [[ -e "$FAKE$5" || -e "$HOME$5" ]] || [[ -z "$(missing_packages "$1")" ]]; then
     say "  It is there already."
     return
   fi
   say "  $3"
-  if ask "$4" n; then
-    run brew install --cask "$1"
-    undo "$2:" "brew uninstall --cask $1"
+  if ! has_brew; then
+    needs_brew "$2"
+  elif ask "$4" n; then
+    if try brew install --cask "$1"; then
+      undo "$2:" "brew uninstall --cask $1"
+    else
+      say "  That did not work; see the message above. The other steps go on."
+      skipped "$2: Homebrew could not install it"
+    fi
   else
     skipped "$2"
   fi
@@ -1008,21 +1150,21 @@ step_permissions() {
   local anchor
   STEP="the permissions of macOS"
   title "Permissions, which only you can give in System Settings > Privacy & Security"
-  say "  macOS asks for each when a feature first needs it. Install the app first: a permission belongs"
-  say "  to its place and signature."
-  say "  - Microphone: the mixer and the recorder"
-  say "  - Camera: cameras in scenes"
+  say "  Install and start the app first: a permission belongs to its place and signature. macOS asks for"
+  say "  each when a feature first needs it."
+  say "  - Microphone: the mixer and the recorder. Camera: cameras in scenes. The app is on these two pages"
+  say "    only after it has asked, and they cannot be allowed before"
   say "  - Screen & System Audio Recording: displays and windows (after a restart of the app), and the"
   say "    sound of applications"
   say "  - Accessibility: macros, radial menus, pasting into the app in front"
   say "  - Input Monitoring: shortcuts with mouse buttons, media keys or a lone modifier, and recording"
   say "    macros (after a restart of the app)"
-  if ! ask "Open these pages of System Settings one after the other now?" n; then
+  say "  On the last three pages, the app can also be added with the + button."
+  if ! ask "Open the last three pages one after the other now?" n; then
     skipped "opening the pages for permissions; the app has buttons for them, too"
     return
   fi
-  for anchor in Privacy_Microphone Privacy_Camera Privacy_ScreenCapture Privacy_Accessibility \
-    Privacy_ListenEvent; do
+  for anchor in Privacy_ScreenCapture Privacy_Accessibility Privacy_ListenEvent; do
     run open "x-apple.systempreferences:com.apple.preference.security?$anchor"
     [[ "$DRY" == yes ]] || ask "Go on to the next page?" y || break
   done
@@ -1041,21 +1183,15 @@ do_optional() {
     step_camera
     desktop_notes
   else
-    if command -v brew >/dev/null; then
-      step_ffmpeg
-      step_ocr
-      step_brew_cask blackhole-2ch "BlackHole, a virtual microphone" \
-        "Calls hear effects and sounds through this audio driver. It asks for your password." \
-        "Install the audio driver BlackHole?"
-      step_brew_cask obs "OBS Studio, for the virtual camera" \
-        "The virtual camera uses the one of OBS: start it there once, allow it, and stop it again." \
-        "Install OBS Studio?"
-    else
-      title "ffmpeg, tesseract, BlackHole and OBS Studio"
-      say "  These come through Homebrew, which is not installed. Get it from https://brew.sh and run"
-      say "  $SELF --optional again, or install them yourself. Recording needs ffmpeg."
-      skipped "ffmpeg (recording), tesseract, BlackHole (virtual microphone), OBS Studio (virtual camera): no Homebrew"
-    fi
+    find_brew
+    step_ffmpeg
+    step_ocr
+    step_brew_cask blackhole-2ch "BlackHole, a virtual microphone" \
+      "Calls hear effects and sounds through this audio driver. It asks for your password." \
+      "Install the audio driver BlackHole?" /Library/Audio/Plug-Ins/HAL/BlackHole2ch.driver
+    step_brew_cask obs "OBS Studio, for the virtual camera" \
+      "The virtual camera uses the one of OBS: start it there once, allow it, and stop it again." \
+      "Install OBS Studio?" /Applications/OBS.app
     step_permissions
     if [[ -z "${SIGN_IDENTITY:-}" ]]; then
       note "The app is signed for this Mac only, and macOS asks for every permission again after each new build. docs/macos.md tells how SIGN_IDENTITY avoids that."
@@ -1143,7 +1279,12 @@ if [[ "$DEPS" == yes ]]; then
   plan_deps
 fi
 if [[ "$BUILD" == yes ]]; then
-  say "  Build      a $PROFILE build in $(target_dir)"
+  look_for_rust
+  if knows_target_dir; then
+    say "  Build      a $PROFILE build in $(target_dir)"
+  else
+    say "  Build      a $PROFILE build in cargo's target directory"
+  fi
   say "             This takes several minutes and several GB of disk."
 fi
 if [[ "$INSTALL" == yes ]]; then

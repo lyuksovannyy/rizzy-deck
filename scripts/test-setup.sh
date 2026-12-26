@@ -23,7 +23,7 @@ CHECKS=0
 CASE=""
 mkdir "$BIN"
 
-for tool in bash env sed grep head tr cat dirname mkdir rm rmdir mktemp cmp install mv chmod sleep; do
+for tool in bash env sed grep head tr cat dirname mkdir rm rmdir mktemp cmp cut install mv chmod sleep; do
   ln -s "$(command -v "$tool")" "$BIN/$tool"
 done
 
@@ -35,7 +35,7 @@ stand_in() { # name, lines of its script
 # What changes something. In a dry run none of these may be called, except with a question.
 CHANGERS=" sudo pacman apt-get dnf zypper brew cargo curl sh rustup systemctl modprobe udevadm usermod \
 tee xcode-select open ditto codesign xcrun "
-QUESTIONS='^(pacman -T |brew list |rustup toolchain list|systemctl --user is-active|xcode-select -p)'
+QUESTIONS='^(pacman -T |brew list |rustup (toolchain|target) list|systemctl --user is-active|xcode-select -p)'
 
 installed() { # yes or no: whether every package and tool is there
   local code=1 tool groups=tester
@@ -54,7 +54,7 @@ installed() { # yes or no: whether every package and tool is there
   stand_in uname "[[ \$1 == -r ]] && echo 6.1.0-test || echo Linux"
   stand_in id "case \$1 in -u) echo 1000 ;; -un) echo tester ;; *) echo $groups ;; esac"
   stand_in getent "exit 0"
-  rm -f "$BIN/ffmpeg" "$BIN/rustup" "$BIN/fc-list" "$BIN/sw_vers"
+  rm -f "$BIN/ffmpeg" "$BIN/rustup" "$BIN/fc-list" "$BIN/sw_vers" "$BIN/sysctl" "$BIN/tesseract"
   if [[ "$1" == yes ]]; then
     stand_in rustup "echo $CHANNEL-x86_64-unknown-linux-gnu"
     stand_in fc-list "echo Emoji"
@@ -81,7 +81,17 @@ setup() {
   CODE=0
   env -i PATH="$BIN" HOME="$WORK/home" RIZZY_DECK_SETUP_ROOT="$SYS" LANG=uk_UA.UTF-8 \
     XDG_CURRENT_DESKTOP="${DESKTOP:-}" "$BASH_PATH" "$ROOT/scripts/setup.sh" "$@" \
-    >"$OUT" 2>&1 </dev/null || CODE=$?
+    >"$OUT" 2>&1 <"${ANSWERS:-/dev/null}" || CODE=$?
+}
+
+called() { # a command line that has to have run
+  CHECKS=$((CHECKS + 1))
+  grep -qxF -- "$1" "$LOG" || problem "did not run: $1"
+}
+
+not_called() {
+  CHECKS=$((CHECKS + 1))
+  if grep -qF -- "$1" "$LOG"; then problem "ran: $1"; fi
 }
 
 expect() { # text that has to be in the output
@@ -169,16 +179,27 @@ expect_no_changes
 CASE="Fedora with RPM Fusion"
 stand_in rpm '[[ "$*" == "-q rpmfusion-free-release" ]]'
 setup --dry-run --optional
-expect "$ sudo dnf install ffmpeg" "akmod-v4l2loopback kernel-devel-6.1.0-test" "$ sudo akmods"
+expect "$ sudo dnf install --allowerasing ffmpeg" "akmod-v4l2loopback kernel-devel-6.1.0-test" "$ sudo akmods"
 refute "cargo build" "pipewire-devel" "ffmpeg-free"
 expect_no_changes
+setup --dry-run --optional --yes
+expect "$ sudo dnf install -y --allowerasing ffmpeg"
 
-system 'PRETTY_NAME="openSUSE Tumbleweed"' ID=opensuse-tumbleweed 'ID_LIKE="opensuse suse"'
+CASE="Fedora with RPM Fusion and ffmpeg-free"
+installed yes
+setup --dry-run --optional
+expect "$ sudo dnf swap ffmpeg-free ffmpeg --allowerasing"
+setup --dry-run --optional --yes
+expect "$ sudo dnf swap -y ffmpeg-free ffmpeg --allowerasing"
+expect_no_changes
+
+system 'PRETTY_NAME="openSUSE Tumbleweed"' ID=opensuse-tumbleweed 'ID_LIKE="opensuse suse"' \
+  VERSION_ID=20261220
 distribution "Tumbleweed" "sudo zypper install gcc gcc-c++" alsa-devel v4l2loopback-kmp-default \
   tesseract-ocr-traineddata-ukr "$ sudo zypper install ffmpeg" xdg-desktop-portal-kde6
 refute ffmpeg-7
 
-system 'PRETTY_NAME="openSUSE Leap 16.0"' ID=opensuse-leap 'ID_LIKE="suse opensuse"'
+system 'PRETTY_NAME="openSUSE Leap 16.0"' ID=opensuse-leap 'ID_LIKE="suse opensuse"' VERSION_ID=16.0
 distribution "Leap" "sudo zypper install gcc gcc-c++" "$ sudo zypper install ffmpeg-7"
 
 # ---------------------------------------------------------------- nothing left to do
@@ -219,6 +240,52 @@ setup --dry-run --optional
 expect "60-rizzy-deck-uinput.rules is there already" "$ sudo udevadm trigger"
 refute "| sudo tee /etc/udev"
 
+CASE="the node of uinput is there, its module is not loaded"
+system ID=debian
+: >"$SYS/dev/uinput"
+chmod 000 "$SYS/dev/uinput"
+setup --dry-run --optional
+expect "| sudo tee /etc/modules-load.d/uinput.conf" "$ sudo modprobe uinput" \
+  "$ sudo udevadm trigger --action=add /dev/uinput" "$ sudo usermod" "nothing was changed"
+CHECKS=$((CHECKS + 1))
+[[ "$(grep -oE 'udevadm control|modprobe uinput|udevadm trigger' "$OUT" | tr '\n' ,)" == \
+  "udevadm control,modprobe uinput,udevadm trigger," ]] || problem "the order of the uinput commands"
+
+CASE="the module of uinput is loaded"
+mkdir -p "$SYS/sys/class/misc/uinput"
+setup --dry-run --optional
+expect "$ sudo udevadm trigger"
+refute "modprobe uinput" "uinput.conf'"
+
+CASE="options for the camera are there, but nothing loads it"
+system ID=debian
+mkdir -p "$SYS/etc/modprobe.d" "$SYS/etc/modules-load.d"
+echo "options v4l2loopback video_nr=3" >"$SYS/etc/modprobe.d/obs.conf"
+setup --dry-run --optional
+expect "| sudo tee /etc/modules-load.d/v4l2loopback.conf" \
+  "sudo modprobe -r v4l2loopback; sudo rm -f /etc/modules-load.d/v4l2loopback.conf"
+refute "| sudo tee /etc/modprobe.d" "rm -f /etc/modprobe.d"
+
+CASE="the camera step was interrupted between its files"
+rm "$SYS/etc/modprobe.d/obs.conf"
+echo 'options v4l2loopback devices=1 video_nr=10 card_label="Rizzy Deck Camera" exclusive_caps=1' \
+  >"$SYS/etc/modprobe.d/v4l2loopback.conf"
+setup --dry-run --optional
+expect "| sudo tee /etc/modules-load.d/v4l2loopback.conf" \
+  "rm -f /etc/modprobe.d/v4l2loopback.conf /etc/modules-load.d/v4l2loopback.conf"
+refute "| sudo tee /etc/modprobe.d"
+CASE="removing names the camera's files"
+setup --dry-run --uninstall
+expect "rm -f /etc/modprobe.d/v4l2loopback.conf"
+refute "/etc/modules-load.d/v4l2loopback.conf"
+
+CASE="another file loads the camera already"
+rm "$SYS/etc/modprobe.d/v4l2loopback.conf"
+echo v4l2loopback >"$SYS/etc/modules-load.d/obs.conf"
+setup --dry-run --optional
+expect "| sudo tee /etc/modprobe.d/v4l2loopback.conf" "modules-load.d/obs.conf"
+refute "| sudo tee /etc/modules-load.d/v4l2loopback.conf"
+
 CASE="no systemd-logind"
 system ID=debian
 rm -r "$SYS/run/systemd"
@@ -250,6 +317,11 @@ unknown "NixOS" ID=nixos
 unknown "Alpine" ID=alpine
 unknown "Rocky, which names Fedora" ID=rocky 'ID_LIKE="rhel centos fedora"'
 unknown "SteamOS, which names Arch" ID=steamos ID_LIKE=arch
+unknown "Leap Micro, which names Leap" ID=opensuse-leap-micro VERSION_ID=6.1 \
+  'ID_LIKE="suse opensuse opensuse-leap suse-microos"'
+unknown "MicroOS" ID=opensuse-microos 'ID_LIKE="suse opensuse opensuse-tumbleweed"' VERSION_ID=20261220
+unknown "Leap 15.6, too old" ID=opensuse-leap 'ID_LIKE="suse opensuse"' VERSION_ID=15.6
+unknown "SLES 15, too old" ID=sles 'ID_LIKE="suse"' VERSION_ID=15.7
 unknown "Ubuntu 22.04, too old" ID=ubuntu ID_LIKE=debian UBUNTU_CODENAME=jammy
 unknown "Silverblue with ostree" ID=fedora VARIANT_ID=silverblue
 
@@ -267,27 +339,83 @@ expect "$ cargo build --release"
 
 # ---------------------------------------------------------------- macOS
 
-macos() { # version
+macos() { # version, 1 for an Apple processor
   stand_in uname "[[ \$1 == -r ]] && echo 24 || echo Darwin"
   stand_in sw_vers "echo $1"
+  stand_in sysctl "echo ${2:-0}"
 }
+BUNDLE="$ env TARGET=x86_64-apple-darwin scripts/bundle-macos.sh"
 CASE="macOS with nothing"
 system
 installed no
 macos 14.2
 setup --dry-run
 expect_code 0
-expect "$ xcode-select --install" "$ scripts/bundle-macos.sh" "$ ditto " \
+expect "$ xcode-select --install" "$BUNDLE" "$ ditto " \
   "Applications/Rizzy Deck.app" "$ brew install ffmpeg" "$ brew install tesseract tesseract-lang" \
-  "$ brew install --cask blackhole-2ch" "Privacy_ListenEvent" "Accessibility"
-refute "sudo" "/dev/uinput"
+  "$ brew install --cask blackhole-2ch" "Privacy_ListenEvent" "Accessibility" \
+  "clippy --target x86_64-apple-darwin"
+refute "sudo" "/dev/uinput" "Privacy_Microphone" "Privacy_Camera"
 expect_no_changes
 
+CASE="an Intel rustup on an Apple processor"
+macos 15.0 1
+stand_in rustup "[[ \$1 == target ]] && echo x86_64-apple-darwin || echo $CHANNEL-x86_64-apple-darwin"
+setup --dry-run --deps --build
+expect "not its library for aarch64-apple-darwin" \
+  "$ rustup target add --toolchain $CHANNEL aarch64-apple-darwin" \
+  "$ env TARGET=aarch64-apple-darwin scripts/bundle-macos.sh"
+refute "$ rustup toolchain install"
+expect_no_changes
+CASE="a rustup that fits the processor"
+stand_in rustup "[[ \$1 == target ]] && echo aarch64-apple-darwin || echo $CHANNEL-aarch64-apple-darwin"
+setup --dry-run --deps
+expect "Rust $CHANNEL is there"
+refute "$ rustup"
+
 CASE="macOS without Homebrew"
-rm "$BIN/brew"
+rm "$BIN/brew" "$BIN/rustup"
+macos 14.2
 setup --dry-run --debug
-expect "https://brew.sh" "$ scripts/bundle-macos.sh --debug"
+expect "https://brew.sh" "$BUNDLE --debug" "nothing can be recorded without it (needs Homebrew)" \
+  "OBS Studio, for the virtual camera (needs Homebrew)"
 refute "$ brew"
+
+CASE="macOS without Homebrew, with everything from elsewhere"
+stand_in ffmpeg "[[ \$1 == -version ]] && echo 'ffmpeg version 8.1 Copyright' || echo libx264"
+stand_in tesseract "exit 0"
+mkdir -p "$SYS/Applications/OBS.app" "$SYS/Library/Audio/Plug-Ins/HAL/BlackHole2ch.driver"
+setup --dry-run --optional
+expect_code 0
+refute "Homebrew, which" "(needs Homebrew)" "$ brew"
+
+CASE="macOS with Homebrew, with everything from elsewhere"
+stand_in brew "exit 1"
+setup --dry-run --optional
+expect "not from Homebrew"
+refute "$ brew"
+rm "$BIN/ffmpeg" "$BIN/tesseract"
+
+CASE="Homebrew that is not in the PATH yet"
+system
+mkdir -p "$SYS/opt/homebrew/bin"
+mv "$BIN/brew" "$SYS/opt/homebrew/bin/brew"
+setup --dry-run --optional
+expect "$ brew install ffmpeg" "$ brew install --cask obs"
+refute "https://brew.sh"
+
+CASE="removing on macOS"
+mkdir -p "$SYS/Applications/Rizzy Deck.app/Contents/Library/SystemExtensions"
+setup --dry-run --uninstall
+expect_code 0
+expect "tccutil reset All dev.rizzy.deck" "camera extension" "systemextensionsctl list"
+CHECKS=$((CHECKS + 1))
+[[ "$(grep -n tccutil "$OUT" | cut -d: -f1)" -lt "$(grep -nF '$ rm -rf' "$OUT" | cut -d: -f1)" ]] ||
+  problem "the hint about permissions comes after the removal"
+expect_no_changes
+rm -r "$SYS/Applications/Rizzy Deck.app/Contents"
+setup --dry-run --uninstall
+refute "camera extension"
 
 CASE="macOS that is too old"
 macos 14.1.2
@@ -320,6 +448,35 @@ refute "bash 3.2" "set -euo"
 
 # On the real system from here on, which the stand-ins cannot change.
 SYS=""
+yes_file="$WORK/yes"
+printf 'y\n%.0s' 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 >"$yes_file"
+
+CASE="the plan does not download Rust"
+installed yes
+stand_in rustup "echo 1.0.0-x86_64-unknown-linux-gnu"
+setup --build
+expect_code 0
+expect "in cargo's target directory"
+not_called "cargo metadata"
+CASE="the plan asks the right cargo for its folder"
+installed yes
+stand_in cargo "echo '{\"target_directory\":\"/somewhere/else\"}'"
+setup --build
+expect "in /somewhere/else"
+called "cargo metadata --format-version 1 --no-deps"
+
+CASE="a failed cask does not stop the rest"
+# This one adds the real /usr/local/bin to the end of the PATH; the stand-ins go first.
+installed no
+macos 15.0 1
+stand_in brew "[[ \$1 != list && \$2 != --cask ]]"
+ANSWERS="$yes_file"
+setup --optional
+ANSWERS=""
+expect_code 0
+expect "Homebrew could not install it" "Privacy_ListenEvent"
+called "brew install --cask obs"
+refute "brew uninstall --cask"
 if grep -qsE '^ID(_LIKE)?=.*(arch|debian|fedora|suse)' /etc/os-release; then
   installed no
   CASE="--yes takes no for groups, rules and modules"
@@ -377,6 +534,7 @@ expect "$WORK/person/.config/rizzy-deck"
 CHECKS=$((CHECKS + 2))
 [[ -z "$(find "$WORK/prefix dir" -type f)" ]] || problem "files were left behind"
 [[ "$(cat "$WORK/person/.config/rizzy-deck/settings.toml")" == mine ]] || problem "the settings are gone"
+expect "The build is still in $WORK/target"
 CASE="removing twice"
 place --uninstall --yes
 expect_code 0
