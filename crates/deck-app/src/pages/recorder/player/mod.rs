@@ -521,6 +521,10 @@ impl RecordingPlayer {
                 let mut fresh = fresh.lock().unwrap_or_else(PoisonError::into_inner);
                 this.pictures.append(&mut fresh);
                 this.stage.update(cx, |_, cx| cx.notify());
+                if !this.pictures.is_empty() {
+                    drop(fresh);
+                    this.play_if_asked(cx);
+                }
             }),
             _events: bridge::deliver(events, cx, |this: &mut Self, events, cx| {
                 for event in events {
@@ -529,6 +533,14 @@ impl RecordingPlayer {
             }),
         });
         self.tell();
+        if self.videos().is_empty() {
+            self.play_if_asked(cx);
+        }
+    }
+
+    /// Plays what the user wanted to play before it could be. With videos that is when the first picture is
+    /// there: the player learns only from the stage which ones it needs, and would begin without them.
+    fn play_if_asked(&mut self, cx: &mut Context<Self>) {
         if std::mem::take(&mut self.plays_soon) {
             self.toggle_play(cx);
         }
@@ -547,6 +559,10 @@ impl RecordingPlayer {
                     self.position = state.position;
                 }
                 self.state = state;
+                if !self.state.problems.is_empty() {
+                    // There may be no picture to wait for.
+                    self.play_if_asked(cx);
+                }
                 cx.notify();
             }
             PlayerEvent::KeyPictures(_) => {}
@@ -652,11 +668,21 @@ impl RecordingPlayer {
     pub fn toggle_play(&mut self, cx: &mut Context<Self>) {
         let is_playing = self.state.is_playing;
         self.is_used = true;
-        let Some(player) = self.player() else {
-            if matches!(self.status, Status::Opening { .. }) {
-                self.plays_soon = !self.plays_soon;
-                cx.notify();
+        if self.plays_soon {
+            self.plays_soon = false;
+            cx.notify();
+            return;
+        }
+        let waits = match self.player() {
+            None => matches!(self.status, Status::Opening { .. }),
+            Some(_) => {
+                let has_picture = !self.pictures.is_empty() || self.videos().is_empty();
+                !is_playing && !has_picture && self.state.problems.is_empty()
             }
+        };
+        let Some(player) = self.player().filter(|_| !waits) else {
+            self.plays_soon = waits;
+            cx.notify();
             return;
         };
         if is_playing {
