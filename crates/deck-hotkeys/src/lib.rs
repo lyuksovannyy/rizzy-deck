@@ -42,7 +42,8 @@
 //! | macOS | [`MacHotkey`], then [`MacEventTap`] | [`MacEventTap`] | [`MacEventTap`] |
 //!
 //! The first backend for keys keeps them from the focused program. Everything else is only watched,
-//! so that program gets the key or click too ([`BindingStatus::consumed`]).
+//! so that program gets the key or click too ([`BindingStatus::consumed`]). On X11, Windows and
+//! macOS, keys with [`HotkeySpec::pass_through`] are only watched as well.
 //!
 //! On Wayland only the desktop sees the keyboard and mouse. Through its portal it reports the presses
 //! and releases of registered keys, and nothing else: a mouse button or a lone modifier is refused

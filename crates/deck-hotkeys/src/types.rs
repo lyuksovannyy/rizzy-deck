@@ -42,11 +42,12 @@ impl BackendKind {
     }
 
     /// Whether a shortcut served this way is kept from the focused program. Otherwise that
-    /// program sees the key or click too.
-    pub fn consumes(self, shortcut: Shortcut) -> bool {
+    /// program sees the key or click too. `pass_through` is [`HotkeySpec::pass_through`], which
+    /// only X11 can follow: the other backends either always take the keys or never do.
+    pub fn consumes(self, shortcut: Shortcut, pass_through: bool) -> bool {
         match self {
             Self::Portal | Self::WindowsHotkey | Self::MacHotkey => true,
-            Self::X11 => !is_observed_only(shortcut),
+            Self::X11 => !pass_through && !is_observed_only(shortcut),
             Self::WindowsHook | Self::MacEventTap => false,
         }
     }
@@ -118,8 +119,9 @@ pub struct HotkeySpec {
     pub shortcut: Shortcut,
     /// What it does, for the desktop's own shortcut settings.
     pub description: String,
-    /// Whether the focused program should get the keys, too. It prefers the backends that only
-    /// watch ([`BackendKind::consumes`]); where there is none, the keys are taken all the same.
+    /// Whether the focused program should get the keys, too. It prefers the backends that then
+    /// only watch ([`BackendKind::consumes`]); where there is none, the keys are taken all the
+    /// same.
     #[serde(default)]
     pub pass_through: bool,
 }

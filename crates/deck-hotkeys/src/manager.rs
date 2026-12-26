@@ -145,7 +145,8 @@ impl HotkeyManager {
     /// # Errors
     ///
     /// Besides [`HotkeyError::Cancelled`] and [`HotkeyError::TimedOut`], an error that says what
-    /// is missing where the keyboard cannot be watched, such as on Wayland. The app's own window can then record the keys while it has the focus.
+    /// is missing where the keyboard cannot be watched, such as on Wayland. The app's own window
+    /// can then record the keys while it has the focus.
     pub fn capture_next(&self, timeout: Duration) -> Result<Shortcut, HotkeyError> {
         self.hub.capture(CaptureOptions::new(timeout), |_| ())
     }
@@ -236,7 +237,7 @@ fn not_supported(
 fn prefer(kinds: &mut [BackendKind], spec: &HotkeySpec) {
     if spec.pass_through {
         // A stable sort: among equals the order stays.
-        kinds.sort_by_key(|kind| kind.consumes(spec.shortcut));
+        kinds.sort_by_key(|kind| kind.consumes(spec.shortcut, true));
     }
 }
 
@@ -255,7 +256,7 @@ mod tests {
             kinds
         };
         assert_eq!(order(false), [Portal, X11, WindowsHook]);
-        assert_eq!(order(true), [WindowsHook, Portal, X11]);
+        assert_eq!(order(true), [X11, WindowsHook, Portal]);
     }
 
     #[test]
