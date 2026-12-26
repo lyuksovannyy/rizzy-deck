@@ -470,6 +470,30 @@ pub(super) fn sync_routes(
     Ok(())
 }
 
+/// Where something can play that must not play into the deck's own devices: the default output, or if that is
+/// `ours`, the one from `before` or any other real one. Better silent than howling, so it may be none.
+pub(super) fn real_output(
+    devices: &DeviceList,
+    before: Option<&DeviceId>,
+    ours: impl Fn(&deck_audio::DeviceInfo) -> bool,
+) -> DeviceSelection {
+    let direction = Direction::Output;
+    if devices
+        .default_device(direction)
+        .is_some_and(|device| !ours(device))
+    {
+        return DeviceSelection::Default;
+    }
+    let real = |device: &&deck_audio::DeviceInfo| !ours(device);
+    let before = before.and_then(|id| devices.find(direction, id));
+    let found = before
+        .filter(real)
+        .or_else(|| devices.of(direction).find(real));
+    found.map_or(DeviceSelection::None, |real| {
+        DeviceSelection::Id(real.id.clone())
+    })
+}
+
 /// Keeps the monitor mix from playing into itself.
 ///
 /// The user may make a channel of the deck the default output, so that every application plays into
@@ -508,23 +532,8 @@ impl FeedbackGuard {
         if device != DeviceSelection::Default && self.moved.is_none() {
             return Ok(());
         }
-        let wanted = if is_ours {
-            let real = |device: &&deck_audio::DeviceInfo| !ours(device);
-            let before = self.last.as_ref();
-            let before = before.and_then(|id| devices.find(direction, id));
-            let found = before
-                .filter(real)
-                .or_else(|| devices.of(direction).find(real));
-            // Better silent than howling.
-            let wanted = found.map_or(DeviceSelection::None, |real| {
-                DeviceSelection::Id(real.id.clone())
-            });
-            self.moved = Some(wanted.clone());
-            wanted
-        } else {
-            self.moved = None;
-            DeviceSelection::Default
-        };
+        let wanted = real_output(devices, self.last.as_ref(), ours);
+        self.moved = is_ours.then(|| wanted.clone());
         if wanted != device {
             mixer.select_output(MixId::Monitor, wanted)?;
         }
@@ -949,6 +958,28 @@ mod tests {
         let id = mixer.channel_for_key("soundboard.monitor").unwrap();
         let channel = mixer.channel(id).unwrap();
         assert!(!channel.monitor.muted && channel.stream.muted);
+    }
+
+    #[test]
+    fn a_real_output_is_never_one_of_ours() {
+        let ours = |device: &DeviceInfo| device.name.starts_with("deck");
+        let output = |id: &str, is_default| device(id, Direction::Output, is_default);
+        let on = |id: &str| DeviceSelection::Id(DeviceId::new(id));
+        let list = DeviceList(vec![output("screen", false), output("speakers", true)]);
+        assert_eq!(real_output(&list, None, ours), DeviceSelection::Default);
+        let list = DeviceList(vec![
+            output("deck game", true),
+            output("screen", false),
+            output("speakers", false),
+        ]);
+        assert_eq!(real_output(&list, None, ours), on("screen"));
+        let speakers = DeviceId::new("speakers");
+        assert_eq!(real_output(&list, Some(&speakers), ours), on("speakers"));
+        // Without a default there is still a device, and without a real one there is none.
+        let list = DeviceList(vec![output("screen", false)]);
+        assert_eq!(real_output(&list, None, ours), on("screen"));
+        let list = DeviceList(vec![output("deck game", true)]);
+        assert_eq!(real_output(&list, None, ours), DeviceSelection::None);
     }
 
     #[test]

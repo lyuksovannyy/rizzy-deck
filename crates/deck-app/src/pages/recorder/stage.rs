@@ -2,13 +2,14 @@
 //! cropped.
 
 use super::geometry::{Guides, Handle, Rect, SnapLines, cropped, fitted, moved, resized};
+use super::picture::to_picture;
 use super::text::{item_name, pick, source_icon};
 use super::widgets::{Titled as _, list_focus};
 use crate::bridge;
 use crate::theme::{ActiveTokens as _, radius, text, u};
 use crate::ui::icon;
 use deck_core::flume::Receiver;
-use deck_core::media::{PixelFormat, VideoFrame};
+use deck_core::media::VideoFrame;
 use deck_recorder::{
     CanvasSize, FrameRate, ItemId, PreviewOptions, RecorderHandle, Scene, SceneItem,
 };
@@ -620,24 +621,6 @@ fn render_unchosen(stage: &Stage, window: &Window, cx: &Context<Stage>) -> Vec<A
 
 fn can_be_hit(item: &SceneItem, at: (f32, f32)) -> bool {
     item.visible && !item.locked && Rect::of(item).contains(at.0, at.1)
-}
-
-/// A frame as GPUI draws it.
-fn to_picture(frame: &VideoFrame) -> Option<Arc<RenderImage>> {
-    let converted;
-    let frame = if frame.format() == PixelFormat::Bgra8 {
-        frame
-    } else {
-        converted = frame.convert_to(PixelFormat::Bgra8).ok()?;
-        &converted
-    };
-    let (width, height) = (frame.width(), frame.height());
-    let mut pixels = Vec::with_capacity(width as usize * height as usize * 4);
-    for row in frame.rows(0) {
-        pixels.extend_from_slice(row);
-    }
-    let picture = image::RgbaImage::from_raw(width, height, pixels)?;
-    Some(Arc::new(RenderImage::new(vec![image::Frame::new(picture)])))
 }
 
 impl Render for Stage {

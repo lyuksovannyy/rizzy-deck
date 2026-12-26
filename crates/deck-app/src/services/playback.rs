@@ -1,0 +1,365 @@
+//! Playing recordings: what reads their files, and where their sound goes.
+//!
+//! A [`Player`] belongs to whoever shows its pictures, not to this service. What it plays never goes through
+//! the mixer of the user, where it would be seen, saved and recorded: it has a sound output of its own.
+//!
+//! - [`Playback::load`] has everything of a recording that a player needs, and says why there is nothing to
+//!   play: ffmpeg is missing, the files are gone, or they are still being written.
+//! - [`Playback::open`] plays it.
+//! - [`Playback::preview`] makes the small moving pictures of the list, a few at a time.
+
+mod output;
+mod previews;
+mod views;
+
+pub use output::{EngineOutput, SilentOutput};
+pub use previews::PreviewTask;
+
+use super::state::{ServiceError, ServiceId, lock};
+use super::{Notifier, Recorder, Services};
+use deck_core::flume::Sender;
+use deck_core::paths::Paths;
+use deck_core::settings::{Section, SettingDescriptor};
+use deck_recorder::takes::{
+    Arrangement, FfmpegMedia, Halt, LayoutMode, Media, OnPictures, Player, SoundMaker, Take,
+    TakeStore, TakeView,
+};
+use deck_recorder::{Ffmpeg, Manifest, RecorderError, RecorderSettings};
+use previews::Previews;
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use views::Views;
+
+/// Gives what reads the files. It may look for ffmpeg, which takes a moment, and is asked again for every
+/// recording, as the user may have installed it meanwhile.
+pub type MediaMaker = Arc<dyn Fn() -> Result<Arc<dyn Media>, RecorderError> + Send + Sync>;
+
+/// What playing needs from the system.
+#[derive(Clone)]
+pub struct PlaybackSystem {
+    /// Reads the files.
+    pub media: MediaMaker,
+    /// Opens the sound output.
+    pub sound: SoundMaker,
+}
+
+impl PlaybackSystem {
+    /// ffmpeg, as the settings of the recorder say.
+    pub fn system(services: &Services) -> Self {
+        let settings = services.settings.clone();
+        // The one that was found, and the path in the settings with which it was.
+        let found: Mutex<Option<(Option<PathBuf>, FfmpegMedia)>> = Mutex::default();
+        let media = move || {
+            let settings: RecorderSettings = settings.get();
+            let wanted = settings.ffmpeg().map(ToOwned::to_owned);
+            let mut found = lock(&found);
+            let known = found.as_ref();
+            let known =
+                known.filter(|(path, media)| *path == wanted && media.ffmpeg().path().exists());
+            // The same one every time, as it remembers what it knows about files.
+            let media = match known {
+                Some((_, media)) => media.clone(),
+                None => {
+                    let media = FfmpegMedia::new(Ffmpeg::locate(wanted.as_deref())?);
+                    *found = Some((wanted, media.clone()));
+                    media
+                }
+            };
+            let media: Arc<dyn Media> = Arc::new(media);
+            Ok(media)
+        };
+        let audio = services.audio.clone();
+        let device: output::ChooseDevice = Arc::new(move |devices| audio.output_beside(devices));
+        Self {
+            media: Arc::new(media),
+            sound: Arc::new(move || {
+                let backend = Box::new(deck_audio::SystemBackend::new());
+                output::open(backend, device.clone())
+            }),
+        }
+    }
+}
+
+/// Why a recording cannot be played.
+#[derive(Debug, thiserror::Error)]
+pub enum PlaybackError {
+    /// Playing is not a part of this run.
+    #[error(transparent)]
+    Service(#[from] ServiceError),
+    /// Something is missing. [`RecorderError::FfmpegMissing`] and [`RecorderError::FfmpegTooOld`] say how to
+    /// get it.
+    #[error(transparent)]
+    Recorder(#[from] RecorderError),
+    /// The recorder has not finished with its files.
+    #[error("This recording is still being written.")]
+    StillWritten,
+}
+
+/// A recording that can be played.
+pub struct Loaded {
+    /// What reads its files.
+    pub media: Arc<dyn Media>,
+    /// Its videos and sounds, [measured](Take::measure).
+    pub take: Take,
+    /// The ids of videos and sounds that cannot be read, and why.
+    pub unreadable: Vec<(String, RecorderError)>,
+}
+
+/// Plays recordings. Clones share it; any thread may use it.
+#[derive(Clone)]
+pub struct Playback(Arc<Inner>);
+
+struct Inner {
+    system: Mutex<Option<PlaybackSystem>>,
+    recorder: Recorder,
+    previews: Previews,
+    views: Views,
+}
+
+impl Playback {
+    pub(super) fn new(paths: &Paths, recorder: &Recorder, notify: &Notifier) -> Self {
+        Self(Arc::new(Inner {
+            system: Mutex::default(),
+            recorder: recorder.clone(),
+            previews: Previews::new(paths.cache_dir.join("recording-previews")),
+            views: Views::new(notify),
+        }))
+    }
+
+    pub(super) fn set(&self, system: PlaybackSystem) {
+        *lock(&self.0.system) = Some(system);
+    }
+
+    fn system(&self) -> Result<PlaybackSystem, ServiceError> {
+        lock(&self.0.system)
+            .clone()
+            .ok_or(ServiceError::Off(ServiceId::Recorder))
+    }
+
+    /// Whether the recorder still writes to this folder. A recording that a crash cut off is not written any
+    /// more, although its manifest says that it is not complete.
+    pub fn is_written(&self, folder: &Path) -> bool {
+        let Ok(recorder) = self.0.recorder.handle() else {
+            return false;
+        };
+        let state = recorder.state();
+        let mut finishing = state.finishing_folders.iter();
+        state.folder.as_deref() == Some(folder) || finishing.any(|other| other == folder)
+    }
+
+    /// Everything that is needed to play a recording, or a version of one. It may start ffmpeg to look into
+    /// the files, so it is not for the main thread. `halt` ends that, with [`RecorderError::Closed`].
+    pub fn load(
+        &self,
+        folder: &Path,
+        manifest: &Manifest,
+        halt: &Halt,
+    ) -> Result<Loaded, PlaybackError> {
+        if self.is_written(folder) {
+            return Err(PlaybackError::StillWritten);
+        }
+        let media = self.media()?;
+        let mut take = Take::load(folder, manifest)?;
+        let unreadable = take.measure(&*media, halt);
+        if halt.is_set() {
+            return Err(RecorderError::Closed.into());
+        }
+        Ok(Loaded {
+            media,
+            take,
+            unreadable,
+        })
+    }
+
+    /// The moving preview of a recording, as soon as it is there: at once if it was made before. Two are made
+    /// at a time, those that were asked for last first. Nothing blocks. Dropping the task gives it up.
+    pub fn preview(&self, folder: &Path, manifest: &Manifest) -> PreviewTask {
+        self.0.previews.ask(self, folder, manifest)
+    }
+
+    /// Gives up the preview that is made of this recording, and returns when its files are closed. Not for the
+    /// main thread.
+    pub fn stop_preview(&self, folder: &Path) {
+        self.0.previews.stop(folder);
+    }
+
+    /// Deletes the pictures that are kept of a recording, after it was deleted. Not for the main thread.
+    pub fn forget_preview(&self, folder: &Path) -> Result<(), RecorderError> {
+        self.0.previews.forget(folder)
+    }
+
+    /// Writes how a recording is watched, soon and without blocking. Why that does not work goes to `refused`,
+    /// or to the user if nobody is there any more.
+    pub fn keep_view(&self, store: TakeStore, view: TakeView, refused: Sender<RecorderError>) {
+        self.0.views.keep(store, view, refused);
+    }
+
+    /// Writes nothing more for this recording, which is about to be deleted. Not for the main thread.
+    pub fn drop_view(&self, folder: &Path) {
+        self.0.views.drop_for(folder);
+    }
+
+    /// Waits until everything of [`Self::keep_view`] is written for this recording, or for all. False if it is
+    /// not within `limit`.
+    pub fn finish_views(&self, folder: Option<&Path>, limit: Duration) -> bool {
+        self.0.views.finish(folder, limit)
+    }
+
+    /// What reads the files of recordings: for [`Take::measure`], for previews and for saving. It looks for
+    /// ffmpeg, so it is not for the main thread.
+    pub fn media(&self) -> Result<Arc<dyn Media>, PlaybackError> {
+        // Not while the lock is held: looking for it takes a moment.
+        let system = self.system()?;
+        Ok((system.media)()?)
+    }
+
+    /// Opens a player with the files of `media` and the sound output of this system. It does not block.
+    pub fn open(
+        &self,
+        media: Arc<dyn Media>,
+        take: Arc<Take>,
+        on_pictures: OnPictures,
+    ) -> Result<Player, PlaybackError> {
+        let system = self.system()?;
+        Ok(Player::open(media, take, system.sound, on_pictures)?)
+    }
+}
+
+/// How recordings are watched, unless a recording has something else. The section "playback" of the settings
+/// file. The settings screen does not have it: it is chosen in the player.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PlaybackSettings {
+    /// The layout.
+    pub layout: LayoutMode,
+    /// The custom layout for recordings without one of their own. Its [inputs](deck_recorder::takes::Placed)
+    /// are [ranks](deck_recorder::takes::ranks): 0 is the biggest video.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub custom: Option<Arrangement>,
+    /// The volume of the player, from 0 to 1.
+    pub volume: f32,
+    /// Whether the player is silent, with the volume kept.
+    pub is_muted: bool,
+}
+
+impl Default for PlaybackSettings {
+    fn default() -> Self {
+        Self {
+            layout: LayoutMode::default(),
+            custom: None,
+            volume: 1.0,
+            is_muted: false,
+        }
+    }
+}
+
+impl Section for PlaybackSettings {
+    const NAME: &'static str = "playback";
+
+    fn descriptors() -> Vec<SettingDescriptor> {
+        Vec::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::services::headless::Headless;
+    use deck_core::settings::SettingsStore;
+    use deck_recorder::takes::fake::{FakeFile, take};
+    use deck_recorder::takes::{Placed, StageRect, StageSize};
+    use std::time::Instant;
+
+    /// A recording of 65 seconds whose program is a file with nonsense.
+    pub(super) fn write_recording(folder: &Path) {
+        std::fs::create_dir_all(folder).unwrap();
+        std::fs::write(folder.join("program.mkv"), [0; 100]).unwrap();
+        let manifest = r#"{"kind": "recording", "call_type": "server", "date": "2026-12-24",
+            "created_unix_ms": 0, "duration_ms": 65000, "full_audio": null, "tracks": [],
+            "program": {"file": "program.mkv", "audio_streams": ["Mix"], "width": 1920,
+                        "height": 1080}}"#;
+        std::fs::write(folder.join(deck_recorder::MANIFEST_FILE), manifest).unwrap();
+    }
+
+    #[test]
+    fn the_layout_is_kept_in_the_settings() {
+        let store = SettingsStore::in_memory();
+        store.register::<PlaybackSettings>();
+        assert_eq!(store.get::<PlaybackSettings>(), PlaybackSettings::default());
+        let custom = Arrangement {
+            stage: StageSize::new(1200.0, 700.0),
+            places: vec![Placed {
+                input: 0,
+                rect: StageRect::new(0.0, 10.5, 600.0, 350.0),
+            }],
+        };
+        let changed = PlaybackSettings {
+            layout: LayoutMode::Custom,
+            custom: Some(custom),
+            volume: 0.5,
+            is_muted: true,
+        };
+        store.set(&changed).unwrap();
+        assert_eq!(store.get::<PlaybackSettings>(), changed);
+    }
+
+    #[test]
+    fn tests_play_files_that_are_not_there() {
+        let folder = tempfile::tempdir().unwrap();
+        let mut app = Headless::prepare(folder.path()).unwrap();
+        let playback = app.services.playback.clone();
+        let off = playback.media().map(drop).unwrap_err();
+        assert!(matches!(off, PlaybackError::Service(ServiceError::Off(_))));
+
+        let backends = app.backends();
+        app.run(backends).unwrap();
+        app.media.add("/a.mkv", FakeFile::video(64, 48));
+        let media = playback.media().unwrap();
+        let probe = media.probe(Path::new("/a.mkv"), &Halt::default()).unwrap();
+        assert_eq!(probe.picture.unwrap().width, 64);
+        let player = playback.open(media, Arc::new(take(&[], 1)), Box::new(|_| {}));
+        let player = player.unwrap();
+        player.play();
+        let end = Instant::now() + Duration::from_secs(30);
+        while app.speaker.advance(Duration::from_millis(10)).is_zero() {
+            assert!(Instant::now() < end, "nothing plays");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        player.close();
+    }
+
+    #[test]
+    fn a_recording_is_loaded_unless_it_is_gone() {
+        let folder = tempfile::tempdir().unwrap();
+        let app = Headless::start(folder.path()).unwrap();
+        let take = folder.path().join("take");
+        write_recording(&take);
+        let manifest = Manifest::load(&take).unwrap();
+        app.media.set_others(FakeFile::video(1920, 1080));
+        let playback = &app.services.playback;
+        let loaded = playback.load(&take, &manifest, &Halt::default()).unwrap();
+        assert_eq!((loaded.take.tiles.len(), loaded.unreadable.len()), (1, 0));
+        assert!(!playback.is_written(&take));
+        std::fs::remove_file(take.join("program.mkv")).unwrap();
+        let gone = playback.load(&take, &manifest, &Halt::default()).err();
+        let gone = gone.unwrap();
+        assert!(matches!(
+            gone,
+            PlaybackError::Recorder(RecorderError::NothingToPlay)
+        ));
+    }
+
+    #[test]
+    fn a_missing_ffmpeg_says_how_to_get_it() {
+        let folder = tempfile::tempdir().unwrap();
+        let app = Headless::prepare(folder.path()).unwrap();
+        let settings = &app.services.settings;
+        let nowhere = |recorder: &mut RecorderSettings| recorder.ffmpeg_path = "/nowhere".into();
+        settings.update(nowhere).unwrap();
+        let system = PlaybackSystem::system(&app.services);
+        let missing = (system.media)().map(drop);
+        assert!(matches!(missing, Err(RecorderError::FfmpegMissing { .. })));
+    }
+}

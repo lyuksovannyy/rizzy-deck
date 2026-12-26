@@ -10,6 +10,7 @@ bytes = "1.12"
 # System fonts, shaping and fallback for text sources; the UI already links the same version.
 cosmic-text = "0.19"
 deck-core = { path = "../deck-core" }
+deck-process = { path = "../deck-process" }
 dirs = "6.0"
 flume = "0.12"
 fs4 = "1.1"

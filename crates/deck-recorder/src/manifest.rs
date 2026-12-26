@@ -9,10 +9,12 @@
 //! moment: what came later is padded with black or silence at the front.
 
 use crate::error::RecorderError;
+use crate::pacing::FrameRate;
 use crate::scene::SourceSpec;
 use crate::setup::IsoSource;
 use deck_core::media::{SourceId, SourceKind};
-use serde::{Deserialize, Serialize};
+use serde::de::IgnoredAny;
+use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -227,6 +229,28 @@ pub struct ManifestTrack {
     pub duration_ms: u64,
     /// The size of the file.
     pub bytes: u64,
+    /// Pixels across, of a video. It and the two below are missing in older recordings and in those of the
+    /// call recorder; the file says it as well.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "if_known"
+    )]
+    pub width: Option<u32>,
+    /// Pixels down, of a video.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "if_known"
+    )]
+    pub height: Option<u32>,
+    /// The frames per second a video was recorded with. There are fewer where its source stood still.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "if_known"
+    )]
+    pub fps: Option<FrameRate>,
     /// When it was on.
     #[serde(default)]
     pub marks: Vec<Mark>,
@@ -246,9 +270,23 @@ pub struct ProgramFile {
     pub width: u32,
     /// Pixels down.
     pub height: u32,
+    /// The frames per second it was recorded with. Missing in older recordings.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "if_known"
+    )]
+    pub fps: Option<FrameRate>,
+    /// When the first file begins; see [`ManifestTrack::file_start_ms`].
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub file_start_ms: u64,
     /// Files that go on where an encoder failed.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub more_files: Vec<String>,
+    /// When each of [`Self::more_files`] takes over. Until then it is black and silent. Missing in older
+    /// recordings: there it is the end of the file before.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub more_from_ms: Vec<u64>,
 }
 
 /// A stretch of time.
@@ -298,6 +336,39 @@ pub struct Participant {
 #[expect(clippy::trivially_copy_pass_by_ref)] // As serde calls it.
 const fn is_zero(value: &u64) -> bool {
     *value == 0
+}
+
+/// A value that nothing depends on: if it is something else than expected, it is left out.
+fn if_known<'de, T, D>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Value<T> {
+        Known(T),
+        Other(IgnoredAny),
+    }
+    Ok(match Value::deserialize(deserializer)? {
+        Value::Known(value) => Some(value),
+        Value::Other(_) => None,
+    })
+}
+
+/// The frame rate for frames per second times a thousand, rounded down; `None` if there is none. 59940 is
+/// 60000/1001.
+pub(crate) fn rate_of(thousandths: u64) -> Option<FrameRate> {
+    let thousandths = u32::try_from(thousandths).ok()?;
+    let whole = thousandths.div_ceil(1000);
+    if whole * 1000 == thousandths {
+        return FrameRate::new(whole, 1);
+    }
+    // Of the rates with a fraction, those of television are 1000/1001 of a whole number.
+    if u64::from(whole) * 1_000_000 / 1001 == u64::from(thousandths) {
+        return FrameRate::new(whole * 1000, 1001);
+    }
+    FrameRate::new(thousandths, 1000)
 }
 
 const fn yes() -> bool {
@@ -654,6 +725,9 @@ mod tests {
                 file_start_ms: 0,
                 duration_ms: 800,
                 bytes: 7,
+                width: None,
+                height: None,
+                fps: None,
                 marks: voice.marks(),
                 source: Some(TrackSource::Audio { id: "x".into() }),
             }],
@@ -664,7 +738,10 @@ mod tests {
                 audio_streams: vec!["Program".into()],
                 width: 2,
                 height: 2,
+                fps: FrameRate::new(60_000, 1001),
+                file_start_ms: 0,
                 more_files: Vec::new(),
+                more_from_ms: Vec::new(),
             }),
             complete: true,
         }
@@ -706,6 +783,45 @@ mod tests {
         let old: Manifest = serde_json::from_str(old).unwrap();
         assert!(old.complete && old.program.is_none());
         assert_eq!(old.call.guild_name, "G");
+    }
+
+    #[test]
+    fn sizes_are_left_out_when_they_are_not_known() {
+        let mut track = manifest().tracks.remove(0);
+        let json = serde_json::to_value(&track).unwrap();
+        for field in ["width", "height", "fps"] {
+            assert!(json.get(field).is_none(), "{field}");
+        }
+        (track.width, track.height) = (Some(1920), Some(1080));
+        track.fps = Some(FrameRate::FPS_60);
+        let mut json = serde_json::to_value(&track).unwrap();
+        assert_eq!((&json["width"], &json["fps"]), (&1920.into(), &60.into()));
+        assert_eq!(
+            serde_json::from_value::<ManifestTrack>(json.clone()).unwrap(),
+            track
+        );
+        // Another program may have fields of the same name. That must not make the recording unreadable.
+        json["fps"] = 59.94.into();
+        json["width"] = "wide".into();
+        json["height"] = serde_json::Value::Null;
+        let read: ManifestTrack = serde_json::from_value(json).unwrap();
+        assert_eq!((read.width, read.height, read.fps), (None, None, None));
+    }
+
+    #[test]
+    fn rates_come_back_from_thousandths() {
+        for (num, den) in [
+            (60, 1),
+            (60_000, 1001),
+            (24_000, 1001),
+            (30_000, 1001),
+            (12_500, 1000),
+        ] {
+            let rate = FrameRate::new(num, den).unwrap();
+            assert_eq!(rate_of((rate.as_f64() * 1000.0) as u64), Some(rate));
+        }
+        assert_eq!(rate_of(0), None);
+        assert_eq!(rate_of(u64::MAX), None);
     }
 
     #[test]

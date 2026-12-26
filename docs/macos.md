@@ -77,6 +77,7 @@ application whose move to a mixer channel was refused before.
 | Voice changer and soundboard as a microphone | [BlackHole](https://existential.audio/blackhole/) or another virtual device | Discord hears it |
 | Being the system microphone | The same virtual device | With the mixer on, it is the input in System Settings > Sound; an application on the default input hears the soundboard; an input chosen there is recorded by the mixer and the virtual device is the default again; the real one is back after quitting, and after a kill and a new start. Muted with the shortcut of Rizzy Deck, the voice is gone and a sound is still heard; with the virtual device muted both are gone, and the Soundboard page says so |
 | Recording | ffmpeg (`brew install ffmpeg`), Screen Recording | VideoToolbox encoders; cameras; separate files |
+| Playing recordings | ffmpeg | Pictures and sound together, also over Bluetooth; F fills the screen and Esc leaves it, also after the green button of the window; deleting a recording that is open |
 | Virtual camera | Our signed camera extension, or OBS Studio 30 with its camera allowed once | The picture in Zoom, FaceTime and a browser; the placeholder while nothing is sent; after an update with a new version, the extension is replaced and the camera comes back by itself |
 | Extensions | Nothing | `.tsx` extensions in a signed app, see above |
 | Launch at login, tray, notifications | The app bundle | The login item shows as Rizzy Deck |

@@ -13,7 +13,10 @@ pub(crate) mod heard_twice;
 mod inspector;
 mod library;
 mod meters;
+mod moving;
 mod output;
+mod picture;
+pub mod player;
 mod recordings;
 mod sound;
 mod sources;
@@ -171,7 +174,7 @@ pub struct RecorderPage {
     /// The window is so low that everything is in one column that scrolls.
     is_one_scroll: bool,
     /// The parts that are not drawn again for every picture of the preview.
-    sections: [Entity<Section>; 4],
+    sections: [Entity<Section>; 5],
     /// Follows the recorder's events. Replaced when it starts again.
     _events: Option<Task<()>>,
     /// Runs while the page is on the screen.
@@ -348,6 +351,7 @@ impl Page for RecorderPage {
                 Self::render_side,
                 Self::render_inspector_section,
                 Self::render_split_section,
+                Self::render_recording_list,
             ]
             .map(|render: studio::RenderSection| {
                 let page = cx.entity();
@@ -366,7 +370,7 @@ impl Page for RecorderPage {
         this
     }
 
-    fn shown(&mut self, visible: bool, _: &mut Window, cx: &mut Context<Self>) {
+    fn shown(&mut self, visible: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.is_shown = visible;
         if visible {
             self.hold = Some(self.media().hold_dialogs());
@@ -388,6 +392,7 @@ impl Page for RecorderPage {
             self.let_go();
         }
         self.follow_view(cx);
+        self.follow_player(window, cx);
         if !visible {
             // The preview has let go of its sources, so nothing opens now.
             self.hold = None;
@@ -461,6 +466,7 @@ impl RecorderPage {
     }
 
     fn follow_problems(&mut self, cx: &mut Context<Self>) {
+        let lacked_ffmpeg = self.lacks_ffmpeg();
         let all = self.services.diagnostics.list().into_iter();
         self.problems = all
             .filter(|problem| {
@@ -470,6 +476,9 @@ impl RecorderPage {
                 )
             })
             .collect();
+        if lacked_ffmpeg && !self.lacks_ffmpeg() {
+            self.retry_playing(cx);
+        }
         cx.notify();
     }
 
@@ -565,6 +574,7 @@ impl RecorderPage {
         self.follow_meters(cx);
         self.follow_split(cx);
         self.sync_stage(cx);
+        self.follow_previews(cx);
         if self.is_shown && self.view == View::Recordings {
             self.scan_recordings(cx);
         }
@@ -1182,7 +1192,13 @@ impl Render for RecorderPage {
             .on_action(cx.listener(|this, _: &TogglePause, _, _| this.toggle_pause()))
             .on_action(cx.listener(|this, _: &UndoRemoval, _, cx| this.undo(cx)))
             .on_action(cx.listener(|this, _: &SetMark, _, _| this.mark()))
-            .on_action(cx.listener(|this, _: &DuplicateItem, _, cx| this.duplicate_item(cx)));
+            .on_action(cx.listener(|this, _: &DuplicateItem, _, cx| {
+                // Among the recordings nobody sees what would be copied.
+                if this.view == View::Studio {
+                    this.duplicate_item(cx);
+                }
+            }));
+        self.follow_player(window, cx);
         if let Some(focus) = self.next_focus.take() {
             window.defer(cx, move |window, cx| focus.focus(window, cx));
         }

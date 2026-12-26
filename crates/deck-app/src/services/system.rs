@@ -7,7 +7,7 @@ use super::macros::ThisComputer;
 use super::radial::RadialSystem;
 use super::{
     CameraBackend, CaptureBackend, Copier, Factory, GlobalKeys, InputSettings, MacroSystem,
-    PluginKit, ServiceError, ServiceId, Services,
+    PlaybackSystem, PluginKit, ServiceError, ServiceId, Services,
 };
 use crate::shell::APP_ID;
 use deck_capture::CaptureError;
@@ -44,6 +44,8 @@ pub struct Backends {
     pub plugin: Option<PluginKit>,
     /// The recorder.
     pub recorder: bool,
+    /// What plays recordings.
+    pub playback: Option<PlaybackSystem>,
     /// The virtual camera, which stays off until it is turned on.
     pub camera: Option<Arc<dyn CameraBackend>>,
     /// Simulated keys and mouse.
@@ -78,6 +80,7 @@ impl Backends {
             discord: None,
             plugin: None,
             recorder: false,
+            playback: None,
             camera: None,
             input: None,
             windows: None,
@@ -147,6 +150,7 @@ impl Backends {
             discord: Some(Arc::new(discord)),
             plugin: PluginKit::for_system(),
             recorder: true,
+            playback: Some(PlaybackSystem::system(services)),
             camera: Some(Arc::new(SystemCamera)),
             input: Some(Arc::new(input)),
             windows: Some(Arc::new(windows)),
