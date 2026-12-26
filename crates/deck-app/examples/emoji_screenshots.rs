@@ -108,6 +108,14 @@ fn main() -> Outcome {
         });
     });
     popup(&mut cx, &out, "emoji-recent", POPUP, "", &[])?;
+    popup(
+        &mut cx,
+        &out,
+        "emoji-tab",
+        POPUP,
+        "",
+        &["tab", "tab", "tab"],
+    )?;
     category(&mut cx, &out, "emoji-category", POPUP, "food", 300.0)?;
     category(&mut cx, &out, "emoji-symbols", POPUP, "arrows", 0.0)?;
     category(&mut cx, &out, "emoji-kaomoji", POPUP, "kaomoji", 0.0)?;

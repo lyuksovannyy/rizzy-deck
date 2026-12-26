@@ -282,8 +282,10 @@ impl Render for Options {
             ),
             ("Alt+Enter", "Choose a skin tone or another variant"),
             ("Mod+C", "Copy, whatever the setting above says"),
+            ("Tab", "Go to the next category"),
+            ("Shift+Tab", "Go to the previous category"),
             (
-                "Tab",
+                "F6",
                 "Go to the grid, the categories and back to the search",
             ),
         ];
