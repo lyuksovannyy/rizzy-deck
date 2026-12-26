@@ -567,6 +567,8 @@ fn a_slow_computer_gets_fewer_pictures_and_says_so() {
         heard += rig.sound.advance(start.elapsed().saturating_sub(heard));
         rig.player.state().reduced_fps == Some(30)
     });
+    // The reader that was started for them opens the file a moment later.
+    until("the third reader", || rig.asked(is_pictures) > 2);
     // Before that it tried the graphics card.
     let asked = rig.media.asked();
     let setups = asked.iter().filter_map(|asked| match asked {
