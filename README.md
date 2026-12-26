@@ -249,6 +249,11 @@ The first start shows a short welcome. After that the program stays in the tray.
 Ctrl+Alt+Space on Linux, Alt+Space on Windows and Option+Space on macOS; the shortcut can be changed under
 Shortcuts.
 
+Some keys do something in the windows of the program itself, such as F2 to rename. Your shortcuts go first:
+while one of them has the same keys, those do nothing else in any window, and menus and lists of keys leave
+them out. Below the shortcut it says what it replaces ("Replaces Rename in this app."). Remove the shortcut or
+choose other keys to get it back.
+
 A second start talks to the running one:
 
 ```sh
