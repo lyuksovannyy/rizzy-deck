@@ -377,8 +377,7 @@ impl Shortcuts {
             Ok(worker) => worker,
             Err(error) => {
                 let error = ServiceError::unavailable(ServiceId::Shortcuts, error);
-                self.0.diagnostics.report_failure(&error);
-                self.0.slot.failed(error);
+                self.give_up(error);
                 return;
             }
         };
@@ -395,6 +394,14 @@ impl Shortcuts {
                 keys.cancel_capture();
             }
         });
+    }
+
+    /// Nothing will carry out a shortcut, although some may have been registered already.
+    fn give_up(&self, error: ServiceError) {
+        self.0.diagnostics.report_failure(&error);
+        self.0.slot.failed(error);
+        lock(&self.0.in_force).clear();
+        self.0.changes.publish(());
     }
 
     fn run(&self, sources: &Sources, ended: &Receiver<()>) {
@@ -680,6 +687,13 @@ impl Shortcuts {
     /// system.
     pub fn is_in_force(&self, shortcut: Shortcut) -> bool {
         (lock(&self.0.in_force).values()).any(|keys| *keys == shortcut)
+    }
+
+    /// The bindings that these keys carry out right now.
+    pub fn in_force_on(&self, shortcut: Shortcut) -> Vec<BindingId> {
+        let in_force = lock(&self.0.in_force);
+        let found = in_force.iter().filter(|(_, keys)| **keys == shortcut);
+        found.map(|(id, _)| id.clone()).collect()
     }
 
     /// The keys that carry out this binding right now, which are not those that were asked for
@@ -1194,6 +1208,25 @@ mod tests {
             assert_eq!(found("F2", state, Some("F2")), None, "{state:?}");
         }
         assert_eq!(found("F3", Active, Some("F2")), None, "old news");
+    }
+
+    #[test]
+    fn nothing_is_in_force_once_the_service_failed() {
+        let shortcuts = Shortcuts::new(
+            &SettingsStore::in_memory(),
+            &CommandRegistry::new(),
+            flume::unbounded().0,
+            &Diagnostics::default(),
+            &Bus::new(),
+        );
+        let id = BindingId::Command("a.b".into());
+        lock(&shortcuts.0.in_force).insert(id.clone(), keys("F2"));
+        assert!(shortcuts.is_in_force(keys("F2")));
+        assert_eq!(shortcuts.in_force_on(keys("F2")), [id]);
+        let changes = shortcuts.subscribe();
+        shortcuts.give_up(ServiceError::unavailable(ServiceId::Shortcuts, "no thread"));
+        assert!(!shortcuts.is_in_force(keys("F2")));
+        assert!(changes.try_recv().is_ok(), "the windows hear of it");
     }
 
     #[test]
