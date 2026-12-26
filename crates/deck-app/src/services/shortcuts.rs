@@ -299,6 +299,8 @@ struct Inner {
     let_go: Condvar,
     /// The bindings that did not get to the system, and why.
     rejected: Mutex<BTreeMap<BindingId, BindingHealth>>,
+    /// The keys that carry out a binding right now; see [`in_force`].
+    in_force: Mutex<BTreeMap<BindingId, Shortcut>>,
     capture_problem: Mutex<Option<String>>,
     settings: SettingsStore,
     commands: CommandRegistry,
@@ -329,6 +331,7 @@ impl Shortcuts {
             held: Mutex::default(),
             let_go: Condvar::new(),
             rejected: Mutex::default(),
+            in_force: Mutex::default(),
             capture_problem: Mutex::default(),
             settings: settings.clone(),
             commands: commands.clone(),
@@ -386,6 +389,8 @@ impl Shortcuts {
             if worker.join().is_err() {
                 log::error!("the shortcuts thread panicked");
             }
+            lock(&this.0.in_force).clear();
+            this.0.changes.publish(());
             if let Some(keys) = keys {
                 keys.cancel_capture();
             }
@@ -531,7 +536,9 @@ impl Shortcuts {
                 .with_fix(failure.fix)
             })
             .collect();
-        let titles: BTreeMap<BindingId, String> = (self.wanted().into_iter())
+        let wanted = self.wanted();
+        *lock(&self.0.in_force) = in_force(&wanted, status);
+        let titles: BTreeMap<BindingId, String> = (wanted.into_iter())
             .map(|(id, title, _)| (id, title))
             .collect();
         problems.extend(lock(&self.0.rejected).iter().map(|(id, health)| {
@@ -667,6 +674,19 @@ impl Shortcuts {
                 }
             })
             .collect()
+    }
+
+    /// Whether pressing these keys carries out a binding right now. Cheap: it does not ask the
+    /// system.
+    pub fn is_in_force(&self, shortcut: Shortcut) -> bool {
+        (lock(&self.0.in_force).values()).any(|keys| *keys == shortcut)
+    }
+
+    /// The keys that carry out this binding right now, which are not those that were asked for
+    /// where the desktop gave it others. `None` while pressing them does nothing. Cheap, like
+    /// [`Self::is_in_force`].
+    pub fn keys_in_force(&self, id: &BindingId) -> Option<Shortcut> {
+        lock(&self.0.in_force).get(id).copied()
     }
 
     /// The system's own view, with the backends and why some are not available. May take a moment.
@@ -904,6 +924,35 @@ struct Sources {
     registry: Receiver<deck_core::command::RegistryChange>,
 }
 
+/// The bindings that work, with the keys that carry them out. One that is about to work counts, so
+/// that nothing flickers while it is set up. One that waits for an answer of the user, that failed
+/// or that was refused does not: its keys do nothing.
+fn in_force(
+    wanted: &[(BindingId, String, Shortcut)],
+    status: &HotkeyStatus,
+) -> BTreeMap<BindingId, Shortcut> {
+    let keys_of = |id: &BindingId, wanted: Shortcut| {
+        let binding = status.binding(&id.to_string())?;
+        // The system has not heard of a change yet.
+        if binding.shortcut != wanted {
+            return None;
+        }
+        let keys = match binding.state {
+            BindingState::Active => binding.effective.unwrap_or(wanted),
+            BindingState::Starting => wanted,
+            BindingState::WaitingForUser | BindingState::Disabled | BindingState::Failed => {
+                return None;
+            }
+        };
+        // Whatever the desktop's wording was read as, typing and moving must go on.
+        keys.is_valid_global().is_ok().then_some(keys)
+    };
+    let wanted = wanted.iter();
+    wanted
+        .filter_map(|(id, _, shortcut)| Some((id.clone(), keys_of(id, *shortcut)?)))
+        .collect()
+}
+
 /// Gives each shortcut to the first binding that wants it.
 fn plan(
     wanted: Vec<(BindingId, String, Shortcut)>,
@@ -1100,6 +1149,51 @@ mod tests {
         let found = BindingFailure::of(&taken, &status);
         assert_eq!(found.reason, "All of it.");
         assert_eq!(found.fix, "Choose other keys.");
+    }
+
+    #[test]
+    fn a_binding_is_in_force_with_the_keys_that_work() {
+        let id = BindingId::Owned {
+            owner: "macros".into(),
+            id: "one".into(),
+        };
+        let other = BindingId::Command("a.b".into());
+        let found = |asked: &str, state, effective: Option<&str>| {
+            let status = HotkeyStatus {
+                bindings: vec![BindingStatus {
+                    id: id.to_string(),
+                    description: "One".into(),
+                    shortcut: keys("F2"),
+                    effective_text: None,
+                    effective: effective.map(keys),
+                    state,
+                    backend: None,
+                    consumed: true,
+                    reason: String::new(),
+                    attempts: Vec::new(),
+                }],
+                backends: Vec::new(),
+                capture_problem: None,
+            };
+            let wanted = [
+                (id.clone(), "One".into(), keys(asked)),
+                // It lost its keys to the other one, so the system does not know it.
+                (other.clone(), "Command".into(), keys(asked)),
+            ];
+            let found = in_force(&wanted, &status);
+            assert!(!found.contains_key(&other));
+            found.get(&id).copied()
+        };
+        use BindingState::*;
+        assert_eq!(found("F2", Active, Some("F2")), Some(keys("F2")));
+        assert_eq!(found("F2", Active, None), Some(keys("F2")));
+        assert_eq!(found("F2", Active, Some("F9")), Some(keys("F9")));
+        assert_eq!(found("F2", Active, Some("A")), None);
+        assert_eq!(found("F2", Starting, None), Some(keys("F2")));
+        for state in [WaitingForUser, Disabled, Failed] {
+            assert_eq!(found("F2", state, Some("F2")), None, "{state:?}");
+        }
+        assert_eq!(found("F3", Active, Some("F2")), None, "old news");
     }
 
     #[test]

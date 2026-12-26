@@ -74,6 +74,16 @@ pub fn parse(shortcut: &str) -> Option<Shortcut> {
     shortcut
 }
 
+/// The same written form for a GPUI key binding: "Mod+Shift+C" is `ctrl-shift-c`, or `cmd-shift-c`
+/// on macOS.
+pub fn to_gpui(shortcut: &str) -> String {
+    let modifier = match Platform::current() {
+        Platform::MacOs => "cmd",
+        _ => "ctrl",
+    };
+    (shortcut.replace("Mod", modifier).to_lowercase()).replace('+', "-")
+}
+
 /// Why a shortcut cannot be used from every application, with the keys named as on the keyboards of
 /// `platform`.
 pub fn why_not_global(error: InvalidGlobalShortcut, platform: Platform) -> String {
