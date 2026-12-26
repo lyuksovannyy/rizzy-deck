@@ -15,8 +15,10 @@
 //! GPUI also draws a frame, which is never shown, between the switch and the first one to be asked
 //! about the key. A tooltip of GPUI's own hides in it and does not come back. That is why the views
 //! use [`SteadyTooltip`](crate::ui::SteadyTooltip), which asks [`is_used_with_keyboard`] instead. The
-//! tooltips of the Kit's controls only begin to hide in that frame, and stay.
+//! tooltips of the Kit's controls only begin to hide in that frame, and stay. A key press with a use
+//! takes both away.
 
+use crate::ui::tooltip;
 use gpui_kit::base::{Root, RootPlugin};
 use gpui_kit::prelude::*;
 use gpui_kit::{
@@ -34,12 +36,21 @@ pub(crate) fn install(cx: &mut App) {
         if let Some(mode) = mode(window, cx) {
             mode.key_pressed(window);
         }
+        // When everybody was asked.
+        window.defer(cx, |window, cx| {
+            if is_used_with_keyboard(window, cx) {
+                tooltip::dismiss(window, cx);
+            }
+        });
     })
     .detach();
     // Hears of a key press only when no key binding and no view took it.
     cx.observe_keystrokes(|event, window, cx| {
         if event.action.is_none() && !is_for_the_focus(&event.keystroke) {
             undo_reaction(window, cx);
+        } else if event.action.is_some() {
+            // With Ctrl or Cmd, the window is not used with the keyboard for GPUI.
+            tooltip::dismiss(window, cx);
         }
     })
     .detach();

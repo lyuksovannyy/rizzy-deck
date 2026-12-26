@@ -308,6 +308,12 @@ fn move_away(stage: &mut Stage) {
     });
 }
 
+/// Moves away for so long that the next tooltip waits again and does not show at once.
+fn end_tooltips(stage: &mut Stage) {
+    move_away(stage);
+    wait(stage, Duration::from_millis(1100));
+}
+
 fn wait(stage: &mut Stage, time: Duration) {
     stage.cx.executor().advance_clock(time);
     stage.cx.run_until_parked();
@@ -322,6 +328,7 @@ fn a_tooltip_stays(stage: &mut Stage, id: impl Into<ElementId>) {
 }
 
 fn a_tooltip_stays_at(stage: &mut Stage, position: Point<Pixels>, id: ElementId) {
+    end_tooltips(stage);
     stage.act(|window, cx| {
         let to = PlatformInput::MouseMove(MouseMoveEvent {
             position,
@@ -472,6 +479,36 @@ fn unused_keys_leave_a_tooltip_on_the_mixer(cx: &mut TestAppContext) {
     }
 }
 
+/// Across the buttons of a strip, its own and the Kit's: a tooltip each, at once, and never two.
+#[gpui_kit::test]
+fn the_tooltips_of_a_strip_follow_the_pointer(cx: &mut TestAppContext) {
+    let (mut stage, strip) = Stage::mixer(cx);
+    let buttons = ["to-microphone", "stream-mute", "monitor-mute", "effects"];
+    let hover = |stage: &mut Stage, id: &'static str| {
+        stage.act(|window, cx| {
+            let position = window.within(strip.clone()).find(id).bounds().center();
+            let to = PlatformInput::MouseMove(MouseMoveEvent {
+                position,
+                ..Default::default()
+            });
+            window.dispatch_event(to, cx);
+        });
+        painted(stage).len()
+    };
+    // Nothing shows while the pointer passes for the first time.
+    let without = buttons.map(|id| hover(&mut stage, id));
+    move_away(&mut stage);
+    hover(&mut stage, buttons[0]);
+    wait(&mut stage, Duration::from_millis(300));
+    let tooltip = painted(&mut stage).len() - without[0];
+    assert!(tooltip > 0);
+    for _ in 0..3 {
+        for (id, without) in buttons.iter().zip(without) {
+            assert_eq!(hover(&mut stage, id), without + tooltip, "{id}");
+        }
+    }
+}
+
 #[gpui_kit::test]
 fn unused_keys_change_nothing_under_output(cx: &mut TestAppContext) {
     let (mut stage, page) = Stage::new::<RecorderPage>(cx);
@@ -541,6 +578,7 @@ fn unused_keys_leave_a_tooltip_on_the_ai_page(cx: &mut TestAppContext) {
     a_tooltip_stays(&mut stage, "ai-providers-button");
 
     // A key with a use takes it away, as the Kit does with the others.
+    end_tooltips(&mut stage);
     stage.act(|window, cx| window.hover(row, cx));
     let without = painted(&mut stage);
     wait(&mut stage, Duration::from_millis(700));
@@ -980,8 +1018,7 @@ fn a_category_names_tab_only_without_a_query(cx: &mut TestAppContext) {
         stage.act(|window, cx| {
             picker.update(cx, |picker, cx| picker.set_query(query, window, cx));
         });
-        move_away(&mut stage);
-        wait(&mut stage, Duration::from_millis(400));
+        end_tooltips(&mut stage);
         assert!(!stage.shows("tooltip-keys"));
         rest(&mut stage);
         stage.act(|window, cx| window.hover("emoji-category-people", cx));
