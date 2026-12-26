@@ -576,6 +576,7 @@ pub fn take(videos: &[(u32, u32)], sounds: usize) -> Take {
         tiles: tiles.collect(),
         sounds: sounds.collect(),
         marks: Vec::new(),
+        missing: Vec::new(),
         is_complete: true,
     }
 }

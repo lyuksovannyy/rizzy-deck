@@ -103,5 +103,5 @@ pub use store::{
     VIEW_FILE, Version,
 };
 pub use strip::KeyPictures;
-pub use take::{MAX_SOUNDS, PROGRAM, Part, Sound, Take, TakeKind, Tile};
+pub use take::{ALL_VOICES, MAX_SOUNDS, PROGRAM, Part, Sound, Take, TakeKind, Tile, inside};
 pub use view::{CustomLayout, CustomPlace, TakeView, TrackView, arrange};

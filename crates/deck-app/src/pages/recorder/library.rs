@@ -1,12 +1,13 @@
 //! What has been recorded: the folders of the recorder, and those of the Discord call recorder.
 
 use super::text::moment;
+use deck_recorder::takes::inside;
 use deck_recorder::{MANIFEST_FILE, Manifest};
 use deck_sunbird::SunbirdSettings;
 use deck_sunbird::recordings::Library;
 use std::collections::HashMap;
 use std::io;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 /// A recording in the list.
@@ -116,15 +117,6 @@ impl Session {
     }
 }
 
-/// A file a manifest names, unless it leads out of the folder.
-fn inside(folder: &Path, file: &str) -> Option<PathBuf> {
-    let file = Path::new(file);
-    let plain = file
-        .components()
-        .all(|part| matches!(part, Component::Normal(_)));
-    (plain && file.components().next().is_some()).then(|| folder.join(file))
-}
-
 /// Every recording found, the newest first.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Sessions {
@@ -211,7 +203,10 @@ pub(crate) mod tests {
             audio_streams: vec!["Mix".into()],
             width: 1920,
             height: 1080,
+            fps: None,
+            file_start_ms: 0,
             more_files: Vec::new(),
+            more_from_ms: Vec::new(),
         });
         manifest.save(folder).unwrap();
     }
@@ -280,6 +275,9 @@ pub(crate) mod tests {
             file_start_ms: 0,
             duration_ms: 1,
             bytes,
+            width: None,
+            height: None,
+            fps: None,
             marks: Vec::new(),
             source: None,
         };
@@ -292,18 +290,6 @@ pub(crate) mod tests {
         let session = Session::load(dir.path().to_owned(), false).unwrap();
         assert_eq!(session.bytes, 135);
         assert_eq!(session.size("program_2.mkv"), Some(30));
-    }
-
-    #[test]
-    fn a_manifest_cannot_name_files_outside_of_its_folder() {
-        let folder = Path::new("/recordings/a");
-        assert_eq!(inside(folder, "../b/x"), None);
-        assert_eq!(inside(folder, "/etc/passwd"), None);
-        assert_eq!(inside(folder, ""), None);
-        assert_eq!(
-            inside(folder, "a/x.mkv"),
-            Some("/recordings/a/a/x.mkv".into())
-        );
     }
 
     #[test]

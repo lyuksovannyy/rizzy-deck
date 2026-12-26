@@ -18,7 +18,7 @@ use crate::ffmpeg::Ffmpeg;
 use crate::hub::{AUDIO_DELAY, AudioSource, CATCH_UP, SourceHub, VIDEO_DELAY, VideoSource};
 use crate::manifest::{
     Activity, CallInfo, Manifest, ManifestTrack, Mark, ProgramFile, Roster, TrackKind, TrackSource,
-    chapters, merge_marks,
+    chapters, merge_marks, rate_of,
 };
 use crate::mkv::RawVideo;
 use crate::naming::{date, ensure_id_folder, sanitize, unix_ms};
@@ -1435,22 +1435,37 @@ impl Session {
         };
         let mut activities = Vec::new();
         let mut program_parts = &[][..];
+        let mut program_size = (None, None, None);
         for (entry, files) in files {
             let Some(first) = files.first() else {
                 continue;
             };
+            // All files of an entry have this size: a source that grew has another entry.
+            let size = *entry.size.lock();
+            let fps =
+                rate_of(entry.frames.wanted.load(Ordering::Relaxed)).filter(|_| size.is_some());
+            let picture = (
+                size.map(|size| size.width),
+                size.map(|size| size.height),
+                fps,
+            );
             let Some(kind) = entry.kind_recorded() else {
                 if entry.id == VOICES_STEM {
                     manifest.full_audio = Some(name(first));
                 } else {
                     program_parts = files;
-                    let size = entry.size.lock().unwrap_or(CanvasSize::new(0, 0));
+                    program_size = picture;
+                    let size = size.unwrap_or(CanvasSize::new(0, 0));
+                    let starts = |n| part_span(files, n, (from, length), (0, length)).0;
                     manifest.program = Some(ProgramFile {
                         file: name(first),
                         audio_streams: entry.streams.clone(),
                         width: size.width,
                         height: size.height,
+                        fps,
+                        file_start_ms: first.starts_ms,
                         more_files: files[1..].iter().map(name).collect(),
+                        more_from_ms: (1..files.len()).map(starts).collect(),
                     });
                 }
                 continue;
@@ -1475,6 +1490,9 @@ impl Session {
                     file_start_ms: file.starts_ms,
                     duration_ms: end.saturating_sub(start),
                     bytes: size_of(&name(file)),
+                    width: picture.0,
+                    height: picture.1,
+                    fps: picture.2,
                     marks: activity.marks(),
                     source: entry.source.clone(),
                 });
@@ -1502,6 +1520,9 @@ impl Session {
                     file_start_ms: file.starts_ms,
                     duration_ms: end - start,
                     bytes: size_of(&name(file)),
+                    width: program_size.0,
+                    height: program_size.1,
+                    fps: program_size.2,
                     marks: Vec::new(),
                     source: None,
                 });
