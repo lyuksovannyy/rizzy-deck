@@ -27,15 +27,15 @@
 //! lets sound through. On the way back the device is as usual again before the voice comes in. Nothing
 //! that fails on the way can make a muted user heard.
 //!
+//! Where a device cannot do that (Windows, macOS, an installed cable), a mute of the device silences
+//! everything that goes through it, and [`MicrophoneMute::blocks_sounds`] tells. The mute of the
+//! application mutes the real microphone alone there, so sounds go on.
+//!
 //! # Without waiting for the router
 //!
 //! The router may be busy for seconds, because an output has to be empty before it goes. Whoever is muted
 //! by the application is so at once all the same ([`Inner::mute_user`]), and how the mute stands is told
 //! apart from the state. A mute by the desktop silences the device at once by itself.
-//!
-//! Where a device cannot do that (Windows, macOS, an installed cable), a mute of the device silences
-//! everything that goes through it, and [`MicrophoneMute::blocks_sounds`] tells. The mute of the
-//! application mutes the real microphone alone there, so sounds go on.
 
 use super::failure::is_timeout;
 use super::resolve::{own_node, resolve, resolve_among};

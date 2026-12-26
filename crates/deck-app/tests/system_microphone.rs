@@ -311,6 +311,37 @@ fn private_a_muted_user_still_sends_sounds() {
     app.services.shutdown();
 }
 
+/// Whoever quits while muted is muted in the system after that, and whoever is not is not.
+#[test]
+#[ignore = "needs the session of private-pipewire.sh"]
+fn private_the_end_leaves_the_user_as_muted_as_before() {
+    let _devices = Devices::new();
+    let folder = tempfile::tempdir().unwrap();
+    let is_muted = |name: &str| run("pactl", &["get-source-mute", name]) == "Mute: yes";
+    for (starts_muted, ends_muted) in [(false, true), (true, true), (true, false), (false, false)] {
+        assert_eq!(is_muted("test.mic"), starts_muted);
+        let app = start(folder.path());
+        let routing = app.services.routing.clone();
+        eventually("the takeover", || {
+            routing.system_microphone().state == MicrophoneState::Active
+                && routing.microphone_mute().is_muted == starts_muted
+        });
+        let _call = Recorder::start(&folder.path().join("call.raw"));
+        std::thread::sleep(Duration::from_secs(1));
+        if starts_muted != ends_muted {
+            assert_eq!(routing.mute_microphone(None).unwrap(), ends_muted);
+        }
+        let started = Instant::now();
+        app.services.shutdown();
+        let took = started.elapsed();
+        assert!(took < Duration::from_secs(10), "{took:?}");
+        assert_eq!(default_source(), "test.mic");
+        assert_eq!(is_muted("test.mic"), ends_muted, "from {starts_muted}");
+        let left = run("pactl", &["list", "short", "sources"]);
+        assert!(!left.contains("rizzy_deck"), "{left}");
+    }
+}
+
 /// A noise filter that records the default input is the microphone of the mixer. Nobody hears a sound
 /// again and again, and the user hears why the deck is not the microphone of the system.
 #[test]

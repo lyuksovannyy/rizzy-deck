@@ -38,6 +38,9 @@
 //!
 //! Only the user ends a mute. A microphone that is plugged in again, or takes the place of another one,
 //! starts unmuted, and is muted then.
+//!
+//! When the deck's microphone goes, at the end or with a setting, the real one is left as the user wants
+//! it, also where the router has not looked since the last change ([`Inner::carry_last_mute`]).
 
 use super::failure::is_timeout;
 use super::resolve::own_node;
