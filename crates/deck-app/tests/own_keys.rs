@@ -5,9 +5,13 @@ use deck_core::flume;
 use deck_core::keys::{Key, Modifiers, MouseButton};
 use deck_hotkeys::testing::{FakeDesktop, Profile};
 use deck_input::{Backend, Point, Rect, Simulator};
-use deck_macros::{Action, Macro, MacroId, RepeatCount, TriggerMode, WhileRunning};
-use rizzy_deck::services::headless::Headless;
+use deck_macros::{
+    Action, ActionPath, Macro, MacroId, Phase, RepeatCount, TriggerMode, WhileRunning,
+};
+use rizzy_deck::pages::macros::MacrosPage;
+use rizzy_deck::services::headless::{Headless, settle};
 use rizzy_deck::services::{Backends, BindingId, GlobalKeys};
+use rizzy_deck::ui::ShortcutField;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
@@ -430,6 +434,100 @@ fn a_very_late_echo_runs_once_more_and_no_more() {
     stage.wait_for("the run", || stage.count(Key::A) == 1);
     std::thread::sleep(Duration::from_millis(1600));
     assert_eq!(stage.count(Key::A), 1);
+}
+
+/// What the editor says about actions that press the macro's own key, that of another macro, and one
+/// that is nobody's.
+fn said(cx: &mut gpui_kit::TestAppContext, profile: Profile) -> [Vec<String>; 3] {
+    let press = vec![tap(Key::F13), tap(Key::F14), tap(Key::F15)];
+    let mut one = makro("one", "F13", Key::A, press);
+    one.trigger.mode = TriggerMode::Hold { repeat: false };
+    let two = makro("two", "F14", Key::B, Vec::new());
+    let stage = Stage::new(profile, vec![one, two]);
+    stage.app.install(cx);
+    let (page, window) = stage.app.open_page::<MacrosPage>(cx);
+    settle(cx, "the list", |cx| {
+        page.read_with(cx, |page, _| page.macros().len() == 2)
+    });
+    let editor = cx.update_window(window, |_, window, cx| {
+        page.update(cx, |page, cx| {
+            page.open(&MacroId::new("one"), window, cx);
+            page.editor().cloned().unwrap()
+        })
+    });
+    editor.unwrap().read_with(cx, |editor, _| {
+        // The first action is the trace.
+        [1, 2, 3].map(|index| editor.problems(&ActionPath::top(Phase::Press, index)))
+    })
+}
+
+const PASSES: &str = "F14 is your shortcut for “Macro: two”. The app in front gets the key, but \
+                      “Macro: two” does not run. To run it, add Run command.";
+const KEPT: &str = "F14 is your shortcut for “Macro: two”, so the desktop keeps it: the app in front \
+                    does not get it, and “Macro: two” does not run. Choose other keys for one of \
+                    them.";
+
+#[gpui_kit::test]
+fn on_kde_the_editor_says_that_holding_ends(cx: &mut gpui_kit::TestAppContext) {
+    let [own, other, nobody] = said(cx, Profile::Kde);
+    let ends = "On KDE, holding F13 ends when this macro presses F13. Use another key for the \
+                shortcut to hold it longer.";
+    assert_eq!((own, other), (vec![ends.into()], vec![PASSES.into()]));
+    assert!(nobody.is_empty());
+}
+
+#[gpui_kit::test]
+fn on_x11_the_editor_has_nothing_to_say_about_the_own_key(cx: &mut gpui_kit::TestAppContext) {
+    let [own, other, nobody] = said(cx, Profile::X11);
+    assert!(own.is_empty() && nobody.is_empty(), "{own:?}");
+    assert_eq!(other, [PASSES]);
+}
+
+#[gpui_kit::test]
+fn on_gnome_the_editor_says_that_the_desktop_keeps_the_key(cx: &mut gpui_kit::TestAppContext) {
+    let [own, other, nobody] = said(cx, Profile::Gnome);
+    let text = "F13 also starts this macro, so the desktop keeps it: the app in front does not get \
+                it. Choose another shortcut, such as ";
+    assert!(own.len() == 1 && own[0].starts_with(text), "{own:?}");
+    assert_eq!(other, [KEPT]);
+    assert!(nobody.is_empty());
+}
+
+/// Recording a shortcut in a window, which cannot tell the keyboards apart.
+#[gpui_kit::test]
+fn a_field_takes_no_keys_of_a_macro(cx: &mut gpui_kit::TestAppContext) {
+    let stage = Stage::new(Profile::Kde, vec![makro("one", "F13", Key::A, Vec::new())]);
+    stage.app.install(cx);
+    let (_page, _window) = stage.app.open_page::<MacrosPage>(cx);
+    let window = cx.add_window(|window, cx| ShortcutField::new("this", None, window, cx));
+    let field = window.root(cx).unwrap();
+    cx.update_window(window.into(), |_, window, cx| {
+        window.activate_window();
+        field.update(cx, |field, cx| field.start_recording(window, cx));
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let own = stage.app.services.own_input.clone();
+    let sending = own.sending();
+    cx.simulate_keystrokes(window.into(), "ctrl-alt-k");
+    field.read_with(cx, |field, _| {
+        assert!(field.is_recording() && field.value().is_none());
+        let why = field.error().unwrap();
+        assert_eq!(
+            why,
+            "A macro is pressing keys. Stop it to record a shortcut."
+        );
+    });
+    drop(sending);
+    // What it sent a moment ago may still be on its way.
+    cx.simulate_keystrokes(window.into(), "escape");
+    assert!(field.read_with(cx, |field, _| field.is_recording()));
+    std::thread::sleep(Duration::from_millis(300));
+    cx.simulate_keystrokes(window.into(), "ctrl-alt-k");
+    field.read_with(cx, |field, _| {
+        assert_eq!(field.value(), "Ctrl+Alt+K".parse().ok());
+        assert!(!field.is_recording() && field.error().is_none());
+    });
 }
 
 /// Whoever watches keys knows that they are the deck's, also between the press and the release.

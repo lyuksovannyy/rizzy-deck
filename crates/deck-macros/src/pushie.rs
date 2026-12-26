@@ -763,7 +763,7 @@ mod tests {
                     rules(&["all"]),
                 ]
             );
-            assert_eq!(validate(&makro, None), []);
+            assert_eq!(validate(&makro, None, None), []);
         }
     }
 
@@ -780,7 +780,7 @@ mod tests {
             makro.release,
             [Key::ControlLeft, Key::A].map(|key| Action::KeyUp { key })
         );
-        assert_eq!(validate(&makro, None), []);
+        assert_eq!(validate(&makro, None, None), []);
     }
 
     #[test]

@@ -7,8 +7,9 @@ use crate::model::{
     Action, ActionPath, Macro, MacroId, MoveTarget, PathSegment, Phase, RepeatCount,
 };
 use deck_core::command::{CommandId, CommandRegistry};
-use deck_core::keys::{Key, MouseButton};
-use deck_core::shortcut::InvalidGlobalShortcut;
+use deck_core::keys::{Key, Modifiers, MouseButton};
+use deck_core::platform::Platform;
+use deck_core::shortcut::{InvalidGlobalShortcut, Shortcut};
 
 /// How deep repeats and conditions can be nested before validation complains. Much deeper ones can
 /// not be read back from a file.
@@ -113,6 +114,84 @@ pub enum IssueKind {
     /// The link does not say what to open it with.
     #[error("{0:?} is not a complete link; it should start with a scheme such as https://")]
     BadUrl(String),
+    /// The keys that this presses are a shortcut of the user, which never runs by them.
+    #[error("{0}")]
+    OwnShortcut(ShortcutUse),
+}
+
+/// Keys that an action presses and that are a shortcut of this application.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShortcutUse {
+    /// The keys.
+    pub keys: Shortcut,
+    /// What the shortcut does.
+    pub title: String,
+    /// What that leads to.
+    pub effect: OwnKeys,
+}
+
+/// What becomes of the keys of a [`ShortcutUse`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OwnKeys {
+    /// The app in front gets them, and the shortcut does not run.
+    Pass,
+    /// The desktop keeps them, and the shortcut does not run either.
+    Kept,
+    /// They are those that start the macro itself, and the desktop keeps them.
+    TriggerKept,
+    /// They are those that the user holds to keep the macro running, and count as let go then.
+    TriggerEndsHold,
+}
+
+impl std::fmt::Display for ShortcutUse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            keys,
+            title,
+            effect,
+        } = self;
+        let shown = |keys: Shortcut| keys.display_for(Platform::current());
+        let name = shown(*keys);
+        match effect {
+            OwnKeys::Pass => write!(
+                f,
+                "{name} is your shortcut for \u{201c}{title}\u{201d}. The app in front gets the key, \
+                 but \u{201c}{title}\u{201d} does not run. To run it, add Run command."
+            ),
+            OwnKeys::Kept => write!(
+                f,
+                "{name} is your shortcut for \u{201c}{title}\u{201d}, so the desktop keeps it: the \
+                 app in front does not get it, and \u{201c}{title}\u{201d} does not run. Choose other \
+                 keys for one of them."
+            ),
+            OwnKeys::TriggerKept => {
+                write!(
+                    f,
+                    "{name} also starts this macro, so the desktop keeps it: the app in front does \
+                     not get it."
+                )?;
+                let more = [
+                    Modifiers::META,
+                    Modifiers::CTRL,
+                    Modifiers::ALT,
+                    Modifiers::SHIFT,
+                ];
+                match more.iter().find(|one| !keys.modifiers.contains(**one)) {
+                    Some(one) => {
+                        let other = Shortcut::new(keys.modifiers | *one, keys.trigger);
+                        let other = shown(other);
+                        write!(f, " Choose another shortcut, such as {other}.")
+                    }
+                    None => write!(f, " Choose another shortcut."),
+                }
+            }
+            OwnKeys::TriggerEndsHold => write!(
+                f,
+                "On KDE, holding {name} ends when this macro presses {name}. Use another key for the \
+                 shortcut to hold it longer."
+            ),
+        }
+    }
 }
 
 impl IssueKind {
@@ -140,17 +219,27 @@ impl IssueKind {
             | Self::Unreachable
             | Self::EmptyRepeat
             | Self::NoClicks
-            | Self::OutsideDisplay => Severity::Warning,
+            | Self::OutsideDisplay
+            | Self::OwnShortcut(_) => Severity::Warning,
         }
     }
 }
 
-/// Finds mistakes in a macro. With a registry, also commands that do not exist.
+/// Says which shortcuts of the application some keys belong to, and what becomes of them.
+pub type ShortcutsOn<'a> = &'a dyn Fn(Shortcut) -> Vec<ShortcutUse>;
+
+/// Finds mistakes in a macro. With a registry, also commands that do not exist; with `shortcuts`, also
+/// keys that are a shortcut of the application.
 ///
 /// The issues of the macro as a whole come first, then those of its actions in order.
-pub fn validate(makro: &Macro, commands: Option<&CommandRegistry>) -> Vec<Issue> {
+pub fn validate(
+    makro: &Macro,
+    commands: Option<&CommandRegistry>,
+    shortcuts: Option<ShortcutsOn<'_>>,
+) -> Vec<Issue> {
     let mut validator = Validator {
         commands,
+        shortcuts,
         issues: Vec::new(),
         path: ActionPath::root(Phase::Press),
     };
@@ -171,6 +260,7 @@ type Down = Vec<(Input, ActionPath)>;
 
 struct Validator<'a> {
     commands: Option<&'a CommandRegistry>,
+    shortcuts: Option<ShortcutsOn<'a>>,
     issues: Vec<Issue>,
     path: ActionPath,
 }
@@ -252,7 +342,12 @@ impl Validator<'_> {
 
     fn check_action(&mut self, action: &Action, down: &mut Down) {
         match action {
-            Action::KeyDown { key } => self.press(Input::Key(*key), down),
+            Action::KeyDown { key } => {
+                self.check_shortcut(Modifiers::NONE, *key, down);
+                self.press(Input::Key(*key), down);
+            }
+            Action::KeyTap { key, modifiers, .. } => self.check_shortcut(*modifiers, *key, down),
+            Action::Paste => self.check_shortcut(paste_modifier(), Key::V, down),
             Action::MouseDown { button } => self.press(Input::Button(*button), down),
             Action::KeyUp { key } => {
                 if !release(Input::Key(*key), down) {
@@ -340,6 +435,21 @@ impl Validator<'_> {
         }
     }
 
+    /// Points out keys that are a shortcut, with those that earlier actions hold.
+    fn check_shortcut(&mut self, modifiers: Modifiers, key: Key, down: &Down) {
+        let Some(shortcuts) = self.shortcuts else {
+            return;
+        };
+        let held = down.iter().filter_map(|(input, _)| match input {
+            Input::Key(held) if *held != key => held.as_modifier(),
+            _ => None,
+        });
+        let modifiers = held.fold(modifiers, Modifiers::union);
+        for found in shortcuts(Shortcut::new(modifiers, key)) {
+            self.report(IssueKind::OwnShortcut(found));
+        }
+    }
+
     fn press(&self, input: Input, down: &mut Down) {
         if !down.iter().any(|(held, _)| *held == input) {
             down.push((input, self.path.clone()));
@@ -364,6 +474,14 @@ impl Validator<'_> {
         if branch.is_some() {
             self.path.segments.pop();
         }
+    }
+}
+
+/// What [`Action::Paste`] holds.
+pub(crate) fn paste_modifier() -> Modifiers {
+    match Platform::current() {
+        Platform::MacOs => Modifiers::META,
+        Platform::Linux | Platform::Windows => Modifiers::CTRL,
     }
 }
 
@@ -429,7 +547,7 @@ mod tests {
     }
 
     fn found(makro: &Macro) -> Vec<(Option<String>, IssueKind)> {
-        validate(makro, None)
+        validate(makro, None, None)
             .into_iter()
             .map(|issue| (issue.path.map(|path| path.to_string()), issue.kind))
             .collect()
@@ -557,8 +675,8 @@ mod tests {
         makro.press = ["soundboard.stop", "soundboard.stopp"]
             .map(|id| Action::InvokeCommand(Invocation::new(id)))
             .to_vec();
-        assert_eq!(validate(&makro, None), []);
-        let issues = validate(&makro, Some(&registry));
+        assert_eq!(validate(&makro, None, None), []);
+        let issues = validate(&makro, Some(&registry), None);
         assert_eq!(issues.len(), 1);
         assert_eq!(
             issues[0].kind.to_string(),
@@ -566,6 +684,82 @@ mod tests {
         );
         assert_eq!(issues[0].severity(), Severity::Error);
         assert_eq!(issues[0].path, Some(ActionPath::top(Phase::Press, 1)));
+    }
+
+    #[test]
+    fn keys_of_our_own_shortcuts_are_pointed_out() {
+        let tap = |key, modifiers| Action::KeyTap {
+            key,
+            modifiers,
+            hold_ms: None,
+        };
+        let shift = Key::ShiftLeft;
+        let press = vec![
+            tap(Key::F9, Modifiers::NONE),
+            Action::KeyDown { key: shift },
+            tap(Key::F9, Modifiers::NONE),
+            Action::KeyDown { key: Key::F9 },
+            Action::KeyUp { key: Key::F9 },
+            Action::KeyUp { key: shift },
+            tap(Key::F9, Modifiers::SHIFT),
+            Action::Paste,
+        ];
+        let asked = std::cell::RefCell::new(Vec::new());
+        let on = |keys: Shortcut| {
+            asked.borrow_mut().push(keys.to_string());
+            let is_ours = keys == "Shift+F9".parse().unwrap();
+            let found = is_ours.then(|| ShortcutUse {
+                keys,
+                title: "Mute".into(),
+                effect: OwnKeys::Pass,
+            });
+            found.into_iter().collect()
+        };
+        let makro = hold(press, vec![]);
+        let issues = validate(&makro, None, Some(&on));
+        let places: Vec<_> = issues.iter().map(|it| it.path.clone().unwrap()).collect();
+        let place = |index| ActionPath::top(Phase::Press, index);
+        assert_eq!(places, [place(2), place(3), place(6)]);
+        assert!(issues.iter().all(|it| it.severity() == Severity::Warning));
+        let asked = asked.into_inner();
+        assert_eq!(asked[..3], ["F9", "ShiftLeft", "Shift+F9"]);
+        assert_eq!(asked.last().unwrap().split('+').next_back(), Some("V"));
+    }
+
+    #[test]
+    fn says_what_becomes_of_the_keys() {
+        let text = |keys: &str, effect| {
+            let keys = keys.parse().unwrap();
+            let title = "Mute".into();
+            IssueKind::OwnShortcut(ShortcutUse {
+                keys,
+                title,
+                effect,
+            })
+            .to_string()
+        };
+        assert_eq!(
+            text("F9", OwnKeys::Pass),
+            "F9 is your shortcut for “Mute”. The app in front gets the key, but “Mute” does not run. \
+             To run it, add Run command."
+        );
+        assert_eq!(
+            text("F9", OwnKeys::Kept),
+            "F9 is your shortcut for “Mute”, so the desktop keeps it: the app in front does not get \
+             it, and “Mute” does not run. Choose other keys for one of them."
+        );
+        let kept = text("F13", OwnKeys::TriggerKept);
+        let start = "F13 also starts this macro, so the desktop keeps it: the app in front does not \
+                     get it. Choose another shortcut, such as ";
+        assert!(kept.starts_with(start), "{kept}");
+        if cfg!(target_os = "linux") {
+            assert!(kept.ends_with("such as Meta+F13."), "{kept}");
+        }
+        assert_eq!(
+            text("F13", OwnKeys::TriggerEndsHold),
+            "On KDE, holding F13 ends when this macro presses F13. Use another key for the shortcut \
+             to hold it longer."
+        );
     }
 
     #[test]

@@ -103,6 +103,8 @@ pub fn issue_text(kind: &IssueKind) -> String {
                 .into()
         }
         IssueKind::UnknownCommand(_) => "This command no longer exists. Choose another one.".into(),
+        // Sentences already, which begin with the name of a key.
+        IssueKind::OwnShortcut(found) => found.to_string(),
         kind => crate::services::sentence(&kind.to_string()),
     }
 }

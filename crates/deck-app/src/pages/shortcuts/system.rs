@@ -143,6 +143,9 @@ fn summary(status: &HotkeyStatus) -> String {
         .to_owned()
 }
 
+/// Said where the keys of the shortcuts come from.
+const MACROS: &str = "Keys that a macro presses do not run these shortcuts.";
+
 fn part(backend: &BackendStatus, is_waiting: bool) -> Part {
     let (title, text, remedy) = match backend.backend {
         BackendKind::Portal => (
@@ -193,7 +196,8 @@ fn part(backend: &BackendStatus, is_waiting: bool) -> Part {
             _ => State::On,
         },
         text: match backend.backend {
-            _ if backend.available => text.into(),
+            BackendKind::WindowsHook | BackendKind::MacEventTap if backend.available => text.into(),
+            _ if backend.available => format!("{text} {MACROS}"),
             // What the desktop does with shortcuts is not true of one that cannot take any.
             BackendKind::Portal => backend.message.clone(),
             _ => format!("{text} {}", backend.message),
@@ -278,6 +282,8 @@ mod tests {
         ] {
             let found = explain(&status(&[(kind, true)]));
             assert!(!found.summary.is_empty(), "{kind}");
+            let is_for_keys = !matches!(kind, BackendKind::WindowsHook | BackendKind::MacEventTap);
+            assert_eq!(found.parts[0].text.ends_with(MACROS), is_for_keys);
         }
         let mac = explain(&status(&[
             (BackendKind::MacHotkey, true),

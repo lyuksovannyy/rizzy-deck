@@ -10,16 +10,18 @@ use super::picker::{Choice, Picker, PickerEvent, picker_button};
 use super::record::{RecordEvent, RecordPanel};
 use super::{Redo, TestRun, Undo};
 use crate::builtin_keys::{self, Where};
-use crate::services::{BindingHealth, BindingId, Services, Trial, sentence};
+use crate::services::{BindingHealth, BindingId, Services, Shortcuts, Trial, sentence};
 use crate::theme::{ActiveTokens as _, radius, text, u};
 use crate::ui::{
     ActionTooltip as _, DISABLED, Keycaps, ROW_INSET, SectionHeader, Segmented, ShortcutField,
     ShortcutFieldEvent, SteadyTooltip as _, Switch, icon,
 };
+use deck_core::injected::KeyEffect;
+use deck_core::shortcut::Shortcut;
 use deck_hotkeys::BindingState;
 use deck_macros::{
-    Action, ActionKind, ActionPath, Issue, IssueKind, Macro, MacroEvent, MacroId, Outcome,
-    PathSegment, Phase, RepeatCount, Severity, TriggerMode, WhileRunning, validate,
+    Action, ActionKind, ActionPath, Issue, IssueKind, Macro, MacroEvent, MacroId, Outcome, OwnKeys,
+    PathSegment, Phase, RepeatCount, Severity, ShortcutUse, TriggerMode, WhileRunning, validate,
 };
 use gpui_kit::base::{ElementExt as _, TestSupportExt as _};
 use gpui_kit::component::Sizable as _;
@@ -257,6 +259,13 @@ impl MacroEditor {
         &self.draft
     }
 
+    /// What is wrong with an action, or worth knowing about it, as it is shown.
+    pub fn problems(&self, path: &ActionPath) -> Vec<String> {
+        let issues = self.issues.iter();
+        let ours = issues.filter(|issue| issue.path.as_ref() == Some(path));
+        ours.map(|issue| look::issue_text(&issue.kind)).collect()
+    }
+
     /// The action that is selected.
     pub fn selected(&self) -> Option<&ActionPath> {
         self.selected.as_ref()
@@ -354,8 +363,10 @@ impl MacroEditor {
 
     /// Validates the macro again, such as after the commands have changed.
     pub fn check(&mut self, cx: &mut Context<Self>) {
-        let commands = &Services::global(cx).commands;
-        self.issues = validate(&edit::without_disabled(&self.draft), Some(commands));
+        let services = Services::global(cx);
+        let on = |keys| shortcuts_on(keys, &self.draft, &services.shortcuts);
+        let draft = edit::without_disabled(&self.draft);
+        self.issues = validate(&draft, Some(&services.commands), Some(&on));
         // The empty list says it already.
         self.issues
             .retain(|issue| issue.kind != IssueKind::NoActions);
@@ -364,6 +375,8 @@ impl MacroEditor {
 
     /// Looks up again how the system took the shortcut.
     pub fn follow_health(&mut self, cx: &mut Context<Self>) {
+        // Its actions may press the keys of any shortcut.
+        self.check(cx);
         let own = binding_of(&self.draft.id);
         let bindings = Services::global(cx).shortcuts.list();
         let health = bindings
@@ -1401,19 +1414,26 @@ impl MacroEditor {
         let trace = self.trace();
         let is_step = trace.is_some_and(|trace| trace.step.as_ref() == Some(path));
         let is_done = trace.is_some_and(|trace| trace.done.contains(path));
-        let mut problems: Vec<(SharedString, bool)> = self
+        let mut problems: Vec<(SharedString, Hsla)> = self
             .issues
             .iter()
             .filter(|issue| issue.path.as_ref() == Some(path))
             .map(|issue| {
                 let text = look::issue_text(&issue.kind);
-                (text.into(), issue.severity() == Severity::Error)
+                let color = match (&issue.kind, issue.severity()) {
+                    (_, Severity::Error) => tokens.danger,
+                    (IssueKind::OwnShortcut(found), _) if found.effect != OwnKeys::Pass => {
+                        tokens.warning
+                    }
+                    (_, Severity::Warning) => tokens.text_secondary,
+                };
+                (text.into(), color)
             })
             .collect();
         if let Some(trace) = trace {
             let failed = trace.errors.iter();
             let failed = failed.filter(|(place, _)| place.as_ref() == Some(path));
-            problems.extend(failed.map(|(_, error)| (sentence(error).into(), true)));
+            problems.extend(failed.map(|(_, error)| (sentence(error).into(), tokens.danger)));
         }
 
         let (rest, hovered, pressed) = if is_step || (is_selected && focused) {
@@ -1510,12 +1530,7 @@ impl MacroEditor {
             .rounded(px(radius::CONTROL))
             .when(is_open, |this| this.bg(tokens.raised))
             .child(row)
-            .children(problems.into_iter().map(|(text, is_error)| {
-                let color = if is_error {
-                    tokens.danger
-                } else {
-                    tokens.text_secondary
-                };
+            .children(problems.into_iter().map(|(text, color)| {
                 div()
                     .id(SharedString::from(format!("{id}-problem")))
                     .role(Role::Alert)
@@ -2049,6 +2064,53 @@ fn render_keys(window: &Window, cx: &App) -> impl IntoElement + use<> {
                 .flex_none()
                 .children(lines(Where::MacroList)),
         )
+}
+
+/// The shortcuts of ours that `keys` belong to when this macro presses them, and what becomes of the
+/// keys.
+fn shortcuts_on(keys: Shortcut, draft: &Macro, shortcuts: &Shortcuts) -> Vec<ShortcutUse> {
+    let Some(effect) = shortcuts.own_keys() else {
+        return Vec::new();
+    };
+    let is_kept = effect == KeyEffect::Kept;
+    let own = binding_of(&draft.id);
+    let others = shortcuts.titles_in_force_on(keys).into_iter();
+    let mut found: Vec<_> = others
+        .filter(|(id, _)| *id != own)
+        .map(|(_, title)| ShortcutUse {
+            keys,
+            title,
+            effect: if is_kept {
+                OwnKeys::Kept
+            } else {
+                OwnKeys::Pass
+            },
+        })
+        .collect();
+    // The desktop may have given it other keys. Those of a change are not known to it yet.
+    let trigger = draft.trigger.shortcut.filter(|_| draft.enabled);
+    let trigger = trigger.map(|asked| shortcuts.keys_in_force(&own).unwrap_or(asked));
+    if let Some(trigger) = trigger {
+        let is_held = matches!(draft.trigger.mode, TriggerMode::Hold { .. });
+        // KDE ends every shortcut with this key, whatever its modifiers are.
+        let ends_hold = effect == KeyEffect::EndsHold && is_held && trigger.trigger == keys.trigger;
+        let effect = match () {
+            () if is_kept && trigger == keys => Some(OwnKeys::TriggerKept),
+            () if ends_hold => Some(OwnKeys::TriggerEndsHold),
+            () => None,
+        };
+        found.extend(effect.map(|effect| ShortcutUse {
+            keys: match effect {
+                OwnKeys::TriggerEndsHold => {
+                    Shortcut::new(deck_core::keys::Modifiers::NONE, keys.trigger)
+                }
+                _ => keys,
+            },
+            title: draft.name.clone(),
+            effect,
+        }));
+    }
+    found
 }
 
 fn binding_of(id: &MacroId) -> BindingId {
