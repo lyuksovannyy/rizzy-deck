@@ -3,7 +3,7 @@
 use super::look;
 use super::look::Words as _;
 use crate::bridge;
-use crate::services::{CaptureError, Input, Services, raw_input, sentence};
+use crate::services::{CaptureError, Input, ServiceError, Services, raw_input, sentence};
 use crate::theme::{ActiveTokens as _, text, u};
 use crate::ui::{ROW_INSET, Switch, icon};
 use deck_core::flume::{self, Receiver, Selector, Sender};
@@ -104,7 +104,7 @@ impl RecordPanel {
         let events = match services.shortcuts.raw_events() {
             Ok(events) => events,
             Err(error) => {
-                let is_final = is_unsupported(&error);
+                let is_final = is_final(&error);
                 let mut problem = sentence(&error.to_string());
                 if is_final {
                     problem.push_str(" Add the actions one by one instead.");
@@ -293,9 +293,13 @@ impl RecordPanel {
     }
 }
 
-/// Whether this system has no way to watch the keyboard, so that trying again is of no use.
-fn is_unsupported(error: &CaptureError) -> bool {
-    matches!(error, CaptureError::Hotkey(HotkeyError::Unsupported(_)))
+/// Whether trying again is of no use: this system has no way to watch the keyboard, or the shortcuts
+/// do not work in this run.
+fn is_final(error: &CaptureError) -> bool {
+    match error {
+        CaptureError::Hotkey(error) => matches!(error, HotkeyError::Unsupported(_)),
+        CaptureError::Service(error) => !matches!(error, ServiceError::Starting(_)),
+    }
 }
 
 fn is_wait(action: &Action) -> bool {
@@ -607,6 +611,18 @@ mod tests {
     use deck_core::keys::MouseButton as Pressed;
     // GPUI has a `test` of its own.
     use core::prelude::v1::test;
+
+    #[test]
+    fn trying_again_is_only_offered_when_it_can_help() {
+        use crate::services::ServiceId::Shortcuts;
+        let missing = ServiceError::unavailable(Shortcuts, "a folder of its own");
+        for error in [missing, ServiceError::Off(Shortcuts)] {
+            assert!(is_final(&error.into()));
+        }
+        assert!(!is_final(&ServiceError::Starting(Shortcuts).into()));
+        // A permission can be given at any time.
+        assert!(!is_final(&HotkeyError::System("not yet".into()).into()));
+    }
 
     #[test]
     fn the_click_that_stops_is_not_recorded() {

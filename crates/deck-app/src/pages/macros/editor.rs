@@ -1299,7 +1299,7 @@ impl MacroEditor {
             }));
         rows.push(row(
             "Pass the keys on",
-            self.pass_through_note(),
+            self.pass_through_note(cx),
             control,
             cx,
         ));
@@ -1349,19 +1349,20 @@ impl MacroEditor {
         Some((text.into(), is_problem))
     }
 
-    fn pass_through_note(&self) -> Option<(SharedString, bool)> {
-        let note = "The focused app gets them, too.";
-        match &self.health {
-            Some(BindingHealth::System(status))
-                if self.draft.trigger.pass_through
-                    && status.state == BindingState::Active
-                    && status.consumed =>
-            {
-                let note = "The desktop keeps these keys, so the app does not get them.";
-                Some((note.into(), true))
+    fn pass_through_note(&self, cx: &App) -> Option<(SharedString, bool)> {
+        let is_on = self.draft.trigger.pass_through;
+        let is_kept = match &self.health {
+            Some(BindingHealth::System(status)) => {
+                is_on && status.state == BindingState::Active && status.consumed
             }
-            _ => Some((note.into(), false)),
+            _ => false,
+        };
+        // On Wayland this is so before the shortcut is in use, too.
+        if is_kept || Services::global(cx).shortcuts.always_keeps_keys() {
+            let note = "The desktop keeps these keys, so the app does not get them.";
+            return Some((note.into(), is_on));
         }
+        Some(("The focused app gets them, too.".into(), false))
     }
 
     fn render_action(
@@ -1819,16 +1820,23 @@ impl Render for MacroEditor {
         }
         let is_empty = self.paths().is_empty();
         if self.draft.press.is_empty() && self.recording.is_none() {
+            let hint = if Services::global(cx).shortcuts.can_capture() {
+                "No actions yet. Add them one by one, or record your keyboard and mouse."
+            } else {
+                "No actions yet. Add them one by one."
+            };
             lines.push(
                 div()
+                    .id("no-actions")
+                    .role(Role::Label)
+                    .aria_label(hint)
+                    .test_support()
                     .flex_none()
                     .px(u(ROW_INSET))
                     .py(u(4.0))
                     .line_height(u(20.0))
                     .text_color(tokens.text_secondary)
-                    .child(
-                        "No actions yet. Add them one by one, or record your keyboard and mouse.",
-                    )
+                    .child(hint)
                     .into_any_element(),
             );
         }

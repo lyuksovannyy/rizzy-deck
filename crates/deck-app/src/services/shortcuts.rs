@@ -818,6 +818,16 @@ impl Shortcuts {
         }
     }
 
+    /// Whether the app in front never gets the keys of a shortcut, whatever
+    /// [`ShortcutOwner::set_pass_through`] says: only the desktop has them here. May look at the
+    /// system, like [`Self::system_status`].
+    pub fn always_keeps_keys(&self) -> bool {
+        self.system_status().is_ok_and(|status| {
+            let mut backends = status.backends.iter().peekable();
+            backends.peek().is_some() && backends.all(|it| it.backend == BackendKind::Portal)
+        })
+    }
+
     /// Whether shortcuts can be recorded anywhere, not only in our own window. Cheap.
     pub fn can_capture(&self) -> bool {
         self.0.slot.get().is_ok() && lock(&self.0.capture_problem).is_none()

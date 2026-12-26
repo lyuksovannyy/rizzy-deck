@@ -3,6 +3,7 @@
 use deck_core::command::{Command, Invocation};
 use deck_core::keys::{Key, Modifiers, MouseButton};
 use deck_core::shortcut::{Shortcut, Trigger};
+use deck_hotkeys::{BackendKind, BackendStatus};
 use deck_input::{
     Backend, FocusedWindow, Point, Recorder, Rect, SimulatedEvent, Simulator, WindowEvents,
     WindowWatcher,
@@ -478,6 +479,7 @@ fn without_the_keyboard_of_the_system_nothing_pretends_to_record(cx: &mut TestAp
     stage.click(cx, "record-actions");
     assert!(!stage.shows(cx, "recording"));
     stage.act(cx, |window, _| {
+        assert!(window.try_find("no-actions").is_none(), "it has one");
         let problem = window.find("record-problem");
         let text = problem.label().unwrap_or_default();
         assert!(
@@ -486,6 +488,48 @@ fn without_the_keyboard_of_the_system_nothing_pretends_to_record(cx: &mut TestAp
         );
         assert!(window.try_find("record-again").is_none(), "it cannot help");
     });
+}
+
+#[gpui_kit::test]
+fn a_new_macro_on_wayland_promises_nothing_the_desktop_does_not_do(cx: &mut TestAppContext) {
+    let stage = Stage::new(cx, Vec::new());
+    let label = |cx: &mut TestAppContext, id: &'static str| {
+        let mut label = String::new();
+        stage.act(cx, |window, _| {
+            label = window.find(id).label().unwrap_or_default().to_string();
+        });
+        label
+    };
+    stage.click(cx, "new-macro");
+    assert!(label(cx, "no-actions").contains("or record"));
+    assert_eq!(
+        label(cx, "Pass the keys on-note"),
+        "The focused app gets them, too."
+    );
+
+    stage.app.keys.hide_keyboard();
+    stage.app.keys.report(|status| {
+        status.backends = vec![BackendStatus {
+            backend: BackendKind::Portal,
+            available: true,
+            message: String::new(),
+        }];
+    });
+    settle(cx, "the news", |_| {
+        !stage.app.services.shortcuts.can_capture()
+    });
+    // Neither with the switch off nor on, and without a shortcut.
+    for _ in 0..2 {
+        stage.click(cx, "pass-through");
+        assert_eq!(
+            label(cx, "Pass the keys on-note"),
+            "The desktop keeps these keys, so the app does not get them."
+        );
+    }
+    assert_eq!(
+        label(cx, "no-actions"),
+        "No actions yet. Add them one by one."
+    );
 }
 
 #[gpui_kit::test]
