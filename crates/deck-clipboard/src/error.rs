@@ -20,6 +20,9 @@ pub enum ClipboardError {
     /// The display server or the owner of the clipboard failed to answer.
     #[error("the clipboard failed: {0}")]
     Service(String),
+    /// The desktop did not put on the clipboard what it was given.
+    #[error("the desktop did not take it, so the clipboard has something else")]
+    NotTaken,
     /// The clipboard is empty.
     #[error("the clipboard is empty")]
     Empty,

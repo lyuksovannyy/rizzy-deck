@@ -2,7 +2,7 @@
 //! other, except that nobody else has access to it.
 
 use super::{Backend, Current, Offer, PutId, Received, Selection, Sink, Unread};
-use crate::content::Content;
+use crate::content::{Content, KDE_SECRET};
 use crate::error::{ClipboardError, Result};
 use crate::ignore::SourceApp;
 use parking_lot::{Condvar, Mutex};
@@ -132,7 +132,8 @@ impl Fake {
         self.shared.state.lock().asked.clone()
     }
 
-    /// Lets the next attempts to put something there fail, or work again.
+    /// Lets the next attempts to put something there fail, as when a compositor drops them, or work
+    /// again.
     pub fn refuse(&self, refuses: bool) {
         self.shared.state.lock().refuses = refuses;
     }
@@ -174,9 +175,10 @@ impl Backend for Fake {
     fn set(&self, content: &Content, passing: bool) -> Result<PutId> {
         let mut state = self.shared.state.lock();
         if state.refuses {
-            return Err(ClipboardError::Service("the test refuses".to_owned()));
+            return Err(ClipboardError::NotTaken);
         }
-        let content = content.clone();
+        let passing = passing || content.get(KDE_SECRET).is_some();
+        let content = content.clone().without_notes();
         state.puts.push(Put {
             content: content.clone(),
             passing,
@@ -192,7 +194,9 @@ impl Backend for Fake {
     }
 
     fn current(&self) -> Result<Current> {
-        Ok(self.shared.state.lock().current.clone())
+        let mut current = self.shared.state.lock().current.clone();
+        current.content = current.content.without_notes();
+        Ok(current)
     }
 
     fn has(&self, put: PutId) -> bool {

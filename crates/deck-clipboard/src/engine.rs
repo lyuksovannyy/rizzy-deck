@@ -10,6 +10,7 @@ use crate::history::{
 };
 use crate::ignore::{Focus, is_ignored, password_managers};
 use crate::kind::{Kind, parse_color};
+use crate::role::Role;
 use crate::search::start_of;
 use crate::store::Store;
 use deck_core::bus::Bus;
@@ -912,7 +913,8 @@ impl Shared {
     }
 
     /// Makes an entry of content. `None` if there is nothing in it that anybody would paste.
-    fn entry_of(&self, mut content: Content, app: Option<String>) -> Result<Option<Entry>> {
+    fn entry_of(&self, content: Content, app: Option<String>) -> Result<Option<Entry>> {
+        let mut content = content.without_notes();
         if content.get(TEXT).is_none()
             && content.image().is_none()
             && content.get(URIS).is_none()
@@ -1039,8 +1041,14 @@ struct Recorder {
 
 impl Recorder {
     fn wants(shared: &Shared, offer: &Offer) -> Result<Vec<Want>, Skipped> {
-        if offer.sensitive || offer.types.iter().any(|mime| mime == content::KDE_SECRET) {
+        let has = |role| offer.types.iter().any(|mime| Role::of(mime) == role);
+        if offer.sensitive || has(Role::Secret) {
             return Err(Skipped::Sensitive);
+        }
+        // Nobody copied anything. What the user did copy was reported when it happened, and kept or
+        // not: something that was removed, or came from an ignored application, stays away.
+        if has(Role::Reoffer) {
+            return Ok(Vec::new());
         }
         shared.end_pause();
         let (keep, ignored) = {

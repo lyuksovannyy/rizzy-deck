@@ -3,6 +3,7 @@
 //! Formats are named by MIME type on every OS, and text formats have one
 //! canonical name, however the application spelled it. The backends translate.
 
+use crate::role::Role;
 use percent_encoding::{AsciiSet, CONTROLS, percent_decode_str};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -23,6 +24,9 @@ pub const KDE_SECRET: &str = "x-kde-passwordManagerHint";
 
 /// Files the way GNOME's file manager wants them: "copy" or "cut", then the URIs.
 const GNOME_FILES: &str = "x-special/gnome-copied-files";
+
+/// Whether KDE's file manager cut the files ("1") or copied them.
+const KDE_CUT: &str = "application/x-kde-cutselection";
 
 /// How applications spell [`TEXT`], the best first.
 const TEXT_NAMES: [&str; 7] = [
@@ -157,10 +161,17 @@ impl Content {
         self.formats.iter().map(|format| format.data.len()).sum()
     }
 
+    /// Without the formats that are not content, such as notes to clipboard managers; see [`Role`].
+    pub fn without_notes(mut self) -> Self {
+        (self.formats).retain(|format| Role::of(&format.mime) == Role::Content);
+        self
+    }
+
     /// The formats to give to applications on Linux, under every name that they ask for. A name that
-    /// is there already keeps its data.
+    /// is there already keeps its data. Notes about the offer that this was read from are left out.
     pub fn offered(&self) -> Content {
-        let mut offered = self.clone();
+        let mut offered = self.clone().without_notes();
+        let is_cut = self.get(KDE_CUT).is_some_and(|data| **data == *b"1");
         let mut add = |name: &str, data: Arc<[u8]>| {
             if offered.get(name).is_none() {
                 offered.set(name, data);
@@ -173,7 +184,11 @@ impl Content {
                 URIS => {
                     let uris = decode_text(data);
                     let lines: Vec<&str> = uri_lines(&uris).collect();
-                    let gnome = format!("copy\n{}", lines.join("\n"));
+                    let gnome = format!(
+                        "{}\n{}",
+                        if is_cut { "cut" } else { "copy" },
+                        lines.join("\n")
+                    );
                     add(GNOME_FILES, gnome.into_bytes().into());
                 }
                 _ => {}
@@ -323,15 +338,6 @@ pub fn uris_of<P: AsRef<Path>>(files: &[P]) -> String {
         list.push_str("\r\n");
     }
     list
-}
-
-/// Formats that are about the transfer and not content.
-#[cfg(target_os = "linux")]
-pub(crate) fn is_transfer(name: &str) -> bool {
-    matches!(
-        name,
-        "TARGETS" | "MULTIPLE" | "TIMESTAMP" | "SAVE_TARGETS" | "DELETE" | "INSERT_SELECTION"
-    )
 }
 
 /// Whether nothing is lost without the format `missing`, because `content` has the same thing in
@@ -571,6 +577,28 @@ mod tests {
         let files = Content::new().with(URIS, *b"file:///a%20b\r\nfile:///c\r\n");
         let gnome = files.offered().get(GNOME_FILES).unwrap().to_vec();
         assert_eq!(gnome, b"copy\nfile:///a%20b\nfile:///c");
+    }
+
+    #[test]
+    fn notes_about_an_offer_are_not_offered_again() {
+        let content = Content::text("hi")
+            .with("application/x-kde-onlyReplaceEmpty", *b"1")
+            .with("application/x-kde-syncselection", *b"1")
+            .with(KDE_SECRET, *b"secret")
+            .with("SAVE_TARGETS", *b"");
+        assert_eq!(content.offered(), Content::text("hi").offered());
+        assert_eq!(content.without_notes(), Content::text("hi"));
+    }
+
+    #[test]
+    fn files_that_were_cut_are_still_cut() {
+        let files = Content::new().with(URIS, *b"file:///a\r\n");
+        for (mark, verb) in [("1", "cut"), ("0", "copy")] {
+            let offered = files.clone().with(KDE_CUT, mark.as_bytes()).offered();
+            assert_eq!(offered.get(KDE_CUT).unwrap()[..], *mark.as_bytes());
+            let gnome = offered.get(GNOME_FILES).unwrap().to_vec();
+            assert_eq!(gnome, format!("{verb}\nfile:///a").into_bytes());
+        }
     }
 
     #[test]
