@@ -102,7 +102,9 @@ fn main() -> Result<()> {
         window.press("shift-down", cx);
     };
     studio.page("clipboard-bulk", WINDOW, View::History, mark)?;
-    studio.page("clipboard-settings", WINDOW, View::Settings, |_, _, _| {})?;
+    // All of it, without scrolling.
+    let tall = size(px(1080.0), px(1560.0));
+    studio.page("clipboard-settings", tall, View::Settings, |_, _, _| {})?;
     studio.page("clipboard-narrow", SMALLEST, View::History, |_, _, _| {})?;
 
     studio.wear(Theme::Dark, Accent::Green, 2.0)?;
