@@ -3,6 +3,7 @@
 use super::level::{Fader, Scale, THICKNESS, decibels, parse_level};
 use super::meter::MeterView;
 use super::widgets::{IconToggle, Typing, ask_name, note, report, value_button};
+use crate::builtin_keys;
 use crate::services::{ChainTarget, ServiceError, Services};
 use crate::theme::{self, ActiveTokens as _, radius, text, u};
 use crate::ui::{confirm, icon};
@@ -441,16 +442,16 @@ impl Strip {
             return;
         }
         match (stroke.key.as_str(), modifiers.alt, modifiers.shift) {
+            _ if builtin_keys::RENAME_CHANNEL.pressed(stroke) => self.rename(window, cx),
+            _ if builtin_keys::MOVE_CHANNEL_LEFT.pressed(stroke) => self.move_by(-1, cx),
+            _ if builtin_keys::MOVE_CHANNEL_RIGHT.pressed(stroke) => self.move_by(1, cx),
             ("m", false, false) => self.toggle_mute(MixId::Monitor, cx),
             ("m", false, true) => self.toggle_mute(MixId::Stream, cx),
             ("s", false, false) => self.toggle_solo(cx),
             ("l", false, false) => self.toggle_link(cx),
             ("v", false, false) => self.toggle_mute(MixId::Microphone, cx),
             ("e", false, false) => cx.emit(StripEvent::OpenEffects),
-            ("f2", false, false) => self.rename(window, cx),
             ("delete", false, false) => self.remove(window, cx),
-            ("left", true, false) => self.move_by(-1, cx),
-            ("right", true, false) => self.move_by(1, cx),
             ("up", true, false) if self.narrow => self.move_by(-1, cx),
             ("down", true, false) if self.narrow => self.move_by(1, cx),
             ("left", false, false) if !self.narrow => cx.emit(StripEvent::FocusStep(-1)),
