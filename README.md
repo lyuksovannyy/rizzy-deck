@@ -108,7 +108,8 @@ it on those systems yet.** [Status](#status) has the details.
    through. Windows and macOS have no such device: there the mute of Rizzy Deck mutes your real microphone, and
    a mute of the virtual one silences sounds as well, which the Soundboard page says. "Sounds and routes stay on
    when the microphone is muted" in the settings goes back to silence for all. The mute button of a call, in
-   Discord for example, works on what the call has received already, so it silences sounds, too.
+   Discord for example, works on what the call has received already, so it silences sounds, too. You stay muted
+   when a microphone is plugged in again or another one takes its place.
 
 The Windows code is written for Windows 10 2004 or later, the macOS code for macOS 14.2 or later.
 [docs/windows.md](docs/windows.md) and [docs/macos.md](docs/macos.md) say what each feature needs there and what

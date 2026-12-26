@@ -35,7 +35,7 @@ pub(super) enum Way {
     DefaultOutput,
     /// Lets the other channels be heard again.
     EndSolo,
-    /// Unmutes the microphone of the system.
+    /// Unmutes the virtual microphone, and the user with it.
     UnmuteSystem,
     /// Sets a volume of the soundboard to 100 percent.
     Full(Volume),
@@ -81,7 +81,7 @@ impl Way {
                 // It waits for the audio system.
                 let services = services.clone();
                 cx.background_spawn(async move {
-                    if let Err(error) = services.routing.mute_microphone(Some(false)) {
+                    if let Err(error) = services.routing.unmute_sounds() {
                         (services.notify).error("The microphone was not unmuted", error);
                     }
                 })
@@ -111,12 +111,16 @@ impl Way {
                 let Some(id) = audio.soundboard_channel(target) else {
                     return Ok(());
                 };
-                let send = mixer.channel(id).map(|channel| channel.send(mix));
-                if send.is_some_and(|send| is_silent(send.gain_db)) {
-                    mixer.set_fader(id, mix, 0.0)?;
+                if let Some(channel) = mixer.channel(id)
+                    && is_silent(channel.send(mix).gain_db)
+                {
+                    // The other fader stays where it is: moved by as much, it would be very loud.
+                    mixer.set_linked(id, false)?;
+                    let result = mixer.set_fader(id, mix, 0.0);
+                    mixer.set_linked(id, channel.linked)?;
+                    result?;
                 }
-                mixer.set_send_muted(id, mix, false)?;
-                mixer.set_muted(id, false)?;
+                Audio::let_into(&mixer, id, mix)?;
             }
             Self::OpenMix(mix) => {
                 if is_silent(mixer.config().mix(mix).gain_db) {
@@ -240,6 +244,44 @@ impl Outputs {
             let counts = config.solo_scope == SoloScope::Both || mix == MixId::Monitor;
             has_solo && counts && !channel.solo
         };
+        // Why the soundboard is not heard in a mix. Either channel will do: the one that is there for this
+        // side, or the other one if the user has let it in.
+        let silence_in = |mix| {
+            let (targets, text) = match mix {
+                MixId::Monitor => (
+                    [Target::Monitor, Target::Microphone],
+                    "The soundboard is muted for you in the mixer.",
+                ),
+                MixId::Stream | MixId::Microphone => (
+                    [Target::Microphone, Target::Monitor],
+                    "Sounds are not sent to the virtual microphone, so calls do not hear them.",
+                ),
+            };
+            let mut heard: Vec<_> = (targets.into_iter())
+                .filter_map(|target| Some((target, channel_of(target)?)))
+                .filter(|(_, channel)| is_in(channel, mix))
+                .collect();
+            if heard.is_empty() {
+                return Some(match channel_of(targets[0]) {
+                    Some(_) => Problem::new(text, Way::Send(mix)),
+                    None => Problem::new("The soundboard has no channel in the mixer.", Way::MIXER),
+                });
+            }
+            heard.retain(|(_, channel)| !is_shut_out(channel, mix));
+            if heard.is_empty() {
+                return Some(Problem::new(SOLO, Way::EndSolo));
+            }
+            let mut quiet = heard.iter().map(|(target, _)| {
+                let side = match target {
+                    Target::Monitor => Volume::Me,
+                    Target::Microphone => Volume::Others,
+                };
+                turned_down(&levels, side)
+            });
+            // The first is what the user turned down; one that is heard is enough.
+            let first = quiet.next().flatten()?;
+            quiet.all(|other| other.is_some()).then_some(first)
+        };
         let microphone = (|| {
             let routing: RoutingConfig = services.settings.get();
             if !routing.enabled {
@@ -271,8 +313,22 @@ impl Outputs {
             }
             if services.routing.microphone_mute().blocks_sounds {
                 let text = "The microphone is muted in the system, so calls do not hear sounds.";
-                let fix = "This unmutes your voice as well. To mute only that, let sounds and \
-                           routes stay on in the routing settings.";
+                let can_pass = services.routing.can_pass_mute();
+                let fix = match (routing.sounds_while_muted, can_pass) {
+                    (false, true) => {
+                        "This unmutes your voice as well. To mute only that, let sounds and routes \
+                         stay on in the routing settings."
+                    }
+                    (false, false) => {
+                        "This unmutes your voice as well. To mute only that, let sounds and routes \
+                         stay on in the routing settings, and use the microphone mute of Rizzy Deck."
+                    }
+                    (true, false) => {
+                        "This unmutes your voice as well. To mute only that, use the microphone mute \
+                         of Rizzy Deck."
+                    }
+                    (true, true) => "This unmutes your voice as well.",
+                };
                 return Some(Problem::new(text, Way::UnmuteSystem).fix(fix));
             }
             let is_apart = |feed| config.microphone.device != DeviceSelection::Id(feed);
@@ -289,19 +345,7 @@ impl Outputs {
                 };
                 return Some(Problem::new(text, Way::OpenMix(MixId::Microphone)));
             }
-            let Some(channel) = channel_of(Target::Microphone) else {
-                let text = "The soundboard has no channel in the mixer.";
-                return Some(Problem::new(text, Way::MIXER));
-            };
-            if !is_in(channel, MixId::Microphone) {
-                let text =
-                    "Sounds are not sent to the virtual microphone, so calls do not hear them.";
-                return Some(Problem::new(text, Way::Send(MixId::Microphone)));
-            }
-            if is_shut_out(channel, MixId::Microphone) {
-                return Some(Problem::new(SOLO, Way::EndSolo));
-            }
-            if let Some(problem) = turned_down(&levels, Volume::Others) {
+            if let Some(problem) = silence_in(MixId::Microphone) {
                 return Some(problem);
             }
             match mixer.stream_status(Endpoint::Mix(MixId::Microphone)).state {
@@ -310,7 +354,7 @@ impl Outputs {
                     let fix = "It keeps trying. If this stays, look in the mixer what is wrong with the \
                                output of the microphone mix.";
                     Some(Problem {
-                        reason: Some(reason.to_string()),
+                        reason: Some(reason),
                         ..Problem::new(text, Way::MIXER).fix(fix)
                     })
                 }
@@ -329,35 +373,24 @@ impl Outputs {
                 };
                 return Some(Problem::new(text, Way::OpenMix(MixId::Monitor)));
             }
-            // Either channel will do: a user may hear both sides, or only the one for others.
-            let heard: Vec<_> = Target::ALL
-                .into_iter()
-                .filter_map(|target| Some((target, channel_of(target)?)))
-                .filter(|(_, channel)| is_in(channel, MixId::Monitor))
-                .collect();
-            if heard.is_empty() {
-                let text = "The soundboard is muted for you in the mixer.";
-                return Some(Problem::new(text, Way::Send(MixId::Monitor)));
+            if let Some(problem) = silence_in(MixId::Monitor) {
+                return Some(problem);
             }
-            let heard: Vec<_> = heard
-                .into_iter()
-                .filter(|(_, channel)| !is_shut_out(channel, MixId::Monitor))
-                .collect();
-            if heard.is_empty() {
-                return Some(Problem::new(SOLO, Way::EndSolo));
+            match mixer.stream_status(Endpoint::Mix(MixId::Monitor)).state {
+                StreamState::Waiting(reason) => {
+                    let text = "The output of the monitor mix is not available, so you do not hear \
+                                sounds.";
+                    let way = match config.monitor.device {
+                        DeviceSelection::Id(_) => Way::DefaultOutput,
+                        _ => Way::MIXER,
+                    };
+                    Some(Problem {
+                        reason: Some(reason),
+                        ..Problem::new(text, way)
+                    })
+                }
+                StreamState::Idle | StreamState::Running { .. } => None,
             }
-            let mut quiet = heard.iter().map(|(target, _)| {
-                turned_down(
-                    &levels,
-                    match target {
-                        Target::Monitor => Volume::Me,
-                        Target::Microphone => Volume::Others,
-                    },
-                )
-            });
-            // The first is what the user turned down; one that is heard is enough.
-            let first = quiet.next().flatten()?;
-            quiet.all(|other| other.is_some()).then_some(first)
         })();
         Self {
             mixer: None,
@@ -368,10 +401,10 @@ impl Outputs {
 
     /// Writes down what is of no use to the user.
     pub fn log(&self) {
-        if let Some(problem) = &self.microphone
-            && let Some(reason) = &problem.reason
-        {
-            log::info!("{} The system says: {reason}.", problem.text);
+        for problem in [&self.microphone, &self.ears].into_iter().flatten() {
+            if let Some(reason) = &problem.reason {
+                log::info!("{} The system says: {reason}.", problem.text);
+            }
         }
     }
 }

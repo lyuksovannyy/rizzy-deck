@@ -293,18 +293,7 @@ impl Strip {
 
     fn toggle_mute(&mut self, mix: MixId, cx: &mut Context<Self>) {
         if self.state.config.muted {
-            // Back into this mix, and into this one only. Whether calls hear the soundboard is not
-            // forgotten with that: the channel is there for them, and nobody would notice.
-            let keeps_microphone = self.state.is_soundboard();
-            self.act(cx, |mixer, id| {
-                for other in MixId::ALL {
-                    if other != mix && other == MixId::Microphone && keeps_microphone {
-                        continue;
-                    }
-                    mixer.set_send_muted(id, other, other != mix)?;
-                }
-                mixer.set_muted(id, false)
-            });
+            self.act(cx, |mixer, id| Audio::let_into(mixer, id, mix));
             return;
         }
         let muted = !self.state.config.send(mix).muted;
@@ -313,28 +302,7 @@ impl Strip {
 
     /// Ends every mute of a channel that is in no mix.
     fn unmute(&mut self, cx: &mut Context<Self>) {
-        let everywhere = MixId::ALL
-            .into_iter()
-            .all(|mix| self.state.config.send(mix).muted);
-        // The channels of the soundboard are there for one side each.
-        let own = Audio::soundboard_sends(&self.state.config.source);
-        self.act(cx, |mixer, id| {
-            match own {
-                _ if !everywhere => {}
-                Some(sends) => {
-                    for (mix, is_in) in MixId::ALL.into_iter().zip(sends) {
-                        mixer.set_send_muted(id, mix, !is_in)?;
-                    }
-                }
-                None => {
-                    // Whether others hear it in a call is a decision of its own.
-                    for mix in MixId::FADERS {
-                        mixer.set_send_muted(id, mix, false)?;
-                    }
-                }
-            }
-            mixer.set_muted(id, false)
-        });
+        self.act(cx, Audio::unmute_channel);
     }
 
     /// Lets the user type a level in place of its number.

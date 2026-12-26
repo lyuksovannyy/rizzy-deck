@@ -20,7 +20,7 @@ use rizzy_deck::mod_key;
 use rizzy_deck::pages::soundboard::SoundboardPage;
 use rizzy_deck::palette::PaletteView;
 use rizzy_deck::services::headless::{FakeSound, Headless, settle};
-use rizzy_deck::services::{Backends, OnConflict, Request};
+use rizzy_deck::services::{Audio, Backends, OnConflict, Request};
 use sound::FakeAudio;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -1178,6 +1178,9 @@ fn a_saved_mixer_without_sounds_in_calls_is_explained_and_repaired(cx: &mut Test
     let calls = test.channel("soundboard.stream");
     assert_eq!(calls.name, "Soundboard (Microphone)");
     assert!(!calls.to_microphone, "nothing is repaired in secret");
+    // What the line in the mixer goes by.
+    let sends = |test: &Test| Audio::sends_sounds(&test.app.services.audio.config().unwrap());
+    assert!(!sends(&test));
     test.repair();
     test.wait_for_status(FINE);
     let now = test.channel("soundboard.stream");
@@ -1186,6 +1189,7 @@ fn a_saved_mixer_without_sounds_in_calls_is_explained_and_repaired(cx: &mut Test
         ..calls
     };
     assert_eq!(now, expected, "and nothing else");
+    assert!(sends(&test));
     test.act(|window, _| assert!(window.try_find("microphone-why").is_none()));
 
     // Taken out again elsewhere, while the page is open, and muted as a whole.
@@ -1196,7 +1200,54 @@ fn a_saved_mixer_without_sounds_in_calls_is_explained_and_repaired(cx: &mut Test
     test.wait_for_status(NOT_SENT);
     test.repair();
     test.wait_for_status(FINE);
-    assert_eq!(test.channel("soundboard.stream"), expected);
+    // Into the mix that the button is about, and into no other.
+    let now = test.channel("soundboard.stream");
+    assert!(now.to_microphone && !now.muted && now.monitor.muted && now.stream.muted);
+
+    mixer.set_send_muted(id, MixId::Microphone, true).unwrap();
+    let own = test.channel("soundboard.monitor").id;
+    mixer.set_muted(own, true).unwrap();
+    test.wait_for_status(
+        "Nobody hears sounds: Sounds are not sent to the virtual microphone, so calls do not hear \
+         them. The soundboard is muted for you in the mixer.",
+    );
+    test.repair();
+    test.wait_for_status("Only others hear sounds: The soundboard is muted for you in the mixer.");
+    test.repair();
+    test.wait_for_status(FINE);
+    let now = test.channel("soundboard.monitor");
+    assert!(!now.monitor.muted && !now.muted && now.stream.muted && !now.to_microphone);
+}
+
+/// Linked faders move together, but a repair is about one of them.
+#[gpui_kit::test]
+fn a_repair_does_not_make_the_other_side_loud(cx: &mut TestAppContext) {
+    let mut test = Test::with_mixer(cx, &FakeSound::default(), None);
+    test.wait_for_status(FINE);
+    let mixer = test.app.services.audio.mixer().unwrap();
+    for (key, mix, other, status) in [
+        ("soundboard.stream", MixId::Stream, MixId::Monitor, NOT_SENT),
+        (
+            "soundboard.monitor",
+            MixId::Monitor,
+            MixId::Stream,
+            "Only others hear sounds: The soundboard is muted for you in the mixer.",
+        ),
+    ] {
+        let id = test.channel(key).id;
+        mixer.set_fader(id, other, -20.0).unwrap();
+        mixer.set_fader(id, mix, deck_audio::gain::MIN_DB).unwrap();
+        mixer.set_linked(id, true).unwrap();
+        test.wait_for_status(status);
+        test.repair();
+        test.wait_for_status(FINE);
+        let now = test.channel(key);
+        assert_eq!(
+            (now.send(mix).gain_db, now.send(other).gain_db),
+            (0.0, -20.0)
+        );
+        assert!(now.linked);
+    }
 }
 
 #[gpui_kit::test]
@@ -1228,8 +1279,22 @@ fn every_reason_for_silence_is_told_and_repaired(cx: &mut TestAppContext) {
     test.set("soundboard.monitor_volume", 1.0);
     test.wait_for_status(FINE);
 
-    // The mixer, one side after the other in the same list.
+    // Neither does a call that hears the side of the user.
     let own = test.channel("soundboard.monitor").id;
+    mixer
+        .set_send_muted(calls, MixId::Microphone, true)
+        .unwrap();
+    test.wait_for_status(NOT_SENT);
+    mixer.set_send_muted(own, MixId::Microphone, false).unwrap();
+    test.wait_for_status(FINE);
+    mixer.set_send_muted(own, MixId::Microphone, true).unwrap();
+    test.wait_for_status(NOT_SENT);
+    mixer
+        .set_send_muted(calls, MixId::Microphone, false)
+        .unwrap();
+    test.wait_for_status(FINE);
+
+    // The mixer, one side after the other in the same list.
     mixer.set_send_muted(own, MixId::Monitor, true).unwrap();
     test.wait_for_status("Only others hear sounds: The soundboard is muted for you in the mixer.");
     mixer.set_mix_muted(MixId::Microphone, true).unwrap();
@@ -1262,6 +1327,14 @@ fn every_reason_for_silence_is_told_and_repaired(cx: &mut TestAppContext) {
     (mixer.select_output(MixId::Microphone, speakers)).unwrap();
     test.wait_for_status(
         "Only you hear sounds: The microphone mix does not go to the virtual microphone.",
+    );
+    test.repair();
+    test.wait_for_status(FINE);
+    let gone = deck_audio::DeviceSelection::Id(deck_audio::DeviceId::new("test:gone"));
+    (mixer.select_output(MixId::Monitor, gone)).unwrap();
+    test.wait_for_status(
+        "Only others hear sounds: The output of the monitor mix is not available, so you do not hear \
+         sounds.",
     );
     test.repair();
     test.wait_for_status(FINE);
@@ -1402,6 +1475,49 @@ fn a_cable_stays_open_for_sounds_when_the_application_mutes(cx: &mut TestAppCont
     test.repair();
     test.wait_for_status(FINE);
     assert!(!sound.is_muted(VIRTUAL) && !sound.is_muted("test.microphone"));
+}
+
+/// Then the user's own microphone is another one, which has nothing to do with it.
+#[gpui_kit::test]
+fn a_muted_cable_is_opened_without_unmuting_the_user(cx: &mut TestAppContext) {
+    let sound = FakeSound::default();
+    sound.forbid_sounds_through_mute();
+    let mut test = Test::with_mixer(cx, &sound, None);
+    test.wait_for_status(FINE);
+    let settings = test.app.services.settings.clone();
+    settings
+        .set_value("routing.system_microphone", false)
+        .unwrap();
+    settle(test.cx, "the way back", |_| {
+        sound.is_default_microphone("test.microphone")
+    });
+    sound.mute("test.microphone", true);
+    sound.mute(VIRTUAL, true);
+    test.wait_for_status(
+        "Only you hear sounds: The microphone is muted in the system, so calls do not hear sounds.",
+    );
+    test.repair();
+    test.wait_for_status(FINE);
+    assert!(!sound.is_muted(VIRTUAL) && sound.is_muted("test.microphone"));
+}
+
+/// A shortcut says that the soundboard is on, so it is.
+#[gpui_kit::test]
+fn the_command_brings_the_soundboard_back_into_calls(cx: &mut TestAppContext) {
+    let mut test = Test::with_mixer(cx, &FakeSound::default(), None);
+    test.wait_for_status(FINE);
+    let mixer = test.app.services.audio.mixer().unwrap();
+    let before = test.channel("soundboard.stream");
+    for command in ["unmute", "toggle_mute"] {
+        for mix in MixId::ALL {
+            mixer.set_send_muted(before.id, mix, true).unwrap();
+        }
+        test.wait_for_status(NOT_SENT);
+        let command = Invocation::new(format!("mixer.channel.{}.{command}", before.id));
+        test.app.services.commands.invoke(&command).unwrap();
+        test.wait_for_status(FINE);
+        assert_eq!(test.channel("soundboard.stream"), before);
+    }
 }
 
 /// The whole way of a pad through the mixer, for each choice of who hears it.

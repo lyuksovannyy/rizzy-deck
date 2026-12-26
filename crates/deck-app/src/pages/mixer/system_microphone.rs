@@ -2,7 +2,7 @@
 
 use super::widgets::{IconToggle, note, report};
 use crate::bridge;
-use crate::services::{AudioNews, MixMicrophone, Services};
+use crate::services::{Audio, AudioNews, MixMicrophone, Services};
 use crate::theme::{ActiveTokens as _, text, u};
 use crate::ui::{Switch, Weight, icon, page_action};
 use deck_audio::AudioEvent;
@@ -29,7 +29,7 @@ struct Now {
     is_mix_muted: bool,
     /// It waits for the user to agree that nobody hears them.
     lacks_microphone: bool,
-    /// The mute of the system is for the voice alone.
+    /// The mute of the system is for the voice alone, and the soundboard is in the mix.
     sounds_go_on: bool,
 }
 
@@ -37,12 +37,13 @@ impl Now {
     fn read(services: &Services) -> Self {
         let config = services.audio.config();
         let mute = services.routing.microphone_mute();
+        let has_sounds = config.as_ref().is_ok_and(Audio::sends_sounds);
         Self {
             status: services.routing.system_microphone(),
             microphones: services.audio.microphones(),
             is_mix_muted: config.is_ok_and(|config| config.microphone.muted),
             lacks_microphone: services.routing.lacks_microphone(),
-            sounds_go_on: mute.is_muted && !mute.blocks_sounds,
+            sounds_go_on: mute.is_muted && !mute.blocks_sounds && has_sounds,
         }
     }
 }

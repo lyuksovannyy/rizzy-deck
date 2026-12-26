@@ -637,6 +637,18 @@ impl Routing {
         Ok(self.with_router(|router| router.mute_microphone(muted))??)
     }
 
+    /// Ends the mute of the deck's microphone while it silences sounds, and that of the user where it is
+    /// the same one.
+    pub fn unmute_sounds(&self) -> Result<(), RoutingServiceError> {
+        Ok(self.with_router(Router::unmute_sounds)??)
+    }
+
+    /// Whether the deck's microphone can let sounds through while the system has muted it.
+    pub fn can_pass_mute(&self) -> bool {
+        self.with_router(|router| router.backend().capabilities().sounds_through_mute)
+            .unwrap_or_default()
+    }
+
     /// Makes the default microphone louder or quieter by `delta`, where 1.0 is its whole range.
     /// Returns the level it has now.
     pub fn adjust_microphone(&self, delta: f32) -> Result<f32, RoutingServiceError> {
