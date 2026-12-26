@@ -6,8 +6,9 @@
 //! [`CameraBackend`], so that tests need no device.
 
 use super::diagnostics::{Diagnostic, Diagnostics};
+use super::recorder::{left_out, left_out_notice};
 use super::state::{ServiceError, ServiceId, Slot, lock};
-use super::{Lifecycle, Media, Notifier, Recorder, STOP_LIMIT};
+use super::{Lifecycle, Media, Notifier, Recorder, STOP_LIMIT, Use, pictures_of};
 use deck_core::bus::Bus;
 use deck_core::command::{Command, CommandRegistry, category};
 use deck_core::flume::{self, Receiver, Selector};
@@ -256,7 +257,7 @@ impl VirtualCamera {
         lifecycle: &Lifecycle,
     ) {
         *lock(&self.0.backend) = Some(backend);
-        type Switch = fn(&VirtualCamera) -> Result<(), CameraError>;
+        type Switch = Arc<dyn Fn(&VirtualCamera) -> Result<(), CameraError> + Send + Sync>;
         let register = |id: &str, title: &str, icon: &str, switch: Switch| {
             let command = Command::new(id, title)
                 .with_category(category::RECORDER)
@@ -264,7 +265,7 @@ impl VirtualCamera {
                 .with_keywords(["webcam", "vcam", "obs", "virtual camera"]);
             let (this, notifier) = (self.clone(), notifier.clone());
             let handler = move |_: &_| {
-                let (this, notifier) = (this.clone(), notifier.clone());
+                let (this, notifier, switch) = (this.clone(), notifier.clone(), switch.clone());
                 super::spawn("virtual camera switch", move || {
                     if let Err(error) = switch(&this) {
                         notifier.error("The virtual camera did not start", error);
@@ -273,23 +274,33 @@ impl VirtualCamera {
             };
             commands.register(command, Arc::new(handler));
         };
-        register("vcam.start", "Turn Virtual Camera On", "video", Self::start);
+        let notices = notifier.clone();
+        register("vcam.start", "Turn Virtual Camera On", "video", {
+            let notices = notices.clone();
+            Arc::new(move |this| this.start_and_tell(&notices))
+        });
         register(
             "vcam.stop",
             "Turn Virtual Camera Off",
             "video-off",
-            |this| {
+            Arc::new(|this| {
                 this.stop();
                 Ok(())
-            },
+            }),
         );
-        register("vcam.toggle", "Toggle Virtual Camera", "webcam", |this| {
+        let toggle = move |this: &Self| {
             if this.is_on() {
                 this.stop();
                 return Ok(());
             }
-            this.start()
-        });
+            this.start_and_tell(&notices)
+        };
+        register(
+            "vcam.toggle",
+            "Toggle Virtual Camera",
+            "webcam",
+            Arc::new(toggle),
+        );
         let changes = self.0.settings.subscribe();
         let (quit, ended) = flume::bounded::<()>(0);
         let (this, notices) = (self.clone(), notifier.clone());
@@ -309,10 +320,29 @@ impl VirtualCamera {
             }
         });
         if self.0.settings.get::<CameraSettings>().start_on_launch
-            && let Err(error) = self.start()
+            && let Err(error) = self.start_and_tell(notifier)
         {
             notifier.error("The virtual camera did not start", error);
         }
+    }
+
+    /// Turns it on without the page of the recorder: the desktop asks for nothing then, so this says what the
+    /// camera leaves out.
+    fn start_and_tell(&self, notifier: &Notifier) -> Result<(), CameraError> {
+        self.start()?;
+        let recorder = self.0.recorder.handle()?;
+        let scenes = recorder.scenes();
+        let scene = match self.scene() {
+            CameraScene::Own(id) => scenes.scene(&id),
+            CameraScene::Active | CameraScene::Missing(_) => scenes.active_scene(),
+        };
+        let settings = self.0.settings.get();
+        let pictures = pictures_of(Use::Camera, &recorder.setup(), scene, &settings);
+        let left = left_out(&self.0.media, &pictures);
+        if let Some(notice) = left_out_notice(Use::Camera, &left) {
+            notifier.show(notice);
+        }
+        Ok(())
     }
 
     /// Starts a camera that is on again when its settings are others and have come to rest.

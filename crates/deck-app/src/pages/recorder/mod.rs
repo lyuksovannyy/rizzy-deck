@@ -18,6 +18,7 @@ mod output;
 mod picture;
 pub mod player;
 mod recordings;
+mod sharing;
 mod sound;
 mod sources;
 mod split;
@@ -43,20 +44,17 @@ use self::undo::Gone;
 use self::widgets::{FocusRows, Titled as _};
 use super::Page;
 use crate::services::{
-    CameraScene, Diagnostic, DialogHold, Media, MediaSource, Request, ServiceError, ServiceId,
-    Services,
+    CameraScene, Diagnostic, Media, MediaSource, Request, ServiceError, ServiceId, Services, Use,
 };
 use crate::theme::{ActiveTokens as _, text as size, u};
 use crate::ui::{EmptyState, PageScaffold, Removed, Unavailable};
 use crate::{bridge, builtin_keys};
 use deck_core::APP_NAME;
 use deck_core::command::CommandId;
-use deck_core::media::SourceId;
 use deck_core::platform::Platform;
 use deck_recorder::{
-    IsoMedia, ItemId, Phase, RecorderEvent, RecorderHandle, RecorderSettings, RecorderState,
-    RecordingSetup, Scene, SceneCollection, SceneId, SceneItem, SourceError, SourceSpec,
-    SourceStatus, StartOptions,
+    ItemId, Phase, RecorderEvent, RecorderHandle, RecorderSettings, RecorderState, RecordingSetup,
+    Scene, SceneCollection, SceneId, SceneItem, SourceSpec, SourceStatus, StartOptions,
 };
 use deck_sunbird::protocol::{Call, Participant};
 use gpui_kit::component::button::Button;
@@ -129,10 +127,6 @@ pub struct RecorderPage {
     statuses: HashMap<ItemId, SourceStatus>,
     /// New items whose box takes the shape of the picture once that is known.
     unshaped: HashSet<ItemId>,
-    /// Choices the user has asked for, so that the dialog of the desktop is no surprise.
-    asked: HashSet<SourceId>,
-    /// Keeps other dialogs closed while the page is on the screen.
-    hold: Option<DialogHold>,
     /// What is wrong with the recorder, the screens and the virtual camera.
     problems: Vec<Diagnostic>,
     /// The global shortcuts of the recorder's commands, as the user reads them.
@@ -250,6 +244,8 @@ impl Page for RecorderPage {
         .detach();
         bridge::deliver(services.media.subscribe(), cx, |this: &mut Self, _, cx| {
             this.list_sources(cx);
+            // What is shared may be something else now.
+            this.sync_stage(cx);
         })
         .detach();
         bridge::deliver(services.audio.subscribe(), cx, |this: &mut Self, _, cx| {
@@ -273,8 +269,7 @@ impl Page for RecorderPage {
             |this: &mut Self, _, cx| this.follow_call(cx),
         )
         .detach();
-        bridge::deliver(services.camera.subscribe(), cx, |this: &mut Self, _, cx| {
-            this.ask_if_used(cx);
+        bridge::deliver(services.camera.subscribe(), cx, |_: &mut Self, _, cx| {
             cx.notify();
         })
         .detach();
@@ -312,8 +307,6 @@ impl Page for RecorderPage {
             adding: false,
             statuses: HashMap::new(),
             unshaped: HashSet::new(),
-            asked: HashSet::new(),
-            hold: None,
             problems: Vec::new(),
             shortcuts: HashMap::new(),
             undo: None,
@@ -373,7 +366,6 @@ impl Page for RecorderPage {
     fn shown(&mut self, visible: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.is_shown = visible;
         if visible {
-            self.hold = Some(self.media().hold_dialogs());
             self.media().refresh();
             self.list_sources(cx);
             self.follow_call(cx);
@@ -394,9 +386,7 @@ impl Page for RecorderPage {
         self.follow_view(cx);
         self.follow_player(window, cx);
         if !visible {
-            // The preview has let go of its sources, so nothing opens now.
-            self.hold = None;
-            self.asked.clear();
+            self.media().take_back_all();
         }
     }
 
@@ -440,7 +430,6 @@ impl RecorderPage {
                 if let Ok(recorder) = &self.recorder {
                     self.setup = recorder.setup();
                 }
-                self.ask_if_used(cx);
                 if self.is_split() != was_split {
                     self.follow_view(cx);
                 }
@@ -637,7 +626,6 @@ impl RecorderPage {
         if self.selected_item().is_none() {
             self.selected = None;
         }
-        self.ask_if_used(cx);
         self.sync_stage(cx);
         self.poll(cx);
         cx.notify();
@@ -649,101 +637,9 @@ impl RecorderPage {
         items.filter(|item| self.is_unchosen(item)).collect()
     }
 
-    /// Whether the user has yet to pick a screen or window for this item.
-    fn is_unchosen(&self, item: &SceneItem) -> bool {
-        let (SourceSpec::Display { id } | SourceSpec::Window { id, .. }) = &item.source else {
-            return false;
-        };
-        let status = self.statuses.get(&item.id);
-        if self.media().remembers_choice(id) || status.is_some_and(|status| status.live) {
-            return false;
-        }
-        // The dialog was closed without an answer.
-        let is_refused = status
-            .and_then(|status| status.error.as_ref())
-            .is_some_and(|error| {
-                matches!(error, SourceError::Denied(_)) && !Media::is_not_chosen(error)
-            });
-        is_refused || !self.asked.contains(id)
-    }
-
     /// Whether the scene waits for the user to pick a screen or window.
     pub fn needs_choice(&self) -> bool {
         self.unchosen_items().iter().any(|item| item.visible)
-    }
-
-    /// Lets the desktop ask what a source shows.
-    fn ask_for(&mut self, source: &SourceSpec) {
-        if let SourceSpec::Display { id } | SourceSpec::Window { id, .. } = source {
-            self.asked.insert(id.clone());
-            if let Some(hold) = &self.hold {
-                hold.allow(id.clone());
-            }
-            if let Ok(recorder) = &self.recorder {
-                recorder.retry_source(source);
-            }
-        }
-    }
-
-    /// Asks for one item, which the user has pressed the button of.
-    fn choose(&mut self, item: &ItemId, cx: &mut Context<Self>) {
-        let scenes = self.scene().into_iter().chain(self.camera_scene());
-        let mut items = scenes.flat_map(|scene| &scene.items);
-        if let Some(source) = items.find(|other| other.id == *item) {
-            let source = source.source.clone();
-            self.ask_for(&source);
-        }
-        self.statuses.remove(item);
-        self.sync_stage(cx);
-        cx.notify();
-    }
-
-    /// Asks for everything that is recorded or shown to others and has nothing chosen, once.
-    fn ask_if_used(&mut self, cx: &mut Context<Self>) {
-        let is_used = self.is_recording() || self.state.replay.active;
-        if self.hold.is_some() && (is_used || self.services.camera.is_on()) {
-            self.ask_for_all(cx);
-        }
-    }
-
-    fn ask_for_all(&mut self, cx: &mut Context<Self>) {
-        let is_open = |id: &SourceId| {
-            // What the user stopped sharing comes back only when they press the button.
-            self.asked.contains(id)
-                || self.media().remembers_choice(id)
-                || self.media().is_withdrawn(id)
-        };
-        let is_split = self.is_split();
-        // The virtual camera shows a scene in either mode, and it can be another one.
-        let on = self.scene().filter(|_| !is_split);
-        let camera = self.camera_scene().filter(|_| self.services.camera.is_on());
-        let shown = on.into_iter().chain(camera).flat_map(|scene| &scene.items);
-        let shown = shown.filter(|item| item.visible).map(|item| &item.source);
-        let has_files = is_split || self.settings.record_sources || self.settings.replay_sources;
-        let apart = match is_split {
-            true => self.setup.split.recorded().collect::<Vec<_>>(),
-            false => self.setup.sources.iter().collect(),
-        };
-        let apart = apart.into_iter().filter(|_| has_files);
-        let apart = apart.filter_map(|source| match &source.media {
-            IsoMedia::Video { source, .. } => Some(source),
-            IsoMedia::Audio { .. } => None,
-        });
-        let wanted: Vec<SourceSpec> = shown
-            .chain(apart)
-            .filter(|source| match source {
-                SourceSpec::Display { id } | SourceSpec::Window { id, .. } => !is_open(id),
-                _ => false,
-            })
-            .cloned()
-            .collect();
-        for source in &wanted {
-            self.ask_for(source);
-        }
-        if !wanted.is_empty() {
-            self.sync_stage(cx);
-            cx.notify();
-        }
     }
 
     fn stage_message(&self) -> Option<Message> {
@@ -754,6 +650,8 @@ impl RecorderPage {
                 title: "This scene is empty".into(),
                 text: "Add a screen, a window, a camera or a picture.".into(),
                 action: (!self.adding || self.tab != Tab::Sources).then(|| "Add source".into()),
+                label: None,
+                is_waiting: false,
             });
         }
         let mut visible = scene.items.iter().filter(|item| item.visible);
@@ -763,37 +661,27 @@ impl RecorderPage {
                 title: "Everything in this scene is hidden".into(),
                 text: SharedString::default(),
                 action: None,
+                label: None,
+                is_waiting: false,
             });
         };
-        // With others beside it, it is asked for in its own place.
-        (visible.next().is_none() && self.is_unchosen(first)).then(|| {
-            let what = text::pick(&first.source);
-            Message {
-                icon: text::source_icon(&first.source),
-                title: format!(
-                    "\u{201c}{}\u{201d} shows nothing yet",
-                    text::item_name(first)
-                )
-                .into(),
-                text: format!(
-                    "Your desktop asks which {} it may show, and remembers the answer.",
-                    what.0
-                )
-                .into(),
-                action: Some(what.1.into()),
-            }
-        })
+        if visible.next().is_some() {
+            // With others beside it, it is asked for in its own place.
+            return None;
+        }
+        self.offer_message(first)
     }
 
     fn sync_stage(&mut self, cx: &mut Context<Self>) {
         let wanted = self.is_shown && self.view == View::Studio && !self.is_split();
         let recorder = self.recorder.as_ref().ok().filter(|_| wanted).cloned();
         let message = self.stage_message();
-        let unchosen: Vec<ItemId> = if message.is_some() {
+        let unchosen = if message.is_some() {
             Vec::new()
         } else {
-            let items = self.unchosen_items().into_iter();
-            items.map(|item| item.id.clone()).collect()
+            let items = self.scene().into_iter().flat_map(|scene| &scene.items);
+            let offers = items.filter_map(|item| Some((item.id.clone(), self.offer_of(item)?)));
+            offers.collect()
         };
         let scene = self.scene().cloned();
         let selected = self.selected.clone();
@@ -845,9 +733,18 @@ impl RecorderPage {
         let camera = self.camera_scene().filter(|other| other.id != scene.id);
         let scenes = std::iter::once(scene).chain(camera);
         let statuses: HashMap<ItemId, SourceStatus> = scenes
+            .clone()
             .flat_map(|scene| &scene.items)
             .filter_map(|item| Some((item.id.clone(), recorder.source_status(&item.source)?)))
             .collect();
+        // Somebody else may have asked for the same source, or the system allows it now. The recorder does not
+        // try a refused one again by itself.
+        for item in scenes.clone().flat_map(|scene| &scene.items) {
+            let error = statuses.get(&item.id).and_then(|it| it.error.as_ref());
+            if error.is_some_and(Media::is_unshared) && !self.is_unchosen(item) {
+                recorder.retry_source(&item.source);
+            }
+        }
         if statuses == self.statuses {
             return;
         }
@@ -1087,7 +984,7 @@ impl RecorderPage {
             if recorder.is_recording() {
                 drop(recorder.stop());
             } else {
-                self.ask_for_all(cx);
+                self.ask_for_unanswered(Use::Recording, cx);
                 drop(recorder.start(StartOptions::default()));
             }
             self.state = recorder.state();
@@ -1112,7 +1009,6 @@ impl RecorderPage {
         {
             return;
         }
-        self.asked.remove(id);
         if let Err(error) = self.media().forget_choice(id) {
             log::warn!("the choice for {id} is still known: {error}");
         }

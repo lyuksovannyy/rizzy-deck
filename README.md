@@ -100,6 +100,11 @@ Arch does not start on Debian 13 or Ubuntu 24.04. The script says so, and instal
   WAV, MP3, M4A or Opus (`.ogg` or `.opus`). The bitrate, the bit depth and the sample rate can be chosen.
 - **Recordings**: a list with moving previews, and a player that shows every video of a recording at once, in a
   spiral, in rows, in a grid, side by side, or where you put them. Every sound has a volume of its own.
+  On Wayland the desktop asks which screen or window it may show, once for each, and only after you press a
+  button for it. A source you close that question for, or stop sharing, is marked "Not shared" and stays empty,
+  also after a restart, until you press "Ask again". Quitting while the question is open counts as closing it.
+  On X11 without a portal for screens nobody asks, and a screen is there at once. A recording, a replay or the
+  virtual camera started with a shortcut never asks: it goes on without what is not shared, and says so.
 - **Virtual camera**: other programs see the scene, or another one of your scenes, as a webcam.
 - **AI**: the Anthropic API, any OpenAI-compatible server (OpenAI, OpenRouter, Ollama, LM Studio and others),
   and command line tools such as `claude` and `codex`.

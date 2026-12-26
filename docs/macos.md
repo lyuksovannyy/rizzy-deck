@@ -57,6 +57,12 @@ application whose move to a mixer channel was refused before.
 | Accessibility | Macros and everything that presses keys; titles of windows | at once |
 | Input Monitoring | Shortcuts with mouse buttons, media keys or a lone modifier; recording macros | after a restart |
 
+macOS has no question for each screen or window. "Not shared" in the recorder means one of two things here: a
+permission from the table is missing, with the button for its settings or "Try again" beside it, or you chose
+"Stop Sharing" in the menu bar. The second stays so until you press "Ask again", which opens the source without
+a question; a window counts as another one after a restart. To try on a Mac: stop sharing a display from the
+menu bar, see that nothing opens it again, also after a restart, and that "Ask again" does.
+
 ## Features
 
 | Feature | What it needs | To try on a Mac |

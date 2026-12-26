@@ -65,7 +65,7 @@ mod radial;
 #[cfg(any(test, feature = "test-support"))]
 mod window;
 
-pub use fakes::{FakeCamera, FakeScreens, FakeSound};
+pub use fakes::{Answer, FakeCamera, FakeScreens, FakeSound};
 pub use radial::FakeRadial;
 #[cfg(any(test, feature = "test-support"))]
 pub use window::settle;
