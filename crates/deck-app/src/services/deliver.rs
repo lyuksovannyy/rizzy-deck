@@ -414,10 +414,16 @@ impl Courier {
         }
         std::thread::sleep(AFTER_PASTE);
         // What was copied meanwhile is newer than the old content.
-        if backend.has(put) {
-            backend
-                .set(&old.content, old.sensitive)
-                .map_err(|error| error.to_string())?;
+        if backend.has(put)
+            && let Err(error) = backend.set(&old.content, old.sensitive)
+        {
+            log::warn!("the old clipboard was not put back: {error}");
+            // Every time: the user counts on what was copied before.
+            let body = format!(
+                "It was pasted, but what you had copied before could not be put back: {error}."
+            );
+            self.notify
+                .show(Notice::new(Level::Warning, LOST, body).with_tag(LOST));
         }
         Ok(())
     }
@@ -673,6 +679,152 @@ mod tests {
         app.clipboard.hold_back(&["STRING"]);
         courier(&app).deliver(&Content::text("new"), Delivery::Paste);
         assert_eq!(app.clipboard.paste(), Content::text("old"));
+    }
+
+    const REOFFER: &str = "application/x-kde-onlyReplaceEmpty";
+
+    #[test]
+    fn what_a_clipboard_manager_kept_alive_comes_back_without_its_note() {
+        let (_folder, app) = start();
+        let old = Content::text("old").with(HTML, *b"<b>old</b>");
+        app.clipboard.copy(old.clone().with(REOFFER, *b"1"));
+        notices(&app);
+        courier(&app).deliver(&Content::text("new"), Delivery::Paste);
+        assert_eq!(app.clipboard.paste(), old);
+        assert_eq!(notices(&app), 0);
+    }
+
+    #[test]
+    fn it_is_said_each_time_when_the_old_content_is_not_taken() {
+        let (_folder, app) = start();
+        let courier = courier(&app);
+        notices(&app);
+        for _ in 0..2 {
+            app.clipboard.refuse(false);
+            app.clipboard.copy(Content::text("old"));
+            let (typed, clipboard) = (application(&app), app.clipboard.clone());
+            let refusal = std::thread::spawn(move || {
+                let got = typed.join().unwrap();
+                clipboard.refuse(true);
+                got
+            });
+            courier.deliver(&Content::text("new"), Delivery::Paste);
+            assert_eq!(refusal.join().unwrap(), Content::text("new"));
+            assert_eq!(app.clipboard.paste(), Content::text("new"));
+            assert_eq!(notices(&app), 1);
+            app.typed.take();
+        }
+    }
+
+    /// The real case, with KDE's clipboard manager in a session of its own:
+    /// `cargo test -p rizzy-deck --lib --no-run`, then
+    /// `scripts/clipboard-session.sh <the test binary> --ignored --exact <the name of this test>`
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "replaces the clipboard: run it with scripts/clipboard-session.sh"]
+    fn what_klipper_offers_again_comes_back_after_a_paste() {
+        let is_private = std::env::var_os("RIZZY_DECK_CLIPBOARD_TEST").is_some_and(|on| on == "1");
+        assert!(
+            is_private,
+            "this replaces the clipboard; use scripts/clipboard-session.sh"
+        );
+        let old =
+            |text: &str| Content::text(text).with(HTML, format!("<b>{text}</b>").into_bytes());
+        // The other application: this test once more, in a process of its own until it is killed.
+        // What the process of the history itself puts there is never recorded.
+        const HOLD: &str = "RIZZY_DECK_TEST_HOLD";
+        if let Ok(text) = std::env::var(HOLD) {
+            let clipboard = deck_clipboard::backend::open().unwrap();
+            clipboard.set(&old(&text), false).unwrap();
+            std::thread::sleep(Duration::from_secs(30));
+            return;
+        }
+        let mut klipper = std::process::Command::new("plasmawindowed")
+            .arg("org.kde.plasma.clipboard")
+            .env("QT_QPA_PLATFORM", "wayland")
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("plasmawindowed, which is part of plasma-workspace");
+        let outcome = std::panic::catch_unwind(|| {
+            let open = || deck_clipboard::backend::open().unwrap();
+            let eventually = |what: &str, is_so: &mut dyn FnMut() -> bool| {
+                let until = Instant::now() + Duration::from_secs(15);
+                while !is_so() {
+                    assert!(Instant::now() < until, "{what}");
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            };
+            let reader = open();
+            let now = || reader.current().unwrap().content;
+            // An application copies and quits, with `meanwhile` in between.
+            let copy_and_quit = |text: &str, meanwhile: &mut dyn FnMut()| {
+                let mut owner = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--ignored", "--exact"])
+                    .arg(std::thread::current().name().unwrap())
+                    .env(HOLD, text)
+                    .stdout(std::process::Stdio::null())
+                    .spawn()
+                    .unwrap();
+                eventually("it is copied", &mut || {
+                    now().plain_text().as_deref() == Some(text)
+                });
+                meanwhile();
+                std::thread::sleep(Duration::from_millis(500));
+                owner.kill().unwrap();
+                owner.wait().unwrap();
+                std::thread::sleep(Duration::from_millis(500));
+            };
+            // Klipper keeps nothing before it has started.
+            eventually("Klipper starts", &mut || {
+                copy_and_quit("first", &mut || ());
+                now().plain_text().is_some()
+            });
+
+            let folder = tempfile::tempdir().unwrap();
+            let mut app = Headless::prepare(folder.path()).unwrap();
+            let backends = Backends {
+                clipboard_history: Some(Arc::new(|| {
+                    Ok(Arc::from(deck_clipboard::backend::open().unwrap()))
+                })),
+                ..app.backends()
+            };
+            app.run(backends).unwrap();
+            let engine = app.services.clipboard.engine().unwrap();
+            let entries = || engine.snapshot().tabs[0].entries.clone();
+
+            copy_and_quit("old", &mut || {
+                eventually("it is recorded", &mut || entries().len() == 1);
+            });
+            // Nobody else is left to offer it.
+            assert_eq!(now().plain_text().as_deref(), Some("old"));
+            assert_eq!(entries().len(), 1);
+            assert_eq!(entries()[0].copies, 1, "Klipper is not the user");
+
+            let typed = app.typed.clone();
+            let application = std::thread::spawn(move || {
+                let clipboard = deck_clipboard::backend::open().unwrap();
+                let until = Instant::now() + Duration::from_secs(10);
+                while typed.events().is_empty() && Instant::now() < until {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                clipboard.current().unwrap().content.plain_text()
+            });
+            notices(&app);
+            courier(&app).deliver(&Content::text("new"), Delivery::Paste);
+            assert_eq!(application.join().unwrap().as_deref(), Some("new"));
+            // Klipper gets the time to do something about it.
+            std::thread::sleep(Duration::from_millis(500));
+            let back = now();
+            assert_eq!(back.plain_text().as_deref(), Some("old"));
+            assert_eq!(back.get(HTML), old("old").get(HTML));
+            assert_eq!(notices(&app), 0);
+            assert_eq!(entries().len(), 1);
+        });
+        let _ = klipper.kill();
+        let _ = klipper.wait();
+        if let Err(panic) = outcome {
+            std::panic::resume_unwind(panic);
+        }
     }
 
     #[test]
