@@ -406,6 +406,35 @@ fn the_canvas_is_edited_with_the_mouse_and_the_keyboard(cx: &mut TestAppContext)
     assert_eq!(test.item("Back").position.x, 100.0);
 }
 
+/// The handles of something larger than the canvas are at the edge of the canvas, where they can be
+/// reached, and bring its real edge to the pointer.
+#[gpui_kit::test]
+fn what_is_larger_than_the_canvas_can_be_made_smaller(cx: &mut TestAppContext) {
+    let test = open(cx);
+    let larger = [-768.0, -432.0, 3456.0, 1944.0];
+    test.put_colors(cx, &[("Screen", larger)]);
+    test.select(cx, "Screen");
+    let free = Modifiers {
+        control: !cfg!(target_os = "macos"),
+        platform: cfg!(target_os = "macos"),
+        ..Modifiers::default()
+    };
+    test.drag(cx, (1922.0, 1082.0), (1632.0, 918.0), free);
+    let item = test.item("Screen");
+    near(item.position.x, -768.0);
+    near(item.position.y, -432.0);
+    near(item.size.width, 2400.0);
+    near(item.size.height, 1350.0);
+
+    // One button brings all of it onto the canvas, in its shape.
+    test.click(cx, "fit-canvas");
+    let item = test.item("Screen");
+    near(item.position.x, 0.0);
+    near(item.position.y, 0.0);
+    near(item.size.width, 1920.0);
+    near(item.size.height, 1080.0);
+}
+
 #[gpui_kit::test]
 fn sources_are_added_ordered_hidden_and_removed(cx: &mut TestAppContext) {
     let test = open(cx);
@@ -2106,7 +2135,7 @@ fn the_virtual_camera_has_a_scene_of_its_own(cx: &mut TestAppContext) {
     let camera = test.app.services.camera.clone();
     assert_eq!(
         test.label(cx, "camera-scene"),
-        "Scene of the virtual camera: Same as the recorder (One)"
+        "Scene of the virtual camera: Same as recorder"
     );
     let to_end = ScrollDelta::Pixels(point(px(0.0), px(-5000.0)));
     test.act(cx, |window, cx| window.scroll("recorder-side", to_end, cx));
@@ -2123,7 +2152,7 @@ fn the_virtual_camera_has_a_scene_of_its_own(cx: &mut TestAppContext) {
         test.label(cx, "camera-scene").ends_with(": Deleted scene")
     });
     test.click(cx, "camera-scene");
-    test.click_last_label(cx, "Same as the recorder (One)");
+    test.click_last_label(cx, "Same as recorder");
     assert_eq!(camera.scene(), CameraScene::Active);
 }
 

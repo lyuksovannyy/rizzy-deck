@@ -521,6 +521,22 @@ mod tests {
     }
 
     #[test]
+    fn what_goes_over_the_canvas_is_marked_at_its_edge() {
+        let canvas = Rect::new(-10.0, -10.0, 1940.0, 1100.0);
+        let inside = Rect::new(100.0, 50.0, 400.0, 300.0);
+        assert_eq!(inside.within(canvas), inside);
+        let larger = Rect::new(-768.0, -432.0, 3456.0, 1944.0);
+        assert_eq!(larger.within(canvas), canvas);
+        let over_one_side = Rect::new(1800.0, 50.0, 400.0, 300.0);
+        assert_eq!(
+            over_one_side.within(canvas),
+            Rect::new(1800.0, 50.0, 130.0, 300.0)
+        );
+        let away = Rect::new(3000.0, 50.0, 400.0, 300.0);
+        assert_eq!(away.within(canvas), Rect::new(1930.0, 50.0, 0.0, 300.0));
+    }
+
+    #[test]
     fn moving_snaps_to_edges_and_the_middle() {
         let lines = SnapLines::new(CANVAS, []);
         let start = Rect::new(100.0, 100.0, 200.0, 100.0);

@@ -1100,11 +1100,9 @@ impl RecorderPage {
             CameraScene::Own(id) | CameraScene::Missing(id) => Some(id.clone()),
             CameraScene::Active => None,
         };
-        let same = match self.scene() {
-            Some(on) => format!("Same as the recorder ({})", on.name),
-            None => "Same as the recorder".to_owned(),
-        };
-        let mut scenes: Vec<(Option<SceneId>, SharedString)> = vec![(None, same.into())];
+        // The name of that scene is in the text below: it would be cut off here.
+        let mut scenes: Vec<(Option<SceneId>, SharedString)> =
+            vec![(None, "Same as recorder".into())];
         let all = self.scenes.scenes.iter();
         scenes.extend(all.map(|scene| (Some(scene.id.clone()), scene.name.clone().into())));
         let is_missing = matches!(shown, CameraScene::Missing(_));
@@ -1129,10 +1127,17 @@ impl RecorderPage {
             cx,
         );
         let about = match shown {
-            CameraScene::Active => "Shows the scene that is on in the recorder, whichever that is.",
-            CameraScene::Own(_) => "Shows this scene, whatever the recorder does.",
+            CameraScene::Active => match self.scene() {
+                Some(on) => format!(
+                    "Shows the scene that is on in the recorder, now \u{201c}{}\u{201d}.",
+                    on.name
+                ),
+                None => "Shows the scene that is on in the recorder.".to_owned(),
+            },
+            CameraScene::Own(_) => "Shows this scene, whatever the recorder does.".to_owned(),
             CameraScene::Missing(_) => {
                 "The scene it had is deleted, so it shows the one that is on in the recorder."
+                    .to_owned()
             }
         };
         let mut rows = vec![field("Scene", choice), hint(about, cx)];

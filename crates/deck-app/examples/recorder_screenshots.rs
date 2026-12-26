@@ -382,7 +382,7 @@ fn furnish(recorder: &RecorderHandle, folder: &Path) -> Result<()> {
             SceneItem::new(title, 80.0, 900.0, 680.0, 110.0),
             "Title",
         ));
-    scene.fps = FrameRate::FPS_30;
+    scene.fps = FrameRate::FPS_60;
     let mut scenes = SceneCollection::of(scene);
     scenes.scenes.push(Scene::new("Talking"));
     scenes.scenes.push(Scene::new("Break"));
