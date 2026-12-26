@@ -52,7 +52,8 @@
 //! # Permissions
 //!
 //! - Linux: write access to `/dev/uinput`. The error has the udev rule and the commands that grant
-//!   it; [`simulate::linux::uinput::check_access`] tests it.
+//!   it; [`simulate::linux::uinput::check_access`] tests it. A virtual keyboard, mouse or pointer
+//!   only exists from the first action that needs it.
 //! - Windows: none, but windows of programs that run as administrator ignore the input unless this
 //!   app runs as administrator too.
 //! - macOS: Accessibility, both to send input and to read window titles.

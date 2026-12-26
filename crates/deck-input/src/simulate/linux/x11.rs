@@ -88,7 +88,7 @@ impl XtestBackend {
     /// Connects to `DISPLAY`, unless
     /// [`NO_INPUT_DEVICES_ENV`](deck_core::platform::NO_INPUT_DEVICES_ENV) is set.
     pub fn open(text: TextOptions) -> Result<Self> {
-        crate::simulate::check_allowed()?;
+        crate::simulate::check_allowed(deck_core::platform::input_devices_allowed())?;
         Ok(Self {
             connection: Xtest::open()?,
             typist: Typist::new(text),

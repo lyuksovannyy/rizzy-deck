@@ -1,5 +1,6 @@
 //! Typing with the keys of a US keyboard, for where the active layout is known to be US.
 
+use super::text::Keys;
 use crate::error::{InputError, Result};
 use crate::session::Session;
 use deck_core::keys::Key;
@@ -54,11 +55,7 @@ pub(super) fn us_key(character: char) -> Option<(Key, bool)> {
 }
 
 /// Types ASCII text by pressing keys.
-pub(super) fn type_text(
-    text: &str,
-    delay: Duration,
-    press: &mut dyn FnMut(Key, bool) -> Result<()>,
-) -> Result<()> {
+pub(super) fn type_text(text: &str, delay: Duration, keys: &mut dyn Keys) -> Result<()> {
     let mut shifted = false;
     let mut result = Ok(());
     for character in text.chars() {
@@ -67,20 +64,20 @@ pub(super) fn type_text(
             break;
         };
         if shift != shifted {
-            result = press(Key::ShiftLeft, shift);
+            result = keys.press(Key::ShiftLeft, shift);
             if result.is_err() {
                 break;
             }
             shifted = shift;
         }
-        result = press(key, true).and_then(|()| press(key, false));
+        result = keys.press(key, true).and_then(|()| keys.press(key, false));
         if result.is_err() {
             break;
         }
         std::thread::sleep(delay);
     }
     if shifted {
-        result = result.and(press(Key::ShiftLeft, false));
+        result = result.and(keys.press(Key::ShiftLeft, false));
     }
     result
 }

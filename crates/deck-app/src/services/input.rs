@@ -190,6 +190,8 @@ impl Input {
                 }
                 let (sender, mut jobs) = flume::unbounded::<Job>();
                 let mut simulator = this.open_simulator(&open, sender);
+                // Whether it worked before, so that it may do so again without the user.
+                let mut is_lost = false;
                 loop {
                     let mut selector = Selector::new()
                         .recv(&ended, |_| Next::End)
@@ -202,12 +204,20 @@ impl Input {
                     let missing = (this.simulator.get().err())
                         .as_ref()
                         .and_then(missing_permission);
-                    let next = match missing {
-                        Some(_) => selector.wait_timeout(CHECK_EVERY).unwrap_or(Next::Check),
-                        None => selector.wait(),
+                    is_lost &= simulator.is_none();
+                    let next = match missing.is_some() || is_lost {
+                        true => selector.wait_timeout(CHECK_EVERY).unwrap_or(Next::Check),
+                        false => selector.wait(),
                     };
                     match next {
                         // The user has given it meanwhile, so nobody has to start the program again.
+                        Next::Check if is_lost => {
+                            if let Ok(again) = open() {
+                                let (sender, receiver) = flume::unbounded::<Job>();
+                                jobs = receiver;
+                                simulator = this.opened(Ok(again), sender);
+                            }
+                        }
                         Next::Check => {
                             if missing.is_some_and(|it| it.access() == Access::Granted) {
                                 let (sender, receiver) = flume::unbounded::<Job>();
@@ -218,6 +228,15 @@ impl Input {
                         Next::Job(job) => {
                             if let Some(simulator) = &mut simulator {
                                 job(&mut **simulator);
+                            }
+                            // The status has to say so, and why. Often it was only for a moment, such
+                            // as while another user had the screen.
+                            if simulator.as_ref().is_some_and(|it| it.is_broken()) {
+                                drop(simulator.take());
+                                let (sender, receiver) = flume::unbounded::<Job>();
+                                jobs = receiver;
+                                simulator = this.open_simulator(&open, sender);
+                                is_lost = true;
                             }
                         }
                         Next::Settings(section) if section == InputSettings::NAME => {
@@ -255,7 +274,15 @@ impl Input {
         jobs: Sender<Job>,
     ) -> Option<Box<dyn InputSimulator>> {
         self.simulator.starting();
-        match open() {
+        self.opened(open(), jobs)
+    }
+
+    fn opened(
+        &self,
+        simulator: Result<Box<dyn InputSimulator>, ServiceError>,
+        jobs: Sender<Job>,
+    ) -> Option<Box<dyn InputSimulator>> {
+        match simulator {
             Ok(simulator) => {
                 log::info!("keys are simulated with {}", simulator.backend());
                 self.diagnostics.clear_failure(ServiceId::Input);

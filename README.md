@@ -256,7 +256,8 @@ rizzy-deck --help
 
 `RIZZY_DECK_HOME` puts all of them below another folder, as a separate instance. With
 `RIZZY_DECK_NO_INPUT_DEVICES=1` the program creates no virtual keyboard or mouse, reads no input device and
-installs no input hook.
+installs no input hook. Without it, Linux sees a virtual keyboard once the program first presses a key, and a
+virtual mouse or pointer only once a macro clicks, scrolls or moves the pointer.
 
 ## Extensions
 

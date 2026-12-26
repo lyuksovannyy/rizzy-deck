@@ -55,6 +55,15 @@ pub trait InputSimulator: Send {
     /// applications see one more press, and stays held.
     fn key_tap(&mut self, key: Key) -> Result<()>;
 
+    /// Gets ready to press a shortcut, so that [`shortcut`](Self::shortcut) presses it at once. For
+    /// when the moment matters: on Linux the first key takes about a third of a second, in which
+    /// the desktop gets to know a virtual keyboard. Presses nothing.
+    fn prepare(&mut self, shortcut: Shortcut) -> Result<()>;
+
+    /// Whether something that this needs could not be created meanwhile. Then [`open`] says what is
+    /// missing, or gives one that works.
+    fn is_broken(&self) -> bool;
+
     /// Presses a shortcut like a person: modifiers down, the key or button, modifiers up. Modifiers
     /// that are held already stay held, and so does the key or button, see
     /// [`key_tap`](Self::key_tap).
@@ -106,6 +115,14 @@ pub trait InputSimulator: Send {
 pub trait Backend: Send {
     /// The name, for logs and errors.
     fn name(&self) -> &'static str;
+    /// See [`InputSimulator::prepare`]. Nothing to do where keys need no device.
+    fn prepare(&mut self, _shortcut: Shortcut) -> Result<()> {
+        Ok(())
+    }
+    /// See [`InputSimulator::is_broken`].
+    fn is_broken(&self) -> bool {
+        false
+    }
     /// Presses or releases a key.
     fn key(&mut self, key: Key, down: bool) -> Result<()>;
     /// Presses or releases a mouse button.
@@ -245,8 +262,8 @@ mod millis {
 }
 
 /// Whether this process may simulate input, which the user or a developer can forbid.
-pub(crate) fn check_allowed() -> Result<()> {
-    if input_devices_allowed() {
+pub(crate) fn check_allowed(is_allowed: bool) -> Result<()> {
+    if is_allowed {
         Ok(())
     } else {
         Err(InputError::unsupported(
@@ -258,12 +275,13 @@ pub(crate) fn check_allowed() -> Result<()> {
 
 /// Opens the input simulator for this session.
 ///
-/// It creates devices or connections, so keep it instead of opening one per action. An error says
+/// It creates connections, and devices when they are first needed, so keep it instead of opening one
+/// per action. An error says
 /// what is missing and how to get it, for example the udev rule for `/dev/uinput`.
 ///
 /// Refuses if [`NO_INPUT_DEVICES_ENV`] is set, before it touches anything.
 pub fn open(options: SimulatorOptions) -> Result<Box<dyn InputSimulator>> {
-    check_allowed()?;
+    check_allowed(input_devices_allowed())?;
     #[cfg(target_os = "linux")]
     return linux::open(options);
     #[cfg(target_os = "windows")]
@@ -378,6 +396,14 @@ impl<B: Backend> InputSimulator for Simulator<B> {
         self.backend.name()
     }
 
+    fn prepare(&mut self, shortcut: Shortcut) -> Result<()> {
+        self.backend.prepare(shortcut)
+    }
+
+    fn is_broken(&self) -> bool {
+        self.backend.is_broken()
+    }
+
     fn key_down(&mut self, key: Key) -> Result<()> {
         if !self.keys.contains(&key) {
             self.backend.key(key, true)?;
@@ -406,6 +432,9 @@ impl<B: Backend> InputSimulator for Simulator<B> {
     fn shortcut(&mut self, shortcut: Shortcut) -> Result<()> {
         let held: Modifiers = self.keys.iter().copied().collect();
         let missing = shortcut.modifiers.difference(held);
+        // Before the modifiers go down, or they would be held while a device is created.
+        self.backend
+            .prepare(Shortcut::new(missing, shortcut.trigger))?;
         self.with_keys(missing.keys(), |this| match shortcut.trigger {
             Trigger::Key(key) => this.key_tap(key),
             Trigger::Mouse(button) => this.button_click(button),

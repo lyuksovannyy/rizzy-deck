@@ -54,8 +54,21 @@ use deck_core::keys::Key;
 use deck_core::shortcut::Trigger;
 use std::collections::HashMap;
 
-/// Presses and releases a key of the backend that types.
-pub(super) type PressKey<'a> = &'a mut dyn FnMut(Key, bool) -> Result<()>;
+/// The keys of the backend that types.
+pub(super) trait Keys {
+    /// Makes sure that the first press goes out at once.
+    fn prepare(&mut self) -> Result<()> {
+        Ok(())
+    }
+    /// Presses or releases a key.
+    fn press(&mut self, key: Key, down: bool) -> Result<()>;
+}
+
+impl<F: FnMut(Key, bool) -> Result<()>> Keys for F {
+    fn press(&mut self, key: Key, down: bool) -> Result<()> {
+        self(key, down)
+    }
+}
 
 /// Picks a way of typing and keeps its connection.
 pub(super) struct Typist {
@@ -99,11 +112,11 @@ impl Typist {
         }
     }
 
-    pub fn type_text(&mut self, text: &str, press: PressKey<'_>) -> Result<()> {
+    pub fn type_text(&mut self, text: &str, keys: &mut dyn Keys) -> Result<()> {
         if self.options.method != TextMethod::Auto {
             let method = self.options.method;
             self.prepare(method, text)?;
-            return self.run(method, text, press);
+            return self.run(method, text, keys);
         }
         let mut tried = Vec::new();
         for method in candidates(&self.session, &self.options) {
@@ -114,7 +127,7 @@ impl Typist {
             match self.prepare(method, text) {
                 Ok(()) => {
                     log::debug!("typing {} characters with {method:?}", text.chars().count());
-                    return self.run(method, text, press);
+                    return self.run(method, text, keys);
                 }
                 Err(error) => {
                     let reason = error.to_string();
@@ -217,7 +230,7 @@ impl Typist {
         Ok(())
     }
 
-    fn run(&mut self, method: TextMethod, text: &str, press: PressKey<'_>) -> Result<()> {
+    fn run(&mut self, method: TextMethod, text: &str, keys: &mut dyn Keys) -> Result<()> {
         let delay = self.options.char_delay;
         let result = match method {
             TextMethod::VirtualKeyboard | TextMethod::KwinFakeInput => match &mut self.wayland {
@@ -232,11 +245,13 @@ impl Typist {
                 Some(portal) => portal.type_text(text, delay),
                 None => Ok(()),
             },
-            TextMethod::UsKeys => us::type_text(text, delay, press),
+            TextMethod::UsKeys => us::type_text(text, delay, keys),
             TextMethod::ClipboardPaste => {
                 let shortcut = self.options.paste_shortcut;
+                // Not while the text is on the clipboard, where it only has a certain time.
+                keys.prepare()?;
                 clipboard::paste(text, self.options.paste_timeout, || {
-                    press_shortcut(shortcut, press)
+                    press_shortcut(shortcut, keys)
                 })
             }
             TextMethod::Auto => Ok(()),
@@ -253,26 +268,26 @@ impl Typist {
     }
 }
 
-fn press_shortcut(shortcut: deck_core::shortcut::Shortcut, press: PressKey<'_>) -> Result<()> {
+fn press_shortcut(shortcut: deck_core::shortcut::Shortcut, keys: &mut dyn Keys) -> Result<()> {
     let Trigger::Key(key) = shortcut.trigger else {
         return Err(InputError::service(
             "clipboard",
             format!("the paste shortcut {shortcut} has no key"),
         ));
     };
-    let keys: Vec<Key> = shortcut.modifiers.keys().chain([key]).collect();
+    let sequence: Vec<Key> = shortcut.modifiers.keys().chain([key]).collect();
     let mut result = Ok(());
     let mut down = 0;
-    for key in &keys {
-        result = press(*key, true);
+    for key in &sequence {
+        result = keys.press(*key, true);
         if result.is_err() {
             break;
         }
         down += 1;
     }
     std::thread::sleep(std::time::Duration::from_millis(10));
-    for key in keys[..down].iter().rev() {
-        result = result.and(press(*key, false));
+    for key in sequence[..down].iter().rev() {
+        result = result.and(keys.press(*key, false));
     }
     result
 }
