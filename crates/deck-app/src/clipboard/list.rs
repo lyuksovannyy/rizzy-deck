@@ -214,6 +214,11 @@ impl List {
         self.go_to(row);
     }
 
+    /// Stays with the current entry, wherever it goes.
+    pub fn choose_current(&mut self) {
+        self.is_chosen = true;
+    }
+
     fn go_to(&mut self, row: usize) {
         self.is_chosen = true;
         self.current = row.min(self.rows.len().saturating_sub(1));

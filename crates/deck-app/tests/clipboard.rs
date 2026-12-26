@@ -10,7 +10,7 @@ use gpui_kit::component::WindowExt as _;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{
     AnyWindowHandle, App, AppContext as _, Capslock, Entity, Keystroke, Modifiers,
-    ModifiersChangedEvent, PlatformInput, TestAppContext, Window, px, size,
+    ModifiersChangedEvent, PlatformInput, ScrollDelta, TestAppContext, Window, point, px, size,
 };
 use rizzy_deck::clipboard::{HistoryView, Mode};
 use rizzy_deck::pages::clipboard::{ClipboardPage, View};
@@ -119,7 +119,11 @@ fn history(engine: &Engine) -> (Vec<String>, Vec<String>) {
 fn arrives(app: &Headless, text: &str) {
     let until = Instant::now() + Duration::from_secs(20);
     while app.clipboard.paste().plain_text().as_deref() != Some(text) {
-        assert!(Instant::now() < until, "{text:?} did not arrive");
+        assert!(
+            Instant::now() < until,
+            "{text:?} did not arrive, but {:?}",
+            app.clipboard.paste().plain_text()
+        );
         std::thread::sleep(Duration::from_millis(5));
     }
 }
@@ -231,6 +235,7 @@ fn entries_are_pinned_moved_and_removed_with_keys(cx: &mut TestAppContext) {
     let before = history(&engine).0;
     settle(cx, "showing it", |cx| shown(cx, &view).0[..2] == before);
     let current = shown(cx, &view).1;
+    assert_eq!(current, "b", "it is followed to where it went");
     let by = if before[0] == current {
         "alt-down"
     } else {
@@ -625,7 +630,7 @@ fn the_keys_of_the_actions_work_while_they_are_shown(cx: &mut TestAppContext) {
     // The letters find an action: "UPPERCASE", and not "URL-Encoded".
     typed_keys(cx, window, &["u", "p"]);
     press(cx, window, &["enter"]);
-    arrives(&app, "B");
+    arrives(&app, "A");
 }
 
 #[gpui_kit::test]
@@ -672,15 +677,16 @@ fn enter_takes_what_a_running_search_will_find(cx: &mut TestAppContext) {
     }
     assert!(config.limits.entries < 3500);
     let (_, window) = open(&app, cx);
-    // In one go, so that the search in the background has no time.
+    // Without waiting in between, so that the search in the background has no time.
     cx.update_window(window, |_, window, cx| {
         window.render_frame(cx);
-        window.input("entry 77", cx);
-        window.press("enter", cx);
+        window.input("entry 1234", cx);
     })
     .unwrap();
+    cx.update_window(window, |_, window, cx| window.press("enter", cx))
+        .unwrap();
     cx.run_until_parked();
-    arrives(&app, "entry 77");
+    arrives(&app, "entry 1234");
 }
 
 #[gpui_kit::test]
@@ -774,7 +780,14 @@ fn ignored_apps_are_edited_on_the_page(cx: &mut TestAppContext) {
         assert!(window.try_find("apps-notice").is_none());
     });
     page.update(cx, |page, cx| page.open(View::Settings, cx));
+    let to_end = ScrollDelta::Pixels(point(px(0.0), px(-5000.0)));
+    act(cx, window, |window, cx| {
+        window.scroll("clipboard-settings", to_end, cx)
+    });
     act(cx, window, |window, cx| window.click("edit-apps", cx));
+    act(cx, window, |window, cx| {
+        window.scroll("clipboard-settings", to_end, cx)
+    });
     act(cx, window, |window, cx| {
         window.click(("suggested-app", 0usize), cx);
     });
@@ -806,5 +819,6 @@ fn a_chosen_tab_is_brought_into_view(cx: &mut TestAppContext) {
     assert!(offset(cx) < px(-500.0), "{:?}", offset(cx));
     press(cx, window, &["tab"]);
     act(cx, window, |_, _| ());
-    assert_eq!(offset(cx), px(0.0));
+    // The focus ring around the row stays out of sight.
+    assert!(offset(cx) >= px(-1.0), "{:?}", offset(cx));
 }

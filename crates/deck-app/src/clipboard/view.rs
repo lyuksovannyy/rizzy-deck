@@ -958,7 +958,11 @@ impl HistoryView {
                     self.hand_over(cx);
                 }
             }
-            Act::Pin(pinned) => engine.set_pinned(&ids, pinned),
+            Act::Pin(pinned) => {
+                // It moves to another section, and what comes next is about it as well.
+                self.list.choose_current();
+                engine.set_pinned(&ids, pinned);
+            }
             Act::MovePin(by) => {
                 for id in ids {
                     engine.move_pin(id, by);
