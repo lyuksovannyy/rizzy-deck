@@ -9,11 +9,12 @@ use super::look::Words as _;
 use super::picker::{Choice, Picker, PickerEvent, picker_button};
 use super::record::{RecordEvent, RecordPanel};
 use super::{Redo, TestRun, Undo};
+use crate::builtin_keys::{self, Where};
 use crate::services::{BindingHealth, BindingId, Services, Trial, sentence};
 use crate::theme::{ActiveTokens as _, radius, text, u};
 use crate::ui::{
-    DISABLED, Keycaps, ROW_INSET, SectionHeader, Segmented, ShortcutField, ShortcutFieldEvent,
-    Switch, icon,
+    ActionTooltip as _, DISABLED, Keycaps, ROW_INSET, SectionHeader, Segmented, ShortcutField,
+    ShortcutFieldEvent, Switch, icon,
 };
 use deck_hotkeys::BindingState;
 use deck_macros::{
@@ -645,14 +646,19 @@ impl MacroEditor {
             }
             "space" if !held.modified() => self.toggle_enabled(&path, window, cx),
             "delete" | "backspace" if !held.modified() => self.remove(&path, window, cx),
-            "d" if held.secondary(cx) => self.duplicate(&path, window, cx),
-            "up" | "down" if held.alt => {
-                self.rearrange(window, cx, |makro| edit::step(makro, &path, key == "down"));
+            _ if builtin_keys::DUPLICATE_ACTION.pressed(keystroke) => {
+                self.duplicate(&path, window, cx)
             }
-            "left" if held.alt => {
+            _ if builtin_keys::MOVE_ACTION_UP.pressed(keystroke) => {
+                self.rearrange(window, cx, |makro| edit::step(makro, &path, false));
+            }
+            _ if builtin_keys::MOVE_ACTION_DOWN.pressed(keystroke) => {
+                self.rearrange(window, cx, |makro| edit::step(makro, &path, true));
+            }
+            _ if builtin_keys::LEAVE_BLOCK.pressed(keystroke) => {
                 self.rearrange(window, cx, |makro| edit::leave(makro, &path));
             }
-            "right" if held.alt => {
+            _ if builtin_keys::ENTER_BLOCK.pressed(keystroke) => {
                 self.rearrange(window, cx, |makro| edit::enter(makro, &path));
             }
             _ => return false,
@@ -919,7 +925,7 @@ impl MacroEditor {
                 .ghost()
                 .small()
                 .icon(icon(name, 16.0, tokens.text_secondary.opacity(strength)))
-                .tooltip_with_action(label, action, Some("Macros"))
+                .tooltip_with_keys(label, action, "Macros", cx)
                 .accessibility_label(label)
                 .disabled(!can)
         };
@@ -962,10 +968,11 @@ impl MacroEditor {
                     .icon(icon(test_icon, 12.0, tokens.text.opacity(strength)))
                     .words(test_label)
                     .disabled(!can_test)
-                    .tooltip_with_action(
+                    .tooltip_with_keys(
                         "Runs the macro once, 3 seconds after the click",
                         &TestRun,
-                        Some("Macros"),
+                        "Macros",
+                        cx,
                     )
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.toggle_test(window, cx);
@@ -1637,12 +1644,27 @@ impl MacroEditor {
                 let down: Change = |this, path, window, cx| {
                     this.rearrange(window, cx, |makro| edit::step(makro, path, true));
                 };
-                menu.item(item("Duplicate", "copy", "Mod+D", Self::duplicate))
-                    .item(toggle)
-                    .item(item("Move up", "arrow-up", "Alt+Up", up))
-                    .item(item("Move down", "arrow-down", "Alt+Down", down))
-                    .separator()
-                    .item(item("Delete", "trash-2", "Delete", Self::remove))
+                menu.item(item(
+                    "Duplicate",
+                    "copy",
+                    builtin_keys::DUPLICATE_ACTION.keys,
+                    Self::duplicate,
+                ))
+                .item(toggle)
+                .item(item(
+                    "Move up",
+                    "arrow-up",
+                    builtin_keys::MOVE_ACTION_UP.keys,
+                    up,
+                ))
+                .item(item(
+                    "Move down",
+                    "arrow-down",
+                    builtin_keys::MOVE_ACTION_DOWN.keys,
+                    down,
+                ))
+                .separator()
+                .item(item("Delete", "trash-2", "Delete", Self::remove))
             })
     }
 
@@ -1958,11 +1980,13 @@ pub(super) fn drop_mark<T: 'static>(group: SharedString, left: f32, accent: Hsla
         .group_drag_over::<T>(group, move |style| style.bg(accent))
 }
 
-/// What the keys do in the two lists.
+/// What the keys do in the two lists. Those that a shortcut of the user has are left out.
 fn render_keys(window: &Window, cx: &App) -> impl IntoElement + use<> {
     let tokens = cx.tokens();
-    let line = |text: &'static str, keys: &[&str]| {
+    let line = |text: &'static str, keys: Vec<&'static str>| {
         div()
+            .id(text)
+            .test_support()
             .flex_none()
             .h(u(28.0))
             .flex()
@@ -1973,8 +1997,22 @@ fn render_keys(window: &Window, cx: &App) -> impl IntoElement + use<> {
                 div()
                     .flex()
                     .gap(u(8.0))
-                    .children(keys.iter().map(|keys| Keycaps::parse(keys))),
+                    .children(keys.into_iter().map(Keycaps::parse)),
             )
+    };
+    // Keys with the same title share a line.
+    let lines = |place: Where| {
+        let mut lines: Vec<(&'static str, Vec<&'static str>)> = Vec::new();
+        for key in builtin_keys::ALL.iter().filter(|key| key.place == place) {
+            if builtin_keys::are_replaced(key.keys, cx) {
+                continue;
+            }
+            match lines.iter_mut().find(|(title, _)| *title == key.title) {
+                Some((_, keys)) => keys.push(key.keys),
+                None => lines.push((key.title, vec![key.keys])),
+            }
+        }
+        lines.into_iter().map(|(title, keys)| line(title, keys))
     };
     let title = |text: &'static str| {
         div()
@@ -1984,6 +2022,7 @@ fn render_keys(window: &Window, cx: &App) -> impl IntoElement + use<> {
             .text_color(tokens.text_tertiary)
             .child(text)
     };
+    let list = |id: &'static str| div().id(id).test_support().flex().flex_col();
     div()
         .id("keys-list")
         .test_support()
@@ -1995,24 +2034,19 @@ fn render_keys(window: &Window, cx: &App) -> impl IntoElement + use<> {
         .text_size(u(text::BODY))
         .text_color(tokens.text)
         .child(title("Actions"))
-        .child(line("Select", &["Up", "Down"]))
-        .child(line("Open or close", &["Enter"]))
-        .child(line("Add below", &["A"]))
-        .child(line("Turn on or off", &["Space"]))
-        .child(line("Duplicate", &["Mod+D"]))
-        .child(line("Delete", &["Delete"]))
-        .child(line("Move", &["Alt+Up", "Alt+Down"]))
-        .child(line(
-            "Move out of or into a block",
-            &["Alt+Left", "Alt+Right"],
-        ))
+        .child(
+            list("keys-of-actions")
+                .flex_none()
+                .child(line("Select", vec!["Up", "Down"]))
+                .children(lines(Where::MacroActions)),
+        )
         .child(div().flex_none().h(u(8.0)))
         .child(title("List of macros"))
-        .child(line("Edit", &["Enter"]))
-        .child(line("Turn on or off", &["Space"]))
-        .child(line("Duplicate", &["Mod+D"]))
-        .child(line("Delete", &["Delete"]))
-        .child(line("Move", &["Alt+Up", "Alt+Down"]))
+        .child(
+            list("keys-of-macros")
+                .flex_none()
+                .children(lines(Where::MacroList)),
+        )
 }
 
 fn binding_of(id: &MacroId) -> BindingId {
