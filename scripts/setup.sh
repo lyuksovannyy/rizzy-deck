@@ -29,6 +29,8 @@
 #
 # This has to run with the bash 3.2 of macOS: no associative arrays, no mapfile, no ${x,,}.
 set -euo pipefail
+# cd must go where it is told, and print nothing.
+unset CDPATH
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SELF=scripts/setup.sh
@@ -1420,7 +1422,10 @@ if [[ -n "$BINARY" ]]; then
     echo "error: $BINARY is not executable. If it is the program: chmod +x $(quoted "$BINARY")" >&2
     exit 2
   fi
-  BINARY="$(cd "$(dirname "$BINARY")" && pwd)/$(basename "$BINARY")"
+  # Without cd: CDPATH would lead it elsewhere, and a name may start with a dash.
+  case "$BINARY" in /*) ;; *) BINARY="$PWD/$BINARY" ;; esac
+  # An app on macOS is a folder, and may be given with its slash.
+  BINARY="${BINARY%/}"
 fi
 
 # For what fails without going through "run".

@@ -55,7 +55,8 @@ case "${1:-}" in
     rmdir "$NOTICES" "$DEST/share/licenses" 2>/dev/null || true
     refresh
     # What refresh makes is of no use without any launcher entry.
-    if ! compgen -G "$DEST/share/applications/*.desktop" >/dev/null; then
+    # Entries may also be in folders below it, where Wine puts its own.
+    if [[ -z "$(find "$DEST/share/applications" -name '*.desktop' -print -quit 2>/dev/null)" ]]; then
       rm -f "$DEST/share/applications/mimeinfo.cache"
     fi
     echo "Removed rizzy-deck from $DEST. Settings and content are still there."

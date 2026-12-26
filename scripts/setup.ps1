@@ -373,9 +373,9 @@ function Test-Binary {
 
 # Whether it had to be copied.
 function Copy-Changed($from, $to) {
-    if (-not $DryRun -and (Test-Path $to) -and (Get-FileHash $from).Hash -eq (Get-FileHash $to).Hash) { return $false }
+    if (-not $DryRun -and (Test-Path $to) -and (Get-FileHash -LiteralPath $from).Hash -eq (Get-FileHash $to).Hash) { return $false }
     Say "  > Copy-Item ""$from"" ""$to"""
-    if (-not $DryRun) { Copy-Item $from $to -Force }
+    if (-not $DryRun) { Copy-Item -LiteralPath $from -Destination $to -Force }
     return $true
 }
 
@@ -448,7 +448,7 @@ function Invoke-Install {
     $from = if ($Binary) { $Binary } else { Join-Path $built "rizzy-deck.exe" }
     if ($Binary) { Test-Binary }
     if (-not $DryRun) {
-        if (-not (Test-Path $from)) { throw "There is no program at $from. $self -Build makes it." }
+        if (-not (Test-Path -LiteralPath $from)) { throw "There is no program at $from. $self -Build makes it." }
         Stop-RizzyDeck $program
         New-Item -ItemType Directory -Force (Join-Path $folder "licenses") | Out-Null
     }
