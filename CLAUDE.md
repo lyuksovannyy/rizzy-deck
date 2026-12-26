@@ -100,7 +100,7 @@ never a literal in a view.
   temporary `RIZZY_DECK_HOME`.
 - **Never run `scripts/setup.sh` on this machine without `--dry-run`**: it installs packages and can change
   groups, udev rules and kernel modules. After a change to it, run `scripts/test-setup.sh`, which uses stand-ins
-  for every command; for a real run use a container (`~/Scripts/debian.sh`). It has to work with bash 3.2
+  for every command; for a real run use a container. It has to work with bash 3.2
   (macOS), and `setup.ps1` with Windows PowerShell 5.1.
 - Feature work happens in its own git worktree on a `feat/<name>` branch, is committed in small commits and
   pushed to `origin`. `main` only receives merges.
@@ -113,27 +113,20 @@ never a literal in a view.
   is not decided, so do not add other triggers.
 - macOS 14.2 is the oldest version. `docs/macos.md` has the packaging, the permissions, and what is still
   to be tried on a Mac. Keep it up to date when a feature changes there.
-- Reference code on this machine (read-only): the Sunbird call recorder at
-  `~/.t3/scratch/2026-12-22-can-you-make-sunbird-discord-35c0f079`, and clones of pushie and beamie at
-  `~/.cache/rizzy-deck/ref/`. `~/.cache/rizzy-deck/ref/core-api.md` summarizes `deck-core`'s public API.
+- **Nothing of one machine goes into the repository**: no home folder, user or host name, mount point or
+  private build folder in code, scripts, tests, documents or screenshots. Paths are found at run time or come
+  from an option or the environment; examples use made-up ones such as `/home/you`. Run
+  `scripts/check-paths.sh` before a commit. Where the worktrees, the build output and the reference code are
+  on a particular computer is written in notes outside the repository (`CLAUDE.local.md`, or a `CLAUDE.md` in
+  the folder above the worktrees).
 
-## Building on this machine
+## Building
 
-The repository is in `~/Projects/Rust/rizzy-deck`, and worktrees are in `~/ai-worktrees/rizzy-deck/<branch>`,
-with dashes for slashes. In every shell that runs cargo, from inside the checkout:
-
-```sh
-. ~/ai-worktrees/rizzy-deck/env.sh
-```
-
-It gives every checkout a build directory of its own, `/mnt/windows/ai-builds/rizzy-deck/<worktree>` (`main`
-for the main checkout), and sets the job cap and the paths of `libclang`, which bindgen needs for PipeWire and
-QuickJS and which is not installed system-wide. The cargo script in `~/.local/bin` removes the previous build
-after each successful one. Never share a build directory between checkouts, and never create a `target/` inside
-one. Run one cargo command at a time.
-
-`scripts/check-macos.sh` uses stand-ins for the C compiler and has a build directory of its own. Never link a
-real macOS build from it.
-
-`main` is merged into only at the last stage. Several branches are first put together on a copy of `main` in a
-worktree of its own, and checked there.
+- `libclang` is needed by bindgen for PipeWire and QuickJS; where it is not installed system-wide, set
+  `LIBCLANG_PATH` (see the README and `scripts/setup.sh`).
+- Every checkout and worktree has a build directory of its own. Never share one between checkouts, and run one
+  cargo command at a time in each.
+- `scripts/check-macos.sh` uses stand-ins for the C compiler and has a build directory of its own. Never link a
+  real macOS build from it.
+- `main` is merged into only at the last stage. Several branches are first put together on a copy of `main` in
+  a worktree of its own, and checked there.
