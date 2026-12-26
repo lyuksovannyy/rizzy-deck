@@ -8,11 +8,13 @@
 //! buttons, keys and text arrive. That server ignores modifier keys from XTEST, so shortcuts were
 //! only seen working through KWin. It was not run against X.Org.
 
+use super::exact::ExactKeys;
 use super::text::{Typist, batches, keysym};
 use crate::display::{self, Display, Point, Rect};
 use crate::error::{InputError, Result};
 use crate::simulate::{Backend, Remainder, TextOptions};
 use crate::x11::{connect, error};
+use deck_core::injected::{Out, OwnInput};
 use deck_core::keys::{Key, MouseButton};
 use std::time::Duration;
 use x11rb::connection::{Connection, RequestConnection};
@@ -36,16 +38,17 @@ pub struct XtestBackend {
     connection: Xtest,
     typist: Typist,
     wheel: (Remainder, Remainder),
+    own: OwnInput,
 }
 
 /// A connection to a server that has XTEST.
-struct Xtest {
+pub(super) struct Xtest {
     connection: RustConnection,
     screen: usize,
 }
 
 impl Xtest {
-    fn open() -> Result<Self> {
+    pub(super) fn open() -> Result<Self> {
         let (connection, screen) = connect()?;
         let present = connection
             .extension_information(xtest::X11_EXTENSION_NAME)
@@ -78,6 +81,15 @@ impl Xtest {
             .map_err(error)
     }
 
+    fn key(&self, key: Key, down: bool) -> Result<()> {
+        let kind = if down {
+            KEY_PRESS_EVENT
+        } else {
+            KEY_RELEASE_EVENT
+        };
+        self.send(kind, keycode(key)?, 0, 0)
+    }
+
     fn click(&self, button: u8) -> Result<()> {
         self.send(BUTTON_PRESS_EVENT, button, 0, 0)?;
         self.send(BUTTON_RELEASE_EVENT, button, 0, 0)
@@ -87,12 +99,13 @@ impl Xtest {
 impl XtestBackend {
     /// Connects to `DISPLAY`, unless
     /// [`NO_INPUT_DEVICES_ENV`](deck_core::platform::NO_INPUT_DEVICES_ENV) is set.
-    pub fn open(text: TextOptions) -> Result<Self> {
+    pub fn open(text: TextOptions, own: OwnInput) -> Result<Self> {
         crate::simulate::check_allowed(deck_core::platform::input_devices_allowed())?;
         Ok(Self {
             connection: Xtest::open()?,
             typist: Typist::new(text),
             wheel: Default::default(),
+            own,
         })
     }
 }
@@ -119,13 +132,37 @@ fn wheel_buttons(dx: i32, dy: i32) -> impl Iterator<Item = u8> {
         })
 }
 
-fn press_key(connection: &Xtest, key: Key, down: bool) -> Result<()> {
-    let kind = if down {
-        KEY_PRESS_EVENT
+impl ExactKeys for Xtest {
+    fn is_alive(&mut self) -> bool {
+        let sent = self.connection.get_input_focus();
+        sent.is_ok_and(|cookie| cookie.reply().is_ok())
+    }
+
+    fn press(&mut self, key: Key, down: bool) -> Result<()> {
+        self.key(key, down)
+    }
+}
+
+/// A key on its way to the server, which has always handled it when this returns.
+struct Press<'a>(&'a Xtest, Key);
+
+impl Out<InputError> for Press<'_> {
+    fn write(&mut self, down: bool) -> Result<()> {
+        self.0.key(self.1, down)
+    }
+
+    fn has_exact(&mut self) -> bool {
+        true
+    }
+}
+
+fn press_key(own: &OwnInput, connection: &Xtest, key: Key, down: bool) -> Result<()> {
+    let mut out = Press(connection, key);
+    if down {
+        own.press(key, &mut out)
     } else {
-        KEY_RELEASE_EVENT
-    };
-    connection.send(kind, keycode(key)?, 0, 0)
+        own.release(key, &mut out)
+    }
 }
 
 impl Backend for XtestBackend {
@@ -134,7 +171,7 @@ impl Backend for XtestBackend {
     }
 
     fn key(&mut self, key: Key, down: bool) -> Result<()> {
-        press_key(&self.connection, key, down)
+        press_key(&self.own, &self.connection, key, down)
     }
 
     fn button(&mut self, button: MouseButton, down: bool) -> Result<()> {
@@ -172,9 +209,9 @@ impl Backend for XtestBackend {
     }
 
     fn type_text(&mut self, text: &str) -> Result<()> {
-        let connection = &self.connection;
+        let (own, connection) = (&self.own, &self.connection);
         self.typist
-            .type_text(text, &mut |key, down| press_key(connection, key, down))
+            .type_text(text, &mut |key, down| press_key(own, connection, key, down))
     }
 
     fn displays(&mut self) -> Result<Vec<Display>> {

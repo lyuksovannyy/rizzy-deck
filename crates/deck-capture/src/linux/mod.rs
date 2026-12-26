@@ -22,9 +22,13 @@ use deck_core::media::SourceKind;
 use deck_core::platform::PlatformError;
 use std::time::Duration;
 
+#[derive(Debug)]
 pub(crate) struct LinuxPlatform {
     #[cfg_attr(not(feature = "pipewire"), allow(dead_code))]
     tokens: TokenStore,
+    /// Asked at every listing, over a connection that lives as long as this.
+    #[cfg(feature = "pipewire")]
+    portal: portal::Questions,
     /// Whether the X server, if there is one, is only there for the windows of X programs.
     wayland: bool,
 }
@@ -33,6 +37,8 @@ impl LinuxPlatform {
     pub(crate) fn new(tokens: TokenStore) -> Self {
         Self {
             tokens,
+            #[cfg(feature = "pipewire")]
+            portal: portal::Questions::default(),
             wayland: is_wayland(),
         }
     }
@@ -57,7 +63,63 @@ impl LinuxPlatform {
         key: &str,
         options: &CaptureOptions,
     ) -> Result<CaptureStream, CaptureError> {
-        portal::open_screen(target, key, self.tokens.clone(), options)
+        let address = self.portal.address.clone();
+        portal::open_screen(address, target, key, self.tokens.clone(), options)
+    }
+
+    /// The entries that open the portal's picker.
+    #[cfg(feature = "pipewire")]
+    fn picker_sources(&self) -> Result<Vec<CaptureSource>, CaptureError> {
+        let targets = self.portal.screen_targets()?;
+        let entries = [
+            (PickTarget::Display, "Display", "portal:display"),
+            (PickTarget::Window, "Window", "portal:window"),
+        ];
+        Ok(entries
+            .into_iter()
+            .filter(|(target, ..)| targets.contains(target))
+            .map(|(target, name, id)| {
+                let spec = SourceSpec::Picker {
+                    target,
+                    key: id.into(),
+                };
+                CaptureSource::new(spec, id, name).detail("Chosen in the system's dialog")
+            })
+            .collect())
+    }
+
+    /// Whether it is sure that no portal has a picker for this. One that does not answer may have.
+    #[cfg(feature = "pipewire")]
+    fn has_no_picker(&self, target: PickTarget) -> bool {
+        match self.portal.screen_targets() {
+            Ok(targets) => target != PickTarget::Any && !targets.contains(&target),
+            Err(error) => matches!(error, CaptureError::PortalMissing { .. }),
+        }
+    }
+
+    #[cfg(not(feature = "pipewire"))]
+    fn has_no_picker(&self, _: PickTarget) -> bool {
+        true
+    }
+
+    #[cfg(not(feature = "pipewire"))]
+    fn picker_sources(&self) -> Result<Vec<CaptureSource>, CaptureError> {
+        Err(built_without_pipewire())
+    }
+
+    /// Whether the desktop portal has a camera. Shows no dialog.
+    #[cfg(feature = "pipewire")]
+    fn portal_has_camera(&self) -> bool {
+        self.portal.camera_present().unwrap_or_else(|error| {
+            // Not a problem worth telling: most desktops without a portal have no camera there either.
+            log::debug!("no cameras from the portal: {error}");
+            false
+        })
+    }
+
+    #[cfg(not(feature = "pipewire"))]
+    fn portal_has_camera(&self) -> bool {
+        false
     }
 
     #[cfg(not(feature = "pipewire"))]
@@ -84,47 +146,6 @@ fn is_wayland() -> bool {
         || std::env::var_os("XDG_SESSION_TYPE").is_some_and(|kind| kind == "wayland")
 }
 
-/// The entries that open the portal's picker.
-#[cfg(feature = "pipewire")]
-fn picker_sources() -> Result<Vec<CaptureSource>, CaptureError> {
-    let targets = portal::screen_targets()?;
-    let entries = [
-        (PickTarget::Display, "Display", "portal:display"),
-        (PickTarget::Window, "Window", "portal:window"),
-    ];
-    Ok(entries
-        .into_iter()
-        .filter(|(target, ..)| targets.contains(target))
-        .map(|(target, name, id)| {
-            let spec = SourceSpec::Picker {
-                target,
-                key: id.into(),
-            };
-            CaptureSource::new(spec, id, name).detail("Chosen in the system's dialog")
-        })
-        .collect())
-}
-
-#[cfg(not(feature = "pipewire"))]
-fn picker_sources() -> Result<Vec<CaptureSource>, CaptureError> {
-    Err(built_without_pipewire())
-}
-
-/// Whether the desktop portal has a camera. Shows no dialog.
-#[cfg(feature = "pipewire")]
-fn portal_has_camera() -> bool {
-    portal::camera_present().unwrap_or_else(|error| {
-        // Not a problem worth telling: most desktops without a portal have no camera there either.
-        log::debug!("no cameras from the portal: {error}");
-        false
-    })
-}
-
-#[cfg(not(feature = "pipewire"))]
-fn portal_has_camera() -> bool {
-    false
-}
-
 /// Adds the camera of the portal, which does not say what it is before access is granted. That is
 /// why it is only listed if no camera was found directly: it would be one of those again.
 fn add_portal_camera(listing: &mut SourceListing, present: impl FnOnce() -> bool) {
@@ -142,13 +163,13 @@ impl Platform for LinuxPlatform {
     fn sources(&self) -> SourceListing {
         let mut listing = SourceListing::default();
         if self.wayland {
-            listing.add(picker_sources());
+            listing.add(self.picker_sources());
         } else {
             listing.add(x11::displays());
             listing.add(x11::windows());
         }
         listing.add(v4l2::cameras());
-        add_portal_camera(&mut listing, portal_has_camera);
+        add_portal_camera(&mut listing, || self.portal_has_camera());
         listing
     }
 
@@ -179,7 +200,9 @@ impl Platform for LinuxPlatform {
             SourceSpec::Window { id, app, title } => x11::open_window(id, app, title, options),
             SourceSpec::Camera { id } => v4l2::open(id, options),
             #[cfg(feature = "pipewire")]
-            SourceSpec::PortalCamera { name } => portal::open_camera(name.clone(), options),
+            SourceSpec::PortalCamera { name } => {
+                portal::open_camera(self.portal.address.clone(), name.clone(), options)
+            }
             #[cfg(not(feature = "pipewire"))]
             SourceSpec::PortalCamera { .. } => Err(built_without_pipewire()),
             SourceSpec::Image { .. }
@@ -206,6 +229,15 @@ impl Platform for LinuxPlatform {
             _ => Err(unsupported("capturing a portal source with ffmpeg")),
         }
     }
+
+    fn without_question(&self, target: PickTarget) -> Option<SourceSpec> {
+        if self.wayland || target == PickTarget::Window || !self.has_no_picker(target) {
+            return None;
+        }
+        let name = x11::primary_display()
+            .inspect_err(|error| log::debug!("no X11 display instead of the picker: {error}"));
+        Some(SourceSpec::Display { id: name.ok()? })
+    }
 }
 
 /// `CLOCK_MONOTONIC`, which stamps the frames of PipeWire and V4L2.
@@ -226,8 +258,8 @@ mod tests {
     fn displays_of_xwayland_are_refused() {
         let dir = tempfile::tempdir().unwrap();
         let platform = LinuxPlatform {
-            tokens: TokenStore::new(&Paths::with_root(dir.path())),
             wayland: true,
+            ..LinuxPlatform::new(TokenStore::new(&Paths::with_root(dir.path())))
         };
         let spec = SourceSpec::Display { id: "DP-1".into() };
         let options = CaptureOptions::default();

@@ -112,8 +112,8 @@ pub use route::{
     ParseSoundError, RouteDestination, RouteDevice, RouteSource, RouteState, RouteStatus,
 };
 pub use router::{
-    DirectRecorder, MicrophoneState, RealMicrophone, Router, RouterEvent, RouterOptions,
-    SystemMicrophone,
+    DirectRecorder, MicrophoneMute, MicrophoneState, RealMicrophone, Router, RouterEvent,
+    RouterOptions, SystemMicrophone,
 };
 pub use rules::{
     DeviceRef, MatchField, ParseDeviceError, PlannedRoute, RouteMode, RoutingRule, is_routable,

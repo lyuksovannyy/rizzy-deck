@@ -16,13 +16,18 @@
 //! between a click and [`move_to`](Backend::move_to), and once more when it is dropped. A desktop
 //! that hangs for longer than that can still mix up the order or miss the last event.
 //!
+//! A key that belongs to one of our own shortcuts takes the way of [`exact`](super::exact) while that
+//! shortcut is lifted, and is noted otherwise: see [`deck_core::injected`].
+//!
 //! The pointer capture of the radial menus, which reads `/dev/input`, tells these devices by
 //! [`DEVICE_NAME_PREFIX`] and ignores them.
 
+use super::exact::Exact;
 use super::text::{Keys, Typist};
 use crate::display::{Point, Rect};
 use crate::error::{InputError, Result};
 use crate::simulate::{ABS_MAX, Backend, Remainder, TextOptions, abs_value};
+use deck_core::injected::{Out, OwnInput};
 use deck_core::keys::{Key, MouseButton};
 use deck_core::platform::input_devices_allowed;
 use deck_core::shortcut::{Shortcut, Trigger};
@@ -37,7 +42,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 /// All virtual devices of this crate have names that start with this.
-pub const DEVICE_NAME_PREFIX: &str = "rizzy-deck virtual";
+pub use deck_core::injected::DEVICE_NAME_PREFIX;
 
 /// The udev rule that gives the person at the seat access to `/dev/uinput`.
 pub const UDEV_RULE: &str =
@@ -95,6 +100,8 @@ struct Devices {
     last_event: Option<(Instant, Target)>,
     last_abs: (i32, i32),
     wheel: Wheel,
+    own: OwnInput,
+    exact: Exact,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -185,15 +192,23 @@ fn access_error(error: io::Error) -> InputError {
 impl UinputBackend {
     /// Checks that devices can be created, and creates none. Refuses if
     /// [`NO_INPUT_DEVICES_ENV`](deck_core::platform::NO_INPUT_DEVICES_ENV) is set.
-    pub fn open(text: TextOptions) -> Result<Self> {
-        Self::open_on(Box::new(Uinput), input_devices_allowed(), text)
+    pub fn open(text: TextOptions, own: OwnInput) -> Result<Self> {
+        let exact = Exact::for_session();
+        let is_allowed = input_devices_allowed();
+        Self::open_on(Box::new(Uinput), is_allowed, text, own, exact)
     }
 
-    fn open_on(kernel: Box<dyn Kernel>, is_allowed: bool, text: TextOptions) -> Result<Self> {
+    fn open_on(
+        kernel: Box<dyn Kernel>,
+        is_allowed: bool,
+        text: TextOptions,
+        own: OwnInput,
+        exact: Exact,
+    ) -> Result<Self> {
         crate::simulate::check_allowed(is_allowed)?;
         kernel.check()?;
         Ok(Self {
-            devices: Devices::new(kernel),
+            devices: Devices::new(kernel, own, exact),
             typist: Typist::new(text),
         })
     }
@@ -300,7 +315,7 @@ impl Device for VirtualDevice {
 }
 
 impl Devices {
-    fn new(kernel: Box<dyn Kernel>) -> Self {
+    fn new(kernel: Box<dyn Kernel>, own: OwnInput, exact: Exact) -> Self {
         Self {
             kernel,
             created: Default::default(),
@@ -309,6 +324,8 @@ impl Devices {
             // The kernel starts a device there.
             last_abs: (0, 0),
             wheel: Wheel::default(),
+            own,
+            exact,
         }
     }
 
@@ -405,7 +422,11 @@ impl Devices {
     }
 
     fn key(&mut self, key: Key, down: bool) -> Result<()> {
-        self.press(Target::Keyboard, key.to_evdev(), down)
+        let own = self.own.clone();
+        if !down {
+            return own.release(key, &mut Press(self, key));
+        }
+        own.press(key, &mut Press(self, key))
     }
 
     fn button(&mut self, button: MouseButton, down: bool) -> Result<()> {
@@ -441,6 +462,39 @@ impl Devices {
             .map(|(code, value)| InputEvent::new(EventType::RELATIVE.0, code.0, *value))
             .collect();
         self.emit(Target::Mouse, &events)
+    }
+}
+
+/// A key on its way.
+struct Press<'a>(&'a mut Devices, Key);
+
+impl Out<InputError> for Press<'_> {
+    fn write(&mut self, down: bool) -> Result<()> {
+        self.0.press(Target::Keyboard, self.1.to_evdev(), down)
+    }
+
+    fn has_exact(&mut self) -> bool {
+        let is_ready = self.0.exact.is_ready();
+        if is_ready {
+            self.0.catch_up();
+        }
+        is_ready
+    }
+
+    fn prepare(&mut self) {
+        // A new device takes a while, and so do the events of the others.
+        if let Err(error) = self.0.create(&[Target::Keyboard]) {
+            // Writing the key says the same again.
+            log::debug!("no keyboard yet: {error}");
+        } else if (self.0.last_event).is_some_and(|(_, last)| last != Target::Keyboard) {
+            self.0.catch_up();
+        }
+    }
+
+    fn write_exact(&mut self, down: bool) -> Result<()> {
+        self.0.catch_up();
+        self.0.last_event = None;
+        self.0.exact.press(self.1, down)
     }
 }
 
@@ -522,7 +576,9 @@ impl Backend for UinputBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::simulate::linux::exact::ExactKeys;
     use crate::simulate::{InputSimulator as _, Simulator, TextMethod};
+    use deck_core::injected::{Gate, InForce, KeyEffect, Keys as Bound, Lift, Lifted, Source};
     use parking_lot::Mutex;
     use std::sync::Arc;
 
@@ -532,6 +588,10 @@ mod tests {
         Announce(Target),
         Emit(Target),
         Remove(Target),
+        /// Through the desktop, which has then handled it.
+        Exact(Key, bool),
+        Lift(Key),
+        Restore,
     }
 
     /// Stands in for `/dev/uinput` and touches nothing. Clones share what happened.
@@ -544,6 +604,11 @@ mod tests {
         /// What `/dev/uinput` answers, if it refuses.
         refuses: Option<io::ErrorKind>,
         checks: usize,
+        /// Whether the desktop takes keys directly.
+        exact: bool,
+        /// The desktop does not give our shortcuts back.
+        keeps: bool,
+        own: OwnInput,
     }
 
     impl Fake {
@@ -552,8 +617,18 @@ mod tests {
         }
 
         fn open_with(&self, text: TextOptions) -> Simulator<UinputBackend> {
-            let backend = UinputBackend::open_on(Box::new(self.clone()), true, text);
+            let backend = self.backend(true, text);
             Simulator::new(backend.unwrap(), Duration::ZERO)
+        }
+
+        fn backend(&self, is_allowed: bool, text: TextOptions) -> Result<UinputBackend> {
+            let desktop = self.clone();
+            let exact = Exact::new(move || match desktop.0.lock().exact {
+                true => Ok(Box::new(FakeExact(desktop.clone()))),
+                false => Err(InputError::unsupported("this", "the test has no such way")),
+            });
+            let own = self.0.lock().own.clone();
+            UinputBackend::open_on(Box::new(self.clone()), is_allowed, text, own, exact)
         }
 
         fn did(&self, did: Did) {
@@ -609,6 +684,40 @@ mod tests {
                 target,
                 looks: 0,
             }))
+        }
+    }
+
+    struct FakeExact(Fake);
+
+    impl ExactKeys for FakeExact {
+        fn is_alive(&mut self) -> bool {
+            self.0.0.lock().exact
+        }
+        fn press(&mut self, key: Key, down: bool) -> Result<()> {
+            self.0.did(Did::Exact(key, down));
+            Ok(())
+        }
+    }
+
+    impl Gate for Fake {
+        fn lift(&self, key: Key, _: &[u64]) -> Lift {
+            if self.0.lock().keeps {
+                return Lift::Kept;
+            }
+            self.did(Did::Lift(key));
+            Lift::Lifted(Box::new(Away(self.clone())))
+        }
+        fn effect(&self, _: Option<u64>) -> KeyEffect {
+            KeyEffect::PASSES
+        }
+    }
+
+    /// Gives the shortcut back right after the press.
+    struct Away(Fake);
+
+    impl Lifted for Away {
+        fn pressed(&mut self) {
+            self.0.did(Did::Restore);
         }
     }
 
@@ -794,7 +903,7 @@ mod tests {
     fn the_switch_allows_no_device() {
         let fake = Fake::default();
         let options = TextOptions::default();
-        let error = UinputBackend::open_on(Box::new(fake.clone()), false, options).err();
+        let error = fake.backend(false, options).err();
         let error = error.unwrap().to_string();
         assert!(
             error.contains(deck_core::platform::NO_INPUT_DEVICES_ENV),
@@ -814,10 +923,69 @@ mod tests {
         assert!(matches!(error, InputError::Permission { .. }), "{error}");
         assert!(input.is_broken());
         assert!(input.held_keys().is_empty());
-        let again = UinputBackend::open_on(Box::new(fake.clone()), true, TextOptions::default());
+        let again = fake.backend(true, TextOptions::default());
         let error = again.err().unwrap();
         assert!(matches!(error, InputError::Permission { .. }), "{error}");
         assert_eq!(fake.log(), []);
+    }
+
+    #[test]
+    fn a_key_of_our_own_shortcut_goes_through_the_desktop_while_it_is_lifted() {
+        let fake = Fake::default();
+        fake.0.lock().exact = true;
+        let own = fake.0.lock().own.clone();
+        let gate: Arc<dyn Gate> = Arc::new(fake.clone());
+        own.set_gate(Arc::downgrade(&gate));
+        let keys = Bound::Known(vec!["F13".parse().unwrap()]);
+        own.set_in_force(Source::Portal, vec![InForce { token: 1, keys }]);
+        let mut input = fake.open();
+        input.key_tap(Key::F13).unwrap();
+        let through = [
+            Did::Lift(Key::F13),
+            Did::Exact(Key::F13, true),
+            Did::Restore,
+            Did::Exact(Key::F13, false),
+        ];
+        // Not even a device is made for it.
+        assert_eq!(fake.log(), through);
+
+        // It does not overtake what was written before, and other keys go the usual way.
+        input.key_tap(Key::A).unwrap();
+        let start = fake.0.lock().log.last().unwrap().0;
+        input.key_tap(Key::F13).unwrap();
+        let lifted = fake.0.lock().log.iter().rev().nth(3).unwrap().0;
+        assert_eq!(fake.log()[fake.log().len() - 4..], through);
+        assert!(lifted.duration_since(start) >= CATCH_UP - Duration::from_millis(1));
+
+        // Without the direct way nothing is lifted.
+        fake.0.lock().exact = false;
+        let before = fake.log().len();
+        input.key_tap(Key::F13).unwrap();
+        let emit = Did::Emit(Target::Keyboard);
+        assert_eq!(fake.log()[before..], [emit, emit]);
+        assert!(own.is_echo(1, None), "but it is noted");
+    }
+
+    /// The keyboard takes a while to come up. What the user presses meanwhile is not the deck's key.
+    #[test]
+    fn a_keyboard_that_has_to_be_made_is_there_before_the_key_is_noted() {
+        let fake = Fake::default();
+        {
+            let mut state = fake.0.lock();
+            (state.exact, state.keeps) = (true, true);
+        }
+        let own = fake.0.lock().own.clone();
+        let gate: Arc<dyn Gate> = Arc::new(fake.clone());
+        own.set_gate(Arc::downgrade(&gate));
+        let keys = Bound::Known(vec!["F13".parse().unwrap()]);
+        own.set_in_force(Source::X11, vec![InForce { token: 1, keys }]);
+        let mut input = fake.open();
+        let before = own.now();
+        input.key_tap(Key::F13).unwrap();
+        assert_eq!(fake.created(), [Target::Keyboard]);
+        assert!(own.now() - before >= SETTLE.as_millis() as u32);
+        assert!(!own.is_echo(1, Some(before + 100)));
+        assert!(own.is_echo(1, Some(own.now())));
     }
 
     #[test]

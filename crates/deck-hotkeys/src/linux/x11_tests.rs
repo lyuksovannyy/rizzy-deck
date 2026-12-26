@@ -174,7 +174,7 @@ fn a_key_held_before_the_grab_hides_only_its_repeats() {
     let mut held = HeldBefore(HashMap::from([(9, None)]));
     assert!(held.hides(9, 100) && held.is_waiting());
     assert!(!held.hides(10, 100));
-    held.released(9, 250);
+    held.released(9, 250, None);
     assert!(!held.is_waiting());
     // Read late, but it happened before the release.
     assert!(held.hides(9, 249));
@@ -184,6 +184,16 @@ fn a_key_held_before_the_grab_hides_only_its_repeats() {
 
     let mut held = HeldBefore(HashMap::from([(9, Some(5))]));
     assert!(held.hides(9, u32::MAX - 5), "the clock wrapped around");
+}
+
+#[test]
+fn a_key_that_the_deck_held_before_the_grab_does_not_hide_the_next_press() {
+    let mut held = HeldBefore(HashMap::from([(9, None)]));
+    // The user holds it as well, so it goes on repeating.
+    held.released(9, 250, Some(true));
+    assert!(held.is_waiting() && held.hides(9, 260));
+    held.released(9, 300, Some(false));
+    assert!(!held.is_waiting() && !held.hides(9, 301));
 }
 
 #[test]
@@ -197,9 +207,56 @@ fn orders_during_an_outage_include_what_to_observe() {
         bindings: None,
         observe,
     };
-    let mut client = Client::new(Arc::clone(&hub), Mailbox::with(&hub, KIND, news));
+    let mut client = Client::new(Arc::clone(&hub), Mailbox::with(&hub, KIND, news), None);
     assert_eq!(client.obey(), Some(false));
     assert_eq!(client.observe, observe);
+}
+
+#[test]
+fn knows_the_decks_devices_by_their_names() {
+    assert_eq!(Device::named(b"rizzy-deck virtual keyboard"), Device::Ours);
+    assert_eq!(Device::named(b"Virtual core XTEST keyboard"), Device::Xtest);
+    assert_eq!(Device::named(b"PPT Microphone"), Device::Other);
+}
+
+#[test]
+fn whoever_lifts_a_grab_gives_it_back_whatever_the_answer_is() {
+    let (gate, asks) = X11Gate::open().unwrap();
+    // The thread says yes, says no, dies, and does not answer at all.
+    for reply in [Some(Some(true)), Some(Some(false)), Some(None), None] {
+        let presser = Arc::clone(&gate);
+        let thread = std::thread::spawn(move || {
+            let lift = presser.lift(Key::F13, &[3, 4]);
+            matches!(lift, Lift::Lifted(_))
+        });
+        let Ok(Ask::Lift {
+            code,
+            tokens,
+            answer,
+        }) = asks.inbox.recv()
+        else {
+            panic!("nothing was asked");
+        };
+        assert_eq!((code, tokens), (keycode(Key::F13).unwrap(), vec![3, 4]));
+        let kept = match reply {
+            Some(Some(is_done)) => {
+                answer.send(is_done).unwrap();
+                None
+            }
+            Some(None) => {
+                drop(answer);
+                None
+            }
+            None => Some(answer),
+        };
+        assert_eq!(thread.join().unwrap(), reply == Some(Some(true)));
+        drop(kept);
+        let Ok(Ask::GiveBack(tokens)) = asks.inbox.recv() else {
+            panic!("nothing was given back");
+        };
+        assert_eq!(tokens, [3, 4]);
+    }
+    assert!(sys::poll(&[asks.wake.as_fd()], Some(Duration::ZERO)).unwrap()[0]);
 }
 
 #[test]
@@ -209,6 +266,8 @@ fn keys_to_pass_on_are_watched_and_not_grabbed() {
         id: "a".into(),
         shortcut: keys.parse().unwrap(),
         pass_through,
+        takes_keys: false,
+        is_handed_over: false,
         description: String::new(),
     };
     assert!(!is_watched(&binding("Ctrl+F9", false)));
@@ -295,6 +354,47 @@ fn keys_to_pass_on_run_and_reach_the_window() {
         typist.send(&[(F16, true), (F16, false)]);
         assert_eq!(heard(&events), "+a -a");
         assert_eq!(leaked(&typist), reached);
+    }
+    hub.close();
+}
+
+/// Presses keys of the deck, which the server has handled when this returns.
+struct Deck<'a>(&'a Typist, Trigger);
+
+impl deck_core::injected::Out<()> for Deck<'_> {
+    fn write(&mut self, down: bool) -> Result<(), ()> {
+        self.0.send(&[(self.1, down)]);
+        Ok(())
+    }
+    fn has_exact(&mut self) -> bool {
+        true
+    }
+}
+
+#[test]
+#[ignore = "sends input (XTEST): run only when asked by the user"]
+fn a_key_of_the_deck_reaches_the_window_and_runs_nothing() {
+    let typist = Typist::new();
+    typist.listen();
+    let clock = || {
+        let now = std::fs::read_to_string("/proc/uptime").unwrap();
+        let seconds: f64 = now.split(' ').next().unwrap().parse().unwrap();
+        (seconds * 1000.0) as u64 as u32
+    };
+    let own = OwnInput::with_clock(clock);
+    let hub = Arc::new(Hub::with_own_input(own.clone()));
+    hub.set_backends(vec![Box::new(X11::new(&hub))]);
+    let events = hub.events();
+    bind(&hub, "a", "F16");
+    for _ in 0..3 {
+        own.press(Key::F16, &mut Deck(&typist, F16)).unwrap();
+        own.release(Key::F16, &mut Deck(&typist, F16)).unwrap();
+        assert_eq!(heard(&events), "");
+        assert_eq!(leaked(&typist), 1);
+        // The grab is back for the user.
+        typist.send(&[(F16, true), (F16, false)]);
+        assert_eq!(heard(&events), "+a -a");
+        assert_eq!(leaked(&typist), 0);
     }
     hub.close();
 }

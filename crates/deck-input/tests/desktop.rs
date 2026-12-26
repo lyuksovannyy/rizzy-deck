@@ -20,7 +20,7 @@
 use deck_core::keys::{Key, MouseButton};
 use deck_input::{
     BackendChoice, DisplaySelector, InputSimulator, Position, SimulatorOptions, TextMethod,
-    TextOptions, WindowWatcher, displays, open_simulator, open_watcher,
+    TextOptions, WindowWatcher, displays, open_simulator, open_watcher, own_input,
 };
 use std::io::{BufRead, BufReader};
 use std::process::{Child, Command, Stdio};
@@ -138,7 +138,7 @@ impl Pointer {
 fn pointer_lands_on_the_pixel() {
     let pointer = Pointer::new();
     let before = pointer.at_rest();
-    let mut input = open_simulator(SimulatorOptions::default()).unwrap();
+    let mut input = open_simulator(SimulatorOptions::default(), own_input()).unwrap();
     let mut check = |selector: &DisplaySelector, position, expected: (f64, f64)| {
         // Somebody may use the mouse at the same time, so one miss means nothing.
         for _ in 0..5 {
@@ -181,7 +181,7 @@ fn pointer_lands_on_the_pixel() {
 #[ignore = "needs KDE Plasma and moves the pointer"]
 fn relative_moves_arrive() {
     let pointer = Pointer::new();
-    let mut input = open_simulator(SimulatorOptions::default()).unwrap();
+    let mut input = open_simulator(SimulatorOptions::default(), own_input()).unwrap();
     let middle = Position::Fraction { x: 0.5, y: 0.5 };
     // Somebody may use the mouse at the same time, so one miss means nothing.
     for _ in 0..5 {
@@ -313,15 +313,15 @@ fn simulator(method: TextMethod) -> Box<dyn InputSimulator> {
         Ok("x11") => BackendChoice::X11,
         _ => BackendChoice::Uinput,
     };
-    open_simulator(SimulatorOptions {
+    let options = SimulatorOptions {
         backend,
         text: TextOptions {
             method,
             ..TextOptions::default()
         },
         ..SimulatorOptions::default()
-    })
-    .unwrap()
+    };
+    open_simulator(options, own_input()).unwrap()
 }
 
 fn type_into_field(method: TextMethod, text: &str) -> String {

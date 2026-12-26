@@ -709,6 +709,16 @@ pub struct NodeInfo {
     shared: Arc<NodeShared>,
 }
 
+impl NodeInfo {
+    /// The same effect in another chain, with readings of its own.
+    fn apart(&self) -> Self {
+        Self {
+            shared: Arc::default(),
+            ..self.clone()
+        }
+    }
+}
+
 /// The editing side of an effect chain, for the UI or control thread.
 ///
 /// Edits take effect with the next block the chain processes. If the chain does not run, edits wait
@@ -962,6 +972,51 @@ impl ChainHandle {
         chain
     }
 
+    /// Makes this chain have the effects of another one, with the same [ids](NodeId) and with the same
+    /// care for clicks as the edits that lead there. For two chains that process different sounds in
+    /// the same way: only `leader` is edited, and this one follows after each edit. Formats, meters and
+    /// readings stay apart.
+    pub fn follow(&mut self, leader: &Self) {
+        self.next_id = leader.next_id;
+        let is_kept = |node: &NodeInfo| leader.nodes.iter().any(|other| other.id == node.id);
+        if !self.nodes.is_empty() && !self.nodes.iter().any(is_kept) {
+            // Another chain, as after `replace_all`.
+            let nodes = leader.nodes.iter();
+            self.nodes = nodes.map(NodeInfo::apart).collect();
+            self.pending.retain(|c| matches!(c, Command::Enable(_)));
+            let rack = self.build_rack();
+            self.send(Command::ReplaceAll(rack));
+        }
+        let gone: Vec<NodeId> = (self.nodes.iter())
+            .filter(|node| !is_kept(node))
+            .map(|node| node.id)
+            .collect();
+        for id in gone {
+            // It is there.
+            let _ = self.remove(id);
+        }
+        for (index, node) in leader.nodes.iter().enumerate() {
+            if self.position(node.id).is_ok() {
+                // These fail only for a node that is not there.
+                let _ = self.set_config(node.id, node.config.clone());
+                let _ = self.set_bypassed(node.id, node.bypassed);
+                continue;
+            }
+            let info = node.apart();
+            let built = self.build_node(&info, false);
+            let before = self.nodes.get(index).map(|n| n.id);
+            self.nodes.insert(index.min(self.nodes.len()), info);
+            self.send(Command::Insert {
+                before,
+                node: built,
+            });
+        }
+        let order: Vec<NodeId> = leader.nodes.iter().map(|node| node.id).collect();
+        // Both have the same nodes by now.
+        let _ = self.reorder(&order);
+        self.set_enabled(leader.enabled);
+    }
+
     fn send(&mut self, command: Command) {
         self.pending.push_back(command);
         self.maintain();
@@ -1096,6 +1151,55 @@ mod tests {
         // The loudest passage, a 200 Hz sine at +6 dB, moves by at most 0.0132 per sample.
         assert!(biggest_step(&s) < 0.016, "{}", biggest_step(&s));
         assert_eq!(handle.nodes().len(), 1);
+    }
+
+    /// Every edit, one after the other, sounds the same in the chain that follows.
+    #[test]
+    fn a_chain_follows_another_one() {
+        let (mut chain, mut handle) = Chain::new(ProcessSpec::default());
+        let (mut twin, mut follower) = Chain::new(ProcessSpec::default());
+        let mut sound = spread(&sine(200.0, 48_000, 480), 2);
+        sound.iter_mut().for_each(|x| *x *= 0.25);
+        let mut same = |what: &str, handle: &ChainHandle, follower: &mut ChainHandle| {
+            follower.follow(handle);
+            assert_eq!(follower.slots(), handle.slots(), "{what}");
+            let ids =
+                |handle: &ChainHandle| handle.nodes().iter().map(|n| n.id).collect::<Vec<_>>();
+            assert_eq!(ids(follower), ids(handle), "{what}");
+            assert_eq!(follower.is_enabled(), handle.is_enabled(), "{what}");
+            let mut apart = 0.0;
+            for _ in 0..40 {
+                let (mut a, mut b) = (sound.clone(), sound.clone());
+                chain.process(&mut a);
+                twin.process(&mut b);
+                // How they get there may differ a little.
+                apart = a
+                    .iter()
+                    .zip(&b)
+                    .fold(0.0, |most: f32, (a, b)| most.max((a - b).abs()));
+            }
+            assert!(apart < 1e-4, "{what}: {apart}");
+        };
+        same("nothing", &handle, &mut follower);
+        let first = handle.add(gain(6.0)).unwrap();
+        let limiter = handle.add(EffectConfig::from(LimiterParams::default()));
+        same("two more", &handle, &mut follower);
+        handle.set_param(first, "gain_db", -3.0).unwrap();
+        handle.insert(0, gain(1.0)).unwrap();
+        same("a change and one in front", &handle, &mut follower);
+        handle.move_to(first, 2).unwrap();
+        handle.set_bypassed(limiter.unwrap(), true).unwrap();
+        same("another order", &handle, &mut follower);
+        handle.remove(first).unwrap();
+        handle.add(gain(-9.0)).unwrap();
+        same("one for another", &handle, &mut follower);
+        handle.set_enabled(false);
+        same("off", &handle, &mut follower);
+        handle.set_enabled(true);
+        handle.replace_all(&[gain(-6.0).into()]).unwrap();
+        same("another chain", &handle, &mut follower);
+        handle.replace_all(&[]).unwrap();
+        same("empty", &handle, &mut follower);
     }
 
     fn peak(s: &[f32]) -> f32 {

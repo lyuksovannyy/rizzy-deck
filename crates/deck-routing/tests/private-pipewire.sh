@@ -15,7 +15,9 @@ if [[ $# -eq 0 ]]; then
     exit 2
 fi
 if [[ -z "${RIZZY_PRIVATE_BUS:-}" ]]; then
-    RIZZY_PRIVATE_BUS=1 exec dbus-run-session -- "$0" "$@"
+    # Without the virtual file systems of the desktop, whose daemon would start on this bus and reach
+    # for the user's own runtime directory.
+    GIO_USE_VFS=local RIZZY_PRIVATE_BUS=1 exec dbus-run-session -- "$0" "$@"
 fi
 
 root="$(mktemp -d "${TMPDIR:-/tmp}/rizzy-pw.XXXXXX")"

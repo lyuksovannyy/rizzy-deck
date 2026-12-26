@@ -23,8 +23,8 @@ const BUTTONS: [std::ops::RangeInclusive<u16>; 3] = [0x100..=0x15f, 0x220..=0x22
 /// that only has arrows: a menu must not swallow keys.
 const KEYS_OF_MICE: [u16; 5] = [158, 159, 172, 177, 178];
 
-/// The devices deck-input simulates with (`deck_input::simulate::linux::uinput::DEVICE_NAME_PREFIX`).
-const SIMULATED: &str = "rizzy-deck virtual";
+/// The devices deck-input simulates with.
+const SIMULATED: &str = deck_core::injected::DEVICE_NAME_PREFIX;
 
 /// A set of codes, as the kernel prints it: words in hexadecimal, the highest first.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

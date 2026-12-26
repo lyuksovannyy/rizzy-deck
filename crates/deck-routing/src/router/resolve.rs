@@ -1,7 +1,7 @@
 //! Finds the devices that a configuration means, or the reason why there is none.
 
-use super::State;
 use super::failure::is_temporary;
+use super::{DeviceMap, State};
 use crate::config::{DeckDevice, RoutingConfig};
 use crate::device::{VirtualCable, VirtualDevice, detect_cables};
 use crate::error::RoutingError;
@@ -25,9 +25,20 @@ pub(super) fn resolve(
     device: &DeviceRef,
     direction: Direction,
 ) -> Option<NodeId> {
+    resolve_among(graph, config, &state.devices, device, direction)
+}
+
+/// Like [`resolve`], for those who do not have the state.
+pub(super) fn resolve_among(
+    graph: &Graph,
+    config: &RoutingConfig,
+    devices: &DeviceMap,
+    device: &DeviceRef,
+    direction: Direction,
+) -> Option<NodeId> {
     let named = |name: &str| graph.device(direction, name).map(|n| n.id);
     let own = |device: DeckDevice| {
-        let device = state.devices.get(&device)?;
+        let device = devices.get(&device)?;
         own_node(graph, device).map(|n| n.id)
     };
     match (device, direction) {

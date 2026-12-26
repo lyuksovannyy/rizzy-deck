@@ -246,6 +246,19 @@ fn main() -> Result<()> {
     system.play("Podcast Player");
     let (page, window) = studio.window(WINDOW)?;
     studio.shoot(window, "channels")?;
+    // The volumes of the Soundboard page come before its channel, and calls are left out.
+    let settings = studio.app.services.settings.clone();
+    let soundboard = studio.app.services.audio.soundboard_channel();
+    let soundboard = soundboard.ok_or("no soundboard")?;
+    let mixer = studio.app.services.audio.mixer()?;
+    settings.set_value("soundboard.monitor_volume", 0.0)?;
+    settings.set_value("soundboard.microphone_volume", 0.6)?;
+    mixer.set_send_muted(soundboard, MixId::Microphone, true)?;
+    studio.wait(Duration::from_millis(300));
+    studio.shoot(window, "soundboard")?;
+    settings.set_value("soundboard.monitor_volume", 1.0)?;
+    settings.set_value("soundboard.microphone_volume", 1.0)?;
+    mixer.set_send_muted(soundboard, MixId::Microphone, false)?;
     studio.shoot_system_microphone(&page, window, &system)?;
     page.update(&mut studio.cx, |page, cx| {
         page.open_tab(Tab::Applications, cx)
@@ -737,6 +750,7 @@ fn measure(folder: &Path, out: &Path) -> Result<()> {
                 channels: (ids.iter().enumerate())
                     .map(|(index, id)| (*id, level(index)))
                     .collect(),
+                others: Vec::new(),
                 monitor: level(20),
                 stream: level(21),
                 microphone: level(22),

@@ -223,6 +223,11 @@ fn find_monitor(server: &Server, id: Option<&str>) -> Result<Monitor, CaptureErr
         .ok_or_else(|| CaptureError::NotFound(format!("the display {}", id.unwrap_or_default())))
 }
 
+/// The name of the primary monitor.
+pub(super) fn primary_display() -> Result<String, CaptureError> {
+    Ok(find_monitor(&Server::connect()?, None)?.name)
+}
+
 pub(super) fn open_primary_display(
     options: &CaptureOptions,
 ) -> Result<CaptureStream, CaptureError> {

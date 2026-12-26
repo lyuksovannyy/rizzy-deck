@@ -255,6 +255,8 @@ impl RoutingBackend for Wasapi {
             moves_whole_process: true,
             stream_volume: true,
             device_volume: true,
+            // The mute of a cable is that of its driver, which knows nothing of who is muted.
+            sounds_through_mute: false,
             set_defaults: true,
             notes,
             ..Capabilities::none()

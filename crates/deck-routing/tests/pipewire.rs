@@ -31,7 +31,7 @@ fn open(namespace: &str) -> Arc<dyn RoutingBackend> {
 fn options(namespace: &str) -> RouterOptions {
     RouterOptions {
         namespace: namespace.into(),
-        state_file: None,
+        ..RouterOptions::default()
     }
 }
 
@@ -1606,4 +1606,536 @@ fn killed_with_the_microphone() {
         assert_eq!(router.reconcile(), []);
         std::process::abort();
     }
+}
+
+/// A media player with a sound of its own, which notes when it is asked to pause.
+struct Player {
+    process: Child,
+    log: std::path::PathBuf,
+    app: String,
+}
+
+impl Player {
+    fn new(app: &str, file: &Path, dir: &Path) -> Self {
+        let log = dir.join(format!("{app}.log"));
+        let script = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/media-player.py");
+        let process = Command::new("python3")
+            .args([script, app])
+            .arg(&log)
+            .args(["--playback", "--raw", "--format", "f32", "--channels", "2"])
+            .args(["--rate", "48000", "-P"])
+            .arg(format!("{{ \"application.name\": \"{app}\" }}"))
+            .arg(file)
+            .spawn();
+        let player = Self {
+            process: process.expect("python3 is installed"),
+            log,
+            app: app.to_owned(),
+        };
+        eventually("the player", || {
+            player.notes().contains("ready").then_some(())
+        });
+        player
+    }
+
+    fn notes(&self) -> String {
+        std::fs::read_to_string(&self.log).unwrap_or_default()
+    }
+
+    fn pauses(&self) -> usize {
+        self.notes().matches("Pause").count()
+    }
+
+    /// What it plays to, in the order of the names.
+    fn outputs(&self, backend: &dyn RoutingBackend) -> Vec<String> {
+        let graph = backend.graph();
+        let mut streams = graph.streams(Direction::Playback);
+        let stream = streams.find(|node| node.app.name == self.app);
+        let mut names = stream.map_or_else(Vec::new, |stream| names_of(&graph, stream.id));
+        names.sort();
+        names
+    }
+}
+
+impl Drop for Player {
+    fn drop(&mut self) {
+        // Not `kill`, which would leave the process with the sound.
+        let _ = Command::new("kill")
+            .arg(self.process.id().to_string())
+            .status();
+        let _ = self.process.wait();
+    }
+}
+
+/// WirePlumber pauses the media players that play into an output when that is removed, also if it is
+/// only one of several. Nothing that the deck does with its devices may look like that.
+#[test]
+#[ignore = "needs the session of private-pipewire.sh"]
+fn private_players_are_not_paused() {
+    const NAMESPACE: &str = "rizzy-test-players";
+    require_private();
+    let dir = tempfile::tempdir().unwrap();
+    let sound = dir.path().join("sound");
+    write_sine(&sound, 440.0, 0.5, 180.0);
+    let backend = open(NAMESPACE);
+    let hardware = speakers(backend.as_ref());
+    let player = Player::new("Player", &sound, dir.path());
+    let plays_to = |what: &str, wanted: &[&str]| {
+        eventually(what, || {
+            (player.outputs(backend.as_ref()) == wanted).then_some(())
+        });
+    };
+    let check = |what: &str| {
+        // The session manager would have asked by then.
+        std::thread::sleep(Duration::from_millis(1500));
+        assert_eq!(player.pauses(), 0, "paused by {what}");
+    };
+    plays_to("the start", &["test.speakers"]);
+    let [desktop, channel] =
+        ["desktop", "channel.music"].map(|name| format!("rizzy_test_players.{name}"));
+    let both = [desktop.as_str(), "test.speakers"];
+
+    // A run that crashed while the player was in a channel, and in the copy of the desktop.
+    let helper = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "crash_with_a_player", "--ignored"])
+        .env("RIZZY_TEST_CRASH", "1")
+        .status();
+    assert!(!helper.unwrap().success(), "it was to be killed");
+    plays_to("what the crash left", &[&channel]);
+    let router = Router::start(backend.clone(), settings(), options(NAMESPACE)).unwrap();
+    assert_eq!(router.reconcile(), []);
+    plays_to("the way back after the crash", &["test.speakers"]);
+    check("the next start after a crash");
+    let change = |change: &dyn Fn(&mut RoutingConfig)| {
+        let mut config = router.config();
+        change(&mut config);
+        router.set_config(config);
+    };
+
+    // The meter of the desktop's sound comes and goes with a tab of the recorder.
+    let heard = dir.path().join("heard");
+    let speakers = record("test.speakers.monitor", &heard);
+    std::thread::sleep(Duration::from_secs(1));
+    change(&|c| c.desktop_device = true);
+    plays_to("the copy", &both);
+    let meter = record(&format!("{desktop}.monitor"), Path::new("/dev/null"));
+    check("the copy");
+    drop(meter);
+    change(&|c| c.desktop_device = false);
+    plays_to("the end of the copy", &["test.speakers"]);
+    check("the end of the copy");
+    let sink = backend.graph().node_by_name(&desktop).map(|n| n.serial);
+    assert!(sink.is_some(), "the sink stays for a while");
+    for _ in 0..5 {
+        change(&|c| c.desktop_device = true);
+        std::thread::sleep(Duration::from_millis(120));
+        change(&|c| c.desktop_device = false);
+        std::thread::sleep(Duration::from_millis(80));
+    }
+    check("quick changes of the tab");
+    let again = backend.graph().node_by_name(&desktop).map(|n| n.serial);
+    assert_eq!(again, sink, "it is the same sink");
+    plays_to("the end of the last copy", &["test.speakers"]);
+    std::thread::sleep(Duration::from_secs(11));
+    assert!(backend.graph().node_by_name(&desktop).is_none());
+    check("the end of the sink");
+    drop(speakers);
+    assert_no_gap(&heard);
+
+    // Everything else that takes a sink away.
+    let rule = RoutingRule::playback("Player", DeviceRef::Channel("music".into()));
+    change(&|c| c.rules = vec![rule.clone()]);
+    plays_to("the move", &[&channel]);
+    let before = backend.graph().node_by_name(&channel).unwrap().serial;
+    change(&|c| c.channels[1].name = "Tunes".into());
+    eventually("the channel with another name", || {
+        let node = backend.graph().node_by_name(&channel)?.clone();
+        (node.serial != before).then_some(())
+    });
+    plays_to("the move to the new one", &[&channel]);
+    check("another name of the channel");
+    change(&|c| c.enabled = false);
+    plays_to("the way back", &["test.speakers"]);
+    eventually("the end of the channels", || {
+        backend
+            .graph()
+            .node_by_name(&channel)
+            .is_none()
+            .then_some(())
+    });
+    check("the end of the mixer");
+    change(&|c| {
+        c.enabled = true;
+        c.desktop_device = true;
+        c.app_devices = vec!["Player".into()];
+    });
+    let app = "rizzy_test_players.app.player";
+    plays_to("the move and the copy", &[app, &channel]);
+    assert_eq!(router.shutdown(), []);
+    plays_to("the way back", &["test.speakers"]);
+    check("the end of the program");
+    assert_eq!(devices_named("rizzy_test_players"), [""; 0]);
+
+    // The proof that a pause would have been seen.
+    backend.set_default(Direction::Playback, None).unwrap();
+    let id = hardware.node.to_string();
+    let destroyed = Command::new("pw-cli").args(["destroy", &id]).status();
+    assert!(destroyed.unwrap().success());
+    eventually("the pause", || (player.pauses() > 0).then_some(()));
+}
+
+/// The user has sent these players into the channels, so nobody but the deck takes them out, and the
+/// session manager puts them back. All of them together may not take longer than one.
+#[test]
+#[ignore = "needs the session of private-pipewire.sh"]
+fn private_stubborn_players_do_not_hold_up_the_end() {
+    const NAMESPACE: &str = "rizzy-test-stubborn";
+    const CHANNELS: [&str; 4] = ["system", "game", "voice", "music"];
+    require_private();
+    let dir = tempfile::tempdir().unwrap();
+    let sound = dir.path().join("sound");
+    write_sine(&sound, 440.0, 0.5, 120.0);
+    let backend = open(NAMESPACE);
+    let hardware = speakers(backend.as_ref());
+    let names = ["One", "Two", "Three", "Four"];
+    let players = names.map(|name| Player::new(name, &sound, dir.path()));
+    let config = RoutingConfig {
+        channels: CHANNELS
+            .iter()
+            .map(|id| deck_routing::ChannelConfig::new(*id, *id))
+            .collect(),
+        ..settings()
+    };
+    for limit in [Duration::from_secs(4), Duration::from_millis(200)] {
+        let router = Router::start(backend.clone(), config.clone(), options(NAMESPACE)).unwrap();
+        assert_eq!(router.reconcile(), []);
+        for (player, id) in players.iter().zip(CHANNELS) {
+            let channel = format!("rizzy_test_stubborn.channel.{id}");
+            let stream = eventually("the stream", || {
+                let graph = backend.graph();
+                let mut streams = graph.streams(Direction::Playback);
+                let stream = streams.find(|node| node.app.name == player.app)?;
+                Some(stream.id)
+            });
+            let device = backend.graph().node_by_name(&channel).unwrap().id;
+            backend.move_stream(stream, Some(device)).unwrap();
+            eventually("the move", || {
+                (player.outputs(backend.as_ref()) == [channel.as_str()]).then_some(())
+            });
+        }
+        let started = std::time::Instant::now();
+        let errors = router.shutdown_within(limit);
+        let took = started.elapsed();
+        eprintln!("{} players, {limit:?}: {took:?}, {errors:?}", players.len());
+        assert!(took < Duration::from_millis(4500), "{took:?}");
+        eventually("the end of the devices", || {
+            devices_named("rizzy_test_stubborn")
+                .is_empty()
+                .then_some(())
+        });
+        if limit > Duration::from_secs(1) {
+            assert_eq!(errors, []);
+            std::thread::sleep(Duration::from_millis(1500));
+            let pauses = players.iter().map(Player::pauses);
+            assert_eq!(pauses.collect::<Vec<_>>(), [0; 4]);
+        }
+    }
+    drop(players);
+    backend.remove_device(&hardware).unwrap();
+}
+
+/// Plays into a channel and the copies until it is killed.
+#[test]
+#[ignore = "a helper of another test"]
+fn crash_with_a_player() {
+    const NAMESPACE: &str = "rizzy-test-players";
+    if std::env::var_os("RIZZY_TEST_CRASH").is_none() {
+        return;
+    }
+    require_private();
+    let backend = open(NAMESPACE);
+    let rule = RoutingRule::playback("Player", DeviceRef::Channel("music".into()));
+    let config = RoutingConfig {
+        rules: vec![rule],
+        ..settings()
+    };
+    let router = Router::start(backend.clone(), config, options(NAMESPACE)).unwrap();
+    assert_eq!(router.reconcile(), []);
+    eventually("the move", || {
+        let graph = backend.graph();
+        let channel = graph.node_by_name("rizzy_test_players.channel.music")?.id;
+        let into = graph.links.iter().find(|l| l.input_node == channel);
+        into.map(drop)
+    });
+    std::process::abort();
+}
+
+/// Records from a source, like the mixer does.
+fn record(device: &str, file: &Path) -> Stream {
+    let child = Command::new("parec")
+        .args([
+            "--raw",
+            "--format=float32le",
+            "--channels=2",
+            "--rate=48000",
+        ])
+        .args(["--latency-msec=20", &format!("--device={device}")])
+        .stdout(std::fs::File::create(file).unwrap())
+        .spawn();
+    Stream(child.expect("parec is installed"))
+}
+
+/// Checks that a tone in a recording is never silent for 20 ms.
+fn assert_no_gap(file: &Path) {
+    let bytes = std::fs::read(file).unwrap();
+    let left = bytes.as_chunks::<8>().0.iter();
+    let left: Vec<f32> = left
+        .map(|frame| f32::from_le_bytes(frame[..4].try_into().unwrap()))
+        .collect();
+    assert!(
+        left.len() > RATE as usize * 10,
+        "only {} frames",
+        left.len()
+    );
+    // The start of the recording is not at stake.
+    let parts = left[RATE as usize / 4..].as_chunks::<960>().0;
+    for (at, part) in parts.iter().enumerate() {
+        let peak = part
+            .iter()
+            .fold(0.0_f32, |peak, sample| peak.max(sample.abs()));
+        assert!(peak > 0.4, "silent {} ms after the start", at * 20);
+    }
+}
+
+/// Whether a device is marked as muted, as everybody sees it.
+fn is_muted(backend: &dyn RoutingBackend, name: &str) -> bool {
+    let graph = backend.snapshot().unwrap();
+    let node = graph.node_by_name(name);
+    node.unwrap_or_else(|| panic!("{name} is not there"))
+        .volume
+        .unwrap()
+        .muted
+}
+
+/// The router may have lost sight of its microphone while that let sound through a mute, when the
+/// connection was gone for a moment. The next one who uses it knows nothing of that.
+#[test]
+#[ignore = "needs the session of private-pipewire.sh"]
+fn private_a_microphone_that_is_found_again_is_silent_while_muted() {
+    require_private();
+    let dir = tempfile::tempdir().unwrap();
+    let backend = open("rizzy-test-found");
+    let spec = DeviceSpec::stereo("rizzy_test_found.mic", "Found", Direction::Recording);
+    let device = backend.create_device(&spec).unwrap();
+    let sine = dir.path().join("sine");
+    write_sine(&sine, 440.0, 0.4, 60.0);
+    let player = Stream::unconnected("Player", &sine);
+    let output = eventually("the player", || {
+        let graph = backend.graph();
+        let mut nodes = graph.nodes.values();
+        let node = nodes.find(|n| n.app.process_id == Some(player.0.id()))?;
+        (pair_ports(&graph, node.id, device.node).len() == 2).then_some(node.id)
+    });
+    backend.link_nodes(output, device.node).unwrap();
+    let hear = |name: &str| {
+        let file = dir.path().join(name);
+        let recorder = record(&spec.name, &file);
+        std::thread::sleep(Duration::from_millis(1500));
+        drop(recorder);
+        tail(&file)
+    };
+    backend.set_mute(device.node, true).unwrap();
+    assert_tone(&hear("muted"), 440.0, 0.0);
+    backend
+        .set_sounds_through_mute(device.node, Some(1.0))
+        .unwrap();
+    assert_tone(&hear("open"), 440.0, 0.4);
+    assert_eq!(backend.create_device(&spec).unwrap(), device, "the same");
+    assert!(is_muted(backend.as_ref(), &spec.name));
+    assert_tone(&hear("found"), 440.0, 0.0);
+    drop(player);
+    backend.remove_device(&device).unwrap();
+}
+
+/// Copies of what plays come, stay for a while and come back while the user is muted. Sounds go on, and
+/// when the program ends, with much time or little, the real microphone is as the user wants it.
+#[test]
+#[ignore = "needs the session of private-pipewire.sh"]
+fn private_a_mute_lasts_through_copies_and_the_end() {
+    const NAMESPACE: &str = "rizzy-test-mute-end";
+    const OURS: &str = "rizzy_test_mute_end.microphone";
+    const DESKTOP: &str = "rizzy_test_mute_end.desktop";
+    require_private();
+    let dir = tempfile::tempdir().unwrap();
+    let backend = open(NAMESPACE);
+    let hardware = speakers(backend.as_ref());
+    let microphone = Foreign::source("test.mic");
+    eventually("the microphone", || {
+        backend.graph().node_by_name(microphone.0).map(drop)
+    });
+    let choose = |name| backend.set_default(Direction::Recording, name).unwrap();
+    choose(Some("test.mic"));
+    let sine = dir.path().join("sine");
+    write_sine(&sine, 660.0, 0.4, 120.0);
+    let player = Player::new("Player", &sine, dir.path());
+    let source = || backend.snapshot().unwrap().defaults.source;
+    let id = |name: &str| backend.graph().node_by_name(name).map(|node| node.id);
+
+    for (limit, is_late, ends_muted) in [
+        (Duration::from_secs(4), false, true),
+        (Duration::from_millis(200), false, true),
+        (Duration::from_secs(4), true, true),
+        (Duration::from_secs(4), true, false),
+        (Duration::from_millis(200), true, true),
+        (Duration::from_millis(200), true, false),
+    ] {
+        let what = format!("{limit:?} {is_late} {ends_muted}");
+        let config = RoutingConfig {
+            channels: Vec::new(),
+            ..RoutingConfig::default()
+        };
+        let router = Router::start(backend.clone(), config, options(NAMESPACE)).unwrap();
+        eventually("the takeover", || {
+            let state = router.system_microphone().state;
+            (state == MicrophoneState::Active).then_some(())
+        });
+        let user = || {
+            let mute = router.microphone_mute();
+            (mute.is_muted, mute.blocks_sounds)
+        };
+        let copy = |is_wanted: bool| {
+            let mut config = router.config();
+            config.desktop_device = is_wanted;
+            router.set_config(config);
+            let wanted: &[&str] = match is_wanted {
+                true => &[DESKTOP, "test.speakers"],
+                false => &["test.speakers"],
+            };
+            eventually("the copy", || {
+                (player.outputs(backend.as_ref()) == wanted).then_some(())
+            });
+        };
+        // The user changes the mute right before the end, or long before.
+        if !is_late || !ends_muted {
+            copy(true);
+            let sink = id(DESKTOP);
+            copy(false);
+            assert_eq!(router.mute_microphone(None), Ok(true));
+            eventually("the mute", || {
+                (is_muted(backend.as_ref(), "test.mic") && user() == (true, false)).then_some(())
+            });
+            router.hold_voice(true);
+            copy(true);
+            assert_eq!(id(DESKTOP), sink, "{what}: the same sink");
+            assert!(!is_muted(backend.as_ref(), DESKTOP), "{what}");
+            let feed = router.resolve(&DeviceRef::Microphone, Direction::Playback);
+            let sound = Stream::new("--playback", "Pads", Some(&feed.unwrap().name), &sine);
+            sound.node(backend.as_ref());
+            let file = dir.path().join("call");
+            let call = record(OURS, &file);
+            std::thread::sleep(Duration::from_millis(1500));
+            drop((call, sound));
+            assert_tone(&tail(&file), 660.0, 0.4);
+            assert!(is_muted(backend.as_ref(), OURS), "{what}");
+        }
+        // One that is still there at the end.
+        copy(true);
+        copy(false);
+        if is_late {
+            backend.set_mute(id(OURS).unwrap(), ends_muted).unwrap();
+        }
+        let started = Instant::now();
+        let errors = router.shutdown_within(limit);
+        let took = started.elapsed();
+        eprintln!("{what}: {took:?} {errors:?}");
+        assert!(took < Duration::from_millis(4500), "{what}: {took:?}");
+        assert_eq!(source().as_deref(), Some("test.mic"), "{what}");
+        let left = is_muted(backend.as_ref(), "test.mic");
+        assert_eq!(left, ends_muted, "{what}");
+        eventually("the end of the devices", || {
+            devices_named("rizzy_test_mute_end")
+                .is_empty()
+                .then_some(())
+        });
+        assert_eq!(player.pauses(), 0, "{what}");
+        let microphone = id("test.mic").unwrap();
+        backend.set_mute(microphone, false).unwrap();
+    }
+    drop((player, microphone));
+    choose(None);
+    backend.remove_device(&hardware).unwrap();
+}
+
+/// Another name for all devices: the outputs have to be empty before the next ones are made, which takes a
+/// while. Whoever is muted in that time stays muted with the new microphone.
+#[test]
+#[ignore = "needs the session of private-pipewire.sh"]
+fn private_a_mute_while_the_devices_are_made_anew_counts() {
+    const NAMESPACE: &str = "rizzy-test-mute-anew";
+    const OURS: &str = "rizzy_test_mute_anew.microphone";
+    require_private();
+    let dir = tempfile::tempdir().unwrap();
+    let backend = open(NAMESPACE);
+    let hardware = speakers(backend.as_ref());
+    let microphone = Foreign::source("test.mic");
+    eventually("the microphone", || {
+        backend.graph().node_by_name(microphone.0).map(drop)
+    });
+    let choose = |name| backend.set_default(Direction::Recording, name).unwrap();
+    choose(Some("test.mic"));
+    let sine = dir.path().join("sine");
+    write_sine(&sine, 660.0, 0.4, 120.0);
+    let player = Player::new("Player", &sine, dir.path());
+    let config = RoutingConfig {
+        rules: vec![RoutingRule::playback(
+            "Player",
+            DeviceRef::Channel("music".into()),
+        )],
+        ..RoutingConfig::default()
+    };
+    let router = Router::start(backend.clone(), config, options(NAMESPACE)).unwrap();
+    let serial = || backend.graph().node_by_name(OURS).map(|node| node.serial);
+    for (delay, by_desktop) in [(0, false), (100, false), (300, false), (300, true)] {
+        let what = format!("{delay} ms, by the desktop: {by_desktop}");
+        eventually("the takeover", || {
+            let is_active = router.system_microphone().state == MicrophoneState::Active;
+            let outputs = player.outputs(backend.as_ref());
+            (is_active && outputs == ["rizzy_test_mute_anew.channel.music"]).then_some(())
+        });
+        let before = serial();
+        let mut config = router.config();
+        config.device_prefix.push('!');
+        router.set_config(config);
+        std::thread::sleep(Duration::from_millis(delay));
+        let started = Instant::now();
+        if by_desktop {
+            let args = ["set-source-mute", "@DEFAULT_SOURCE@", "1"];
+            assert!(Command::new("pactl").args(args).status().unwrap().success());
+        } else {
+            assert_eq!(router.mute_microphone(Some(true)), Ok(true), "{what}");
+            assert!(router.microphone_mute().is_muted, "{what}");
+            assert!(is_muted(backend.as_ref(), "test.mic"), "{what}");
+        }
+        eprintln!("{what}: muted after {:?}", started.elapsed());
+        eventually("the new microphone", || {
+            serial().filter(|now| Some(*now) != before)
+        });
+        eventually("the mute", || {
+            let names = [OURS, "test.mic"];
+            let mut muted = names.iter().map(|name| is_muted(backend.as_ref(), name));
+            muted.all(|is_muted| is_muted).then_some(())
+        });
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(is_muted(backend.as_ref(), OURS), "{what}");
+        assert_eq!(router.mute_microphone(None), Ok(false), "{what}");
+        eventually("the end of the mute", || {
+            let is_off = !is_muted(backend.as_ref(), "test.mic");
+            (is_off && !router.microphone_mute().is_muted).then_some(())
+        });
+    }
+    assert_eq!(player.pauses(), 0);
+    assert_eq!(router.shutdown(), []);
+    drop((player, microphone));
+    choose(None);
+    backend.remove_device(&hardware).unwrap();
 }

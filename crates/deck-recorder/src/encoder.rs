@@ -347,7 +347,114 @@ impl Encoder {
     }
 }
 
-/// How the sound in video files is stored.
+/// How many samples of sound a file has per second.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(try_from = "u32", into = "u32")]
+pub enum SampleRate {
+    /// 44.1 kHz, as on music CDs.
+    Hz44100,
+    /// 48 kHz, as in videos. Everything inside the recorder has it.
+    #[default]
+    Hz48000,
+}
+
+impl SampleRate {
+    /// Every rate, the usual one first.
+    pub const ALL: [Self; 2] = [Self::Hz48000, Self::Hz44100];
+
+    /// The number of samples.
+    pub const fn hertz(self) -> u32 {
+        match self {
+            Self::Hz44100 => 44_100,
+            Self::Hz48000 => 48_000,
+        }
+    }
+
+    /// What goes after a filter whose sound has the rate of the recorder, to get this one. The
+    /// timestamps are corrected before, in samples of the recorder.
+    pub(crate) const fn filter(self) -> &'static str {
+        match self {
+            Self::Hz44100 => ",aresample=44100",
+            Self::Hz48000 => "",
+        }
+    }
+}
+
+impl From<SampleRate> for u32 {
+    fn from(rate: SampleRate) -> Self {
+        rate.hertz()
+    }
+}
+
+impl TryFrom<u32> for SampleRate {
+    type Error = String;
+
+    fn try_from(hertz: u32) -> Result<Self, String> {
+        let mut all = Self::ALL.into_iter();
+        all.find(|rate| rate.hertz() == hertz)
+            .ok_or_else(|| format!("{hertz} is not a sample rate of the recorder"))
+    }
+}
+
+/// How exactly sound without loss is stored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(try_from = "u32", into = "u32")]
+pub enum BitDepth {
+    /// 16 bit, as on music CDs.
+    Bits16,
+    /// 24 bit, with room for making quiet sound louder.
+    Bits24,
+}
+
+impl BitDepth {
+    /// Every depth.
+    pub const ALL: [Self; 2] = [Self::Bits16, Self::Bits24];
+
+    /// The bits of a sample.
+    pub const fn bits(self) -> u32 {
+        match self {
+            Self::Bits16 => 16,
+            Self::Bits24 => 24,
+        }
+    }
+
+    const fn flac_args(self) -> &'static [&'static str] {
+        match self {
+            Self::Bits16 => &["-c:a", "flac", "-sample_fmt", "s16"],
+            // ffmpeg has no samples of 24 bit, but the file has.
+            Self::Bits24 => &[
+                "-c:a",
+                "flac",
+                "-sample_fmt",
+                "s32",
+                "-bits_per_raw_sample",
+                "24",
+            ],
+        }
+    }
+}
+
+impl From<BitDepth> for u32 {
+    fn from(depth: BitDepth) -> Self {
+        depth.bits()
+    }
+}
+
+impl TryFrom<u32> for BitDepth {
+    type Error = String;
+
+    fn try_from(bits: u32) -> Result<Self, String> {
+        let mut all = Self::ALL.into_iter();
+        all.find(|depth| depth.bits() == bits)
+            .ok_or_else(|| format!("{bits} is not a bit depth of the recorder"))
+    }
+}
+
+fn own(args: &[&str]) -> Vec<String> {
+    args.iter().map(|arg| (*arg).to_owned()).collect()
+}
+
+/// How the sound in video files is stored. MKV and MP4 both hold all of them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum AudioCodec {
@@ -361,16 +468,58 @@ pub enum AudioCodec {
 }
 
 impl AudioCodec {
-    pub(crate) fn args(self, kbps: u32) -> Vec<String> {
-        let rate = format!("{}k", kbps.clamp(32, 512));
-        let args: &[&str] = match self {
-            Self::Aac => &["-c:a", "aac", "-b:a", &rate],
-            Self::Opus => &["-c:a", "libopus", "-b:a", &rate],
-            Self::Flac => &["-c:a", "flac"],
-        };
-        args.iter().map(|arg| (*arg).to_owned()).collect()
+    /// Every codec.
+    pub const ALL: [Self; 3] = [Self::Aac, Self::Opus, Self::Flac];
+
+    /// Its usual name.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Aac => "AAC",
+            Self::Opus => "Opus",
+            Self::Flac => "FLAC",
+        }
+    }
+
+    /// Whether the sound stays as it is, so that there is no bitrate.
+    pub const fn is_lossless(self) -> bool {
+        matches!(self, Self::Flac)
+    }
+
+    /// The rate its files have when this one is wanted: Opus knows only 48 kHz of the two.
+    pub const fn rate(self, wanted: SampleRate) -> SampleRate {
+        match self {
+            Self::Opus => SampleRate::Hz48000,
+            Self::Aac | Self::Flac => wanted,
+        }
+    }
+
+    /// The name ffmpeg has for its encoder.
+    const fn encoder(self) -> &'static str {
+        match self {
+            Self::Aac => "aac",
+            Self::Opus => "libopus",
+            Self::Flac => "flac",
+        }
+    }
+
+    pub(crate) fn args(self, kbps: u32, depth: BitDepth) -> Vec<String> {
+        match self {
+            Self::Flac => own(depth.flac_args()),
+            Self::Aac | Self::Opus => {
+                let rate = format!("{}k", kbps.clamp(32, 512));
+                own(&["-c:a", self.encoder(), "-b:a", &rate])
+            }
+        }
     }
 }
+
+/// The bitrates to offer, in kbit/s. Every format has all of them.
+pub const AUDIO_BITRATES: [u32; 8] = [64, 96, 128, 160, 192, 224, 256, 320];
+
+/// What there is in MP3 files with the sample rates of the recorder.
+const MP3_BITRATES: [u32; 14] = [
+    32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320,
+];
 
 /// The format of files with only sound.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -383,30 +532,93 @@ pub enum AudioFileFormat {
     Wav,
     /// MP3.
     Mp3,
+    /// AAC in an MP4 file. Unlike the others, it cannot be read before it is complete.
+    M4a,
     /// Opus in an Ogg file.
     Ogg,
+    /// The same with the extension that is meant for Opus.
+    Opus,
 }
 
 impl AudioFileFormat {
+    /// Every format.
+    pub const ALL: [Self; 6] = [
+        Self::Flac,
+        Self::Wav,
+        Self::Mp3,
+        Self::M4a,
+        Self::Ogg,
+        Self::Opus,
+    ];
+
+    /// Its usual name.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Flac => "FLAC",
+            Self::Wav => "WAV",
+            Self::Mp3 => "MP3",
+            Self::M4a => "M4A (AAC)",
+            Self::Ogg => "Ogg Opus",
+            Self::Opus => "Opus",
+        }
+    }
+
     /// The file name extension.
     pub const fn extension(self) -> &'static str {
         match self {
             Self::Flac => "flac",
             Self::Wav => "wav",
             Self::Mp3 => "mp3",
+            Self::M4a => "m4a",
             Self::Ogg => "ogg",
+            Self::Opus => "opus",
         }
     }
 
-    pub(crate) fn codec_args(self, kbps: u32) -> Vec<String> {
-        let rate = format!("{}k", kbps.clamp(32, 320));
-        let args: &[&str] = match self {
-            Self::Flac => &["-c:a", "flac", "-sample_fmt", "s16"],
-            Self::Wav => &["-c:a", "pcm_s16le"],
-            Self::Mp3 => &["-c:a", "libmp3lame", "-b:a", &rate],
-            Self::Ogg => &["-c:a", "libopus", "-b:a", &rate],
-        };
-        args.iter().map(|arg| (*arg).to_owned()).collect()
+    /// Whether the sound stays as it is, so that there is no bitrate.
+    pub const fn is_lossless(self) -> bool {
+        matches!(self, Self::Flac | Self::Wav)
+    }
+
+    /// The rate its files have when this one is wanted: Opus knows only 48 kHz of the two.
+    pub const fn rate(self, wanted: SampleRate) -> SampleRate {
+        match self {
+            Self::Ogg | Self::Opus => SampleRate::Hz48000,
+            Self::Flac | Self::Wav | Self::Mp3 | Self::M4a => wanted,
+        }
+    }
+
+    /// The bitrate its files have when this one is wanted: MP3 has only some, and the nearest of them
+    /// is used.
+    pub fn bitrate(self, wanted: u32) -> u32 {
+        let wanted = wanted.clamp(32, 320);
+        let near = MP3_BITRATES
+            .into_iter()
+            .min_by_key(|rate| rate.abs_diff(wanted));
+        near.filter(|_| self == Self::Mp3).unwrap_or(wanted)
+    }
+
+    /// The name ffmpeg has for its encoder; `None` for WAV, which every build can write.
+    const fn encoder(self) -> Option<&'static str> {
+        match self {
+            Self::Flac => Some("flac"),
+            Self::Wav => None,
+            Self::Mp3 => Some("libmp3lame"),
+            Self::M4a => Some("aac"),
+            Self::Ogg | Self::Opus => Some("libopus"),
+        }
+    }
+
+    pub(crate) fn codec_args(self, kbps: u32, depth: BitDepth) -> Vec<String> {
+        let rate = format!("{}k", self.bitrate(kbps));
+        match (self, depth) {
+            (Self::Flac, _) => own(depth.flac_args()),
+            (Self::Wav, BitDepth::Bits16) => own(&["-c:a", "pcm_s16le"]),
+            (Self::Wav, BitDepth::Bits24) => own(&["-c:a", "pcm_s24le"]),
+            (Self::Mp3, _) => own(&["-c:a", "libmp3lame", "-b:a", &rate]),
+            (Self::M4a, _) => own(&["-c:a", "aac", "-b:a", &rate]),
+            (Self::Ogg | Self::Opus, _) => own(&["-c:a", "libopus", "-b:a", &rate]),
+        }
     }
 
     pub(crate) const fn container_args(self) -> &'static [&'static str] {
@@ -415,8 +627,66 @@ impl AudioFileFormat {
             // Beyond 4 GB it needs another kind of header.
             Self::Wav => &["-rf64", "auto", "-f", "wav"],
             Self::Mp3 => &["-f", "mp3"],
+            // The MP4 that calls itself M4A, whatever the strange name.
+            Self::M4a => &["-f", "ipod"],
             Self::Ogg => &["-f", "ogg"],
+            Self::Opus => &["-f", "opus"],
         }
+    }
+}
+
+/// Which kinds of sound the ffmpeg in use can make. Unlike those for pictures, its encoders for sound
+/// need nothing but themselves, so being in its list is enough. The default can make everything.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct AudioSupport {
+    missing: Vec<&'static str>,
+}
+
+impl AudioSupport {
+    /// The encoders ffmpeg may have been built without.
+    const ENCODERS: [&'static str; 4] = ["aac", "flac", "libopus", "libmp3lame"];
+
+    /// What a build with these encoders can do.
+    pub fn with_encoders(has: impl Fn(&str) -> bool) -> Self {
+        let missing = Self::ENCODERS.into_iter().filter(|name| !has(name));
+        Self {
+            missing: missing.collect(),
+        }
+    }
+
+    fn lacks(&self, encoder: &'static str) -> Option<&'static str> {
+        self.missing.contains(&encoder).then_some(encoder)
+    }
+
+    /// The encoder that this needs and ffmpeg does not have.
+    pub fn codec_lacks(&self, codec: AudioCodec) -> Option<&'static str> {
+        self.lacks(codec.encoder())
+    }
+
+    /// The same for files with only sound.
+    pub fn format_lacks(&self, format: AudioFileFormat) -> Option<&'static str> {
+        self.lacks(format.encoder()?)
+    }
+
+    /// What is recorded when this is set: itself, or the first that works.
+    pub fn codec(&self, wanted: AudioCodec) -> AudioCodec {
+        let mut tried = [wanted].into_iter().chain(AudioCodec::ALL);
+        tried
+            .find(|codec| self.codec_lacks(*codec).is_none())
+            .unwrap_or(wanted)
+    }
+
+    /// The same for files with only sound. One without loss takes the place of what is missing.
+    pub fn format(&self, wanted: AudioFileFormat) -> AudioFileFormat {
+        let mut tried = [wanted, AudioFileFormat::Flac].into_iter();
+        tried
+            .find(|format| self.format_lacks(*format).is_none())
+            .unwrap_or(AudioFileFormat::Wav)
+    }
+
+    /// The format for sound that is encoded once more later.
+    pub(crate) fn lossless(&self) -> AudioFileFormat {
+        self.format(AudioFileFormat::Flac)
     }
 }
 
@@ -519,6 +789,13 @@ impl EncoderCatalog {
         let names = parse_encoders(&output.stdout);
         let names = Arc::new(names.into_iter().map(str::to_owned).collect());
         Ok(listed.insert(names).clone())
+    }
+
+    /// Which kinds of sound it can make. The list it is read from is asked for once, for the video
+    /// encoders as well.
+    pub fn audio(&self) -> Result<AudioSupport, RecorderError> {
+        let listed = self.listed()?;
+        Ok(AudioSupport::with_encoders(|name| listed.contains(name)))
     }
 
     /// The working encoders for a codec, the best first. Blocks for up to a few seconds when a
@@ -736,6 +1013,130 @@ mod tests {
                     A....D aac                  AAC\n";
         let got = parse_encoders(text);
         assert_eq!(got, HashSet::from(["libx264", "h264_qsv", "aac"]));
+    }
+
+    #[test]
+    fn arguments_for_every_kind_of_sound() {
+        use BitDepth::{Bits16, Bits24};
+        let codec = |codec: AudioCodec, depth| codec.args(160, depth).join(" ");
+        let flac16 = "-c:a flac -sample_fmt s16";
+        let flac24 = "-c:a flac -sample_fmt s32 -bits_per_raw_sample 24";
+        for (depth, flac) in [(Bits16, flac16), (Bits24, flac24)] {
+            assert_eq!(codec(AudioCodec::Aac, depth), "-c:a aac -b:a 160k");
+            assert_eq!(codec(AudioCodec::Opus, depth), "-c:a libopus -b:a 160k");
+            assert_eq!(codec(AudioCodec::Flac, depth), flac);
+        }
+        let file = |format: AudioFileFormat, depth| {
+            let mut args = format.codec_args(160, depth);
+            args.extend(own(format.container_args()));
+            args.join(" ")
+        };
+        for (depth, flac, pcm) in [(Bits16, flac16, "s16le"), (Bits24, flac24, "s24le")] {
+            let wanted = [
+                format!("{flac} -f flac"),
+                format!("-c:a pcm_{pcm} -rf64 auto -f wav"),
+                "-c:a libmp3lame -b:a 160k -f mp3".to_owned(),
+                "-c:a aac -b:a 160k -f ipod".to_owned(),
+                "-c:a libopus -b:a 160k -f ogg".to_owned(),
+                "-c:a libopus -b:a 160k -f opus".to_owned(),
+            ];
+            assert_eq!(
+                AudioFileFormat::ALL.map(|format| file(format, depth)),
+                wanted
+            );
+        }
+        // Whatever somebody writes into the settings file.
+        assert!(AudioCodec::Aac.args(9999, Bits16).contains(&"512k".into()));
+        let mp3 = AudioFileFormat::Mp3;
+        assert!(mp3.codec_args(9999, Bits16).contains(&"320k".into()));
+        assert!(mp3.codec_args(0, Bits16).contains(&"32k".into()));
+        // MP3 has no 288, which could be set once.
+        assert!(mp3.codec_args(288, Bits16).contains(&"256k".into()));
+        assert_eq!(AudioFileFormat::M4a.bitrate(288), 288);
+        for (rate, format) in AUDIO_BITRATES
+            .into_iter()
+            .flat_map(|rate| AudioFileFormat::ALL.map(|format| (rate, format)))
+        {
+            assert_eq!(format.bitrate(rate), rate, "{format:?}");
+        }
+        // libopus refuses anything else.
+        let cd = SampleRate::Hz44100;
+        assert_eq!(AudioCodec::Opus.rate(cd), SampleRate::Hz48000);
+        assert_eq!(AudioFileFormat::Ogg.rate(cd), SampleRate::Hz48000);
+        assert_eq!(AudioFileFormat::Opus.rate(cd), SampleRate::Hz48000);
+        assert_eq!((AudioCodec::Aac.rate(cd), mp3.rate(cd)), (cd, cd));
+    }
+
+    #[test]
+    fn what_ffmpeg_lacks_is_replaced() {
+        let all = AudioSupport::default();
+        assert_eq!(all, AudioSupport::with_encoders(|_| true));
+        for codec in AudioCodec::ALL {
+            assert_eq!((all.codec_lacks(codec), all.codec(codec)), (None, codec));
+        }
+        for format in AudioFileFormat::ALL {
+            let got = (all.format_lacks(format), all.format(format));
+            assert_eq!(got, (None, format));
+        }
+        let some = AudioSupport::with_encoders(|name| ["aac", "flac"].contains(&name));
+        assert_eq!(some.codec_lacks(AudioCodec::Opus), Some("libopus"));
+        assert_eq!(some.codec(AudioCodec::Opus), AudioCodec::Aac);
+        assert_eq!(some.codec(AudioCodec::Flac), AudioCodec::Flac);
+        assert_eq!(some.format_lacks(AudioFileFormat::Mp3), Some("libmp3lame"));
+        for format in [
+            AudioFileFormat::Mp3,
+            AudioFileFormat::Ogg,
+            AudioFileFormat::Opus,
+        ] {
+            assert_eq!(some.format(format), AudioFileFormat::Flac);
+        }
+        assert_eq!(some.format(AudioFileFormat::M4a), AudioFileFormat::M4a);
+        let none = AudioSupport::with_encoders(|_| false);
+        assert_eq!(none.format(AudioFileFormat::Flac), AudioFileFormat::Wav);
+        assert_eq!(none.lossless(), AudioFileFormat::Wav);
+        assert_eq!(some.lossless(), AudioFileFormat::Flac);
+    }
+
+    /// A program that answers like an ffmpeg without libopus and libmp3lame, and counts how often it
+    /// is asked for its encoders.
+    #[cfg(unix)]
+    #[test]
+    fn asks_ffmpeg_once_what_it_can_do() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ffmpeg");
+        let asked = dir.path().join("asked");
+        let script = format!(
+            "#!/bin/sh\ncase \"$*\" in\n*-version*) echo 'ffmpeg version 6.1 x' ;;\n\
+             *-encoders*) echo x >> '{}'; printf 'Encoders:\\n A..... = Audio\\n ------\\n \
+             A....D aac AAC\\n A....D flac FLAC\\n A..X.D opus Opus\\n' ;;\nesac\n",
+            asked.display()
+        );
+        std::fs::write(&path, script).unwrap();
+        std::fs::set_permissions(&path, PermissionsExt::from_mode(0o755)).unwrap();
+        // Another test may be starting a program and still hold the file open for writing.
+        let ffmpeg = (0..50)
+            .find_map(|_| {
+                let found = Ffmpeg::locate(Some(&path)).ok();
+                if found.is_none() {
+                    thread::sleep(Duration::from_millis(20));
+                }
+                found
+            })
+            .unwrap();
+        let catalog = EncoderCatalog::new(ffmpeg);
+        for _ in 0..3 {
+            let support = catalog.clone().audio().unwrap();
+            // Its own encoder for Opus is an experiment and does not count.
+            assert_eq!(support.codec_lacks(AudioCodec::Opus), Some("libopus"));
+            assert_eq!(
+                support.format_lacks(AudioFileFormat::Mp3),
+                Some("libmp3lame")
+            );
+            assert_eq!(support.codec_lacks(AudioCodec::Aac), None);
+            assert_eq!(support.format_lacks(AudioFileFormat::M4a), None);
+        }
+        assert_eq!(std::fs::read_to_string(asked).unwrap(), "x\n");
     }
 
     #[test]

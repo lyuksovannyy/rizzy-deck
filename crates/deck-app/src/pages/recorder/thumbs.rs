@@ -5,7 +5,7 @@
 //! does not capture thirty windows.
 
 use crate::bridge;
-use crate::services::Media;
+use crate::services::{Media, MediaError};
 use deck_core::flume::{self, RecvTimeoutError, Sender};
 use deck_core::media::{PixelFormat, SourceId, VideoFrame};
 use gpui_kit::*;
@@ -31,7 +31,8 @@ enum Seen {
         picture: Arc<RenderImage>,
         size: (u32, u32),
     },
-    Nothing(String),
+    /// Why there is none, unless the card says it: the source is not shared.
+    Nothing(Option<String>),
 }
 
 /// The picture of one source, as long as this lives.
@@ -72,7 +73,7 @@ impl Thumb {
                         this.size = Some(size);
                         this.error = None;
                     }
-                    Some(Seen::Nothing(error)) => this.error = Some(error),
+                    Some(Seen::Nothing(error)) => this.error = error,
                     None => return,
                 }
                 cx.notify();
@@ -113,17 +114,20 @@ impl Render for Thumb {
     }
 }
 
+/// Opens the source again and again for as long as that can help. What the user or the system refused is not
+/// tried again: that takes a new [`Thumb`], after the user has asked for the source.
 fn watch(media: &Media, id: &SourceId, is_live: bool, seen: &Sender<Seen>, ended: &AtomicBool) {
     const TICK: Duration = Duration::from_millis(100);
     let is_over = || ended.load(Ordering::Relaxed);
     let _turn = (!is_live).then(|| ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner));
     while !is_over() {
-        match media.open_video(id) {
+        let error = match media.open_video(id) {
             Ok(stream) => {
+                let (items, why, _open) = stream.into_parts();
                 let opened = Instant::now();
                 let mut last: Option<Instant> = None;
                 while !is_over() {
-                    match stream.items().recv_timeout(TICK) {
+                    match items.recv_timeout(TICK) {
                         Ok(frame) if last.is_none_or(|last| last.elapsed() >= PACE) => {
                             last = Some(Instant::now());
                             let Some(picture) = small(&frame) else {
@@ -144,20 +148,32 @@ fn watch(media: &Media, id: &SourceId, is_live: bool, seen: &Sender<Seen>, ended
                         Err(RecvTimeoutError::Disconnected) => break,
                     }
                 }
+                // One that has ended may come back, and keeps its last picture until then.
+                why().filter(|error| !error.may_pass())
             }
-            Err(error) => {
-                if seen.send(Seen::Nothing(error.to_string())).is_err() {
-                    return;
-                }
+            Err(error) => Some(error),
+        };
+        if let Some(error) = &error {
+            let text = (!is_told(error)).then(|| error.to_string());
+            if seen.send(Seen::Nothing(text)).is_err() {
+                return;
             }
         }
-        if !is_live {
+        if !is_live || error.is_some_and(|error| !error.may_pass()) {
             return;
         }
         let until = Instant::now() + RETRY;
         while Instant::now() < until && !is_over() {
             std::thread::sleep(TICK);
         }
+    }
+}
+
+/// Whether [`Media::sharing`] says why there is no picture.
+fn is_told(error: &MediaError) -> bool {
+    match error {
+        MediaError::Capture(error) => error.refusal().is_some(),
+        error => error.is_unshared(),
     }
 }
 

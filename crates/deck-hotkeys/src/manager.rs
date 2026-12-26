@@ -1,7 +1,7 @@
 //! The public entry point.
 
 use crate::hub::Hub;
-use crate::types::{BindingStatus, HotkeyEvent, HotkeyStatus, RawEvent, is_observed_only};
+use crate::types::{BindingStatus, HotkeyEvent, HotkeyStatus, KeyUse, RawEvent, is_observed_only};
 use crate::{BackendKind, CaptureOptions, HotkeyConfig, HotkeyError, HotkeySpec};
 use deck_core::keys::Modifiers;
 use deck_core::platform::{NO_INPUT_DEVICES_ENV, PlatformError, input_devices_allowed};
@@ -26,12 +26,22 @@ impl HotkeyManager {
     /// This does not fail: what is missing shows in [`Self::status`], and may still turn up (a
     /// permission granted later, a portal that starts).
     pub fn new(config: HotkeyConfig) -> Self {
-        let hub = Arc::new(Hub::new());
-        let mut backends = crate::platform::backends(&hub, &config);
-        if !input_devices_allowed() {
+        Self::with_backends(config, |hub, config| {
+            let backends = crate::platform::backends(hub, config);
+            if input_devices_allowed() {
+                return backends;
+            }
             log::info!("shortcuts only come from the desktop: {NO_INPUT_DEVICES_ENV} is set");
-            backends = crate::blocked::block(backends);
-        }
+            crate::blocked::block(backends)
+        })
+    }
+
+    pub(crate) fn with_backends(
+        config: HotkeyConfig,
+        open: impl FnOnce(&Arc<Hub>, &HotkeyConfig) -> Vec<Box<dyn crate::hub::Backend>>,
+    ) -> Self {
+        let hub = Arc::new(Hub::with_own_input(config.own_input.clone()));
+        let backends = open(&hub, &config);
         hub.set_backends(backends);
         Self { hub, config }
     }
@@ -121,6 +131,13 @@ impl HotkeyManager {
             backends,
             capture_problem: problem.map(|problem| problem.to_string()),
         }
+    }
+
+    /// The bindings that belong to these keys, for when the deck itself presses them: with the keys that
+    /// the system really has for each, as far as they are known. Also those that only have the same key
+    /// with other modifiers. It does not ask the system.
+    pub fn uses_of(&self, shortcut: Shortcut) -> Vec<KeyUse> {
+        self.hub.uses_of(shortcut)
     }
 
     /// The new status of each binding that changes, such as when the user edits its keys in the

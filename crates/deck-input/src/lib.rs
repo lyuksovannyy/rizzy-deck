@@ -10,9 +10,9 @@
 //!
 //! ```no_run
 //! use deck_core::keys::MouseButton;
-//! use deck_input::{DisplaySelector, Position, SimulatorOptions, open_simulator};
+//! use deck_input::{DisplaySelector, Position, SimulatorOptions, open_simulator, own_input};
 //!
-//! let mut input = open_simulator(SimulatorOptions::default())?;
+//! let mut input = open_simulator(SimulatorOptions::default(), own_input())?;
 //! input.shortcut("Ctrl+L".parse().unwrap())?;
 //! input.type_text("Привет, 世界\n")?;
 //! let middle = Position::Fraction { x: 0.5, y: 0.5 };
@@ -20,6 +20,9 @@
 //! input.button_click(MouseButton::Left)?;
 //! # Ok::<(), deck_input::InputError>(())
 //! ```
+//!
+//! Every key goes through a [`deck_core::injected::OwnInput`]. Give the one from [`own_input`] to the
+//! global shortcuts as well, and the keys pressed here do not run them.
 //!
 //! # Watching the focused window
 //!
@@ -85,7 +88,7 @@ pub use error::{InputError, Result};
 pub use layouts::{FakeLayouts, LayoutBackend, LayoutEvent, LayoutEvents};
 pub use simulate::{
     Backend, BackendChoice, InputSimulator, Recorder, SimulatedEvent, Simulator, SimulatorOptions,
-    Stroke, Strokes, StrokesEnd, TextMethod, TextOptions, open as open_simulator,
+    Stroke, Strokes, StrokesEnd, TextMethod, TextOptions, open as open_simulator, own_input,
 };
 pub use window::{FocusedWindow, WindowEvents, WindowKey, WindowWatcher, open as open_watcher};
 

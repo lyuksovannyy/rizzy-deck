@@ -90,14 +90,14 @@ impl Section for SoundboardSettings {
                 "monitor_volume",
                 "Volume for me",
                 volume(),
-                "How loud you hear your sounds.",
+                "How loud you hear your sounds. The Soundboard channel in the mixer comes after it.",
             )
             .with_keywords(["soundboard", "headphones", "speakers", "monitor"]),
             new(
                 "microphone_volume",
                 "Volume for others",
                 volume(),
-                "How loud sounds are in your microphone.",
+                "How loud others hear your sounds. The Soundboard channel in the mixer comes after it.",
             )
             .with_keywords(["soundboard", "voice chat", "stream"]),
             new(

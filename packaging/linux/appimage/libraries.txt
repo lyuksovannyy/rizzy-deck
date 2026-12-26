@@ -1,0 +1,38 @@
+# What the AppImage does with each library that the program is linked to, or that one of those needs.
+# scripts/build-appimage.sh reads this, and fails when a library appears that is not listed: whether it
+# is packed has to be decided, not guessed.
+#
+#   bundle  is packed into usr/lib
+#   host    comes from the computer it runs on
+#
+# "host" follows https://github.com/AppImageCommunity/pkg2appimage/blob/master/excludelist. The program
+# opens Vulkan, EGL and Wayland (libvulkan.so.1, libEGL.so.1, libwayland-client.so.0) by itself at run time.
+# They belong to the graphics driver and the desktop, are never packed, and do not show up as linked.
+
+# Not on the excludelist, and a system without a graphical toolkit of X11 often lacks the last two.
+bundle libxkbcommon.so.0
+bundle libxkbcommon-x11.so.0
+bundle libxcb-xkb.so.1
+
+# glibc and the runtime of the compiler. The version of glibc where it is built is the oldest it runs on.
+host libc.so.6
+host libm.so.6
+host libdl.so.2
+host libpthread.so.0
+host librt.so.1
+host ld-linux-x86-64.so.2
+host libgcc_s.so.1
+host libstdc++.so.6
+# It loads plugins from a folder of its own version and talks to the running service.
+host libpipewire-0.3.so.0
+# The same with its plugins and the configuration in /usr/share/alsa.
+host libasound.so.2
+# Shared with the graphics driver, which also uses it in this process.
+host libxcb.so.1
+host libXau.so.6
+host libXdmcp.so.6
+host libbsd.so.0
+host libmd.so.0
+# Text: has to fit the fonts and the configuration of the computer.
+host libfontconfig.so.1
+host libfreetype.so.6

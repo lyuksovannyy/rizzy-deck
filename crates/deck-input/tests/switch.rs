@@ -3,7 +3,7 @@
 //! The environment belongs to the whole process, so this has a process of its own.
 
 use deck_core::platform::NO_INPUT_DEVICES_ENV;
-use deck_input::{BackendChoice, InputError, SimulatorOptions, open_simulator};
+use deck_input::{BackendChoice, InputError, SimulatorOptions, open_simulator, own_input};
 use std::process::Command;
 
 /// Marks the process that has the variable.
@@ -22,7 +22,9 @@ fn nothing_opens_while_the_variable_is_set() {
                 backend,
                 ..SimulatorOptions::default()
             };
-            let error = open_simulator(options).err().expect("it opened");
+            let error = open_simulator(options, own_input())
+                .err()
+                .expect("it opened");
             assert!(matches!(error, InputError::Unsupported(_)), "{error}");
             assert!(error.to_string().contains(NO_INPUT_DEVICES_ENV), "{error}");
         }

@@ -1,0 +1,373 @@
+# Builds what users download: Linux (archive and AppImage), macOS (Apple silicon and Intel) and Windows
+# (zip and installer). It runs no tests; those are in macos.yml and windows.yml.
+#
+# It runs when somebody starts it, under Actions > Build > Run workflow, and for a pushed tag such as
+# v0.1.0. For a tag, the files are also attached to a draft release, which a person looks at and publishes.
+name: Build
+
+on:
+  workflow_dispatch:
+    inputs:
+      linux:
+        description: Linux x86_64, tar.gz
+        type: boolean
+        default: true
+      appimage:
+        description: Linux x86_64, AppImage (builds the tar.gz too)
+        type: boolean
+        default: true
+      macos:
+        description: macOS, Apple silicon and Intel
+        type: boolean
+        default: true
+      windows:
+        description: Windows x64, zip and installer
+        type: boolean
+        default: true
+  push:
+    tags: ["v*"]
+
+concurrency:
+  group: build-${{ github.ref }}
+  # A release is not stopped halfway.
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  # Nothing may touch the input devices of the machine.
+  RIZZY_DECK_NO_INPUT_DEVICES: "1"
+  # Discord sources are off for now: no native library of the plugin in the program. See
+  # crates/deck-app/build.rs.
+  RIZZY_DECK_BUNDLE_PLUGIN: "0"
+
+defaults:
+  run:
+    # Named, it also stops when the first part of a pipe fails.
+    shell: bash
+
+jobs:
+  plan:
+    name: Plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      # Every file and artifact starts with this: rizzy-deck-<version>-<commit>.
+      name: ${{ steps.plan.outputs.name }}
+      linux: ${{ steps.plan.outputs.linux }}
+      appimage: ${{ steps.plan.outputs.appimage }}
+      macos: ${{ steps.plan.outputs.macos }}
+      windows: ${{ steps.plan.outputs.windows }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Version, commit and targets
+        id: plan
+        env:
+          # Without a form, as for a tag, everything is built.
+          HAS_FORM: ${{ github.event_name == 'workflow_dispatch' }}
+          LINUX: ${{ inputs.linux }}
+          APPIMAGE: ${{ inputs.appimage }}
+          MACOS: ${{ inputs.macos }}
+          WINDOWS: ${{ inputs.windows }}
+        run: |
+          version="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)"
+          [[ -n "$version" ]] || { echo "::error::Cargo.toml has no version"; exit 1; }
+          if [[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF_NAME" != "v$version" && "$GITHUB_REF_NAME" != "v$version-"* ]]; then
+            echo "::error::The tag is $GITHUB_REF_NAME, but Cargo.toml has version $version"
+            exit 1
+          fi
+          if [[ "$HAS_FORM" != true ]]; then
+            LINUX=true APPIMAGE=true MACOS=true WINDOWS=true
+          fi
+          if [[ "$LINUX $APPIMAGE $MACOS $WINDOWS" != *true* ]]; then
+            echo "::error::No target was chosen"
+            exit 1
+          fi
+          {
+            echo "name=rizzy-deck-$version-${GITHUB_SHA::7}"
+            echo "linux=$LINUX"
+            echo "appimage=$APPIMAGE"
+            echo "macos=$MACOS"
+            echo "windows=$WINDOWS"
+          } | tee -a "$GITHUB_OUTPUT"
+
+  linux:
+    name: Linux x86_64
+    needs: plan
+    # The AppImage is made from this one's program.
+    if: needs.plan.outputs.linux == 'true' || needs.plan.outputs.appimage == 'true'
+    # The program needs the glibc of the system it is built on (2.35 here) or a newer one. That is why it is
+    # built in a container: GitHub's own machine with Ubuntu 22.04 ends on 2027-04-17
+    # (actions/runner-images#14254).
+    runs-on: ubuntu-24.04
+    container: &ubuntu-22_04 ubuntu:22.04@sha256:f8094bc50f643efc04935a4bc01e4050c7e117cfaefc6653c8215aa876f7762f
+    timeout-minutes: 120
+    env:
+      NAME: ${{ needs.plan.outputs.name }}-linux-x86_64
+    steps:
+      # The container has next to nothing. zstd is for the cache.
+      - name: Tools
+        run: |
+          apt-get update
+          apt-get install --yes --no-install-recommends ca-certificates curl git zstd
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: System packages, and the headers of a newer PipeWire
+        run: scripts/linux-build-deps.sh "$RUNNER_TEMP/pipewire"
+      - name: Rustup
+        run: |
+          curl --proto '=https' --tlsv1.2 --fail --silent --show-error --location --retry 3 https://sh.rustup.rs |
+            sh -s -- -y --profile minimal --default-toolchain none
+          echo "$HOME/.cargo/bin" >>"$GITHUB_PATH"
+      - name: Toolchain of rust-toolchain.toml
+        run: rustup toolchain install --no-self-update
+      # The key has Cargo.lock, the system, the job and the version of Rust.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: ubuntu-22.04
+          cache-on-failure: true
+          # No other run can read what the run of a tag stores.
+          save-if: ${{ github.ref_type != 'tag' }}
+      - name: Build
+        run: cargo build --release --locked -p rizzy-deck --bin rizzy-deck
+      - name: Check that it starts, and what it needs
+        run: |
+          program=target/release/rizzy-deck
+          readelf -d "$program" | grep NEEDED
+          echo "Newest glibc it asks for: $(objdump -T "$program" | grep -o 'GLIBC_[0-9.]*' | sort -Vu | tail -n 1)"
+          # Every function is looked up at once, in the PipeWire of this system and not in the newer one.
+          LD_BIND_NOW=1 "$program" --version
+      - name: Pack
+        run: scripts/build-tarball.sh target/release/rizzy-deck "dist/$NAME.tar.gz"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ env.NAME }}
+          path: dist/*
+          if-no-files-found: error
+          compression-level: 0
+
+  appimage:
+    name: Linux AppImage
+    needs: [plan, linux]
+    if: needs.plan.outputs.appimage == 'true'
+    # Libraries of this system are packed, so it has to be as old as the one of the build.
+    runs-on: ubuntu-24.04
+    container: *ubuntu-22_04
+    timeout-minutes: 20
+    env:
+      BUILT: ${{ needs.plan.outputs.name }}-linux-x86_64
+      NAME: ${{ needs.plan.outputs.name }}-linux-x86_64-appimage
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Libraries of the program, and what the script uses
+        run: |
+          apt-get update
+          apt-get install --yes --no-install-recommends binutils ca-certificates curl file \
+            libpipewire-0.3-0 libasound2 libxkbcommon0 libxkbcommon-x11-0 libxcb1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ env.BUILT }}
+          path: built
+      - name: Pack
+        run: |
+          tar --extract --file "built/$BUILT.tar.gz" --directory built
+          scripts/build-appimage.sh --output "dist/$BUILT.AppImage" "built/$BUILT/rizzy-deck"
+      - name: Check that it starts without FUSE
+        run: '"dist/$BUILT.AppImage" --appimage-extract-and-run --version'
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ env.NAME }}
+          path: dist/*
+          if-no-files-found: error
+          compression-level: 0
+
+  macos:
+    name: macOS ${{ matrix.arch }}
+    needs: plan
+    if: needs.plan.outputs.macos == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        # Each on its own processor, so that the program can be started once. Xcode 16.4 of macOS 15 has the
+        # Metal compiler; Xcode 26 downloads it apart.
+        include:
+          - arch: arm64
+            runner: macos-15
+          - arch: x86_64
+            runner: macos-15-intel
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 180
+    env:
+      NAME: ${{ needs.plan.outputs.name }}-macos-${{ matrix.arch }}
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
+      # Also set by the script, from Info.plist. Here it is in the key of the cache.
+      MACOSX_DEPLOYMENT_TARGET: "14.2"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Toolchain of rust-toolchain.toml
+        run: rustup toolchain install --no-self-update
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: ${{ matrix.runner }}
+          env-vars: CARGO CC CFLAGS CXX CMAKE RUST MACOSX_DEPLOYMENT_TARGET
+          cache-on-failure: true
+          save-if: ${{ github.ref_type != 'tag' }}
+      - name: Build and bundle, signed ad hoc
+        run: scripts/bundle-macos.sh
+      - name: Check that it starts, and for what it was built
+        run: |
+          program="target/bundle/Rizzy Deck.app/Contents/MacOS/rizzy-deck"
+          [[ "$(lipo -archs "$program")" == "${{ matrix.arch }}" ]]
+          vtool -show-build "$program" | tee build.txt
+          grep -Eq "minos 14\.2$" build.txt
+          "$program" --version
+      - name: Pack
+        # ditto keeps the signature and what macOS needs to know about the files.
+        run: |
+          mkdir dist
+          ditto -c -k --keepParent "target/bundle/Rizzy Deck.app" "dist/$NAME.zip"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ env.NAME }}
+          path: dist/*
+          if-no-files-found: error
+          compression-level: 0
+
+  windows:
+    name: Windows x64
+    needs: plan
+    if: needs.plan.outputs.windows == 'true'
+    # Has Visual Studio 2022, LLVM and Inno Setup 6, which build.ps1 looks for.
+    runs-on: windows-2022
+    timeout-minutes: 150
+    env:
+      NAME: ${{ needs.plan.outputs.name }}-windows-x64
+      CARGO_TARGET_DIR: ${{ github.workspace }}\target
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Toolchain of rust-toolchain.toml
+        run: rustup toolchain install --no-self-update
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: windows-2022
+          cache-on-failure: true
+          save-if: ${{ github.ref_type != 'tag' }}
+      - name: Build the program, the camera component and the installer
+        run: packaging\windows\build.ps1
+      - name: Check that it starts
+        run: |
+          # A program with windows does not make PowerShell wait, and a missing DLL only shows in the exit code.
+          $process = Start-Process target\release\rizzy-deck.exe -ArgumentList "--version" -PassThru
+          # Without this, .NET forgets the exit code.
+          $null = $process.Handle
+          if (-not $process.WaitForExit(60000)) { $process.Kill(); throw "it did not end" }
+          if ($process.ExitCode -ne 0) { throw "it ended with $($process.ExitCode)" }
+      - name: Pack
+        run: |
+          $folder = "target\package\$env:NAME"
+          New-Item -ItemType Directory -Force "$folder\licenses", dist | Out-Null
+          Copy-Item target\release\rizzy-deck.exe, packaging\windows\README.txt $folder
+          Copy-Item target\release\examples\rizzy_deck_camera_source.dll $folder
+          Copy-Item crates\deck-emoji\data\LICENSE-UNICODE.txt "$folder\licenses\emoji-unicode.txt"
+          Copy-Item crates\deck-emoji\data\LICENSE-ALIASES.txt "$folder\licenses\emoji-aliases.txt"
+          Compress-Archive $folder "dist\$env:NAME.zip"
+          $installer = @(Get-ChildItem target\release\rizzy-deck-*-setup.exe)
+          if ($installer.Count -ne 1) { throw "there are $($installer.Count) installers" }
+          Copy-Item $installer[0] "dist\$env:NAME-setup.exe"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ env.NAME }}
+          path: dist/*
+          if-no-files-found: error
+          compression-level: 0
+
+  result:
+    name: Result
+    needs: [plan, linux, appimage, macos, windows]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: rizzy-deck-*
+          path: dist
+          merge-multiple: true
+      - name: List the files
+        run: |
+          mkdir -p dist
+          cd dist
+          {
+            echo "## Files"
+            echo
+            if [[ -n "$(ls)" ]]; then
+              echo "| File | Size | SHA-256 |"
+              echo "|---|---:|---|"
+              for file in *; do
+                echo "| $file | $(du --apparent-size --block-size=1M "$file" | cut -f 1) MB | \`$(sha256sum "$file" | cut -d ' ' -f 1)\` |"
+              done
+            else
+              echo "None."
+            fi
+            echo
+            cat ../packaging/unsigned.md
+          } >>"$GITHUB_STEP_SUMMARY"
+      - name: Fail if a target failed
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          jq -r 'to_entries[] | "\(.key): \(.value.result)"' <<<"$NEEDS" | tee results.txt
+          { echo; echo "## Targets"; echo; sed 's/^/- /' results.txt; } >>"$GITHUB_STEP_SUMMARY"
+          # A target that was not chosen is skipped.
+          ! grep -Ev ': (success|skipped)$' results.txt
+
+  # Not tried yet: it needs a pushed tag.
+  release:
+    name: Draft release
+    needs: [plan, result]
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: rizzy-deck-*
+          path: dist
+          merge-multiple: true
+      - name: Attach the files to a draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          (cd dist && sha256sum -- * >SHA256SUMS.new && mv SHA256SUMS.new SHA256SUMS)
+          if draft="$(gh release view "$TAG" --json isDraft --jq .isDraft)"; then
+            # The run was started again. What people may have downloaded is not replaced.
+            [[ "$draft" == true ]] || { echo "::error::The release $TAG is already published"; exit 1; }
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" dist/* --draft --verify-tag --title "Rizzy Deck ${TAG#v}" \
+              --notes-file packaging/unsigned.md
+          fi

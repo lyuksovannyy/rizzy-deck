@@ -1,5 +1,6 @@
 //! Small controls that the parts of the mixer share.
 
+use crate::builtin_keys::BuiltinKey;
 use crate::services::{Diagnostic, ServiceError, Services};
 use crate::theme::{ActiveTokens as _, radius, text, u};
 use crate::ui::{DISABLED, SteadyTooltip as _, icon};
@@ -21,6 +22,7 @@ pub struct IconToggle {
     id: ElementId,
     icon: SharedString,
     label: SharedString,
+    name: Option<SharedString>,
     hint: Option<SharedString>,
     count: Option<usize>,
     on: Option<bool>,
@@ -46,6 +48,7 @@ impl IconToggle {
             id: id.into(),
             icon: icon.into(),
             label: label.into(),
+            name: None,
             hint: None,
             count: None,
             on: None,
@@ -58,9 +61,22 @@ impl IconToggle {
         }
     }
 
+    /// Its name for assistive technology, where the label says how it stands. [`Self::on`] tells that.
+    pub fn name(mut self, name: impl Into<SharedString>) -> Self {
+        self.name = Some(name.into());
+        self
+    }
+
     /// The key that does the same, for the tooltip.
     pub fn key(mut self, key: impl Into<SharedString>) -> Self {
         self.hint = Some(key.into());
+        self
+    }
+
+    /// The same for one of the [list](crate::builtin_keys::ALL), which is not named while a shortcut
+    /// of the user has it.
+    pub fn builtin_key(mut self, key: &BuiltinKey, cx: &App) -> Self {
+        self.hint = key.hint(cx).map(Into::into);
         self
     }
 
@@ -114,6 +130,14 @@ impl IconToggle {
         self.on_click = Some(Rc::new(handler));
         self
     }
+
+    /// What it does, with the key that does the same.
+    fn tooltip(&self) -> SharedString {
+        match &self.hint {
+            Some(key) => format!("{}  ({key})", self.label).into(),
+            None => self.label.clone(),
+        }
+    }
 }
 
 impl RenderOnce for IconToggle {
@@ -130,10 +154,7 @@ impl RenderOnce for IconToggle {
                 false => tokens.text_secondary,
             }
         };
-        let tooltip = match self.hint {
-            Some(key) => SharedString::from(format!("{}  ({key})", self.label)),
-            None => self.label.clone(),
-        };
+        let tooltip = self.tooltip();
         // What is on differs by its background as well, and what warns has another than what is
         // chosen.
         let (rest, hovered, pressed) = match (on && !self.plain, self.on_color) {
@@ -149,7 +170,7 @@ impl RenderOnce for IconToggle {
         div()
             .id(self.id)
             .role(Role::Button)
-            .aria_label(self.label)
+            .aria_label(self.name.unwrap_or(self.label))
             .aria_disabled(self.disabled)
             .when_some(self.on, |this, on| this.aria_toggled(on.into()))
             .test_support()
@@ -508,4 +529,62 @@ pub fn text_button(
                 .children(icon_name.map(|name| icon(name, 14.0, cx.tokens().text_secondary)))
                 .child(label),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::builtin_keys;
+    use crate::services::headless::{Headless, settle};
+    // GPUI has a `test` of its own.
+    use core::prelude::v1::test;
+    use deck_core::platform::Platform;
+    use gpui_kit::TestAppContext;
+
+    #[gpui_kit::test]
+    fn a_tooltip_names_its_key_until_a_shortcut_has_it(cx: &mut TestAppContext) {
+        let folder = tempfile::tempdir().unwrap();
+        let app = Headless::start(folder.path()).unwrap();
+        app.install(cx);
+        // The keys that the strips name are letters, which no shortcut can take.
+        let key = &builtin_keys::MOVE_CHANNEL_LEFT;
+        let shortcut = key.shortcut().unwrap();
+        let named = format!("Move  ({})", shortcut.display_for(Platform::current()));
+        let tooltips = |cx: &mut TestAppContext| {
+            cx.update(|cx| {
+                let button = IconToggle::new("move", "arrow-left", "Move").builtin_key(key, cx);
+                String::from(button.tooltip())
+            })
+        };
+        assert_eq!(tooltips(cx), named);
+
+        let shortcuts = app.services.shortcuts.clone();
+        let owner = shortcuts.owner("test");
+        owner.register("one", shortcut, "Something else").unwrap();
+        settle(cx, "the shortcut", |_| shortcuts.is_in_force(shortcut));
+        assert_eq!(tooltips(cx), "Move");
+        owner.unregister("one");
+        settle(cx, "the keys", |_| !shortcuts.is_in_force(shortcut));
+        assert_eq!(tooltips(cx), named);
+    }
+
+    /// Written there, a key would stay in the tooltip when a shortcut has it.
+    #[test]
+    fn a_strip_takes_the_keys_of_its_tooltips_from_the_list() {
+        let source = include_str!("strip.rs");
+        let source = source.split("#[cfg(test)]\nmod tests").next().unwrap();
+        for key in [
+            "MUTE_MONITOR",
+            "MUTE_STREAM",
+            "TOGGLE_MICROPHONE",
+            "LINK_FADERS",
+            "SOLO_CHANNEL",
+        ] {
+            assert!(source.matches(key).count() >= 2, "{key} works and is named");
+        }
+        for own in [".key(", "  ("] {
+            let line = (source.lines()).find(|line| line.trim_start().contains(own));
+            assert_eq!(line, None, "a key is written there");
+        }
+    }
 }

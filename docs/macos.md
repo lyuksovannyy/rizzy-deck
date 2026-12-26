@@ -1,7 +1,8 @@
 # macOS
 
-**Nothing here was run on a Mac yet.** The code passes the compiler for macOS, tests included, and was read
-against Apple's headers. Linking, starting and every feature below are still to be tried.
+**Nobody has used this on a Mac yet.** `.github/workflows/build.yml` links, bundles and signs it ad hoc on
+GitHub's Macs, for Apple silicon and Intel, and starts it with `--version`. The code was read against Apple's
+headers. The window and every feature below are still to be tried.
 
 The oldest supported version is **macOS 14.2**: the audio library (cpal) links to functions that are new
 there, so macOS refuses to start the program on older ones. The sound of applications needs 14.6, which is
@@ -9,11 +10,16 @@ checked at run time.
 
 ## Building
 
+`scripts/setup.sh` does everything on a Mac: Apple's command line tools, Rust, the build, the copy into
+Applications, and offers ffmpeg, BlackHole, OBS Studio and the pages for the permissions.
+[README.md](../README.md#setup) has its flags. The parts:
+
 | What | How |
 |---|---|
 | Type check, on Linux or Windows | `scripts/check-macos.sh`, or `scripts/check-macos.sh clippy -p <crate>` |
-| The application, on a Mac with Xcode | `scripts/bundle-macos.sh` |
-| Linking and tests | The workflow `macOS` on GitHub. It never runs by itself: start it under Actions, macOS, Run workflow |
+| The application, on a Mac | `scripts/bundle-macos.sh`. The shaders are compiled at start (`runtime_shaders`), so the command line tools should do without Xcode: to be tried, as GitHub's Macs have Xcode |
+| The application, on GitHub | The workflow `Build`, under Actions, Build, Run workflow; also for pushed version tags. See [README.md](../README.md#downloads-and-ci) |
+| Tests | The workflow `macOS` on GitHub. It never runs by itself: start it under Actions, macOS, Run workflow |
 
 The type check uses stand-ins for the C compiler that make empty files, in a target directory of its own.
 Never link from a directory that was used that way: `cargo clean --target aarch64-apple-darwin` first.
@@ -51,6 +57,12 @@ application whose move to a mixer channel was refused before.
 | Accessibility | Macros and everything that presses keys; titles of windows | at once |
 | Input Monitoring | Shortcuts with mouse buttons, media keys or a lone modifier; recording macros | after a restart |
 
+macOS has no question for each screen or window. "Not shared" in the recorder means one of two things here: a
+permission from the table is missing, with the button for its settings or "Try again" beside it, or you chose
+"Stop Sharing" in the menu bar. The second stays so until you press "Ask again", which opens the source without
+a question; a window counts as another one after a restart. To try on a Mac: stop sharing a display from the
+menu bar, see that nothing opens it again, also after a restart, and that "Ask again" does.
+
 ## Features
 
 | Feature | What it needs | To try on a Mac |
@@ -62,6 +74,7 @@ application whose move to a mixer channel was refused before.
 | Other shortcuts | Input Monitoring | A mouse button, a media key, a lone modifier |
 | Emoji picker | Accessibility to paste, else it copies | Control+Command+. over another application; Command-V arrives there and what was on the clipboard is as before; no emoji is missing or in pieces |
 | Macros | Accessibility | Typing text; a macro's own keys do not set off shortcuts |
+| Macros that press the key of a shortcut | Accessibility | A macro on F13 that presses F13 runs once, and the application in front gets F13, the first time and afterwards; the same as Toggle and While held, and the hold goes on until F13 is let go. After that F13 pressed by hand runs the macro and does not reach the application. What happens in a password field. Without Accessibility nothing loops. Open questions: whether Carbon reports events that the app posts itself, and whether the event tap comes before Carbon |
 | Clipboard history | Nothing for recording; Accessibility for pasting into another application | A copied text, picture and file from the Finder each appear once, within half a second; a password from a password manager is a row of dots that Show reveals, and is gone after a restart; an entry goes back with its formatting; Shift+Cmd+V opens the list and Enter pastes into the application that was in front. Newer versions of macOS may ask before a program reads the clipboard |
 | Mixer, effects, voice changer | Microphone | Devices that come and go |
 | Applications on channels | macOS 14.6, System Audio Recording | One application moves and is silent on its old output; it comes back when the mixer stops; refuse the question, see the problem in the list, then allow it and the application moves |
@@ -69,8 +82,9 @@ application whose move to a mixer channel was refused before.
 | Routes to an output | macOS 14.6, System Audio Recording for an application as the source | An application is heard on two outputs; with "Keep it audible" off only on the second; its sound is back to normal when the route is off or the deck quits |
 | Routes to a microphone | A virtual device such as BlackHole that nothing else uses (BlackHole 2ch and 16ch are two) | The other application hears the source after the device is chosen as its microphone. macOS has no way to choose the microphone of another application, so the route offers only a virtual microphone |
 | Voice changer and soundboard as a microphone | [BlackHole](https://existential.audio/blackhole/) or another virtual device | Discord hears it |
-| Being the system microphone | The same virtual device | With the mixer on, it is the input in System Settings > Sound; an application on the default input hears the soundboard; an input chosen there is recorded by the mixer and the virtual device is the default again; the real one is back after quitting, and after a kill and a new start |
+| Being the system microphone | The same virtual device | With the mixer on, it is the input in System Settings > Sound; an application on the default input hears the soundboard; an input chosen there is recorded by the mixer and the virtual device is the default again; the real one is back after quitting, and after a kill and a new start. Muted with the shortcut of Rizzy Deck, the voice is gone and a sound is still heard; with the virtual device muted both are gone, and the Soundboard page says so |
 | Recording | ffmpeg (`brew install ffmpeg`), Screen Recording | VideoToolbox encoders; cameras; separate files |
+| Playing recordings | ffmpeg | Pictures and sound together, also over Bluetooth; F fills the screen and Esc leaves it, also after the green button of the window; deleting a recording that is open |
 | Virtual camera | Our signed camera extension, or OBS Studio 30 with its camera allowed once | The picture in Zoom, FaceTime and a browser; the placeholder while nothing is sent; after an update with a new version, the extension is replaced and the camera comes back by itself |
 | Extensions | Nothing | `.tsx` extensions in a signed app, see above |
 | Launch at login, tray, notifications | The app bundle | The login item shows as Rizzy Deck |

@@ -13,7 +13,7 @@
 //! an hour, and fails to beyond 46 minutes. It only gets to correct rounded times.
 
 use crate::audio::Stereo;
-use crate::encoder::{AudioFileFormat, Encoder, INPUT_ARGS, Quality};
+use crate::encoder::{AudioFileFormat, Encoder, INPUT_ARGS, Quality, SampleRate};
 use crate::error::RecorderError;
 use crate::ffmpeg::{Ffmpeg, last_words, wait};
 use crate::mkv::{Demuxer, Item, RawVideo, count_frames, feed_block, feed_header};
@@ -69,6 +69,8 @@ pub(crate) struct VideoPart {
 pub(crate) struct AudioPart {
     pub titles: Vec<String>,
     pub codec_args: Vec<String>,
+    /// What the output has. What comes in always has [`SAMPLE_RATE`].
+    pub rate: SampleRate,
 }
 
 /// Where the sound of an output begins.
@@ -235,7 +237,8 @@ pub(crate) fn arguments(
         });
         args.push("-af".to_owned());
         args.push(format!(
-            "aresample=async=1:min_hard_comp=0.01{start},{blocks}"
+            "aresample=async=1:min_hard_comp=0.01{start}{},{blocks}",
+            audio.rate.filter()
         ));
     }
     args.extend(own(&["-max_muxing_queue_size", "4096"]));
@@ -745,7 +748,7 @@ fn read_packets(stdout: impl Read, mut sink: PacketSink) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::encoder::{AudioCodec, Backend, VideoCodec};
+    use crate::encoder::{AudioCodec, Backend, BitDepth, VideoCodec};
     use crate::pacing::FrameRate;
 
     fn video() -> VideoPart {
@@ -784,7 +787,8 @@ mod tests {
     fn audio(titles: &[&str]) -> AudioPart {
         AudioPart {
             titles: titles.iter().map(|t| (*t).to_owned()).collect(),
-            codec_args: AudioCodec::Flac.args(0),
+            codec_args: AudioCodec::Flac.args(0, BitDepth::Bits16),
+            rate: SampleRate::default(),
         }
     }
 
@@ -825,6 +829,15 @@ mod tests {
             !sound.contains("0:v") && sound.ends_with("-rf64 auto -f wav file:a.wav"),
             "{sound}"
         );
+        assert!(!sound.contains("44100"), "{sound}");
+        // The times are put right at the rate they are in, and the blocks are made last.
+        let cd = AudioPart {
+            rate: SampleRate::Hz44100,
+            ..audio(&["x"])
+        };
+        let sound = line(None, &cd, Output::Matroska("a.mkv".into()));
+        let filter = "first_pts=0,aresample=44100,asetnsamples=n=1024:p=0 ";
+        assert!(sound.contains(filter), "{sound}");
     }
 
     #[test]
@@ -966,17 +979,13 @@ mod tests {
     fn takes_sound_in_pieces_of_any_size() {
         let ffmpeg = Ffmpeg::locate(None).unwrap();
         let dir = tempfile::tempdir().unwrap();
-        for format in [
-            AudioFileFormat::Flac,
-            AudioFileFormat::Wav,
-            AudioFileFormat::Mp3,
-            AudioFileFormat::Ogg,
-        ] {
+        for format in AudioFileFormat::ALL {
             let path = dir.path().join(format!("a.{}", format.extension()));
             let output = Output::AudioFile(path.clone(), format);
             let part = AudioPart {
                 titles: vec!["a".into()],
-                codec_args: format.codec_args(128),
+                codec_args: format.codec_args(128, BitDepth::Bits24),
+                rate: format.rate(SampleRate::Hz44100),
             };
             let start = SoundStart {
                 from: Some(0),

@@ -1,7 +1,8 @@
 //! Sound from before the first picture of a source.
 //!
 //! A video encoder has to know the size of the pictures, and a camera may be turned on minutes after
-//! its microphone. Until then the sound is recorded by itself. When the first picture arrives, the
+//! its microphone. Until then the sound is recorded by itself, without loss, whatever the format of
+//! sound files is. If no picture ever comes, it gets that format when the recording ends. When the first picture arrives, the
 //! video file is started in the native size, and what was recorded so far is read back and becomes
 //! the beginning of its sound.
 

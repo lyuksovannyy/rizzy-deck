@@ -1,8 +1,12 @@
-//! Typing characters through a compositor: `virtual-keyboard-v1`, and KWin's fake input.
+//! Typing characters through a compositor: `virtual-keyboard-v1`, and KWin's fake input. The latter
+//! also presses single keys.
 
 use super::{connect, error};
 use crate::error::{InputError, Result};
+use crate::simulate::linux::exact::ExactKeys;
 use crate::simulate::linux::text::{batches, keysym};
+use deck_core::keys::Key;
+use deck_core::platform::input_devices_allowed;
 use std::fmt::Write as _;
 use std::io::Write as _;
 use std::os::fd::AsFd;
@@ -120,6 +124,39 @@ impl WaylandTypist {
                 result?;
             }
         }
+        self.queue.roundtrip(&mut State).map_err(error)?;
+        Ok(())
+    }
+}
+
+/// Presses keys through KWin's fake input, which handles each before it answers. KWin lets go of what
+/// is held when the connection ends.
+pub(crate) struct KwinKeys {
+    queue: EventQueue<State>,
+    device: OrgKdeKwinFakeInput,
+}
+
+impl KwinKeys {
+    /// Fails where there is no KWin.
+    pub fn open() -> Result<Self> {
+        crate::simulate::check_allowed(input_devices_allowed())?;
+        let connection = connect()?;
+        let (globals, queue) = registry_queue_init::<State>(&connection).map_err(error)?;
+        let device: OrgKdeKwinFakeInput = globals
+            .bind(&queue.handle(), 4..=6, ())
+            .map_err(|e| missing("KWin's fake input protocol", &e))?;
+        device.authenticate("Rizzy Deck".into(), "pressing keys for the user".into());
+        Ok(Self { queue, device })
+    }
+}
+
+impl ExactKeys for KwinKeys {
+    fn is_alive(&mut self) -> bool {
+        self.queue.roundtrip(&mut State).is_ok()
+    }
+
+    fn press(&mut self, key: Key, down: bool) -> Result<()> {
+        self.device.keyboard_key(key.to_evdev().into(), down.into());
         self.queue.roundtrip(&mut State).map_err(error)?;
         Ok(())
     }

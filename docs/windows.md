@@ -1,10 +1,21 @@
 # rizzy-deck on Windows
 
-Windows 10 2004 or later, or Windows 11, on x64. Nothing has been run on Windows yet: the code is
-type-checked on Linux, and `.github/workflows/windows.yml` runs the unit tests on Windows when somebody
-starts it by hand.
+Windows 10 2004 or later, or Windows 11, on x64. Nobody has used it on Windows yet:
+`.github/workflows/build.yml` builds the program and the installer there and starts the program with
+`--version`, and `.github/workflows/windows.yml` runs the unit tests there. The second starts only by hand.
 
 ## What to install
+
+`scripts\setup.ps1` installs the tools of the build, builds and installs the program, and offers most of the table
+below. In PowerShell, from the folder of the repository:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\setup.ps1
+```
+
+`-DryRun` only prints the commands, and `-Installer` uses the installer. Without it the program goes to
+`%LOCALAPPDATA%\Programs\rizzy-deck`, for which no administrator is needed, but where Windows 11 cannot load the
+camera component from. [README.md](../README.md#setup) has the other flags.
 
 The program looks for each of these when it is needed, and says what is missing. Nothing is needed to
 start it.
@@ -57,6 +68,12 @@ calls (Windows has a default for each), and gives both back when the mixer stops
 `IPolicyConfig`, is not documented by Microsoft; where it does not answer, the Mixer says so, and you
 choose the cable under Settings > System > Sound > Input.
 
+A cable that is muted lets nothing through. So Rizzy Deck's own mute mutes the real microphone and leaves the
+cable alone, and calls still hear sounds and routes. When Windows or a program mutes the cable, everything is
+silent; the Soundboard page says so and has a button that unmutes it, and your voice with it while the cable
+is the system microphone. The deck does not unmute the cable by itself: a key that switches the mute would
+then never find it muted, and could not unmute the voice again.
+
 ## The installer
 
 `packaging\windows\build.ps1` builds the program, its camera component and an installer, and says at its
@@ -70,13 +87,19 @@ for them, as for every windowed program; `start /wait rizzy-deck --help` does.
 
 ## To try on a real Windows
 
+`scripts\setup.ps1` first, on a Windows without any tools: nobody has run it, and it was not even parsed by
+PowerShell. Then a second time, which should change nothing, and `-Uninstall`.
+
 One pass on Windows 10 and one on Windows 11, as unit tests cannot tell:
 
 1. The installer, with and without the camera, and removing it again. Start the program on an N edition.
 2. Shortcuts of each kind: registered ones, those with a mouse button or a single key, and hold-to-talk. The
    palette has the keyboard each time, also in front of a program that runs as administrator, where it may
    close at once but must not stay without the keyboard.
-3. A macro that types the shortcut of another macro does not start it. The on-screen keyboard and an input
+3. A macro that types the shortcut of another macro does not start it, and the program in front gets the keys. A
+   macro on F13 that presses F13 runs once, as Toggle goes on until F13 is pressed again, and as While held goes
+   on until F13 is let go, also when that happens on the lock screen. If the program does not get F13, Windows
+   looks for shortcuts only after `SendInput` has returned, and the shortcut has to come back later. The on-screen keyboard and an input
    method type normally, and are not recorded as nonsense.
 4. The Desktop channel, "Sound of" a device and of a program: silence between sounds, a program that quits
    and comes back, and another default device in the middle of it.
@@ -87,14 +110,17 @@ One pass on Windows 10 and one on Windows 11, as unit tests cannot tell:
 6. The system microphone: with the mixer on, Sound > Input shows the cable, for calls too, and Discord set to
    "Default" hears the soundboard. Another microphone picked there is recorded by the mixer within a second, and
    the cable is the default again. After quitting, and after ending the program in the Task Manager and starting
-   it again with the switch off, the real microphone is back.
+   it again with the switch off, the real microphone is back. Muted with Rizzy Deck's shortcut, the voice is
+   gone and a sound is still heard; muted in Settings, both are gone and the Soundboard page offers "Unmute".
 7. Routes, in the mixer: a program to a second output, heard on both; the same with "Keep it audible" off, for
    which the program is moved to a spare cable. A program to the microphone of another one with VB-CABLE: the
    other program is moved to the cable's input, hears the first, and has its own microphone again when the route
    is off or the deck quits. Each route's meter, and what it says without a cable. The delay between the
    original and the copy, which should be some tens of milliseconds.
 8. The camera in the Camera app, a browser and Discord; in the picker of a 32-bit program, too.
-9. Capturing displays, windows and a camera, with two displays of the same model.
+9. Capturing displays, windows and a camera, with two displays of the same model. Windows does not ask for each
+   source, so "Not shared" in the recorder means that Settings > Privacy & security does not allow it: turn off
+   the camera for desktop apps there, see that text, turn it on again and press "Try again".
 10. The palette: icons of programs, starting a program, a file and a web page, and all of them in front.
 11. The clipboard history: a text from a browser, a screenshot and files from the Explorer are each kept once and go
     back with their formats; a password copied from a password manager is a row of dots that Show reveals, is pasted

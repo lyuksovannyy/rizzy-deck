@@ -3,11 +3,11 @@
 use super::level::{Fader, Scale, THICKNESS, decibels, parse_level};
 use super::meter::MeterView;
 use super::widgets::{IconToggle, Typing, ask_name, note, report, value_button};
-use crate::builtin_keys;
-use crate::services::{ChainTarget, ServiceError, Services};
+use crate::builtin_keys::{self, BuiltinKey};
+use crate::services::{Audio, ChainTarget, ServiceError, Services};
 use crate::theme::{self, ActiveTokens as _, radius, text, u};
 use crate::ui::SteadyTooltip as _;
-use crate::ui::{confirm, icon};
+use crate::ui::{confirm, icon, percent};
 use deck_audio::{
     AudioError, ChannelConfig, ChannelId, DeviceInfo, DeviceSelection, Direction, Endpoint, MixId,
     MixerHandle, SoloScope, SourceConfig, StreamState,
@@ -68,6 +68,28 @@ pub const fn mute_icon(muted: bool) -> &'static str {
     }
 }
 
+/// The icon of the button that sends a channel to calls.
+const fn calls_icon(sent: bool) -> &'static str {
+    match sent {
+        true => "mic",
+        false => "mic-off",
+    }
+}
+
+/// Its tooltip: how it stands, and what a click does. The icon is about the switch alone, so this says
+/// what else keeps the channel out of calls.
+fn calls_tip(state: &StripState) -> &'static str {
+    if state.is_muted(MixId::Microphone) {
+        "Calls do not hear this channel. Click to let them"
+    } else if state.silenced[MixId::Microphone as usize] {
+        "On, but calls hear only the channel on solo. Click to keep this one out"
+    } else if state.volumes.is_some_and(|[_, others]| others <= 0.0) {
+        "On, but Others is at 0 % on the Soundboard page. Click to keep it out"
+    } else {
+        "Calls hear this channel. Click to keep it out"
+    }
+}
+
 /// The accent that a stored color was chosen from. The file has the color for one theme, and each
 /// accent has another for a dark and a light one.
 fn accent_of(stored: Rgb) -> Accent {
@@ -79,7 +101,14 @@ fn accent_of(stored: Rgb) -> Accent {
 /// Every icon that the strips and masters name.
 #[cfg(test)]
 pub fn icon_names() -> impl Iterator<Item = &'static str> {
-    let own = ["volume-2", "volume-x", "headphones", "radio", "audio-lines"];
+    let own = [
+        "volume-2",
+        "volume-x",
+        "mic-off",
+        "headphones",
+        "radio",
+        "audio-lines",
+    ];
     ICONS.iter().map(|(name, _)| *name).chain(own)
 }
 
@@ -150,6 +179,9 @@ pub struct StripState {
     pub silenced: [bool; MixId::COUNT],
     /// Which mixes a solo is about.
     pub solo_scope: SoloScope,
+    /// Of the soundboard: the volumes on its page for the user and for the others, which come before
+    /// this channel.
+    pub volumes: Option<[f64; 2]>,
 }
 
 impl StripState {
@@ -163,6 +195,21 @@ impl StripState {
         MixId::ALL.into_iter().all(|mix| self.is_muted(mix))
     }
 
+    /// Whether the end of its mute brings it back for the user and nobody else, see
+    /// [`Audio::unmute_channel`].
+    fn is_back_for_user_alone(&self) -> bool {
+        let is_out = |mix| self.config.send(mix).muted;
+        self.is_soundboard() && [MixId::Stream, MixId::Microphone].into_iter().all(is_out)
+    }
+
+    /// What a click on "Muted" does.
+    fn unmute_label(&self) -> &'static str {
+        match self.is_back_for_user_alone() {
+            true => "Unmute for you. The stream and calls have their own buttons",
+            false => "Unmute",
+        }
+    }
+
     /// Whether it is in this mix now.
     pub fn is_in(&self, mix: MixId) -> bool {
         !self.is_muted(mix) && !self.silenced[mix as usize]
@@ -170,14 +217,27 @@ impl StripState {
 
     /// Whether the channel belongs to the soundboard, which would make it again.
     pub fn is_soundboard(&self) -> bool {
-        matches!(&self.config.source, SourceConfig::Push { key } if key.starts_with("soundboard."))
+        self.config.source.is_split()
+    }
+
+    /// What the volumes of the soundboard take away or add before the sound gets here. Both of them
+    /// are in the order of the faders, as there is no room for their names.
+    fn before(&self) -> Option<String> {
+        let [me, others] = self.volumes?;
+        match (me != 1.0, others != 1.0) {
+            (false, false) => None,
+            (true, false) => Some(format!("Me {}", percent(me))),
+            (false, true) => Some(format!("Others {}", percent(others))),
+            (true, true) => Some(format!("{} / {}", percent(me), percent(others))),
+        }
     }
 
     /// Whether all there is to say about its source is what its name says already, as with
-    /// "Soundboard (Stream)".
+    /// "Soundboard".
     fn is_named_after_source(&self) -> bool {
         self.is_soundboard()
             && self.config.name.starts_with(self.source.as_str())
+            && self.before().is_none()
             && !self.is_muted_everywhere()
             && !self.silenced[0]
             && !matches!(self.stream, StreamState::Waiting(_))
@@ -194,6 +254,8 @@ pub struct Strip {
     services: Services,
     state: StripState,
     meter: Entity<MeterView>,
+    /// What others get of the soundboard, which has a sound of its own for them.
+    others_meter: Option<Entity<MeterView>>,
     focus: FocusHandle,
     narrow: bool,
     /// A level that is being typed.
@@ -215,6 +277,8 @@ impl Strip {
     pub fn new(state: StripState, narrow: bool, cx: &mut Context<Self>) -> Self {
         let this = Self {
             services: Services::global(cx).clone(),
+            others_meter: (state.is_soundboard())
+                .then(|| cx.new(|_| MeterView::new(axis_of(narrow)))),
             state,
             meter: cx.new(|_| MeterView::new(axis_of(narrow))),
             focus: cx.focus_handle().tab_stop(true),
@@ -227,13 +291,27 @@ impl Strip {
     }
 
     fn dim_meter(&self, cx: &mut Context<Self>) {
-        let dimmed = !MixId::ALL.into_iter().any(|mix| self.state.is_in(mix));
+        let is_heard = |mixes: &[MixId]| mixes.iter().any(|mix| self.state.is_in(*mix));
+        let own: &[MixId] = match &self.others_meter {
+            Some(_) => &[MixId::Monitor],
+            None => &MixId::ALL,
+        };
+        let dimmed = !is_heard(own);
         (self.meter).update(cx, |meter, cx| meter.set_dimmed(dimmed, cx));
+        if let Some(meter) = &self.others_meter {
+            let dimmed = !is_heard(&[MixId::Stream, MixId::Microphone]);
+            meter.update(cx, |meter, cx| meter.set_dimmed(dimmed, cx));
+        }
     }
 
     /// The meter, to be fed.
     pub fn meter(&self) -> &Entity<MeterView> {
         &self.meter
+    }
+
+    /// The one for what others get, if that is another sound.
+    pub fn others_meter(&self) -> Option<&Entity<MeterView>> {
+        self.others_meter.as_ref()
     }
 
     /// The channel.
@@ -260,7 +338,9 @@ impl Strip {
         if self.narrow != narrow {
             self.narrow = narrow;
             let axis = axis_of(narrow);
-            self.meter.update(cx, |meter, cx| meter.set_axis(axis, cx));
+            for meter in std::iter::once(&self.meter).chain(&self.others_meter) {
+                meter.update(cx, |meter, cx| meter.set_axis(axis, cx));
+            }
             cx.notify();
         }
     }
@@ -295,13 +375,7 @@ impl Strip {
 
     fn toggle_mute(&mut self, mix: MixId, cx: &mut Context<Self>) {
         if self.state.config.muted {
-            // Back into this mix, and into this one only.
-            self.act(cx, |mixer, id| {
-                for other in MixId::ALL {
-                    mixer.set_send_muted(id, other, other != mix)?;
-                }
-                mixer.set_muted(id, false)
-            });
+            self.act(cx, |mixer, id| Audio::let_into(mixer, id, mix));
             return;
         }
         let muted = !self.state.config.send(mix).muted;
@@ -310,18 +384,7 @@ impl Strip {
 
     /// Ends every mute of a channel that is in no mix.
     fn unmute(&mut self, cx: &mut Context<Self>) {
-        let everywhere = MixId::ALL
-            .into_iter()
-            .all(|mix| self.state.config.send(mix).muted);
-        self.act(cx, |mixer, id| {
-            if everywhere {
-                // Whether others hear it in a call is a decision of its own.
-                for mix in MixId::FADERS {
-                    mixer.set_send_muted(id, mix, false)?;
-                }
-            }
-            mixer.set_muted(id, false)
-        });
+        self.act(cx, Audio::unmute_channel);
     }
 
     /// Lets the user type a level in place of its number.
@@ -446,13 +509,17 @@ impl Strip {
             _ if builtin_keys::RENAME_CHANNEL.pressed(stroke) => self.rename(window, cx),
             _ if builtin_keys::MOVE_CHANNEL_LEFT.pressed(stroke) => self.move_by(-1, cx),
             _ if builtin_keys::MOVE_CHANNEL_RIGHT.pressed(stroke) => self.move_by(1, cx),
-            ("m", false, false) => self.toggle_mute(MixId::Monitor, cx),
-            ("m", false, true) => self.toggle_mute(MixId::Stream, cx),
-            ("s", false, false) => self.toggle_solo(cx),
-            ("l", false, false) => self.toggle_link(cx),
-            ("v", false, false) => self.toggle_mute(MixId::Microphone, cx),
-            ("e", false, false) => cx.emit(StripEvent::OpenEffects),
-            ("delete", false, false) => self.remove(window, cx),
+            _ if builtin_keys::MUTE_MONITOR.pressed(stroke) => {
+                self.toggle_mute(MixId::Monitor, cx);
+            }
+            _ if builtin_keys::MUTE_STREAM.pressed(stroke) => self.toggle_mute(MixId::Stream, cx),
+            _ if builtin_keys::TOGGLE_MICROPHONE.pressed(stroke) => {
+                self.toggle_mute(MixId::Microphone, cx);
+            }
+            _ if builtin_keys::SOLO_CHANNEL.pressed(stroke) => self.toggle_solo(cx),
+            _ if builtin_keys::LINK_FADERS.pressed(stroke) => self.toggle_link(cx),
+            _ if builtin_keys::OPEN_EFFECTS.pressed(stroke) => cx.emit(StripEvent::OpenEffects),
+            _ if builtin_keys::REMOVE_CHANNEL.pressed(stroke) => self.remove(window, cx),
             ("up", true, false) if self.narrow => self.move_by(-1, cx),
             ("down", true, false) if self.narrow => self.move_by(1, cx),
             ("left", false, false) if !self.narrow => cx.emit(StripEvent::FocusStep(-1)),
@@ -540,22 +607,21 @@ impl Strip {
         })
     }
 
+    /// For one of [`MixId::FADERS`]; the microphone has [`Self::microphone_button`].
     fn mute_button(&self, mix: MixId, cx: &Context<Self>) -> IconToggle {
         let muted = self.state.is_muted(mix);
-        let (id, key) = match mix {
-            MixId::Monitor => ("monitor-mute", "M"),
-            MixId::Stream => ("stream-mute", "Shift M"),
-            MixId::Microphone => return self.microphone_button(cx),
+        let (id, key): (_, &BuiltinKey) = match mix {
+            MixId::Monitor => ("monitor-mute", &builtin_keys::MUTE_MONITOR),
+            MixId::Stream | MixId::Microphone => ("stream-mute", &builtin_keys::MUTE_STREAM),
         };
         let label = match (mix, muted) {
             (MixId::Monitor, false) => "Mute for you",
             (MixId::Monitor, true) => "Let yourself hear it",
-            (MixId::Stream, false) => "Mute for the stream",
+            (_, false) => "Mute for the stream",
             (_, true) => "Let the stream hear it",
-            (MixId::Microphone, false) => "Keep it out of the virtual microphone",
         };
         IconToggle::new(id, mute_icon(muted), label)
-            .key(key)
+            .builtin_key(key, cx)
             .on(muted)
             .on_color(cx.tokens().danger)
             .tab_index(3)
@@ -565,12 +631,9 @@ impl Strip {
     /// Whether others hear the channel through the deck's microphone.
     fn microphone_button(&self, cx: &Context<Self>) -> IconToggle {
         let sent = !self.state.is_muted(MixId::Microphone);
-        let label = match sent {
-            true => "In the virtual microphone. Keep it out",
-            false => "Send it to the virtual microphone, as loud as on the stream",
-        };
-        IconToggle::new("to-microphone", mix_icon(MixId::Microphone), label)
-            .key("V")
+        IconToggle::new("to-microphone", calls_icon(sent), calls_tip(&self.state))
+            .name(format!("{}, heard in calls", self.state.config.name))
+            .builtin_key(&builtin_keys::TOGGLE_MICROPHONE, cx)
             .on(sent)
             .tab_index(5)
             .on_click(cx.listener(|this, _, _, cx| this.toggle_mute(MixId::Microphone, cx)))
@@ -583,7 +646,7 @@ impl Strip {
             false => ("unlink", "Move both faders together"),
         };
         IconToggle::new("link", icon, label)
-            .key("L")
+            .builtin_key(&builtin_keys::LINK_FADERS, cx)
             .on(linked)
             .tab_index(4)
             .on_click(cx.listener(|this, _, _, cx| this.toggle_link(cx)))
@@ -598,7 +661,7 @@ impl Strip {
             (false, SoloScope::Both) => "Solo: only this, also on the stream",
         };
         IconToggle::new("solo", "ear", label)
-            .key("S")
+            .builtin_key(&builtin_keys::SOLO_CHANNEL, cx)
             .on(solo)
             .tab_index(6)
             .on_click(cx.listener(|this, _, _, cx| this.toggle_solo(cx)))
@@ -606,7 +669,7 @@ impl Strip {
 
     fn effects_button(&self, cx: &Context<Self>) -> IconToggle {
         IconToggle::new("effects", "audio-waveform", "Effects")
-            .key("E")
+            .builtin_key(&builtin_keys::OPEN_EFFECTS, cx)
             .count(self.state.effects)
             .tab_index(7)
             .on_click(cx.listener(|_, _, _, cx| cx.emit(StripEvent::OpenEffects)))
@@ -829,7 +892,8 @@ impl Strip {
         let tokens = cx.tokens();
         let muted = self.state.is_muted_everywhere();
         let (text, detail, color) = if muted {
-            ("Muted".into(), "Unmute".into(), tokens.danger)
+            let detail = SharedString::from(self.state.unmute_label());
+            ("Muted".into(), detail, tokens.danger)
         } else if let StreamState::Waiting(reason) = &self.state.stream {
             let reason = SharedString::from(reason.clone());
             ("No signal".into(), reason, tokens.danger)
@@ -838,9 +902,22 @@ impl Strip {
             ("Not on solo".into(), why, tokens.text_tertiary)
         } else {
             let source = self.state.source.clone();
-            (source.clone(), source, tokens.text_tertiary)
+            let detail = match self.state.volumes {
+                Some([me, others]) => format!(
+                    "On the Soundboard page: me {}, others {}. The faders here come after that",
+                    percent(me),
+                    percent(others)
+                )
+                .into(),
+                None => source.clone(),
+            };
+            let text = self.state.before().map_or(source, Into::into);
+            (text, detail, tokens.text_tertiary)
         };
-        let name = self.state.config.name.clone();
+        let label = match self.state.is_back_for_user_alone() {
+            true => format!("Unmute {} for you", self.state.config.name),
+            false => format!("Unmute {}", self.state.config.name),
+        };
         div()
             .id(match muted {
                 true => "unmute",
@@ -848,7 +925,7 @@ impl Strip {
             })
             .when(muted, |this| {
                 this.role(Role::Button)
-                    .aria_label(format!("Unmute {name}"))
+                    .aria_label(label)
                     .tab_index(3)
                     .cursor_pointer()
                     .hover(|style| style.text_color(tokens.text))
@@ -931,6 +1008,9 @@ impl Strip {
                     .gap(u(4.0))
                     .child(head(MixId::Monitor))
                     .child(div().w(u(super::meter::THICKNESS)))
+                    .children(
+                        (self.others_meter.as_ref()).map(|_| div().w(u(super::meter::THICKNESS))),
+                    )
                     .child(head(MixId::Stream)),
             )
             .child(
@@ -944,6 +1024,11 @@ impl Strip {
                     .gap(u(4.0))
                     .child(self.fader(MixId::Monitor, Axis::Vertical, cx))
                     .child(div().h_full().py(u(6.0)).child(self.meter.clone()))
+                    // Each next to its fader.
+                    .children(
+                        (self.others_meter.clone())
+                            .map(|meter| div().h_full().py(u(6.0)).child(meter)),
+                    )
                     .child(self.fader(MixId::Stream, Axis::Vertical, cx)),
             )
             .child(levels)
@@ -999,6 +1084,12 @@ impl Strip {
                 ))
                 .child(self.mute_button(mix, cx))
         };
+        let level = |meter: &Entity<MeterView>| {
+            div()
+                .pl(u(IconToggle::SIZE + 14.0))
+                .pr(u(FLAT_LEVEL + IconToggle::SIZE + 22.0))
+                .child(meter.clone())
+        };
         div()
             .w_full()
             .flex()
@@ -1024,7 +1115,6 @@ impl Strip {
                                     .child(icon(&channel_icon, 16.0, self.color(cx))),
                             )
                             .map(|this| match self.state.is_named_after_source() {
-                                // The name needs the room: its end tells one from the other.
                                 true => this.child(self.title(cx).truncate().flex_1()),
                                 false => this
                                     .child(
@@ -1040,12 +1130,8 @@ impl Strip {
                     .child(self.menu_button(cx)),
             )
             .child(row(MixId::Monitor))
-            .child(
-                div()
-                    .pl(u(IconToggle::SIZE + 14.0))
-                    .pr(u(FLAT_LEVEL + IconToggle::SIZE + 22.0))
-                    .child(self.meter.clone()),
-            )
+            .child(level(&self.meter))
+            .children(self.others_meter.as_ref().map(level))
             .child(row(MixId::Stream))
     }
 }
@@ -1200,7 +1286,7 @@ pub fn source_name(
     }
     match &config.source {
         SourceConfig::None => "No source".into(),
-        SourceConfig::Push { key } if key.starts_with("soundboard.") => "Soundboard".into(),
+        source if source.is_split() => "Soundboard".into(),
         SourceConfig::Push { key } if key.starts_with("discord") => "Discord".into(),
         SourceConfig::Push { .. } => "Rizzy Deck".into(),
         SourceConfig::Tone { .. } => "Test tone".into(),
@@ -1274,6 +1360,56 @@ mod tests {
     use super::*;
     use core::prelude::v1::test;
 
+    fn state(name: &str, key: &str) -> StripState {
+        let config = ChannelConfig::new(name, SourceConfig::push(key));
+        StripState {
+            source: source_name(&config, None, None),
+            config,
+            index: 0,
+            count: 1,
+            route: None,
+            effects: 0,
+            stream: StreamState::Idle,
+            silenced: [false; MixId::COUNT],
+            solo_scope: SoloScope::Monitor,
+            volumes: None,
+        }
+    }
+
+    /// The state is there without the color.
+    #[test]
+    fn the_microphone_shows_and_says_whether_calls_hear_the_channel() {
+        assert_eq!([true, false].map(calls_icon), ["mic", "mic-off"]);
+        let mut state = state("Soundboard", deck_audio::SPLIT_KEY);
+        state.volumes = Some([0.0, 1.0]);
+        state.config.to_microphone = true;
+        assert!(calls_tip(&state).starts_with("Calls hear this channel."));
+        // The switch is on, and there is something else.
+        state.volumes = Some([1.0, 0.0]);
+        assert!(calls_tip(&state).starts_with("On, but Others is at 0 %"));
+        state.silenced = [true, false, false];
+        assert!(calls_tip(&state).starts_with("On, but Others is at 0 %"));
+        state.silenced = [true; MixId::COUNT];
+        assert!(calls_tip(&state).starts_with("On, but calls hear only the channel on solo."));
+        state.config.to_microphone = false;
+        assert!(calls_tip(&state).starts_with("Calls do not hear this channel."));
+    }
+
+    #[test]
+    fn unmute_says_for_whom() {
+        let mut own = state("Soundboard", deck_audio::SPLIT_KEY);
+        own.config.muted = true;
+        own.config.to_microphone = true;
+        assert_eq!(own.unmute_label(), "Unmute");
+        own.config.to_microphone = false;
+        assert_eq!(own.unmute_label(), "Unmute");
+        own.config.stream.muted = true;
+        assert!(own.unmute_label().starts_with("Unmute for you."));
+        let mut other = state("Discord call", "discord.call");
+        other.config.stream.muted = true;
+        assert_eq!(other.unmute_label(), "Unmute");
+    }
+
     #[test]
     fn what_the_computer_plays_is_offered_where_it_is_the_only_way() {
         let device = |id: &str, is_loopback| DeviceInfo {
@@ -1299,24 +1435,19 @@ mod tests {
 
     #[test]
     fn the_source_is_left_out_where_the_name_says_it() {
-        let state = |name: &str, key: &str| {
-            let config = ChannelConfig::new(name, SourceConfig::push(key));
-            StripState {
-                source: source_name(&config, None, None),
-                config,
-                index: 0,
-                count: 1,
-                route: None,
-                effects: 0,
-                stream: StreamState::Idle,
-                silenced: [false; MixId::COUNT],
-                solo_scope: SoloScope::Monitor,
-            }
-        };
-        let own = state("Soundboard (Stream)", "soundboard.stream");
+        let own = state("Soundboard", deck_audio::SPLIT_KEY);
         assert!(own.is_named_after_source());
-        assert!(!state("Horns", "soundboard.stream").is_named_after_source());
+        assert!(!state("Horns", deck_audio::SPLIT_KEY).is_named_after_source());
         assert!(!state("Discord call", "discord.call").is_named_after_source());
+        // So is what the page of the soundboard does before it.
+        let mut other = own.clone();
+        other.volumes = Some([1.0, 1.0]);
+        assert!(other.is_named_after_source());
+        other.volumes = Some([0.0, 1.0]);
+        assert_eq!(other.before().as_deref(), Some("Me 0 %"));
+        other.volumes = Some([0.0, 0.6]);
+        assert_eq!(other.before().as_deref(), Some("0 % / 60 %"));
+        assert!(!other.is_named_after_source());
         // What is wrong with it has to be said.
         let mut other = own.clone();
         other.config.muted = true;

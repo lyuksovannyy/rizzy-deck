@@ -70,6 +70,7 @@ impl Global for Shell {}
 /// Sets up the windows and carries out the requests from now on. Opens nothing yet.
 pub fn install(requests: Receiver<Request>, cx: &mut App) {
     main_window::bind_keys(cx);
+    crate::ui::bind_keys(cx);
     #[cfg(target_os = "macos")]
     menu::install(cx);
     cx.set_app_identity(APP_ID, deck_core::APP_NAME);

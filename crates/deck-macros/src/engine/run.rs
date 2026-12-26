@@ -3,8 +3,8 @@
 use super::*;
 use crate::host::Interrupt;
 use crate::model::{MoveTarget, PathSegment, RepeatCount};
+use crate::validate::paste_modifier;
 use deck_core::keys::Modifiers;
-use deck_core::platform::Platform;
 use std::collections::BTreeSet;
 
 /// How often a program is asked whether it has ended.
@@ -310,11 +310,7 @@ impl<'a> Runner<'a> {
             Action::OpenUrl { url } => host.open_url(url)?,
             Action::SetClipboard { text } => host.set_clipboard(text)?,
             Action::Paste => {
-                let modifier = match Platform::current() {
-                    Platform::MacOs => Modifiers::META,
-                    Platform::Linux | Platform::Windows => Modifiers::CTRL,
-                };
-                self.tap(Input::Key(Key::V), modifier, None)?;
+                self.tap(Input::Key(Key::V), paste_modifier(), None)?;
             }
             Action::MicMute { state } => host.mic_mute(*state)?,
             Action::MicRules(rules) => host.mic_rules(rules)?,

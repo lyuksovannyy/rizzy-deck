@@ -25,17 +25,19 @@ use crate::services::{ServiceError, ServiceId, Services};
 use crate::shell::page_width;
 use crate::theme::{ActiveTokens as _, radius, text, u};
 use crate::ui::{
-    ActionTooltip as _, EmptyState, Keycaps, ListRow, PageScaffold, ROW_INSET, Removed,
-    SearchField, Switch, Unavailable, UndoBar, Weight, icon, page_action, row_frame,
+    ActionTooltip as _, EmptyState, EntryMenu as _, EntryMenus as _, Keycaps, ListRow,
+    PageScaffold, ROW_INSET, Removed, SearchField, Switch, Unavailable, UndoBar, Weight, icon,
+    page_action, row_frame,
 };
 use crate::{bridge, builtin_keys};
 use deck_core::platform::Platform;
 use deck_macros::{ActiveMacro, AppFilter, Macro, MacroEvent, MacroId, Phase, TriggerMode};
-use editor::{DragLabel, EditorEvent, drop_mark, mode_text};
+use editor::{DragLabel, EditorEvent, MacroAct, drop_mark, mode_text};
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::Button;
 use gpui_kit::component::input::{InputEvent, InputState};
+use gpui_kit::component::menu::PopupMenu;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -96,6 +98,8 @@ pub struct MacrosPage {
     histories: HashMap<MacroId, History>,
     focus: FocusHandle,
     list_focus: FocusHandle,
+    /// Where the current macro is in the list, for its menu.
+    current_row: FocusHandle,
     scroll: ScrollHandle,
     /// Follows what runs, once the service does.
     events: Option<Task<()>>,
@@ -196,6 +200,7 @@ impl Page for MacrosPage {
             histories: HashMap::new(),
             focus: cx.focus_handle(),
             list_focus: cx.focus_handle().tab_index(0).tab_stop(true),
+            current_row: cx.focus_handle(),
             scroll: ScrollHandle::new(),
             events: None,
         };
@@ -344,15 +349,20 @@ impl MacrosPage {
         self.macros.iter().filter(matches).collect()
     }
 
-    /// Shows a macro in the editor.
+    /// Shows a macro in the editor, and scrolls to it in the list.
     fn show(&mut self, id: &MacroId, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(index) = self.place(id) else {
-            return;
-        };
         // The rows are those that match the search.
         if let Some(row) = self.found(cx).iter().position(|makro| makro.id == *id) {
             self.scroll.scroll_to_item(row);
         }
+        self.show_in_place(id, window, cx);
+    }
+
+    /// Shows a macro in the editor, and leaves the list where it is.
+    fn show_in_place(&mut self, id: &MacroId, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(index) = self.place(id) else {
+            return;
+        };
         if self.current(cx).as_ref() == Some(id) {
             return;
         }
@@ -366,8 +376,7 @@ impl MacrosPage {
                 EditorEvent::Changed { makro, typing } => {
                     this.store(makro.as_ref().clone(), *typing, cx);
                 }
-                EditorEvent::Duplicate => this.duplicate(&id, window, cx),
-                EditorEvent::Delete => this.delete(&id, window, cx),
+                EditorEvent::Chosen(act) => this.carry_out(*act, &id, window, cx),
                 EditorEvent::Back => {
                     this.in_editor = false;
                     this.list_focus.focus(window, cx);
@@ -534,6 +543,73 @@ impl MacrosPage {
         }
     }
 
+    /// Whether a macro can move up and down. Only the whole list has an order.
+    fn can_move(&self, id: &MacroId, cx: &App) -> (bool, bool) {
+        let count = self.macros.len();
+        match self.place(id) {
+            Some(index) if self.found(cx).len() == count => (index > 0, index + 1 < count),
+            _ => (false, false),
+        }
+    }
+
+    /// Does something with a macro, for its menus and for the keys in the list.
+    fn carry_out(
+        &mut self,
+        act: MacroAct,
+        id: &MacroId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(index) = self.place(id) else {
+            return;
+        };
+        match act {
+            MacroAct::TestRun => {
+                // The countdown is in the editor.
+                self.open(id, window, cx);
+                if let Some(editor) = &self.editor {
+                    editor.update(cx, |editor, cx| editor.toggle_test(window, cx));
+                }
+            }
+            MacroAct::Toggle => self.set_enabled(id, !self.macros[index].enabled, cx),
+            MacroAct::Duplicate => self.duplicate(id, window, cx),
+            MacroAct::MoveUp if self.can_move(id, cx).0 => self.move_to(id, index - 1, cx),
+            MacroAct::MoveDown if self.can_move(id, cx).1 => self.move_to(id, index + 1, cx),
+            MacroAct::MoveUp | MacroAct::MoveDown => {}
+            MacroAct::Delete => self.delete(id, window, cx),
+        }
+    }
+
+    /// Whether another macro in the editor would lose what is being recorded, or what was recorded
+    /// and is not in the macro yet.
+    fn is_recording(&self, cx: &App) -> bool {
+        let recording = self.editor.as_ref().and_then(|e| e.read(cx).recording());
+        recording.is_some_and(|panel| {
+            let panel = panel.read(cx);
+            panel.is_recording() || !panel.kept().is_empty()
+        })
+    }
+
+    /// Selects the macro below the pointer, whose menu opens then.
+    fn right_click(&mut self, id: &MacroId, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.is_recording(cx) {
+            self.list_focus.focus(window, cx);
+            self.show_in_place(id, window, cx);
+        }
+    }
+
+    /// The menu of a macro in the list: the one that its editor has. It is empty, and does not open,
+    /// for a macro that could not be selected.
+    fn row_menu(&self, menu: PopupMenu, id: &MacroId, cx: &App) -> PopupMenu {
+        match &self.editor {
+            Some(editor) if self.current(cx).as_ref() == Some(id) && !self.is_recording(cx) => {
+                let can_move = self.can_move(id, cx);
+                (editor.read(cx)).macro_menu(menu, can_move, true, &editor.downgrade())
+            }
+            _ => menu,
+        }
+    }
+
     /// Carries out a key press in the list. False if it means nothing there.
     fn press(
         &mut self,
@@ -564,38 +640,26 @@ impl MacrosPage {
         let (Some(id), Some(_)) = (current, place) else {
             return false;
         };
-        let Some(index) = self.place(&id) else {
-            return false;
-        };
-        match key {
+        let act = match key {
             "enter" if is_plain => {
                 self.open(&id, window, cx);
                 if let Some(editor) = &self.editor {
                     editor.update(cx, |editor, cx| editor.focus_actions(window, cx));
                 }
+                return true;
             }
-            "space" if is_plain => {
-                let enabled = self.macros[index].enabled;
-                self.set_enabled(&id, !enabled, cx);
+            "space" if is_plain => MacroAct::Toggle,
+            "delete" | "backspace" if is_plain => MacroAct::Delete,
+            _ if builtin_keys::DUPLICATE_MACRO.pressed(keystroke) => MacroAct::Duplicate,
+            _ if builtin_keys::MOVE_MACRO_UP.pressed(keystroke) && self.can_move(&id, cx).0 => {
+                MacroAct::MoveUp
             }
-            "delete" | "backspace" if is_plain => self.delete(&id, window, cx),
-            _ if builtin_keys::DUPLICATE_MACRO.pressed(keystroke) => {
-                self.duplicate(&id, window, cx)
-            }
-            // Only the whole list has an order.
-            _ if builtin_keys::MOVE_MACRO_UP.pressed(keystroke)
-                && ids.len() == self.macros.len()
-                && index > 0 =>
-            {
-                self.move_to(&id, index - 1, cx);
-            }
-            _ if builtin_keys::MOVE_MACRO_DOWN.pressed(keystroke)
-                && ids.len() == self.macros.len() =>
-            {
-                self.move_to(&id, index + 1, cx);
+            _ if builtin_keys::MOVE_MACRO_DOWN.pressed(keystroke) && self.can_move(&id, cx).1 => {
+                MacroAct::MoveDown
             }
             _ => return false,
-        }
+        };
+        self.carry_out(act, &id, window, cx);
         true
     }
 
@@ -638,6 +702,8 @@ impl MacrosPage {
         spoken.extend(details.clone());
         spoken.extend((!makro.enabled).then(|| "off".to_owned()));
         let (click, switch) = (id.clone(), id.clone());
+        let (pressed, menu_of) = (id.clone(), id.clone());
+        let (page, page_of_menu) = (cx.weak_entity(), cx.weak_entity());
         let label = name.clone();
         let can_move = position.1 == self.macros.len();
         let drop = position.0;
@@ -759,7 +825,18 @@ impl MacrosPage {
                         cx.stop_propagation();
                         cx.new(|_| DragLabel(label.clone().into()))
                     })
-                }),
+                })
+                .entry_menu(
+                    is_current.then_some(&self.current_row),
+                    move |window, cx| {
+                        // Fails when the page is gone.
+                        let _ = page.update(cx, |page, cx| page.right_click(&pressed, window, cx));
+                    },
+                    move |menu, _, cx| match page_of_menu.upgrade() {
+                        Some(page) => page.read(cx).row_menu(menu, &menu_of, cx),
+                        None => menu,
+                    },
+                ),
             )
             .child(drop_mark::<Dragged>(group, 0.0, tokens.accent))
             .into_any_element()
@@ -814,6 +891,7 @@ impl MacrosPage {
                             .aria_label("Macros")
                             .test_support()
                             .track_focus(&self.list_focus)
+                            .entry_menus(&self.current_row)
                             .size_full()
                             .overflow_y_scroll()
                             .track_scroll(&self.scroll)
@@ -1022,7 +1100,9 @@ impl Render for MacrosPage {
                     editor.update(cx, |editor, cx| editor.focus_actions(window, cx));
                 });
             }
+            let can_move = (self.current(cx)).map_or((false, false), |id| self.can_move(&id, cx));
             editor.update(cx, |editor, _| {
+                editor.can_move = can_move;
                 editor.is_alone = is_alone;
                 editor.is_any_active = any_active;
             });

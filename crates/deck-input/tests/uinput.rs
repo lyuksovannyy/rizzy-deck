@@ -44,7 +44,7 @@ fn read(device: &mut Device) -> Vec<(EventType, u16, i32)> {
 #[ignore = "creates input devices: run only when asked by the user"]
 fn events_come_out_of_the_kernel() {
     check_access().unwrap();
-    let backend = UinputBackend::open(TextOptions::default()).unwrap();
+    let backend = UinputBackend::open(TextOptions::default(), deck_input::own_input()).unwrap();
     let mut input = Simulator::new(backend, Duration::from_millis(1));
     let nodes = input.backend_mut().nodes().unwrap();
     println!("{nodes:?}");
@@ -143,7 +143,7 @@ fn read_late(
 #[test]
 #[ignore = "creates input devices: run only when asked by the user"]
 fn a_busy_desktop_sees_events_in_order() {
-    let backend = UinputBackend::open(TextOptions::default()).unwrap();
+    let backend = UinputBackend::open(TextOptions::default(), deck_input::own_input()).unwrap();
     let mut input = Simulator::new(backend, Duration::from_millis(1));
     let nodes = input.backend_mut().nodes().unwrap();
     let devices = nodes.each_ref().map(|node| grab(node));

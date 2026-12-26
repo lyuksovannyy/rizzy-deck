@@ -5,6 +5,8 @@
 //!   settings and of the registry are followed.
 //! - **Owners.** A feature with bindings that are not commands (a macro that runs while a key is
 //!   held, push-to-talk) takes a [`ShortcutOwner`] and gets presses and releases.
+//! - **Keys of the deck itself.** What a macro presses runs none of them; see
+//!   [`deck_core::injected`]. [`Shortcuts::own_keys`] says what the app in front gets of it.
 //! - **Recording.** [`Shortcuts::start_capture`] waits for the user to press keys anywhere.
 //!
 //! When two bindings want the same keys, commands go first, then the owners by name. The other one
@@ -18,6 +20,7 @@ use crate::commands::TOGGLE_PALETTE;
 use deck_core::bus::Bus;
 use deck_core::command::{Command, CommandId, CommandRegistry, Invocation};
 use deck_core::flume::{self, Receiver, Selector, Sender};
+use deck_core::injected::{KeyEffect, OwnInput};
 use deck_core::keys::Modifiers;
 use deck_core::platform::Platform;
 use deck_core::settings::{Section, SettingsError, SettingsStore};
@@ -35,6 +38,9 @@ use std::time::{Duration, Instant};
 /// How long changes must rest before the system hears of them, so that a list of commands that is
 /// built up one by one is registered once.
 const SETTLE: Duration = Duration::from_millis(50);
+
+/// How long after the deck has pressed a key our windows may still get it.
+const OWN_KEYS: Duration = Duration::from_millis(250);
 
 /// What the shortcuts service needs from the system. [`HotkeyManager`] is the real one.
 pub trait GlobalKeys: Send + Sync {
@@ -58,9 +64,17 @@ pub trait GlobalKeys: Send + Sync {
     fn raw_events(&self) -> Result<Receiver<RawEvent>, HotkeyError>;
     /// [`HotkeyManager::open_desktop_settings`]
     fn open_desktop_settings(&self) -> Result<(), HotkeyError>;
+    /// [`HotkeyManager::uses_of`]
+    fn uses_of(&self, _shortcut: Shortcut) -> Vec<deck_hotkeys::KeyUse> {
+        Vec::new()
+    }
 }
 
 impl GlobalKeys for HotkeyManager {
+    fn uses_of(&self, shortcut: Shortcut) -> Vec<deck_hotkeys::KeyUse> {
+        self.uses_of(shortcut)
+    }
+
     fn replace_all(&self, specs: Vec<HotkeySpec>) -> Vec<(HotkeySpec, HotkeyError)> {
         self.replace_all(specs)
     }
@@ -301,6 +315,8 @@ struct Inner {
     rejected: Mutex<BTreeMap<BindingId, BindingHealth>>,
     /// The keys that carry out a binding right now; see [`in_force`].
     in_force: Mutex<BTreeMap<BindingId, Shortcut>>,
+    /// The bindings that the system has taken or refused, with the keys that it was asked for.
+    answered: Mutex<BTreeMap<BindingId, Shortcut>>,
     capture_problem: Mutex<Option<String>>,
     settings: SettingsStore,
     commands: CommandRegistry,
@@ -309,6 +325,20 @@ struct Inner {
     wake: Sender<()>,
     woken: Receiver<()>,
     changes: Bus<()>,
+    own: OwnInput,
+}
+
+/// A binding that keys belong to which the deck is to press.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyUse {
+    /// The binding.
+    pub id: BindingId,
+    /// What it does.
+    pub title: String,
+    /// What becomes of the keys.
+    pub effect: KeyEffect,
+    /// Whether they are all of its keys. Otherwise it has other modifiers.
+    pub is_exact: bool,
 }
 
 /// The shortcuts service. Clones share it; any thread may use it.
@@ -322,6 +352,7 @@ impl Shortcuts {
         requests: Sender<Request>,
         diagnostics: &Diagnostics,
         states: &Bus<ServiceId>,
+        own: &OwnInput,
     ) -> Self {
         let (wake, woken) = flume::bounded(1);
         Self(Arc::new(Inner {
@@ -332,6 +363,7 @@ impl Shortcuts {
             let_go: Condvar::new(),
             rejected: Mutex::default(),
             in_force: Mutex::default(),
+            answered: Mutex::default(),
             capture_problem: Mutex::default(),
             settings: settings.clone(),
             commands: commands.clone(),
@@ -340,6 +372,7 @@ impl Shortcuts {
             wake,
             woken,
             changes: Bus::new(),
+            own: own.clone(),
         }))
     }
 
@@ -468,7 +501,7 @@ impl Shortcuts {
     /// The bindings that are wanted, in the order in which they get their keys.
     fn wanted(&self) -> Vec<(BindingId, String, Shortcut)> {
         let bindings = Bindings::load(&self.0.settings);
-        let mut commands = self.0.commands.list();
+        let mut commands = self.0.commands.list_with_former();
         commands.retain(|command| !command.needs_args);
         commands.sort_by(|a, b| a.id.cmp(&b.id));
         let commands = commands.into_iter().filter_map(|command| {
@@ -545,6 +578,7 @@ impl Shortcuts {
             .collect();
         let wanted = self.wanted();
         *lock(&self.0.in_force) = in_force(&wanted, status);
+        *lock(&self.0.answered) = answered(&wanted, status, &lock(&self.0.rejected));
         let titles: BTreeMap<BindingId, String> = (wanted.into_iter())
             .map(|(id, title, _)| (id, title))
             .collect();
@@ -640,10 +674,11 @@ impl Shortcuts {
     /// Every command with its shortcut, and whether the user chose that. In the order of the ids.
     ///
     /// Without those that [need arguments](Command::needs_args): keys have none to give. One that
-    /// was given a shortcut all the same is there, so that it can be taken away.
+    /// was given a shortcut all the same is there, so that it can be taken away. So is a
+    /// [former](Command::is_former) one.
     pub fn commands(&self) -> Vec<(Command, Option<Shortcut>, bool)> {
         let bindings = Bindings::load(&self.0.settings);
-        let mut commands = self.0.commands.list();
+        let mut commands = self.0.commands.list_with_former();
         commands.sort_by(|a, b| a.id.cmp(&b.id));
         commands
             .into_iter()
@@ -652,7 +687,9 @@ impl Shortcuts {
                 let chosen = bindings.is_chosen(&command);
                 (command, shortcut, chosen)
             })
-            .filter(|(command, shortcut, _)| !command.needs_args || shortcut.is_some())
+            .filter(|(command, shortcut, _)| {
+                !(command.needs_args || command.is_former) || shortcut.is_some()
+            })
             .collect()
     }
 
@@ -694,6 +731,46 @@ impl Shortcuts {
         let in_force = lock(&self.0.in_force);
         let found = in_force.iter().filter(|(_, keys)| **keys == shortcut);
         found.map(|(id, _)| id.clone()).collect()
+    }
+
+    /// The bindings that these keys belong to when the deck presses them, with the keys that the system
+    /// really has for each, which can be several. What the system does not tell is left out. See
+    /// [`HotkeyManager::uses_of`]. Cheap: it does not ask the system.
+    pub fn uses_of(&self, shortcut: Shortcut) -> Vec<KeyUse> {
+        let uses = (self.0.slot.get()).map_or_else(|_| Vec::new(), |keys| keys.uses_of(shortcut));
+        if uses.is_empty() {
+            return Vec::new();
+        }
+        let wanted = self.wanted();
+        let named = uses.into_iter().filter_map(|found| {
+            let (id, title, _) = wanted.iter().find(|(id, ..)| id.to_string() == found.id)?;
+            Some(KeyUse {
+                id: id.clone(),
+                title: title.clone(),
+                effect: found.effect,
+                is_exact: found.is_exact,
+            })
+        });
+        named.collect()
+    }
+
+    /// Whether the system has still to say if it takes these keys for this binding. Cheap.
+    pub fn is_unanswered(&self, id: &BindingId, shortcut: Shortcut) -> bool {
+        lock(&self.0.answered).get(id) != Some(&shortcut)
+    }
+
+    /// What becomes of a key that the deck presses while it belongs to a shortcut of ours: it never
+    /// runs it, but not every desktop hands it on to the app in front. This is for a shortcut that is
+    /// not registered yet; see [`Self::uses_of`] for the others. `None` while the system knows no
+    /// shortcuts of ours. Cheap.
+    pub fn own_keys(&self) -> Option<KeyEffect> {
+        self.0.own.effect(None)
+    }
+
+    /// Whether the deck is pressing keys, or was a moment ago: the keys that a window gets then may not
+    /// be the user's. Cheap.
+    pub fn are_keys_ours(&self) -> bool {
+        self.0.own.is_busy(OWN_KEYS)
     }
 
     /// The keys that carry out this binding right now, which are not those that were asked for
@@ -967,6 +1044,24 @@ fn in_force(
         .collect()
 }
 
+/// The bindings about which the system has said yes or no, or that were not even passed on to it.
+fn answered(
+    wanted: &[(BindingId, String, Shortcut)],
+    status: &HotkeyStatus,
+    rejected: &BTreeMap<BindingId, BindingHealth>,
+) -> BTreeMap<BindingId, Shortcut> {
+    let is_answered = |id: &BindingId, shortcut: Shortcut| {
+        rejected.contains_key(id)
+            || (status.binding(&id.to_string())).is_some_and(|binding| {
+                binding.shortcut == shortcut && binding.state != BindingState::Starting
+            })
+    };
+    (wanted.iter())
+        .filter(|(id, _, shortcut)| is_answered(id, *shortcut))
+        .map(|(id, _, shortcut)| (id.clone(), *shortcut))
+        .collect()
+}
+
 /// Gives each shortcut to the first binding that wants it.
 fn plan(
     wanted: Vec<(BindingId, String, Shortcut)>,
@@ -1218,6 +1313,7 @@ mod tests {
             flume::unbounded().0,
             &Diagnostics::default(),
             &Bus::new(),
+            &OwnInput::default(),
         );
         let id = BindingId::Command("a.b".into());
         lock(&shortcuts.0.in_force).insert(id.clone(), keys("F2"));

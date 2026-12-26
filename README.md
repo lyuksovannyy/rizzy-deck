@@ -4,23 +4,79 @@ A desktop deck for Linux, Windows and macOS. One program with a command palette,
 radial menus, a clipboard history, an emoji picker, a soundboard, an audio mixer with effects and routes, and a
 scene recorder with a virtual camera.
 
-It is developed and run on Linux. **The Windows and macOS code is written and compiles, but nobody has run
-it on those systems yet.** [Status](#status) has the details.
+It is developed and run on Linux. **For Windows and macOS, GitHub's machines build the program and start
+it with `--version`, but nobody has used it on those systems yet.** [Status](#status) has the details.
 
 ![The recorder page with a scene, its sources and the preview](docs/screenshots/recorder-studio.png)
+
+## Setup
+
+One script installs what the build needs, builds the program and installs it. From a clone of this repository:
+
+| | Run |
+|---|---|
+| Linux, macOS | `scripts/setup.sh` |
+| Windows | `powershell -ExecutionPolicy Bypass -File scripts\setup.ps1` |
+
+It knows Arch, Debian 12, Ubuntu 24.04, Fedora, openSUSE (Leap 16 or Tumbleweed) and what is based on them; on
+others it lists what to install and stops. The PipeWire of Debian 12 is too old for a build: the script stops
+there and names the command that builds newer headers. A ready program needs none of that.
+
+On Linux, `scripts/make-desktop-entry.sh` only writes the launcher entry for a program that is already built,
+without installing or copying anything. It takes the program from `--binary FILE`, the script's own folder, the
+folder you are in, or the build output (release before debug), and `--remove` takes the entry away again.
+
+Without a build: the files under [Downloads and CI](#downloads-and-ci) are ready programs, and that section says
+how these scripts install them.
+
+**What was tried**: in containers of Debian 13, installing packages, a ready program and the optional programs, and
+removing the program again; on Debian 12, Ubuntu 24.04, Arch, Fedora 45 and Tumbleweed, the packages to run it. The
+packages for a build were only looked up there, and Rust, the build, device rules, kernel modules and everything on
+macOS were only run as a dry run. The Windows script was not run at all.
+
+It prints a plan, shows every command before it runs, and asks before it uses root or an administrator:
+
+1. **Packages and Rust**: compilers and libraries from your package manager, and Rust through rustup.
+2. **Build**: several minutes and several GB of disk.
+3. **Install**: for your user, with an entry in the application menu. On macOS into Applications, or into the
+   Applications folder of your home if you are not an administrator.
+4. **Optional steps**, one question each: ffmpeg, PipeWire and the portal, tesseract for a coming feature,
+   access to `/dev/uinput`, the group `input`, the virtual camera, a virtual audio device, and the permissions of
+   macOS. Just Enter means no for everything that touches groups, device rules, kernel modules or drivers. The
+   end tells how to undo each.
+
+| Linux, macOS | Windows | |
+|---|---|---|
+| `--dry-run` | `-DryRun` | Print the commands and run none |
+| `--yes` | `-Yes` | Ask nothing; the steps that Enter declines are left out |
+| `--deps`, `--build`, `--install`, `--optional` | `-Deps`, `-Build`, `-Install`, `-Optional` | Only these steps |
+| `--debug` | `-Debug` | A debug build |
+| `--binary <file>` | `-Binary <file>` | Install this ready program: no build and no Rust, only the packages to run it. On macOS the app |
+| | `-Installer` | Build and run the installer, for all users and with the virtual camera of Windows 11 |
+| `--uninstall` | `-Uninstall` | Remove the program; settings and content stay |
+
+Run it again after an update of the code, or after it was interrupted: it does only what is missing.
+
+A ready program for Linux only starts where glibc is at least as new as where it was built: one from an up-to-date
+Arch does not start on Debian 13 or Ubuntu 24.04. The script says so, and installs it only if you insist. The
+[downloads](#downloads-and-ci) are built for glibc 2.35.
 
 ## Features
 
 - **Palette**: a window over any app that runs commands, starts applications, calculates (functions, number
   bases, units, dates), finds settings, searches the web and asks a language model.
 - **Emoji picker**: Super+. opens every emoji and several thousand Unicode symbols over any app, sorted by
-  category; Tab goes to the next one. The search knows the names, keywords and shortcodes of Unicode, GitHub, Slack and Discord, and
-  writes what it does not find in other letters: 🇭​🇪​🇱​🇱​🇴, 𝓱𝓮𝓵𝓵𝓸, 1️⃣2️⃣3️⃣.
+  category; Tab goes to the next one. The search knows the names, keywords and shortcodes of Unicode, GitHub,
+  Slack and Discord, and writes what it does not find in other letters: 🇭​🇪​🇱​🇱​🇴, 𝓱𝓮𝓵𝓵𝓸, 1️⃣2️⃣3️⃣.
 - **Global shortcuts** for every command, sound, voice and macro. On Linux they come from the
   desktop's shortcut portal on Wayland, which takes keys only, and from the X11 server, which also takes mouse
   buttons.
 - **Macros**: keys, text, mouse, delays, loops, conditions on the focused window, programs, microphone rules
-  and any command of the deck. They can be recorded, except on Wayland.
+  and any command of the deck. They can be recorded, except on Wayland. A right click on a macro in the list, or
+  Shift+F10, opens its actions. The keys a macro presses do not run
+  your shortcuts and are not recorded. The app in front gets them, also when they are one of your shortcuts,
+  except on GNOME and Hyprland, where the desktop keeps them. See
+  [Keys that are also a shortcut](#keys-that-are-also-a-shortcut).
 - **Radial menus**: a shortcut opens a ring of up to nine actions around the pointer, over any app. The wheel
   turns to more pages. While a menu is open, the app underneath does not get the mouse.
 - **Clipboard history**: Super+V (Shift+Cmd+V on macOS) opens what you copied, over any app: text with its
@@ -30,20 +86,36 @@ it on those systems yet.** [Status](#status) has the details.
   E-mail addresses, tokens, private keys and card numbers are hidden until you choose Show. Recording can be
   paused, limited, or kept in memory only.
 - **Soundboard**: boards of sounds, played to your headphones, your microphone or both. Reads MP3, WAV, AIFF,
-  FLAC, Ogg Vorbis, Opus, ALAC and AAC-LC.
+  FLAC, Ogg Vorbis, Opus, ALAC and AAC-LC. The page says who hears sounds, and repairs what keeps somebody
+  from hearing them. Its volumes for you and for others come before its channel in the Mixer, where the
+  soundboard has two faders like everything else.
 - **Mixer**: channels from devices, applications and the soundboard, with separate volumes for what
   you hear and what others hear. Effects include equalizers, dynamics, noise removal (RNNoise), reverb,
   delay and voice changers. While it runs, its microphone can be the one of the system, so that calls hear your
-  voice with its effects and the soundboard without choosing anything.
+  voice with its effects and the soundboard without choosing anything. Muting your microphone in the system
+  mutes your voice, while sounds and routes stay on; a setting silences them with it [8]. The mute button of the
+  call itself always silences everything: the deck cannot get around that.
 - **Routes**: the sound of an application, a microphone or a device sent live to another output, into the
   microphone of another application, or to a virtual microphone with a name of your choice.
 - **Recorder**: scenes of displays, windows, cameras and images. It records the scene, each
   source in a file of its own, or both. Split mode needs no scene: every display, window, camera and sound
   you tick gets a file of its own, all on one timeline. The last seconds can be kept as an instant replay.
+  Videos are MKV or MP4, in H.264, HEVC or AV1, with sound in AAC, Opus or FLAC. Files with only sound are FLAC,
+  WAV, MP3, M4A or Opus (`.ogg` or `.opus`). The bitrate, the bit depth and the sample rate can be chosen.
+  On Wayland the desktop asks which screen or window it may show, once for each, and only after you press a
+  button for it. A source you close that question for, or stop sharing, is marked "Not shared" and stays empty,
+  also after a restart, until you press "Ask again". Quitting while the question is open counts as closing it.
+  On X11 without a portal for screens nobody asks, and a screen is there at once. A recording, a replay or the
+  virtual camera started with a shortcut never asks: it goes on without what is not shared, and says so.
+- **Recordings**: a list with moving previews, and a player that shows every video of a recording at once, in a
+  spiral, in rows, in a grid, side by side, or where you put them. Every sound has a volume of its own.
+  A right click opens the actions of a recording, a video or a sound.
 - **Virtual camera**: other programs see the scene, or another one of your scenes, as a webcam.
 - **AI**: the Anthropic API, any OpenAI-compatible server (OpenAI, OpenRouter, Ollama, LM Studio and others),
   and command line tools such as `claude` and `codex`.
 - **Extensions** in TypeScript, which run in a sandbox. See [Extensions](#extensions).
+
+![The recordings with their previews, and one with three videos in the player](docs/screenshots/recorder-recordings.png)
 
 [docs/ROADMAP.md](docs/ROADMAP.md) lists what is planned, Discord sources among it.
 
@@ -52,7 +124,8 @@ it on those systems yet.** [Status](#status) has the details.
 - **Works**: run on Linux with the real system service or device, mostly through the tests and examples of
   each part. Long everyday use is still missing.
 - **Partly**: runs on Linux, but not everything was tried; the notes say what.
-- **Not run**: the code is there and compiles for this system. It has never been run there, so expect faults.
+- **Not run**: the code is there and compiles for this system. This feature has never been run there, so expect
+  faults.
 - **No**: this system does not offer it, or it is not written.
 
 | Feature | Linux | Windows | macOS |
@@ -64,6 +137,7 @@ it on those systems yet.** [Status](#status) has the details.
 | Mouse buttons as shortcuts | No on Wayland; partly in an X11 session, only tried under Xwayland [7] | Not run | Not run, needs Input Monitoring |
 | Macros: recording them | No on Wayland; partly in an X11 session, only tried under Xwayland [7] | Not run | Not run, needs Input Monitoring |
 | Macros: simulated input | Works, needs access to `/dev/uinput` | Not run | Not run, needs Accessibility |
+| Macros: pressing a key that is also a shortcut | Not run; tested with a pretended desktop | Not run | Not run, needs Accessibility |
 | Macros: conditions on the focused window | Works on KDE and Hyprland [2] | Not run | Not run, needs Accessibility |
 | Radial menus | Partly: tested over a pretended mouse; keeping a real mouse from a game was not verified [3] | Not run | Not run, needs Accessibility |
 | Clipboard history: recording and copying | Works on KDE (Wayland); X11 only under Xwayland [4] | Not run | Not run |
@@ -71,6 +145,7 @@ it on those systems yet.** [Status](#status) has the details.
 | Clipboard history: pasting into the app in front | Works on KDE (Wayland), run once into Kate through the command, with Copy, Paste and Copy and paste; needs access to `/dev/uinput` | Not run | Not run, needs Accessibility |
 | Mixer and soundboard | Works on PipeWire | Not run | Not run |
 | Being the system microphone: calls hear effects and sounds with nothing to choose [5] | Works on PipeWire, tested in a session of its own | Not run, needs a driver such as VB-CABLE | Not run, needs a driver such as BlackHole |
+| Muting the microphone mutes the voice, and calls still hear sounds [8] | Works on PipeWire, tested in a session of its own; not yet tried with the microphone key of a desktop or in a call | Not run; only with the mute of Rizzy Deck | Not run; only with the mute of Rizzy Deck |
 | Virtual microphone, output for streaming software | Works on PipeWire | Not run, needs a driver such as VB-CABLE | Not run, needs a driver such as BlackHole |
 | Moving an application to a mixer channel | Works on PipeWire | Not run, needs a cable of VB-CABLE for each channel | Not run, macOS 14.6 or later |
 | Routes: the sound of an application or device into an application's microphone, a virtual microphone or another output | Works on PipeWire, tested in a session of its own | Not run; an application is copied to an output or a virtual cable | Not run, macOS 14.6 or later for applications; needs a virtual device to be a microphone |
@@ -79,6 +154,7 @@ it on those systems yet.** [Status](#status) has the details.
 | Capturing cameras | Partly: only a loopback device was tried | Not run | Not run |
 | Recording, separate files, instant replay | Works, needs ffmpeg | Not run, needs ffmpeg | Not run, needs ffmpeg |
 | Split recording: each screen, window, camera and sound in a file of its own, without a scene | Partly: tested with made-up sources and ffmpeg, no real screen yet | Not run, needs ffmpeg | Not run, needs ffmpeg |
+| Playing recordings, their layouts and moving previews | Partly: the player ran in a nested KDE session (Wayland) with a private sound output and a copy of a real recording; the page is tested without a display, with ffmpeg reading that copy, too; reading every sound format the recorder writes is tested with short files, without the page. Not yet used in a real window or heard through a real device; needs ffmpeg | Not run, needs ffmpeg | Not run, needs ffmpeg |
 | Hardware encoders | NVENC works; others were not used for a recording | Not run | Not run |
 | Virtual camera | Partly: read back with ffmpeg and GStreamer, not tried in a browser or a call | Not run; the installer or a button registers it on Windows 11, Windows 10 needs OBS Studio | Not run; an own camera in a signed app, else OBS Studio 30 or later |
 | AI: command line tools and Ollama | `claude`, `codex`, `omp`, `opencode` and Ollama work; `pi` and `gemini` were not run | Not run | Not run |
@@ -109,6 +185,13 @@ it on those systems yet.** [Status](#status) has the details.
    shortcut go down and up, so holding a shortcut works, but it has no mouse buttons and no single modifier keys,
    it always keeps the keys from the app in front, and it tells of no other key. A new shortcut is recorded only
    while the window of Rizzy Deck has the keyboard.
+8. The microphone key of the desktop, its applet and the command of Rizzy Deck all switch the same mute, and
+   so may a button on the microphone. Rizzy Deck Microphone shows as muted, and lets everything but the voices
+   through. Windows and macOS have no such device: there the mute of Rizzy Deck mutes your real microphone, and
+   a mute of the virtual one silences sounds as well, which the Soundboard page says. Turn off "Sounds and
+   routes stay on when the microphone is muted" in the settings to silence everything with it. The mute button
+   of a call, in Discord for example, works on what the call has received already, so it silences sounds, too.
+   You stay muted when a microphone is plugged in again or another one takes its place.
 
 The Windows code is written for Windows 10 2004 or later, the macOS code for macOS 14.2 or later.
 [docs/windows.md](docs/windows.md) and [docs/macos.md](docs/macos.md) say what each feature needs there and what
@@ -116,6 +199,46 @@ has to be tried first.
 
 The **Diagnostics** page of the app shows what works on the computer it runs on, what is missing, and the
 command that adds it.
+
+### Keys that are also a shortcut
+
+A macro may press the keys that start it, or those of another shortcut. No keyboard is read for this. Where the
+system allows it, the shortcut is switched off for the moment of the press. Where it does not, the press that
+comes back is recognized and dropped. Nothing of this table was tried on a real desktop yet.
+
+| System | Does not run your shortcuts | Is not recorded | The app in front gets the key |
+|---|---|---|---|
+| KDE (Wayland) | Yes, see the limits below | Yes | Yes, with the limits below |
+| GNOME (Wayland) | Yes | Yes | No: GNOME keeps the key |
+| Hyprland | Yes, see the limits below | Yes | No: Hyprland keeps the key |
+| Sway and other wlroots desktops | Yes: they have no shortcuts of ours | Yes | Yes, unless the desktop uses the key itself |
+| X11 | Yes | Yes | Yes. If you hold the same key, the macro waits up to 250 ms for you to let go, and after that the key is lost |
+| Windows | Yes | Yes | Yes |
+| macOS | Yes | Yes | Yes |
+
+- If you press a shortcut yourself in the very moment it is switched off, the app in front gets the key and
+  nothing runs. This should be a few milliseconds per press on KDE and Windows, which was not measured, and on
+  X11 it is as long as the macro holds the key. A macro that repeats the key very fast may need a second press
+  to stop.
+- On KDE and Hyprland, a shortcut that you hold, such as push-to-talk or a "While held" macro, counts as let go
+  when a macro presses the same key. For Hyprland this is assumed.
+- On KDE, if a macro holds a key that you hold as well, the app sees the key go up as soon as you let go of yours.
+- On KDE, if the shortcut service does not answer or KWin takes no simulated keys, KDE keeps the key, as Hyprland
+  does.
+- Where the desktop keeps the key and does not say when it was pressed (Hyprland, and KDE in that case), a press
+  that comes back more than a second late runs the shortcut once more, but not again and again. If a macro
+  presses a key of your shortcut and nothing comes back, your own next press within a second is lost.
+- Where the desktop does not even tell which keys a shortcut has, any key of a macro may be one of them. This is
+  so on Hyprland if no `bind` for the shortcut is found. Your press is then lost if it comes less than 250 ms after
+  a key of a macro, or, for a minute after a slow answer, as long after it as that answer took.
+- On macOS, a shortcut whose key a macro has pressed is watched in another way until the app quits, and is
+  expected to pause while you are in a password field.
+- Shortcuts of the desktop and of other programs still react: a macro that presses Super+E opens the file manager.
+- To start a macro from another one, use the action "Run command".
+
+The editor of a macro says next to an action if its keys are one of your shortcuts, and whether the app in front
+gets them. It goes by the keys that the desktop reports, and says nothing where they are not known. That KWin takes
+no simulated keys shows only after a macro has tried.
 
 ## What it needs at run time
 
@@ -129,7 +252,7 @@ rest keeps working.
 | Starting at all | the libraries of PipeWire, ALSA, xkbcommon (with its X11 part) and xcb, and a graphics driver with Vulkan or OpenGL |
 | Virtual devices, moving applications | a running PipeWire with WirePlumber |
 | Capturing displays and windows on Wayland | an XDG desktop portal with screen casting |
-| Recording | `ffmpeg` 5.1 or later in the `PATH` |
+| Recording, playing recordings | `ffmpeg` 5.1 or later in the `PATH`. Opus needs a build with `libopus`, and MP3 one with `libmp3lame`, as the usual ones are |
 | Virtual camera | the kernel module `v4l2loopback`, loaded with `exclusive_caps=1`. Without it, a PipeWire camera is used, which fewer programs see |
 | Emojis in color | a font with them, such as Noto Color Emoji (`noto-fonts-emoji`). What no font has is left out |
 | Simulated keys and mouse, pasting an emoji or an entry of the clipboard history | write access to `/dev/uinput` |
@@ -156,7 +279,7 @@ sudo usermod -aG input $USER
 
 | For | Needed |
 |---|---|
-| Recording | `ffmpeg` 5.1 or later in the `PATH` or beside the program: `winget install Gyan.FFmpeg` |
+| Recording, playing recordings | `ffmpeg` 5.1 or later in the `PATH` or beside the program: `winget install Gyan.FFmpeg` |
 | Virtual microphone and channels | a virtual audio driver such as VB-CABLE or VoiceMeeter |
 | Virtual camera | Windows 11 and the camera component, which the installer or "Register camera" in the recorder registers, or an installed OBS Studio |
 
@@ -167,7 +290,7 @@ too.
 
 | For | Needed |
 |---|---|
-| Recording | `ffmpeg` 5.1 or later: `brew install ffmpeg` |
+| Recording, playing recordings | `ffmpeg` 5.1 or later: `brew install ffmpeg` |
 | Virtual microphone | a virtual audio driver such as BlackHole |
 | Applications on mixer channels, recording what the computer plays | macOS 14.6 or later |
 | Virtual camera | OBS Studio 30 or later, or an app that you signed with a paid Developer ID and a profile for the camera extension |
@@ -178,25 +301,29 @@ Monitoring for shortcuts with mouse buttons, media keys or a lone modifier and f
 
 ## Build
 
-You need Rust through [rustup](https://rustup.rs). `rust-toolchain.toml` picks the version (1.101).
+[Setup](#setup) does all of this with one script. By hand, you need Rust through [rustup](https://rustup.rs). `rust-toolchain.toml` picks the version (1.101).
 
 A release build compiles several hundred crates and takes several minutes. The program is about 140 MB.
 
 ### Build on Linux
 
-You need a C compiler, `pkg-config`, libclang, and the development files of PipeWire, ALSA, xkbcommon with its
-X11 part, and xcb.
+You need a C and C++ compiler, `pkg-config`, clang with libclang, and the development files of PipeWire, ALSA,
+xkbcommon with its X11 part, xcb and fontconfig.
 
 ```sh
 # Arch
-sudo pacman -S --needed base-devel clang pipewire alsa-lib libxkbcommon libxkbcommon-x11 libxcb
+sudo pacman -S --needed base-devel clang pipewire alsa-lib libxkbcommon libxkbcommon-x11 libxcb \
+  fontconfig
 ```
 
 ```sh
-# Debian, Ubuntu (package names not tried)
-sudo apt install build-essential pkg-config libclang-dev libpipewire-0.3-dev libasound2-dev \
-  libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev
+# Debian 13, Ubuntu 24.04 and later
+sudo apt install build-essential pkg-config clang libclang-dev libpipewire-0.3-dev libasound2-dev \
+  libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libfontconfig-dev
 ```
+
+The headers of PipeWire have to be 0.3.68 or later. Ubuntu 22.04 and Debian 12 have older ones:
+`scripts/linux-build-deps.sh PREFIX` installs the packages and builds newer headers.
 
 ```sh
 cargo run --release -p rizzy-deck
@@ -217,7 +344,8 @@ It installs into `~/.local`; `PREFIX` changes that, and `--uninstall` removes it
 
 ### Build on Windows
 
-Not tried on Windows; the code was only type-checked from Linux. The expected steps:
+The workflow **Build** does this on GitHub's machines (see [Downloads and CI](#downloads-and-ci)). There the
+program was built and started with `--version`; nobody has used it on Windows yet.
 
 1. Install the Visual Studio Build Tools with the C++ workload, and LLVM for libclang
    (`winget install LLVM.LLVM`). Set `LIBCLANG_PATH` to `C:\Program Files\LLVM\bin`.
@@ -230,7 +358,10 @@ The installer is not signed, so Windows warns before it starts. The program alon
 
 ### Build on macOS
 
-Not tried on macOS; the code was only type-checked from Linux. With Xcode installed:
+The workflow **Build** does this on GitHub's machines, for Apple silicon and Intel (see
+[Downloads and CI](#downloads-and-ci)). There the program was built and started with `--version`; nobody has
+used it on a Mac yet. You need the command line tools of Apple (`xcode-select --install`), or Xcode should the
+build ask for the Metal compiler. GitHub's machines have Xcode, so the tools alone were not tried:
 
 ```sh
 scripts/bundle-macos.sh
@@ -243,8 +374,43 @@ trying things, but has no notifications and no login item under its name.
 
 ### Build without libclang
 
-`cargo build --release -p rizzy-deck --no-default-features` leaves out extensions in TypeScript. On Windows
-and macOS that removes the need for libclang. On Linux, PipeWire still needs it.
+`cargo build --release -p rizzy-deck --no-default-features` leaves out extensions in TypeScript and, on
+Linux, capturing the screen on Wayland, which needs PipeWire's files. With `--features tsx` added, extensions stay.
+
+## Downloads and CI
+
+The workflow **Build** makes the files below. Start it on GitHub under Actions, Build, Run workflow, where you
+choose the systems, or with `gh workflow run build.yml`. The run lists its files with their sizes and SHA-256,
+and keeps them for download at the bottom of its page, each in a zip of GitHub's. A pushed tag such as
+`v0.1.0` starts it too and puts the files into a draft release; that part was not tried yet.
+
+The names start with `rizzy-deck-<version>-<commit>`:
+
+| File | What it is |
+|---|---|
+| `-linux-x86_64.tar.gz` | The program with `install.sh` and a README of what it needs. For glibc 2.35 or later: Ubuntu 22.04, Debian 12, Fedora 36 |
+| `-linux-x86_64.AppImage` | The same program in one file. Make it executable and start it; without FUSE, add `--appimage-extract-and-run`. PipeWire, ALSA, xcb and the graphics driver come from your system |
+| `-macos-arm64.zip`, `-macos-x86_64.zip` | `Rizzy Deck.app` for Apple silicon and for Intel, macOS 14.2 or later |
+| `-windows-x64-setup.exe` | The installer, which also registers the virtual camera on Windows 11 |
+| `-windows-x64.zip` | The program and the camera component without an installer |
+
+To install a download on Linux:
+
+- The unpacked `tar.gz` has its own `install.sh`, which needs nothing else.
+- From a clone of this repository, `scripts/setup.sh --binary FILE` installs the program of the unpacked `tar.gz`
+  or the AppImage, with the packages it needs, and offers the optional steps of [Setup](#setup). It first starts
+  the file with `--version`, for which an AppImage needs FUSE. It refuses Ubuntu 22.04 as too old: use
+  `install.sh` there.
+- `scripts/make-desktop-entry.sh --binary FILE` leaves the program or the AppImage where it is and only adds it
+  to the application menu.
+
+ffmpeg is in none of them: it is large, has a license of its own, and the program finds the one you install.
+
+**Nothing is signed.** Linux does not mind. Windows says "Windows protected your PC": choose More info, Run
+anyway; with Smart App Control on, it refuses. macOS refuses the first start: move the app into
+Applications, try to open it, then choose Open Anyway in System Settings under Privacy & Security. It also asks
+for every permission again after each new build. `scripts/build-appimage.sh` and `scripts/build-tarball.sh` make
+the Linux files on your own computer.
 
 ## Use
 
@@ -306,9 +472,9 @@ cargo clippy -p <crate> --all-targets -- -D warnings
 On Linux, `scripts/check-macos.sh` type-checks the code for macOS, and `cargo check --target
 x86_64-pc-windows-gnu` that for Windows.
 
-There is no continuous integration. `.github/workflows` has a workflow for Windows and one for macOS, which
-build and test there, but pushing starts neither: run them by hand on the Actions page. Neither has been run
-yet.
+Pushing a branch starts no workflow. `.github/workflows` has one for Windows and one for macOS, which build and
+test there; run them by hand on the Actions page. Neither has been run yet. The third,
+[Build](#downloads-and-ci), makes the files for users.
 
 Tests that need a device, a display or the network are marked `#[ignore]`. **Some of them create a virtual
 keyboard and mouse and use them**, which types and clicks in whatever has the focus. Read the reason in the

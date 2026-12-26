@@ -95,6 +95,12 @@ pub enum RecorderError {
          yourself and restart Rizzy Deck"
     )]
     NotSaved,
+    /// None of the files of a recording is there.
+    #[error("the files of this recording were moved or deleted")]
+    NothingToPlay,
+    /// A part of the application that is still to be written.
+    #[error("{0} is not possible in this version yet")]
+    NotYet(&'static str),
     /// The recorder has shut down.
     #[error("the recorder is not running")]
     Closed,
@@ -104,6 +110,18 @@ impl RecorderError {
     pub(crate) fn io(what: impl Into<String>) -> impl FnOnce(io::Error) -> Self {
         let what = what.into();
         move |source| Self::Io { what, source }
+    }
+
+    /// Whether it is about a place this program may only read, so that trying again would not help.
+    pub fn is_read_only(&self) -> bool {
+        let Self::File(FsError::Write { source, .. }) = self else {
+            return false;
+        };
+        let kind = source.kind();
+        matches!(
+            kind,
+            io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem
+        )
     }
 
     /// The error for a missing ffmpeg, with what to do about it on this system.
@@ -143,9 +161,11 @@ pub enum SourceError {
     /// It does not exist now: an unplugged camera, a closed window, a user who left.
     #[error("{0} is not available")]
     NotFound(String),
-    /// The user or the system refused, for example in the dialog of the Wayland screen-cast portal,
+    /// The user or the system refused, for example in the dialog of the Wayland screen-cast portal, now or
+    /// before,
     /// or took the permission back, for example by stopping to share the screen.
-    /// It is not tried again by itself, as that would show the dialog again and again.
+    /// It is not tried again by itself, as that would show the dialog again and again. A provider gives this
+    /// error without a dialog for what the user refused before, also when a source is opened from the start.
     #[error("{0}")]
     Denied(String),
     /// Nothing here can open this kind of source. It is not tried again by itself.

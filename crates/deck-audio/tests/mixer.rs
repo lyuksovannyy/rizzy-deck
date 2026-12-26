@@ -153,6 +153,86 @@ fn a_caller_is_in_the_stream_and_not_in_the_microphone() {
     assert!(rig.handle.channel(voice).unwrap().to_microphone);
 }
 
+/// The user is muted, and sounds go on.
+#[test]
+fn a_held_voice_leaves_the_microphone_and_nothing_else() {
+    let mut rig = Rig::new();
+    let voice = rig.constant(0.1, 0.1);
+    let sounds = rig.constant(0.2, 0.2);
+    let microphone = MixId::Microphone;
+    for id in [voice, sounds] {
+        rig.handle.set_send_muted(id, microphone, false).unwrap();
+    }
+    let hears = |rig: &mut Rig, level: f32| {
+        rig.expect([0.3; 2], [0.3; 2]);
+        let heard = rig.level(microphone)[0];
+        assert!((heard - level).abs() < 1e-4, "{heard} instead of {level}");
+    };
+    hears(&mut rig, 0.3);
+    let before = rig.handle.config();
+    for _ in 0..2 {
+        let seen = rig.handle.config();
+        (rig.handle.hold_from_microphone(&seen, Some(&[voice]))).unwrap();
+        hears(&mut rig, 0.2);
+    }
+    assert_eq!(rig.handle.config(), before, "no setting");
+    // Neither its send nor another configuration lets it in.
+    rig.handle.set_send_muted(voice, microphone, true).unwrap();
+    rig.handle.set_send_muted(voice, microphone, false).unwrap();
+    hears(&mut rig, 0.2);
+    rig.handle.apply_config(before.clone()).unwrap();
+    hears(&mut rig, 0.2);
+    rig.handle.hold_from_microphone(&before, None).unwrap();
+    hears(&mut rig, 0.3);
+}
+
+/// Whoever is muted plugs in another microphone.
+#[test]
+fn a_microphone_that_comes_during_a_mute_is_held_from_its_first_block() {
+    let mut rig = Rig::new();
+    let microphone = MixId::Microphone;
+    let old = rig.constant(0.1, 0.1);
+    rig.handle.set_send_muted(old, microphone, false).unwrap();
+    let before = rig.handle.config();
+    (rig.handle.hold_from_microphone(&before, Some(&[]))).unwrap();
+    // One is new, and the other one records a microphone now.
+    let input = SourceConfig::default_input();
+    let new = ChannelConfig::new("", input.clone());
+    assert!(new.to_microphone);
+    let new = rig.handle.add_channel(new).unwrap();
+    rig.handle.set_source(old, input.clone()).unwrap();
+    // Devices are not opened here. What stands for them is held for as long as nobody has looked at it.
+    let tone = SourceConfig::Tone {
+        frequency: 440.0,
+        level_db: 0.0,
+    };
+    let devices = rig.handle.config();
+    for id in [old, new] {
+        rig.handle.set_source(id, tone.clone()).unwrap();
+    }
+    for seen in [&before, &devices] {
+        rig.handle.hold_from_microphone(seen, Some(&[])).unwrap();
+        for _ in 0..20 {
+            rig.run(1);
+            let is_silent = |mix| rig.mixer.output(mix).iter().all(|sample| *sample == 0.0);
+            assert!(is_silent(microphone));
+        }
+        assert!(rig.mixer.output(STREAM).iter().any(|s| s.abs() > 0.1));
+    }
+    // Looked at, and found to be no voice.
+    let now = rig.handle.config();
+    (rig.handle.hold_from_microphone(&now, Some(&[]))).unwrap();
+    rig.settle();
+    assert!(rig.mixer.output(microphone).iter().any(|s| s.abs() > 0.1));
+    // Without a mute a microphone starts as ever.
+    rig.handle.set_source(old, input).unwrap();
+    rig.handle.hold_from_microphone(&now, None).unwrap();
+    rig.handle.set_source(old, tone).unwrap();
+    rig.handle.remove_channel(new).unwrap();
+    rig.run(100);
+    assert!(rig.mixer.output(microphone).iter().any(|s| s.abs() > 0.1));
+}
+
 #[test]
 fn linked_faders_move_together() {
     let rig = Rig::new();
@@ -673,4 +753,152 @@ fn pushing_one_block_per_block_plays_without_a_gap() {
         rig.run(1);
         assert_eq!(source.underruns(), 1);
     }
+}
+
+/// A processor that makes a sound of its own, as the player of the soundboard does.
+struct Plays(f32);
+
+impl Processor for Plays {
+    fn prepare(&mut self, _: u32, _: u16, _: usize) {}
+
+    fn process(&mut self, samples: &mut [f32]) {
+        samples.iter_mut().for_each(|sample| *sample += self.0);
+    }
+}
+
+/// Whatever is set, the user never hears what is for others, nor the other way round.
+#[test]
+fn a_split_channel_has_one_sound_for_the_user_and_one_for_others() {
+    use deck_audio::{SPLIT_KEY, Side};
+    let mut rig = Rig::new();
+    let mut channel = ChannelConfig::new("", SourceConfig::push(SPLIT_KEY));
+    channel.to_microphone = true;
+    let id = rig.handle.add_channel(channel).unwrap();
+    let play = |rig: &Rig, side, level| {
+        let processor: Box<dyn Processor> = Box::new(Plays(level));
+        (rig.handle.set_side_processor(id, side, Some(processor))).unwrap();
+    };
+    let hears = |rig: &mut Rig, [monitor, stream, microphone]: [f32; 3]| {
+        rig.expect([monitor; 2], [stream; 2]);
+        let level = rig.level(MixId::Microphone)[0];
+        assert!((level - microphone).abs() < 1e-4, "{level}");
+    };
+    play(&rig, Side::Others, 0.5);
+    hears(&mut rig, [0.0, 0.5, 0.5]);
+    play(&rig, Side::User, 0.25);
+    hears(&mut rig, [0.25, 0.5, 0.5]);
+    play(&rig, Side::Others, 0.0);
+    hears(&mut rig, [0.25, 0.0, 0.0]);
+    play(&rig, Side::Others, 0.5);
+
+    // The faders and mutes act on their mix alone.
+    let half = -6.0206;
+    rig.handle.set_fader(id, MONITOR, half).unwrap();
+    hears(&mut rig, [0.125, 0.5, 0.5]);
+    rig.handle.set_fader(id, STREAM, half).unwrap();
+    hears(&mut rig, [0.125, 0.25, 0.25]);
+    rig.handle.set_send_muted(id, MONITOR, true).unwrap();
+    hears(&mut rig, [0.0, 0.25, 0.25]);
+    (rig.handle.set_send_muted(id, MixId::Microphone, true)).unwrap();
+    hears(&mut rig, [0.0, 0.25, 0.0]);
+    rig.handle.set_send_muted(id, STREAM, true).unwrap();
+    rig.handle.set_send_muted(id, MONITOR, false).unwrap();
+    hears(&mut rig, [0.125, 0.0, 0.0]);
+    rig.handle.set_send_muted(id, STREAM, false).unwrap();
+
+    // Each side has its level and can be recorded.
+    let taps = [TapPoint::ChannelForUser(id), TapPoint::ChannelPreFader(id)];
+    let taps = taps.map(|point| rig.handle.tap(point).unwrap());
+    rig.run(20);
+    for (tap, level) in taps.iter().zip([0.25, 0.5]) {
+        let chunk = tap.receiver().try_iter().last().unwrap();
+        assert_eq!(chunk.samples()[0], level);
+    }
+    let meters = rig.handle.meters();
+    assert_eq!(meters.channels[0].1.peak[0], 0.25);
+    assert_eq!(meters.others[0].1.peak[0], 0.5);
+
+    rig.handle.set_muted(id, true).unwrap();
+    hears(&mut rig, [0.0; 3]);
+    rig.handle.set_muted(id, false).unwrap();
+
+    // With another source it is a channel like any other.
+    (rig.handle.set_source(id, SourceConfig::push("other"))).unwrap();
+    hears(&mut rig, [0.125, 0.125, 0.0]);
+    assert!(rig.handle.meters().others.is_empty());
+}
+
+/// A side is muted like a whole channel: its taps are silent, and it comes back as it was.
+#[test]
+fn a_side_of_a_split_channel_is_muted_like_a_whole_one() {
+    use deck_audio::{SPLIT_KEY, Side};
+    let channel = ChannelConfig {
+        to_microphone: false,
+        ..ChannelConfig::new("", SourceConfig::push(SPLIT_KEY))
+    };
+    let mut rig = Rig::new();
+    let id = rig.handle.add_channel(channel).unwrap();
+    // What the taps before the faders have, and the three mixes.
+    let hears = |rig: &mut Rig, taps: [f32; 2], mixes: [f32; 3]| {
+        let points = [TapPoint::ChannelForUser(id), TapPoint::ChannelPreFader(id)];
+        let points = points.map(|point| rig.handle.tap(point).unwrap());
+        rig.run(20);
+        let last = points.map(|tap| tap.receiver().try_iter().last().unwrap().samples()[0]);
+        assert_eq!(last, taps);
+        assert_eq!(MixId::ALL.map(|mix| rig.level(mix)[0]), mixes);
+    };
+    let play = |rig: &Rig| {
+        for (side, level) in [(Side::User, 0.25), (Side::Others, 0.5)] {
+            let processor: Box<dyn Processor> = Box::new(Plays(level));
+            (rig.handle.set_side_processor(id, side, Some(processor))).unwrap();
+        }
+    };
+    play(&rig);
+    hears(&mut rig, [0.25, 0.5], [0.25, 0.5, 0.0]);
+    let handle = rig.handle.clone();
+    handle.set_side_muted(id, Side::Others, true).unwrap();
+    handle.set_side_muted(id, Side::Others, true).unwrap();
+    hears(&mut rig, [0.25, 0.0], [0.25, 0.0, 0.0]);
+    // Also in another mixer.
+    let config = handle.config();
+    let muted = std::mem::replace(&mut rig, Rig::new());
+    drop(muted);
+    rig.handle.apply_config(config.clone()).unwrap();
+    assert_eq!(rig.handle.config().channels, config.channels);
+    let handle = rig.handle.clone();
+    play(&rig);
+    hears(&mut rig, [0.25, 0.0], [0.25, 0.0, 0.0]);
+    handle.set_side_muted(id, Side::User, true).unwrap();
+    hears(&mut rig, [0.0; 2], [0.0; 3]);
+    // Muted as a whole meanwhile, it comes back as it was.
+    handle.set_muted(id, true).unwrap();
+    handle.set_muted(id, false).unwrap();
+    hears(&mut rig, [0.0; 2], [0.0; 3]);
+    handle.set_side_muted(id, Side::User, false).unwrap();
+    hears(&mut rig, [0.25, 0.0], [0.25, 0.0, 0.0]);
+    handle.set_side_muted(id, Side::Others, false).unwrap();
+    hears(&mut rig, [0.25, 0.5], [0.25, 0.5, 0.0]);
+
+    // Let into one mix, it is not muted, and is in no other mix because of that.
+    handle.set_side_muted(id, Side::Others, true).unwrap();
+    handle.set_send_muted(id, MixId::Microphone, false).unwrap();
+    hears(&mut rig, [0.25, 0.5], [0.25, 0.0, 0.5]);
+    assert!(handle.channel(id).unwrap().muted_sides.is_empty());
+    // Taken out of a mix meanwhile, it stays out.
+    handle.set_side_muted(id, Side::Others, true).unwrap();
+    (handle.set_send_muted(id, MixId::Microphone, true)).unwrap();
+    handle.set_side_muted(id, Side::Others, false).unwrap();
+    hears(&mut rig, [0.25, 0.5], [0.25, 0.0, 0.0]);
+}
+
+/// What is pushed into a split channel is for everybody.
+#[test]
+fn a_split_channel_takes_pushed_sound_for_both_sides() {
+    let mut rig = Rig::new();
+    let channel = ChannelConfig::new("", SourceConfig::push(deck_audio::SPLIT_KEY));
+    let id = rig.handle.add_channel(channel).unwrap();
+    let spec = PushSpec::fed(AudioFormat::STEREO_48K).with_capacity(Duration::from_secs(5));
+    let mut source = rig.handle.push_source(id, spec).unwrap();
+    source.push(&[0.5, 0.25].repeat(48_000));
+    rig.expect([0.5, 0.25], [0.5, 0.25]);
 }

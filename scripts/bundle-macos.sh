@@ -1,8 +1,11 @@
 #!/usr/bin/env bash
-# Builds "Rizzy Deck.app" on a Mac. Not run on a Mac yet.
+# Builds "Rizzy Deck.app" on a Mac. .github/workflows/build.yml runs it, without a certificate.
 #
 #   scripts/bundle-macos.sh                 build, pack and sign
+#   scripts/bundle-macos.sh --debug         the same with a debug build
 #   scripts/bundle-macos.sh --check         only check the files in packaging/macos (any system)
+#
+# scripts/setup.sh does this with everything before and after it, too.
 #
 # The result is in $CARGO_TARGET_DIR/bundle. Move it into Applications before you give it any
 # permission: macOS remembers permissions by signature and place.
@@ -56,17 +59,26 @@ if [[ "${1:-}" == --check ]]; then
   echo "packaging/macos is complete"
   exit
 fi
+PROFILE=release
+if [[ "${1:-}" == --debug ]]; then
+  PROFILE=debug
+  shift
+fi
 [[ $# -eq 0 ]] || fail "unknown option $1"
 
 [[ "$(uname -s)" == Darwin ]] || fail "an app can only be linked and signed on a Mac"
+xcrun --find clang >/dev/null 2>&1 ||
+  fail "the compiler of Apple is missing; run: xcode-select --install"
+# GPUI Kit turns on "runtime_shaders", which compiles the shaders when the program starts, so the
+# command line tools should do. Not tried on a Mac yet.
 xcrun --find metal >/dev/null 2>&1 ||
-  fail "the Metal compiler is missing; install Xcode and run: xcodebuild -downloadComponent MetalToolchain"
+  echo "note: there is no Metal compiler, which this build should not need. If it fails at shaders," \
+    "install Xcode and run: xcodebuild -downloadComponent MetalToolchain" >&2
 [[ -z "${DOCS_RS:-}" ]] || fail "DOCS_RS is set, which puts empty shaders into the program"
 
-case "$(uname -m)" in
-  arm64) HOST=aarch64-apple-darwin ;;
-  *) HOST=x86_64-apple-darwin ;;
-esac
+# Under Rosetta "uname -m" names the wrong processor.
+HOST=x86_64-apple-darwin
+[[ "$(sysctl -n hw.optional.arm64 2>/dev/null || true)" != 1 ]] || HOST=aarch64-apple-darwin
 TARGET="${TARGET:-$HOST}"
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$HOME/.cache/rizzy-deck/target}"
 [[ ! -d "$CARGO_TARGET_DIR/stand-ins" ]] ||
@@ -83,9 +95,14 @@ if [[ -n "${CAMERA_PROFILE:-}" ]]; then
   [[ -f "$CAMERA_PROFILE" ]] || fail "there is no file $CAMERA_PROFILE"
 fi
 
+build() {
+  if [[ "$PROFILE" == release ]]; then set -- --release "$@"; fi
+  cargo build --locked --target "$TARGET" "$@"
+}
+
 cd "$ROOT"
-cargo build --release --locked -p rizzy-deck --bin rizzy-deck --target "$TARGET"
-BUILT="$CARGO_TARGET_DIR/$TARGET/release"
+build -p rizzy-deck --bin rizzy-deck
+BUILT="$CARGO_TARGET_DIR/$TARGET/$PROFILE"
 
 APP="$CARGO_TARGET_DIR/bundle/Rizzy Deck.app"
 rm -rf "$APP"
@@ -110,8 +127,7 @@ sign() { # entitlements, what
 
 RIGHTS="$PACKAGING/entitlements.plist"
 if [[ -n "${CAMERA_PROFILE:-}" ]]; then
-  cargo build --release --locked -p deck-vcam --example rizzy_deck_camera_extension \
-    --target "$TARGET"
+  build -p deck-vcam --example rizzy_deck_camera_extension
   EXTENSION="$APP/Contents/Library/SystemExtensions/$EXTENSION_ID.systemextension"
   mkdir -p "$EXTENSION/Contents/MacOS"
   sed "s/@TEAM@/$TEAM/g" "$PACKAGING/Camera.plist" >"$EXTENSION/Contents/Info.plist"

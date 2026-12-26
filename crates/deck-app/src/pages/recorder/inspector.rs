@@ -4,8 +4,8 @@ use super::RecorderPage;
 use super::geometry::{Rect, fitted};
 use super::sources::describe;
 use super::studio::TIGHT_BELOW;
-use super::text::{item_name, pick};
-use super::widgets::{Titled as _, choice, control_size, toggle_button};
+use super::text::item_name;
+use super::widgets::{Titled as _, choice, control_size, hint, toggle_button};
 use crate::services::Media;
 use crate::shell::page_width;
 use crate::theme::{self, ActiveTokens as _, radius, text, u};
@@ -698,29 +698,43 @@ impl RecorderPage {
                     ],
                 ));
             }
-            SourceSpec::Display { id } | SourceSpec::Window { id, .. } if Media::is_picker(id) => {
-                let is_unchosen = self.is_unchosen(item);
-                let item_id = item.id.clone();
-                rows.push(row(
-                    "Shows",
-                    cx,
-                    [Button::new("choose-again")
+            source @ (SourceSpec::Display { id }
+            | SourceSpec::Window { id, .. }
+            | SourceSpec::Camera { id })
+                if Media::is_picker(id) || self.is_unchosen(item) =>
+            {
+                let offer = self.offer_of(item);
+                // A new one has nothing else yet.
+                let is_new = offer.as_ref().is_some_and(|offer| !offer.is_not_shared());
+                let is_waiting = offer.as_ref().is_some_and(|offer| offer.is_waiting);
+                let mut buttons = Vec::new();
+                if let Some(offer) = &offer {
+                    let id = item.id.clone();
+                    let ask = Button::new("ask-again")
                         .outline()
                         .small()
-                        .title(match (is_unchosen, &item.source) {
-                            (true, source) => pick(source).1,
-                            (_, SourceSpec::Window { .. }) => "Choose another window\u{2026}",
+                        .title(offer.button.clone())
+                        .accessibility_label(offer.label.clone())
+                        .disabled(offer.is_waiting)
+                        .on_click(cx.listener(move |this, _, _, cx| this.choose(&id, cx)));
+                    buttons.push(ask.into_any_element());
+                }
+                if !is_new && Media::is_picker(id) {
+                    let another = Button::new("choose-again")
+                        .outline()
+                        .small()
+                        .title(match source {
+                            SourceSpec::Window { .. } => "Choose another window\u{2026}",
                             _ => "Choose another screen\u{2026}",
                         })
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if is_unchosen {
-                                this.choose(&item_id, cx);
-                            } else {
-                                this.choose_again(cx);
-                            }
-                        }))
-                        .into_any_element()],
-                ));
+                        .disabled(is_waiting)
+                        .on_click(cx.listener(|this, _, _, cx| this.choose_again(cx)));
+                    buttons.push(another.into_any_element());
+                }
+                rows.push(row("Shows", cx, buttons));
+                if let Some(offer) = offer.filter(super::sharing::Offer::is_not_shared) {
+                    rows.push(hint(offer.reason, cx));
+                }
             }
             _ => {}
         }

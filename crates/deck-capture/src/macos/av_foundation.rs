@@ -6,7 +6,7 @@ use crate::error::CaptureError;
 use crate::ffmpeg::FfmpegInput;
 use crate::mac_geometry::{encoding, rate};
 use crate::source::{CameraFormat, CaptureOptions, CaptureSource, FrameRate, Size, SourceSpec};
-use crate::stream::{Backend, CaptureStream, Sink, StopSignal, spawn};
+use crate::stream::{Backend, CaptureStream, Sink, Stage, StopSignal, spawn};
 use block2::RcBlock;
 use deck_core::media::{LossySender, lossy_channel};
 use dispatch2::{DispatchQueue, DispatchQueueAttr};
@@ -151,7 +151,7 @@ pub(super) fn ffmpeg_input(
 }
 
 /// Makes sure that the user allows the camera, asking if nobody has yet.
-fn require_access(patience: Duration, stop: &StopSignal) -> Result<(), CaptureError> {
+fn require_access(patience: Duration, sink: &Sink, stop: &StopSignal) -> Result<(), CaptureError> {
     let video = video()?;
     // SAFETY: a valid media type.
     match unsafe { AVCaptureDevice::authorizationStatusForMediaType(video) } {
@@ -172,6 +172,8 @@ fn require_access(patience: Duration, stop: &StopSignal) -> Result<(), CaptureEr
             hint: "this build has no NSCameraUsageDescription in its Info.plist".into(),
         });
     }
+    // From here on a missing answer is that of the user, also for whoever waits for the stream.
+    sink.stage(Stage::Picker);
     let (tx, answer) = flume::bounded(1);
     let handler = RcBlock::new(move |granted: Bool| {
         let _ = tx.try_send(granted.as_bool());
@@ -183,8 +185,14 @@ fn require_access(patience: Duration, stop: &StopSignal) -> Result<(), CaptureEr
         match answer.try_recv() {
             Ok(true) => return Ok(()),
             Ok(false) => return Err(denied()),
-            Err(_) if stop.wait(Duration::from_millis(50)) || Instant::now() > deadline => {
-                return Err(CaptureError::Cancelled);
+            Err(_) if stop.wait(Duration::from_millis(50)) => {
+                return Err(CaptureError::Ended("opening was given up".into()));
+            }
+            Err(_) if Instant::now() > deadline => {
+                return Err(CaptureError::Timeout {
+                    stage: Stage::Picker,
+                    waited: patience,
+                });
             }
             Err(_) => {}
         }
@@ -233,7 +241,7 @@ pub(super) fn open(id: &str, options: &CaptureOptions) -> Result<CaptureStream, 
     let chosen = options.clone();
     spawn(Backend::AvFoundation, &options, move |sink, stop| {
         autoreleasepool(|_| {
-            require_access(chosen.timeout, stop)?;
+            require_access(chosen.timeout, sink, stop)?;
             capture(&*find(&id)?, &chosen, sink, stop)
         })
     })

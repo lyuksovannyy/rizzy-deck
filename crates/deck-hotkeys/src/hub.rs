@@ -2,9 +2,12 @@
 
 use crate::matcher::{CaptureFilter, CaptureStep};
 use crate::router::{BackendState, Binding, Router};
-use crate::types::{BackendStatus, BindingStatus, CaptureProgress, HotkeyEvent, HotkeyState};
+use crate::types::{
+    BackendStatus, BindingStatus, CaptureProgress, HotkeyEvent, HotkeyState, KeyUse,
+};
 use crate::{BackendKind, CaptureOptions, HotkeyError, RawEvent};
 use deck_core::bus::Bus;
+use deck_core::injected::{Keys, OwnInput};
 use deck_core::keys::Modifiers;
 use deck_core::shortcut::{Shortcut, Trigger};
 use flume::{Receiver, Sender};
@@ -94,17 +97,30 @@ pub(crate) struct Hub {
     events: Bus<HotkeyEvent>,
     raw: Bus<RawEvent>,
     changes: Bus<BindingStatus>,
+    /// Tells the keys that the deck presses.
+    own: OwnInput,
 }
 
 impl Hub {
+    #[cfg(test)]
     pub fn new() -> Self {
+        Self::with_own_input(OwnInput::default())
+    }
+
+    pub fn with_own_input(own: OwnInput) -> Self {
         Self {
+            own,
             inner: Mutex::new(Inner::default()),
             settled: Condvar::new(),
             events: Bus::with_capacity(EVENT_QUEUE),
             raw: Bus::with_capacity(EVENT_QUEUE),
             changes: Bus::with_capacity(1024),
         }
+    }
+
+    /// The keys that the deck presses. For the backends, which say what is in force and lift it.
+    pub fn own_input(&self) -> &OwnInput {
+        &self.own
     }
 
     pub fn set_backends(&self, backends: Vec<Box<dyn Backend>>) {
@@ -148,6 +164,28 @@ impl Hub {
         )
     }
 
+    /// See [`HotkeyManager::uses_of`](crate::HotkeyManager::uses_of).
+    pub fn uses_of(&self, shortcut: Shortcut) -> Vec<KeyUse> {
+        let bindings = self.inner.lock().router.tokens();
+        let use_of = |(id, token, keys): (String, u64, Option<Shortcut>)| {
+            let known = match self.own.keys_of(token) {
+                Some(Keys::Known(known)) => known,
+                Some(Keys::Unknown) => return None,
+                // Watched rather than registered.
+                None => vec![keys?],
+            };
+            if !known.iter().any(|it| it.trigger == shortcut.trigger) {
+                return None;
+            }
+            Some(KeyUse {
+                id,
+                effect: self.own.effect(Some(token))?,
+                is_exact: known.contains(&shortcut),
+            })
+        };
+        bindings.into_iter().filter_map(use_of).collect()
+    }
+
     #[cfg(test)]
     pub fn status_of_bindings(&self) -> Vec<BindingStatus> {
         self.inner.lock().router.status()
@@ -187,6 +225,24 @@ impl Hub {
 
     // For the backends.
 
+    /// Moves bindings to another backend, see [`Router::prefer`], and waits until it serves them all.
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    pub fn move_to(&self, kind: BackendKind, tokens: &[u64], timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let mut inner = self.inner.lock();
+        for token in tokens {
+            inner.router.prefer(*token, kind);
+        }
+        self.pass_on(&mut inner);
+        while !inner.router.is_settled() {
+            if self.settled.wait_until(&mut inner, deadline).timed_out() {
+                break;
+            }
+        }
+        let mut tokens = tokens.iter();
+        tokens.all(|token| inner.router.serving(*token) == Some(kind))
+    }
+
     pub fn report(&self, kind: BackendKind, token: u64, state: BackendState) {
         let mut inner = self.inner.lock();
         inner.router.report(kind, token, state);
@@ -195,11 +251,32 @@ impl Hub {
 
     /// A binding went down or up.
     pub fn input(&self, kind: BackendKind, token: u64, down: bool, at: Instant) {
+        self.reported(kind, token, down, at, None);
+    }
+
+    /// [`Self::input`] with the time that the system gives, by its own clock. The press of a key that
+    /// the deck itself sent ends here, also while the shortcuts are muted. A release always counts:
+    /// without a press before it, it does nothing. False if it was one of our own.
+    pub fn reported(
+        &self,
+        kind: BackendKind,
+        token: u64,
+        down: bool,
+        at: Instant,
+        time: Option<u32>,
+    ) -> bool {
+        if !down {
+            self.own.released(token);
+        } else if self.own.is_echo(token, time) {
+            log::debug!("a key of our own came back from {kind}");
+            return false;
+        }
         let mut inner = self.inner.lock();
         let quiet = inner.quiet_until.is_some_and(|until| at < until);
         let muted = inner.capture.is_some() || quiet || inner.closed;
         inner.router.input(kind, token, down, at, muted);
         self.settle(inner);
+        true
     }
 
     /// The backend cannot pass on everything after all. `why` is a sentence for the user.
@@ -608,6 +685,31 @@ mod tests {
             Err(HotkeyError::Closed)
         ));
         assert_eq!(hub.capture(options(1), |_| ()), Err(HotkeyError::Closed));
+    }
+
+    #[test]
+    fn moving_a_binding_waits_for_the_other_backend_and_keeps_it_held() {
+        let (hub, _told) = hub(false);
+        let events = hub.events();
+        let (one, other) = (BackendKind::MacHotkey, BackendKind::MacEventTap);
+        let spec = HotkeySpec::new("a", "F13".parse().unwrap(), "");
+        hub.update(false, |router, _| router.insert(spec, vec![one, other]))
+            .unwrap();
+        hub.report(one, 1, BackendState::Active(None));
+        hub.input(one, 1, true, Instant::now());
+        assert!(!hub.move_to(other, &[1], Duration::ZERO), "not yet");
+        let backend = Arc::clone(&hub);
+        let thread = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            backend.report(other, 1, BackendState::Active(None));
+        });
+        assert!(hub.move_to(other, &[1], Duration::from_secs(10)));
+        thread.join().unwrap();
+        hub.input(other, 1, false, Instant::now());
+        let states: Vec<_> = events.drain().map(|event| event.state).collect();
+        assert_eq!(states, [HotkeyState::Pressed, HotkeyState::Released]);
+        // One that is gone cannot be moved.
+        assert!(!hub.move_to(other, &[7], Duration::ZERO));
     }
 
     #[test]

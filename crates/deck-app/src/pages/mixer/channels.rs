@@ -13,9 +13,10 @@ use crate::services::{ChainTarget, Request, Services};
 use crate::theme::{ActiveTokens as _, text, u};
 use crate::ui::{EmptyState, Weight, icon, page_action};
 use deck_audio::{
-    ChannelConfig, ChannelId, DeviceSelection, Endpoint, Meters, MixId, MixerConfig, MixerHandle,
-    SoloScope, SourceConfig,
+    ChannelConfig, ChannelId, DeviceSelection, Endpoint, Meter, Meters, MixId, MixerConfig,
+    MixerHandle, SoloScope, SourceConfig,
 };
+use deck_soundboard::SoundboardSettings;
 use deck_sunbird::DiscordSource;
 use deck_sunbird::protocol::TapState;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
@@ -125,9 +126,17 @@ impl Channels {
         for strip in &self.strips {
             let strip = strip.read(cx);
             let (id, view) = (strip.id(), strip.meter().clone());
-            let level = levels.channels.iter().find(|(channel, _)| *channel == id);
-            let level = level.map(|(_, level)| *level).unwrap_or_default();
+            let others = strip.others_meter().cloned();
+            let level_in = |levels: &[(ChannelId, Meter)]| {
+                let level = levels.iter().find(|(channel, _)| *channel == id);
+                level.map(|(_, level)| *level).unwrap_or_default()
+            };
+            let level = level_in(&levels.channels);
             view.update(cx, |view, cx| view.follow(level, now, cx));
+            if let Some(view) = others {
+                let level = level_in(&levels.others);
+                view.update(cx, |view, cx| view.follow(level, now, cx));
+            }
         }
         for (mix, level) in [
             (MixId::Monitor, levels.monitor),
@@ -164,6 +173,9 @@ impl Channels {
             .map(|strip| strip.read(cx).id())
             .collect();
         let soloed = config.channels.iter().any(|channel| channel.solo);
+        let sounds: SoundboardSettings = self.services.settings.get();
+        let volumes = [sounds.monitor_volume, sounds.microphone_volume];
+        let volumes = volumes.map(|volume| volume * sounds.volume);
         let mut strips = Vec::with_capacity(count);
         for (index, channel) in config.channels.iter().enumerate() {
             let route = self.services.audio.app_channel(channel.id);
@@ -176,6 +188,7 @@ impl Channels {
                     silenced && (mix == MixId::Monitor || config.solo_scope == SoloScope::Both)
                 }),
                 solo_scope: config.solo_scope,
+                volumes: channel.source.is_split().then_some(volumes),
                 source: self.source_of(channel, route.as_deref(), mixer.as_ref()),
                 effects: active_effects(&self.services, ChainTarget::Channel(channel.id)),
                 stream: stream.unwrap_or_default(),

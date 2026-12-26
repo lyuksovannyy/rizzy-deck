@@ -9,11 +9,12 @@ use deck_capture::{CaptureError, CaptureSource, PickTarget};
 use deck_core::command::Invocation;
 use deck_core::media::{SourceId, SourceInfo, SourceKind};
 use deck_recorder::{
-    AudioTrackSpec, CallRule, CanvasSize, FrameRate, FrameReport, IsoMedia, IsoSource, Person,
-    Phase, RecorderHandle, RecorderMode, RecorderSettings, RecorderState, Rotation, Scene,
-    SceneCollection, SceneItem, Shortfall, SourceSpec, TestPattern, TrackHealth, TrackKind,
-    TrackSource, TrackState,
+    AudioCodec, AudioFileFormat, AudioSupport, AudioTrackSpec, BitDepth, CallRule, CanvasSize,
+    FrameRate, FrameReport, IsoMedia, IsoSource, Person, Phase, RecorderHandle, RecorderMode,
+    RecorderSettings, RecorderState, Rotation, SampleRate, Scene, SceneCollection, SceneItem,
+    Shortfall, SourceSpec, TestPattern, TrackHealth, TrackKind, TrackSource, TrackState,
 };
+use deck_routing::RoutingBackend as _;
 use deck_sunbird::protocol::TapState;
 use gpui_kit::test::{TestEventExt as _, TestQueryExt as _, TestWindowExt as _};
 use gpui_kit::{
@@ -24,8 +25,9 @@ use gpui_kit::{
 use rizzy_deck::mod_key;
 use rizzy_deck::pages::mixer::MixerPage;
 use rizzy_deck::pages::recorder::{RecorderPage, Tab, View};
-use rizzy_deck::services::headless::{Headless, settle};
+use rizzy_deck::services::headless::{FakeSound, Headless, settle};
 use rizzy_deck::services::{AudioSettings, Backends, CameraScene, PluginState, ServiceId};
+use std::sync::Arc;
 use std::time::Duration;
 use support::{discord, recording, start, start_with_calls, with_discord, with_plugin};
 use tempfile::TempDir;
@@ -708,7 +710,10 @@ fn what_is_recorded_is_chosen_under_output(cx: &mut TestAppContext) {
     assert_eq!(test.recorder().setup().sources.len(), 3);
     test.press(cx, &["escape"]);
     test.click(cx, "choose-files");
-    test.click_label(cx, "Record Clara\u{2019}s voice into its own file");
+    test.click_label(
+        cx,
+        "Record Clara\u{2019}s voice into its own file, not here now",
+    );
     assert_eq!(test.recorder().setup().sources.len(), 2);
 
     // With neither, there is nothing to start.
@@ -783,8 +788,10 @@ fn nobody_is_offered_where_calls_cannot_be_read(cx: &mut TestAppContext) {
     for label in &offered {
         assert!(!has_label(cx, label), "{label}");
     }
-    assert!(has_label(cx, &voice("Clara")));
-    test.click_label(cx, &voice("Clara"));
+    // Chosen earlier, so it can still be taken out.
+    let clara = format!("{}, not here now", voice("Clara"));
+    assert!(has_label(cx, &clara));
+    test.click_label(cx, &clara);
     assert!(test.recorder().setup().sources.is_empty());
     test.press(cx, &["escape"]);
 
@@ -925,6 +932,121 @@ fn a_new_recording_has_the_sound_of_the_desktop(cx: &mut TestAppContext) {
     test.click(cx, "add-audio");
     test.click(cx, "add-mixer:desktop");
     assert_eq!(tracks(), ["Microphone", "Desktop Audio"]);
+}
+
+/// The level of the desktop's sound is taken from a copy, for which the players are linked to another
+/// output. Nothing else may happen to them, whichever tab or page is open.
+#[gpui_kit::test]
+fn looking_at_the_sound_leaves_the_players_alone(cx: &mut TestAppContext) {
+    let sound = FakeSound::with_links();
+    let players = ["Spotify", "Brave"].map(|name| sound.play(name));
+    let system = sound.clone();
+    let test = open_with(
+        cx,
+        |_| {},
+        |backends| Backends {
+            routing: Some(Arc::new(move || Ok(Arc::new(system.clone())))),
+            ..backends
+        },
+    );
+    let mut setup = test.recorder().setup();
+    setup.audio = vec![
+        AudioTrackSpec::new("mixer:stream", "Stream Mix"),
+        AudioTrackSpec::new("mixer:desktop", "Desktop Audio"),
+    ];
+    test.recorder().set_setup(setup);
+    let routing = test.app.services.routing.clone();
+    settle(cx, "the start", |_| {
+        test.app.services.audio.mixer().is_ok() && routing.devices().len() == 8
+    });
+    let outputs = |player| -> Vec<String> {
+        let graph = sound.graph();
+        let devices = graph.devices_of(player).into_iter();
+        devices.map(|id| graph.nodes[&id].name.clone()).collect()
+    };
+    assert_eq!(outputs(players[0]), ["test.speakers"]);
+    let known = sound.changes().len();
+    let copied = ["test.speakers", "rizzy_deck.desktop"];
+
+    for _ in 0..3 {
+        test.tab(cx, Tab::Audio);
+        settle(cx, "the copies", |_| players.map(outputs) == [copied; 2]);
+        test.tab(cx, Tab::Sources);
+        settle(cx, "the end of the copies", |_| {
+            players.map(outputs) == [["test.speakers"]; 2]
+        });
+    }
+    // Leaving the page is the same, and the mixer needs nothing of them.
+    test.tab(cx, Tab::Audio);
+    settle(cx, "the copies", |_| players.map(outputs) == [copied; 2]);
+    test.app.open_page::<MixerPage>(cx);
+    settle(cx, "the end of the copies", |_| {
+        players.map(outputs) == [["test.speakers"]; 2]
+    });
+
+    let mut changes = sound.changes().split_off(known);
+    let is_copy = |change: &String| {
+        let mut words = change.split(' ');
+        matches!(words.next(), Some("link" | "unlink"))
+            && matches!(words.next(), Some("Spotify" | "Brave"))
+            && words.next() == Some("rizzy_deck.desktop")
+    };
+    changes.retain(|change| !is_copy(change));
+    assert_eq!(changes, ["create rizzy_deck.desktop"], "one for all visits");
+
+    let window = test.window;
+    drop(test);
+    cx.update_window(window, |_, window, _| window.remove_window())
+        .unwrap();
+    assert!(sound.paused().is_empty(), "{:?}", sound.paused());
+}
+
+/// The output with the copy goes a while after the tab was left, and nobody notices.
+#[gpui_kit::test]
+fn the_copy_goes_after_the_sound_was_looked_at(cx: &mut TestAppContext) {
+    let sound = FakeSound::with_links();
+    let players = ["Spotify", "Brave"].map(|name| sound.play(name));
+    let system = sound.clone();
+    let test = open_with(
+        cx,
+        |_| {},
+        |backends| Backends {
+            routing: Some(Arc::new(move || Ok(Arc::new(system.clone())))),
+            copy_linger: Duration::from_millis(100),
+            ..backends
+        },
+    );
+    let mut setup = test.recorder().setup();
+    setup.audio = vec![AudioTrackSpec::new("mixer:desktop", "Desktop Audio")];
+    test.recorder().set_setup(setup);
+    let routing = test.app.services.routing.clone();
+    settle(cx, "the start", |_| {
+        test.app.services.audio.mixer().is_ok() && routing.devices().len() == 8
+    });
+    let outputs = |player| -> Vec<String> {
+        let graph = sound.graph();
+        let devices = graph.devices_of(player).into_iter();
+        devices.map(|id| graph.nodes[&id].name.clone()).collect()
+    };
+    let known = sound.changes().len();
+    for visit in 1..=2 {
+        test.tab(cx, Tab::Audio);
+        settle(cx, "the copies", |_| {
+            players.map(outputs) == [["test.speakers", "rizzy_deck.desktop"]; 2]
+        });
+        test.tab(cx, Tab::Sources);
+        settle(cx, "the removal", |_| {
+            let changes = sound.changes();
+            let removals = changes.iter().filter(|c| *c == "remove rizzy_deck.desktop");
+            removals.count() == visit
+        });
+        assert!(sound.paused().is_empty(), "{:?}", sound.paused());
+        assert_eq!(players.map(outputs), [["test.speakers"]; 2]);
+    }
+    let mut changes = sound.changes().split_off(known);
+    changes.retain(|change| !change.contains("link "));
+    let visit = ["create rizzy_deck.desktop", "remove rizzy_deck.desktop"];
+    assert_eq!(changes, [visit, visit].concat(), "nothing else happens");
 }
 
 #[gpui_kit::test]
@@ -1153,17 +1275,24 @@ fn recordings_are_listed_opened_and_deleted(cx: &mut TestAppContext) {
 
     test.click_label(cx, "Evening");
     test.click(cx, "open-recording");
-    test.click(cx, "reveal-recording");
-    test.act(cx, |window, cx| window.click(("file", 1usize), cx));
+    test.click(cx, "recording-menu");
+    test.click_last_label(cx, "Show in folder");
+    // The videos come first: the composed one and Ann's. The sound of the composed one has no file of its own.
+    settle(cx, "the videos and sounds", |cx| test.has(cx, "tracks"));
+    test.act(cx, |window, cx| window.click(("file", 3usize), cx));
     let opened = test.app.opened.list();
     assert!(opened[0].ends_with("evening/program.mkv"), "{opened:?}");
     assert!(opened[1].ends_with("evening/program.mkv"), "{opened:?}");
     assert!(opened[2].ends_with("evening/0.mka"), "{opened:?}");
 
-    test.click(cx, "delete-recording");
+    let delete = |cx: &mut TestAppContext| {
+        test.click(cx, "recording-menu");
+        test.click_last_label(cx, "Delete recording\u{2026}");
+    };
+    delete(cx);
     test.press(cx, &["escape"]);
     assert!(test.folder.path().join("recordings/evening").exists());
-    test.click(cx, "delete-recording");
+    delete(cx);
     test.click_label(cx, "Delete recording");
     settle(cx, "deleting", |cx| {
         titles(cx).is_some_and(|titles| titles == ["Old call"])
@@ -1173,7 +1302,12 @@ fn recordings_are_listed_opened_and_deleted(cx: &mut TestAppContext) {
     // What the other program recorded is only read.
     test.click_label(cx, "Old call");
     assert!(test.has(cx, "open-recording"));
-    assert!(!test.has(cx, "delete-recording"));
+    delete(cx);
+    test.act(cx, |window, _| {
+        let mut all = window.elements().into_iter();
+        let question = all.find(|element| element.label() == Some("Delete recording"));
+        assert!(question.is_none(), "nothing is asked");
+    });
 }
 
 #[gpui_kit::test]
@@ -1466,6 +1600,100 @@ fn the_length_of_the_replay_waits_for_the_end_of_the_typing(cx: &mut TestAppCont
     assert_eq!(test.settings().replay_seconds, was);
     test.press(cx, &["enter"]);
     assert_eq!(test.settings().replay_seconds, 90);
+}
+
+#[gpui_kit::test]
+fn the_format_of_sound_is_chosen_under_output(cx: &mut TestAppContext) {
+    let test = open(cx);
+    test.tab(cx, Tab::Output);
+    let everything = AudioSupport::default();
+    test.page
+        .update(cx, |page, cx| page.pretend_sounds(everything, cx));
+    let choose = |cx: &mut TestAppContext, id: &str, option: &str| {
+        test.click(cx, id);
+        test.click_last_label(cx, option);
+    };
+    // AAC has a bitrate and FLAC a bit depth.
+    assert_eq!(test.label(cx, "audio-codec"), "Sound in videos: AAC");
+    assert_eq!(test.label(cx, "audio-files"), "Sound files: FLAC");
+    assert_eq!(
+        test.label(cx, "audio-bitrate"),
+        "Bitrate of sound: 192 kbit/s"
+    );
+    assert!(test.has(cx, "audio-file-bits") && !test.has(cx, "audio-bits"));
+
+    choose(cx, "audio-codec", "FLAC");
+    assert_eq!(test.settings().audio_codec, AudioCodec::Flac);
+    assert!(!test.has(cx, "audio-bitrate"), "nothing has a bitrate");
+    assert_eq!(test.label(cx, "audio-bits"), "Bit depth in videos: 24 bit");
+    choose(cx, "audio-bits", "16 bit");
+    choose(cx, "audio-file-bits", "24 bit");
+    choose(cx, "audio-rate", "44.1 kHz");
+    let settings = test.settings();
+    assert_eq!(settings.audio_bits, BitDepth::Bits16);
+    assert_eq!(settings.audio_file_bits, BitDepth::Bits24);
+    assert_eq!(settings.audio_rate, SampleRate::Hz44100);
+
+    choose(cx, "audio-files", "MP3");
+    assert_eq!(test.settings().audio_files, AudioFileFormat::Mp3);
+    assert!(!test.has(cx, "audio-file-bits"));
+    choose(cx, "audio-bitrate", "128 kbit/s");
+    assert_eq!(test.settings().audio_bitrate, 128);
+    choose(cx, "audio-files", "Opus");
+    assert_eq!(test.settings().audio_files, AudioFileFormat::Opus);
+    assert!(test.has(cx, "audio-rate"), "FLAC in videos still has it");
+    choose(cx, "audio-codec", "Opus");
+    assert!(!test.has(cx, "audio-rate"), "Opus has only one");
+    assert!(test.has(cx, "audio-bitrate") && !test.has(cx, "audio-bits"));
+    // What does not apply now is not forgotten.
+    assert_eq!(test.settings().audio_rate, SampleRate::Hz44100);
+}
+
+#[gpui_kit::test]
+fn sound_that_ffmpeg_cannot_make_is_not_offered(cx: &mut TestAppContext) {
+    let test = open(cx);
+    let mut settings = test.settings();
+    settings.audio_codec = AudioCodec::Opus;
+    test.app.services.settings.set(&settings).unwrap();
+    test.tab(cx, Tab::Output);
+    let few = AudioSupport::with_encoders(|name| !name.starts_with("lib"));
+    test.page
+        .update(cx, |page, cx| page.pretend_sounds(few, cx));
+    // What is set stays set, and the page says what is recorded.
+    assert_eq!(
+        test.label(cx, "audio-codec-replaced"),
+        "This ffmpeg cannot make Opus, because it was built without libopus. AAC is used instead."
+    );
+    assert!(!test.has(cx, "audio-files-replaced"));
+    test.click(cx, "audio-files");
+    test.click_last_label(cx, "MP3 (ffmpeg has no libmp3lame)");
+    assert_eq!(test.settings().audio_files, AudioFileFormat::Flac);
+    test.press(cx, &["escape"]);
+    test.click(cx, "audio-files");
+    test.click_last_label(cx, "M4A (AAC)");
+    assert_eq!(test.settings().audio_files, AudioFileFormat::M4a);
+    test.click(cx, "audio-codec");
+    test.click_last_label(cx, "AAC");
+    assert!(!test.has(cx, "audio-codec-replaced"));
+}
+
+#[gpui_kit::test]
+fn while_recording_the_page_says_when_a_change_counts(cx: &mut TestAppContext) {
+    let test = open(cx);
+    test.tab(cx, Tab::Output);
+    assert!(!test.has(cx, "counts-later"));
+    let mut state = RecorderState {
+        phase: Phase::Recording,
+        ..RecorderState::default()
+    };
+    let shown = state.clone();
+    test.page.update(cx, |page, cx| page.pretend(shown, cx));
+    let text = "A change here counts from the next recording on.";
+    assert_eq!(test.label(cx, "counts-later"), text);
+    state.replay.active = true;
+    test.page.update(cx, |page, cx| page.pretend(state, cx));
+    let both = format!("{text} Instant replay begins anew with it at once.");
+    assert_eq!(test.label(cx, "counts-later"), both);
 }
 
 #[gpui_kit::test]
@@ -2520,6 +2748,7 @@ fn a_split_recording_is_one_entry_with_all_its_files(_: &mut TestAppContext) {
         words.iter().any(|word| word.contains("Split, 2 files")),
         "{words:?}"
     );
+    settle(cx, "the videos and sounds", |cx| test.has(cx, "tracks"));
     test.act(cx, |window, cx| window.click(("file", 1usize), cx));
     test.click(cx, "open-recording");
     let opened = test.app.opened.list();

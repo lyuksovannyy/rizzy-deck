@@ -170,14 +170,6 @@ pub const fn source_kind(source: &SourceSpec) -> &'static str {
     }
 }
 
-/// What the desktop asks for, and the button for it.
-pub const fn pick(source: &SourceSpec) -> (&'static str, &'static str) {
-    match source {
-        SourceSpec::Window { .. } => ("window", "Choose a window\u{2026}"),
-        _ => ("screen", "Choose a screen\u{2026}"),
-    }
-}
-
 /// The name of an item: its own, or what it shows.
 pub fn item_name(item: &SceneItem) -> String {
     if !item.name.trim().is_empty() {

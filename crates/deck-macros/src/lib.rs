@@ -80,4 +80,4 @@ pub use model::{
 };
 pub use process::{Exit, RunningProgram};
 pub use recorder::{MacroRecorder, RawInput, RecordMoves, RecorderOptions};
-pub use validate::{Issue, IssueKind, Severity, validate};
+pub use validate::{Issue, IssueKind, OwnKeys, Severity, ShortcutUse, ShortcutsOn, validate};

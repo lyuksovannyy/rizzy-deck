@@ -7,7 +7,7 @@ use super::macros::ThisComputer;
 use super::radial::RadialSystem;
 use super::{
     CameraBackend, CaptureBackend, Copier, Factory, GlobalKeys, InputSettings, MacroSystem,
-    PluginKit, ServiceError, ServiceId, Services,
+    PlaybackSystem, PluginKit, ServiceError, ServiceId, Services,
 };
 use crate::shell::APP_ID;
 use deck_capture::CaptureError;
@@ -17,9 +17,10 @@ use deck_ext::BuiltIn;
 use deck_hotkeys::{BackendKind, DesktopEntry, HotkeyConfig, HotkeyManager};
 use deck_input::{InputSimulator, SimulatorOptions, TextOptions, WindowWatcher};
 use deck_recorder::{Ffmpeg, RecorderError, RecorderSettings};
-use deck_routing::RoutingBackend;
+use deck_routing::{RouterOptions, RoutingBackend};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 /// How the desktop knows the application where it wants a name in reverse domain notation.
 const DESKTOP_ID: &str = "app.rizzydeck.RizzyDeck";
@@ -29,6 +30,8 @@ const DESKTOP_ID: &str = "app.rizzydeck.RizzyDeck";
 pub struct Backends {
     /// Virtual audio devices.
     pub routing: Option<Factory<Arc<dyn RoutingBackend>>>,
+    /// How long an output with a copy of a sound stays after its last use.
+    pub copy_linger: Duration,
     /// The sound library and its player.
     pub soundboard: bool,
     /// The audio devices of the mixer.
@@ -41,6 +44,8 @@ pub struct Backends {
     pub plugin: Option<PluginKit>,
     /// The recorder.
     pub recorder: bool,
+    /// What plays recordings.
+    pub playback: Option<PlaybackSystem>,
     /// The virtual camera, which stays off until it is turned on.
     pub camera: Option<Arc<dyn CameraBackend>>,
     /// Simulated keys and mouse.
@@ -68,12 +73,14 @@ impl Backends {
     pub fn none() -> Self {
         Self {
             routing: None,
+            copy_linger: RouterOptions::default().linger,
             soundboard: false,
             audio: None,
             capture: None,
             discord: None,
             plugin: None,
             recorder: false,
+            playback: None,
             camera: None,
             input: None,
             windows: None,
@@ -91,6 +98,7 @@ impl Backends {
     pub fn system(services: &Services) -> Self {
         let paths = services.paths.clone();
         let settings = services.settings.clone();
+        let own = services.own_input.clone();
         let input = move || {
             let input: InputSettings = settings.get();
             let options = SimulatorOptions {
@@ -102,7 +110,7 @@ impl Backends {
                 },
                 ..SimulatorOptions::default()
             };
-            deck_input::open_simulator(options)
+            deck_input::open_simulator(options, own.clone())
                 .map_err(|error| input_error(ServiceId::Input, &error))
         };
         let windows =
@@ -118,9 +126,12 @@ impl Backends {
                 .map_err(|error| ServiceError::unavailable(ServiceId::Discord, error))
         };
         let state_dir = services.paths.state_dir.clone();
+        let own = services.own_input.clone();
         let shortcuts = move || {
             let is_separate = std::env::var_os(HOME_ENV).is_some();
             let config = hotkeys(is_separate, deck_hotkeys::only_the_desktop())?;
+            // The same as that of the simulator, or macros would run themselves.
+            let config = config.with_own_input(own.clone());
             let keys: Arc<dyn GlobalKeys> =
                 Arc::new(HotkeyManager::new(config.with_state_dir(&state_dir)));
             Ok(keys)
@@ -135,6 +146,7 @@ impl Backends {
         };
         let (ai_paths, ai_settings) = (services.paths.clone(), services.settings.clone());
         Self {
+            copy_linger: RouterOptions::default().linger,
             routing: Some(Arc::new(routing)),
             soundboard: true,
             audio: Some(Arc::new(|| Ok(Box::new(deck_audio::SystemBackend::new())))),
@@ -142,6 +154,7 @@ impl Backends {
             discord: Some(Arc::new(discord)),
             plugin: PluginKit::for_system(),
             recorder: true,
+            playback: Some(PlaybackSystem::system(services)),
             camera: Some(Arc::new(SystemCamera)),
             input: Some(Arc::new(input)),
             windows: Some(Arc::new(windows)),
@@ -199,9 +212,9 @@ fn hotkeys(is_separate: bool, only_the_desktop: bool) -> Result<HotkeyConfig, Se
             BackendKind::MacEventTap,
         ]));
     }
-    Ok(match std::env::current_exe() {
+    Ok(match deck_core::executables::own() {
         Ok(path) => config.with_desktop_entry(DesktopEntry {
-            exec: path.display().to_string(),
+            program: path,
             icon: APP_ID.to_owned(),
             // The user starts the application by its own entry, if one is installed.
             hidden: true,
@@ -227,6 +240,13 @@ mod tests {
             panic!("it was found");
         };
         assert!(hint.contains("/nowhere/ffmpeg"), "{hint}");
+    }
+
+    #[test]
+    fn the_desktop_is_told_where_this_program_is() {
+        let entry = hotkeys(false, false).unwrap().desktop_entry.unwrap();
+        assert_eq!(entry.program, deck_core::executables::own().unwrap());
+        assert!(entry.hidden);
     }
 
     #[test]

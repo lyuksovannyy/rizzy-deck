@@ -41,7 +41,7 @@ fn main() -> std::result::Result<(), Box<dyn Error>> {
     };
     let options = RouterOptions {
         namespace: NAMESPACE.into(),
-        state_file: None,
+        ..RouterOptions::default()
     };
     let router = Router::start(backend.clone(), config, options)?;
     if let Some(error) = router.reconcile().into_iter().next() {

@@ -46,6 +46,16 @@ impl Matcher {
         self.held.insert(trigger);
     }
 
+    /// Notes that a trigger was already down and pressed this binding, so that its release releases it.
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    pub fn take_over(&mut self, trigger: Trigger, token: u64) {
+        self.held.insert(trigger);
+        let active = self.active.entry(trigger).or_default();
+        if !active.contains(&token) {
+            active.push(token);
+        }
+    }
+
     /// Notes a key or button that changed. `None` if it did not: a repeat, or a second device
     /// that reports the same press. `modifiers` are what the system says is held, if it does.
     pub fn input(
@@ -233,6 +243,14 @@ mod tests {
         assert_eq!(feed(&mut m, "+F9 -F9 +F9"), "+1");
         assert_eq!(m.reset(), [(1, false)]);
         assert_eq!(feed(&mut m, "-F9"), "");
+    }
+
+    #[test]
+    fn what_another_backend_pressed_is_released_here() {
+        let mut m = matcher(&["F13"]);
+        m.take_over(Key::F13.into(), 1);
+        m.take_over(Key::F13.into(), 1);
+        assert_eq!(feed(&mut m, "+F13 -F13 +F13"), "-1 +1");
     }
 
     #[test]

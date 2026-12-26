@@ -1,18 +1,22 @@
 //! Keys that the windows use themselves: they give way to the shortcuts of the user, and a key that
 //! nothing uses changes nothing on the screen. No key reaches the system.
 
+#[path = "support/playing.rs"]
+mod playing;
+
 use deck_core::command::Command;
 use deck_core::keys::{Key, Modifiers};
 use deck_core::shortcut::Shortcut;
 use deck_hotkeys::{BindingState, HotkeyStatus};
 use deck_macros::{Action, Macro, MacroId};
+use deck_recorder::takes::fake::FakeFile;
 use gpui_kit::base::Root;
-use gpui_kit::test::{ElementSnapshot, TestWindowExt as _};
+use gpui_kit::test::{ElementSnapshot, TestQueryExt as _, TestWindowExt as _};
 use gpui_kit::{
     AnyWindowHandle, App, AppContext as _, Bounds, Context, ElementId, Entity, Focusable as _,
     InteractiveElement as _, IntoElement, KeyDownEvent, Keystroke, MouseButton, MouseMoveEvent,
-    PlatformInput, Render, ScaledPixels, SharedString, Styled as _, TestAppContext, Window, div,
-    point, px, size,
+    Pixels, PlatformInput, Point, Render, ScaledPixels, SharedString, Styled as _, TestAppContext,
+    Window, div, point, px, size,
 };
 use rizzy_deck::clipboard::HistoryView;
 use rizzy_deck::emoji::EmojiPicker;
@@ -20,13 +24,15 @@ use rizzy_deck::pages::Page;
 use rizzy_deck::pages::ai::AiPage;
 use rizzy_deck::pages::emoji::{EmojiPage, open_settings};
 use rizzy_deck::pages::macros::MacrosPage;
+use rizzy_deck::pages::mixer::MixerPage;
 use rizzy_deck::pages::radial::RadialPage;
-use rizzy_deck::pages::recorder::RecorderPage;
+use rizzy_deck::pages::recorder::player::RecordingPlayer;
+use rizzy_deck::pages::recorder::{RecorderPage, Tab as RecorderTab, View};
 use rizzy_deck::pages::shortcuts::ShortcutsPage;
 use rizzy_deck::pages::soundboard::SoundboardPage;
 use rizzy_deck::palette::PaletteView;
 use rizzy_deck::services::headless::{Headless, settle};
-use rizzy_deck::services::{OnConflict, Request, ShortcutOwner};
+use rizzy_deck::services::{OnConflict, PlaybackSettings, Request, ShortcutOwner};
 use rizzy_deck::theme::ActiveTokens as _;
 use rizzy_deck::{builtin_keys, keys, mod_key};
 use std::sync::Arc;
@@ -89,6 +95,57 @@ impl<'a> Stage<'a> {
         });
         stage.act(|_, _| {});
         (stage, page)
+    }
+
+    /// The list of recordings with one of two videos and a mark, whose player is ready and was clicked.
+    fn recording(cx: &'a mut TestAppContext) -> (Self, Entity<RecordingPlayer>) {
+        let made = playing::Made {
+            videos: &[("Left", (1920, 1080)), ("Right", (1280, 720))],
+            sounds: &["Music"],
+            marks: &[4],
+            ..Default::default()
+        };
+        let (mut stage, page) = Self::with::<RecorderPage>(cx, |app| {
+            app.media.set_others(FakeFile::video(1920, 1080));
+            let settings: deck_recorder::RecorderSettings = app.services.settings.get();
+            playing::write(&settings.output_folder().join("one"), 1_000_000, &made);
+        });
+        let window = stage.window;
+        (stage.cx).simulate_window_resize(window, size(px(1080.0), px(900.0)));
+        page.update(stage.cx, |page, cx| page.show(View::Recordings, cx));
+        settle(stage.cx, "the first pictures", |cx| {
+            in_window(cx, window, |_, _| {});
+            let player = page.read_with(cx, |page, _| page.recording_player().cloned());
+            player.is_some_and(|player| player.read_with(cx, |player, _| player.has_pictures()))
+        });
+        let player = page.read_with(stage.cx, |page, _| page.recording_player().cloned());
+        // Two clicks on the button leave it as it was, and give the player the keyboard.
+        stage.click("mute");
+        stage.click("mute");
+        (stage, player.unwrap())
+    }
+
+    /// The mixer without devices, so that no meter moves, and the strip of the soundboard. A
+    /// button of it was clicked twice.
+    fn mixer(cx: &'a mut TestAppContext) -> (Self, ElementId) {
+        let (mut stage, page) = Self::new::<MixerPage>(cx);
+        let audio = stage.app.services.audio.clone();
+        settle(stage.cx, "the strips", |cx| {
+            page.read_with(cx, |page, cx| page.channels().read(cx).strips().len() >= 2)
+                && audio.soundboard_channel().is_some()
+        });
+        let strip = ElementId::from(("strip", audio.soundboard_channel().unwrap().0));
+        for _ in 0..2 {
+            stage.act(|window, cx| window.within(strip.clone()).click("monitor-mute", cx));
+        }
+        (stage, strip)
+    }
+
+    /// Whether the soundboard goes to calls.
+    fn sends_sounds(&self) -> bool {
+        let audio = &self.app.services.audio;
+        let id = audio.soundboard_channel().unwrap();
+        audio.config().unwrap().channel(id).unwrap().to_microphone
     }
 
     /// The AI page with one conversation, whose list was clicked.
@@ -245,6 +302,11 @@ fn elements(stage: &mut Stage) -> Vec<ElementSnapshot> {
         "clipboard-primary",
         "emoji-about",
         "emoji-add",
+        "recordings",
+        "recording-player",
+        "transport",
+        "tracks",
+        "arrange-bar",
     ];
     stage.act(|window, _| ids.iter().flat_map(|id| window.find_all(*id)).collect())
 }
@@ -284,6 +346,12 @@ fn move_away(stage: &mut Stage) {
     });
 }
 
+/// Moves away for so long that the next tooltip waits again and does not show at once.
+fn end_tooltips(stage: &mut Stage) {
+    move_away(stage);
+    wait(stage, Duration::from_millis(1100));
+}
+
 fn wait(stage: &mut Stage, time: Duration) {
     stage.cx.executor().advance_clock(time);
     stage.cx.run_until_parked();
@@ -293,7 +361,20 @@ fn wait(stage: &mut Stage, time: Duration) {
 /// Rests the pointer on something until its tooltip shows, and presses keys that nothing uses.
 fn a_tooltip_stays(stage: &mut Stage, id: impl Into<ElementId>) {
     let id = id.into();
-    stage.act(|window, cx| window.hover(id.clone(), cx));
+    let at = stage.act(|window, _| window.find(id.clone()).bounds().center());
+    a_tooltip_stays_at(stage, at, id);
+}
+
+fn a_tooltip_stays_at(stage: &mut Stage, position: Point<Pixels>, id: ElementId) {
+    end_tooltips(stage);
+    stage.act(|window, cx| {
+        let to = PlatformInput::MouseMove(MouseMoveEvent {
+            position,
+            pressed_button: None,
+            modifiers: Default::default(),
+        });
+        window.dispatch_event(to, cx);
+    });
     let without = painted(stage).len();
     wait(stage, Duration::from_millis(700));
     // The Kit's come with an animation.
@@ -417,6 +498,237 @@ fn unused_keys_change_nothing_on_the_ai_page(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn unused_keys_change_nothing_on_the_mixer(cx: &mut TestAppContext) {
+    let (mut stage, _strip) = Stage::mixer(cx);
+    let before = stage.app.services.audio.config().unwrap();
+    unused_keys_change_nothing(&mut stage);
+    assert_eq!(stage.app.services.audio.config().unwrap(), before);
+}
+
+#[gpui_kit::test]
+fn unused_keys_leave_a_tooltip_on_the_mixer(cx: &mut TestAppContext) {
+    let (mut stage, strip) = Stage::mixer(cx);
+    for id in ["to-microphone", "stream-mute", "effects"] {
+        let at = stage.act(|window, _| {
+            let button = window.within(strip.clone()).find(id);
+            button.bounds().center()
+        });
+        a_tooltip_stays_at(&mut stage, at, id.into());
+    }
+}
+
+/// Across the buttons of a strip, its own and the Kit's: a tooltip each, at once, and never two.
+#[gpui_kit::test]
+fn the_tooltips_of_a_strip_follow_the_pointer(cx: &mut TestAppContext) {
+    let (mut stage, strip) = Stage::mixer(cx);
+    let buttons = ["to-microphone", "stream-mute", "monitor-mute", "effects"];
+    let hover = |stage: &mut Stage, id: &'static str| {
+        stage.act(|window, cx| {
+            let position = window.within(strip.clone()).find(id).bounds().center();
+            let to = PlatformInput::MouseMove(MouseMoveEvent {
+                position,
+                ..Default::default()
+            });
+            window.dispatch_event(to, cx);
+        });
+        painted(stage).len()
+    };
+    // Nothing shows while the pointer passes for the first time.
+    let without = buttons.map(|id| hover(&mut stage, id));
+    move_away(&mut stage);
+    hover(&mut stage, buttons[0]);
+    wait(&mut stage, Duration::from_millis(300));
+    let tooltip = painted(&mut stage).len() - without[0];
+    assert!(tooltip > 0);
+    for _ in 0..3 {
+        for (id, without) in buttons.iter().zip(without) {
+            assert_eq!(hover(&mut stage, id), without + tooltip, "{id}");
+        }
+    }
+}
+
+#[gpui_kit::test]
+fn unused_keys_change_nothing_under_output(cx: &mut TestAppContext) {
+    let (mut stage, page) = Stage::new::<RecorderPage>(cx);
+    page.update(stage.cx, |page, cx| {
+        page.open_tab(RecorderTab::Output, cx);
+        page.pretend_sounds(Default::default(), cx);
+    });
+    assert!(stage.shows("audio-codec") && stage.shows("audio-files"));
+    let before: deck_recorder::RecorderSettings = stage.app.services.settings.get();
+    unused_keys_change_nothing(&mut stage);
+    let after: deck_recorder::RecorderSettings = stage.app.services.settings.get();
+    assert_eq!(after, before);
+}
+
+#[gpui_kit::test]
+fn unused_keys_change_nothing_on_the_player(cx: &mut TestAppContext) {
+    let (mut stage, player) = Stage::recording(cx);
+    let now = |stage: &Stage| {
+        player.read_with(stage.cx, |player, _| {
+            (
+                player.view().clone(),
+                player.position(),
+                player.is_playing(),
+            )
+        })
+    };
+    let before = now(&stage);
+    unused_keys_change_nothing(&mut stage);
+    // Known keys with other modifiers are unused ones, too.
+    for key in [
+        "ctrl-m",
+        "alt-f",
+        "ctrl-1",
+        "alt-left",
+        "ctrl-space",
+        "shift-home",
+        "up",
+    ] {
+        stage.press(key);
+        assert_eq!(now(&stage), before, "{key}");
+        assert!(!stage.shows("full-screen"), "{key}");
+    }
+}
+
+#[gpui_kit::test]
+fn unused_keys_change_nothing_while_videos_are_arranged(cx: &mut TestAppContext) {
+    let (mut stage, player) = Stage::recording(cx);
+    stage.act(|_, cx| {
+        player.update(cx, |player, cx| {
+            player.pick_layout(deck_recorder::takes::LayoutMode::Custom, cx)
+        });
+    });
+    // A click on what is no button gives the player the keyboard.
+    stage.click("arrange-hint");
+    let before = player.read_with(stage.cx, |player, _| player.placed());
+    unused_keys_change_nothing(&mut stage);
+    let after = player.read_with(stage.cx, |player, _| player.placed());
+    assert_eq!(after, before);
+}
+
+#[gpui_kit::test]
+fn unused_keys_leave_a_tooltip_on_the_player(cx: &mut TestAppContext) {
+    let (mut stage, player) = Stage::recording(cx);
+    a_tooltip_stays(&mut stage, ("mark", 0_usize));
+    a_tooltip_stays(&mut stage, "play");
+    stage.act(|_, cx| {
+        player.update(cx, |player, cx| {
+            player.pick_layout(deck_recorder::takes::LayoutMode::Custom, cx)
+        });
+    });
+    a_tooltip_stays(&mut stage, "arrange-hint");
+}
+
+/// The letters, numbers and arrows of the player can belong to no shortcut, or nobody could type them.
+#[gpui_kit::test]
+fn the_keys_of_the_player_give_way(cx: &mut TestAppContext) {
+    let (mut stage, player) = Stage::recording(cx);
+    let has_menu = |stage: &mut Stage| {
+        stage.act(|window, _| {
+            let mut all = window.elements().into_iter();
+            all.any(|element| element.label() == Some("Open file"))
+        })
+    };
+    // With one video on the stage the player opens its menu.
+    stage.press("2");
+    let owner = stage.bind("Shift+F10");
+    stage.press("shift-f10");
+    assert!(!has_menu(&mut stage), "the shortcut has the keys");
+    stage.press("menu");
+    assert!(has_menu(&mut stage), "this is another key");
+    stage.press("escape");
+    // A row of the list, whose menu the Kit opens.
+    stage.act(|window, cx| window.click("header", cx));
+    stage.press("shift-f10");
+    assert!(!has_menu(&mut stage));
+    stage.free(&owner, "Shift+F10");
+    stage.press("shift-f10");
+    let lists = stage.act(|window, _| {
+        let mut all = window.elements().into_iter();
+        all.any(|element| element.label() == Some("Show in folder"))
+    });
+    assert!(lists, "it opens again");
+    stage.press("escape");
+
+    // Even if the desktop says that it gave one to a shortcut, it stays.
+    let hint = |stage: &mut Stage| stage.cx.update(|cx| builtin_keys::MUTE_PLAYER.hint(cx));
+    assert_eq!(hint(&mut stage).as_deref(), Some("M"));
+    let owner = stage.app.services.shortcuts.owner("letters");
+    for key in builtin_keys::ALL {
+        let places = [
+            builtin_keys::Where::Recordings,
+            builtin_keys::Where::Player,
+            builtin_keys::Where::Arranging,
+        ];
+        if places.contains(&key.place) {
+            let taken = owner.register("one", key.shortcut().unwrap(), "Something else");
+            assert!(taken.is_err(), "{}", key.keys);
+        }
+    }
+    let _owner = stage.bind("F9");
+    let m = keys::parse("M").unwrap();
+    stage.report(move |status| {
+        for binding in &mut status.bindings {
+            binding.effective = Some(m);
+        }
+    });
+    stage.wait_for_keys(keys::parse("F9").unwrap(), false);
+    stage.act(|window, cx| player.read(cx).focus_handle().focus(window, cx));
+    stage.press("m");
+    player.update(stage.cx, |player, _| player.save());
+    let settings: PlaybackSettings = stage.app.services.settings.get();
+    assert!(settings.is_muted);
+}
+
+#[gpui_kit::test]
+fn the_keys_of_a_strip_give_way(cx: &mut TestAppContext) {
+    let (mut stage, _strip) = Stage::mixer(cx);
+    let hint =
+        |stage: &mut Stage, key: &builtin_keys::BuiltinKey| stage.cx.update(|cx| key.hint(cx));
+    let microphone = &builtin_keys::TOGGLE_MICROPHONE;
+    assert_eq!(hint(&mut stage, microphone).as_deref(), Some("V"));
+    assert!(stage.sends_sounds());
+    for other in ["shift-v", "alt-v", "ctrl-v"] {
+        stage.press(other);
+        assert!(stage.sends_sounds(), "{other} is another key");
+    }
+    stage.press("v");
+    assert!(!stage.sends_sounds());
+
+    // No shortcut has a letter alone, or nobody could type it. So it is never taken away, not even
+    // when the desktop says that it gave the letter to a shortcut.
+    let v = keys::parse("V").unwrap();
+    let owner = stage.app.services.shortcuts.owner("letters");
+    assert!(owner.register("v", v, "Something else").is_err());
+    let owner = stage.bind("Alt+Left");
+    let move_left = &builtin_keys::MOVE_CHANNEL_LEFT;
+    assert_eq!(hint(&mut stage, move_left), None);
+    assert!(hint(&mut stage, microphone).is_some());
+    let names = |stage: &Stage| -> Vec<String> {
+        let channels = stage.app.services.audio.config().unwrap().channels;
+        channels.into_iter().map(|channel| channel.name).collect()
+    };
+    let before = names(&stage);
+    stage.press("alt-left");
+    assert_eq!(names(&stage), before, "the shortcut has the keys");
+    stage.free(&owner, "Alt+Left");
+    assert!(hint(&mut stage, move_left).is_some());
+    stage.press("alt-left");
+    assert_ne!(names(&stage), before);
+
+    let _owner = stage.bind("F9");
+    stage.report(move |status| {
+        for binding in &mut status.bindings {
+            binding.effective = Some(v);
+        }
+    });
+    stage.wait_for_keys(keys::parse("F9").unwrap(), false);
+    stage.press("v");
+    assert!(stage.sends_sounds());
+}
+
+#[gpui_kit::test]
 fn unused_keys_leave_a_tooltip_on_the_ai_page(cx: &mut TestAppContext) {
     let title = "Which apples are the best for a pie, and which for a cider";
     let (mut stage, _page, row) = Stage::ai_with(cx, title);
@@ -424,6 +736,7 @@ fn unused_keys_leave_a_tooltip_on_the_ai_page(cx: &mut TestAppContext) {
     a_tooltip_stays(&mut stage, "ai-providers-button");
 
     // A key with a use takes it away, as the Kit does with the others.
+    end_tooltips(&mut stage);
     stage.act(|window, cx| window.hover(row, cx));
     let without = painted(&mut stage);
     wait(&mut stage, Duration::from_millis(700));
@@ -863,8 +1176,7 @@ fn a_category_names_tab_only_without_a_query(cx: &mut TestAppContext) {
         stage.act(|window, cx| {
             picker.update(cx, |picker, cx| picker.set_query(query, window, cx));
         });
-        move_away(&mut stage);
-        wait(&mut stage, Duration::from_millis(400));
+        end_tooltips(&mut stage);
         assert!(!stage.shows("tooltip-keys"));
         rest(&mut stage);
         stage.act(|window, cx| window.hover("emoji-category-people", cx));

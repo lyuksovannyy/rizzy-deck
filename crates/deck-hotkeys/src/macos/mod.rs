@@ -6,6 +6,14 @@
 //! - [`tap`]: a `CGEventTap` for mouse buttons, lone modifiers, media keys, recordings and raw
 //!   events. It needs the Input Monitoring permission, or Accessibility to keep keys from other
 //!   programs during an exclusive recording.
+//!
+//! The deck's own keys have a mark ([`deck_core::injected`]) that the tap can read, but Carbon does
+//! not show it and keeps the key from the focused program. Events are posted without a sign of when
+//! they are done, so a shortcut cannot be given back just for the press. Therefore the first time the
+//! deck presses the key of a shortcut, that shortcut moves from Carbon to the tap and stays there: the
+//! tap keeps the user's keys from other programs and lets those with the mark through. That takes
+//! Accessibility, which pressing keys needs anyway. Without it the shortcut stays with Carbon, and the
+//! activation that follows our own key is dropped.
 
 mod ffi;
 mod hotkey;

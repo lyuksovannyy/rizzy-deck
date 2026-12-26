@@ -4,6 +4,7 @@ use crate::device::{AggregateSpec, Capabilities, DeviceSpec, VirtualDevice};
 use crate::error::{Result, RoutingError};
 use crate::graph::{Direction, Graph, GraphChange, NodeId, PortId};
 use std::sync::Arc;
+use std::time::Instant;
 
 /// Something happened to the audio graph.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -55,7 +56,8 @@ pub trait RoutingBackend: Send + Sync {
     fn subscribe(&self) -> flume::Receiver<GraphEvent>;
 
     /// Creates a virtual device and waits for it to appear. Returns the existing one if this
-    /// process has already created it.
+    /// process has already created it. A microphone is silent while it is muted, whatever was said to
+    /// [`set_sounds_through_mute`](Self::set_sounds_through_mute) before.
     fn create_device(&self, spec: &DeviceSpec) -> Result<VirtualDevice>;
 
     /// Combines devices into one.
@@ -69,6 +71,21 @@ pub trait RoutingBackend: Send + Sync {
 
     /// Removes a device this process created. Succeeds if it is already gone.
     fn remove_device(&self, device: &VirtualDevice) -> Result<()>;
+
+    /// Removes several devices this process created, in this order, and returns what became of each.
+    /// Where something has to be waited for, that is once for all of them.
+    fn remove_devices(&self, devices: &[VirtualDevice]) -> Vec<Result<()>> {
+        let results = devices.iter().map(|device| self.remove_device(device));
+        results.collect()
+    }
+
+    /// No call waits for the audio system beyond this time from now on, also one that is waiting
+    /// already: what is not confirmed by then is an error, although it may still come true. `None`
+    /// lets calls take their time again. For the end of the program; systems whose calls are short
+    /// anyway ignore it.
+    fn set_deadline(&self, at: Option<Instant>) {
+        let _ = at;
+    }
 
     /// Removes the devices a crashed run left behind and returns their names.
     fn reclaim_stale(&self) -> Result<Vec<String>>;
@@ -111,6 +128,17 @@ pub trait RoutingBackend: Send + Sync {
 
     /// Mutes or unmutes a device or stream.
     fn set_mute(&self, node: NodeId, muted: bool) -> Result<()>;
+
+    /// Lets sound through a virtual microphone of this process although it is muted, with a level that
+    /// is 1.0 for 100 percent. It stays marked as muted, for the desktop and for applications. `None`
+    /// makes the mark count again. Without a mute, either way sounds the same at that level.
+    fn set_sounds_through_mute(&self, device: NodeId, level: Option<f32>) -> Result<()> {
+        let _ = (device, level);
+        Err(RoutingError::unsupported(
+            "sounds while the microphone is muted",
+            "mute your microphone in Rizzy Deck instead of the virtual one",
+        ))
+    }
 
     /// Sets the default device by [`Node::name`](crate::Node::name). `None` lets the system pick,
     /// if [`Graph::configured_defaults`] can be `None` on this system.

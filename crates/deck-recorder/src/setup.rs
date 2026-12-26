@@ -458,7 +458,7 @@ mod tests {
         )
         .unwrap();
         let setup = RecordingSetup::load(&path).unwrap();
-        assert_eq!(setup.audio[0].name, "Soundboard (Stream)");
+        assert_eq!(setup.audio[0].name, "Soundboard (Microphone)");
         let horns = IsoSource::audio("Horns", "mixer:channel:2", SourceKind::Soundboard);
         assert_eq!(setup.sources, [horns]);
         setup.save(&path).unwrap();

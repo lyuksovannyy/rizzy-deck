@@ -7,7 +7,7 @@ use crate::services::{Backends, Request, Services};
 use crate::system::{autostart, console, signals};
 use crate::{
     bridge, builtin_keys, clipboard, commands, emoji, logging, pages, palette, shell, startup,
-    theme, unused_keys,
+    theme, ui, unused_keys,
 };
 use deck_core::flume;
 use deck_core::paths::{HOME_ENV, Paths};
@@ -236,6 +236,7 @@ pub fn install(services: Services, requests: flume::Receiver<Request>, cx: &mut 
     commands::register(&services);
     services.install(cx);
     unused_keys::install(cx);
+    ui::tooltip::install(cx);
     builtin_keys::install(cx);
     theme::install(cx);
     palette::install(cx);

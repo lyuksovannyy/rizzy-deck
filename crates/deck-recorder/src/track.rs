@@ -356,7 +356,9 @@ impl Closing {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::encoder::{AudioCodec, EncoderCatalog, EncoderPreference, VideoCodec};
+    use crate::encoder::{
+        AudioCodec, BitDepth, EncoderCatalog, EncoderPreference, SampleRate, VideoCodec,
+    };
     use crate::timeline::SAMPLE_RATE;
     use std::process::Command;
     use std::time::Instant;
@@ -432,15 +434,19 @@ mod tests {
                 share: 1,
             });
             let (target, codec_args) = match has_video {
-                true => (Target::Matroska(path.clone()), AudioCodec::Aac.args(192)),
+                true => (
+                    Target::Matroska(path.clone()),
+                    AudioCodec::Aac.args(192, BitDepth::Bits16),
+                ),
                 false => (
                     Target::AudioFile(path.clone(), AudioFileFormat::Flac),
-                    AudioFileFormat::Flac.codec_args(0),
+                    AudioFileFormat::Flac.codec_args(0, BitDepth::Bits16),
                 ),
             };
             let audio = AudioPart {
                 titles: vec!["Beep".into()],
                 codec_args,
+                rate: SampleRate::default(),
             };
             let before = Before::default();
             let events = Events::new();

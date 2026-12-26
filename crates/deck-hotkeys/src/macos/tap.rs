@@ -4,6 +4,10 @@
 //! with a run loop. Where the permission is missing, it looks again every few seconds, so a
 //! shortcut starts to work soon after the user has granted it. macOS may ask for a restart of the
 //! app all the same.
+//!
+//! A shortcut that comes from Carbon ([`Binding::takes_keys`]) is kept from the focused program here as
+//! well, which takes a tap that may swallow. Events with the deck's own mark are never looked at, so
+//! they pass.
 
 use super::ffi;
 use crate::hub::{Backend, Hub, Observe};
@@ -175,7 +179,8 @@ impl Drop for EventTap {
     }
 }
 
-fn is_trusted() -> bool {
+/// Whether the tap may swallow keys, and the deck press some.
+pub(super) fn is_trusted() -> bool {
     // SAFETY: takes nothing and only answers.
     unsafe { ffi::AXIsProcessTrusted() != 0 }
 }
@@ -386,6 +391,33 @@ impl State {
         self.matcher.set_bindings(list);
         self.bindings = bindings;
         self.update();
+        self.take_over();
+    }
+
+    /// Goes on with what the user already held when the binding came here. Only now that the tap is
+    /// open, so that a release is either seen by it or shows here.
+    fn take_over(&mut self) {
+        let bindings = self.bindings.iter().filter(|it| it.is_handed_over);
+        let handed_over: Vec<(u64, Key)> = bindings
+            .filter_map(|it| Some((it.token, it.shortcut.key()?)))
+            .collect();
+        if !self.can_swallow() {
+            // Reported as failed, which releases it.
+            return;
+        }
+        for (token, key) in handed_over {
+            if key.to_macos().is_some_and(is_down) {
+                self.matcher.take_over(key.into(), token);
+                // Its repeats and release go nowhere either.
+                self.swallowed.insert(key.into());
+            } else {
+                self.hub.input(KIND, token, false, Instant::now());
+            }
+        }
+    }
+
+    fn can_swallow(&self) -> bool {
+        self.tap.as_ref().is_some_and(|tap| tap.exclusive)
     }
 
     fn watch(&mut self, observe: Observe) {
@@ -422,7 +454,9 @@ impl State {
             self.close();
             return;
         }
-        let exclusive = (self.observe.exclusive || self.let_go.is_some()) && is_trusted();
+        let takes_keys = self.bindings.iter().any(|it| it.takes_keys);
+        let wants_all = self.observe.exclusive || self.let_go.is_some() || takes_keys;
+        let exclusive = wants_all && is_trusted();
         if (self.tap.as_ref()).is_some_and(|tap| tap.exclusive != exclusive) {
             self.tap = None;
         }
@@ -441,6 +475,10 @@ impl State {
         }
         for binding in &self.bindings {
             let state = match &result {
+                // Carbon can do that without a permission.
+                Ok(()) if binding.takes_keys && !self.can_swallow() => {
+                    BackendState::Failed("The event tap may not keep keys from programs.".into())
+                }
                 Ok(()) => BackendState::Active(None),
                 Err(why) => BackendState::Failed(why.clone()),
             };
@@ -515,7 +553,8 @@ impl State {
                     let modifiers = modifiers_in(flags);
                     let taken = self.input(Key::CapsLock.into(), true, modifiers);
                     self.input(Key::CapsLock.into(), false, modifiers);
-                    return taken && self.is_exclusive();
+                    return taken == Taken::ByRecording && self.is_exclusive()
+                        || taken == Taken::ByShortcut;
                 }
                 key => key.map(|key| (key.into(), self.is_modifier_down(key, flags))),
             },
@@ -540,14 +579,19 @@ impl State {
         if !down {
             return self.swallowed.remove(&trigger);
         }
-        if taken && self.is_exclusive() {
+        let is_ours = match taken {
+            Taken::ByRecording => self.is_exclusive(),
+            Taken::ByShortcut => true,
+            Taken::No => false,
+        };
+        if is_ours {
             self.swallowed.insert(trigger);
         }
         self.swallowed.contains(&trigger)
     }
 
     fn is_exclusive(&self) -> bool {
-        self.observe.exclusive && self.tap.as_ref().is_some_and(|tap| tap.exclusive)
+        self.observe.exclusive && self.can_swallow()
     }
 
     /// The flags do not tell left from right: if one is held, the other key's event looks alike.
@@ -556,20 +600,44 @@ impl State {
         is_set && !self.matcher.is_held(key.into())
     }
 
-    /// True if a recording took it.
-    fn input(&mut self, trigger: Trigger, down: bool, modifiers: Modifiers) -> bool {
+    fn input(&mut self, trigger: Trigger, down: bool, modifiers: Modifiers) -> Taken {
         let at = Instant::now();
         let Some(hits) = self.matcher.input(trigger, down, Some(modifiers)) else {
-            return false;
+            return Taken::No;
         };
-        let taken = self.observe.all && self.hub.observed(KIND, trigger, down, at, modifiers);
+        let recorded = self.observe.all && self.hub.observed(KIND, trigger, down, at, modifiers);
+        let takes = |token| {
+            let mut bindings = self.bindings.iter();
+            bindings.any(|it| it.token == token && it.takes_keys)
+        };
+        let is_taken = down && hits.iter().any(|(token, _)| takes(*token));
         for (token, down) in hits {
-            if !(taken && down) {
+            if !(recorded && down) {
                 self.hub.input(KIND, token, down, at);
             }
         }
-        taken
+        match (recorded, is_taken) {
+            (true, _) => Taken::ByRecording,
+            (_, true) => Taken::ByShortcut,
+            _ => Taken::No,
+        }
     }
+}
+
+/// Who a key was for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Taken {
+    No,
+    /// Kept from other programs if the recording is exclusive.
+    ByRecording,
+    /// By one that keeps its keys from other programs.
+    ByShortcut,
+}
+
+/// Whether the user holds the key with this code.
+fn is_down(code: u16) -> bool {
+    // SAFETY: plain numbers.
+    unsafe { ffi::CGEventSourceKeyState(ffi::kCGEventSourceStateHIDSystemState, code) }
 }
 
 fn modifiers_in(flags: u64) -> Modifiers {

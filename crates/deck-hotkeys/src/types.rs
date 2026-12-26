@@ -1,6 +1,7 @@
 //! What goes into and comes out of the manager.
 
 use crate::HotkeyError;
+use deck_core::injected::{KeyEffect, OwnInput};
 use deck_core::keys::Modifiers;
 use deck_core::paths::Paths;
 use deck_core::shortcut::{Shortcut, Trigger};
@@ -96,6 +97,18 @@ pub struct HotkeyEvent {
     pub state: HotkeyState,
     /// When. [`MediaClock::at`](deck_core::media::MediaClock::at) converts it to a media time.
     pub at: Instant,
+}
+
+/// A binding that belongs to keys which the deck is to press. See
+/// [`uses_of`](crate::HotkeyManager::uses_of).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyUse {
+    /// The binding.
+    pub id: String,
+    /// What becomes of the keys.
+    pub effect: KeyEffect,
+    /// Whether they are all of its keys. Otherwise it has other modifiers.
+    pub is_exact: bool,
 }
 
 /// Any key or mouse button, for a macro recorder.
@@ -230,8 +243,8 @@ impl HotkeyStatus {
 /// Writes the desktop entry that Linux desktops need to know the app by.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DesktopEntry {
-    /// The command line (`Exec`).
-    pub exec: String,
+    /// The program that `Exec` names. The desktop rejects an entry whose program is missing.
+    pub program: PathBuf,
     /// The icon's name or path.
     pub icon: String,
     /// Keeps it out of the application menus.
@@ -251,7 +264,8 @@ pub struct HotkeyConfig {
     /// The app's name, for messages and a generated desktop entry.
     pub app_name: String,
     /// Creates `<app_id>.desktop` in the user's applications directory when no such entry is
-    /// installed. An existing entry is never changed.
+    /// installed, and brings one up to date that was created this way: the program may have moved.
+    /// Any other entry is never changed.
     pub desktop_entry: Option<DesktopEntry>,
     /// Where to remember what was registered with the desktop. `None` remembers nothing, and the
     /// desktop then may ask the user again after a restart if they changed the keys there.
@@ -262,6 +276,9 @@ pub struct HotkeyConfig {
     pub allow_any_shortcut: bool,
     /// Lets macOS show its permission prompt when a shortcut needs one.
     pub ask_for_permission: bool,
+    /// Knows the keys that the program itself presses, so that they run no shortcut. Share it with
+    /// whatever presses them.
+    pub own_input: OwnInput,
 }
 
 impl HotkeyConfig {
@@ -275,6 +292,7 @@ impl HotkeyConfig {
             backends: Vec::new(),
             allow_any_shortcut: false,
             ask_for_permission: true,
+            own_input: OwnInput::default(),
         }
     }
 
@@ -287,6 +305,12 @@ impl HotkeyConfig {
     /// Sets [`Self::state_dir`].
     pub fn with_state_dir(mut self, dir: impl Into<PathBuf>) -> Self {
         self.state_dir = Some(dir.into());
+        self
+    }
+
+    /// Sets [`Self::own_input`].
+    pub fn with_own_input(mut self, own: OwnInput) -> Self {
+        self.own_input = own;
         self
     }
 
