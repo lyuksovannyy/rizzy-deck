@@ -6,6 +6,13 @@
 //! viewer sees: frames that are missing, shown twice, or were skipped. No portal, no dialog, no
 //! window.
 //!
+//! The steps at the end are the times between the pictures of two frames that follow each other, by the
+//! clock of the screen. All of them the same is smooth. A file can have every frame and all of them new,
+//! and still judder: a screen with 75 fps in a file with 60 has steps of 13 and 27 ms.
+//!
+//! A development build measures the same as an application that is built that way, which is slow unless
+//! the profile of the workspace optimizes this crate and `deck-core`.
+//!
 //! ```sh
 //! cargo run --release -p deck-recorder --example frame_rate
 //! cargo run --release -p deck-recorder --example frame_rate -- --fps 120 --encoder software
@@ -22,7 +29,10 @@
 //! | `--encoder` | `auto` | or `nvenc`, `software`, ... |
 //! | `--split` | off | record the screen by itself, in its own size, instead of the scene |
 //! | `--sources` | `1` | that many screens at once, with `--split` |
+//! | `--overlay` | off | a second screen in a corner of the scene |
+//! | `--irregular` | off | the screen sends when it likes, with 6 to 400 ms between two pictures |
 //! | `--preview` | off | with a preview like the one of the Recorder page |
+//! | `--camera` | off | with a virtual camera that shows a scene of its own, in 1920x1080 |
 //! | `--no-capture` | off | leave out the copy that a screen capture makes of every frame |
 //! | `--out` | a folder that is deleted | |
 
@@ -30,11 +40,12 @@ use bytes::Bytes;
 use deck_core::media::{MediaClock, PixelFormat, SourceId, VideoFrame, fill_alpha, lossy_channel};
 use deck_core::paths::Paths;
 use deck_recorder::*;
+use std::collections::BTreeMap;
 use std::error::Error;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 /// The number is shown in this many fields in a row at the top of the picture.
@@ -50,7 +61,10 @@ struct Options {
     encoder: EncoderPreference,
     split: bool,
     sources: u32,
+    overlay: bool,
+    irregular: bool,
     preview: bool,
+    camera: bool,
     capture: bool,
     out: Option<PathBuf>,
 }
@@ -66,7 +80,10 @@ fn options() -> Result<Options, Box<dyn Error>> {
         encoder: EncoderPreference::Auto,
         split: false,
         sources: 1,
+        overlay: false,
+        irregular: false,
         preview: false,
+        camera: false,
         capture: true,
         out: None,
     };
@@ -88,7 +105,10 @@ fn options() -> Result<Options, Box<dyn Error>> {
             "--encoder" => options.encoder = serde_json::from_value(named(value()?))?,
             "--split" => options.split = true,
             "--sources" => options.sources = value()?.parse()?,
+            "--overlay" => options.overlay = true,
+            "--irregular" => options.irregular = true,
             "--preview" => options.preview = true,
+            "--camera" => options.camera = true,
             "--no-capture" => options.capture = false,
             "--out" => options.out = Some(value()?.into()),
             other => return Err(format!("{other} is not an option").into()),
@@ -109,18 +129,23 @@ struct Screen {
     size: (u32, u32),
     fps: u32,
     capture: bool,
+    irregular: bool,
+    /// When every picture of the first screen was due, in microseconds, by its number.
+    times: Arc<Mutex<Vec<u64>>>,
     made: Arc<AtomicU64>,
     late: Arc<AtomicU64>,
 }
 
 impl SourceProvider for Screen {
-    fn open_video(&self, _: &SourceSpec) -> Result<VideoStream, SourceError> {
+    fn open_video(&self, spec: &SourceSpec) -> Result<VideoStream, SourceError> {
         // Like that of a capture stream.
         let (tx, rx) = lossy_channel(1);
         let (size, capture) = (self.size, self.capture);
         let (width, height) = (size.0 as usize, size.1 as usize);
         let interval = Duration::from_secs(1) / self.fps;
         let (made, late) = (self.made.clone(), self.late.clone());
+        let times = (*spec == display(0)).then(|| self.times.clone());
+        let irregular = self.irregular;
         // Two screens high, so that every frame is a copy from another place.
         let mut seed = 1u32;
         let blocks: Vec<[u8; 4]> = (0..256)
@@ -138,16 +163,26 @@ impl SourceProvider for Screen {
             let mut screen = vec![0u8; width * height * 4];
             let mut spare: Vec<Bytes> = Vec::new();
             let start = MediaClock::now();
+            if let Some(times) = &times {
+                // It can have been closed and opened again.
+                *times.lock().unwrap_or_else(PoisonError::into_inner) = vec![0];
+            }
             let mut n = 0u32;
+            let mut due = start;
+            let mut chance = 7u32;
             loop {
-                let due = start + interval * n;
                 let now = MediaClock::now();
                 std::thread::sleep(due.saturating_sub(now));
-                if now > due + interval {
+                if now > due + interval && !irregular {
                     // A screen does not wait.
                     let behind = (now - due).as_nanos() / interval.as_nanos();
                     late.fetch_add(behind as u64, Ordering::Relaxed);
-                    n += behind as u32;
+                    // Numbers without a picture have a time as well.
+                    for _ in 0..behind {
+                        n += 1;
+                        due = start + interval * n;
+                        note(&times, due - start);
+                    }
                     continue;
                 }
                 let from = (n as usize * 6 % height) * width * 4;
@@ -177,6 +212,19 @@ impl SourceProvider for Screen {
                 }
                 made.fetch_add(1, Ordering::Relaxed);
                 n += 1;
+                due = match irregular {
+                    false => start + interval * n,
+                    true => {
+                        chance = chance.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                        // Mostly quick, and now and then nothing moves for a while.
+                        let pause = match chance >> 24 {
+                            0..12 => 100 + u64::from(chance >> 8 & 0xff) * 300 / 255,
+                            some => u64::from(6 + some % 24),
+                        };
+                        due + Duration::from_millis(pause)
+                    }
+                };
+                note(&times, due - start);
             }
         });
         Ok(VideoStream::new(rx))
@@ -184,6 +232,44 @@ impl SourceProvider for Screen {
 
     fn open_audio(&self, id: &SourceId) -> Result<AudioStream, SourceError> {
         Err(SourceError::NotFound(id.to_string()))
+    }
+}
+
+fn note(times: &Option<Arc<Mutex<Vec<u64>>>>, at: Duration) {
+    if let Some(times) = times {
+        let mut times = times.lock().unwrap_or_else(PoisonError::into_inner);
+        times.push(at.as_micros() as u64);
+    }
+}
+
+fn display(n: u32) -> SourceSpec {
+    SourceSpec::Display {
+        id: format!("screen {n}").into(),
+    }
+}
+
+/// The time on the screen between the pictures of frames that follow each other, and how often each
+/// length is there.
+fn steps(numbers: &[i64], times: &[u64]) -> String {
+    let at = |n: i64| times.get(usize::try_from(n).ok()?).copied();
+    let mut found = BTreeMap::<u64, usize>::new();
+    for pair in numbers.windows(2) {
+        if let Some((from, to)) = at(pair[0]).zip(at(pair[1])) {
+            *found
+                .entry((to.saturating_sub(from) + 500) / 1000)
+                .or_default() += 1;
+        }
+    }
+    let mut found: Vec<_> = found.into_iter().collect();
+    found.sort_by_key(|(_, count)| std::cmp::Reverse(*count));
+    let shown = found.iter().take(8);
+    let shown: Vec<_> = shown
+        .map(|(ms, count)| format!("{count}x {ms} ms"))
+        .collect();
+    let more = found.len().saturating_sub(8);
+    match more {
+        0 => shown.join(", "),
+        _ => format!("{}, and {more} other lengths", shown.join(", ")),
     }
 }
 
@@ -203,7 +289,12 @@ fn run(program: &str, args: &[&str], file: &Path) -> Result<Vec<u8>, Box<dyn Err
 }
 
 /// What is in a file.
-fn examine(file: &Path, options: &Options, shown: (f64, f64)) -> Result<(), Box<dyn Error>> {
+fn examine(
+    file: &Path,
+    options: &Options,
+    shown: (f64, f64),
+    screen: Option<&[u64]>,
+) -> Result<(), Box<dyn Error>> {
     let entries = "stream=width,height,avg_frame_rate,r_frame_rate,nb_read_packets,codec_name";
     let probe = run(
         "ffprobe",
@@ -292,6 +383,9 @@ fn examine(file: &Path, options: &Options, shown: (f64, f64)) -> Result<(), Box<
         "  missing {missing}, shown twice {repeated}, pictures of the screen left out {skipped}, \
          backwards {backwards}"
     );
+    if let Some(screen) = screen {
+        println!("  steps: {}", steps(&numbers, screen));
+    }
     Ok(())
 }
 
@@ -301,10 +395,13 @@ fn main() -> Result<(), Box<dyn Error>> {
     let root = options.out.clone().unwrap_or(temporary);
     let made = Arc::<AtomicU64>::default();
     let late = Arc::<AtomicU64>::default();
+    let times = Arc::<Mutex<Vec<u64>>>::default();
     let screen = Screen {
         size: options.size,
         fps: options.source_fps.unwrap_or(options.fps),
         capture: options.capture,
+        irregular: options.irregular,
+        times: times.clone(),
         made: made.clone(),
         late: late.clone(),
     };
@@ -312,29 +409,39 @@ fn main() -> Result<(), Box<dyn Error>> {
         output_dir: root.join("recordings").display().to_string(),
         codec: options.codec,
         encoder: options.encoder,
-        record_program: !options.split,
-        record_sources: options.split,
         min_free_gb: 0.1,
         ..RecorderSettings::default()
     };
     let recorder = Recorder::start(&Paths::with_root(&root), settings, Arc::new(screen))?;
     let handle = recorder.handle();
-    let display = |n: u32| SourceSpec::Display {
-        id: format!("screen {n}").into(),
-    };
     let (width, height) = (options.canvas.0 as f32, options.canvas.1 as f32);
     let mut scene = Scene::new("Screen");
     scene.canvas = CanvasSize::new(options.canvas.0, options.canvas.1);
     scene.fps = FrameRate::whole(options.fps);
     scene.items = vec![SceneItem::new(display(0), 0.0, 0.0, width, height)];
-    handle.set_scenes(SceneCollection::of(scene))?;
+    if options.overlay {
+        let (small, high) = (width / 4.0, height / 4.0);
+        let corner = (width - small, height - high);
+        let item = SceneItem::new(display(1), corner.0, corner.1, small, high);
+        scene.items.push(item);
+    }
+    let mut own = Scene::new("Camera");
+    own.canvas = CanvasSize::FULL_HD;
+    own.fps = scene.fps;
+    own.items = vec![SceneItem::new(display(0), 0.0, 0.0, 1920.0, 1080.0)];
+    let camera_scene = own.id.clone();
+    let mut scenes = SceneCollection::of(scene);
+    scenes.scenes.push(own);
+    handle.set_scenes(scenes)?;
     let mut setup = RecordingSetup {
         call: CallRule::NOBODY,
         ..RecordingSetup::default()
     };
     if options.split {
         let sources = (0..options.sources).map(|n| IsoSource::video(format!("{n}"), display(n)));
-        setup.sources = sources.collect();
+        setup.mode = RecorderMode::Split;
+        setup.split.fps = FrameRate::whole(options.fps);
+        setup.split.sources = sources.collect();
     }
     handle.set_setup(setup);
     let preview = options.preview.then(|| {
@@ -343,6 +450,16 @@ fn main() -> Result<(), Box<dyn Error>> {
             max_fps: Some(FrameRate::FPS_30),
         });
         std::thread::spawn(move || frames.iter().count())
+    });
+    let camera = options.camera.then(|| {
+        // As the service of the virtual camera does it.
+        let options = PreviewOptions {
+            max_size: Some(CanvasSize::FULL_HD),
+            max_fps: Some(FrameRate::FPS_30),
+        };
+        let (feed, frames) = handle.scene_frames(Some(camera_scene), options);
+        let watching = std::thread::spawn(move || frames.iter().count());
+        (feed, watching)
     });
 
     println!(
@@ -355,10 +472,9 @@ fn main() -> Result<(), Box<dyn Error>> {
             false => format!("{}x{}", options.canvas.0, options.canvas.1),
         },
         options.fps,
-        if cfg!(debug_assertions) {
-            "development"
-        } else {
-            "release"
+        match cfg!(debug_assertions) {
+            true => "development",
+            false => "release",
         }
     );
     let events = handle.subscribe();
@@ -410,7 +526,15 @@ fn main() -> Result<(), Box<dyn Error>> {
     let tracks = tracks.map(|track| (saved.folder.join(&track.file), 1.0));
     for (file, shown) in program.chain(tracks) {
         println!("{}", file.display());
-        examine(&file, &options, ((1.0 - shown) / 2.0, shown))?;
+        let times = times.lock().unwrap_or_else(PoisonError::into_inner);
+        // The others have a clock of their own.
+        let is_first = !options.split || file.parent().is_some_and(|folder| folder.ends_with("0"));
+        let screen = is_first.then_some(&**times);
+        examine(&file, &options, ((1.0 - shown) / 2.0, shown), screen)?;
+    }
+    if let Some((feed, watching)) = camera {
+        drop(feed);
+        println!("the camera got {} frames", watching.join().unwrap_or(0));
     }
     drop((handle, recorder));
     if let Some(preview) = preview {

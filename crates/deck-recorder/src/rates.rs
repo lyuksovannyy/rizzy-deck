@@ -5,6 +5,10 @@ use std::collections::VecDeque;
 use std::fmt;
 use std::time::Duration;
 
+/// Whether the pictures are drawn by optimized code. A development build can be: the profile of the
+/// workspace says it for each crate, and debug assertions tell nothing about it.
+const IS_OPTIMIZED: bool = !matches!(env!("DECK_OPT_LEVEL").as_bytes(), b"0");
+
 /// Why a recording has fewer new pictures per second than was asked for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -31,7 +35,7 @@ impl fmt::Display for Shortfall {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::Source => "the source sends fewer pictures",
-            Self::Composing if cfg!(debug_assertions) => {
+            Self::Composing if !IS_OPTIMIZED => {
                 "drawing the pictures takes too long, as this is a development build"
             }
             Self::Composing => "drawing the pictures takes too long",
@@ -269,6 +273,13 @@ mod tests {
         assert_eq!(source.shortfall, Some(Shortfall::Source));
         assert_eq!((source.measured, source.fresh), (Some(60.0), Some(30.0)));
         assert!(!Shortfall::Source.loses_frames());
+    }
+
+    #[test]
+    fn only_slow_code_is_blamed_on_the_build() {
+        let text = Shortfall::Composing.to_string();
+        let is_slow = env!("DECK_OPT_LEVEL") == "0";
+        assert_eq!(text.contains("development build"), is_slow, "{text}");
     }
 
     #[test]

@@ -193,5 +193,5 @@ pub use timeline::Timeline;
 /// The conversion for the encoders, public only to be measured by the example.
 #[doc(hidden)]
 pub fn convert_to_nv12(frame: &deck_core::media::VideoFrame, out: &mut Vec<u8>) {
-    compositor::bgra_to_nv12(frame, out);
+    compositor::bgra_to_nv12(compositor::Purpose::Recording, frame, out);
 }
