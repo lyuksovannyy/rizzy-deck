@@ -753,7 +753,7 @@ mod tests {
                      get it. Choose another shortcut, such as ";
         assert!(kept.starts_with(start), "{kept}");
         if cfg!(target_os = "linux") {
-            assert!(kept.ends_with("such as Meta+F13."), "{kept}");
+            assert!(kept.ends_with("such as Super+F13."), "{kept}");
         }
         assert_eq!(
             text("F13", OwnKeys::TriggerEndsHold),

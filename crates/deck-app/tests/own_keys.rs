@@ -8,6 +8,7 @@ use deck_input::{Backend, Point, Rect, Simulator};
 use deck_macros::{
     Action, ActionPath, Macro, MacroId, Phase, RepeatCount, TriggerMode, WhileRunning,
 };
+use gpui_kit::AppContext as _;
 use rizzy_deck::pages::macros::MacrosPage;
 use rizzy_deck::services::headless::{Headless, settle};
 use rizzy_deck::services::{Backends, BindingId, GlobalKeys};
