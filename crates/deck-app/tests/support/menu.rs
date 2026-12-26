@@ -151,6 +151,19 @@ impl Menus {
         }
     }
 
+    /// A right click on a text field opens the menu of the field, and not that of the entry around it.
+    /// The field keeps the keyboard.
+    #[track_caller]
+    pub fn check_field(self, cx: &mut TestAppContext, field: &'static str) {
+        self.right_click(cx, field);
+        self.is_open_with(cx, &["Cut", "Copy", "Paste", "Select All"]);
+        let focused = self.act(cx, |window, _| {
+            let field = window.try_find(field);
+            field.and_then(|field| field.focused())
+        });
+        assert_eq!(focused, Some(true), "{field} is still being edited");
+    }
+
     /// A right click here opens nothing.
     #[track_caller]
     pub fn check_none(self, cx: &mut TestAppContext, entry: impl Into<ElementId>) {

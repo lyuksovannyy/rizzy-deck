@@ -23,7 +23,7 @@ use crate::services::{Audio, Media, MediaSource, Sharing, is_matched, split_sour
 use crate::theme::{ActiveTokens as _, radius, text, u};
 use crate::ui::{
     DISABLED, EntryMenu as _, EntryMenus as _, ROW_INSET, SearchField, SectionHeader,
-    SteadyTooltip as _, does, icon,
+    SteadyTooltip as _, does, icon, keyed_danger,
 };
 use deck_capture::PickTarget;
 use deck_core::media::{SourceId, SourceKind};
@@ -1788,7 +1788,7 @@ impl RecorderPage {
                     Chosen::Rule(..) => menu,
                 };
                 let (of, label) = (of.clone(), of.leave());
-                let leave = keyed_item(label, "Delete").danger();
+                let leave = keyed_danger(label, "Delete");
                 menu.item(does(page, leave, move |page, _, cx| {
                     page.drop_chosen(&of, cx)
                 }))
@@ -2030,7 +2030,7 @@ fn card_menu(menu: PopupMenu, page: &Entity<RecorderPage>, pick: &Pick, cx: &App
         return menu;
     }
     let gone = pick.id.clone();
-    let remove = keyed_item("Remove", "Delete").danger();
+    let remove = keyed_danger("Remove", "Delete");
     menu.separator()
         .item(does(page, remove, move |page, _, cx| {
             page.remove_pick(&gone, cx)

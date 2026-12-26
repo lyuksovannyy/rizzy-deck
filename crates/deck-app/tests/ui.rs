@@ -16,8 +16,8 @@ use deck_core::shortcut::Shortcut;
 use gpui_kit::base::Root;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{
-    AnyWindowHandle, App, AppContext as _, Context, Entity, Render, TestAppContext, Window, px,
-    size,
+    AnyWindowHandle, App, AppContext as _, Context, Entity, Render, SharedString, TestAppContext,
+    Window, point, px, size,
 };
 use menu::Menus;
 use rizzy_deck::pages::Page as _;
@@ -1144,6 +1144,43 @@ fn a_right_click_resets_a_setting_and_removes_from_a_list(cx: &mut TestAppContex
     menus.check(cx, "setting-sample.shortcut", &of_shortcut);
     menus.take(cx, "setting-sample.shortcut", "Remove shortcut");
     assert_eq!(sample().shortcut, None);
+}
+
+/// A text field has a menu of its own, to paste with.
+#[gpui_kit::test]
+fn a_right_click_on_the_field_of_a_setting_is_for_the_field(cx: &mut TestAppContext) {
+    let (services, _requests) = setup(cx);
+    let (_page, window) = open_settings(cx, "sample");
+    let menus = Menus(window);
+    services
+        .settings
+        .update::<Sample>(|sample| {
+            (sample.name, sample.key) = ("two".into(), "k".into());
+            (sample.folder, sample.level) = ("/tmp".into(), 6);
+            sample.tags = vec!["a".into(), "b".into()];
+        })
+        .unwrap();
+    act(cx, window, |_, _| {});
+    for field in ["sample.name", "sample.key", "sample.folder", "sample.tags"] {
+        menus.check_field(cx, field);
+        let row = SharedString::from(format!("setting-{field}"));
+        let mut title = None;
+        act(cx, window, |window, _| {
+            let bounds = window.find(row).bounds();
+            title = Some(bounds.origin + point(px(24.0), bounds.size.height / 2.0));
+        });
+        // Beside it, the menu is that of the setting.
+        menus.right_click_at(cx, title.unwrap());
+        assert_eq!(menus.items(cx), ["Reset to default"], "{field}");
+        press(cx, window, &["escape"]);
+    }
+    let mut number = None;
+    act(cx, window, |window, _| {
+        let bounds = window.find("setting-sample.level").bounds();
+        number = Some(point(bounds.right() - px(90.0), bounds.center().y));
+    });
+    menus.right_click_at(cx, number.unwrap());
+    assert_eq!(menus.items(cx)[0], "Cut");
 }
 
 #[gpui_kit::test]

@@ -7,8 +7,8 @@ use crate::commands::TOGGLE_PALETTE;
 use crate::services::{BindingId, Services};
 use crate::theme::{self, ActiveTokens as _, text, u};
 use crate::ui::{
-    DISABLED, EntryMenu as _, Segmented, ShortcutField, ShortcutFieldEvent, does, icon, number,
-    percent,
+    DISABLED, EntryMenu as _, FieldMenu as _, Segmented, ShortcutField, ShortcutFieldEvent, does,
+    icon, number, percent,
 };
 use deck_core::accent::Accent;
 use deck_core::settings::{Appearance, SettingDescriptor, SettingKind};
@@ -791,6 +791,7 @@ impl SettingControl {
                 .into_any_element(),
             Kind::Text(field) => div()
                 .w(u(WIDTH))
+                .keeps_field_menu()
                 .child(
                     Input::new(field)
                         .id(id)
@@ -806,10 +807,12 @@ impl SettingControl {
                     .flex()
                     .gap(u(4.0))
                     .child(
-                        Input::new(field)
-                            .id(id)
-                            .aria_label(title)
-                            .text_size(u(text::BODY)),
+                        div().flex_1().min_w_0().keeps_field_menu().child(
+                            Input::new(field)
+                                .id(id)
+                                .aria_label(title)
+                                .text_size(u(text::BODY)),
+                        ),
                     )
                     .child(
                         Button::new("browse")
@@ -863,6 +866,7 @@ impl SettingControl {
                 };
                 div()
                     .w(u(WIDTH - 72.0))
+                    .keeps_field_menu()
                     .child(
                         NumberInput::new(field)
                             .accessibility_label(title)
@@ -956,10 +960,12 @@ impl SettingControl {
                             .flex()
                             .gap(u(4.0))
                             .child(
-                                Input::new(field)
-                                    .id(id)
-                                    .aria_label(title)
-                                    .text_size(u(text::BODY)),
+                                div().flex_1().min_w_0().keeps_field_menu().child(
+                                    Input::new(field)
+                                        .id(id)
+                                        .aria_label(title)
+                                        .text_size(u(text::BODY)),
+                                ),
                             )
                             .child(
                                 Button::new("add")

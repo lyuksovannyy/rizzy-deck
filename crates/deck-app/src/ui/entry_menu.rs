@@ -1,9 +1,10 @@
 use super::Keycaps;
 use crate::builtin_keys;
-use crate::theme::u;
+use crate::theme::{ActiveTokens as _, u};
 use gpui_kit::component::menu::{
     ContextMenu, ContextMenuExt as _, PopupMenu, PopupMenuItem, ShowContextMenu,
 };
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 /// Lets the Menu key do what Shift+F10 does, which the Kit binds.
@@ -80,22 +81,50 @@ impl<E: InteractiveElement + ParentElement + Styled> EntryMenu for E {
     }
 }
 
-/// An item of a menu with the key that does the same in the list it belongs to.
-pub fn keyed_item(title: impl Into<SharedString>, key: &'static str) -> PopupMenuItem {
-    let title = title.into();
+/// An item of a menu with the key that does the same in the list it belongs to, unless there is none
+/// now, see [`BuiltinKey::shown`](builtin_keys::BuiltinKey::shown).
+pub fn keyed_item(
+    title: impl Into<SharedString>,
+    key: impl Into<Option<&'static str>>,
+) -> PopupMenuItem {
+    keyed(title.into(), key.into(), false)
+}
+
+/// The same for what deletes or removes something. The Kit colors only items without an element.
+pub fn keyed_danger(
+    title: impl Into<SharedString>,
+    key: impl Into<Option<&'static str>>,
+) -> PopupMenuItem {
+    keyed(title.into(), key.into(), true)
+}
+
+fn keyed(title: SharedString, key: Option<&'static str>, is_danger: bool) -> PopupMenuItem {
     let label = title.clone();
-    PopupMenuItem::element(move |_, _| {
+    PopupMenuItem::element(move |_, cx| {
         div()
+            .when(is_danger, |this| this.text_color(cx.tokens().danger))
             .w_full()
             .flex()
             .items_center()
             .justify_between()
             .gap(u(24.0))
             .child(title.clone())
-            .child(Keycaps::parse(key))
+            .children(key.map(Keycaps::parse))
     })
     .accessibility_label(label)
 }
+
+/// What is around a text field in an entry with a menu.
+pub trait FieldMenu: InteractiveElement + Sized {
+    /// Leaves the right button to the field, which has a menu of its own with Cut, Copy and Paste. The
+    /// Kit opens that when the button comes up, and the menu of the entry would be there before.
+    fn keeps_field_menu(self) -> Self {
+        // The field is inside, so it has had the press by now.
+        self.on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+    }
+}
+
+impl<E: InteractiveElement> FieldMenu for E {}
 
 /// A list that has the keyboard itself, whose entries have menus.
 pub trait EntryMenus: InteractiveElement + Sized {
