@@ -5,6 +5,7 @@ use super::ring::{self, Face, Look, Motion, Part, symbol};
 use super::{
     COLUMNS, Colored, Field, Panel, RadialPage, arguments_form, next_choice, page_name, size_of,
 };
+use crate::builtin_keys;
 use crate::pages::Page as _;
 use crate::services::{Request, ServiceError, ServiceId, Services, sentence};
 use crate::shell::page_width;
@@ -780,32 +781,21 @@ impl RadialPage {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let (key, modifiers) = (event.keystroke.key.as_str(), event.keystroke.modifiers);
-        if modifiers == Modifiers::alt() {
-            match key {
-                "left" => self.move_item(-1, cx),
-                "right" => self.move_item(1, cx),
-                "pageup" | "pagedown" => {
-                    let page = self.page_after(if key == "pageup" { -1 } else { 1 });
-                    let item = self.item().map(|item| item.id.clone());
-                    if let Some((page, item)) = page.zip(item) {
-                        self.drop_on_page(&item, &page, cx);
-                    }
-                }
-                _ => return,
-            }
-            cx.stop_propagation();
-            return;
-        }
-        if modifiers.secondary(cx) && modifiers.number_of_modifiers() == 1 && key == "z" {
-            self.undo(cx);
-            cx.stop_propagation();
-            return;
-        }
-        if modifiers.modified() {
-            return;
-        }
+        let stroke = &event.keystroke;
+        let key = stroke.key.as_str();
+        let to_previous = builtin_keys::MOVE_ITEM_TO_PREVIOUS.pressed(stroke);
         match key {
+            _ if builtin_keys::MOVE_ITEM_LEFT.pressed(stroke) => self.move_item(-1, cx),
+            _ if builtin_keys::MOVE_ITEM_RIGHT.pressed(stroke) => self.move_item(1, cx),
+            _ if to_previous || builtin_keys::MOVE_ITEM_TO_NEXT.pressed(stroke) => {
+                let page = self.page_after(if to_previous { -1 } else { 1 });
+                let item = self.item().map(|item| item.id.clone());
+                if let Some((page, item)) = page.zip(item) {
+                    self.drop_on_page(&item, &page, cx);
+                }
+            }
+            _ if builtin_keys::UNDO_ITEM.pressed(stroke) => self.undo(cx),
+            _ if stroke.modifiers.modified() => return,
             "delete" | "backspace" => self.remove_item(cx),
             "escape" if self.slot.is_some() || self.is_center => self.deselect(cx),
             "enter" | "space" => {
