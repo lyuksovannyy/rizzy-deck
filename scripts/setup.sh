@@ -16,6 +16,8 @@
 #                  device rules, kernel modules and drivers are never set up this way.
 #   --dry-run      ask nothing and print every command instead of running it
 #   --debug        a debug build: built faster, runs slower
+#   --binary FILE  install this ready program and build nothing. --deps then installs only what it needs
+#                  to run, and no Rust. On macOS it is the app, "Rizzy Deck.app".
 #   --uninstall    remove what --install put in place; your settings and content stay
 #   --help         this text
 #
@@ -37,6 +39,7 @@ FAKE="${RIZZY_DECK_SETUP_ROOT:-}"
 DRY=no
 YES=no
 DEBUG=no
+BINARY="" # a ready program, with its whole path
 UNINSTALL=no
 DEPS=no
 BUILD=no
@@ -48,6 +51,7 @@ SKIPPED=""
 NOTES=""
 UNDO=""
 UPDATED=no # the package lists of apt
+STARTS=yes # whether the ready program does
 STEP="the start"
 NL='
 '
@@ -79,6 +83,7 @@ again() {
   [[ "$INSTALL" == no ]] || flags="$flags --install"
   [[ "$OPTIONAL" == no ]] || flags="$flags --optional"
   [[ "$DEBUG" == no ]] || flags="$flags --debug"
+  [[ -z "$BINARY" ]] || flags="$flags --binary $(quoted "$BINARY")"
   printf '%s%s' "$SELF" "$flags"
 }
 
@@ -246,6 +251,22 @@ detect() {
 
 # What a build needs, for whoever has to find the packages alone.
 print_needs() {
+  if [[ -n "$BINARY" ]]; then
+    cat <<END
+
+The program needs:
+  - the libraries of PipeWire, ALSA, xkbcommon, xkbcommon-x11, xcb and Wayland, and fontconfig with a font
+  - a graphics driver with Vulkan or OpenGL
+  - PipeWire with WirePlumber and pipewire-pulse, for the mixer
+  - xdg-desktop-portal with the part for your desktop, for screens and shortcuts on Wayland
+  - ffmpeg 5.1 or later, for recording
+
+With all of that there, this installs the program:
+  $SELF --install --binary $(quoted "$BINARY")
+README.md describes the optional steps.
+END
+    return
+  fi
   cat <<END
 
 The build needs:
@@ -289,6 +310,27 @@ build_packages() {
   esac
 }
 
+# What a ready program needs to run: the libraries it is linked to, those of Wayland, which it loads itself,
+# and fontconfig, whose files say where the fonts are. Graphics drivers are left to check_graphics.
+run_packages() {
+  local new=t64 version
+  case "$FAMILY" in
+    arch) echo libpipewire alsa-lib libxkbcommon libxkbcommon-x11 libxcb wayland fontconfig ;;
+    debian)
+      # Two names have a t64 since Debian 13 and Ubuntu 24.04. The old ones are no real packages there, so
+      # apt may refuse them and dpkg never calls them installed.
+      version="$(dpkg-query -W -f='${Version}' libc6 2>/dev/null || true)"
+      if [[ -n "$version" ]] && dpkg --compare-versions "$version" lt 2.38; then new=""; fi
+      echo "libpipewire-0.3-0$new" "libasound2$new" libxkbcommon0 libxkbcommon-x11-0 libxcb1 \
+        libwayland-client0 libwayland-egl1 fontconfig
+      ;;
+    fedora) echo pipewire-libs alsa-lib libxkbcommon libxkbcommon-x11 libxcb libwayland-client \
+      libwayland-egl fontconfig ;;
+    suse) echo libpipewire-0_3-0 libasound2 libxkbcommon0 libxkbcommon-x11-0 libxcb1 \
+      libwayland-client0 libwayland-egl1 fontconfig ;;
+  esac
+}
+
 # Those of the given packages that are not installed. Only asks the package database.
 missing_packages() {
   local package out=""
@@ -306,6 +348,29 @@ missing_packages() {
   printf '%s' "$out"
 }
 
+# Packages that dpkg was unpacking when it was killed. Only installing them again helps.
+torn_packages() {
+  dpkg-query -W -f='${db:Status-Eflag} ${Package}\n' 2>/dev/null | sed -n 's/^reinstreq //p' | tr '\n' ' ' || true
+}
+
+# After an installation that was cut off, apt refuses everything until dpkg has finished it.
+finish_dpkg() { # words that go before the commands
+  local sure="" torn done=yes
+  [[ "$YES" == no ]] || sure=-y
+  if ! compgen -G "$FAKE/var/lib/dpkg/updates/[0-9]*" >/dev/null; then
+    [[ -n "$(torn_packages)" ]] || return 0
+  fi
+  say "  An earlier installation of packages was cut off. This finishes it first."
+  try "$@" dpkg --configure -a || done=no
+  torn="$(torn_packages)"
+  if [[ -n "$torn" ]]; then
+    # shellcheck disable=SC2086 # a list of names
+    run "$@" apt-get install ${sure:+"$sure"} --reinstall $torn
+  elif [[ "$done" == no ]]; then
+    run "$@" apt-get install ${sure:+"$sure"} --fix-broken
+  fi
+}
+
 install_packages() {
   local sure=""
   # Without --yes, the package manager asks once more and shows what else comes along.
@@ -316,10 +381,16 @@ install_packages() {
       run sudo pacman -S --needed ${sure:+"$sure"} "$@"
       ;;
     debian)
-      [[ "$YES" == no ]] || sure=-y
       [[ "$UPDATED" == yes ]] || run sudo apt-get update
       UPDATED=yes
-      run sudo apt-get install ${sure:+"$sure"} "$@"
+      if [[ "$YES" == yes ]]; then
+        # -y does not answer the questions of the packages themselves.
+        finish_dpkg sudo env DEBIAN_FRONTEND=noninteractive
+        run sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y "$@"
+      else
+        finish_dpkg sudo
+        run sudo apt-get install "$@"
+      fi
       ;;
     fedora)
       [[ "$YES" == no ]] || sure=-y
@@ -384,7 +455,11 @@ look_for_rust() {
 }
 
 look_for_deps() {
-  if [[ "$OS" == linux ]]; then
+  if [[ -n "$BINARY" ]]; then
+    # shellcheck disable=SC2046 # a list of names
+    [[ "$OS" == macos ]] || MISSING="$(missing_packages $(run_packages))"
+    return
+  elif [[ "$OS" == linux ]]; then
     # shellcheck disable=SC2046 # a list of names
     MISSING="$(missing_packages $(build_packages))"
   elif ! xcode-select -p >/dev/null 2>&1; then
@@ -394,7 +469,15 @@ look_for_deps() {
 }
 
 plan_deps() {
-  if [[ "$OS" == macos ]]; then
+  if [[ -n "$BINARY" ]]; then
+    if [[ -n "$MISSING" ]]; then
+      say "  Packages   only to run it, with $MANAGER, which needs root: $MISSING"
+    else
+      say "  Packages   everything that the program needs to run is installed"
+    fi
+    say "  Rust       not needed for a ready program"
+    return
+  elif [[ "$OS" == macos ]]; then
     if [[ "$TOOLS" == yes ]]; then
       say "  Packages   the command line tools of Apple are installed"
     else
@@ -414,6 +497,22 @@ plan_deps() {
   else
     say "  Rust       rustup from https://sh.rustup.rs and Rust $CHANNEL, for your user only"
   fi
+}
+
+do_run_deps() {
+  STEP="installing what the program needs to run"
+  title "Packages to run the program"
+  if [[ -n "$MISSING" ]]; then
+    ask "Install the missing packages with $MANAGER? This needs root." y ||
+      stop "The program needs these packages: $MISSING"
+    # shellcheck disable=SC2086 # a list of names
+    install_packages $MISSING
+  else
+    say "  Nothing to install; the packages are there."
+  fi
+  # Otherwise the optional steps do it.
+  [[ "$OS" == macos || "$OPTIONAL" == yes ]] || check_graphics
+  DEPS=no
 }
 
 do_deps() {
@@ -561,9 +660,33 @@ quit_app() { # the app
   done
 }
 
+# A ready program can be from a newer system, or miss a library. Better known before it takes the place of
+# one that works. --version needs no display.
+check_binary() {
+  local program="$BINARY" answer
+  [[ -n "$BINARY" && "$DRY" == no ]] || return 0
+  [[ "$OS" == linux ]] || program="$BINARY/Contents/MacOS/rizzy-deck"
+  if answer="$("$program" --version 2>&1 </dev/null)"; then
+    say "  It starts here: $(printf '%s' "$answer" | head -n 1)"
+    return
+  fi
+  say "  This program does not start on this system:"
+  printf '%s\n' "$answer" | head -n 5 | sed 's/^/    /'
+  case "$answer" in
+    *GLIBC*"not found"*)
+      say "  It was built on a newer system than this one, and no package changes that. Build it here, without"
+      say "  --binary, or take one that was built on a system as old as this one."
+      ;;
+    *"shared librar"*) say "  A library is missing. $SELF --deps --binary $(quoted "$BINARY") installs those it needs." ;;
+  esac
+  ask "Install it anyway?" n || stop "The program does not start on this system, so it was not installed."
+  STARTS=no
+  note "The installed program does not start on this system; see above."
+}
+
 macos_install() {
   local built app
-  built="$(target_dir)/bundle/Rizzy Deck.app"
+  built="${BINARY:-$(target_dir)/bundle/Rizzy Deck.app}"
   app="$(app_path)"
   if [[ "$DRY" == no ]]; then
     [[ -d "$built" ]] || stop "There is no app at $built. $SELF --build makes it."
@@ -585,8 +708,11 @@ do_install() {
   local built
   STEP="installing"
   title "Install"
+  check_binary
   if [[ "$OS" == macos ]]; then
     macos_install
+  elif [[ -n "$BINARY" ]]; then
+    linux_install "$BINARY"
   else
     look_for_rust
     built="$(target_dir)/$PROFILE/rizzy-deck"
@@ -942,6 +1068,19 @@ undo_uinput() {
 }
 undo_input() { undo "The group input (after logging in again):" "sudo gpasswd -d $(id -un) input"; }
 
+# Kernel modules and device rules belong to the system around a container such as distrobox or toolbox.
+in_container() { # what is skipped
+  local file
+  for file in /run/.containerenv /.dockerenv /run/systemd/container /run/host/container-manager; do
+    [[ -e "$FAKE$file" ]] || continue
+    say "  This is a container. Kernel modules and device rules belong to the system around it: run"
+    say "  $SELF --optional there."
+    skipped "$1: not possible in a container"
+    return 0
+  done
+  return 1
+}
+
 step_uinput() {
   local rule="$SEAT_RULE" who="whoever sits at this computer"
   STEP="allowing /dev/uinput"
@@ -951,6 +1090,7 @@ step_uinput() {
     [[ ! -e "$FAKE$RULE_FILE" ]] || undo_uinput
     return
   fi
+  if in_container "/dev/uinput, for macros and pasting"; then return; fi
   if [[ ! -d "$FAKE/run/systemd/seats" ]]; then
     # Without systemd-logind or elogind, nothing gives a device to the person at the seat.
     rule="$GROUP_RULE"
@@ -1052,6 +1192,7 @@ step_camera() {
     say "  the app says if it lacks something."
     return
   fi
+  if in_container "the virtual camera's kernel module"; then return; fi
   say "  It shows what the recorder makes as a camera called \"Rizzy Deck Camera\". The kernel module"
   say "  v4l2loopback is for that. Without it a camera of PipeWire is used, which fewer programs see."
   if ! grep -qs '/v4l2loopback\.ko' "$FAKE/lib/modules/$(uname -r)/modules.dep"; then
@@ -1211,6 +1352,14 @@ while [[ $# -gt 0 ]]; do
     --yes | -y) YES=yes ;;
     --dry-run) DRY=yes ;;
     --debug) DEBUG=yes PROFILE=debug ;;
+    --binary)
+      if [[ $# -lt 2 || -z "$2" ]]; then
+        echo "error: --binary needs the path of a program" >&2
+        exit 2
+      fi
+      BINARY="$2"
+      shift
+      ;;
     --uninstall) UNINSTALL=yes ;;
     --help | -h)
       usage
@@ -1231,8 +1380,15 @@ if [[ "$DRY" == no && "$(id -u)" == 0 ]]; then
   echo "error: run this as your own user. It asks for root where a command needs it." >&2
   exit 1
 fi
+if [[ -n "$BINARY" && "$BUILD$DEBUG$UNINSTALL" != nonono ]]; then
+  echo "error: --binary goes without --build, --debug and --uninstall" >&2
+  exit 2
+fi
 case "$DEPS$BUILD$INSTALL$OPTIONAL" in
-  nononono) DEPS=yes BUILD=yes INSTALL=yes OPTIONAL=yes ;;
+  nononono)
+    DEPS=yes INSTALL=yes OPTIONAL=yes
+    [[ -n "$BINARY" ]] || BUILD=yes
+    ;;
   *)
     if [[ "$UNINSTALL" == yes ]]; then
       echo "error: --uninstall goes alone" >&2
@@ -1240,6 +1396,23 @@ case "$DEPS$BUILD$INSTALL$OPTIONAL" in
     fi
     ;;
 esac
+
+# Before anything is installed for it.
+if [[ -n "$BINARY" ]]; then
+  if [[ "$(uname -s)" == Darwin ]]; then
+    if [[ ! -x "$BINARY/Contents/MacOS/rizzy-deck" ]]; then
+      echo "error: $BINARY is not the app: it has no program in Contents/MacOS/rizzy-deck" >&2
+      exit 2
+    fi
+  elif [[ ! -f "$BINARY" ]]; then
+    echo "error: there is no file $BINARY" >&2
+    exit 2
+  elif [[ ! -x "$BINARY" ]]; then
+    echo "error: $BINARY is not executable. If it is the program: chmod +x $(quoted "$BINARY")" >&2
+    exit 2
+  fi
+  BINARY="$(cd "$(dirname "$BINARY")" && pwd)/$(basename "$BINARY")"
+fi
 
 # For what fails without going through "run".
 trap '[[ $? == 0 ]] || stop "Something unexpected failed; see the message above."' EXIT
@@ -1287,6 +1460,7 @@ if [[ "$BUILD" == yes ]]; then
   fi
   say "             This takes several minutes and several GB of disk."
 fi
+[[ -z "$BINARY" ]] || say "  Build      none: the ready program $BINARY is taken"
 if [[ "$INSTALL" == yes ]]; then
   if [[ "$OS" == macos ]]; then
     say "  Install    $(app_path)"
@@ -1299,7 +1473,9 @@ say
 ask "Go on?" y || exit 0
 
 INSTALLED="$INSTALL"
-[[ "$DEPS" == no ]] || do_deps
+if [[ "$DEPS" == yes ]]; then
+  if [[ -n "$BINARY" ]]; then do_run_deps; else do_deps; fi
+fi
 [[ "$BUILD" == no ]] || do_build
 [[ "$INSTALL" == no ]] || do_install
 [[ "$OPTIONAL" == no ]] || do_optional
@@ -1309,7 +1485,10 @@ if [[ "$DRY" == yes ]]; then
 else
   title "Done"
 fi
-if [[ "$INSTALLED" == yes ]]; then
+if [[ "$INSTALLED" == yes && "$STARTS" == no ]]; then
+  say "The program was installed, but does not start on this system."
+  say "To remove it: $SELF --uninstall"
+elif [[ "$INSTALLED" == yes ]]; then
   if [[ "$OS" == macos ]]; then
     say "Start it from the Finder or with: open $(quoted "$(app_path)")"
   else

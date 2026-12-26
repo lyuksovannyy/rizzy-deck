@@ -49,6 +49,8 @@ case "${1:-}" in
   --uninstall)
     rm -f "$BINARY" "$ENTRY" "$ICON"
     rm -f "$NOTICES/emoji-unicode.txt" "$NOTICES/emoji-aliases.txt"
+    # Of an installation that was cut off.
+    rm -f "$BINARY.new" "$ENTRY.new" "$ICON.new" "$NOTICES/emoji-unicode.txt.new" "$NOTICES/emoji-aliases.txt.new"
     rmdir "$NOTICES" 2>/dev/null || true
     refresh
     echo "Removed rizzy-deck from $DEST. Settings and content are still there."

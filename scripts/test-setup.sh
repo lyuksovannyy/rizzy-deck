@@ -23,7 +23,7 @@ CHECKS=0
 CASE=""
 mkdir "$BIN"
 
-for tool in bash env sed grep head tr cat dirname mkdir rm rmdir mktemp cmp cut install mv chmod sleep; do
+for tool in bash env sed grep head tr cat dirname mkdir rm rmdir mktemp basename cmp cut install mv chmod sleep; do
   ln -s "$(command -v "$tool")" "$BIN/$tool"
 done
 
