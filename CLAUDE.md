@@ -109,8 +109,7 @@ never a literal in a view.
   `scripts/check-macos.sh clippy -p <crate>`. The script type-checks for macOS without Apple's SDK, with
   stand-ins for the C compiler and a target directory of its own; run it for the whole workspace
   (`scripts/check-macos.sh`) before a merge.
-- The workflows in `.github/workflows` run only when started by hand (`workflow_dispatch`): whether to use CI
-  is not decided, so do not add other triggers.
+- `.github/workflows/build.yml` builds the files for users (Linux archive and AppImage, macOS, Windows). It runs when started by hand and for pushed version tags `v*`, for which it also makes a draft release. `macos.yml` and `windows.yml`, which run the tests, start only by hand (`workflow_dispatch`). Do not add triggers for ordinary pushes or pull requests.
 - macOS 14.2 is the oldest version. `docs/macos.md` has the packaging, the permissions, and what is still
   to be tried on a Mac. Keep it up to date when a feature changes there.
 - **Nothing of one machine goes into the repository**: no home folder, user or host name, mount point or

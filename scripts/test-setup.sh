@@ -423,6 +423,7 @@ unknown "MicroOS" ID=opensuse-microos 'ID_LIKE="suse opensuse opensuse-tumblewee
 unknown "Leap 15.6, too old" ID=opensuse-leap 'ID_LIKE="suse opensuse"' VERSION_ID=15.6
 unknown "SLES 15, too old" ID=sles 'ID_LIKE="suse"' VERSION_ID=15.7
 unknown "Ubuntu 22.04, too old" ID=ubuntu ID_LIKE=debian UBUNTU_CODENAME=jammy
+expect "Ubuntu 24.04 and Debian 13 work" "Debian 12 only runs a ready program"
 unknown "Silverblue with ostree" ID=fedora VARIANT_ID=silverblue
 
 CASE="a missing os-release file"
@@ -672,6 +673,40 @@ CHECKS=$((CHECKS + 2))
 [[ "$(find "$WORK/prefix dir" -type f)" == "$WORK/prefix dir/bin/other" ]] || problem "files were left behind, or too many are gone"
 [[ ! -e "$WORK/prefix dir/share/licenses" ]] || problem "the folder of the licenses was left behind"
 rm "$BIN/update-desktop-database" "$WORK/prefix dir/bin/other"
+
+CASE="a path that needs escapes is one word in the launcher entries"
+ODD="$WORK/a \"b\" \$c & 100%"
+ESCAPED="$WORK/a \\\\\"b\\\\\" \\\\\$c & 100%%"
+mkdir "$ODD"
+cp "$READY" "$ODD/deck.AppImage"
+env -i PATH="$BIN" HOME="$ODD" "$BASH_PATH" "$ROOT/packaging/linux/install.sh" "$READY" >"$OUT" 2>&1 ||
+  problem "install.sh failed"
+env -i PATH="$BIN" HOME="$WORK/entries" "$BASH_PATH" "$ROOT/scripts/make-desktop-entry.sh" \
+  --binary "$ODD/deck.AppImage" >"$OUT" 2>&1 || problem "make-desktop-entry.sh failed"
+CHECKS=$((CHECKS + 4))
+grep -qxF "Exec=nice -n 0 \"$ESCAPED/.local/bin/rizzy-deck\" quit" "$ODD/.local/share/applications/rizzy-deck.desktop" ||
+  problem "the entry of install.sh"
+grep -qxF "Exec=nice -n 0 \"$ESCAPED/deck.AppImage\" quit" "$WORK/entries/.local/share/applications/rizzy-deck.desktop" ||
+  problem "the entry of make-desktop-entry.sh"
+
+CASE="installing from the unpacked archive"
+ARCHIVE="$WORK/rizzy-deck-9-linux-x86_64"
+"$ROOT/scripts/build-tarball.sh" "$READY" "$ARCHIVE.tar.gz" >"$OUT" 2>&1 || problem "build-tarball.sh failed"
+tar --extract --file "$ARCHIVE.tar.gz" --directory "$WORK"
+archive() { # arguments of install.sh
+  env -i PATH="$BIN" HOME="$WORK/unpacked" "$BASH_PATH" "$ARCHIVE/install.sh" "$@" >"$OUT" 2>&1 ||
+    problem "install.sh $* failed: $(tail -n 3 "$OUT")"
+}
+archive
+expect "Installed."
+CHECKS=$((CHECKS + 5))
+[[ "$("$WORK/unpacked/.local/bin/rizzy-deck")" == "rizzy-deck 9" ]] || problem "the program is not there"
+[[ "$(find "$WORK/unpacked" -type f | wc -l)" == 5 ]] || problem "not five files"
+archive
+expect "nothing was changed"
+archive --uninstall
+[[ -z "$(find "$WORK/unpacked" -type f)" ]] || problem "files were left behind"
+
 CASE="a ready program that does not start here"
 printf '#!%s\necho "libm.so.6: version GLIBC_2.99 not found" >&2\nexit 1\n' "$BASH_PATH" >"$WORK/newer"
 chmod +x "$WORK/newer"

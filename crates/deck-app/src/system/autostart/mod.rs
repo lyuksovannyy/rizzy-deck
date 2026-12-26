@@ -5,7 +5,6 @@
 //! - **macOS**: a launch agent of the user. Not run on this OS yet.
 
 use std::io;
-use std::path::PathBuf;
 
 #[cfg(target_os = "linux")]
 #[path = "linux.rs"]
@@ -33,20 +32,11 @@ pub struct AutostartError {
 /// not already as wanted.
 pub fn set_enabled(enable: bool) -> Result<(), AutostartError> {
     let result = if enable {
-        executable().and_then(|path| platform::enable(&path))
+        deck_core::executables::own().and_then(|path| platform::enable(&path))
     } else {
         platform::disable()
     };
     result.map_err(|source| AutostartError { enable, source })
-}
-
-/// The file to start: for an AppImage the image itself, because its contents are mounted at a path
-/// that is different every time.
-fn executable() -> io::Result<PathBuf> {
-    match std::env::var_os("APPIMAGE").filter(|_| cfg!(target_os = "linux")) {
-        Some(image) => Ok(image.into()),
-        None => std::env::current_exe(),
-    }
 }
 
 /// Writes `contents` unless the file already has them.

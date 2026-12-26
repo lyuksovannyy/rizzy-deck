@@ -119,9 +119,12 @@ fi
 # Without "..", so that the entry reads well.
 BINARY="$(cd "$(dirname -- "$BINARY")" && pwd)/$(basename -- "$BINARY")"
 
-# A path in Exec is quoted, and these characters are escaped inside the quotes.
-exec_path="$(printf '%s' "$BINARY" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' -e 's/`/\\`/g' -e 's/\$/\\$/g')"
+# A path in Exec is quoted, with these characters escaped inside the quotes, and the backslashes of that
+# escaped once more, as deck_core::executables::command_for_desktop_entry does it.
+# GLib refuses an entry with a percent sign in its first word, so then another program comes first.
+exec_path="$(printf '%s' "$BINARY" | sed -e 's/\\/\\\\\\\\/g' -e 's/["`$]/\\\\&/g' -e 's/%/%%/g')"
 exec_path="\"$exec_path\""
+[[ "$BINARY" != *%* ]] || exec_path="nice -n 0 $exec_path"
 
 icon_from=""
 for file in "$HERE/$NAME.svg" "$HERE/../packaging/$NAME.svg" "$(dirname "$BINARY")/$NAME.svg"; do

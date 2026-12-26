@@ -1013,6 +1013,7 @@ fn install_entry(config: &HotkeyConfig) -> Result<bool, End> {
     install_entry_in(&home, &places, config)
 }
 
+/// [`install_entry`] in the data directory `home` of the user. `places` are those of the system.
 fn install_entry_in(home: &Path, places: &[PathBuf], config: &HotkeyConfig) -> Result<bool, End> {
     let Some(entry) = &config.desktop_entry else {
         return Ok(false);
@@ -1042,7 +1043,8 @@ fn install_entry_in(home: &Path, places: &[PathBuf], config: &HotkeyConfig) -> R
     }
 }
 
-/// Whether an entry is one that [`entry_text`] made: the same but for the program it starts.
+/// Whether an entry is one that [`entry_text`] made: the same but for the program it starts. One that
+/// somebody has changed is not.
 fn is_ours(found: &str, wanted: &str) -> bool {
     let rest = |text: &str| -> Vec<String> {
         text.lines()
@@ -1058,7 +1060,7 @@ fn entry_text(name: &str, entry: &crate::DesktopEntry) -> String {
     let mut text = format!(
         "[Desktop Entry]\nType=Application\nName={}\nExec={}\nIcon={}\n",
         line(name),
-        line(&entry.exec),
+        deck_core::executables::command_for_desktop_entry(&entry.program.to_string_lossy()),
         line(&entry.icon),
     );
     if entry.hidden {
