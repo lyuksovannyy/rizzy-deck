@@ -9,8 +9,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-/// How many are made at the same time. Each has one ffmpeg at a time, so that a long list neither starts
-/// hundreds of processes nor takes the processor from a game.
+/// How many are made at the same time, so that a long list neither starts hundreds of processes nor takes the
+/// processor from a game. Each has one ffmpeg at a time, or up to four for a moment if it is an old recording
+/// whose files have to be measured.
 const AT_ONCE: usize = 2;
 
 type Answer = Result<Preview, PlaybackError>;

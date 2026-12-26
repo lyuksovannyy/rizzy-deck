@@ -17,6 +17,10 @@
 //! `DynamicTexture`. `nothing` in their place only measures the player, and `empty` how many frames per second
 //! an empty window gets here at best. `flashes` says at which time of the day the first video turns from dark to
 //! bright, to compare that with a recording of the private sound output.
+//!
+//! With three videos (3440x1440 and two of 1920x1080) in a headless KWin, both ways and an empty window alike got
+//! about 55 frames per second, so that is the most this compositor gives. An image takes the main thread up to
+//! 0.8 ms more per frame than a texture, and the player 1 ms, which is not enough to do without the simpler `RenderImage`.
 
 use deck_core::flume;
 use deck_core::media::{PixelFormat, VideoFrame};
