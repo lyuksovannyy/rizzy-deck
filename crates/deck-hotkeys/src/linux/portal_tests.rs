@@ -27,6 +27,7 @@ fn only_changes_of_the_app_are_registered_anew() {
         description: String::new(),
         granted: true,
         asked: None,
+        changing: Vec::new(),
     };
     let known = BTreeMap::from([
         ("same".into(), known("CTRL+F1")),
@@ -82,6 +83,7 @@ fn renamed_bindings_keep_the_id_that_the_desktop_knows() {
         description: String::new(),
         granted: true,
         asked: None,
+        changing: Vec::new(),
     };
     known.list.insert(old.into(), registered.clone());
     assert_eq!(id(&known, new), old);
@@ -209,6 +211,8 @@ struct Desktop {
     slow_answers: Duration,
     /// How long it takes to change them.
     slow_changes: Duration,
+    /// The service does not take a new default.
+    refuses_defaults: bool,
     /// The keys that another program has.
     taken: Vec<String>,
     /// The new shortcuts whose keys another one had: the desktop asks about these in another way.
@@ -388,13 +392,16 @@ impl Kde {
         id: Vec<String>,
         keys: Vec<(Vec<i32>,)>,
         flags: u32,
-    ) -> Vec<(Vec<i32>,)> {
+    ) -> zbus::fdo::Result<Vec<(Vec<i32>,)>> {
         let mut desktop = self.0.lock();
         if flags == 8 {
+            if desktop.refuses_defaults {
+                return Err(zbus::fdo::Error::Failed("not now".into()));
+            }
             let default = unraw_all(&keys);
             desktop.calls.push(format!("default {}: {default}", id[1]));
             desktop.defaults.insert(id[1].clone(), default);
-            return keys;
+            return Ok(keys);
         }
         let known = desktop
             .list
@@ -410,10 +417,10 @@ impl Kde {
             .calls
             .push(format!("on {} with {which} and {flags}", id[1]));
         if desktop.loses_keys {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         desktop.away.remove(&id[1]);
-        known
+        Ok(known)
     }
 }
 
@@ -896,6 +903,9 @@ fn a_renamed_binding_keeps_the_keys_of_the_user() {
         .unwrap();
     app.expect(new, BindingState::Active, Some("Meta+K"));
     assert!(bus.asked().is_empty());
+    // A desktop where the user assigns the keys in a file needs the name that it has.
+    assert_eq!(app.hub.desktop_id(new).as_deref(), Some(old));
+    assert_eq!(app.hub.desktop_id("command:a.b").unwrap(), "command:a.b");
     bus.press(old, true);
     app.hears(new, HotkeyState::Pressed);
 }
@@ -1605,6 +1615,64 @@ fn the_own_keys_work_when_the_service_does_not_answer() {
     bus.desktop.lock().slow_changes = Duration::ZERO;
     app.orders.send(Message::Rebind).unwrap();
     assert_eq!(app.has("a", 8), []);
+}
+
+/// With only a further combination left there, that is the user's choice, and it is not taken away with
+/// the option.
+#[test]
+#[ignore = "starts a dbus-daemon"]
+fn a_combination_that_the_user_kept_alone_outlives_the_option() {
+    let bus = Bus::start();
+    let app = bus.app();
+    app.bind_all(&[("a", "F13", true)]);
+    assert_eq!(app.has("a", 8), []);
+    bus.edit("a", "Ctrl+F13");
+    app.expect("a", BindingState::Active, Some("Ctrl+F13"));
+    bus.calls();
+    app.bind_all(&[("a", "F13", false)]);
+    wait_until("the default", || bus.desktop.lock().defaults["a"] == "F13");
+    app.expect("a", BindingState::Active, Some("Ctrl+F13"));
+    assert_eq!(bus.calls(), ["default a: F13"]);
+}
+
+#[test]
+#[ignore = "starts a dbus-daemon"]
+fn what_the_deck_took_away_comes_back_after_an_interruption() {
+    let bus = Bus::start();
+    {
+        let app = bus.app();
+        app.bind_all(&[("a", "F13", true), ("b", "F14", true)]);
+        assert_eq!((app.has("a", 8), app.has("b", 8)), (vec![], vec![]));
+        bus.calls();
+        bus.desktop.lock().refuses_defaults = true;
+        // One that fails does not keep the other from its turn.
+        app.bind_all(&[("a", "F13", false), ("b", "F14", false)]);
+        assert_eq!((app.has("a", 1), app.has("b", 1)), (vec![], vec![]));
+        assert_eq!(bus.calls(), ["keys a: F13", "keys b: F14"]);
+        assert_eq!(bus.desktop.lock().defaults["a"], ALL_OF_F13);
+    }
+    // The next start knows whose doing it was.
+    bus.desktop.lock().refuses_defaults = false;
+    let app = bus.app();
+    app.bind_all(&[("a", "F13", true), ("b", "F14", false)]);
+    assert_eq!((app.has("a", 8), app.has("b", 1)), (vec![], vec![]));
+    assert_eq!(bus.desktop.lock().defaults["b"], "F14");
+}
+
+#[test]
+#[ignore = "starts a dbus-daemon"]
+fn a_change_that_failed_is_tried_again_without_a_new_session() {
+    let bus = Bus::start();
+    let app = bus.app();
+    app.bind_all(&[("a", "F13", true)]);
+    assert_eq!(app.has("a", 8), []);
+    bus.desktop.lock().refuses_defaults = true;
+    app.bind_all(&[("a", "F13", false)]);
+    assert_eq!(app.has("a", 1), []);
+    let sessions = bus.desktop.lock().sessions;
+    bus.desktop.lock().refuses_defaults = false;
+    wait_until("the default", || bus.desktop.lock().defaults["a"] == "F13");
+    assert_eq!(bus.desktop.lock().sessions, sessions);
 }
 
 /// GNOME has one key for each entry.

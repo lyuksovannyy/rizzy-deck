@@ -21,6 +21,10 @@
 //! they are always the keys that the deck has given it, so whatever is missing was taken away there. A
 //! combination that another program has is not in them, and is tried again with the next bind.
 //!
+//! The keys and the default are two calls, and the second may never come. So the combinations that are
+//! about to change are written down before the first ([`Asked::changing`]) and crossed out after the
+//! second. As long as they are there, they are the deck's own doing, whatever the two lists say.
+//!
 //! What this rests on was read in the source of kglobalacceld and KWin 6.8. It was run against a
 //! stand-in for the service only.
 
@@ -46,6 +50,8 @@ const DBUS: &str = "org.freedesktop.DBus";
 const PATIENCE: Duration = Duration::from_millis(250);
 /// The same while nothing waits. KWin may be busy, as it is after the login.
 const LONG_PATIENCE: Duration = Duration::from_secs(2);
+/// After this many bindings that the service did not deal with, the others are not tried any more.
+const MOST_FAILURES: usize = 3;
 /// `KGlobalAccelD::SetPresent`: the shortcut works from now on. Without `NoAutoloading` the service
 /// keeps the keys it has, so nothing that the user has chosen can change.
 const SET_PRESENT: u32 = 2;
@@ -111,6 +117,8 @@ pub(super) struct Asked<'a> {
     /// Whether the service was first asked for the keys that the app wants now. It never forgets the
     /// first ones, which are its default.
     pub is_default_ours: bool,
+    /// The further keys that [`Kde::settle`] began to add or to take away, and did not finish.
+    pub changing: Vec<i32>,
 }
 
 /// The keys of a binding.
@@ -124,7 +132,7 @@ pub(super) struct Found {
 /// What [`Kde::settle`] did.
 #[derive(Default)]
 pub(super) struct Settled {
-    /// The bindings whose further keys are not dealt with, because the service did not answer.
+    /// The bindings that are not dealt with, because the service did not answer.
     pub failed: BTreeSet<u64>,
     /// Those whose default is now what the app wants.
     pub is_default_ours: BTreeSet<u64>,
@@ -161,84 +169,60 @@ impl Kde {
 
     /// Gives each binding its further keys, and takes away those that it is no longer to have. For
     /// entries that the service has. Never as an answer to a change that the service reports, which may
-    /// be of this.
+    /// be of this. `note` keeps what is to be the next [`Asked::changing`] of a binding.
     pub fn settle(
         &self,
         app_id: &str,
         bindings: &[Asked<'_>],
         parse: impl Fn(&str) -> Option<Shortcut>,
+        mut note: impl FnMut(&Binding, &[i32]),
     ) -> Settled {
         let mut settled = Settled::default();
-        let result = self.try_to_settle(app_id, bindings, parse, &mut settled);
-        if let Err(error) = result {
-            log::warn!("KDE did not take the shortcuts with more modifiers: {error}");
-            let has_more = bindings.iter().filter(|it| !it.binding.also.is_empty());
-            settled.failed = has_more.map(|it| it.binding.token).collect();
-        }
-        settled
-    }
-
-    fn try_to_settle(
-        &self,
-        app_id: &str,
-        bindings: &[Asked<'_>],
-        parse: impl Fn(&str) -> Option<Shortcut>,
-        settled: &mut Settled,
-    ) -> zbus::Result<()> {
         if bindings.is_empty() {
-            return Ok(());
+            return settled;
         }
-        let connection = open(self.address.as_deref(), LONG_PATIENCE)?;
-        if !is_running(&connection)? {
-            return Ok(());
-        }
-        let set = |id: &ActionId, keys: &RawKeys| {
-            let body = (id.to_vec(), keys);
-            call::<()>(&connection, "setForeignShortcutKeys", &body)
+        let connection = open(self.address.as_deref(), LONG_PATIENCE);
+        let connection = connection.and_then(|it| Ok(is_running(&it)?.then_some(it)));
+        let connection = match connection {
+            Ok(Some(connection)) => connection,
+            Ok(None) => return settled,
+            Err(error) => {
+                log::warn!("KDE did not take the shortcuts with more modifiers: {error}");
+                settled.failed = bindings.iter().map(|it| it.binding.token).collect();
+                return settled;
+            }
+        };
+        let service = Entries {
+            connection: &connection,
+            app_id,
+        };
+        let failed = |settled: &mut Settled, binding: &Binding, error: &zbus::Error| {
+            log::warn!("KDE did not take the keys of {:?}: {error}", binding.id);
+            settled.failed.insert(binding.token);
         };
         // First everything that goes, as another shortcut may be waiting for it.
         let mut plans = Vec::new();
         for asked in bindings {
-            let id = action_id(app_id, asked.binding);
-            let raw: RawKeys = call(&connection, "shortcutKeys", &(id.to_vec(),))?;
-            let default: RawKeys = call(&connection, "defaultShortcutKeys", &(id.to_vec(),))?;
-            let Some(base) = base_of(asked, &raw, &default, &parse) else {
+            if settled.failed.len() >= MOST_FAILURES {
+                settled.failed.insert(asked.binding.token);
                 continue;
-            };
-            let extras = extras_of(asked.binding, base);
-            let mut plan = Plan::new(base, extras, raw, default);
-            if plan.take_away() {
-                set(&id, &plan.raw)?;
             }
-            plans.push((asked.binding.token, id, plan));
+            match service.take_away(asked, &parse, &mut settled, &mut note) {
+                Ok(plan) => plans.extend(plan.map(|plan| (asked.binding, plan))),
+                Err(error) => failed(&mut settled, asked.binding, &error),
+            }
         }
-        for (token, id, mut plan) in plans {
-            let mut free = Vec::new();
-            for number in plan.additions() {
-                let body = (key_of(number), app_id);
-                if call(&connection, "globalShortcutAvailable", &body)? {
-                    free.push(number);
-                }
+        for (binding, plan) in plans {
+            if settled.failed.len() >= MOST_FAILURES {
+                settled.failed.insert(binding.token);
+                continue;
             }
-            if !free.is_empty() {
-                plan.raw.extend(free.into_iter().map(key_of));
-                set(&id, &plan.raw)?;
-                // Something else may have been faster.
-                plan.raw = call(&connection, "shortcutKeys", &(id.to_vec(),))?;
-            }
-            // Only now: if this is the end, the next start finds keys that the default does not have, and
-            // puts that right.
-            let default = plan.new_default();
-            if !is_same(&default, &plan.default) {
-                let body = (id.to_vec(), &default, IS_DEFAULT);
-                call::<RawKeys>(&connection, "setShortcutKeys", &body)?;
-                if has(&default, plan.base) {
-                    settled.is_default_ours.insert(token);
-                }
+            if let Err(error) = service.add(binding, plan, &mut settled, &mut note) {
+                failed(&mut settled, binding, &error);
             }
         }
         let _ = connection.close();
-        Ok(())
+        settled
     }
 
     /// Asks for the keys of all bindings that there are. What was known before about those that get no
@@ -421,6 +405,102 @@ fn call<R: DeserializeOwned + Type>(
     reply.body().deserialize()
 }
 
+/// The entries of the app, for [`Kde::settle`].
+struct Entries<'a> {
+    connection: &'a Connection,
+    app_id: &'a str,
+}
+
+impl Entries<'_> {
+    fn set_keys(&self, id: &ActionId, keys: &RawKeys) -> zbus::Result<()> {
+        let body = (id.to_vec(), keys);
+        call(self.connection, "setForeignShortcutKeys", &body)
+    }
+
+    /// Makes this the default of an entry, unless it is.
+    fn set_default(
+        &self,
+        binding: &Binding,
+        plan: &mut Plan,
+        default: RawKeys,
+        settled: &mut Settled,
+    ) -> zbus::Result<()> {
+        if is_same(&default, &plan.default) {
+            return Ok(());
+        }
+        let id = action_id(self.app_id, binding);
+        let body = (id.to_vec(), &default, IS_DEFAULT);
+        call::<RawKeys>(self.connection, "setShortcutKeys", &body)?;
+        if has(&default, plan.base) {
+            settled.is_default_ours.insert(binding.token);
+        }
+        plan.default = default;
+        Ok(())
+    }
+
+    /// Takes away what a binding is no longer to have. Returns what is left to do for it, or `None` if
+    /// the number of its keys is not known.
+    fn take_away(
+        &self,
+        asked: &Asked<'_>,
+        parse: impl Fn(&str) -> Option<Shortcut>,
+        settled: &mut Settled,
+        note: &mut impl FnMut(&Binding, &[i32]),
+    ) -> zbus::Result<Option<Plan>> {
+        let binding = asked.binding;
+        let id = action_id(self.app_id, binding);
+        let raw: RawKeys = call(self.connection, "shortcutKeys", &(id.to_vec(),))?;
+        let default: RawKeys = call(self.connection, "defaultShortcutKeys", &(id.to_vec(),))?;
+        let Some(base) = base_of(asked, &raw, &default, parse) else {
+            return Ok(None);
+        };
+        let extras = extras_of(binding, base);
+        let mut plan = Plan::new(base, extras, raw, default, asked.changing.clone());
+        let less = plan.default_without_what_is_over();
+        let over = plan.take_away();
+        if !over.is_empty() {
+            plan.begin(&over);
+            note(binding, &plan.changing);
+            self.set_keys(&id, &plan.raw)?;
+        }
+        // At once, so that nothing that happens to another binding comes between the two.
+        self.set_default(binding, &mut plan, less, settled)?;
+        plan.end_of_taking_away();
+        note(binding, &plan.changing);
+        Ok(Some(plan))
+    }
+
+    /// Adds what a binding is to have and nothing else has.
+    fn add(
+        &self,
+        binding: &Binding,
+        mut plan: Plan,
+        settled: &mut Settled,
+        note: &mut impl FnMut(&Binding, &[i32]),
+    ) -> zbus::Result<()> {
+        let id = action_id(self.app_id, binding);
+        let mut free = Vec::new();
+        for number in plan.additions() {
+            let body = (key_of(number), self.app_id);
+            if call(self.connection, "globalShortcutAvailable", &body)? {
+                free.push(number);
+            }
+        }
+        if !free.is_empty() {
+            plan.begin(&free);
+            note(binding, &plan.changing);
+            plan.raw.extend(free.into_iter().map(key_of));
+            self.set_keys(&id, &plan.raw)?;
+            // Something else may have been faster.
+            plan.raw = call(self.connection, "shortcutKeys", &(id.to_vec(),))?;
+        }
+        let default = plan.new_default();
+        self.set_default(binding, &mut plan, default, settled)?;
+        note(binding, &[]);
+        Ok(())
+    }
+}
+
 /// Asks for the keys of one binding. `None` if the service has none for it: then it cannot be lifted.
 fn ask(
     connection: &Connection,
@@ -582,10 +662,18 @@ struct Plan {
     extras: Vec<i32>,
     raw: RawKeys,
     default: RawKeys,
+    /// See [`Asked::changing`].
+    changing: Vec<i32>,
 }
 
 impl Plan {
-    fn new(base: i32, extras: Vec<i32>, mut raw: RawKeys, mut default: RawKeys) -> Self {
+    fn new(
+        base: i32,
+        extras: Vec<i32>,
+        mut raw: RawKeys,
+        mut default: RawKeys,
+        changing: Vec<i32>,
+    ) -> Self {
         // The service has an empty one in the place of a key that it did not take.
         for keys in [&mut raw, &mut default] {
             keys.retain(|(key,)| key.iter().any(|code| *code != 0));
@@ -595,7 +683,28 @@ impl Plan {
             extras,
             raw,
             default,
+            changing,
         }
+    }
+
+    /// These are about to change.
+    fn begin(&mut self, numbers: &[i32]) {
+        self.changing.extend(numbers);
+        self.changing.sort_unstable();
+        self.changing.dedup();
+    }
+
+    /// What was to go is gone, also from the default. The others are still to be looked at.
+    fn end_of_taking_away(&mut self) {
+        self.changing.retain(|number| self.extras.contains(number));
+    }
+
+    /// Whether the default says that the deck has added this one, and nothing came between. A default
+    /// without the shortcut's own keys is of a shortcut that the app asked for earlier.
+    fn was_given(&self, number: i32) -> bool {
+        has(&self.default, self.base)
+            && has(&self.default, number)
+            && !self.changing.contains(&number)
     }
 
     /// Whether the deck has added this one earlier, and it is no longer wanted.
@@ -603,20 +712,21 @@ impl Plan {
         number_of(key).is_some_and(|number| {
             number != self.base
                 && is_same_key(number, self.base)
-                && has(&self.default, number)
+                && (self.was_given(number) || self.changing.contains(&number))
                 && !self.extras.contains(&number)
         })
     }
 
-    /// Takes away what is no longer wanted. Whether there was something.
-    fn take_away(&mut self) -> bool {
-        let before = self.raw.len();
-        let left: RawKeys = (self.raw.iter())
-            .filter(|key| !self.is_over(key))
-            .cloned()
-            .collect();
+    /// Takes away what is no longer wanted, and returns that. Nothing if the user has taken the
+    /// shortcut's own keys away: the others are what they have chosen instead.
+    fn take_away(&mut self) -> Vec<i32> {
+        if !has(&self.raw, self.base) {
+            return Vec::new();
+        }
+        let (over, left): (RawKeys, RawKeys) =
+            (self.raw.iter().cloned()).partition(|key| self.is_over(key));
         self.raw = left;
-        self.raw.len() != before
+        numbers(&over).collect()
     }
 
     /// What is to be added if it is free: not what the user has taken away. Nothing if the user has
@@ -625,21 +735,23 @@ impl Plan {
         if !has(&self.raw, self.base) {
             return Vec::new();
         }
-        let is_new = |number: &i32| !has(&self.raw, *number) && !has(&self.default, *number);
+        let is_new = |number: &i32| !has(&self.raw, *number) && !self.was_given(*number);
         self.extras.iter().copied().filter(is_new).collect()
+    }
+
+    /// The default for the time until [`Self::new_default`].
+    fn default_without_what_is_over(&self) -> RawKeys {
+        let default = self.default.iter();
+        default.filter(|key| !self.is_over(key)).cloned().collect()
     }
 
     /// The default, once `raw` is what the entry has.
     fn new_default(&self) -> RawKeys {
-        if !has(&self.raw, self.base) {
-            let default = self.default.iter();
-            return default.filter(|key| !self.is_over(key)).cloned().collect();
+        // Either the user has chosen other keys, or the option is off.
+        if !has(&self.raw, self.base) || self.extras.is_empty() {
+            return self.default_without_what_is_over();
         }
-        if self.extras.is_empty() && !self.default.iter().any(|key| self.is_over(key)) {
-            // The option was never on.
-            return self.default.clone();
-        }
-        let is_given = |number: &i32| has(&self.raw, *number) || has(&self.default, *number);
+        let is_given = |number: &i32| has(&self.raw, *number) || self.was_given(*number);
         let given = self.extras.iter().copied().filter(is_given);
         std::iter::once(self.base)
             .chain(given)
@@ -767,15 +879,38 @@ mod tests {
         numbers.iter().copied().map(key_of).collect()
     }
 
-    /// The keys and the default after a bind, with the combinations that something else has.
-    fn settle(extras: &[i32], raw: &[i32], default: &[i32], taken: &[i32]) -> (RawKeys, RawKeys) {
-        let mut plan = Plan::new(F13, extras.to_vec(), list(raw), list(default));
-        plan.take_away();
+    fn settle_plan(mut plan: Plan, taken: &[i32]) -> (RawKeys, RawKeys) {
+        let less = plan.default_without_what_is_over();
+        let over = plan.take_away();
+        plan.begin(&over);
+        plan.default = less;
+        plan.end_of_taking_away();
         let free = plan.additions().into_iter();
         let free: Vec<_> = free.filter(|it| !taken.contains(it)).collect();
+        plan.begin(&free);
         plan.raw.extend(free.into_iter().map(key_of));
         let default = plan.new_default();
         (plan.raw, default)
+    }
+
+    /// The keys and the default after a bind, with the combinations that something else has.
+    fn settle(extras: &[i32], raw: &[i32], default: &[i32], taken: &[i32]) -> (RawKeys, RawKeys) {
+        let plan = Plan::new(F13, extras.to_vec(), list(raw), list(default), Vec::new());
+        settle_plan(plan, taken)
+    }
+
+    /// The same after a bind that ended while these were changing.
+    fn settle_after(
+        extras: &[i32],
+        raw: &[i32],
+        default: &[i32],
+        changing: &[i32],
+    ) -> (RawKeys, RawKeys) {
+        let changing = changing.to_vec();
+        settle_plan(
+            Plan::new(F13, extras.to_vec(), list(raw), list(default), changing),
+            &[],
+        )
     }
 
     #[test]
@@ -828,8 +963,57 @@ mod tests {
         assert_eq!(settle(&extras, &[OTHER], &[F13], &[]), other);
         let left = settle(&extras, &[F13 | CTRL], &ALL, &[]);
         assert_eq!(left, (list(&[F13 | CTRL]), list(&ALL)));
-        let left = settle(&[], &[F13 | CTRL, OTHER], &ALL, &[]);
-        assert_eq!(left, (list(&[OTHER]), list(&[F13])));
+        // The option is off, or a combination is another shortcut's now. What is left is the user's.
+        for keys in [&[F13 | CTRL, OTHER][..], &[F13 | CTRL]] {
+            let left = settle(&[], keys, &ALL, &[]);
+            assert_eq!(left, (list(keys), list(&[F13])));
+        }
+        let left = settle(&[F13 | SHIFT], &[F13 | CTRL], &ALL, &[]);
+        assert_eq!(left, (list(&[F13 | CTRL]), list(&[F13, F13 | SHIFT])));
+    }
+
+    #[test]
+    fn what_an_interruption_left_is_not_the_users_doing() {
+        const ALL: [i32; 3] = [F13, F13 | CTRL, F13 | SHIFT];
+        let extras = [F13 | CTRL, F13 | SHIFT];
+        let all = (list(&ALL), list(&ALL));
+        let plain = (list(&[F13]), list(&[F13]));
+        // Taken away, but still in the default. Then the option is on again, or still off.
+        assert_eq!(settle_after(&extras, &[F13], &ALL, &extras), all);
+        assert_eq!(settle_after(&[], &[F13], &ALL, &extras), plain);
+        // Not even taken away.
+        assert_eq!(settle_after(&extras, &ALL, &ALL, &extras), all);
+        assert_eq!(settle_after(&[], &ALL, &ALL, &extras), plain);
+        // Added, but not in the default yet. Then the option is off, or still on.
+        assert_eq!(settle_after(&[], &ALL, &[F13], &extras), plain);
+        assert_eq!(settle_after(&extras, &ALL, &[F13], &extras), all);
+        // Only one was traded, and comes back. The other was removed by the user.
+        let (raw, default) = settle_after(&extras, &[F13], &ALL, &[F13 | CTRL]);
+        assert_eq!(raw, list(&[F13, F13 | CTRL]));
+        assert_eq!(default, list(&ALL));
+    }
+
+    #[test]
+    fn the_default_of_an_earlier_shortcut_is_not_what_the_deck_added() {
+        // The app took Ctrl+F13 over from the desktop's settings, where the user added F13 again.
+        let raw = [F13 | CTRL, F13];
+        let plan = |extras: &[i32]| {
+            let extras = extras.to_vec();
+            Plan::new(F13 | CTRL, extras, list(&raw), list(&[F13]), Vec::new())
+        };
+        let left = (list(&raw), list(&[F13]));
+        assert_eq!(settle_plan(plan(&[]), &[]), left);
+        // With the option on it stays as well, and the default is that of the shortcut.
+        let (raw, default) = settle_plan(plan(&[F13 | CTRL | SHIFT]), &[]);
+        assert_eq!(raw, list(&[F13 | CTRL, F13, F13 | CTRL | SHIFT]));
+        assert_eq!(default, list(&[F13 | CTRL, F13 | CTRL | SHIFT]));
+        assert_eq!(
+            settle_plan(
+                Plan::new(F13 | CTRL, Vec::new(), raw, default, Vec::new()),
+                &[]
+            ),
+            (list(&[F13 | CTRL, F13]), list(&[F13 | CTRL]))
+        );
     }
 
     #[test]

@@ -61,6 +61,11 @@ pub(crate) trait Backend: Send {
         Ok(())
     }
 
+    /// The name by which the desktop knows the binding with this id. `None` if no desktop does.
+    fn desktop_id(&self, _id: &str) -> Option<String> {
+        None
+    }
+
     /// Opens the desktop's settings for these shortcuts. `None` if it has none.
     fn open_settings(&mut self) -> Option<Receiver<Result<(), HotkeyError>>> {
         None
@@ -184,6 +189,12 @@ impl Hub {
             })
         };
         bindings.into_iter().filter_map(use_of).collect()
+    }
+
+    /// See [`HotkeyManager::desktop_id`](crate::HotkeyManager::desktop_id).
+    pub fn desktop_id(&self, id: &str) -> Option<String> {
+        let inner = self.inner.lock();
+        (inner.backends.iter()).find_map(|backend| backend.desktop_id(id))
     }
 
     #[cfg(test)]

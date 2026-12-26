@@ -150,6 +150,13 @@ impl HotkeyManager {
         self.hub.uses_of(shortcut)
     }
 
+    /// The name by which the desktop knows the binding with this id, for the configuration of a desktop
+    /// where the user assigns the keys there. It is the former one for a binding that was renamed since
+    /// it was registered first. `None` where no desktop has a say. Cheap.
+    pub fn desktop_id(&self, id: &str) -> Option<String> {
+        self.hub.desktop_id(id)
+    }
+
     /// The new status of each binding that changes, such as when the user edits its keys in the
     /// desktop's settings.
     pub fn status_changes(&self) -> flume::Receiver<BindingStatus> {

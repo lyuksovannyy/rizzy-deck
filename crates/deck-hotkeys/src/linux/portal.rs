@@ -94,6 +94,8 @@ enum Message {
 pub(super) struct Portal {
     orders: Sender<Message>,
     availability: Arc<Mutex<Result<(), String>>>,
+    /// The ids that the desktop knows by another name, with that name.
+    names: Arc<Mutex<Keys>>,
     /// Or why there is none.
     thread: Result<JoinHandle<()>, String>,
     /// [`OwnInput`] only knows it as long as this backend has it.
@@ -142,6 +144,7 @@ impl Portal {
     ) -> Self {
         let (orders, inbox) = flume::unbounded();
         let availability = Arc::new(Mutex::new(Err("Still being checked.".to_owned())));
+        let names = Arc::<Mutex<Keys>>::default();
         let file = (config.state_dir.as_ref()).map(|dir| {
             dir.join("shortcuts")
                 .join(format!("{}.json", config.app_id))
@@ -165,6 +168,7 @@ impl Portal {
             config: config.clone(),
             address,
             availability: Arc::clone(&availability),
+            names: Arc::clone(&names),
             sender: orders.clone(),
             inbox,
             known: Known::load(file),
@@ -198,6 +202,7 @@ impl Portal {
         Self {
             orders,
             availability,
+            names,
             thread,
             _gate: gate,
         }
@@ -244,6 +249,11 @@ impl Backend for Portal {
         .into())
     }
 
+    fn desktop_id(&self, id: &str) -> Option<String> {
+        let names = self.names.lock();
+        Some(names.get(id).cloned().unwrap_or_else(|| id.to_owned()))
+    }
+
     fn open_settings(&mut self) -> Option<Receiver<Result<(), HotkeyError>>> {
         let (answer, receiver) = flume::bounded(1);
         let _ = self.orders.send(Message::Settings(answer));
@@ -272,6 +282,10 @@ struct Registered {
     /// Not known for entries of earlier versions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     asked: Option<String>,
+    /// The further keys that KDE was being given or that were being taken away when this was written; see
+    /// [`Asked::changing`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    changing: Vec<i32>,
 }
 
 #[derive(Debug, Default)]
@@ -303,6 +317,28 @@ impl Known {
             Some(former) if !is_known(&id) && is_known(&former) => former,
             _ => id,
         }
+    }
+
+    /// Remembers which further keys of a binding are changing ([`Asked::changing`]).
+    fn set_changing(&mut self, binding: &Binding, layout: &Layout, changing: &[i32]) {
+        let before = self.list.get(&binding.id);
+        if before.map_or(&[][..], |it| &it.changing) == changing {
+            return;
+        }
+        let Some(trigger) = layout.to_portal(binding.shortcut) else {
+            return;
+        };
+        self.change(|known| {
+            // It is missing if the file was lost.
+            let entry = (known.entry(binding.id.clone())).or_insert_with(|| Registered {
+                trigger,
+                description: binding.description.clone(),
+                granted: false,
+                asked: None,
+                changing: Vec::new(),
+            });
+            entry.changing = changing.to_vec();
+        });
     }
 
     fn change(&mut self, change: impl FnOnce(&mut BTreeMap<String, Registered>)) {
@@ -565,6 +601,7 @@ struct Worker {
     config: HotkeyConfig,
     address: Option<String>,
     availability: Arc<Mutex<Result<(), String>>>,
+    names: Arc<Mutex<Keys>>,
     /// For the thread that reads the connection.
     sender: Sender<Message>,
     inbox: Receiver<Message>,
@@ -609,8 +646,7 @@ impl Worker {
                 Some(next) => match self.inbox.recv_deadline(next) {
                     Ok(message) => message,
                     Err(flume::RecvTimeoutError::Timeout) if self.due != Some(next) => {
-                        let bindings = self.wanted.clone();
-                        self.follow_keys(&bindings);
+                        self.ask_once_more();
                         continue;
                     }
                     Err(flume::RecvTimeoutError::Timeout) => {
@@ -657,9 +693,15 @@ impl Worker {
     }
 
     fn take(&mut self, mut bindings: Vec<Binding>, prune: bool) {
+        let mut names = Keys::new();
         for binding in &mut bindings {
-            binding.id = self.known.desktop_id(std::mem::take(&mut binding.id));
+            let id = self.known.desktop_id(binding.id.clone());
+            let former = std::mem::replace(&mut binding.id, id);
+            if former != binding.id {
+                names.insert(former, binding.id.clone());
+            }
         }
+        *self.names.lock() = names;
         let ids = |bindings: &[Binding]| -> BTreeSet<String> {
             let parts = bindings.iter().flat_map(|it| parts(it, self.has_groups));
             parts.map(|(id, _)| id).collect()
@@ -972,6 +1014,7 @@ impl Worker {
                     description: it.description,
                     granted: false,
                     asked: None,
+                    changing: Vec::new(),
                 });
                 entry.asked = Some(it.trigger);
             }
@@ -989,15 +1032,22 @@ impl Worker {
         if self.hyprland.is_some() || self.has_groups {
             return BTreeSet::new();
         }
-        let asked: Vec<Asked<'_>> = (bindings.iter())
-            .map(|binding| Asked {
-                binding,
-                text: texts.get(&binding.id).map_or("", String::as_str),
-                is_default_ours: self.is_default_ours(binding),
-            })
-            .collect();
-        let parse = |text: &str| self.layout.parse(text);
-        let settled = self.kde.settle(&self.config.app_id, &asked, parse);
+        let asked = (bindings.iter()).map(|binding| {
+            let text = texts.get(&binding.id).map_or("", String::as_str);
+            self.asked(binding, text)
+        });
+        let asked: Vec<Asked<'_>> = asked.collect();
+        let Self {
+            kde,
+            config,
+            known,
+            layout,
+            ..
+        } = self;
+        let parse = |text: &str| layout.parse(text);
+        let settled = kde.settle(&config.app_id, &asked, parse, |binding, changing| {
+            known.set_changing(binding, layout, changing);
+        });
         let ours = (bindings.iter()).filter(|it| settled.is_default_ours.contains(&it.token));
         let ours: Vec<(String, Option<String>)> = ours
             .map(|it| (it.id.clone(), self.layout.to_portal(it.shortcut)))
@@ -1012,6 +1062,34 @@ impl Worker {
         settled.failed
     }
 
+    /// A binding, for KDE's service.
+    fn asked<'a>(&self, binding: &'a Binding, text: &'a str) -> Asked<'a> {
+        let known = self.known.list.get(&binding.id);
+        Asked {
+            binding,
+            text,
+            is_default_ours: self.is_default_ours(binding),
+            changing: known.map(|it| it.changing.clone()).unwrap_or_default(),
+        }
+    }
+
+    /// Asks again for what the desktop did not answer.
+    fn ask_once_more(&mut self) {
+        let bindings = self.wanted.clone();
+        let is_unsettled = |it: &&Binding| self.unsettled.contains(&it.token);
+        let unsettled: Vec<&Binding> = bindings.iter().filter(is_unsettled).collect();
+        if !unsettled.is_empty() {
+            let texts = self.texts.clone();
+            self.unsettled = self.settle(&unsettled, &texts);
+        }
+        self.follow_keys(&bindings);
+        for binding in unsettled {
+            let known = self.known.list.get(&binding.id);
+            let had_keys = known.is_some_and(|known| known.granted);
+            self.report(binding, had_keys);
+        }
+    }
+
     /// Finds out which keys run the bindings, and tells it to whoever presses keys.
     fn follow_keys(&mut self, bindings: &[Binding]) {
         if let Some(hyprland) = &self.hyprland {
@@ -1021,11 +1099,7 @@ impl Worker {
         }
         let texts: Vec<String> = bindings.iter().map(|it| self.text_of(it)).collect();
         let asked: Vec<Asked<'_>> = (bindings.iter().zip(&texts))
-            .map(|(binding, text)| Asked {
-                binding,
-                text,
-                is_default_ours: self.is_default_ours(binding),
-            })
+            .map(|(binding, text)| self.asked(binding, text))
             .collect();
         let parse = |text: &str| self.layout.parse(text);
         let mut answers = self.kde.fill(&self.config.app_id, &asked, parse);
@@ -1055,7 +1129,9 @@ impl Worker {
             let token = binding.token;
             in_force.push(InForce { token, keys });
         }
-        if answers.ask_again {
+        // A desktop that refuses to change them is not asked for ever.
+        let is_unsettled = !self.unsettled.is_empty() && self.unanswered < REFUSALS;
+        if answers.ask_again || is_unsettled {
             let delay = FIRST_RETRY * 2u32.pow(self.unanswered.min(DOUBLINGS));
             self.ask_again = Some(Instant::now() + delay);
             self.unanswered = self.unanswered.saturating_add(1);
@@ -1140,6 +1216,7 @@ impl Worker {
                 let granted =
                     working.contains(&it.id) || before.is_some_and(|before| before.granted);
                 let asked = before.and_then(|before| before.asked.clone());
+                let changing = before.map(|before| before.changing.clone());
                 known.insert(
                     it.id.clone(),
                     Registered {
@@ -1147,6 +1224,7 @@ impl Worker {
                         description: it.description.clone(),
                         granted,
                         asked,
+                        changing: changing.unwrap_or_default(),
                     },
                 );
             }
