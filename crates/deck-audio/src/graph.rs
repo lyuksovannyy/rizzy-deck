@@ -138,6 +138,8 @@ pub(crate) struct ChannelInit {
     pub input_gain: f32,
     pub muted: bool,
     pub solo: bool,
+    /// Kept out of the microphone mix from the first block on.
+    pub held: bool,
     /// Fader and mute per mix.
     pub sends: [(f32, bool); MixId::COUNT],
     pub meter: MeterInput,
@@ -177,7 +179,7 @@ impl Channel {
             input_gain: ramp(init.input_gain),
             gate: ramp(if init.muted { 0.0 } else { 1.0 }),
             solo: init.solo,
-            held: false,
+            held: init.held,
             processor: None,
             // The faders fade in from silence, so a channel never starts with a click.
             sends: init.sends.map(|(fader, muted)| MixSend {

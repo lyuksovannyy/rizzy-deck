@@ -210,6 +210,8 @@ struct Control {
     unused: HashSet<Endpoint>,
     /// Whether somebody looks at the meters.
     metering: bool,
+    /// The user is muted, so a microphone starts [held](ChannelRuntime::held).
+    holds_microphones: bool,
     next_id: u64,
     /// Things from the mix thread that are dropped once the lock is released, since dropping a
     /// processor runs foreign code.
@@ -267,6 +269,7 @@ impl MixerHandle {
                     captures: HashMap::new(),
                     unused: HashSet::new(),
                     metering: true,
+                    holds_microphones: false,
                     next_id: 1,
                     trash: Vec::new(),
                 }),
@@ -465,22 +468,30 @@ impl MixerHandle {
         })
     }
 
-    /// Keeps these channels out of the [`Microphone`](MixId::Microphone) mix, and lets the others in
-    /// again, as far as their sends allow it. That is how the user is muted while sounds go on. It is
-    /// no setting of the channels: [`Self::config`] does not show it, and a new channel is not held.
-    pub fn hold_from_microphone(&self, held: &[ChannelId]) -> Result<(), AudioError> {
+    /// Mutes the user while sounds go on: keeps `voices` out of the [`Microphone`](MixId::Microphone)
+    /// mix, and lets the other channels in, as far as their sends allow it. `None` ends that. It is no
+    /// setting of the channels: [`Self::config`] does not show it.
+    ///
+    /// Until then a channel that gets a [microphone](SourceConfig::is_microphone) as its source, or is
+    /// added with one, is kept out from its first block on. `seen` is the configuration that `voices` was
+    /// made from: a channel with another source by now is not let in because of it.
+    pub fn hold_from_microphone(
+        &self,
+        seen: &MixerConfig,
+        voices: Option<&[ChannelId]>,
+    ) -> Result<(), AudioError> {
         let mut control = self.shared.control.lock();
-        let channels = control.config.channels.iter();
-        let ids: Vec<ChannelId> = channels.map(|channel| channel.id).collect();
-        for id in ids {
-            let is_held = held.contains(&id);
-            let known = control.channels.get(&id).map(|channel| channel.held);
-            if known.is_none_or(|known| known == is_held) {
-                continue;
-            }
-            control.send(Command::Channel(id, ChannelParam::Held(is_held)))?;
-            if let Some(channel) = control.channels.get_mut(&id) {
-                channel.held = is_held;
+        control.holds_microphones = voices.is_some();
+        let channels = control.config.channels.iter().map(|channel| {
+            let known = seen.channel(channel.id);
+            let is_known = known.is_some_and(|known| known.source == channel.source);
+            let is_voice = voices.is_some_and(|voices| voices.contains(&channel.id));
+            (channel.id, is_voice, is_known || voices.is_none())
+        });
+        let channels: Vec<_> = channels.collect();
+        for (id, is_voice, is_known) in channels {
+            if is_voice || is_known {
+                control.hold(id, is_voice)?;
             }
         }
         Ok(())
@@ -932,7 +943,7 @@ impl Control {
             meter: Arc::default(),
             processor_latency: Arc::default(),
             generation: self.next_id(),
-            held: false,
+            held: self.holds_microphones && config.source.is_microphone(),
         };
         let sample_rate = shared.format.sample_rate;
         let channel = Channel::new(ChannelInit {
@@ -941,6 +952,7 @@ impl Control {
             input_gain: db_to_gain(config.input_gain_db),
             muted: config.muted,
             solo: config.solo,
+            held: runtime.held,
             sends: MixId::ALL.map(|mix| {
                 let send = config.send(mix);
                 (db_to_gain(send.gain_db), send.muted)
@@ -997,12 +1009,28 @@ impl Control {
         if self.config_mut(id)?.source == source {
             return Ok(());
         }
+        if self.holds_microphones && source.is_microphone() {
+            self.hold(id, true)?;
+        }
         let rt = initial_source(&source, shared.format.sample_rate);
         self.send(Command::SetSource(id, Box::new(rt)))?;
         self.config_mut(id)?.source = source;
         let generation = self.next_id();
         if let Some(channel) = self.channels.get_mut(&id) {
             channel.generation = generation;
+        }
+        Ok(())
+    }
+
+    /// Keeps a channel out of the microphone mix, or ends that.
+    fn hold(&mut self, id: ChannelId, held: bool) -> Result<(), AudioError> {
+        let known = self.channels.get(&id).map(|channel| channel.held);
+        if known.is_none_or(|known| known == held) {
+            return Ok(());
+        }
+        self.send(Command::Channel(id, ChannelParam::Held(held)))?;
+        if let Some(channel) = self.channels.get_mut(&id) {
+            channel.held = held;
         }
         Ok(())
     }

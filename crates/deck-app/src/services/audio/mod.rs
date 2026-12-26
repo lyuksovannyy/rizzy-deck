@@ -1348,6 +1348,10 @@ impl Keeper {
             let engine = engine.map_err(AudioServiceError::from);
             let ready = engine.and_then(|engine| {
                 let mixer = engine.handle();
+                if inner.routing.microphone_mute().is_muted {
+                    // The device may still let sounds through from before.
+                    mixer.hold_from_microphone(&MixerConfig::default(), Some(&[]))?;
+                }
                 mixer.apply_config(self.config.clone())?;
                 layout::furnish(&mixer, self.is_new)?;
                 if layout::HAS_DESKTOP && self.is_new {
@@ -1556,7 +1560,7 @@ impl Keeper {
         let channels = config.channels.iter();
         let voices = channels.filter(|c| is_muted && self.service.has_voice(c, &devices));
         let voices: Vec<ChannelId> = voices.map(|channel| channel.id).collect();
-        match mixer.hold_from_microphone(&voices) {
+        match mixer.hold_from_microphone(&config, is_muted.then_some(&voices)) {
             Ok(()) => routing.hold_voice(is_muted),
             Err(error) => {
                 routing.hold_voice(false);
