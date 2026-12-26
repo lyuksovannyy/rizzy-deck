@@ -6,7 +6,7 @@ use gpui_kit::base::Root;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{
     AnyWindowHandle, App, AppContext as _, Entity, Focusable as _, ScrollDelta, TestAppContext,
-    VisualTestContext, Window, point, px,
+    VisualTestContext, Window, point, px, size,
 };
 use rizzy_deck::emoji::EmojiPicker;
 use rizzy_deck::mod_key;
@@ -15,6 +15,10 @@ use rizzy_deck::services::headless::{Headless, settle};
 use rizzy_deck::services::{Backends, Delivery, EmojiSettings, StyleRows};
 use std::path::Path;
 use std::time::Duration;
+
+#[path = "support/menu.rs"]
+mod menu;
+use menu::Menus;
 
 /// The services with a delivery that touches nothing but GPUI's clipboard for tests.
 fn start(folder: &Path, cx: &mut TestAppContext) -> Headless {
@@ -510,6 +514,47 @@ fn the_page_copies_and_has_the_settings(cx: &mut TestAppContext) {
     });
     let stops = |app: &Headless| app.services.settings.get::<EmojiSettings>().shown;
     assert!(stops(&app).has("arrows"));
+}
+
+/// A right click anywhere in a row of the settings, not only on what is at its right.
+#[gpui_kit::test]
+fn a_right_click_opens_what_can_be_done_with_a_setting(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let app = start(folder.path(), cx);
+    let (_page, window) = app.open_page::<EmojiPage>(cx);
+    cx.update(open_settings);
+    cx.simulate_window_resize(window, size(px(1080.0), px(2400.0)));
+    settle(cx, "showing the settings", |cx| {
+        act(window, cx, |window, _| {
+            window.try_find("row-emoji.delivery").is_some()
+        })
+    });
+    let menus = Menus(window);
+    let delivery = || app.services.settings.get::<EmojiSettings>().delivery;
+    let default = EmojiSettings::default().delivery;
+    let other = match default {
+        Delivery::Copy => Delivery::Paste,
+        _ => Delivery::Copy,
+    };
+    app.services
+        .settings
+        .update::<EmojiSettings>(|emoji| emoji.delivery = other)
+        .unwrap();
+    menus.check(cx, "row-emoji.delivery", &["Reset to default"]);
+    menus.take(cx, "row-emoji.delivery", "Reset to default");
+    assert_eq!(delivery(), default);
+    menus.check_none(cx, "row-emoji.delivery");
+
+    for row in ["row-toggle", "row-style_text"] {
+        menus.right_click(cx, row);
+        let items = menus.items(cx);
+        press(window, cx, &["escape"]);
+        let items: Vec<_> = items.iter().map(String::as_str).collect();
+        if items == ["Change shortcut", "Remove shortcut"] {
+            menus.take(cx, row, "Remove shortcut");
+        }
+        menus.check(cx, row, &["Record shortcut"]);
+    }
 }
 
 #[gpui_kit::test]
