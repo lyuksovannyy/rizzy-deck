@@ -1,11 +1,12 @@
 //! The emoji picker: its window over the other applications, and its page.
 
 use deck_core::command::{CommandId, Invocation};
+use deck_emoji::Catalog;
 use gpui_kit::base::Root;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{
-    AnyWindowHandle, App, AppContext as _, Entity, ScrollDelta, TestAppContext, VisualTestContext,
-    Window, point, px,
+    AnyWindowHandle, App, AppContext as _, Entity, Focusable as _, ScrollDelta, TestAppContext,
+    VisualTestContext, Window, point, px,
 };
 use rizzy_deck::emoji::EmojiPicker;
 use rizzy_deck::mod_key;
@@ -182,10 +183,10 @@ fn the_rail_jumps_and_follows(cx: &mut TestAppContext) {
     assert_eq!(current(cx), Some("food"));
     assert_eq!(chosen(&picker, cx), "🍇");
 
-    // The categories have the keyboard now. Tab goes to the search field, the grid, and back.
+    // The categories have the keyboard now. F6 goes to the search field, the grid, and back.
     press(window, cx, &["down"]);
     assert_eq!(current(cx), Some("travel"));
-    press(window, cx, &["tab", "tab", "tab", "down"]);
+    press(window, cx, &["f6", "f6", "f6", "down"]);
     assert_eq!(current(cx), Some("activities"));
     // Typing is for the search field all the same.
     type_in(window, cx, "g");
@@ -202,6 +203,129 @@ fn the_rail_jumps_and_follows(cx: &mut TestAppContext) {
         }
     }
     panic!("the rail did not follow");
+}
+
+/// The category that the rail shows, after checking that its first entry is the selected one, and on
+/// the screen.
+fn category_at_its_start(
+    picker: &Entity<EmojiPicker>,
+    window: AnyWindowHandle,
+    cx: &mut TestAppContext,
+) -> &'static str {
+    let (id, place, sections) = picker.read_with(cx, |picker, _| {
+        let id = picker.current_category().unwrap();
+        (id, picker.selected_place(), picker.sections())
+    });
+    let title = Catalog::get().category(id).unwrap().title;
+    let before = sections.iter().take_while(|(name, _)| name != title);
+    assert_eq!(place, before.map(|(_, count)| count).sum::<usize>(), "{id}");
+    act(window, cx, |window, _| {
+        let grid = window.find("emoji-grid").bounds();
+        let cell = window.find(("emoji", place)).bounds();
+        assert!(cell.top() >= grid.top(), "{id}");
+        assert!(cell.bottom() <= grid.bottom(), "{id}");
+    });
+    id
+}
+
+#[gpui_kit::test]
+fn tab_goes_through_the_categories(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let app = start(folder.path(), cx);
+    let (picker, window) = open(&app, cx);
+    let categories = Catalog::get().categories();
+    // All of them in their order, and around the end.
+    for category in categories.iter().skip(1).chain(&categories[..2]) {
+        press(window, cx, &["tab"]);
+        assert_eq!(category_at_its_start(&picker, window, cx), category.id);
+    }
+    // And back, around the beginning. Elsewhere in a category makes no difference.
+    press(window, cx, &["right", "down", "shift-tab"]);
+    let now = category_at_its_start(&picker, window, cx);
+    assert_eq!(now, categories[0].id);
+    press(window, cx, &["shift-tab"]);
+    let now = category_at_its_start(&picker, window, cx);
+    assert_eq!(now, categories.last().unwrap().id);
+
+    // The search field still has the keyboard, and no tab in it.
+    press(window, cx, &["tab", "tab"]);
+    let input = act(window, cx, |window, cx| {
+        let input = picker.focus_handle(cx);
+        assert!(input.is_focused(window));
+        input
+    });
+    type_in(window, cx, "tada");
+    assert_eq!(chosen(&picker, cx), "🎉");
+
+    // A search stays as it is.
+    press(window, cx, &["right"]);
+    let found = chosen(&picker, cx);
+    let sections = picker.read_with(cx, |picker, _| picker.sections());
+    press(window, cx, &["tab", "shift-tab"]);
+    assert_eq!(chosen(&picker, cx), found);
+    assert_eq!(
+        picker.read_with(cx, |picker, _| picker.sections()),
+        sections
+    );
+    act(window, cx, |window, _| {
+        assert!(input.is_focused(window));
+        assert!(window.try_find("emoji-next-category").is_none());
+    });
+    press(window, cx, &["enter"]);
+    settle(cx, "closing", |cx| popup(cx).is_none());
+    assert_eq!(clipboard(cx), Some(found));
+}
+
+#[gpui_kit::test]
+fn tab_includes_the_recent_ones_and_enter_takes_the_first(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let app = start(folder.path(), cx);
+    app.services
+        .emoji
+        .clone()
+        .update(|usage| usage.record("🎉"));
+    let (picker, window) = open(&app, cx);
+    let current =
+        |cx: &mut TestAppContext| picker.read_with(cx, |picker, _| picker.current_category());
+    assert_eq!(current(cx), Some("recent"));
+    press(window, cx, &["shift-tab"]);
+    assert_eq!(current(cx), Some("kaomoji"));
+    press(window, cx, &["tab"]);
+    assert_eq!(current(cx), Some("recent"));
+    // Open variants are closed, and what has the keyboard then is the search field.
+    press(window, cx, &["tab", "tab", "alt-enter"]);
+    act(window, cx, |window, _| {
+        assert!(window.try_find("emoji-form-panel").is_some());
+    });
+    press(window, cx, &["tab"]);
+    assert_eq!(category_at_its_start(&picker, window, cx), "nature");
+    act(window, cx, |window, cx| {
+        assert!(window.try_find("emoji-form-panel").is_none());
+        assert!(picker.focus_handle(cx).is_focused(window));
+        window.click("emoji-next-category", cx);
+    });
+    assert_eq!(category_at_its_start(&picker, window, cx), "food");
+    press(window, cx, &["enter"]);
+    settle(cx, "closing", |cx| popup(cx).is_none());
+    assert_eq!(clipboard(cx).as_deref(), Some("🍇"));
+}
+
+#[gpui_kit::test]
+fn tab_goes_through_the_categories_of_the_page_too(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let app = start(folder.path(), cx);
+    let (page, window) = app.open_page::<EmojiPage>(cx);
+    let picker = page.read_with(cx, |page, _| page.picker().clone());
+    act(window, cx, |window, cx| {
+        picker.update(cx, |picker, cx| picker.focus(window, cx));
+    });
+    press(window, cx, &["tab", "tab"]);
+    assert_eq!(category_at_its_start(&picker, window, cx), "nature");
+    press(window, cx, &["shift-tab"]);
+    assert_eq!(category_at_its_start(&picker, window, cx), "people");
+    act(window, cx, |window, cx| {
+        assert!(picker.focus_handle(cx).is_focused(window));
+    });
 }
 
 #[gpui_kit::test]

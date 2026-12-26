@@ -24,9 +24,11 @@ it on those systems yet.** [Status](#status) has the details.
 - **Radial menus**: a shortcut opens a ring of up to nine actions around the pointer, over any app. The wheel
   turns to more pages. While a menu is open, the app underneath does not get the mouse.
 - **Clipboard history**: Super+V (Shift+Cmd+V on macOS) opens what you copied, over any app: text with its
-  formatting, links, images, lists of files and colors. Search it, pin entries, keep them in tabs, edit, merge,
-  and paste them as plain text or changed on the way. What a password manager marks as secret is never kept,
-  and recording can be paused, limited, or kept in memory only.
+  formatting, links, images, lists of files and colors. Search it, pin entries, edit, merge, and paste them as
+  plain text or changed on the way; a right click opens the actions of an entry. What a password manager marks
+  as secret is shown as dots and forgotten when the app quits, unless you want it saved or not kept at all.
+  E-mail addresses, tokens, private keys and card numbers are hidden until you choose Show. Recording can be
+  paused, limited, or kept in memory only.
 - **Soundboard**: boards of sounds, played to your headphones, your microphone or both. Reads MP3, WAV, AIFF,
   FLAC, Ogg Vorbis, Opus, ALAC and AAC-LC.
 - **Mixer**: channels from devices, applications and the soundboard, with separate volumes for what
@@ -65,6 +67,7 @@ it on those systems yet.** [Status](#status) has the details.
 | Macros: conditions on the focused window | Works on KDE and Hyprland [2] | Not run | Not run, needs Accessibility |
 | Radial menus | Partly: tested over a pretended mouse; keeping a real mouse from a game was not verified [3] | Not run | Not run, needs Accessibility |
 | Clipboard history: recording and copying | Works on KDE (Wayland); X11 only under Xwayland [4] | Not run | Not run |
+| Clipboard history: actions on right click, hidden passwords and sensitive text | Partly: tested with a pretended clipboard and looked at in pictures without a window; not tried with a real password manager | Not run | Not run |
 | Clipboard history: pasting into the app in front | Works on KDE (Wayland), run once into Kate through the command, with Copy, Paste and Copy and paste; needs access to `/dev/uinput` | Not run | Not run, needs Accessibility |
 | Mixer and soundboard | Works on PipeWire | Not run | Not run |
 | Being the system microphone: calls hear effects and sounds with nothing to choose [5] | Works on PipeWire, tested in a session of its own | Not run, needs a driver such as VB-CABLE | Not run, needs a driver such as BlackHole |

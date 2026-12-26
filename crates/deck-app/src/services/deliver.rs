@@ -790,7 +790,7 @@ mod tests {
             };
             app.run(backends).unwrap();
             let engine = app.services.clipboard.engine().unwrap();
-            let entries = || engine.snapshot().tabs[0].entries.clone();
+            let entries = || engine.snapshot().entries.clone();
 
             copy_and_quit("old", &mut || {
                 eventually("it is recorded", &mut || entries().len() == 1);

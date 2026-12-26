@@ -3,10 +3,9 @@
 
 use deck_clipboard::backend::Selection;
 use deck_clipboard::content::{Content, HTML, KDE_SECRET, PNG, URIS};
-use deck_clipboard::{Engine, HISTORY, Kind};
+use deck_clipboard::{Engine, Kind, Passwords};
 use deck_hotkeys::{BackendAttempt, BackendKind, BackendStatus, BindingState};
 use gpui_kit::base::Root;
-use gpui_kit::component::WindowExt as _;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{
     AnyWindowHandle, App, AppContext as _, Capslock, Entity, Keystroke, Modifiers,
@@ -33,6 +32,12 @@ fn copy(app: &Headless, texts: &[&str]) {
     for text in texts {
         app.clipboard.copy(Content::text(*text));
     }
+}
+
+/// As a password manager does.
+fn copy_secret(app: &Headless, text: &str) {
+    let secret = Content::text(text).with(KDE_SECRET, *b"secret");
+    (app.clipboard).copy_as(secret, true, None, Selection::Clipboard);
 }
 
 fn picture() -> Content {
@@ -108,11 +113,10 @@ fn shown(cx: &TestAppContext, view: &Entity<HistoryView>) -> (Vec<String>, Strin
 
 fn history(engine: &Engine) -> (Vec<String>, Vec<String>) {
     let snapshot = engine.snapshot();
-    let tab = &snapshot.tabs[0];
     let texts = |entries: &[Arc<deck_clipboard::Entry>]| {
         entries.iter().map(|entry| entry.text.clone()).collect()
     };
-    (texts(&tab.pinned), texts(&tab.entries))
+    (texts(&snapshot.pinned), texts(&snapshot.entries))
 }
 
 /// Waits until the clipboard has this text.
@@ -303,33 +307,14 @@ fn a_text_and_its_note_can_be_edited(cx: &mut TestAppContext) {
     press(cx, window, &["ctrl-t"]);
     typed(cx, window, "spelling");
     press(cx, window, &["enter"]);
-    assert_eq!(engine.snapshot().tabs[0].entries[0].note, "spelling");
+    assert_eq!(engine.snapshot().entries[0].note, "spelling");
     press(cx, window, &["ctrl-t"]);
     typed(cx, window, "not kept");
     press(cx, window, &["escape"]);
-    assert_eq!(engine.snapshot().tabs[0].entries[0].note, "spelling");
+    assert_eq!(engine.snapshot().entries[0].note, "spelling");
     assert!(popup(cx).is_some(), "Escape closed the editor alone");
     typed(cx, window, "spell");
     assert_eq!(shown(cx, &view).0, ["the word"], "notes are searched");
-}
-
-#[gpui_kit::test]
-fn tabs_are_made_from_the_popup_and_the_tab_key_changes_them(cx: &mut TestAppContext) {
-    let (_folder, app, engine) = start(cx);
-    copy(&app, &["a", "b"]);
-    let (view, window) = open(&app, cx);
-    // With no other tab, a new one is the only choice.
-    press(cx, window, &["ctrl-shift-m", "enter"]);
-    typed(cx, window, "Work");
-    press(cx, window, &["enter"]);
-    assert_eq!(engine.snapshot().tabs.len(), 2);
-    assert_eq!(history(&engine).1, ["a"]);
-    press(cx, window, &["tab"]);
-    assert_eq!(shown(cx, &view).0, ["b"]);
-    press(cx, window, &["tab"]);
-    assert_eq!(shown(cx, &view).0, ["a"]);
-    press(cx, window, &["shift-tab"]);
-    assert_eq!(shown(cx, &view).0, ["b"]);
 }
 
 #[gpui_kit::test]
@@ -384,12 +369,33 @@ fn a_link_opens_in_the_browser(cx: &mut TestAppContext) {
     assert!(app.opened.list()[0].contains("https://www.example.com"));
 }
 
+/// What the footer says about it is read and spoken, and the user did not ask to see the password.
 #[gpui_kit::test]
-fn secrets_and_what_is_copied_during_a_pause_are_not_there(cx: &mut TestAppContext) {
+fn a_link_that_does_not_open_is_not_shown(cx: &mut TestAppContext) {
+    let (_folder, app, _) = start(cx);
+    app.opened.refuse();
+    copy(&app, &["https://me:hunter2@example.com"]);
+    let (_, window) = open(&app, cx);
+    press(cx, window, &["ctrl-o"]);
+    act(cx, window, |window, _| {
+        let notice = window.find("clipboard-message");
+        let said = notice.label().unwrap_or_default();
+        assert_eq!(said, "The link could not be opened: nothing opens it.");
+    });
+    assert!(popup(cx).is_some());
+}
+
+#[gpui_kit::test]
+fn unwanted_secrets_and_what_is_copied_during_a_pause_are_not_there(cx: &mut TestAppContext) {
     let (_folder, app, engine) = start(cx);
+    (app.services.settings)
+        .update::<ClipboardSettings>(|settings| settings.passwords = Passwords::Never)
+        .unwrap();
+    settle(cx, "the setting", |_| {
+        engine.config().passwords == Passwords::Never
+    });
     copy(&app, &["kept"]);
-    let secret = Content::text("hunter2").with(KDE_SECRET, *b"secret");
-    (app.clipboard).copy_as(secret, true, None, Selection::Clipboard);
+    copy_secret(&app, "hunter2");
     let (view, window) = open(&app, cx);
     // Until it is resumed.
     press(cx, window, &["ctrl-shift-p", "enter"]);
@@ -407,7 +413,7 @@ fn secrets_and_what_is_copied_during_a_pause_are_not_there(cx: &mut TestAppConte
 fn clearing_asks_first_and_keeps_what_is_pinned(cx: &mut TestAppContext) {
     let (_folder, app, engine) = start(cx);
     copy(&app, &["pinned", "a", "b"]);
-    let id = engine.snapshot().tabs[0].entries[2].id;
+    let id = engine.snapshot().entries[2].id;
     engine.set_pinned(&[id], true);
     let (_, window) = open(&app, cx);
     press(cx, window, &["ctrl-shift-delete", "escape", "escape"]);
@@ -456,53 +462,22 @@ fn the_page_copies_without_closing_anything(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-fn the_page_adds_renames_and_deletes_tabs(cx: &mut TestAppContext) {
-    let (_folder, app, engine) = start(cx);
-    copy(&app, &["a"]);
-    let (_, window) = app.open_page::<ClipboardPage>(cx);
-    act(cx, window, |window, cx| window.click("new-tab", cx));
-    press(cx, window, &["enter"]);
-    act(cx, window, |window, _| {
-        assert!(window.try_find("clipboard-editor-error").is_some());
-    });
-    typed(cx, window, "Snippets");
-    press(cx, window, &["enter"]);
-    let names = |engine: &Engine| {
-        let tabs = engine.snapshot().tabs;
-        tabs.into_iter().map(|tab| tab.name).collect::<Vec<_>>()
-    };
-    assert_eq!(names(&engine)[1..], ["Snippets"]);
-    act(cx, window, |window, cx| window.click("rename-tab", cx));
-    press(cx, window, &["ctrl-a"]);
-    typed(cx, window, "Addresses");
-    press(cx, window, &["enter"]);
-    assert_eq!(names(&engine)[1..], ["Addresses"]);
-    act(cx, window, |window, cx| window.click("delete-tab", cx));
-    act(cx, window, |window, cx| {
-        assert!(window.has_active_dialog(cx));
-    });
-    act(cx, window, |window, cx| window.click("ok", cx));
-    settle(cx, "deleting", |_| names(&engine).len() == 1);
-}
-
-#[gpui_kit::test]
 fn pinned_entries_survive_an_export_and_an_import(cx: &mut TestAppContext) {
     let (folder, app, engine) = start(cx);
     copy(&app, &["keep me", "not me"]);
-    let id = engine.snapshot().tabs[0].entries[1].id;
+    let id = engine.snapshot().entries[1].id;
     engine.set_pinned(&[id], true);
     let (_, window) = app.open_page::<ClipboardPage>(cx);
     let file = folder.path().join("pins.json");
     act(cx, window, |window, cx| window.click("export-pins", cx));
     cx.simulate_new_path_selection(|_| Some(file.clone()));
     settle(cx, "exporting", |_| file.exists());
-    engine.clear(None, true).unwrap();
+    engine.clear(true).unwrap();
     cx.run_until_parked();
     act(cx, window, |window, cx| window.click("import-pins", cx));
     cx.simulate_path_prompt_response(|_| Some(vec![file.clone()]));
     settle(cx, "importing", |_| !history(&engine).0.is_empty());
     assert_eq!(history(&engine), (vec!["keep me".into()], vec![]));
-    assert_eq!(engine.snapshot().tabs[0].id, HISTORY);
 }
 
 #[gpui_kit::test]
@@ -689,6 +664,45 @@ fn enter_takes_what_a_running_search_will_find(cx: &mut TestAppContext) {
     arrives(&app, "entry 1234");
 }
 
+/// The rows are still those of the search before, and the actions are for what was clicked.
+#[gpui_kit::test]
+fn a_right_click_during_a_search_is_about_the_entry_that_was_clicked(cx: &mut TestAppContext) {
+    let (_folder, app, engine) = start(cx);
+    let mut more = engine.config();
+    more.limits.entries = 10_000;
+    engine.configure(more).unwrap();
+    for index in 0..3500 {
+        engine
+            .add(Content::text(format!("entry {index}")), None)
+            .unwrap();
+    }
+    // The search shows the newest first: "entry 3499", "entry 3498", "entry 3497" and so on.
+    let click = |cx: &mut TestAppContext, query: &str| {
+        let (view, window) = open(&app, cx);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.input(query, cx);
+        })
+        .unwrap();
+        cx.update_window(window, |_, window, cx| {
+            window.right_click(("entry", 2usize), cx);
+        })
+        .unwrap();
+        // Before the search in the background can end by itself.
+        let current = shown(cx, &view).1;
+        let has_menu = has_menu(cx, window);
+        press(cx, window, &["escape"]);
+        if has_menu {
+            press(cx, window, &["escape"]);
+        }
+        settle(cx, "closing the popup", |cx| popup(cx).is_none());
+        (current, has_menu)
+    };
+    assert_eq!(click(cx, "entry 3497"), ("entry 3497".to_owned(), true));
+    // It is not among what is found, so there is nothing to act on.
+    assert!(!click(cx, "entry 1234").1);
+}
+
 #[gpui_kit::test]
 fn an_undo_and_the_editor_have_their_keys_in_the_footer(cx: &mut TestAppContext) {
     let (_folder, app, engine) = start(cx);
@@ -706,7 +720,7 @@ fn an_undo_and_the_editor_have_their_keys_in_the_footer(cx: &mut TestAppContext)
     });
     typed(cx, window, "er");
     act(cx, window, |window, cx| window.click("save-edit", cx));
-    let entry = engine.snapshot().tabs[0].entries[0].clone();
+    let entry = engine.snapshot().entries[0].clone();
     assert!(!entry.is_formatted());
 }
 
@@ -802,23 +816,272 @@ fn ignored_apps_are_edited_on_the_page(cx: &mut TestAppContext) {
     });
 }
 
+/// What a screen reader is told about a row.
+fn label(cx: &mut TestAppContext, window: AnyWindowHandle, row: usize) -> String {
+    act(cx, window, |window, _| {
+        let row = window.find(("entry", row));
+        row.label().unwrap_or_default().to_owned()
+    })
+}
+
+fn has_menu(cx: &mut TestAppContext, window: AnyWindowHandle) -> bool {
+    act(cx, window, |window, _| {
+        window.try_find("clipboard-menu").is_some()
+    })
+}
+
+fn right_click(cx: &mut TestAppContext, window: AnyWindowHandle, row: usize) {
+    act(cx, window, |window, cx| {
+        window.right_click(("entry", row), cx);
+    });
+}
+
 #[gpui_kit::test]
-fn a_chosen_tab_is_brought_into_view(cx: &mut TestAppContext) {
+fn a_right_click_opens_the_actions_of_an_entry_at_the_pointer(cx: &mut TestAppContext) {
     let (_folder, app, engine) = start(cx);
-    copy(&app, &["a"]);
-    for number in 0..14 {
-        engine
-            .add_tab(&format!("A tab with a long name {number}"))
-            .unwrap();
-    }
+    copy(&app, &["a", "b", "c"]);
     let (view, window) = open(&app, cx);
-    let offset = |cx: &mut TestAppContext| view.read_with(cx, |view, _| view.tabs_offset());
-    assert_eq!(offset(cx), px(0.0));
-    press(cx, window, &["shift-tab"]);
-    act(cx, window, |_, _| ());
-    assert!(offset(cx) < px(-500.0), "{:?}", offset(cx));
-    press(cx, window, &["tab"]);
-    act(cx, window, |_, _| ());
-    // The focus ring around the row stays out of sight.
-    assert!(offset(cx) >= px(-1.0), "{:?}", offset(cx));
+    let before = app.clipboard.puts().len();
+    right_click(cx, window, 1);
+    assert_eq!(shown(cx, &view).1, "b", "it is selected");
+    assert!(has_menu(cx, window) && popup(cx).is_some());
+    act(cx, window, |window, _| {
+        let (row, menu) = (
+            window.find(("entry", 1usize)),
+            window.find("clipboard-menu"),
+        );
+        assert_eq!(menu.focused(), Some(true));
+        let (at, place) = (row.bounds().center(), menu.bounds());
+        assert_eq!(place.left(), at.x);
+        let whole = window.viewport_size();
+        assert!(
+            place.top() > px(0.0) && place.bottom() < whole.height,
+            "{place:?}"
+        );
+    });
+    // Escape closes it, and not the popup.
+    press(cx, window, &["escape"]);
+    assert!(!has_menu(cx, window) && popup(cx).is_some());
+    // So does a click elsewhere, and a right click on another entry opens its actions.
+    right_click(cx, window, 1);
+    right_click(cx, window, 0);
+    assert_eq!(shown(cx, &view).1, "c");
+    assert!(has_menu(cx, window));
+    act(cx, window, |window, cx| {
+        window.click_at("clipboard-search", point(px(5.0), px(5.0)), cx);
+    });
+    assert!(!has_menu(cx, window));
+    assert_eq!(app.clipboard.puts().len(), before, "nothing was copied");
+    assert!(app.typed.events().is_empty());
+
+    // The keys work in it: the ones that are shown, and going to an action.
+    right_click(cx, window, 2);
+    press(cx, window, &["ctrl-p"]);
+    assert_eq!(history(&engine).0, ["a"]);
+    assert!(!has_menu(cx, window));
+    right_click(cx, window, 1);
+    press(cx, window, &["ctrl-l"]);
+    assert!(has_menu(cx, window), "the ways to change the text");
+    press(cx, window, &["escape"]);
+    assert!(has_menu(cx, window), "back to the actions");
+    press(cx, window, &["down", "enter"]);
+    settle(cx, "closing the popup", |cx| popup(cx).is_none());
+    arrives(&app, "c");
+}
+
+#[gpui_kit::test]
+fn a_right_click_works_on_the_page_and_keeps_what_is_marked(cx: &mut TestAppContext) {
+    let (_folder, app, engine) = start(cx);
+    copy(&app, &["a", "b", "c"]);
+    let (page, window) = app.open_page::<ClipboardPage>(cx);
+    let view = page.read_with(cx, |page, _| page.history().clone());
+    right_click(cx, window, 2);
+    assert_eq!(shown(cx, &view).1, "a");
+    assert!(has_menu(cx, window));
+    press(cx, window, &["delete"]);
+    assert_eq!(history(&engine).1, ["c", "b"]);
+    assert!(!has_menu(cx, window));
+
+    act(cx, window, |window, cx| window.click(("entry", 0usize), cx));
+    press(cx, window, &["shift-down"]);
+    right_click(cx, window, 0);
+    press(cx, window, &["ctrl-p"]);
+    assert_eq!(history(&engine).0.len(), 2, "for both of them");
+}
+
+#[gpui_kit::test]
+fn a_password_is_hidden_until_the_user_asks_for_it(cx: &mut TestAppContext) {
+    let (_folder, app, engine) = start(cx);
+    copy(&app, &["plain"]);
+    copy_secret(&app, "hunter2");
+    let (view, window) = open(&app, cx);
+    let is_shown = |cx: &mut TestAppContext| {
+        let label = label(cx, window, 0);
+        assert!(label.starts_with("Password"), "{label}");
+        let is_shown = label.contains("hunter2");
+        assert_eq!(!is_shown, label.contains("hidden"), "{label}");
+        let texts = view.read_with(cx, |view, _| view.readable());
+        assert_eq!(texts.iter().any(|text| text.contains("hunter2")), is_shown);
+        is_shown
+    };
+    assert!(!is_shown(cx));
+    // From the actions, and with the keys that they show.
+    right_click(cx, window, 0);
+    assert!(!is_shown(cx));
+    press(cx, window, &["ctrl-r"]);
+    assert!(is_shown(cx));
+    press(cx, window, &["ctrl-r"]);
+    assert!(!is_shown(cx));
+    // Going on hides it.
+    press(cx, window, &["ctrl-r"]);
+    assert!(is_shown(cx));
+    press(cx, window, &["down"]);
+    assert!(!is_shown(cx));
+    press(cx, window, &["up"]);
+    assert!(!is_shown(cx));
+    // So does marking everything.
+    press(cx, window, &["ctrl-r"]);
+    assert!(is_shown(cx));
+    press(cx, window, &["ctrl-a"]);
+    assert!(!is_shown(cx));
+    press(cx, window, &["down", "up"]);
+    // So does the end of the window.
+    press(cx, window, &["ctrl-r", "escape"]);
+    settle(cx, "closing the popup", |cx| popup(cx).is_none());
+    let (view, window) = open(&app, cx);
+    assert!(!label(cx, window, 0).contains("hunter2"));
+    // No search finds it, and it cannot be edited.
+    typed(cx, window, "hunter2");
+    assert!(shown(cx, &view).0.is_empty());
+    press(cx, window, &["ctrl-a"]);
+    typed(cx, window, "plain");
+    assert_eq!(shown(cx, &view).0, ["plain"]);
+    press(cx, window, &["ctrl-a", "backspace", "ctrl-e"]);
+    act(cx, window, |window, _| {
+        assert!(window.try_find("cancel-edit").is_none());
+    });
+    // It is pasted as it is, and marked for others.
+    let before = app.clipboard.puts().len();
+    press(cx, window, &["enter"]);
+    settle(cx, "pasting", |_| app.clipboard.puts().len() > before);
+    arrives(&app, "hunter2");
+    assert!(app.clipboard.puts().last().unwrap().passing);
+    engine.flush();
+    let data = app.services.paths.data_dir.join("clipboard/index.json");
+    let saved = std::fs::read_to_string(data).unwrap();
+    assert!(saved.contains("plain") && !saved.contains("hunter2"));
+}
+
+#[gpui_kit::test]
+fn a_changed_password_is_still_marked(cx: &mut TestAppContext) {
+    let (_folder, app, _) = start(cx);
+    copy_secret(&app, "hunter2");
+    copy(&app, &["plain"]);
+    let (_, window) = open(&app, cx);
+    // UPPERCASE, and then together with another entry.
+    press(cx, window, &["down", "ctrl-l", "down", "down", "enter"]);
+    arrives(&app, "HUNTER2");
+    assert!(app.clipboard.puts().last().unwrap().passing);
+    settle(cx, "closing the popup", |cx| popup(cx).is_none());
+    let (_, window) = open(&app, cx);
+    press(cx, window, &["shift-down", "enter"]);
+    settle(cx, "pasting both", |_| {
+        let text = app.clipboard.paste().plain_text().unwrap_or_default();
+        text.contains("hunter2") && text.contains("plain")
+    });
+    assert!(app.clipboard.puts().last().unwrap().passing);
+}
+
+#[gpui_kit::test]
+fn sensitive_parts_of_a_text_are_hidden_and_pasted(cx: &mut TestAppContext) {
+    let (_folder, app, _) = start(cx);
+    copy(&app, &["write to maria@example.com soon"]);
+    let (view, window) = open(&app, cx);
+    let texts = |cx: &mut TestAppContext| view.read_with(cx, |view, _| view.readable());
+    let is_clear = |texts: &[String]| texts.iter().all(|text| text.contains("maria@example.com"));
+    let is_hidden = |texts: &[String]| {
+        (texts.iter()).all(|text| text.contains("write to m•••••@•••••.com soon"))
+    };
+    let all = texts(cx);
+    assert!(all.len() == 2 && is_hidden(&all), "{all:?}");
+    assert!(label(cx, window, 0).contains("m•••••@•••••.com"));
+    // The user knows the address and finds it, but it is not shown for that.
+    typed(cx, window, "maria");
+    assert_eq!(shown(cx, &view).0.len(), 1);
+    assert!(is_hidden(&texts(cx)));
+    assert!(!label(cx, window, 0).contains("maria"));
+    press(cx, window, &["ctrl-r"]);
+    assert!(is_clear(&texts(cx)));
+    press(cx, window, &["ctrl-r"]);
+    assert!(is_hidden(&texts(cx)));
+
+    // The setting applies at once, and only to these.
+    copy_secret(&app, "hunter2");
+    (app.services.settings)
+        .update::<ClipboardSettings>(|settings| settings.hide_sensitive = false)
+        .unwrap();
+    settle(cx, "showing it", |cx| {
+        is_clear(&view.read_with(cx, |view, _| view.readable()))
+    });
+    press(cx, window, &["ctrl-a", "backspace"]);
+    assert!(!texts(cx).iter().any(|text| text.contains("hunter2")));
+    typed(cx, window, "maria");
+    press(cx, window, &["enter"]);
+    arrives(&app, "write to maria@example.com soon");
+}
+
+#[gpui_kit::test]
+fn leaving_the_page_hides_a_password_again(cx: &mut TestAppContext) {
+    let (_folder, app, _) = start(cx);
+    copy_secret(&app, "hunter2");
+    let (page, window) = app.open_page::<ClipboardPage>(cx);
+    act(cx, window, |window, cx| window.click(("entry", 0usize), cx));
+    press(cx, window, &["ctrl-r"]);
+    assert!(label(cx, window, 0).contains("hunter2"));
+    page.update(cx, |page, cx| page.open(View::Settings, cx));
+    page.update(cx, |page, cx| page.open(View::History, cx));
+    assert!(!label(cx, window, 0).contains("hunter2"));
+}
+
+#[gpui_kit::test]
+fn a_damaged_file_is_deleted_only_when_the_user_says_so(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let mut app = Headless::prepare(folder.path()).unwrap();
+    let dir = app.services.paths.data_dir.join("clipboard");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("index.json"), "{\"version\":2,\"hunter2").unwrap();
+    let backends = app.backends();
+    app.run(backends).unwrap();
+    app.install(cx);
+    copy(&app, &["new"]);
+    let engine = app.services.clipboard.engine().unwrap();
+    let is_reported = || {
+        let problems = app.services.diagnostics.of(ServiceId::Clipboard);
+        problems.iter().any(|problem| problem.kept_file().is_some())
+    };
+    assert!(engine.has_damaged_index() && is_reported());
+
+    let (page, window) = app.open_page::<ClipboardPage>(cx);
+    page.update(cx, |page, cx| page.open(View::Settings, cx));
+    let to_end = ScrollDelta::Pixels(point(px(0.0), px(-5000.0)));
+    let ask = |cx: &mut TestAppContext| {
+        act(cx, window, |window, cx| {
+            window.scroll("clipboard-settings", to_end, cx)
+        });
+        act(cx, window, |window, cx| window.click("delete-damaged", cx));
+    };
+    ask(cx);
+    press(cx, window, &["escape"]);
+    assert!(engine.has_damaged_index());
+    ask(cx);
+    act(cx, window, |window, cx| window.click("ok", cx));
+    settle(cx, "deleting it", |_| {
+        !engine.has_damaged_index() && !is_reported()
+    });
+    settle(cx, "taking the row away", |cx| {
+        act(cx, window, |window, _| {
+            window.try_find("delete-damaged").is_none()
+        })
+    });
+    assert_eq!(history(&engine).1, ["new"]);
 }

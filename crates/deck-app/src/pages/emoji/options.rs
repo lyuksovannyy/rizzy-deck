@@ -291,9 +291,18 @@ impl Render for Options {
                 builtin_keys::COPY_EMOJI,
                 "Copy, whatever the setting above says",
             ),
+            (builtin_keys::NEXT_CATEGORY, "Go to the next category"),
+            (
+                builtin_keys::PREVIOUS_CATEGORY,
+                "Go to the previous category",
+            ),
             (
                 builtin_keys::NEXT_EMOJI_PART,
                 "Go to the grid, the categories and back to the search",
+            ),
+            (
+                builtin_keys::PREVIOUS_EMOJI_PART,
+                "Go through the same the other way round",
             ),
         ];
         let keys = keys.into_iter();

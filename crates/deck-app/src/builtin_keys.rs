@@ -253,6 +253,7 @@ builtin_keys! {
     UNDO_ENTRY: Clipboard, "Mod+Z", "Undo";
     PLAIN_TEXT: Clipboard, "Mod+Shift+V", "Paste as plain text";
     PASTE_AS: Clipboard, "Mod+L", "Paste as";
+    SHOW_HIDDEN: Clipboard, "Mod+R", "Show or hide sensitive text";
     OPEN_LINK: Clipboard, "Mod+O", "Open in browser";
     EDIT_TEXT: Clipboard, "Mod+E", "Edit text";
     EDIT_NOTE: Clipboard, "Mod+T", "Add or edit a note";
@@ -263,8 +264,6 @@ builtin_keys! {
     SCROLL_PREVIEW_DOWN: Clipboard, "Alt+PageDown", "Scroll the preview";
     MARK_ALL: Clipboard, "Mod+A", "Select all entries";
     MERGE_ENTRIES: Clipboard, "Mod+M", "Merge";
-    MOVE_TO_TAB: Clipboard, "Mod+Shift+M", "Move to a tab";
-    COPY_TO_TAB: Clipboard, "Mod+Shift+D", "Copy to a tab";
     FILTER_KIND: Clipboard, "Mod+Shift+F", "Filter by kind";
     PAUSE_CLIPBOARD: Clipboard, "Mod+Shift+P", "Pause or resume", "clipboard.toggle_pause";
     OPEN_CLIPBOARD_PAGE: Clipboard, "Mod+Shift+O", "Open the clipboard page", "clipboard.open";
@@ -283,7 +282,10 @@ builtin_keys! {
     COLLECT_EMOJI: Emoji, "Shift+Enter", "Add and pick another";
     EMOJI_VARIANTS: Emoji, "Alt+Enter", "Show variants";
     COPY_EMOJI: Emoji, "Mod+C", "Copy";
-    NEXT_EMOJI_PART: Emoji, "Tab", "Next part";
+    NEXT_CATEGORY: Emoji, "Tab", "Next category";
+    PREVIOUS_CATEGORY: Emoji, "Shift+Tab", "Previous category";
+    NEXT_EMOJI_PART: Emoji, "F6", "Next part";
+    PREVIOUS_EMOJI_PART: Emoji, "Shift+F6", "Previous part";
 }
 
 /// Lets the shortcuts of the user go first, in every window that is open now or later.

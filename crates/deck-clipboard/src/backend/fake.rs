@@ -73,7 +73,7 @@ impl Fake {
                 state.ours = None;
                 state.current = Current {
                     content: content.clone(),
-                    sensitive,
+                    sensitive: sensitive || content.get(KDE_SECRET).is_some(),
                     unread: Vec::new(),
                 };
             }

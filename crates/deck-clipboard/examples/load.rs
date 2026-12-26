@@ -37,11 +37,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let start = Instant::now();
     engine.import(&file)?;
     println!("import of {count}: {:?}", start.elapsed());
-    let ids: Vec<_> = engine.snapshot().tabs[0]
-        .pinned
-        .iter()
-        .map(|e| e.id)
-        .collect();
+    let ids: Vec<_> = engine.snapshot().pinned.iter().map(|e| e.id).collect();
     let start = Instant::now();
     engine.set_pinned(&ids, false);
     println!("unpin all: {:?}", start.elapsed());
@@ -61,7 +57,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let query = query.to_owned();
         let search = Search { query, kind: None };
         let start = Instant::now();
-        let found = search.run(&snapshot.tabs[0]).entries.len();
+        let found = search.run(&snapshot).entries.len();
         println!(
             "search {:?}: {found} in {:?}",
             search.query,

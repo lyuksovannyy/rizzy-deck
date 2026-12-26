@@ -667,7 +667,9 @@ impl SoundDetails {
         let tokens = cx.tokens();
         let face = match &self.sound.icon {
             Some(icon) => picture(icon, 18.0, tokens.text_secondary),
-            None => icon("face-slightly-smiling-plus", 16.0, tokens.text_secondary).into_any_element(),
+            None => {
+                icon("face-slightly-smiling-plus", 16.0, tokens.text_secondary).into_any_element()
+            }
         };
         let this = cx.weak_entity();
         let opened = this.clone();

@@ -55,7 +55,8 @@ pub struct Offer {
     pub selection: Selection,
     /// The formats that the application has, as MIME types or in its own spelling.
     pub types: Vec<String>,
-    /// The application marked it as a secret, or as not meant for a history.
+    /// The application marked it as a secret, or as not meant for a history. What is only there for
+    /// a moment and no secret is not offered at all, where the system tells the two apart.
     pub sensitive: bool,
     /// The application that did it, as far as the system says so, or else [`Sink::focus`] at the
     /// moment when it happened: reading may take a while, and the user goes on meanwhile.

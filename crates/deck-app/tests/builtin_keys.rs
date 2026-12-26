@@ -622,7 +622,7 @@ fn the_clipboard_popup_gives_way(cx: &mut TestAppContext) {
             .is_some_and(|(view, _)| view.read_with(cx, |view, _| !view.list().rows().is_empty()))
     });
     let (_, window) = popup::<HistoryView>(stage.cx).unwrap();
-    let pinned = || engine.snapshot().tabs[0].pinned.len();
+    let pinned = || engine.snapshot().pinned.len();
     in_window(stage.cx, window, |window, cx| {
         window.press(mod_key!("p"), cx);
     });
