@@ -4,7 +4,7 @@
 //! the same name and with the same interface, written at the same time; the two are to become one when
 //! both are merged.** The interface is [`Delivery`] and [`deliver`], nothing more.
 
-use super::{Clipboard, Input, Level, Notice, Notifier, Services};
+use super::{Clipboard, Input, Level, Notice, Notifier, Services, Shortcuts};
 use crate::shell::APP_ID;
 use deck_clipboard::backend::Backend;
 use deck_clipboard::content::Content;
@@ -17,6 +17,10 @@ use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
+
+/// How long to wait for the user to let go of the shortcut that asked for this. Its modifiers would
+/// make another shortcut of the one that pastes.
+const LET_GO: Duration = Duration::from_millis(1500);
 
 /// How long the desktop gets to give the focus back, at least.
 const HAND_OVER: Duration = Duration::from_millis(60);
@@ -91,6 +95,7 @@ pub fn deliver(content: impl Into<Content>, delivery: Delivery, cx: &mut App) {
     let courier = Courier {
         input: services.input.clone(),
         clipboard: services.clipboard.clone(),
+        shortcuts: services.shortcuts.clone(),
         notify: services.notify.clone(),
         told: cx.try_global::<Told>().cloned().unwrap_or_default(),
     };
@@ -108,6 +113,7 @@ pub fn deliver(content: impl Into<Content>, delivery: Delivery, cx: &mut App) {
 struct Courier {
     input: Input,
     clipboard: Clipboard,
+    shortcuts: Shortcuts,
     notify: Notifier,
     told: Told,
 }
@@ -159,6 +165,9 @@ impl Courier {
         self.input.status().map_err(|error| error.to_string())?;
         let backend = self.clipboard.backend();
         let backend = backend.map_err(|error| error.to_string())?;
+        if !self.shortcuts.wait_until_released(LET_GO) {
+            log::debug!("the keys of a shortcut are still down");
+        }
         if self.wait_for_focus() {
             Ok(backend)
         } else {
@@ -289,6 +298,7 @@ mod tests {
         Courier {
             input: app.services.input.clone(),
             clipboard: app.services.clipboard.clone(),
+            shortcuts: app.services.shortcuts.clone(),
             notify: app.services.notify.clone(),
             told: Told::default(),
         }
@@ -407,6 +417,34 @@ mod tests {
         app.run(backends).unwrap();
         courier(&app).deliver(&Content::text("hi"), Delivery::Paste);
         assert_eq!(app.copied.list(), ["hi"]);
+    }
+
+    #[test]
+    fn nothing_is_pressed_before_the_shortcut_is_let_go() {
+        let (_folder, app) = start();
+        let binding = "command:clipboard.paste.1";
+        app.services
+            .shortcuts
+            .bind(
+                &"clipboard.paste.1".into(),
+                Some("Ctrl+Alt+1".parse().unwrap()),
+                crate::services::OnConflict::Refuse,
+            )
+            .unwrap();
+        assert!((app.keys).wait_for(|bound| bound.iter().any(|spec| spec.id == binding)));
+        app.keys.press(binding);
+        let shortcuts = &app.services.shortcuts;
+        let until = Instant::now() + Duration::from_secs(10);
+        while shortcuts.wait_until_released(Duration::ZERO) {
+            assert!(Instant::now() < until);
+        }
+        std::thread::scope(|scope| {
+            scope.spawn(|| courier(&app).deliver(&Content::text("new"), Delivery::CopyAndPaste));
+            std::thread::sleep(Duration::from_millis(200));
+            assert_eq!(app.typed.events(), []);
+            app.keys.release(binding);
+        });
+        assert!(pressed(&app).contains(&Key::V));
     }
 
     #[test]

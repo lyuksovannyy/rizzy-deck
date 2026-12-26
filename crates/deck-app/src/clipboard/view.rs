@@ -33,6 +33,7 @@ use std::cell::Cell;
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::Duration;
 
 actions!(
     clipboard_history,
@@ -97,6 +98,8 @@ const WIDE: f32 = 660.0;
 const KINDS_BESIDE: f32 = 700.0;
 /// How many entries the page keys pass.
 const PAGE: isize = 8;
+/// How long an entry waits for the modifiers of the keys that picked it. See [`Picked`].
+const LET_GO: Duration = Duration::from_secs(1);
 /// How many entries have a key of their own in the popup.
 const QUICK: usize = 9;
 
@@ -203,6 +206,16 @@ struct Menu {
     selected: usize,
 }
 
+/// Entries on their way to the application the user was in. They wait until the modifiers are up, as
+/// Shift from Shift+Enter would otherwise be part of the shortcut that pastes there.
+struct Picked {
+    entries: Vec<Arc<Entry>>,
+    form: Form,
+    delivery: Delivery,
+    /// Gives up waiting.
+    _patience: Option<Task<()>>,
+}
+
 /// A line in the footer about the last action.
 enum Notice {
     Done(SharedString),
@@ -241,6 +254,7 @@ pub struct HistoryView {
     reading: Vec<EntryId>,
     removed: Option<Removed<deck_clipboard::Removed>>,
     notice: Option<Notice>,
+    picked: Option<Picked>,
     /// Of the engine.
     changes: Option<Task<()>>,
     _keystrokes: Subscription,
@@ -309,6 +323,7 @@ impl HistoryView {
             reading: Vec::new(),
             removed: None,
             notice: None,
+            picked: None,
             changes: None,
             _keystrokes: keystrokes,
         };
@@ -655,11 +670,24 @@ impl HistoryView {
         let done = |text: &str| Some(Notice::Done(text.to_owned().into()));
         match act {
             Act::Deliver(form, delivery) => {
-                // Behind the closing of the window, which is deferred, too.
-                cx.defer(move |cx| deliver_entries(&targets, form, delivery, cx));
-                match self.mode {
-                    Mode::Popup => cx.emit(HistoryEvent::Dismiss),
-                    Mode::Page => self.notice = done("Copied"),
+                let waits = self.mode == Mode::Popup
+                    && delivery != Delivery::Copy
+                    && window.modifiers().modified();
+                let patience = waits.then(|| {
+                    cx.spawn(async move |this, cx| {
+                        cx.background_executor().timer(LET_GO).await;
+                        // Fails when the window was closed meanwhile.
+                        let _ = this.update(cx, |this, cx| this.hand_over(cx));
+                    })
+                });
+                self.picked = Some(Picked {
+                    entries: targets,
+                    form,
+                    delivery,
+                    _patience: patience,
+                });
+                if !waits {
+                    self.hand_over(cx);
                 }
             }
             Act::Pin(pinned) => engine.set_pinned(&ids, pinned),
@@ -742,6 +770,22 @@ impl HistoryView {
                 cx.emit(HistoryEvent::Dismiss);
             }
             Act::Go(_) => {}
+        }
+        cx.notify();
+    }
+
+    /// Delivers what was picked, and is done with it.
+    fn hand_over(&mut self, cx: &mut Context<Self>) {
+        let Some(picked) = self.picked.take() else {
+            return;
+        };
+        // Behind the closing of the window, which is deferred, too.
+        cx.defer(move |cx| {
+            deliver_entries(&picked.entries, picked.form, picked.delivery, cx);
+        });
+        match self.mode {
+            Mode::Popup => cx.emit(HistoryEvent::Dismiss),
+            Mode::Page => self.notice = Some(Notice::Done("Copied".into())),
         }
         cx.notify();
     }
@@ -1743,6 +1787,11 @@ impl Render for HistoryView {
             }))
             .on_action(cx.listener(|this, _: &Save, window, cx| this.save(window, cx)))
             .on_action(cx.listener(|this, _: &Back, window, cx| this.back(window, cx)))
+            .on_modifiers_changed(cx.listener(|this, event: &ModifiersChangedEvent, _, cx| {
+                if !event.modified() {
+                    this.hand_over(cx);
+                }
+            }))
             .relative()
             .size_full()
             .flex()

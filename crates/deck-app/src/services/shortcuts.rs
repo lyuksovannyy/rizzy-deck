@@ -29,7 +29,7 @@ use deck_hotkeys::{
 use deck_palette::PaletteSettings;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 /// How long changes must rest before the system hears of them, so that a list of commands that is
@@ -304,6 +304,9 @@ struct Owner {
 struct Inner {
     slot: Slot<Arc<dyn GlobalKeys>>,
     owners: Mutex<BTreeMap<String, Owner>>,
+    /// The commands whose keys are down.
+    held: Mutex<BTreeSet<String>>,
+    let_go: Condvar,
     /// The bindings that did not get to the system, and why.
     rejected: Mutex<BTreeMap<BindingId, BindingHealth>>,
     capture_problem: Mutex<Option<String>>,
@@ -332,6 +335,8 @@ impl Shortcuts {
         Self(Arc::new(Inner {
             slot: Slot::new(ServiceId::Shortcuts, states.clone()),
             owners: Mutex::default(),
+            held: Mutex::default(),
+            let_go: Condvar::new(),
             rejected: Mutex::default(),
             capture_problem: Mutex::default(),
             settings: settings.clone(),
@@ -558,6 +563,7 @@ impl Shortcuts {
             return;
         };
         if owner == "command" {
+            self.note_held(id, pressed);
             if pressed {
                 let request = Request::Invoke(Invocation::new(id));
                 if self.0.requests.send(request).is_err() {
@@ -574,6 +580,28 @@ impl Shortcuts {
                 at: event.at,
             });
         }
+    }
+
+    fn note_held(&self, command: &str, pressed: bool) {
+        let mut held = lock(&self.0.held);
+        if pressed {
+            held.insert(command.to_owned());
+        } else {
+            held.remove(command);
+            self.0.let_go.notify_all();
+        }
+    }
+
+    /// Waits until the user has let go of the keys of every command, but not longer than `timeout`:
+    /// a modifier that is still down would change a simulated shortcut. Whether they have.
+    pub(super) fn wait_until_released(&self, timeout: Duration) -> bool {
+        let waited = self
+            .0
+            .let_go
+            .wait_timeout_while(lock(&self.0.held), timeout, |held| !held.is_empty());
+        // A thread that panicked with the lock left a whole set behind.
+        let (held, _) = waited.unwrap_or_else(std::sync::PoisonError::into_inner);
+        held.is_empty()
     }
 
     fn wake(&self) {

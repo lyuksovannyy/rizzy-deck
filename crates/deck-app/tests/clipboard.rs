@@ -8,7 +8,10 @@ use deck_hotkeys::{BackendAttempt, BackendKind, BackendStatus, BindingState};
 use gpui_kit::base::Root;
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::test::TestWindowExt as _;
-use gpui_kit::{AnyWindowHandle, App, AppContext as _, Entity, TestAppContext, Window, px, size};
+use gpui_kit::{
+    AnyWindowHandle, App, AppContext as _, Capslock, Entity, Modifiers, ModifiersChangedEvent,
+    PlatformInput, TestAppContext, Window, px, size,
+};
 use rizzy_deck::clipboard::{HistoryView, Mode};
 use rizzy_deck::pages::clipboard::{ClipboardPage, View};
 use rizzy_deck::services::headless::{Headless, settle};
@@ -163,6 +166,28 @@ fn a_number_picks_an_entry(cx: &mut TestAppContext) {
     press(cx, window, &["ctrl-3"]);
     settle(cx, "closing the popup", |cx| popup(cx).is_none());
     arrives(&app, "a");
+}
+
+#[gpui_kit::test]
+fn an_entry_waits_until_the_modifiers_are_up(cx: &mut TestAppContext) {
+    let (_folder, app, _) = start(cx);
+    copy(&app, &["first", "second"]);
+    let (_, window) = open(&app, cx);
+    let hold = |cx: &mut TestAppContext, modifiers| {
+        act(cx, window, |window, cx| {
+            let event = ModifiersChangedEvent {
+                modifiers,
+                capslock: Capslock::default(),
+            };
+            window.dispatch_event(PlatformInput::ModifiersChanged(event), cx);
+        });
+    };
+    hold(cx, Modifiers::control());
+    press(cx, window, &["ctrl-2"]);
+    assert!(popup(cx).is_some(), "Ctrl is still down");
+    hold(cx, Modifiers::default());
+    settle(cx, "closing the popup", |cx| popup(cx).is_none());
+    arrives(&app, "first");
 }
 
 #[gpui_kit::test]
