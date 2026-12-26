@@ -199,9 +199,9 @@ fn hotkeys(is_separate: bool, only_the_desktop: bool) -> Result<HotkeyConfig, Se
             BackendKind::MacEventTap,
         ]));
     }
-    Ok(match std::env::current_exe() {
+    Ok(match deck_core::executables::own() {
         Ok(path) => config.with_desktop_entry(DesktopEntry {
-            exec: path.display().to_string(),
+            program: path,
             icon: APP_ID.to_owned(),
             // The user starts the application by its own entry, if one is installed.
             hidden: true,

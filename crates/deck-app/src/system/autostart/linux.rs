@@ -1,6 +1,7 @@
 //! XDG autostart.
 
 use super::{remove, write_if_changed};
+use deck_core::executables::quote_for_desktop_entry;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -36,28 +37,8 @@ fn desktop_entry(executable: &Path) -> io::Result<String> {
          Exec={}\n\
          Terminal=false\n\
          X-GNOME-Autostart-enabled=true\n",
-        quote(path)
+        quote_for_desktop_entry(path)
     ))
-}
-
-/// Quotes an argument for `Exec`: the desktop entry specification escapes quotes, backticks,
-/// dollars and backslashes with a backslash, which the string type then escapes once more, and
-/// doubles percent signs.
-fn quote(argument: &str) -> String {
-    let mut quoted = String::from("\"");
-    for c in argument.chars() {
-        match c {
-            '\\' => quoted.push_str(r"\\\\"),
-            '"' | '`' | '$' => {
-                quoted.push_str(r"\\");
-                quoted.push(c);
-            }
-            '%' => quoted.push_str("%%"),
-            _ => quoted.push(c),
-        }
-    }
-    quoted.push('"');
-    quoted
 }
 
 #[cfg(test)]

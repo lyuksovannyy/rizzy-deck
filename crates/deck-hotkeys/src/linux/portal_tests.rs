@@ -93,15 +93,56 @@ fn renamed_bindings_keep_the_id_that_the_desktop_knows() {
 #[test]
 fn desktop_entries_stay_on_their_lines() {
     let entry = crate::DesktopEntry {
-        exec: "/opt/deck app\nExec=evil".into(),
+        program: "/opt/deck app\nExec=evil".into(),
         icon: "deck".into(),
         hidden: true,
     };
     assert_eq!(
         entry_text("Rizzy", &entry),
-        "[Desktop Entry]\nType=Application\nName=Rizzy\nExec=/opt/deck app Exec=evil\nIcon=deck\n\
+        "[Desktop Entry]\nType=Application\nName=Rizzy\nExec=\"/opt/deck app\\nExec=evil\"\nIcon=deck\n\
          NoDisplay=true\n"
     );
+}
+
+#[test]
+fn only_an_entry_of_its_own_is_corrected() {
+    let dir = tempfile::tempdir().unwrap();
+    let (home, system) = (dir.path().join("home"), dir.path().join("system"));
+    let text = |program: &str| {
+        let entry = crate::DesktopEntry {
+            program: program.into(),
+            icon: "deck".into(),
+            hidden: true,
+        };
+        entry_text("Rizzy", &entry)
+    };
+    let install = |program: &str| {
+        let places = [system.clone()];
+        install_entry_in(&home, &places, "x.desktop", &text(program)).unwrap()
+    };
+    let path = home.join("applications/x.desktop");
+    let installed = || std::fs::read_to_string(&path).unwrap();
+
+    assert!(install("/tmp/.mount_a/deck"));
+    assert!(!install("/tmp/.mount_a/deck"), "nothing to do");
+    assert!(install("/home/me/deck.AppImage"));
+    assert_eq!(installed(), text("/home/me/deck.AppImage"));
+    // Earlier versions did not quote the program.
+    let old = text("/x").replace("\"/x\"", "/tmp/.mount_b/deck");
+    std::fs::write(&path, old).unwrap();
+    assert!(install("/home/me/deck.AppImage"));
+    assert_eq!(installed(), text("/home/me/deck.AppImage"));
+
+    let changed = text("/gone").replace("Name=Rizzy", "Name=Mine");
+    std::fs::write(&path, &changed).unwrap();
+    assert!(!install("/home/me/deck.AppImage"));
+    assert_eq!(installed(), changed);
+
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir_all(system.join("applications")).unwrap();
+    std::fs::write(system.join("applications/x.desktop"), "").unwrap();
+    assert!(!install("/home/me/deck.AppImage"));
+    assert!(!path.exists());
 }
 
 const APP: &str = "dev.rizzy.deck.test";

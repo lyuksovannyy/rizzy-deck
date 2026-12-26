@@ -996,7 +996,8 @@ fn keys_of(listed: Listed) -> Keys {
         .collect()
 }
 
-/// Creates the app's desktop entry if it is wanted and none is installed. True if it did.
+/// Creates the app's desktop entry if it is wanted and none is installed, or corrects the one it
+/// created before. True if it did.
 fn install_entry(config: &HotkeyConfig) -> Result<bool, End> {
     let Some(entry) = &config.desktop_entry else {
         return Ok(false);
@@ -1008,15 +1009,28 @@ fn install_entry(config: &HotkeyConfig) -> Result<bool, End> {
         return Ok(false);
     };
     let dirs = var("XDG_DATA_DIRS").unwrap_or_else(|| "/usr/local/share:/usr/share".into());
-    let mut places = std::env::split_paths(&dirs);
-    let file = Path::new("applications").join(format!("{}.desktop", config.app_id));
-    if home.join(&file).exists() || places.any(|dir| dir.join(&file).exists()) {
+    let places: Vec<_> = std::env::split_paths(&dirs).collect();
+    let file = format!("{}.desktop", config.app_id);
+    install_entry_in(&home, &places, &file, &entry_text(&config.app_name, entry))
+}
+
+/// [`install_entry`] in the data directory `home` of the user. `places` are those of the system.
+fn install_entry_in(home: &Path, places: &[PathBuf], file: &str, text: &str) -> Result<bool, End> {
+    let file = Path::new("applications").join(file);
+    let path = home.join(&file);
+    if path.exists() {
+        // The desktop does not load an entry whose program is gone, and then rejects the app.
+        let is_outdated = std::fs::read_to_string(&path)
+            .is_ok_and(|old| old != text && differs_in_program(&old, text));
+        if !is_outdated {
+            return Ok(false);
+        }
+    } else if places.iter().any(|dir| dir.join(&file).exists()) {
         return Ok(false);
     }
-    let path = home.join(file);
-    match deck_core::fs::write_atomic(&path, entry_text(&config.app_name, entry)) {
+    match deck_core::fs::write_atomic(&path, text) {
         Ok(()) => {
-            log::info!("created {}", path.display());
+            log::info!("wrote {}", path.display());
             Ok(true)
         }
         Err(error) => Err(End::Failed(format!(
@@ -1026,12 +1040,22 @@ fn install_entry(config: &HotkeyConfig) -> Result<bool, End> {
     }
 }
 
+/// Whether these are both entries by [`entry_text`], for the same app at different places. One that
+/// somebody has changed is not.
+fn differs_in_program(old: &str, new: &str) -> bool {
+    let rest = |text: &str| -> Vec<String> {
+        let lines = text.lines().filter(|line| !line.starts_with("Exec="));
+        lines.map(str::to_owned).collect()
+    };
+    rest(old) == rest(new)
+}
+
 fn entry_text(name: &str, entry: &crate::DesktopEntry) -> String {
     let line = |text: &str| text.replace('\\', "\\\\").replace(['\n', '\r'], " ");
     let mut text = format!(
         "[Desktop Entry]\nType=Application\nName={}\nExec={}\nIcon={}\n",
         line(name),
-        line(&entry.exec),
+        deck_core::executables::quote_for_desktop_entry(&entry.program.to_string_lossy()),
         line(&entry.icon),
     );
     if entry.hidden {

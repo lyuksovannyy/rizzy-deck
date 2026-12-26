@@ -1,15 +1,65 @@
-//! Finding programs that others have installed, and what Windows needs to start them.
+//! Finding programs that others have installed, and what Windows needs to start them. Also where this
+//! program is, and how a desktop entry names it.
 //!
 //! On Windows a name is looked for like in a terminal: many tools there are scripts, such as
 //! `npm.cmd`, and `PATHEXT` lists the endings to try. [`std::process::Command`] knows only `.exe`.
 //! That part does not depend on the system it runs on, so it is tested on each.
 
 use std::ffi::OsString;
+use std::io;
 use std::path::{Path, PathBuf};
 
 /// The endings that Windows starts as they are. The other ones of `PATHEXT` are scripts and
 /// documents, which the shell opens with their interpreter.
 const STARTED: &str = ".COM;.EXE;.BAT;.CMD";
+
+/// The file that starts this program again: for an AppImage the image itself, because its contents
+/// are mounted at a path that is different every time.
+pub fn own() -> io::Result<PathBuf> {
+    let program = std::env::current_exe()?;
+    if !cfg!(target_os = "linux") {
+        return Ok(program);
+    }
+    let var = |name| std::env::var_os(name).filter(|value| !value.is_empty());
+    let image = var("APPIMAGE").map(PathBuf::from);
+    Ok(own_with(
+        program,
+        image,
+        var("APPDIR").map(PathBuf::from).as_deref(),
+    ))
+}
+
+/// `image` and `contents` are what an AppImage tells the programs in it, and those tell it to all
+/// that they start. So they do not count for a `program` that is somewhere else.
+fn own_with(program: PathBuf, image: Option<PathBuf>, contents: Option<&Path>) -> PathBuf {
+    let is_inside = contents.is_none_or(|contents| {
+        let contents = contents.canonicalize();
+        contents.is_ok_and(|contents| program.starts_with(contents))
+    });
+    image.filter(|_| is_inside).unwrap_or(program)
+}
+
+/// Quotes an argument for `Exec` in a desktop entry: the specification escapes quotes, backticks,
+/// dollars and backslashes with a backslash, which the string type then escapes once more, and
+/// doubles percent signs.
+pub fn quote_for_desktop_entry(argument: &str) -> String {
+    let mut quoted = String::from("\"");
+    for c in argument.chars() {
+        match c {
+            '\\' => quoted.push_str(r"\\\\"),
+            '"' | '`' | '$' => {
+                quoted.push_str(r"\\");
+                quoted.push(c);
+            }
+            '%' => quoted.push_str("%%"),
+            '\n' => quoted.push_str(r"\n"),
+            '\r' => quoted.push_str(r"\r"),
+            _ => quoted.push(c),
+        }
+    }
+    quoted.push('"');
+    quoted
+}
 
 /// Where programs are looked for: the directories of `PATH`, in order, and on macOS those of the
 /// package managers, which are not in the `PATH` of what is started from the Finder.
@@ -167,6 +217,38 @@ pub fn join_arguments<S: AsRef<str>>(args: impl IntoIterator<Item = S>) -> Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_app_image_is_started_and_not_what_is_mounted() {
+        let dir = tempfile::tempdir().unwrap();
+        let mounted = dir.path().canonicalize().unwrap();
+        let inside = mounted.join("usr/bin/rizzy-deck");
+        let image = PathBuf::from("/home/me/My Apps/deck.AppImage");
+        let own = |program: &Path, image: Option<&PathBuf>, contents| {
+            own_with(program.to_owned(), image.cloned(), contents)
+        };
+        assert_eq!(own(&inside, Some(&image), Some(&mounted)), image);
+        assert_eq!(own(&inside, Some(&image), None), image);
+        assert_eq!(own(&inside, None, None), inside);
+        // Started from a terminal that is an AppImage.
+        let installed = Path::new("/usr/bin/rizzy-deck");
+        assert_eq!(own(installed, Some(&image), Some(&mounted)), installed);
+        assert_eq!(
+            own(installed, Some(&image), Some(Path::new("/gone"))),
+            installed
+        );
+    }
+
+    #[test]
+    fn a_desktop_entry_gets_the_whole_path() {
+        for (path, quoted) in [
+            ("/opt/my deck/x", r#""/opt/my deck/x""#),
+            (r#"/100% "$a"\b"#, r#""/100%% \\"\\$a\\"\\\\b""#),
+            ("/a\nExec=evil", r#""/a\nExec=evil""#),
+        ] {
+            assert_eq!(quote_for_desktop_entry(path), quoted);
+        }
+    }
 
     #[test]
     fn programs_are_files_that_can_be_run() {
