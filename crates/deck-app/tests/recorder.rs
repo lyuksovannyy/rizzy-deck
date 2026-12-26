@@ -710,7 +710,10 @@ fn what_is_recorded_is_chosen_under_output(cx: &mut TestAppContext) {
     assert_eq!(test.recorder().setup().sources.len(), 3);
     test.press(cx, &["escape"]);
     test.click(cx, "choose-files");
-    test.click_label(cx, "Record Clara\u{2019}s voice into its own file");
+    test.click_label(
+        cx,
+        "Record Clara\u{2019}s voice into its own file, not here now",
+    );
     assert_eq!(test.recorder().setup().sources.len(), 2);
 
     // With neither, there is nothing to start.
@@ -785,8 +788,10 @@ fn nobody_is_offered_where_calls_cannot_be_read(cx: &mut TestAppContext) {
     for label in &offered {
         assert!(!has_label(cx, label), "{label}");
     }
-    assert!(has_label(cx, &voice("Clara")));
-    test.click_label(cx, &voice("Clara"));
+    // Chosen earlier, so it can still be taken out.
+    let clara = format!("{}, not here now", voice("Clara"));
+    assert!(has_label(cx, &clara));
+    test.click_label(cx, &clara);
     assert!(test.recorder().setup().sources.is_empty());
     test.press(cx, &["escape"]);
 
