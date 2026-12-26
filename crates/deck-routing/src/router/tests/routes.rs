@@ -703,7 +703,8 @@ fn a_restarted_application_is_heard_where_the_route_says_now() {
     restore(&fake, game, "test.route.1");
     eventually(|| after(&fake, "Game") == set(&["speakers", "test.route.1"]));
     assert_eq!(fake.live.get().node(game).unwrap().target, None);
-    assert_eq!(state(&router, "1"), RouteState::Active);
+    // The worker makes the links first, and says how the route is doing at the end of its round.
+    eventually(|| state(&router, "1") == RouteState::Active);
 
     // Neither does another application belong there.
     let other = fake.add("Browser", NodeClass::PlaybackStream);
