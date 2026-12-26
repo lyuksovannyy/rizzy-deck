@@ -996,11 +996,12 @@ fn keys_of(listed: Listed) -> Keys {
         .collect()
 }
 
-/// Creates the app's desktop entry if it is wanted and none is installed. True if it did.
+/// Creates the app's desktop entry if it is wanted and none is installed, and writes it again if
+/// the one that is there is an earlier one of ours for a program at another place. True if it wrote.
 fn install_entry(config: &HotkeyConfig) -> Result<bool, End> {
-    let Some(entry) = &config.desktop_entry else {
+    if config.desktop_entry.is_none() {
         return Ok(false);
-    };
+    }
     let var = |name| std::env::var_os(name).filter(|value| !value.is_empty());
     let home = var("XDG_DATA_HOME").map(PathBuf::from);
     let home = home.or_else(|| Some(PathBuf::from(var("HOME")?).join(".local/share")));
@@ -1008,15 +1009,30 @@ fn install_entry(config: &HotkeyConfig) -> Result<bool, End> {
         return Ok(false);
     };
     let dirs = var("XDG_DATA_DIRS").unwrap_or_else(|| "/usr/local/share:/usr/share".into());
-    let mut places = std::env::split_paths(&dirs);
-    let file = Path::new("applications").join(format!("{}.desktop", config.app_id));
-    if home.join(&file).exists() || places.any(|dir| dir.join(&file).exists()) {
+    let places: Vec<PathBuf> = std::env::split_paths(&dirs).collect();
+    install_entry_in(&home, &places, config)
+}
+
+fn install_entry_in(home: &Path, places: &[PathBuf], config: &HotkeyConfig) -> Result<bool, End> {
+    let Some(entry) = &config.desktop_entry else {
         return Ok(false);
+    };
+    let file = Path::new("applications").join(format!("{}.desktop", config.app_id));
+    let path = home.join(&file);
+    let wanted = entry_text(&config.app_name, entry);
+    match std::fs::read_to_string(&path) {
+        // The desktop does not know an entry whose program is gone, so an entry that we wrote for
+        // a build at another place has to follow the program. One that somebody else wrote stays.
+        Ok(found) if found == wanted || !is_ours(&found, &wanted) => return Ok(false),
+        Ok(_) => {}
+        Err(_) if path.exists() || places.iter().any(|dir| dir.join(&file).exists()) => {
+            return Ok(false);
+        }
+        Err(_) => {}
     }
-    let path = home.join(file);
-    match deck_core::fs::write_atomic(&path, entry_text(&config.app_name, entry)) {
+    match deck_core::fs::write_atomic(&path, wanted) {
         Ok(()) => {
-            log::info!("created {}", path.display());
+            log::info!("wrote {}", path.display());
             Ok(true)
         }
         Err(error) => Err(End::Failed(format!(
@@ -1024,6 +1040,17 @@ fn install_entry(config: &HotkeyConfig) -> Result<bool, End> {
              written: {error}."
         ))),
     }
+}
+
+/// Whether an entry is one that [`entry_text`] made: the same but for the program it starts.
+fn is_ours(found: &str, wanted: &str) -> bool {
+    let rest = |text: &str| -> Vec<String> {
+        text.lines()
+            .filter(|line| !line.starts_with("Exec="))
+            .map(str::to_owned)
+            .collect()
+    };
+    rest(found) == rest(wanted)
 }
 
 fn entry_text(name: &str, entry: &crate::DesktopEntry) -> String {

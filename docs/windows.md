@@ -6,6 +6,17 @@ starts it by hand.
 
 ## What to install
 
+`scripts\setup.ps1` installs the tools of the build, builds and installs the program, and offers most of the table
+below. In PowerShell, from the folder of the repository:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\setup.ps1
+```
+
+`-DryRun` only prints the commands, and `-Installer` uses the installer. Without it the program goes to
+`%LOCALAPPDATA%\Programs\rizzy-deck`, for which no administrator is needed, but where Windows 11 cannot load the
+camera component from. [README.md](../README.md#setup) has the other flags.
+
 The program looks for each of these when it is needed, and says what is missing. Nothing is needed to
 start it.
 
@@ -75,6 +86,9 @@ read the folders of a user.
 for them, as for every windowed program; `start /wait rizzy-deck --help` does.
 
 ## To try on a real Windows
+
+`scripts\setup.ps1` first, on a Windows without any tools: nobody has run it, and it was not even parsed by
+PowerShell. Then a second time, which should change nothing, and `-Uninstall`.
 
 One pass on Windows 10 and one on Windows 11, as unit tests cannot tell:
 
