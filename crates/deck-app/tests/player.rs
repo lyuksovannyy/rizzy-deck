@@ -882,9 +882,11 @@ fn only_what_can_be_seen_has_a_preview(cx: &mut TestAppContext) {
     assert_eq!(test.preview(cx, "59"), None);
     let down = ScrollDelta::Pixels(point(px(0.0), px(-50_000.0)));
     test.act(cx, |window, cx| window.scroll("recordings", down, cx));
-    settle(cx, "the last preview", |cx| {
+    // Two are made at a time, so those around it may come later.
+    settle(cx, "the last previews", |cx| {
         test.act(cx, |_, _| {});
-        matches!(test.preview(cx, "59"), Some(Ok(_)))
+        let is_ready = |name: &&String| matches!(test.preview(cx, name), Some(Ok(_)));
+        test.preview(cx, "59").is_some() && names.iter().filter(is_ready).count() >= 12
     });
     assert_eq!(test.preview(cx, "00"), None);
     cx.executor().advance_clock(Duration::from_secs(1));
