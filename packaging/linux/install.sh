@@ -4,12 +4,24 @@
 #   packaging/linux/install.sh [binary]       install into $PREFIX (default: ~/.local)
 #   packaging/linux/install.sh --uninstall    remove what this script installed
 #
+# The same script is in the downloaded archive, beside the program: ./install.sh
+#
 # DESTDIR is put before every path, for building a package. Settings and content of the user are
 # never touched.
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-ROOT="$(cd "$HERE/../.." && pwd)"
+if [[ -f "$HERE/rizzy-deck.svg" ]]; then
+  # Unpacked from the archive that scripts/build-tarball.sh makes: everything is beside this script.
+  PROGRAM="$HERE/rizzy-deck"
+  PICTURE="$HERE/rizzy-deck.svg"
+  LICENSES="$HERE/licenses"
+else
+  ROOT="$(cd "$HERE/../.." && pwd)"
+  PROGRAM="${CARGO_TARGET_DIR:-$ROOT/target}/release/rizzy-deck"
+  PICTURE="$ROOT/packaging/rizzy-deck.svg"
+  LICENSES="$ROOT/crates/deck-emoji/data"
+fi
 PREFIX="${PREFIX:-$HOME/.local}"
 DEST="${DESTDIR:-}$PREFIX"
 
@@ -36,7 +48,7 @@ if [[ "${1:-}" == "--uninstall" ]]; then
   exit 0
 fi
 
-BUILT="${1:-${CARGO_TARGET_DIR:-$ROOT/target}/release/rizzy-deck}"
+BUILT="${1:-$PROGRAM}"
 if [[ ! -x "$BUILT" ]]; then
   echo "error: there is no program at $BUILT" >&2
   echo "Build it with: cargo build --release -p rizzy-deck" >&2
@@ -46,9 +58,9 @@ fi
 # Under another name first: the program may be running.
 install -Dm755 "$BUILT" "$BINARY.new"
 mv -f "$BINARY.new" "$BINARY"
-install -Dm644 "$ROOT/packaging/rizzy-deck.svg" "$ICON"
-install -Dm644 "$ROOT/crates/deck-emoji/data/LICENSE-UNICODE.txt" "$NOTICES/emoji-unicode.txt"
-install -Dm644 "$ROOT/crates/deck-emoji/data/LICENSE-ALIASES.txt" "$NOTICES/emoji-aliases.txt"
+install -Dm644 "$PICTURE" "$ICON"
+install -Dm644 "$LICENSES/LICENSE-UNICODE.txt" "$NOTICES/emoji-unicode.txt"
+install -Dm644 "$LICENSES/LICENSE-ALIASES.txt" "$NOTICES/emoji-aliases.txt"
 # With the whole path, since a desktop does not always have ~/.local/bin in its PATH.
 install -d "$(dirname "$ENTRY")"
 sed "s|^Exec=rizzy-deck|Exec=\"$PREFIX/bin/rizzy-deck\"|" "$HERE/rizzy-deck.desktop" >"$ENTRY"
