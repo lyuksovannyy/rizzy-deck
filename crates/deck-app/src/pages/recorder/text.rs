@@ -39,9 +39,15 @@ pub fn count(count: usize, one: &str) -> String {
     }
 }
 
-/// A reason on a line of its own: "The window was closed.".
+/// A reason on a line of its own: "The window was closed.". Names of programs that are written small
+/// stay as they are.
 pub fn sentence(reason: &str) -> String {
+    const SMALL: [&str; 2] = ["ffmpeg", "x264"];
     let reason = reason.trim().trim_end_matches('.');
+    let first = reason.split(|c: char| !c.is_alphanumeric()).next();
+    if first.is_some_and(|first| SMALL.contains(&first)) {
+        return format!("{reason}.");
+    }
     let mut letters = reason.chars();
     match letters.next() {
         Some(first) => format!("{}{}.", first.to_uppercase(), letters.as_str()),
@@ -269,6 +275,13 @@ mod tests {
         assert_eq!(bytes(250_000_000), "250 MB");
         assert_eq!(count(1, "track"), "1 track");
         assert_eq!(count(3, "track"), "3 tracks");
+    }
+
+    #[test]
+    fn reasons_are_sentences() {
+        assert_eq!(sentence("the window was closed"), "The window was closed.");
+        assert_eq!(sentence("ffmpeg: no space."), "ffmpeg: no space.");
+        assert_eq!(sentence(" "), "");
     }
 
     #[test]

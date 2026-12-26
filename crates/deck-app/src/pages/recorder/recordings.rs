@@ -326,7 +326,7 @@ impl RecorderPage {
                     )
                     .vertical_scrollbar(&self.recordings.scroll),
             );
-        Self::beside_list(list, main, cx)
+        self.beside_list(list, main, cx)
     }
 
     /// The list, and the recording that is chosen in it.

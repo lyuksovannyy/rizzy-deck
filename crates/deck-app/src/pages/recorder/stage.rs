@@ -25,6 +25,9 @@ use std::time::{Duration, Instant};
 /// The room around the canvas in its area, in which the handles of an item at its edge can still be
 /// reached.
 pub const MARGIN: f32 = 12.0;
+/// How far beside the canvas the marks of the selected item may be, in design pixels. Those of an item
+/// that is larger are at this edge, where they can be seen and reached.
+const EDGE: f32 = 6.0;
 /// How near the pointer has to be to a handle, or an edge to a line, in design pixels.
 const REACH: f32 = 8.0;
 /// While something is dragged, the recorder hears of it this often. It saves the scene every time.
@@ -64,6 +67,9 @@ struct Gesture {
     /// The item as it was when the button went down.
     start: SceneItem,
     /// Where that was, on the canvas.
+    pressed: (f32, f32),
+    /// Where the drag is counted from. That is the real place of a handle that is drawn elsewhere, so
+    /// that its edge comes to the pointer.
     from: (f32, f32),
     lines: SnapLines,
     guides: Guides,
@@ -248,19 +254,26 @@ impl Stage {
             .filter(|item| !item.locked)
             .and_then(|item| {
                 let rect = Rect::of(item);
-                Handle::ALL.into_iter().find(|handle| {
-                    let (x, y) = handle.on(rect);
+                let shown = self.shown(rect, window);
+                let handle = Handle::ALL.into_iter().find(|handle| {
+                    let (x, y) = handle.on(shown);
                     (x - at.0).abs() <= reach && (y - at.1).abs() <= reach
-                })
+                })?;
+                let ((x, y), drawn) = (handle.on(rect), handle.on(shown));
+                let from = (
+                    if x == drawn.0 { at.0 } else { x },
+                    if y == drawn.1 { at.1 } else { y },
+                );
+                Some((handle, from))
             });
-        if let Some(handle) = on_handle {
+        if let Some((handle, from)) = on_handle {
             let crop = self.cropping || event.modifiers.alt;
             let drag = if crop {
                 Drag::Crop(handle)
             } else {
                 Drag::Resize(handle)
             };
-            self.begin(drag, at);
+            self.begin(drag, at, from);
             cx.notify();
             return;
         }
@@ -280,12 +293,24 @@ impl Stage {
             cx.emit(StageEvent::Select(hit.clone()));
         }
         if hit.is_some() {
-            self.begin(Drag::Move, at);
+            self.begin(Drag::Move, at, at);
         }
         cx.notify();
     }
 
-    fn begin(&mut self, drag: Drag, from: (f32, f32)) {
+    /// The part of a box whose marks are drawn: all of it, unless it goes far over the canvas.
+    fn shown(&self, rect: Rect, window: &Window) -> Rect {
+        let edge = f32::from(crate::theme::to_px(u(EDGE), window)) * self.scale();
+        let (width, height) = self.canvas();
+        rect.within(Rect::new(
+            -edge,
+            -edge,
+            width + 2.0 * edge,
+            height + 2.0 * edge,
+        ))
+    }
+
+    fn begin(&mut self, drag: Drag, pressed: (f32, f32), from: (f32, f32)) {
         let (Some(start), Some(scene)) = (self.selected_item().cloned(), &self.scene) else {
             return;
         };
@@ -298,6 +323,7 @@ impl Stage {
             drag,
             lines: SnapLines::new(self.canvas(), others),
             start,
+            pressed,
             from,
             guides: Guides::default(),
             sent: Instant::now(),
@@ -324,7 +350,8 @@ impl Stage {
         };
         let by = (at.0 - gesture.from.0, at.1 - gesture.from.1);
         // A hand that shakes while clicking moves nothing.
-        if !gesture.has_moved && by.0.abs().max(by.1.abs()) < reach * 0.4 {
+        let moved_by = (at.0 - gesture.pressed.0, at.1 - gesture.pressed.1);
+        if !gesture.has_moved && moved_by.0.abs().max(moved_by.1.abs()) < reach * 0.4 {
             return;
         }
         gesture.has_moved = true;
@@ -371,7 +398,7 @@ impl Stage {
             && gesture.drag == Drag::Move
         {
             let mut from_top = scene.items.iter().rev();
-            let top = from_top.find(|item| can_be_hit(item, gesture.from));
+            let top = from_top.find(|item| can_be_hit(item, gesture.pressed));
             let top = top.map(|item| item.id.clone());
             if top != self.selected {
                 self.selected.clone_from(&top);
@@ -440,7 +467,7 @@ impl Stage {
     }
 
     /// The outline of the selected item with its handles, and the lines it has snapped to.
-    fn render_selection(&self, cx: &App) -> Vec<AnyElement> {
+    fn render_selection(&self, window: &Window, cx: &App) -> Vec<AnyElement> {
         let tokens = cx.tokens();
         let canvas = self.canvas();
         let guides = self.gesture.as_ref().map(|gesture| gesture.guides);
@@ -465,12 +492,38 @@ impl Stage {
         let Some(item) = self.selected_item() else {
             return parts;
         };
-        let rect = Rect::of(item);
+        let whole = Rect::of(item);
+        let rect = self.shown(whole, window);
         let color = if item.locked {
             tokens.text_secondary
         } else {
             tokens.accent
         };
+        let end = |start: f32, length: f32| start + length;
+        // The sides at which it goes on, which are not its real ones.
+        let goes_on = [
+            rect.x > whole.x,
+            rect.y > whole.y,
+            end(rect.x, rect.width) < end(whole.x, whole.width),
+            end(rect.y, rect.height) < end(whole.y, whole.height),
+        ];
+        let lines = goes_on.into_iter().enumerate().map(|(side, goes_on)| {
+            // Whatever is behind the line, one of the two can be seen.
+            let pair = [
+                (px(-1.0), tokens.on_accent, false),
+                (px(0.0), color, goes_on),
+            ];
+            pair.map(|(at, color, is_dashed)| {
+                let line = div().absolute().border_color(color);
+                let line = match side {
+                    0 => line.left(at).top(at).bottom(at).border_l_1(),
+                    1 => line.top(at).left(at).right(at).border_t_1(),
+                    2 => line.right(at).top(at).bottom(at).border_r_1(),
+                    _ => line.bottom(at).left(at).right(at).border_b_1(),
+                };
+                line.when(is_dashed || self.cropping, |this| this.border_dashed())
+            })
+        });
         parts.push(
             div()
                 .id("stage-selection")
@@ -481,17 +534,7 @@ impl Stage {
                 .top(relative(rect.y / canvas.1))
                 .w(relative(rect.width / canvas.0))
                 .h(relative(rect.height / canvas.1))
-                .border_1()
-                .border_color(color)
-                .when(self.cropping, |this| this.border_dashed())
-                // Whatever is behind the line, one of the two can be seen.
-                .child(
-                    div()
-                        .absolute()
-                        .inset(px(-2.0))
-                        .border_1()
-                        .border_color(tokens.on_accent),
-                )
+                .children(lines.flatten())
                 .into_any_element(),
         );
         if item.locked {
@@ -657,7 +700,7 @@ impl Render for Stage {
                             this.child(render_message(message, self.picture.is_some(), cx))
                         })
                         .children(render_unchosen(self, window, cx))
-                        .children(self.render_selection(cx))
+                        .children(self.render_selection(window, cx))
                         // A drag goes on when the pointer leaves the canvas.
                         .child(
                             canvas(

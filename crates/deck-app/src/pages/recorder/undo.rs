@@ -6,7 +6,7 @@
 use super::RecorderPage;
 use super::text::item_name;
 use crate::ui::{Removed, UndoBar};
-use deck_recorder::{Scene, SceneId, SceneItem};
+use deck_recorder::{IsoMedia, IsoSource, Scene, SceneId, SceneItem};
 use gpui_kit::*;
 
 /// What is gone, and where it was.
@@ -21,6 +21,12 @@ pub enum Gone {
         scene: Box<Scene>,
         was_active: bool,
     },
+    /// Something that split mode records.
+    Apart {
+        at: usize,
+        source: Box<IsoSource>,
+        is_off: bool,
+    },
 }
 
 impl Gone {
@@ -29,6 +35,7 @@ impl Gone {
         match self {
             Self::Item { item, .. } => (item_name(item), "the source"),
             Self::Scene { scene, .. } => (scene.name.clone(), "the scene"),
+            Self::Apart { source, .. } => (source.name.clone(), "the source"),
         }
     }
 }
@@ -57,6 +64,11 @@ impl RecorderPage {
             Gone::Scene { scene, .. } => {
                 for item in &scene.items {
                     self.forget_choice(&item.source);
+                }
+            }
+            Gone::Apart { source, .. } => {
+                if let IsoMedia::Video { source, .. } = &source.media {
+                    self.forget_choice(source);
                 }
             }
         }
@@ -101,6 +113,16 @@ impl RecorderPage {
                 }
                 let focus = self.scenes_focus.clone();
                 self.focus_on(&focus, cx);
+            }
+            Gone::Apart { at, source, is_off } => {
+                self.edit_setup(
+                    |setup| {
+                        let split = &mut setup.split;
+                        split.off.extend(source.id().filter(|_| is_off).cloned());
+                        split.sources.insert(at.min(split.sources.len()), *source);
+                    },
+                    cx,
+                );
             }
         }
         cx.notify();

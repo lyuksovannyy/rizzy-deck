@@ -83,6 +83,21 @@ impl Rect {
         (self.x..self.x + self.width).contains(&x) && (self.y..self.y + self.height).contains(&y)
     }
 
+    /// The part of it that is inside of `outer`. What is wholly outside becomes a line at the edge it is
+    /// nearest to.
+    pub fn within(self, outer: Self) -> Self {
+        let cut = |start: f32, length: f32, from: f32, room: f32| {
+            let start_in = start.clamp(from, from + room);
+            (
+                start_in,
+                (start + length).clamp(from, from + room) - start_in,
+            )
+        };
+        let (x, width) = cut(self.x, self.width, outer.x, outer.width);
+        let (y, height) = cut(self.y, self.height, outer.y, outer.height);
+        Self::new(x, y, width, height)
+    }
+
     /// Whole pixels, so that the fields of the inspector stay readable.
     fn rounded(self) -> Self {
         let (right, bottom) = (self.x + self.width, self.y + self.height);

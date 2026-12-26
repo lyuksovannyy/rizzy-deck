@@ -657,6 +657,11 @@ impl Audio {
         Self::is_app(id) || id.as_str().starts_with(INPUT_PREFIX)
     }
 
+    /// Whether this is what one channel of the mixer has.
+    pub fn is_channel(id: &SourceId) -> bool {
+        (id.as_str().strip_prefix(TAP_PREFIX)).is_some_and(|rest| rest.starts_with("channel:"))
+    }
+
     /// Whether [`Self::open_tap`] is for this id.
     pub fn is_tap(id: &SourceId) -> bool {
         id.as_str().starts_with(TAP_PREFIX)

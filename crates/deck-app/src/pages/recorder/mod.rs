@@ -41,7 +41,8 @@ use super::Page;
 use crate::bridge;
 use crate::mod_key;
 use crate::services::{
-    Diagnostic, DialogHold, Media, MediaSource, Request, ServiceError, ServiceId, Services,
+    CameraScene, Diagnostic, DialogHold, Media, MediaSource, Request, ServiceError, ServiceId,
+    Services,
 };
 use crate::theme::{ActiveTokens as _, text as size, u};
 use crate::ui::{EmptyState, PageScaffold, Removed, Unavailable};
@@ -55,7 +56,6 @@ use deck_recorder::{
     SourceStatus, StartOptions,
 };
 use deck_sunbird::protocol::{Call, Participant};
-use gpui_kit::base::ElementExt as _;
 use gpui_kit::component::button::Button;
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::*;
@@ -324,7 +324,7 @@ impl Page for RecorderPage {
             audio: AudioPanel::default(),
             output: OutputPanel::new(window, cx),
             recordings: Recordings::default(),
-            split: Split::default(),
+            split: Split::new(window, cx),
             is_shown: false,
             focus: cx.focus_handle(),
             next_focus: None,
@@ -593,6 +593,14 @@ impl RecorderPage {
         self.scenes.active_scene()
     }
 
+    /// The scene that the virtual camera shows, or would show if it was on.
+    fn camera_scene(&self) -> Option<&Scene> {
+        match self.services.camera.scene() {
+            CameraScene::Own(id) => self.scenes.scene(&id),
+            CameraScene::Active | CameraScene::Missing(_) => self.scene(),
+        }
+    }
+
     /// The canvas.
     pub fn stage(&self) -> &Entity<Stage> {
         &self.stage
@@ -661,7 +669,8 @@ impl RecorderPage {
 
     /// Asks for one item, which the user has pressed the button of.
     fn choose(&mut self, item: &ItemId, cx: &mut Context<Self>) {
-        let mut items = self.scene().into_iter().flat_map(|scene| &scene.items);
+        let scenes = self.scene().into_iter().chain(self.camera_scene());
+        let mut items = scenes.flat_map(|scene| &scene.items);
         if let Some(source) = items.find(|other| other.id == *item) {
             let source = source.source.clone();
             self.ask_for(&source);
@@ -687,17 +696,17 @@ impl RecorderPage {
                 || self.media().is_withdrawn(id)
         };
         let is_split = self.is_split();
-        // The virtual camera shows a scene in either mode.
-        let has_scene = !is_split || self.services.camera.is_on();
-        let shown = self.scene().into_iter().flat_map(|scene| &scene.items);
-        let shown = shown.filter(|item| has_scene && item.visible);
-        let shown = shown.map(|item| &item.source);
+        // The virtual camera shows a scene in either mode, and it can be another one.
+        let on = self.scene().filter(|_| !is_split);
+        let camera = self.camera_scene().filter(|_| self.services.camera.is_on());
+        let shown = on.into_iter().chain(camera).flat_map(|scene| &scene.items);
+        let shown = shown.filter(|item| item.visible).map(|item| &item.source);
         let has_files = is_split || self.settings.record_sources || self.settings.replay_sources;
         let apart = match is_split {
-            true => &self.setup.split.sources,
-            false => &self.setup.sources,
+            true => self.setup.split.recorded().collect::<Vec<_>>(),
+            false => self.setup.sources.iter().collect(),
         };
-        let apart = apart.iter().filter(|_| has_files);
+        let apart = apart.into_iter().filter(|_| has_files);
         let apart = apart.filter_map(|source| match &source.media {
             IsoMedia::Video { source, .. } => Some(source),
             IsoMedia::Audio { .. } => None,
@@ -815,9 +824,10 @@ impl RecorderPage {
         let Some(scene) = self.scenes.active_scene() else {
             return;
         };
-        let statuses: HashMap<ItemId, SourceStatus> = scene
-            .items
-            .iter()
+        let camera = self.camera_scene().filter(|other| other.id != scene.id);
+        let scenes = std::iter::once(scene).chain(camera);
+        let statuses: HashMap<ItemId, SourceStatus> = scenes
+            .flat_map(|scene| &scene.items)
             .filter_map(|item| Some((item.id.clone(), recorder.source_status(&item.source)?)))
             .collect();
         if statuses == self.statuses {
@@ -1171,47 +1181,19 @@ impl Render for RecorderPage {
             for control in self.render_controls(window, cx) {
                 scaffold = scaffold.action(control);
             }
-            if self.view == View::Studio && !studio::is_low(window) {
-                scaffold = scaffold.about(if self.is_split() {
-                    "Records every screen, window and sound you tick into a file of its own, all on \
-                     one timeline."
-                } else {
-                    "Records the scene: everything on the canvas in one video, with the sound."
-                });
-            }
         }
-        // In the studio of a small window they are a part of what scrolls.
-        let is_inside = self.view == View::Studio && studio::scrolls_whole(window);
-        let banners = (!is_inside)
-            .then(|| self.render_banners(true, cx))
-            .flatten();
-        let room = self.room.clone();
-        let page_entity = cx.weak_entity();
+        // Beside the column they are above the main area alone, so that the column never moves; and in the
+        // studio of a small window they are a part of what scrolls.
+        let has_banners = !studio::is_stacked(window)
+            || (self.view == View::Studio && studio::scrolls_whole(window));
+        let content = match has_banners {
+            true => content,
+            false => self.below_banners(content, cx),
+        };
         let content = div()
             .size_full()
             .relative()
-            .flex()
-            .flex_col()
-            .children(banners)
-            .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .relative()
-                    .on_prepaint(move |bounds, window, _| {
-                        let height = f32::from(bounds.size.height)
-                            / f32::from(crate::theme::to_px(u(1.0), window));
-                        if (room.replace(height) - height).abs() > 0.5 {
-                            let page = page_entity.clone();
-                            window.on_next_frame(move |_, cx| {
-                                // Fails when the page is gone.
-                                let _ = page.update(cx, |_, cx| cx.notify());
-                            });
-                        }
-                    })
-                    .child(content),
-            )
+            .child(content)
             .children(self.render_undo(cx));
         page.child(
             scaffold

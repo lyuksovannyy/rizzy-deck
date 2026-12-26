@@ -9,6 +9,7 @@ use gpui_kit::component::Sizable as _;
 use gpui_kit::component::avatar::Avatar;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Disableable as _, Selectable as _, Size};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -16,6 +17,9 @@ use std::sync::Arc;
 
 /// Space between the edge of a panel and the rows in it.
 pub const PANEL_INSET: f32 = 8.0;
+
+/// The height of a [`Row`] with a second line.
+pub const ROW_WITH_DETAIL: f32 = 44.0;
 
 /// A one pixel line across.
 pub fn line(cx: &App) -> Div {
@@ -237,6 +241,48 @@ pub fn note(
         .into_any_element()
 }
 
+/// The same in one line, for the time of a recording: the page must not jump then. The advice is in the
+/// tooltip, and an action is at the right end.
+pub fn slim_note(
+    id: impl Into<ElementId>,
+    tone: Tone,
+    matter: impl Into<SharedString>,
+    fix: impl Into<SharedString>,
+    action: Option<AnyElement>,
+    cx: &App,
+) -> AnyElement {
+    let tokens = cx.tokens();
+    let matter = matter.into();
+    let whole = SharedString::from(format!("{matter} {}", fix.into()));
+    let (sign, role) = match tone {
+        Tone::Problem => (icon("triangle-alert", 14.0, tokens.danger), Role::Alert),
+        Tone::Info => (icon("info", 14.0, tokens.text_secondary), Role::Note),
+    };
+    div()
+        .id(id)
+        .role(role)
+        .aria_label(whole.clone())
+        .test_support()
+        .w_full()
+        .h(u(32.0))
+        .flex_none()
+        .flex()
+        .items_center()
+        .gap(u(8.0))
+        .pl(u(ROW_INSET))
+        .pr(u(4.0))
+        .rounded(px(radius::CONTROL))
+        .bg(tokens.raised)
+        .text_size(u(text::SMALL))
+        .line_height(u(16.0))
+        .text_color(tokens.text)
+        .child(sign.flex_none())
+        .child(div().flex_1().min_w_0().truncate().child(matter))
+        .children(action.map(|action| div().flex_none().child(action)))
+        .tooltip(move |window, cx| Tooltip::new(whole.clone()).build(window, cx))
+        .into_any_element()
+}
+
 /// Commands for a terminal, as they are typed.
 pub fn commands(lines: impl IntoIterator<Item = SharedString>, cx: &App) -> Div {
     let tokens = cx.tokens();
@@ -282,6 +328,8 @@ pub struct Row {
     pub lead: Lead,
     /// After the title, in a weaker color.
     pub about: SharedString,
+    /// A second line below the title, which keeps its end.
+    pub detail: SharedString,
     pub is_selected: bool,
     pub has_ring: bool,
     /// Not in use now, as a hidden source.
@@ -294,6 +342,7 @@ impl Row {
             title: title.into(),
             lead,
             about: SharedString::default(),
+            detail: SharedString::default(),
             is_selected: false,
             has_ring: false,
             is_quiet: false,
@@ -332,13 +381,28 @@ impl Row {
             }
             Lead::Person(name, picture) => person_picture(&name, picture, cx).into_any_element(),
         };
+        let height = match self.detail.is_empty() {
+            true => 32.0,
+            false => ROW_WITH_DETAIL,
+        };
+        let detail = (!self.detail.is_empty()).then(|| {
+            div()
+                .w_full()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_ellipsis_middle()
+                .text_size(u(text::SMALL))
+                .line_height(u(16.0))
+                .text_color(weak)
+                .child(self.detail)
+        });
         div()
             .id(id)
             .role(Role::ListBoxOption)
             .aria_label(self.title.clone())
             .aria_selected(self.is_selected)
             .test_support()
-            .h(u(32.0))
+            .h(u(height))
             .w_full()
             .flex_none()
             .flex()
@@ -363,8 +427,8 @@ impl Row {
                     .justify_center()
                     .child(lead),
             )
-            .child(
-                div()
+            .child({
+                let title = div()
                     .flex_1()
                     .min_w_0()
                     .flex()
@@ -387,8 +451,16 @@ impl Row {
                                 .text_color(weak)
                                 .child(self.about),
                         )
-                    }),
-            )
+                    });
+                match detail {
+                    None => title,
+                    Some(detail) => div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(title.line_height(u(20.0)))
+                        .child(detail),
+                }
+            })
             .children(trailing)
     }
 }
@@ -424,10 +496,28 @@ pub fn check_box(is_on: bool, cx: &App) -> Div {
         })
 }
 
+/// Where something is to be when it was scrolled to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Align {
+    /// Anywhere where it can be seen.
+    Near,
+    /// At the top.
+    Top,
+}
+
 /// Scrolls as far as it takes to show the element, once it is known where that is.
 pub fn reveal<E: IntoElement + ParentElement + Styled + 'static>(
     element: E,
     scroll: &ScrollHandle,
+) -> E {
+    bring(element, scroll, Align::Near)
+}
+
+/// [`reveal`] for an element that has to be at a certain place.
+pub fn bring<E: IntoElement + ParentElement + Styled + 'static>(
+    element: E,
+    scroll: &ScrollHandle,
+    align: Align,
 ) -> E {
     let scroll = scroll.clone();
     element.relative().on_prepaint(move |bounds, window, _| {
@@ -439,7 +529,7 @@ pub fn reveal<E: IntoElement + ParentElement + Styled + 'static>(
         let most = scroll.max_offset();
         let to =
             |at: Pixels, len: Pixels, from: Pixels, room: Pixels, old: Pixels, most: Pixels| {
-                let new = if at < from {
+                let new = if at < from || align == Align::Top {
                     old + from - at
                 } else if at + len > from + room {
                     old - (at + len - from - room)

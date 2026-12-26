@@ -1,53 +1,199 @@
 //! Split mode: what is recorded apart, and how each file is doing.
 //!
-//! The main area has everything that can be ticked, pictures and sounds. The column at the left has
-//! what was ticked, and while it is recorded the state of every file.
+//! The main area has everything that can be ticked, pictures and sounds, with a filter above it. Every
+//! group of it is one stop for Tab, with the arrow keys inside. The column at the left has what was
+//! ticked with the name of its file, and while it is recorded the state of every file.
 
 use super::inspector::rate_options;
 use super::meters::MeterView;
 use super::output::free_name;
-use super::studio::{is_stacked, main_width};
+use super::studio::{BAR, is_stacked, main_width};
 use super::text::{bytes, clock, count, frames_lost, kind_icon, measured, sentence, source_icon};
 use super::thumbs::Thumb;
+use super::undo::Gone;
 use super::widgets::{
-    FocusRows, Lead, PANEL_INSET, Row, Titled as _, check_box, choice, hint, icon_button,
+    Align, FocusRows, Lead, PANEL_INSET, ROW_WITH_DETAIL, Row, Titled as _, bring, check_box,
+    choice, hint, icon_button, list_focus,
 };
 use super::{RecorderPage, View};
 use crate::services::{Audio, Media, MediaSource, is_matched, split_source};
 use crate::theme::{ActiveTokens as _, radius, text, u};
-use crate::ui::{DISABLED, ROW_INSET, SectionHeader, icon};
+use crate::ui::{DISABLED, ROW_INSET, SearchField, SectionHeader, icon};
 use deck_capture::PickTarget;
 use deck_core::media::{SourceId, SourceKind};
 use deck_recorder::{
-    IsoMedia, IsoSource, NameContext, RecorderMode, SourceSpec, SplitRules, TrackHealth,
+    IsoMedia, IsoSource, NameContext, RecorderMode, SplitRules, SplitSetup, TrackHealth,
     TrackSource, TrackState, expand_template,
 };
 use deck_sunbird::protocol::parse_source_id;
 use gpui_kit::base::TestSupportExt as _;
-use gpui_kit::component::Sizable as _;
-use gpui_kit::component::button::Button;
-use gpui_kit::component::checkbox::Checkbox;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::tooltip::Tooltip;
+use gpui_kit::component::{Disableable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::collections::HashMap;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 /// The least width of a card with a picture, in design pixels.
 const CARD: f32 = 164.0;
-/// Space between the cards.
-const GAP: f32 = 8.0;
+/// The ring of the keyboard around a card, with the space between the two.
+const RING: f32 = 4.0;
+/// Space between the rings of two cards.
+const GAP: f32 = 4.0;
+/// What a card has below its picture, with its borders.
+const CAPTION: f32 = 46.0;
 /// The width of a meter in a row.
 const METER: f32 = 72.0;
 
+/// The two parts of the picker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Part {
+    Video,
+    Audio,
+}
+
+/// What stands together in the picker, and is one stop for Tab.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Group {
+    /// Screens and windows that are chosen in a dialog of the desktop.
+    Asked,
+    Screens,
+    Windows,
+    Cameras,
+    Applications,
+    Inputs,
+    Desktop,
+    Mixes,
+    Channels,
+}
+
+impl Group {
+    const ALL: [Self; 9] = [
+        Self::Asked,
+        Self::Screens,
+        Self::Windows,
+        Self::Cameras,
+        Self::Applications,
+        Self::Inputs,
+        Self::Desktop,
+        Self::Mixes,
+        Self::Channels,
+    ];
+
+    /// Where a source belongs.
+    fn of(id: &SourceId, kind: SourceKind) -> Self {
+        match kind {
+            _ if Media::is_picker(id) => Self::Asked,
+            SourceKind::Display => Self::Screens,
+            SourceKind::Window => Self::Windows,
+            SourceKind::Camera => Self::Cameras,
+            _ if Audio::is_app(id) => Self::Applications,
+            _ if Audio::is_apart(id) => Self::Inputs,
+            _ if Media::is_desktop_sound(id) => Self::Desktop,
+            _ if Audio::is_channel(id) => Self::Channels,
+            _ => Self::Mixes,
+        }
+    }
+
+    const fn title(self) -> &'static str {
+        match self {
+            Self::Asked => "Screens and windows",
+            Self::Screens => "Screens",
+            Self::Windows => "Windows",
+            Self::Cameras => "Cameras",
+            Self::Applications => "Applications",
+            Self::Inputs => "Microphones and inputs",
+            Self::Desktop => "Desktop",
+            Self::Mixes => "Mixes",
+            Self::Channels => "Mixer channels",
+        }
+    }
+
+    const fn is_video(self) -> bool {
+        matches!(
+            self,
+            Self::Asked | Self::Screens | Self::Windows | Self::Cameras
+        )
+    }
+}
+
 /// What this part of the page keeps between two frames.
-#[derive(Default)]
 pub struct Split {
     thumbs: HashMap<SourceId, Entity<Thumb>>,
     meters: HashMap<SourceId, Entity<MeterView>>,
     scroll: ScrollHandle,
     rows: FocusRows,
+    filter: Entity<InputState>,
+    groups: Vec<(Group, FocusHandle)>,
+    /// Where the keys are in each group; at the first one if it is not there.
+    at: HashMap<Group, SourceId>,
+    /// The group that had the keyboard when it was drawn last.
+    had_keys: Option<Group>,
+    /// Where the keys are has to come into view.
+    reveal: bool,
+    jump: Option<Part>,
+    /// The list of what was ticked, and the row the keys are at.
+    chosen: FocusHandle,
+    chosen_at: usize,
+    renaming: Option<SourceId>,
+    name: Entity<InputState>,
+    /// Gets a name as soon as it is drawn.
+    pub(super) rename_next: Option<SourceId>,
+}
+
+impl Split {
+    pub fn new(window: &mut Window, cx: &mut Context<RecorderPage>) -> Self {
+        let filter = SearchField::state("sources", window, cx);
+        cx.observe(&filter, |_, _, cx| cx.notify()).detach();
+        let name = cx.new(|cx| InputState::new(window, cx));
+        cx.subscribe(&name, |page, field, event, cx| {
+            if matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur) {
+                let name = field.read(cx).value().trim().to_owned();
+                let is_done = page.split.renaming.is_some();
+                page.finish_naming(Some(name), cx);
+                if is_done && matches!(event, InputEvent::PressEnter { .. }) {
+                    let list = page.split.chosen.clone();
+                    page.focus_on(&list, cx);
+                }
+            }
+        })
+        .detach();
+        Self {
+            thumbs: HashMap::new(),
+            meters: HashMap::new(),
+            scroll: ScrollHandle::new(),
+            rows: FocusRows::default(),
+            filter,
+            groups: Group::ALL.map(|group| (group, list_focus(cx))).into(),
+            at: HashMap::new(),
+            had_keys: None,
+            reveal: false,
+            jump: None,
+            chosen: list_focus(cx),
+            chosen_at: 0,
+            renaming: None,
+            name,
+            rename_next: None,
+        }
+    }
+
+    fn focus_of(&self, group: Group) -> Option<&FocusHandle> {
+        let mut groups = self.groups.iter();
+        groups
+            .find(|(other, _)| *other == group)
+            .map(|(_, focus)| focus)
+    }
+}
+
+/// A line of the picker.
+enum Line {
+    /// With buttons that Tab goes to.
+    Controls(AnyElement),
+    /// Something that looks after its own keys, or has none.
+    Other(AnyElement),
 }
 
 /// Something that can have a file of its own.
@@ -68,22 +214,15 @@ impl Pick {
     const fn is_on(&self) -> bool {
         self.is_chosen || self.is_matched
     }
-}
 
-/// What a source is opened by.
-pub fn media_id(source: &IsoSource) -> Option<&SourceId> {
-    match &source.media {
-        IsoMedia::Video { source, .. } => spec_id(source),
-        IsoMedia::Audio { source, .. } => Some(source),
+    fn group(&self) -> Group {
+        Group::of(&self.id, self.kind)
     }
-}
 
-fn spec_id(spec: &SourceSpec) -> Option<&SourceId> {
-    match spec {
-        SourceSpec::Display { id } | SourceSpec::Window { id, .. } | SourceSpec::Camera { id } => {
-            Some(id)
-        }
-        _ => None,
+    /// Whether it has this in its name, or in that of its application.
+    fn fits(&self, filter: &str) -> bool {
+        let has = |text: &str| text.to_lowercase().contains(filter);
+        filter.is_empty() || has(&self.source.name) || has(&self.about)
     }
 }
 
@@ -95,7 +234,7 @@ fn kind_of(source: &IsoSource) -> SourceKind {
 }
 
 /// Everything that can be ticked, in the order of the list, and what was ticked and is not in it.
-fn picks(listed: &[MediaSource], chosen: &[IsoSource], rules: &SplitRules) -> Vec<Pick> {
+fn picks(listed: &[MediaSource], split: &SplitSetup) -> Vec<Pick> {
     let mut picks: Vec<Pick> = Vec::new();
     for media in listed {
         let id = &media.info.id;
@@ -106,20 +245,20 @@ fn picks(listed: &[MediaSource], chosen: &[IsoSource], rules: &SplitRules) -> Ve
         let Some(source) = split_source(media) else {
             continue;
         };
-        let known = chosen.iter().find(|other| media_id(other) == Some(id));
+        let known = split.sources.iter().find(|other| other.id() == Some(id));
         picks.push(Pick {
+            is_chosen: known.is_some_and(|known| !split.is_off(known)),
             // The name it was given then, which a window may have changed since.
             source: known.cloned().unwrap_or(source),
             id: id.clone(),
             kind: media.info.kind,
             about: media.info.detail.clone(),
-            is_chosen: known.is_some(),
-            is_matched: is_matched(rules, media),
+            is_matched: is_matched(&split.rules, media),
             is_missing: false,
         });
     }
-    for source in chosen {
-        let Some(id) = media_id(source) else { continue };
+    for source in &split.sources {
+        let Some(id) = source.id() else { continue };
         if picks.iter().any(|pick| pick.id == *id) {
             continue;
         }
@@ -128,7 +267,7 @@ fn picks(listed: &[MediaSource], chosen: &[IsoSource], rules: &SplitRules) -> Ve
             id: id.clone(),
             kind: kind_of(source),
             about: String::new(),
-            is_chosen: true,
+            is_chosen: !split.is_off(source),
             is_matched: false,
             is_missing: !Media::is_picker(id),
         });
@@ -147,12 +286,9 @@ fn applications(windows: &[Pick]) -> Vec<String> {
     found
 }
 
-/// What the next recording will have, and whether that is nothing.
-pub fn plan(sources: &[IsoSource], rules: &SplitRules) -> (String, bool) {
-    let videos = (sources.iter())
-        .filter(|source| matches!(source.media, IsoMedia::Video { .. }))
-        .count();
-    let sounds = sources.len() - videos;
+/// What the next recording will have, and whether that is nothing. What a rule has found is counted
+/// with what was ticked: both have the same tick.
+fn plan(videos: usize, sounds: usize, has_rules: bool) -> (String, bool) {
     let mut parts = Vec::new();
     if videos > 0 {
         parts.push(count(videos, "video"));
@@ -160,14 +296,12 @@ pub fn plan(sources: &[IsoSource], rules: &SplitRules) -> (String, bool) {
     if sounds > 0 {
         parts.push(count(sounds, "sound"));
     }
-    match (parts.is_empty(), rules.is_any()) {
+    let parts = parts.join(" and ");
+    match (parts.is_empty(), has_rules) {
         (true, false) => ("Nothing is ticked yet".into(), true),
         (true, true) => ("Records what your rules find".into(), false),
-        (false, true) => (
-            format!("Records {}, and what your rules find", parts.join(" and ")),
-            false,
-        ),
-        (false, false) => (format!("Records {}", parts.join(" and ")), false),
+        (false, true) => (format!("Records {parts}, and new ones by rule"), false),
+        (false, false) => (format!("Records {parts}"), false),
     }
 }
 
@@ -222,15 +356,58 @@ impl RecorderPage {
     }
 
     fn split_picks(&self) -> Vec<Pick> {
-        let split = &self.setup.split;
-        picks(&self.listed, &split.sources, &split.rules)
+        picks(&self.listed, &self.setup.split)
+    }
+
+    /// What the next recording will have, and whether that is nothing.
+    pub(super) fn split_plan(&self) -> (String, bool) {
+        let on = self.split_picks().into_iter().filter(Pick::is_on);
+        let (sounds, videos): (Vec<_>, Vec<_>) = on.partition(|pick| pick.kind.is_audio());
+        let has_rules = self.setup.split.rules.is_any();
+        plan(videos.len(), sounds.len(), has_rules)
+    }
+
+    /// The pixels and the frame rate of every video that is recorded; `None` if a size is not known yet, or
+    /// if there is none.
+    pub(super) fn split_sizes(&self, cx: &App) -> Option<Vec<(u64, f64)>> {
+        let on = self.split_picks().into_iter().filter(Pick::is_on);
+        let sizes = on.filter(|pick| !pick.kind.is_audio()).map(|pick| {
+            let (width, height) = self.split.thumbs.get(&pick.id)?.read(cx).size?;
+            let fps = match &pick.source.media {
+                IsoMedia::Video { fps: Some(fps), .. } => *fps,
+                _ => self.setup.split.fps,
+            };
+            Some((u64::from(width) * u64::from(height), fps.as_f64()))
+        });
+        let sizes: Option<Vec<_>> = sizes.collect();
+        sizes.filter(|sizes| !sizes.is_empty())
+    }
+
+    /// What the filter leaves of a group, in the order of the page.
+    fn picks_in(&self, group: Group, cx: &App) -> Vec<Pick> {
+        let filter = self.filter_text(cx);
+        let mut picks = self.split_picks();
+        picks.retain(|pick| pick.group() == group && pick.fits(&filter));
+        if group == Group::Windows {
+            // Those of an application stand together.
+            let order = applications(&picks);
+            let place = |pick: &Pick| order.iter().position(|app| *app == pick.about);
+            picks.sort_by_key(|pick| place(pick).unwrap_or(usize::MAX));
+        }
+        picks
+    }
+
+    fn filter_text(&self, cx: &App) -> String {
+        self.split.filter.read(cx).value().trim().to_lowercase()
     }
 
     /// Whether the running recording has a file for this.
     fn is_recorded(&self, id: &SourceId) -> bool {
         self.is_recording()
             && self.state.tracks.iter().any(|track| match &track.source {
-                Some(TrackSource::Video { spec, .. }) => spec_id(spec) == Some(id),
+                Some(TrackSource::Video { spec, .. }) => {
+                    IsoSource::video("", spec.clone()).id() == Some(id)
+                }
                 Some(TrackSource::Audio { id: other }) => other == id,
                 None => false,
             })
@@ -307,29 +484,68 @@ impl RecorderPage {
     }
 
     fn toggle_pick(&mut self, pick: &Pick, cx: &mut Context<Self>) {
+        self.split.at.insert(pick.group(), pick.id.clone());
         if pick.is_matched || self.is_recorded(&pick.id) {
+            cx.notify();
             return;
         }
-        let (id, is_on) = (pick.id.clone(), pick.is_chosen);
+        if pick.is_missing {
+            // Its row goes away with it.
+            self.remove_pick(&pick.id, cx);
+            return;
+        }
+        let (id, is_on, is_asked) = (pick.id.clone(), pick.is_chosen, Media::is_picker(&pick.id));
         let mut source = pick.source.clone();
         self.edit_setup(
             |setup| {
-                let sources = &mut setup.split.sources;
-                sources.retain(|other| media_id(other) != Some(&id));
+                let split = &mut setup.split;
+                split.off.retain(|other| *other != id);
+                if is_asked {
+                    // It stays, or the desktop would have to ask again.
+                    if is_on {
+                        split.off.push(id);
+                    }
+                    return;
+                }
+                split.sources.retain(|other| other.id() != Some(&id));
                 if !is_on {
-                    source.name = free_name(&source.name, sources);
-                    sources.push(source);
+                    source.name = free_name(&source.name, &split.sources);
+                    split.sources.push(source);
                 }
             },
             cx,
         );
-        if is_on && let IsoMedia::Video { source, .. } = &pick.source.media {
-            self.forget_choice(source);
+    }
+
+    /// Takes something out of the list for good, and offers to bring it back. What the user picked in
+    /// the dialog of the desktop is forgotten when there is no way back any more.
+    fn remove_pick(&mut self, id: &SourceId, cx: &mut Context<Self>) {
+        if self.is_recorded(id) {
+            return;
+        }
+        let mut gone = None;
+        self.edit_setup(
+            |setup| {
+                let split = &mut setup.split;
+                let mut sources = split.sources.iter();
+                if let Some(at) = sources.position(|source| source.id() == Some(id)) {
+                    let source = Box::new(split.sources.remove(at));
+                    let is_off = split.off.contains(id);
+                    split.off.retain(|other| other != id);
+                    gone = Some(Gone::Apart { at, source, is_off });
+                }
+            },
+            cx,
+        );
+        if let Some(gone) = gone {
+            self.offer_undo(gone, cx);
         }
     }
 
-    /// Takes a screen or window that the user has just picked in the dialog of the desktop.
+    /// Takes a screen or window that the user has just picked in the dialog of the desktop. That does not
+    /// say what it is, so the user can give it a name at once.
     pub(super) fn add_split_source(&mut self, mut source: IsoSource, cx: &mut Context<Self>) {
+        self.split.rename_next = source.id().cloned();
         self.edit_setup(
             |setup| {
                 source.name = free_name(&source.name, &setup.split.sources);
@@ -339,24 +555,118 @@ impl RecorderPage {
         );
     }
 
+    /// Edits the name of something that was ticked, which is that of its file, too.
+    fn name_pick(&mut self, id: &SourceId, window: &mut Window, cx: &mut Context<Self>) {
+        let mut sources = self.setup.split.sources.iter();
+        let Some(source) = sources.find(|source| source.id() == Some(id)) else {
+            return;
+        };
+        let name = source.name.clone();
+        self.split.renaming = Some(id.clone());
+        let field = self.split.name.clone();
+        field.update(cx, |field, cx| field.set_value(name, window, cx));
+        window.defer(cx, move |window, cx| {
+            field.update(cx, |field, cx| {
+                field.focus(window, cx);
+                field.select_all(window, cx);
+            });
+        });
+        cx.notify();
+    }
+
+    fn finish_naming(&mut self, name: Option<String>, cx: &mut Context<Self>) {
+        let Some(id) = self.split.renaming.take() else {
+            return;
+        };
+        if let Some(name) = name.filter(|name| !name.is_empty()) {
+            self.edit_setup(
+                |setup| {
+                    let is_it = |source: &IsoSource| source.id() == Some(&id);
+                    let (own, others): (Vec<_>, Vec<_>) =
+                        setup.split.sources.iter().cloned().partition(is_it);
+                    if own.iter().any(|own| own.name != name) {
+                        let name = free_name(&name, &others);
+                        let mut sources = setup.split.sources.iter_mut();
+                        if let Some(source) = sources.find(|source| is_it(source)) {
+                            source.name = name;
+                        }
+                    }
+                },
+                cx,
+            );
+        }
+        cx.notify();
+    }
+
+    /// The keys of a group with this many in a row.
+    fn pick_key(
+        &mut self,
+        group: Group,
+        columns: usize,
+        event: &KeyDownEvent,
+        cx: &mut Context<Self>,
+    ) {
+        if event.keystroke.modifiers.modified() {
+            return;
+        }
+        let picks = self.picks_in(group, cx);
+        let known = self.split.at.get(&group);
+        let at = picks.iter().position(|pick| Some(&pick.id) == known);
+        let at = at.unwrap_or(0);
+        let Some(pick) = picks.get(at).cloned() else {
+            return;
+        };
+        let last = picks.len() - 1;
+        let next = match event.keystroke.key.as_str() {
+            "up" => at.checked_sub(columns).unwrap_or(at),
+            // From the last whole row to what there is of the next one.
+            "down" if at / columns < last / columns => (at + columns).min(last),
+            "down" => at,
+            "left" if columns > 1 => at.saturating_sub(1),
+            "right" if columns > 1 => (at + 1).min(last),
+            "home" => 0,
+            "end" => last,
+            "space" | "enter" => {
+                self.toggle_pick(&pick, cx);
+                at
+            }
+            "delete" | "backspace" if group == Group::Asked => {
+                self.remove_pick(&pick.id, cx);
+                at.min(last.saturating_sub(1))
+            }
+            _ => return,
+        };
+        self.split.at.insert(group, picks[next].id.clone());
+        self.split.reveal = true;
+        cx.stop_propagation();
+        cx.notify();
+    }
+
     fn edit_rules(&mut self, change: impl FnOnce(&mut SplitRules), cx: &mut Context<Self>) {
         self.edit_setup(|setup| change(&mut setup.split.rules), cx);
     }
 
-    /// Everything that can be ticked, with where it goes below.
+    /// Everything that can be ticked, with what filters it above and where it goes below.
     pub(super) fn render_split_section(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let rows = self.render_picks(main_width(window), cx);
+        if self.split.rename_next.is_some() && self.tab != super::Tab::Sources {
+            // Its name is in that list, and the list is drawn from this frame's state.
+            self.tab = super::Tab::Sources;
+            cx.notify();
+        }
         let scroll = self.split.scroll.clone();
-        let rows = self.split.rows.wrap(rows, &scroll, window, cx);
-        let separator = cx.tokens().separator;
+        let rows = self.render_picks(main_width(window), &scroll, window, cx);
+        let bar = self.render_picker_bar(cx);
+        let line = || super::widgets::line(cx);
         div()
             .size_full()
             .flex()
             .flex_col()
+            .child(bar)
+            .child(line())
             .child(
                 div()
                     .w_full()
@@ -378,46 +688,151 @@ impl RecorderPage {
                     )
                     .vertical_scrollbar(&scroll),
             )
-            .child(
-                div()
-                    .flex_none()
-                    .border_t_1()
-                    .border_color(separator)
-                    .child(self.render_place(cx)),
-            )
+            .child(line())
+            .child(self.render_place(cx))
             .into_any_element()
     }
 
-    /// The two parts of the picker, in a column of this width.
-    pub(super) fn render_picks(&self, width: f32, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let picks = self.split_picks();
-        let of = |wanted: fn(&Pick) -> bool| -> Vec<Pick> {
-            picks.iter().filter(|pick| wanted(pick)).cloned().collect()
+    /// The filter, the way to each part, and the frame rate. It stays while the picker scrolls.
+    pub(super) fn render_picker_bar(&self, cx: &mut Context<Self>) -> AnyElement {
+        let on = self.split_picks().into_iter().filter(Pick::is_on);
+        let (sounds, videos): (Vec<_>, Vec<_>) = on.partition(|pick| pick.kind.is_audio());
+        let way = |id: &'static str, title: &'static str, on: usize, part: Part| {
+            let text = match on {
+                0 => title.to_owned(),
+                on => format!("{title} {on}"),
+            };
+            Button::new(id)
+                .ghost()
+                .small()
+                .title(text)
+                .tooltip(format!("Go to {title}. {on} ticked"))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.split.jump = Some(part);
+                    cx.notify();
+                }))
         };
-        let mut rows = vec![self.render_part(
-            "Video",
-            "Each in its own size",
-            Some(self.render_split_rate(cx)),
-            cx,
-        )];
-        rows.extend(self.render_videos(width, &picks, cx));
-
-        rows.push(self.render_part("Audio", "Each in its own file", None, cx));
-        let rules = &self.setup.split.rules;
-        let apps = of(|pick| pick.kind == SourceKind::AppAudio && Audio::is_apart(&pick.id));
-        let inputs = of(|pick| pick.kind == SourceKind::Microphone && Audio::is_apart(&pick.id));
-        let mixer = of(|pick| pick.kind.is_audio() && !Audio::is_apart(&pick.id));
-        let has_apps = !apps.is_empty() || rules.apps || cfg!(any(target_os = "linux", windows));
-        if has_apps {
-            let rule = self.render_rule(
-                "rule-apps",
-                "Every application, also those that start later",
-                rules.apps,
-                |rules, on| rules.apps = on,
+        let fps = self.setup.split.fps;
+        div()
+            .h(u(BAR - 1.0))
+            .w_full()
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap(u(4.0))
+            .px(u(PANEL_INSET))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(u(80.0))
+                    .max_w(u(280.0))
+                    .child(SearchField::new(
+                        "split-filter",
+                        &self.split.filter,
+                        "Filter what can be recorded",
+                    )),
+            )
+            .child(way("split-to-video", "Video", videos.len(), Part::Video))
+            .child(way("split-to-audio", "Audio", sounds.len(), Part::Audio))
+            .child(div().flex_1())
+            .child(choice(
+                "split-fps",
+                "Frame rate of the videos",
+                rate_options(fps),
+                &fps,
+                |page, rate, cx| page.edit_setup(|setup| setup.split.fps = rate, cx),
                 cx,
-            );
-            rows.push(group_title("Applications", Some(rule), cx));
-            if apps.is_empty() {
+            ))
+            .into_any_element()
+    }
+
+    /// The two parts of the picker, in a column of this width that `scroll` moves.
+    pub(super) fn render_picks(
+        &mut self,
+        width: f32,
+        scroll: &ScrollHandle,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let has_keys = window.last_input_was_keyboard();
+        let mut groups = self.split.groups.iter();
+        let focused = groups.find(|(_, focus)| has_keys && focus.is_focused(window));
+        let focused = focused.map(|(group, _)| *group);
+        let must_show = std::mem::take(&mut self.split.reveal) || focused != self.split.had_keys;
+        self.split.had_keys = focused;
+        let shown = Shown {
+            scroll: scroll.clone(),
+            focused,
+            must_show,
+        };
+        let jump = self.split.jump.take();
+        let part = |title: &'static str, part: Part, cx: &App| {
+            let title = div()
+                .w_full()
+                .h(u(36.0))
+                .flex()
+                .items_end()
+                .pb(u(4.0))
+                .px(u(ROW_INSET))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(cx.tokens().text)
+                .child(title);
+            Line::Other(match jump == Some(part) {
+                true => bring(title, scroll, Align::Top).into_any_element(),
+                false => title.into_any_element(),
+            })
+        };
+        let mut lines = vec![part("Video", Part::Video, cx)];
+        lines.extend(self.render_videos(width, &shown, cx));
+        lines.push(part("Audio", Part::Audio, cx));
+        lines.extend(self.render_sounds(&shown, cx));
+
+        // The controls among them come into view when Tab reaches them.
+        let (mut controls, mut order) = (Vec::new(), Vec::new());
+        for line in lines {
+            order.push(match line {
+                Line::Controls(line) => {
+                    controls.push(line);
+                    None
+                }
+                Line::Other(line) => Some(line),
+            });
+        }
+        let mut controls = self
+            .split
+            .rows
+            .wrap(controls, scroll, window, cx)
+            .into_iter();
+        let lines = order.into_iter();
+        lines
+            .filter_map(|line| line.or_else(|| controls.next()))
+            .collect()
+    }
+
+    fn render_sounds(&self, shown: &Shown, cx: &mut Context<Self>) -> Vec<Line> {
+        let is_filtered = !self.filter_text(cx).is_empty();
+        let rules = &self.setup.split.rules;
+        let mut lines = Vec::new();
+        for group in Group::ALL.into_iter().filter(|group| !group.is_video()) {
+            let picks = self.picks_in(group, cx);
+            let is_apps = group == Group::Applications;
+            let has_apps = rules.apps || cfg!(any(target_os = "linux", windows));
+            if picks.is_empty() && (is_filtered || !is_apps || !has_apps) {
+                continue;
+            }
+            if is_apps {
+                let rule = self.render_rule(
+                    "rule-apps",
+                    "Every application, also those that start later",
+                    rules.apps,
+                    |rules, on| rules.apps = on,
+                    cx,
+                );
+                lines.push(Line::Controls(group_title(group.title(), Some(rule))));
+            } else {
+                lines.push(Line::Other(group_title(group.title(), None)));
+            }
+            if picks.is_empty() {
                 let why = match self.services.routing.can_copy_apps() {
                     true => "No application plays anything right now.",
                     false => {
@@ -425,239 +840,340 @@ impl RecorderPage {
                          has them under Routing."
                     }
                 };
-                rows.push(hint(why, cx));
+                lines.push(Line::Other(hint(why, cx)));
+                continue;
             }
-            rows.extend(apps.iter().map(|pick| self.render_sound(pick, cx)));
+            let at = self.at(group, &picks);
+            let rows = picks.iter().map(|pick| {
+                let is_at = shown.focused == Some(group) && at == Some(&pick.id);
+                shown.place(self.render_sound(pick, is_at, cx), is_at)
+            });
+            let rows: Vec<AnyElement> = rows.collect();
+            let list = self.group(group, 1, cx).flex().flex_col().children(rows);
+            lines.push(Line::Other(list.into_any_element()));
         }
-        if !inputs.is_empty() {
-            rows.push(group_title("Microphones and inputs", None, cx));
-            rows.extend(inputs.iter().map(|pick| self.render_sound(pick, cx)));
-        }
-        rows.push(group_title("Computer and mixer", None, cx));
-        if mixer.is_empty() {
-            rows.push(hint(
+        let has_mixer = self.split_picks().iter().any(|pick| {
+            let group = pick.group();
+            matches!(group, Group::Mixes | Group::Channels | Group::Desktop)
+        });
+        if !has_mixer {
+            lines.push(Line::Other(hint(
                 "The mixer does not run, so its channels cannot be recorded.",
                 cx,
-            ));
+            )));
+        } else if is_filtered && lines.is_empty() {
+            lines.push(Line::Other(self.nothing_fits(cx)));
         }
-        rows.extend(mixer.iter().map(|pick| self.render_sound(pick, cx)));
-        rows
+        lines
     }
 
-    fn render_videos(&self, width: f32, picks: &[Pick], cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let rules = &self.setup.split.rules;
-        let of = |kind| -> Vec<Pick> {
-            let picks = picks.iter().filter(|pick| pick.kind == kind);
-            picks.cloned().collect()
-        };
+    fn nothing_fits(&self, cx: &App) -> AnyElement {
+        let filter = self.split.filter.read(cx).value();
+        hint(
+            format!("Nothing here has \u{201c}{filter}\u{201d} in its name."),
+            cx,
+        )
+    }
+
+    fn render_videos(&self, width: f32, shown: &Shown, cx: &mut Context<Self>) -> Vec<Line> {
+        let is_filtered = !self.filter_text(cx).is_empty();
+        let rules = self.setup.split.rules.clone();
         let asks = |kind| {
             let mut listed = self.listed.iter();
             listed.any(|it| it.info.kind == kind && it.video && Media::is_picker(&it.info.id))
         };
-        let mut rows = Vec::new();
+        let (asks_screens, asks_windows) = (asks(SourceKind::Display), asks(SourceKind::Window));
+        let mut lines = Vec::new();
         if self.media().screens_denied() {
-            rows.push(self.render_screen_permission(cx));
+            lines.push(Line::Controls(self.render_screen_permission(cx)));
         }
-
-        let screens = of(SourceKind::Display);
-        let picks_screens = asks(SourceKind::Display);
-        if picks_screens || !screens.is_empty() {
+        for group in Group::ALL.into_iter().filter(|group| group.is_video()) {
+            let picks = self.picks_in(group, cx);
+            let can_ask = group == Group::Asked && (asks_screens || asks_windows);
+            if picks.is_empty() && !can_ask {
+                continue;
+            }
             // Where the desktop asks for each, nobody can say what "every" is.
-            let rule = (!picks_screens).then(|| {
-                self.render_rule(
+            let control = match group {
+                Group::Asked => Some(self.render_ways((asks_screens, asks_windows), cx)),
+                Group::Screens => Some(self.render_rule(
                     "rule-screens",
                     "Every screen",
                     rules.screens,
                     |rules, on| rules.screens = on,
                     cx,
-                )
-            });
-            rows.push(group_title("Screens", rule, cx));
-            let add = picks_screens.then_some(PickTarget::Display);
-            rows.push(self.render_cards(width, &screens, add, cx));
-        }
-
-        let windows = of(SourceKind::Window);
-        let picks_windows = asks(SourceKind::Window);
-        if picks_windows {
-            rows.push(group_title("Windows", None, cx));
-            rows.push(self.render_cards(width, &windows, Some(PickTarget::Window), cx));
-        } else {
-            for app in applications(&windows) {
-                let own: Vec<Pick> = (windows.iter())
-                    .filter(|window| window.about == app)
-                    .cloned()
-                    .collect();
-                let is_on = rules.windows_of.contains(&app);
-                let title = format!("Windows of {app}");
-                let name = app.clone();
-                let rule = self.render_rule(
-                    format!("rule-windows-{app}"),
-                    "Every window, also new ones",
-                    is_on,
-                    move |rules, on| {
-                        rules.windows_of.retain(|other| *other != name);
-                        if on {
-                            rules.windows_of.push(name.clone());
-                        }
-                    },
-                    cx,
-                );
-                rows.push(group_title(title, Some(rule), cx));
-                rows.push(self.render_cards(width, &own, None, cx));
+                )),
+                Group::Windows => self.render_window_rules(cx),
+                _ => None,
+            };
+            lines.push(Line::Controls(group_title(group.title(), control)));
+            if picks.is_empty() {
+                if !is_filtered {
+                    lines.push(Line::Other(hint(
+                        "Your desktop asks which one, and remembers the answer.",
+                        cx,
+                    )));
+                }
+                continue;
             }
-            let rest: Vec<Pick> = (windows.iter())
-                .filter(|window| window.about.is_empty())
-                .cloned()
-                .collect();
-            if !rest.is_empty() {
-                rows.push(group_title("Windows", None, cx));
-                rows.push(self.render_cards(width, &rest, None, cx));
-            }
+            lines.push(Line::Other(
+                self.render_cards(group, width, &picks, shown, cx),
+            ));
         }
-
-        let cameras = of(SourceKind::Camera);
-        if !cameras.is_empty() {
-            rows.push(group_title("Cameras", None, cx));
-            rows.push(self.render_cards(width, &cameras, None, cx));
+        if lines.is_empty() {
+            lines.push(Line::Other(match is_filtered {
+                true => self.nothing_fits(cx),
+                false => hint("There is no screen, window or camera to record.", cx),
+            }));
         }
-        if rows.is_empty() {
-            rows.push(hint("There is no screen, window or camera to record.", cx));
-        }
-        rows
+        lines
     }
 
-    /// The title of one of the two parts.
-    fn render_part(
-        &self,
-        title: &'static str,
-        about: &'static str,
-        control: Option<AnyElement>,
-        cx: &App,
-    ) -> AnyElement {
-        let tokens = cx.tokens();
+    /// The buttons that ask the desktop for one more screen or window.
+    fn render_ways(&self, (screens, windows): (bool, bool), cx: &mut Context<Self>) -> AnyElement {
+        let picking = self.output.picking();
+        let ways = [
+            (
+                screens,
+                PickTarget::Display,
+                "split-pick-screen",
+                "monitor",
+                "Add a screen\u{2026}",
+            ),
+            (
+                windows,
+                PickTarget::Window,
+                "split-pick-window",
+                "app-window",
+                "Add a window\u{2026}",
+            ),
+        ];
+        let color = cx.tokens().text_secondary;
+        let ways = ways.into_iter().filter(|way| way.0);
+        let ways = ways.map(|(_, target, id, sign, title)| {
+            let is_waiting = picking == Some(target);
+            Button::new(id)
+                .outline()
+                .small()
+                .icon(icon(sign, 14.0, color))
+                .title(if is_waiting {
+                    "Waiting for the dialog\u{2026}"
+                } else {
+                    title
+                })
+                .tooltip(match is_waiting {
+                    true => "Your desktop has opened a dialog for it",
+                    false => "Your desktop asks which one",
+                })
+                .disabled(picking.is_some())
+                .on_click(cx.listener(move |this, _, _, cx| this.pick_file(target, cx)))
+        });
+        let ways: Vec<Button> = ways.collect();
         div()
-            .w_full()
-            .min_h(u(40.0))
-            .pt(u(8.0))
             .flex()
-            .items_center()
-            .gap(u(8.0))
-            .px(u(ROW_INSET))
-            .child(
-                div()
-                    .flex_none()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(tokens.text)
-                    .child(title),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .text_size(u(text::SMALL))
-                    .text_color(tokens.text_secondary)
-                    .child(about),
-            )
-            .children(control)
+            .flex_wrap()
+            .gap(u(4.0))
+            .children(ways)
             .into_any_element()
     }
 
-    fn render_split_rate(&self, cx: &Context<Self>) -> AnyElement {
-        let fps = self.setup.split.fps;
-        choice(
-            "split-fps",
-            "Frame rate of the videos",
-            rate_options(fps),
-            &fps,
-            |page, rate, cx| page.edit_setup(|setup| setup.split.fps = rate, cx),
-            cx,
-        )
+    /// The applications whose windows are all recorded, also new ones, in a menu.
+    fn render_window_rules(&self, cx: &Context<Self>) -> Option<AnyElement> {
+        let mut windows = self.split_picks();
+        windows.retain(|pick| pick.group() == Group::Windows);
+        let ruled = self.setup.split.rules.windows_of.clone();
+        let mut apps: Vec<(String, usize)> = applications(&windows)
+            .into_iter()
+            .map(|app| {
+                let own = windows.iter().filter(|window| window.about == app);
+                let own = own.count();
+                (app, own)
+            })
+            .collect();
+        for app in &ruled {
+            if !apps.iter().any(|(other, _)| other == app) {
+                apps.push((app.clone(), 0));
+            }
+        }
+        if apps.is_empty() {
+            return None;
+        }
+        let title = match ruled.as_slice() {
+            [] => "Every window of\u{2026}".to_owned(),
+            [app] => format!("Every window of {app}"),
+            many => format!("Every window of {} applications", many.len()),
+        };
+        let page = cx.weak_entity();
+        let button = Button::new("rule-windows")
+            .outline()
+            .small()
+            .title(title)
+            .dropdown_caret(true)
+            .tooltip("Records all windows of an application, also those it opens later")
+            .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
+                apps.iter().fold(menu, |menu, (app, own)| {
+                    let is_on = ruled.contains(app);
+                    let (page, name) = (page.clone(), app.clone());
+                    let title = format!("{app}, {}", count(*own, "window"));
+                    let item = PopupMenuItem::new(title).checked(is_on);
+                    menu.item(item.on_click(move |_, _, cx| {
+                        // Fails when the page is gone.
+                        let _ = page.update(cx, |page, cx| {
+                            page.edit_rules(
+                                |rules| {
+                                    rules.windows_of.retain(|other| *other != name);
+                                    if !is_on {
+                                        rules.windows_of.push(name.clone());
+                                    }
+                                },
+                                cx,
+                            );
+                        });
+                    }))
+                })
+            });
+        Some(button.into_any_element())
     }
 
+    /// A rule with its check box, which is as large as all the others.
     fn render_rule(
         &self,
-        id: impl Into<SharedString>,
+        id: &'static str,
         title: &'static str,
         is_on: bool,
         set: impl Fn(&mut SplitRules, bool) + 'static,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        Checkbox::new(id.into())
-            .small()
+        let tokens = cx.tokens();
+        div()
+            .id(id)
+            .role(Role::CheckBox)
+            .aria_label(title)
+            .aria_toggled(if is_on { Toggled::True } else { Toggled::False })
+            .test_support()
+            .tab_index(0)
+            .h(u(24.0))
+            // The end of the text is where the other controls end.
+            .px(u(6.0))
+            .mr(u(-7.0))
+            .flex()
+            .items_center()
+            .gap(u(8.0))
+            .rounded(px(radius::CONTROL))
+            .border_1()
+            .border_color(tokens.accent.opacity(0.0))
+            .focus_visible(|style| style.border_color(tokens.accent))
+            .hover(|style| style.bg(tokens.hovered))
+            .active(|style| style.bg(tokens.pressed))
             .text_size(u(text::SMALL))
-            .label(title)
-            .checked(is_on)
-            .on_change(cx.listener(move |this, on: &bool, _, cx| {
-                this.edit_rules(|rules| set(rules, *on), cx);
+            .line_height(u(16.0))
+            .child(check_box(is_on, cx))
+            .child(title)
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.edit_rules(|rules| set(rules, !is_on), cx);
             }))
             .into_any_element()
     }
 
+    /// Where the keys are in a group.
+    fn at<'a>(&self, group: Group, picks: &'a [Pick]) -> Option<&'a SourceId> {
+        let known = self.split.at.get(&group);
+        let at = picks.iter().find(|pick| Some(&pick.id) == known);
+        at.or(picks.first()).map(|pick| &pick.id)
+    }
+
+    /// The frame of a group, which has the keyboard for everything in it.
+    fn group(&self, group: Group, columns: usize, cx: &mut Context<Self>) -> Stateful<Div> {
+        div()
+            .id(SharedString::from(format!("group-{group:?}")))
+            .role(Role::Group)
+            .aria_label(group.title())
+            .test_support()
+            .when_some(self.split.focus_of(group), |this, focus| {
+                this.track_focus(focus)
+            })
+            .w_full()
+            .on_key_down(cx.listener(move |this, event, _, cx| {
+                this.pick_key(group, columns, event, cx);
+            }))
+    }
+
     fn render_cards(
         &self,
+        group: Group,
         width: f32,
         picks: &[Pick],
-        add: Option<PickTarget>,
+        shown: &Shown,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let room = width - 2.0 * (PANEL_INSET + GAP);
-        let columns = ((room + GAP) / (CARD + GAP)).floor().max(1.0);
-        let card = ((room - GAP * (columns - 1.0)) / columns)
-            .floor()
-            .min(260.0);
-        let cards = picks.iter().map(|pick| self.render_card(pick, card, cx));
+        // The picture begins where the titles do, and its ring is outside of that.
+        let inset = ROW_INSET - RING;
+        let room = width - 2.0 * (PANEL_INSET + inset);
+        let least = CARD + 2.0 * RING;
+        let columns = ((room + GAP) / (least + GAP)).floor().max(1.0);
+        let card = ((room - GAP * (columns - 1.0)) / columns).floor() - 2.0 * RING;
+        let card = card.min(260.0);
+        let at = self.at(group, picks);
+        let cards = picks.iter().map(|pick| {
+            let is_at = shown.focused == Some(group) && at == Some(&pick.id);
+            shown.place(self.render_card(pick, card, is_at, cx), is_at)
+        });
         let cards: Vec<AnyElement> = cards.collect();
-        let add = add.map(|target| self.render_add_card(target, card, cx));
-        div()
-            .w_full()
+        self.group(group, columns as usize, cx)
             .flex()
             .flex_wrap()
             .gap(u(GAP))
-            .px(u(GAP))
-            .py(u(4.0))
+            .px(u(inset))
             .children(cards)
-            .children(add)
             .into_any_element()
     }
 
-    fn render_card(&self, pick: &Pick, width: f32, cx: &mut Context<Self>) -> AnyElement {
+    fn render_card(
+        &self,
+        pick: &Pick,
+        width: f32,
+        has_ring: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let tokens = cx.tokens();
         let is_on = pick.is_on();
-        let is_fixed = pick.is_matched || self.is_recorded(&pick.id);
+        let is_recorded = self.is_recorded(&pick.id);
+        let is_fixed = pick.is_matched || is_recorded;
         let name = SharedString::from(pick.source.name.clone());
         let thumb = self.split.thumbs.get(&pick.id);
         let seen = thumb.map(|thumb| thumb.read(cx));
-        let size = seen.and_then(|thumb| thumb.size);
         let error = seen.and_then(|thumb| thumb.error.clone());
         let has_picture = seen.is_some_and(Thumb::has_picture);
-        let rate = match &pick.source.media {
-            IsoMedia::Video { fps: Some(fps), .. } => *fps,
-            _ => self.setup.split.fps,
-        };
-        let rate = format!("{} fps", crate::ui::number(rate.as_f64()));
+        let size = seen.and_then(|thumb| thumb.size);
         let about = if pick.is_missing {
             "Not here now".to_owned()
         } else if let Some(error) = &error {
             error.clone()
         } else {
-            match size {
-                Some((width, height)) if is_on => format!("{width} \u{d7} {height}, {rate}"),
-                Some((width, height)) => format!("{width} \u{d7} {height}"),
-                None if is_on => rate,
-                None if pick.kind == SourceKind::Window => String::new(),
-                None => pick.about.clone(),
-            }
+            let size = size.map(|(width, height)| format!("{width} \u{d7} {height}"));
+            let own_rate = match &pick.source.media {
+                IsoMedia::Video { fps: Some(fps), .. } => {
+                    Some(format!("{} fps", crate::ui::number(fps.as_f64())))
+                }
+                _ => None,
+            };
+            let app = Some(pick.about.clone());
+            let app = app.filter(|app| !app.is_empty() && pick.group() != Group::Screens);
+            let facts: Vec<String> = [app, size, own_rate].into_iter().flatten().collect();
+            facts.join(", ")
         };
         let why = if pick.is_matched {
             Some("A rule has it recorded")
-        } else if is_fixed {
+        } else if is_recorded {
             Some("It is recorded until the end of the recording")
         } else {
             None
         };
-        let tip = why.map_or_else(|| name.clone(), |why| format!("{name}. {why}.").into());
+        let tip = match why {
+            Some(why) => format!("{name}. {why}."),
+            None if about.is_empty() => name.to_string(),
+            None => format!("{name}. {about}"),
+        };
         let height = (width * 9.0 / 16.0).round();
         let clicked = pick.clone();
         let (rest, hovered) = if is_on {
@@ -665,23 +1181,35 @@ impl RecorderPage {
         } else {
             (tokens.separator, tokens.outline)
         };
-        div()
-            .id(SharedString::from(format!("split-{}", pick.id)))
-            .role(Role::CheckBox)
-            .aria_label(format!("Record {name} into its own file"))
-            .aria_toggled(if is_on { Toggled::True } else { Toggled::False })
-            .aria_disabled(is_fixed)
-            .test_support()
-            .tab_index(0)
+        let gone = pick.id.clone();
+        let can_go = pick.group() == Group::Asked && !is_recorded;
+        let remove = can_go.then(|| {
+            div()
+                .absolute()
+                .top(u(4.0))
+                .right(u(4.0))
+                .rounded(px(radius::SMALL))
+                .bg(tokens.panel)
+                .child(
+                    icon_button("remove", "x", format!("Remove {name}"), cx)
+                        .xsmall()
+                        // The Delete key does the same.
+                        .tab_stop(false)
+                        .tooltip(format!("Remove {name} (Delete)"))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.remove_pick(&gone, cx);
+                        })),
+                )
+        });
+        let card = div()
             .w(u(width))
-            .flex_none()
             .overflow_hidden()
             .rounded(px(radius::CONTROL))
             .border_1()
             .border_color(rest)
+            .group_hover("card", |style| style.border_color(hovered))
             .bg(tokens.raised)
-            .hover(|style| style.border_color(hovered))
-            .focus_visible(|style| style.border_color(tokens.accent))
             .child(
                 div()
                     .relative()
@@ -708,10 +1236,12 @@ impl RecorderPage {
                             .bg(tokens.panel)
                             .when(is_fixed, |this| this.opacity(DISABLED))
                             .child(check_box(is_on, cx)),
-                    ),
+                    )
+                    .children(remove),
             )
             .child(
                 div()
+                    .h(u(CAPTION - 2.0))
                     .px(u(8.0))
                     .py(u(4.0))
                     .child(
@@ -721,7 +1251,7 @@ impl RecorderPage {
                             .when(pick.is_missing, |this| {
                                 this.text_color(tokens.text_tertiary)
                             })
-                            .child(name),
+                            .child(name.clone()),
                     )
                     .child(
                         div()
@@ -736,82 +1266,66 @@ impl RecorderPage {
                             })
                             .child(about),
                     ),
-            )
+            );
+        div()
+            .id(SharedString::from(format!("split-{}", pick.id)))
+            .group("card")
+            .role(Role::CheckBox)
+            .aria_label(format!("Record {name} into its own file"))
+            .aria_toggled(if is_on { Toggled::True } else { Toggled::False })
+            .aria_disabled(is_fixed)
+            .test_support()
+            .flex_none()
+            // The border of the card says whether it is ticked, so the keys have a ring of their own.
+            .p(u(RING - 2.0))
+            .rounded(px(radius::CONTROL + RING))
+            .border_2()
+            .border_color(tokens.accent.opacity(if has_ring { 1.0 } else { 0.0 }))
+            .child(card)
             .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
             .on_click(cx.listener(move |this, _, _, cx| this.toggle_pick(&clicked, cx)))
             .into_any_element()
     }
 
-    /// Asks the desktop for one more screen or window.
-    fn render_add_card(
-        &self,
-        target: PickTarget,
-        width: f32,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let tokens = cx.tokens();
-        let is_waiting = self.output.picking() == Some(target);
-        let (id, sign, title) = match target {
-            PickTarget::Window => ("split-pick-window", "app-window", "Add a window\u{2026}"),
-            _ => ("split-pick-screen", "monitor", "Add a screen\u{2026}"),
-        };
-        let about = if is_waiting {
-            "Waiting for the desktop\u{2019}s dialog\u{2026}"
-        } else {
-            "Your desktop asks which"
-        };
-        div()
-            .id(id)
-            .role(Role::Button)
-            .aria_label(title)
-            .test_support()
-            .tab_index(0)
-            .w(u(width))
-            // As high as a card with a picture.
-            .h(u((width * 9.0 / 16.0).round() + 44.0))
-            .flex_none()
-            .flex()
-            .flex_col()
-            .items_center()
-            .justify_center()
-            .gap(u(4.0))
-            .rounded(px(radius::CONTROL))
-            .border_1()
-            .border_dashed()
-            .border_color(tokens.text_tertiary)
-            .hover(|style| style.bg(tokens.hovered))
-            .active(|style| style.bg(tokens.pressed))
-            .focus_visible(|style| style.border_color(tokens.accent))
-            .child(icon(sign, 20.0, tokens.text_secondary))
-            .child(div().child(title))
-            .child(
-                div()
-                    .px(u(8.0))
-                    .text_center()
-                    .text_size(u(text::SMALL))
-                    .line_height(u(16.0))
-                    .text_color(tokens.text_secondary)
-                    .child(about),
-            )
-            .on_click(cx.listener(move |this, _, _, cx| this.pick_file(target, cx)))
-            .into_any_element()
-    }
-
     /// A sound with its check box and its level.
-    fn render_sound(&self, pick: &Pick, cx: &mut Context<Self>) -> AnyElement {
+    fn render_sound(&self, pick: &Pick, has_ring: bool, cx: &mut Context<Self>) -> AnyElement {
         let tokens = cx.tokens();
         let is_on = pick.is_on();
         let is_fixed = pick.is_matched || self.is_recorded(&pick.id);
         let name = SharedString::from(pick.source.name.clone());
-        let about = match () {
-            () if pick.is_missing && Audio::is_app(&pick.id) => "Plays nothing now",
-            () if pick.is_missing => "Not here now",
-            () if pick.is_matched => "Recorded by the rule",
-            () if Audio::is_apart(&pick.id) => "",
-            () => &pick.about,
+        let about = match pick.group() {
+            Group::Applications if pick.is_missing => "Plays nothing now",
+            _ if pick.is_missing => "Not here now",
+            _ if pick.is_matched => "Recorded by the rule",
+            // The title of the group says it.
+            Group::Applications | Group::Inputs | Group::Channels => "",
+            _ => &pick.about,
         };
         let about = SharedString::from(about.to_owned());
-        let meter = self.split.meters.get(&pick.id).cloned();
+        let meter = match self.split.meters.get(&pick.id) {
+            Some(meter) => meter.clone().into_any_element(),
+            // It has none that works, but not because something is broken.
+            None => div()
+                .id("meter-off")
+                .w_full()
+                .h(u(16.0))
+                .flex()
+                .items_center()
+                .child(
+                    div()
+                        .w_full()
+                        .h(u(4.0))
+                        .rounded_full()
+                        .bg(tokens.separator)
+                        .opacity(DISABLED),
+                )
+                .when(!pick.is_missing, |this| {
+                    this.tooltip(|window, cx| {
+                        Tooltip::new("Tick it to see its level").build(window, cx)
+                    })
+                })
+                .into_any_element(),
+        };
         let clicked = pick.clone();
         div()
             .id(SharedString::from(format!("split-{}", pick.id)))
@@ -820,7 +1334,6 @@ impl RecorderPage {
             .aria_toggled(if is_on { Toggled::True } else { Toggled::False })
             .aria_disabled(is_fixed)
             .test_support()
-            .tab_index(0)
             .h(u(32.0))
             .w_full()
             .flex()
@@ -829,8 +1342,7 @@ impl RecorderPage {
             .px(u(ROW_INSET - 1.0))
             .rounded(px(radius::CONTROL))
             .border_1()
-            .border_color(tokens.accent.opacity(0.0))
-            .focus_visible(|style| style.border_color(tokens.accent))
+            .border_color(tokens.accent.opacity(if has_ring { 1.0 } else { 0.0 }))
             .hover(|style| style.bg(tokens.hovered))
             .active(|style| style.bg(tokens.pressed))
             .child(
@@ -858,97 +1370,68 @@ impl RecorderPage {
                             .child(about),
                     ),
             )
-            .children(meter.map(|meter| div().w(u(METER)).flex_none().child(meter)))
+            .child(div().w(u(METER)).flex_none().child(meter))
             .on_click(cx.listener(move |this, _, _, cx| this.toggle_pick(&clicked, cx)))
             .into_any_element()
     }
 
-    /// Where the files go, with the name of one.
+    /// The folder of the next recording. The names of its files are in the list of what was ticked.
     pub(super) fn render_place(&self, cx: &mut Context<Self>) -> AnyElement {
         let tokens = cx.tokens();
-        let now = SystemTime::now().duration_since(UNIX_EPOCH);
-        let context = NameContext {
-            unix_ms: now.unwrap_or_default().as_millis() as u64,
-            kind: "recording".into(),
-            scene: self
-                .scene()
-                .map(|scene| scene.name.clone())
-                .unwrap_or_default(),
-            title: String::new(),
-        };
+        let context = NameContext::of(RecorderMode::Split, "recording", None);
         let folder = expand_template(&self.settings.name_template, &context);
-        let example = match self.setup.split.sources.first() {
-            Some(first) => first.file_path(self.settings.audio_files),
-            None => IsoSource::video("Screen", SourceSpec::Display { id: "".into() })
-                .file_path(self.settings.audio_files),
-        };
-        let place = SharedString::from(self.settings.output_folder().display().to_string());
-        let example = SharedString::from(folder.join(example).display().to_string());
-        let line = |label: &'static str, value: SharedString, id: &'static str| {
-            let tip = value.clone();
-            div()
-                .w_full()
-                .flex()
-                .gap(u(8.0))
-                .child(
-                    div()
-                        .w(u(56.0))
-                        .flex_none()
-                        .text_color(tokens.text_secondary)
-                        .child(label),
-                )
-                .child(
-                    div()
-                        .id(id)
-                        .role(Role::Label)
-                        .aria_label(value.clone())
-                        .test_support()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
-                        .child(value),
-                )
-        };
+        let place = self.settings.output_folder().join(folder);
+        let place = SharedString::from(place.display().to_string());
+        let tip = place.clone();
         div()
             .id("split-place")
             .w_full()
+            .flex_none()
             .flex()
             .flex_wrap()
             .items_center()
-            .gap(u(8.0))
+            .gap_x(u(12.0))
+            .gap_y(u(4.0))
             .px(u(PANEL_INSET + ROW_INSET))
             .py(u(8.0))
             .child(
                 div()
                     .flex_1()
                     .min_w(u(200.0))
+                    .flex()
+                    .gap(u(8.0))
                     .text_size(u(text::SMALL))
                     .line_height(u(16.0))
-                    .child(line("Folder", place, "split-folder"))
-                    .child(line("Example", example, "split-example")),
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_color(tokens.text_secondary)
+                            .child("Folder"),
+                    )
+                    .child(
+                        div()
+                            .id("split-folder")
+                            .role(Role::Label)
+                            .aria_label(place.clone())
+                            .test_support()
+                            .flex_1()
+                            .min_w_0()
+                            // Its end is what is new about it.
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis_start()
+                            .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                            .child(place),
+                    ),
             )
-            .child(
-                Button::new("split-change-folder")
-                    .outline()
-                    .small()
-                    .title("Change folder\u{2026}")
-                    .on_click(cx.listener(|this, _, _, cx| this.choose_folder(cx))),
-            )
-            .child(
-                Button::new("split-naming")
-                    .outline()
-                    .small()
-                    .title("Naming")
-                    .on_click(|_, _, cx| super::output::open_naming(cx)),
-            )
+            .child(self.render_folder_buttons(cx))
             .into_any_element()
     }
 
     /// What was ticked, or how every file of the running recording is doing.
     pub(super) fn render_split_files(
         &mut self,
-        window: &Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> (Option<AnyElement>, Vec<AnyElement>) {
         let is_running = self.is_recording();
@@ -980,79 +1463,230 @@ impl RecorderPage {
             }
             return (head, rows);
         }
-        let mut rows: Vec<AnyElement> = Vec::new();
-        let rules = self.setup.split.rules.clone();
-        let mut rule = |id: String, sign, title: String, remove: Box<dyn Fn(&mut SplitRules)>| {
-            let trailing = icon_button("remove", "x", format!("Remove the rule: {title}"), cx)
-                .xsmall()
-                .on_click(cx.listener(move |this, _, _, cx| this.edit_rules(&remove, cx)));
-            let row = Row::new(Lead::Icon(sign), title);
-            let row = row.render(
-                SharedString::from(id),
-                Some(trailing.into_any_element()),
-                cx,
-            );
-            rows.push(row.into_any_element());
-        };
-        if rules.screens {
-            let off = Box::new(|rules: &mut SplitRules| rules.screens = false);
-            rule(
-                "ruled-screens".into(),
-                "monitor",
-                "Every screen".into(),
-                off,
-            );
+        if self.setup.split.sources.is_empty() && !self.setup.split.rules.is_any() {
+            let asks = self
+                .listed
+                .iter()
+                .any(|source| source.video && Media::is_picker(&source.info.id));
+            let what = match (is_stacked(window), asks) {
+                (true, true) => "Add a screen or window, or tick a sound, under Choose",
+                (true, false) => "Tick screens, windows and sounds under Choose",
+                (false, true) => "Add a screen or window at the right, or tick a sound",
+                (false, false) => "Tick screens, windows and sounds at the right",
+            };
+            let what = format!("{what}. Each gets a file of its own, all on one timeline.");
+            return (head, vec![hint(what, cx)]);
         }
-        for app in rules.windows_of {
-            let (title, id) = (format!("Every window of {app}"), format!("ruled-{app}"));
-            let off = Box::new(move |rules: &mut SplitRules| {
-                rules.windows_of.retain(|other| *other != app);
-            });
-            rule(id, "app-window", title, off);
+        if let Some(id) = self.split.rename_next.take() {
+            self.name_pick(&id, window, cx);
+        }
+        let has_keys = self.split.chosen.is_focused(window) && window.last_input_was_keyboard();
+        let chosen = self.chosen_rows();
+        let at = self.split.chosen_at.min(chosen.len().saturating_sub(1));
+        let scroll = self.panel_scroll();
+        let rows: Vec<AnyElement> = chosen
+            .into_iter()
+            .enumerate()
+            .map(|(index, row)| {
+                let is_at = has_keys && index == at;
+                let row = div()
+                    .w_full()
+                    .child(self.render_chosen(index, row, is_at, cx));
+                match is_at {
+                    true => bring(row, &scroll, Align::Near).into_any_element(),
+                    false => row.into_any_element(),
+                }
+            })
+            .collect();
+        let list = div()
+            .id("chosen")
+            .role(Role::ListBox)
+            .aria_label("To record")
+            .test_support()
+            .track_focus(&self.split.chosen)
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(u(2.0))
+            .on_key_down(cx.listener(|this, event, window, cx| {
+                this.chosen_key(event, window, cx);
+            }))
+            .children(rows);
+        (head, vec![list.into_any_element()])
+    }
+
+    /// The rules, and then what was ticked.
+    fn chosen_rows(&self) -> Vec<Chosen> {
+        let rules = &self.setup.split.rules;
+        let picks = self.split_picks();
+        let found = |wanted: &dyn Fn(&Pick) -> bool| {
+            let found = picks.iter().filter(|pick| pick.is_matched && wanted(pick));
+            found.count()
+        };
+        let mut rows = Vec::new();
+        if rules.screens {
+            let now = found(&|pick| pick.kind == SourceKind::Display);
+            rows.push(Chosen::Rule(Rule::Screens, now));
+        }
+        for app in &rules.windows_of {
+            let now = found(&|pick| pick.kind == SourceKind::Window && pick.about == *app);
+            rows.push(Chosen::Rule(Rule::WindowsOf(app.clone()), now));
         }
         if rules.apps {
-            let off = Box::new(|rules: &mut SplitRules| rules.apps = false);
-            rule(
-                "ruled-apps".into(),
-                "volume-2",
-                "Every application".into(),
-                off,
-            );
+            let now = found(&|pick| pick.group() == Group::Applications);
+            rows.push(Chosen::Rule(Rule::Apps, now));
         }
-        for pick in self.split_picks().into_iter().filter(|pick| pick.is_chosen) {
-            let name = pick.source.name.clone();
-            let id = SharedString::from(format!("chosen-{}", pick.id));
-            let mut row = Row::new(Lead::Icon(kind_icon(pick.kind)), name.clone());
-            row.is_quiet = pick.is_missing;
-            if pick.is_missing {
-                let is_app = Audio::is_app(&pick.id);
-                row.about = if is_app { "Silent now" } else { "Not here now" }.into();
+        let ticked = picks.into_iter().filter(|pick| pick.is_chosen);
+        rows.extend(ticked.map(|pick| Chosen::Pick(Box::new(pick))));
+        rows
+    }
+
+    /// The keys of the list of what was ticked.
+    fn chosen_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        // The name takes them while it is edited.
+        if self.split.renaming.is_some() || event.keystroke.modifiers.modified() {
+            return;
+        }
+        let rows = self.chosen_rows();
+        let last = rows.len().saturating_sub(1);
+        let at = self.split.chosen_at.min(last);
+        let Some(row) = rows.get(at) else { return };
+        match event.keystroke.key.as_str() {
+            "up" => self.split.chosen_at = at.saturating_sub(1),
+            "down" => self.split.chosen_at = (at + 1).min(last),
+            "home" => self.split.chosen_at = 0,
+            "end" => self.split.chosen_at = last,
+            "f2" => {
+                if let Chosen::Pick(pick) = row {
+                    self.name_pick(&pick.id, window, cx);
+                }
             }
-            let trailing = icon_button("remove", "x", format!("Remove {name}"), cx)
-                .xsmall()
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    let pick = Pick {
-                        is_matched: false,
-                        ..pick.clone()
-                    };
-                    this.toggle_pick(&pick, cx);
-                }));
-            let row = row.render(id, Some(trailing.into_any_element()), cx);
-            rows.push(row.into_any_element());
+            "delete" | "backspace" => {
+                self.split.chosen_at = at;
+                self.drop_chosen(row, cx);
+            }
+            _ => return,
         }
-        if rows.is_empty() {
-            rows.push(hint(
-                if is_stacked(window) {
-                    "Nothing is ticked yet. Tick screens, windows and sounds under Choose; each gets \
-                     a file of its own."
-                } else {
-                    "Nothing is ticked yet. Tick screens, windows and sounds at the right; each gets \
-                     a file of its own."
-                },
-                cx,
-            ));
+        cx.stop_propagation();
+        cx.notify();
+    }
+
+    /// Leaves something out of the next recording. A screen of the desktop's dialog stays among the
+    /// cards.
+    fn drop_chosen(&mut self, row: &Chosen, cx: &mut Context<Self>) {
+        match row {
+            Chosen::Rule(rule, _) => {
+                let rule = rule.clone();
+                self.edit_rules(move |rules| rule.end(rules), cx);
+            }
+            Chosen::Pick(pick) => {
+                let pick = Pick {
+                    is_matched: false,
+                    ..(**pick).clone()
+                };
+                self.toggle_pick(&pick, cx);
+            }
         }
-        (head, rows)
+    }
+
+    fn render_chosen(
+        &self,
+        index: usize,
+        chosen: Chosen,
+        has_ring: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let (id, mut row) = match &chosen {
+            Chosen::Rule(rule, now) => {
+                let mut row = Row::new(Lead::Icon(rule.icon()), rule.title());
+                row.detail = match now {
+                    0 => "None now, new ones as they come".into(),
+                    now => format!("{now} now, and new ones").into(),
+                };
+                (format!("ruled-{}", rule.key()), row)
+            }
+            Chosen::Pick(pick) => {
+                let name = pick.source.name.clone();
+                if self.split.renaming.as_ref() == Some(&pick.id) {
+                    return self.render_naming(cx);
+                }
+                let mut row = Row::new(Lead::Icon(kind_icon(pick.kind)), name);
+                row.is_quiet = pick.is_missing;
+                if pick.is_missing {
+                    row.about = match pick.group() {
+                        Group::Applications => "Silent now",
+                        _ => "Not here now",
+                    }
+                    .into();
+                }
+                let file = pick.source.file_path(self.settings.audio_files);
+                row.detail = file.display().to_string().into();
+                (format!("chosen-{}", pick.id), row)
+            }
+        };
+        row.has_ring = has_ring;
+        let title = row.title.clone();
+        let label = match &chosen {
+            Chosen::Rule(..) => format!("Remove the rule: {title}"),
+            Chosen::Pick(_) => format!("Do not record {title}"),
+        };
+        let renamed = match &chosen {
+            Chosen::Pick(pick) => Some(pick.id.clone()),
+            Chosen::Rule(..) => None,
+        };
+        let trailing = icon_button("remove", "x", label.clone(), cx)
+            .xsmall()
+            .tab_stop(false)
+            .tooltip(format!("{label} (Delete)"))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                this.drop_chosen(&chosen, cx);
+            }));
+        let can_rename = renamed.is_some();
+        row.render(
+            SharedString::from(id),
+            Some(trailing.into_any_element()),
+            cx,
+        )
+        .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+            this.split.chosen_at = index;
+            if let Some(id) = renamed.as_ref().filter(|_| event.click_count() == 2) {
+                this.name_pick(id, window, cx);
+            }
+            cx.notify();
+        }))
+        .when(can_rename, |this| {
+            this.tooltip(|window, cx| {
+                Tooltip::new("Double-click or F2 to rename").build(window, cx)
+            })
+        })
+        .into_any_element()
+    }
+
+    /// The row of something whose name is edited.
+    fn render_naming(&self, cx: &mut Context<Self>) -> AnyElement {
+        div()
+            .h(u(ROW_WITH_DETAIL))
+            .w_full()
+            .flex()
+            .items_center()
+            .px(u(ROW_INSET - 1.0))
+            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                if event.keystroke.key == "escape" {
+                    cx.stop_propagation();
+                    this.finish_naming(None, cx);
+                    let list = this.split.chosen.clone();
+                    this.focus_on(&list, cx);
+                }
+            }))
+            .child(
+                Input::new(&self.split.name)
+                    .id("split-name")
+                    .aria_label("Name of the file")
+                    .small()
+                    .text_size(u(text::BODY)),
+            )
+            .into_any_element()
     }
 
     /// One file of the running recording.
@@ -1070,7 +1704,8 @@ impl RecorderPage {
         let is_there = track.health != TrackHealth::Waiting || track.bytes > 0;
         let mut facts: Vec<(String, Hsla)> = Vec::new();
         if is_there {
-            facts.push((clock(self.state.elapsed), quiet));
+            // Not the time of the recording, in which it can have been there only for a while.
+            facts.push((clock(track.recorded), quiet));
         }
         if let Some(frames) = track.frames.filter(|_| !is_bad) {
             let is_slow = frames.shortfall.is_some_and(|why| why.loses_frames());
@@ -1170,22 +1805,92 @@ impl RecorderPage {
     }
 }
 
-/// The title of a group, with the rule for everything in it at the right end.
-fn group_title(title: impl Into<SharedString>, rule: Option<AnyElement>, _: &App) -> AnyElement {
+/// A rule of split mode.
+#[derive(Debug, Clone, PartialEq)]
+enum Rule {
+    Screens,
+    WindowsOf(String),
+    Apps,
+}
+
+impl Rule {
+    const fn icon(&self) -> &'static str {
+        match self {
+            Self::Screens => "monitor",
+            Self::WindowsOf(_) => "app-window",
+            Self::Apps => "volume-2",
+        }
+    }
+
+    fn title(&self) -> String {
+        match self {
+            Self::Screens => "Every screen".into(),
+            Self::WindowsOf(app) => format!("Every window of {app}"),
+            Self::Apps => "Every application".into(),
+        }
+    }
+
+    fn key(&self) -> &str {
+        match self {
+            Self::Screens => "screens",
+            Self::WindowsOf(app) => app,
+            Self::Apps => "apps",
+        }
+    }
+
+    fn end(&self, rules: &mut SplitRules) {
+        match self {
+            Self::Screens => rules.screens = false,
+            Self::WindowsOf(app) => rules.windows_of.retain(|other| other != app),
+            Self::Apps => rules.apps = false,
+        }
+    }
+}
+
+/// A row of the list of what is to be recorded.
+#[derive(Debug, Clone, PartialEq)]
+enum Chosen {
+    /// With how much it finds now.
+    Rule(Rule, usize),
+    Pick(Box<Pick>),
+}
+
+/// Where the keys are, and whether that has to come into view.
+struct Shown {
+    scroll: ScrollHandle,
+    focused: Option<Group>,
+    must_show: bool,
+}
+
+impl Shown {
+    fn place(&self, element: AnyElement, is_at: bool) -> AnyElement {
+        if is_at && self.must_show {
+            bring(div().child(element), &self.scroll, Align::Near).into_any_element()
+        } else {
+            element
+        }
+    }
+}
+
+/// The title of a group, with a control for all of it at the right end.
+fn group_title(title: &'static str, control: Option<AnyElement>) -> AnyElement {
     div()
         .w_full()
+        .min_h(u(32.0))
         .flex()
         .flex_wrap()
-        .items_end()
+        .items_center()
         .justify_between()
         .gap_x(u(8.0))
-        .child(
+        .child(div().flex_none().child(SectionHeader::new(title)))
+        .children(control.map(|control| {
             div()
                 .flex_none()
                 .max_w_full()
-                .child(SectionHeader::new(title)),
-        )
-        .children(rule.map(|rule| div().flex_none().px(u(ROW_INSET)).pb(u(4.0)).child(rule)))
+                .px(u(ROW_INSET))
+                .py(u(4.0))
+                .child(control)
+        }))
         .into_any_element()
 }
 

@@ -3,7 +3,8 @@
 
 use super::RecorderPage;
 use super::sources::is_voice;
-use super::text::{bytes, item_name, kind_icon, preference, preference_name, source_icon};
+use super::studio::is_stacked;
+use super::text::{bytes, item_name, kind_icon, pick, preference, preference_name, source_icon};
 use super::widgets::{
     Titled as _, Tone, check_box, choice, commands, control_size, copy_button, field, hint,
     icon_button, line, note, section_line,
@@ -348,11 +349,13 @@ impl RecorderPage {
             rows.extend(self.render_modes(cx));
             rows.push(section_line(cx));
         }
+        rows.extend(self.render_camera(cx));
+        rows.push(section_line(cx));
         rows.extend(self.render_replay(window, cx));
         rows.push(section_line(cx));
-        rows.extend(self.render_format(cx));
-        rows.push(section_line(cx));
-        rows.extend(self.render_camera(cx));
+        // Split mode has the folder below what can be ticked, where there is room for that.
+        let has_folder = !self.is_split() || is_stacked(window);
+        rows.extend(self.render_format(has_folder, cx));
         (None, rows)
     }
 
@@ -391,9 +394,7 @@ impl RecorderPage {
         if settings.record_sources || settings.replay_sources {
             let everyone = everyone_title(self.setup.call).filter(|_| self.has_calls());
             let chosen = everyone.into_iter();
-            let chosen: Vec<String> = chosen
-                .chain(self.setup.sources.iter().map(iso_title))
-                .collect();
+            let chosen: Vec<String> = chosen.chain(self.files_apart().map(iso_title)).collect();
             let (text, color) = if chosen.is_empty() {
                 ("None chosen yet".to_owned(), cx.tokens().text_secondary)
             } else {
@@ -723,7 +724,7 @@ impl RecorderPage {
             }
             add(iso, kind_icon(info.kind));
         }
-        for source in &self.setup.sources {
+        for source in self.files_apart() {
             if !found.iter().any(|other| same_media(&other.source, source)) {
                 let icon = match &source.media {
                     IsoMedia::Video { source, .. } => source_icon(source),
@@ -790,16 +791,26 @@ impl RecorderPage {
     }
 
     /// What a replay of the length that is set takes.
-    fn replay_size(&self) -> String {
-        let estimate = self.scene().map_or(0, |scene| {
-            let pixels = u64::from(scene.canvas.width) * u64::from(scene.canvas.height);
-            self.settings.replay_estimate(pixels, scene.fps.as_f64())
-        });
+    fn replay_size(&self, cx: &App) -> String {
+        let estimate = match self.is_split() {
+            true => match self.split_sizes(cx) {
+                Some(videos) => {
+                    let one =
+                        |(pixels, fps): &(u64, f64)| self.settings.replay_estimate(*pixels, *fps);
+                    videos.iter().map(one).sum()
+                }
+                None => return "What it takes depends on what is ticked.".to_owned(),
+            },
+            false => self.scene().map_or(0, |scene| {
+                let pixels = u64::from(scene.canvas.width) * u64::from(scene.canvas.height);
+                self.settings.replay_estimate(pixels, scene.fps.as_f64())
+            }),
+        };
         let estimate = bytes(estimate);
         match self.settings.replay_storage {
             ReplayStorage::Memory => format!(
-                "About {estimate} of memory. Longer ones can be kept on the disk, under More \
-                 settings."
+                "About {estimate} of memory. Longer ones can be kept on the disk: see \
+                 Settings."
             ),
             ReplayStorage::Disk => format!("About {estimate} on the disk."),
         }
@@ -854,7 +865,7 @@ impl RecorderPage {
                         .suffix(div().text_color(tokens.text_tertiary).child("s")),
                 ),
             ),
-            hint(self.replay_size(), cx),
+            hint(self.replay_size(cx), cx),
         ];
         if !self.is_split() {
             rows.push(field(
@@ -879,7 +890,7 @@ impl RecorderPage {
         rows
     }
 
-    fn render_format(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    fn render_format(&self, has_folder: bool, cx: &mut Context<Self>) -> Vec<AnyElement> {
         const QUALITIES: [(Quality, &str); 4] = [
             (Quality::Small, "Small files"),
             (Quality::Balanced, "Balanced"),
@@ -980,6 +991,12 @@ impl RecorderPage {
                 cx,
             ),
         ));
+        if let Some(free) = self.state.disk_free {
+            rows.push(hint(format!("{} free", bytes(free)), cx));
+        }
+        if !has_folder {
+            return rows;
+        }
         let shown = folder.display().to_string();
         rows.push(
             div()
@@ -996,43 +1013,42 @@ impl RecorderPage {
                         .aria_label(shown.clone())
                         .test_support()
                         .w_full()
-                        .truncate()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis_start()
                         .text_color(tokens.text_secondary)
                         .child(shown),
                 )
-                .child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .gap(u(4.0))
-                        .child(
-                            Button::new("choose-folder")
-                                .outline()
-                                .small()
-                                .title("Change\u{2026}")
-                                .on_click(cx.listener(|this, _, _, cx| this.choose_folder(cx))),
-                        )
-                        .child(
-                            Button::new("open-folder")
-                                .outline()
-                                .small()
-                                .title("Open")
-                                .on_click(cx.listener(|this, _, _, cx| this.open_folder(cx))),
-                        )
-                        .child(
-                            Button::new("more-settings")
-                                .outline()
-                                .small()
-                                .title("More settings")
-                                .on_click(|_, _, cx| open_naming(cx)),
-                        ),
-                )
+                .child(self.render_folder_buttons(cx))
                 .into_any_element(),
         );
-        if let Some(free) = self.state.disk_free {
-            rows.push(hint(format!("{} free", bytes(free)), cx));
-        }
         rows
+    }
+
+    /// What can be done with the folder of the recordings.
+    pub(super) fn render_folder_buttons(&self, cx: &mut Context<Self>) -> AnyElement {
+        let button =
+            |id: &'static str, title: &'static str| Button::new(id).outline().small().title(title);
+        div()
+            .flex_none()
+            .flex()
+            .gap(u(4.0))
+            .child(
+                button("choose-folder", "Change\u{2026}")
+                    .tooltip("Choose another folder for recordings")
+                    .on_click(cx.listener(|this, _, _, cx| this.choose_folder(cx))),
+            )
+            .child(
+                button("open-folder", "Open")
+                    .tooltip("Open the folder of the recordings")
+                    .on_click(cx.listener(|this, _, _, cx| this.open_folder(cx))),
+            )
+            .child(
+                button("naming", "Naming")
+                    .tooltip("How the folder of each recording is named, in Settings")
+                    .on_click(|_, _, cx| open_naming(cx)),
+            )
+            .into_any_element()
     }
 
     fn open_folder(&self, cx: &mut Context<Self>) {
@@ -1079,8 +1095,11 @@ impl RecorderPage {
             CameraScene::Own(id) | CameraScene::Missing(id) => Some(id.clone()),
             CameraScene::Active => None,
         };
-        let mut scenes: Vec<(Option<SceneId>, SharedString)> =
-            vec![(None, "Same as the recorder".into())];
+        let same = match self.scene() {
+            Some(on) => format!("Same as the recorder ({})", on.name),
+            None => "Same as the recorder".to_owned(),
+        };
+        let mut scenes: Vec<(Option<SceneId>, SharedString)> = vec![(None, same.into())];
         let all = self.scenes.scenes.iter();
         scenes.extend(all.map(|scene| (Some(scene.id.clone()), scene.name.clone().into())));
         let is_missing = matches!(shown, CameraScene::Missing(_));
@@ -1097,6 +1116,9 @@ impl RecorderPage {
                     let notify = &page.services.notify;
                     notify.error("The scene of the camera was not changed", error);
                 }
+                // It may have something that was never chosen.
+                page.ask_if_used(cx);
+                page.poll(cx);
                 cx.notify();
             },
             cx,
@@ -1108,7 +1130,29 @@ impl RecorderPage {
                 "The scene it had is deleted, so it shows the one that is on in the recorder."
             }
         };
-        vec![field("Scene", choice), hint(about, cx)]
+        let mut rows = vec![field("Scene", choice), hint(about, cx)];
+        rows.extend(self.render_camera_gap(cx));
+        rows
+    }
+
+    /// Something in the scene of the camera that shows nothing yet, with the way to choose it. Nothing
+    /// else says so where that scene is not on the canvas.
+    fn render_camera_gap(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let scene = self.camera_scene()?;
+        let mut items = scene.items.iter();
+        let item = items.find(|item| item.visible && self.is_unchosen(item))?;
+        let id = item.id.clone();
+        let text = format!("\u{201c}{}\u{201d} shows nothing yet.", item_name(item));
+        let (what, title) = pick(&item.source);
+        let fix = format!("Your desktop asks which {what} the camera may show.");
+        let action = Button::new("choose-for-camera")
+            .outline()
+            .small()
+            .title(title)
+            .on_click(cx.listener(move |this, _, _, cx| this.choose(&id, cx)));
+        let action = div().flex().child(action).into_any_element();
+        let fix = Some(fix.into());
+        Some(note("camera-gap", Tone::Info, text, fix, Some(action), cx))
     }
 
     fn render_camera(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
@@ -1123,11 +1167,11 @@ impl RecorderPage {
         let mut rows = vec![
             SectionHeader::new("Virtual camera").into_any_element(),
             field(
-                "Use the scene as a camera",
+                "Show it to other programs",
                 Switch::new("virtual-camera")
                     .checked(is_on)
                     .disabled(is_switching || (!is_on && usable.is_none()))
-                    .accessibility_label("Use the scene as a camera")
+                    .accessibility_label("Virtual camera")
                     .on_change(cx.listener(|this, on: &bool, _, cx| this.switch_camera(*on, cx))),
             ),
         ];
@@ -1362,7 +1406,11 @@ fn missing_ways(ways: &[BackendInfo]) -> Vec<&BackendInfo> {
 
 /// The name, with a number if another has it already.
 pub fn free_name(name: &str, sources: &[IsoSource]) -> String {
-    let is_free = |name: &String| !sources.iter().any(|source| source.name == *name);
+    let is_free = |name: &String| {
+        !sources
+            .iter()
+            .any(|source| source.name.eq_ignore_ascii_case(name))
+    };
     let numbered = (2..).map(|n| format!("{name} {n}"));
     let mut names = std::iter::once(name.to_owned()).chain(numbered);
     names.find(is_free).unwrap_or_default()

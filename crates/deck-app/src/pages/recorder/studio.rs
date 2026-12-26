@@ -5,13 +5,16 @@ use super::stage::MARGIN;
 use super::text::{bytes, clock, count, frames_lost, item_name, measured};
 use super::widgets::{
     PANEL_INSET, Titled as _, Tone, choice, commands, copy_button, icon_button, line, note, reveal,
+    slim_note,
 };
 use super::{RecorderPage, SetMark, Tab, TogglePause, ToggleRecording, View};
 use crate::services::{Media, ServiceId, ffmpeg_command};
 use crate::shell::page_width;
 use crate::theme::{ActiveTokens as _, design_height, design_width, radius, text, u};
 use crate::ui::{Keycaps, Segmented, Weight, icon, page_action};
-use deck_recorder::{CallRule, Phase, RecorderMode, SceneId, Shortfall, SourceError};
+use deck_recorder::{
+    CallRule, IsoSource, Phase, RecorderMode, SceneId, Shortfall, SourceError, SourceSpec,
+};
 use gpui_kit::base::{ElementExt as _, TestSupportExt as _};
 use gpui_kit::component::button::Button;
 use gpui_kit::component::input::Input;
@@ -172,9 +175,11 @@ impl RecorderPage {
         }
         let is_idle = phase == Phase::Idle;
         let is_split = self.is_split();
-        let split = &self.setup.split;
+        if is_idle || !is_tight {
+            controls.insert(0, self.render_mode(is_tight, cx));
+        }
         let has_target = match is_split {
-            true => !super::split::plan(&split.sources, &split.rules).1,
+            true => !self.split_plan().1,
             false => self.settings.record_program || self.settings.record_sources,
         };
         // One button is the main one: this one, or the one on the canvas.
@@ -248,7 +253,7 @@ impl RecorderPage {
         })
     }
 
-    /// The mode, and how the recording is doing, beside the views.
+    /// How the recording is doing, beside the views.
     pub(super) fn render_toolbar(
         &self,
         window: &Window,
@@ -256,35 +261,71 @@ impl RecorderPage {
     ) -> impl IntoElement + use<> {
         let is_tight = page_width(window) < TIGHT_BELOW;
         let status = (self.recorder.is_ok()).then(|| self.render_status(is_tight, cx));
-        let has_mode = self.recorder.is_ok() && self.view == View::Studio;
-        let mode = has_mode.then(|| self.render_mode(cx));
         div()
             .flex()
             .flex_wrap()
             .items_center()
             .gap_x(u(12.0))
             .gap_y(u(8.0))
-            .children(mode)
             .children(status)
     }
 
-    /// The choice between one video of a scene and everything apart. A running recording keeps its.
-    fn render_mode(&self, cx: &Context<Self>) -> Segmented {
-        let page = cx.entity();
-        Segmented::new(
-            "recorder-mode",
-            "Mode",
-            vec!["Standard".into(), "Split".into()],
-            Some(usize::from(self.is_split())),
-        )
-        .disabled(self.is_recording())
-        .on_change(move |index, _, cx| {
-            let mode = match index {
-                0 => RecorderMode::Standard,
-                _ => RecorderMode::Split,
-            };
-            page.update(cx, |page, cx| page.set_mode(mode, cx));
-        })
+    /// The choice between one video of a scene and everything apart: a setting beside the button it is
+    /// for, and no third row of tabs. A running recording keeps its mode.
+    fn render_mode(&self, is_tight: bool, cx: &Context<Self>) -> AnyElement {
+        const MODES: [(RecorderMode, &str, &str); 2] = [
+            (
+                RecorderMode::Standard,
+                "Standard",
+                "Records the scene: everything on the canvas in one video, with the sound",
+            ),
+            (
+                RecorderMode::Split,
+                "Split",
+                "Records every screen, window and sound you tick into a file of its own, all on one \
+                 timeline",
+            ),
+        ];
+        let now = usize::from(self.is_split());
+        let (_, name, about) = MODES[now];
+        let page = cx.weak_entity();
+        let title = match is_tight {
+            true => name.to_owned(),
+            false => format!("Mode: {name}"),
+        };
+        Button::new("recorder-mode")
+            .outline()
+            .title(title)
+            .dropdown_caret(true)
+            .accessibility_label(format!("Mode: {name}"))
+            .tooltip(about)
+            .disabled(self.is_recording())
+            .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
+                MODES.iter().enumerate().fold(menu, |menu, (index, mode)| {
+                    let (mode, name, about) = *mode;
+                    let page = page.clone();
+                    let item = PopupMenuItem::element(move |_, cx| {
+                        div()
+                            .w(u(264.0))
+                            .py(u(4.0))
+                            .child(div().line_height(u(20.0)).child(name))
+                            .child(
+                                div()
+                                    .whitespace_normal()
+                                    .text_size(u(text::SMALL))
+                                    .line_height(u(16.0))
+                                    .text_color(cx.tokens().text_secondary)
+                                    .child(format!("{about}.")),
+                            )
+                    });
+                    let item = item.accessibility_label(name).checked(index == now);
+                    menu.item(item.on_click(move |_, _, cx| {
+                        // Fails when the page is gone.
+                        let _ = page.update(cx, |page, cx| page.set_mode(mode, cx));
+                    }))
+                })
+            })
+            .into_any_element()
     }
 
     fn render_status(&self, is_tight: bool, cx: &App) -> impl IntoElement + use<> {
@@ -303,18 +344,15 @@ impl RecorderPage {
         let quiet = tokens.text_secondary;
         if state.phase == Phase::Idle {
             let (what, is_problem) = if self.is_split() {
-                let split = &self.setup.split;
-                super::split::plan(&split.sources, &split.rules)
+                self.split_plan()
             } else {
                 let apart = (self.settings.record_sources).then(|| {
                     let has_call = self.setup.call != CallRule::NOBODY && self.has_calls();
-                    (self.setup.sources.len(), has_call)
+                    (self.files_apart().count(), has_call)
                 });
                 plan(self.settings.record_program, apart)
             };
-            if !what.is_empty() {
-                add(what, quiet, is_problem);
-            }
+            add(what, quiet, is_problem);
         } else {
             let phase = match state.phase {
                 Phase::Starting => "Starting\u{2026}".to_owned(),
@@ -329,7 +367,14 @@ impl RecorderPage {
                 };
                 add(what.into(), quiet, true);
             }
-            if let Some(frames) = &state.frames {
+            let losing = self.losing_files();
+            let is_apart = self.is_split() && losing > 0;
+            if is_apart {
+                // Which ones, and how much, is in their rows.
+                let verb = if losing == 1 { "is" } else { "are" };
+                let what = format!("{} {verb} losing frames", count(losing, "file"));
+                add(what, tokens.danger, true);
+            } else if let Some(frames) = &state.frames {
                 let is_slow = frames.shortfall.is_some_and(|why| why.loses_frames());
                 let color = if is_slow { tokens.danger } else { quiet };
                 if let Some(rate) = measured(frames, true) {
@@ -338,7 +383,7 @@ impl RecorderPage {
             }
             let lost = (state.frames).map_or(0, |frames| frames.lost());
             let lost = lost.max(state.dropped_frames);
-            if lost > 0 {
+            if lost > 0 && !self.is_split() {
                 add(frames_lost(lost), tokens.danger, true);
             }
             add(bytes(state.bytes_written), quiet, false);
@@ -371,6 +416,11 @@ impl RecorderPage {
                 ". The picture itself changes {new} times per second"
             ));
         }
+        if self.is_split()
+            && let Some(why) = self.worst_shortfall()
+        {
+            all.push_str(&format!(". {}", advice(why, true)));
+        }
         let all = SharedString::from(all);
         div()
             .id("recorder-status")
@@ -378,7 +428,11 @@ impl RecorderPage {
             .aria_label(all.clone())
             .test_support()
             .flex()
-            .flex_wrap()
+            // One line, or the page would move when it gets longer.
+            .map(|this| match is_tight {
+                true => this.flex_wrap(),
+                false => this.h(u(28.0)).overflow_hidden(),
+            })
             .items_center()
             .gap_x(u(12.0))
             .text_size(u(text::SMALL))
@@ -392,7 +446,13 @@ impl RecorderPage {
 
     /// The list of the tab at the left, and what it is about beside it. Every view of the page has its
     /// list there, in the same place and width.
-    pub(super) fn beside_list(list: impl IntoElement, main: AnyElement, cx: &App) -> AnyElement {
+    pub(super) fn beside_list(
+        &self,
+        list: impl IntoElement,
+        main: AnyElement,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let main = self.below_banners(main, cx);
         div()
             .size_full()
             .flex()
@@ -425,6 +485,38 @@ impl RecorderPage {
             .into_any_element()
     }
 
+    /// What is wrong, and a part of the page below it, whose height is measured.
+    pub(super) fn below_banners(&self, content: AnyElement, cx: &mut Context<Self>) -> AnyElement {
+        let banners = self.render_banners(true, cx);
+        let room = self.room.clone();
+        let page = cx.weak_entity();
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .children(banners)
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .relative()
+                    .on_prepaint(move |bounds, window, _| {
+                        let unit = f32::from(crate::theme::to_px(u(1.0), window));
+                        let height = f32::from(bounds.size.height) / unit;
+                        if (room.replace(height) - height).abs() > 0.5 {
+                            let page = page.clone();
+                            window.on_next_frame(move |_, cx| {
+                                // Fails when the page is gone.
+                                let _ = page.update(cx, |_, cx| cx.notify());
+                            });
+                        }
+                    })
+                    .child(content),
+            )
+            .into_any_element()
+    }
+
     /// The canvas with everything around it, or what split mode records.
     pub(super) fn render_studio(
         &mut self,
@@ -446,7 +538,7 @@ impl RecorderPage {
                 return side;
             }
             let split = split.cached(whole).into_any_element();
-            return Self::beside_list(side, split, cx);
+            return self.beside_list(side, split, cx);
         }
         let area = self.stage_area(window);
         let across = StyleRefinement::default().w_full().flex_none();
@@ -488,7 +580,7 @@ impl RecorderPage {
             .children(top)
             .child(inspector.cached(rest))
             .into_any_element();
-        Self::beside_list(side.cached(whole), main, cx)
+        self.beside_list(side.cached(whole), main, cx)
     }
 
     /// Everything in one column that scrolls.
@@ -551,7 +643,6 @@ impl RecorderPage {
         }
     }
 
-    /// What does not work right now.
     /// What is wrong, above the page. With `is_beside` the page is below it at the same time, and gets
     /// at least half of the room.
     pub(super) fn render_banners(
@@ -584,8 +675,7 @@ impl RecorderPage {
             if is_other {
                 let text = "This scene has another size or frame rate than the running recording.";
                 let fix = "It is fitted into the old one until the recording ends.";
-                let fix = Some(fix.into());
-                banners.push(note("deferred", Tone::Info, text, fix, None, cx));
+                banners.push(slim_note("deferred", Tone::Info, text, fix, None, cx));
             }
             let mut items = self.scene().into_iter().flat_map(|scene| &scene.items);
             let failed = items.find_map(|item| {
@@ -603,19 +693,27 @@ impl RecorderPage {
                         "It is tried again every few seconds."
                     }
                 };
-                let text = format!(
-                    "\u{201c}{}\u{201d} does not work: {error}",
-                    item_name(&item)
-                );
+                let name = item_name(&item);
+                let text = match (&error, &item.source) {
+                    // Its id says nothing that the name does not.
+                    (SourceError::NotFound(_), SourceSpec::Window { .. }) => {
+                        format!("\u{201c}{name}\u{201d} is not open")
+                    }
+                    (
+                        SourceError::NotFound(_),
+                        SourceSpec::Camera { .. } | SourceSpec::Display { .. },
+                    ) => format!("\u{201c}{name}\u{201d} is not connected"),
+                    _ => format!("\u{201c}{name}\u{201d} does not work: {error}"),
+                };
+                let text = format!("{}.", text.trim_end_matches('.'));
                 let recorder = recorder.clone();
                 let retry = Button::new("retry-source")
                     .outline()
                     .small()
                     .title("Try again")
                     .on_click(move |_, _, _| recorder.retry_source(&item.source));
-                let retry = div().flex().child(retry).into_any_element();
-                let fix = Some(fix.into());
-                let banner = note("failed-source", Tone::Problem, text, fix, Some(retry), cx);
+                let retry = Some(retry.into_any_element());
+                let banner = slim_note("failed-source", Tone::Problem, text, fix, retry, cx);
                 banners.push(banner);
             }
         }
@@ -638,41 +736,29 @@ impl RecorderPage {
         })
     }
 
-    /// Frames are missing in the running recording: how many, why, and what helps.
-    fn render_shortfall(&self, cx: &App) -> Option<AnyElement> {
+    /// Why files of the running recording lose frames, by the one that is told first.
+    fn worst_shortfall(&self) -> Option<Shortfall> {
         let frames = self.state.frames.filter(|_| self.is_recording())?;
-        let why = frames.shortfall.filter(|why| why.loses_frames())?;
-        let rate = measured(&frames, true)?;
-        let slow: Vec<&str> = (self.state.tracks.iter())
-            .filter(|track| {
-                let why = track.frames.and_then(|frames| frames.shortfall);
-                why.is_some_and(|why| why.loses_frames())
-            })
-            .map(|track| track.name.as_str())
-            .collect();
-        let what = match (self.is_split(), slow.as_slice()) {
-            (true, [one]) => format!("\u{201c}{one}\u{201d}"),
-            (true, [_, _, ..]) => format!("{} of the files", slow.len()),
-            _ => "The recording".to_owned(),
-        };
-        let verb = if slow.len() > 1 && self.is_split() {
-            "get"
-        } else {
-            "gets"
-        };
-        let text = format!("{what} {verb} {rate}: {why}.");
-        let fix = match (why, self.is_split()) {
-            (Shortfall::Encoder, true) => {
-                "Tick fewer videos, or choose a lower frame rate or quality."
-            }
-            (Shortfall::Encoder, false) => {
-                "Choose another encoder or a lower quality under Output, or a smaller canvas."
-            }
-            (_, true) => "Tick fewer videos, or choose a lower frame rate.",
-            (_, false) => "Choose a smaller canvas or a lower frame rate.",
-        };
-        let fix = Some(fix.into());
-        Some(note("rate-missed", Tone::Problem, text, fix, None, cx))
+        frames.shortfall.filter(|why| why.loses_frames())
+    }
+
+    /// How many files of the running recording lose frames now.
+    fn losing_files(&self) -> usize {
+        let losing = self.state.tracks.iter().filter(|track| {
+            let why = track.frames.and_then(|frames| frames.shortfall);
+            why.is_some_and(|why| why.loses_frames())
+        });
+        losing.count()
+    }
+
+    /// Frames are missing in the running recording of the scene: how many, why, and what helps. In split
+    /// mode every file says it for itself.
+    fn render_shortfall(&self, cx: &App) -> Option<AnyElement> {
+        let why = self.worst_shortfall().filter(|_| !self.is_split())?;
+        let rate = measured(&self.state.frames?, true)?;
+        let text = format!("The recording gets {rate}: {why}.");
+        let (id, fix) = ("rate-missed", advice(why, false));
+        Some(slim_note(id, Tone::Problem, text, fix, None, cx))
     }
 
     /// Recording needs ffmpeg: how to get it.
@@ -1012,10 +1098,14 @@ impl RecorderPage {
         let tab = if is_there { self.tab } else { Tab::Sources };
         let (head, content) = match tab {
             Tab::Sources if is_split => self.render_split_files(window, cx),
-            Tab::Choose => (
-                Some(self.render_place(cx)),
-                self.render_picks(main_width(window), cx),
-            ),
+            Tab::Choose => {
+                let scroll = self.panel_scroll();
+                let mut rows = self.render_picks(main_width(window), &scroll, window, cx);
+                rows.push(self.render_place(cx));
+                let bar = self.render_picker_bar(cx);
+                let head = div().w_full().child(bar).child(line(cx));
+                (Some(head.into_any_element()), rows)
+            }
             Tab::Sources => self.render_sources(window, cx),
             Tab::Audio => self.render_audio(window, cx),
             Tab::Output => self.render_output(window, cx),
@@ -1023,7 +1113,8 @@ impl RecorderPage {
         };
         let scroll = self.panel_scroll();
         // Lists scroll to the row they are at.
-        let content = if (tab == Tab::Sources && !is_split) || self.is_adding() {
+        let has_lists = tab == Tab::Choose || (tab == Tab::Sources && !self.is_recording());
+        let content = if has_lists || (tab == Tab::Sources && !is_split) || self.is_adding() {
             content
         } else {
             self.side_rows.wrap(content, &scroll, window, cx)
@@ -1042,7 +1133,9 @@ impl RecorderPage {
             .pt(u(4.0))
             .pb(u(8.0))
             .children(content);
-        let head = head.map(|head| div().px(u(inset)).flex_none().child(head));
+        // The one of the picker goes from edge to edge.
+        let beside = if tab == Tab::Choose { 0.0 } else { inset };
+        let head = head.map(|head| div().px(u(beside)).flex_none().child(head));
         let bar = div()
             .h(u(BAR - 1.0))
             .flex_none()
@@ -1124,6 +1217,14 @@ impl RecorderPage {
             .into_any_element()
     }
 
+    /// The sources with files of their own beside the scene that can be there: those of a call only while
+    /// there can be calls.
+    pub(super) fn files_apart(&self) -> impl Iterator<Item = &IsoSource> {
+        let is_offered = self.media().discord().is_offered();
+        let sources = self.setup.sources.iter();
+        sources.filter(move |source| is_offered || !source.is_of_call())
+    }
+
     pub(super) fn mark(&self) {
         if let Ok(recorder) = &self.recorder
             && self.is_recording()
@@ -1156,8 +1257,8 @@ pub fn scrolls_whole(window: &Window) -> bool {
     is_stacked(window) && is_low(window)
 }
 
-/// Whether the window has no room for lines that only explain.
-pub fn is_low(window: &Window) -> bool {
+/// Whether the window is lower than what the page needs.
+fn is_low(window: &Window) -> bool {
     design_height(window) < LOW_BELOW
 }
 
@@ -1168,6 +1269,18 @@ pub fn main_width(window: &Window) -> f32 {
         width
     } else {
         width - PANEL_WIDTH - 1.0
+    }
+}
+
+/// What helps against lost frames.
+const fn advice(why: Shortfall, is_split: bool) -> &'static str {
+    match (why, is_split) {
+        (Shortfall::Encoder, true) => "Tick fewer videos, or choose a lower frame rate or quality.",
+        (Shortfall::Encoder, false) => {
+            "Choose another encoder or a lower quality under Output, or a smaller canvas."
+        }
+        (_, true) => "Tick fewer videos, or choose a lower frame rate.",
+        (_, false) => "Choose a smaller canvas or a lower frame rate.",
     }
 }
 
@@ -1251,8 +1364,7 @@ fn plan(has_program: bool, apart: Option<(usize, bool)>) -> (String, bool) {
         chosen.into_iter().chain(call).collect::<Vec<_>>()
     });
     let what = match (has_program, files.as_deref()) {
-        // The line below the mode says it.
-        (true, None) => String::new(),
+        (true, None) => "Records the scene".to_owned(),
         (true, Some([])) => {
             "Records the scene. No separate files are chosen under Output".to_owned()
         }
@@ -1273,7 +1385,7 @@ mod tests {
     #[test]
     fn the_plan_names_what_is_recorded() {
         let text = |program, apart| super::plan(program, apart).0;
-        assert_eq!(text(true, None), "");
+        assert_eq!(text(true, None), "Records the scene");
         assert_eq!(
             text(true, Some((0, true))),
             "Records the scene and everyone in a call"

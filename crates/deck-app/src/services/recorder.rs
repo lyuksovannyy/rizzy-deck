@@ -14,9 +14,9 @@ use deck_core::paths::Paths;
 use deck_core::platform::Platform;
 use deck_core::settings::{Section as _, SettingsStore};
 use deck_recorder::{
-    BuiltinSources, Ffmpeg, IsoMedia, IsoSource, Recorder as Engine, RecorderError, RecorderEvent,
-    RecorderHandle, RecorderMode, RecorderSettings, RecordingSetup, Scene, SceneCollection,
-    SceneItem, Shortfall, SourceProvider, SourceSpec, SplitRules, UnreadableFile,
+    BuiltinSources, Ffmpeg, IsoMedia, IsoSource, Phase, Recorder as Engine, RecorderError,
+    RecorderEvent, RecorderHandle, RecorderMode, RecorderSettings, RecordingSetup, Scene,
+    SceneCollection, SceneItem, Shortfall, SourceProvider, SourceSpec, SplitRules, UnreadableFile,
 };
 use std::borrow::Cow;
 use std::path::Path;
@@ -231,15 +231,17 @@ fn recorded_rate(
     scene: Option<&Scene>,
     settings: &RecorderSettings,
 ) -> u32 {
-    let own = |sources: &[IsoSource]| {
-        let rates = sources.iter().filter_map(|source| match &source.media {
-            IsoMedia::Video { fps, .. } => *fps,
-            IsoMedia::Audio { .. } => None,
-        });
+    fn own<'a>(sources: impl IntoIterator<Item = &'a IsoSource>) -> f64 {
+        let rates = sources
+            .into_iter()
+            .filter_map(|source| match &source.media {
+                IsoMedia::Video { fps, .. } => *fps,
+                IsoMedia::Audio { .. } => None,
+            });
         rates.map(|rate| rate.as_f64()).fold(0.0, f64::max)
-    };
+    }
     let rate = match setup.mode {
-        RecorderMode::Split => own(&setup.split.sources).max(setup.split.fps.as_f64()),
+        RecorderMode::Split => own(setup.split.recorded()).max(setup.split.fps.as_f64()),
         RecorderMode::Standard => {
             let single = match settings.record_sources {
                 true => own(&setup.sources).max(f64::from(settings.source_fps)),
@@ -273,16 +275,19 @@ struct Rules {
 impl Rules {
     /// Looks what there is, and says how long to wait before the next look.
     fn follow(&mut self, recorder: &RecorderHandle, media: &Media) -> Duration {
+        let state = recorder.state();
         let setup = recorder.setup();
         let rules = &setup.split.rules;
         let is_on = setup.mode == RecorderMode::Split && rules.is_any();
         if !is_on && self.matched.is_empty() {
             return REST;
         }
-        let is_recording = recorder.is_recording();
+        let is_recording = state.phase != Phase::Idle;
+        // A replay has to have what appeared while it was filled.
+        let is_running = is_recording || state.replay.active;
         let has_pictures = rules.screens || !rules.windows_of.is_empty();
         let is_old = (self.listed).is_none_or(|listed| listed.elapsed() > 2 * LOOK);
-        if is_on && has_pictures && is_recording && is_old {
+        if is_on && has_pictures && is_running && is_old {
             self.listed = Some(Instant::now());
             media.refresh();
         }
@@ -354,12 +359,14 @@ pub fn split_source(source: &MediaSource) -> Option<IsoSource> {
     Some(IsoSource::video(name, spec))
 }
 
-/// Whether this is about a source of a call, from a scene that was made while they were offered.
+/// Whether this is about a source of a call, from what was saved while they were offered.
 fn is_about_discord(event: &RecorderEvent) -> bool {
     match event {
         RecorderEvent::SourceFailed { source, .. } | RecorderEvent::SourceEnded { source, .. } => {
             let source = source.to_lowercase();
-            source.starts_with("discord camera of") || source.starts_with("discord stream of")
+            ["discord camera of", "discord stream of", "discord:"]
+                .iter()
+                .any(|start| source.starts_with(start))
         }
         _ => false,
     }

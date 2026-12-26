@@ -33,6 +33,14 @@ pub struct AudioPanel {
 }
 
 impl RecorderPage {
+    /// The sound of the recording that can be there: that of a call only while there can be calls.
+    fn tracks(&self) -> Vec<AudioTrackSpec> {
+        let is_offered = self.media().discord().is_offered();
+        let mut tracks = self.setup.audio.clone();
+        tracks.retain(|track| is_offered || !track.is_of_call());
+        tracks
+    }
+
     /// Listens to the tracks while they are on the screen.
     pub(super) fn follow_meters(&mut self, cx: &mut Context<Self>) {
         let is_seen = self.is_shown
@@ -43,7 +51,7 @@ impl RecorderPage {
             self.audio.meters.clear();
             return;
         }
-        let tracks = self.setup.audio.clone();
+        let tracks = self.tracks();
         let is_there = |id: &SourceId| tracks.iter().any(|track| track.source_id == *id);
         self.audio.meters.retain(|id, _| is_there(id));
         self.audio.volumes.retain(|id, _| is_there(id));
@@ -127,7 +135,7 @@ impl RecorderPage {
         if self.audio.adding {
             return self.render_adder(window, cx);
         }
-        let tracks = self.setup.audio.clone();
+        let tracks = self.tracks();
         let mut rows: Vec<AnyElement> = Vec::new();
         for (index, track) in tracks.iter().enumerate() {
             if index > 0 {

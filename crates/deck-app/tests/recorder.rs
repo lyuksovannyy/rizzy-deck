@@ -1697,15 +1697,27 @@ fn every_list_is_in_the_same_column(cx: &mut TestAppContext) {
     }
     test.click(cx, "add-source");
     assert_eq!(column(&test, cx), first, "adding");
-    let across = |bounds: Bounds<Pixels>| (bounds.left(), bounds.size.width);
     test.mode(cx, RecorderMode::Split);
     assert_eq!(column(&test, cx), first, "split");
     test.show(cx, View::Recordings);
     settle(cx, "the list", |cx| test.has(cx, "go-to-studio"));
-    assert_eq!(across(column(&test, cx)), across(first), "recordings");
-    // In a narrow window it is below the canvas.
+    assert_eq!(column(&test, cx), first, "recordings");
+    // A note about the running recording is beside it, too, and one line high.
     test.show(cx, View::Studio);
     test.mode(cx, RecorderMode::Standard);
+    let mut slow = split_state();
+    slow.mode = RecorderMode::Standard;
+    test.page.update(cx, |page, cx| page.pretend(slow, cx));
+    assert!(test.has(cx, "rate-missed"));
+    assert_eq!(column(&test, cx), first, "a note");
+    test.act(cx, |window, _| {
+        let note = window.find("rate-missed").bounds();
+        assert!(note.left() > first.right(), "{note:?}");
+        assert!(note.size.height <= px(34.0), "{note:?}");
+    });
+    let state = RecorderState::default();
+    test.page.update(cx, |page, cx| page.pretend(state, cx));
+    // In a narrow window it is below the canvas.
     cx.simulate_window_resize(test.window, size(px(620.0), px(900.0)));
     assert!(!test.has(cx, "left-column"));
     assert!(test.has(cx, "items"));
@@ -1716,7 +1728,9 @@ fn the_mode_is_chosen_at_the_top_and_kept(cx: &mut TestAppContext) {
     let test = open(cx);
     test.put_display(cx);
     assert!(test.has(cx, "stage"));
-    test.click_label(cx, "Split");
+    assert_eq!(test.label(cx, "recorder-mode"), "Mode: Standard");
+    test.click(cx, "recorder-mode");
+    test.click_last_label(cx, "Split");
     assert_eq!(test.recorder().setup().mode, RecorderMode::Split);
     assert!(!test.has(cx, "stage"));
     assert!(test.has(cx, "split-picker"));
@@ -1770,8 +1784,12 @@ fn sources_are_ticked_for_split_mode(cx: &mut TestAppContext) {
     settle(cx, "the camera", |_| {
         test.app.screens.opened().contains(&camera)
     });
-    let example = test.label(cx, "split-example");
-    assert!(example.ends_with("Test Screen/stream.mkv"), "{example}");
+    let folder = test.label(cx, "split-folder");
+    let own = test.folder.path().join("recordings").display().to_string();
+    assert!(
+        folder.starts_with(&own) && folder.len() > own.len(),
+        "{folder}"
+    );
     // The column has them, and takes them away.
     test.click_in(cx, "chosen-camera:test", "remove");
     assert_eq!(names(), ["Test Screen", "Stream Mix"]);
@@ -1779,13 +1797,18 @@ fn sources_are_ticked_for_split_mode(cx: &mut TestAppContext) {
     assert_eq!(names(), ["Test Screen"]);
 
     // A rule has its own way, and cannot be unticked one by one.
-    test.click(cx, "rule-windows-Test");
+    let rule = |cx: &mut TestAppContext| {
+        test.click(cx, "rule-windows");
+        test.click_last_label(cx, "Test, 1 window");
+    };
+    rule(cx);
     assert_eq!(test.recorder().setup().split.rules.windows_of, ["Test"]);
     test.click(cx, "split-window:test");
     assert_eq!(names(), ["Test Screen"]);
     assert_eq!(
         test.label(cx, "recorder-status"),
-        "Records 1 video, and what your rules find"
+        "Records 2 videos, and new ones by rule",
+        "what the rule has found is ticked, too"
     );
     test.click_in(cx, "ruled-Test", "remove");
     assert!(!test.recorder().setup().split.rules.is_any());
@@ -1796,18 +1819,7 @@ fn sources_are_ticked_for_split_mode(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn a_screen_of_wayland_is_ticked_in_its_dialog(cx: &mut TestAppContext) {
     let test = open(cx);
-    test.app.screens.list(
-        vec![CaptureSource {
-            info: SourceInfo::new("portal:display", SourceKind::Display, "Display"),
-            spec: deck_capture::SourceSpec::Picker {
-                target: PickTarget::Display,
-                key: "portal:display".into(),
-            },
-            size: None,
-            formats: Vec::new(),
-        }],
-        Vec::new(),
-    );
+    test.app.screens.list(vec![asked()], Vec::new());
     test.mode(cx, RecorderMode::Split);
     settle(cx, "the way to a screen", |cx| {
         test.has(cx, "split-pick-screen")
@@ -1828,9 +1840,130 @@ fn a_screen_of_wayland_is_ticked_in_its_dialog(cx: &mut TestAppContext) {
     let SourceSpec::Display { id } = source else {
         panic!("{source:?}");
     };
-    test.click(cx, &format!("split-{id}"));
+    let card = format!("split-{id}");
+    let status = |cx: &mut TestAppContext| test.label(cx, "recorder-status");
+    assert_eq!(status(cx), "Records 2 videos");
+    // Unticked, it stays with what was picked: getting it back takes no dialog.
+    test.click(cx, &card);
+    assert_eq!(status(cx), "Records 1 video");
+    assert!(test.has(cx, &card));
+    assert!(!test.has(cx, &format!("chosen-{id}")));
+    assert_eq!(test.app.screens.forgotten(), [""; 0]);
+    test.click(cx, &card);
+    assert_eq!(status(cx), "Records 2 videos");
+    // Only its own button removes it, and that can be taken back.
+    test.click(cx, &card);
+    test.click_in(cx, &card, "remove");
+    assert!(!test.has(cx, &card));
     assert_eq!(chosen().len(), 1);
+    assert_eq!(test.app.screens.forgotten(), [""; 0]);
+    test.click(cx, "undo-removal");
+    assert!(test.has(cx, &card));
+    assert_eq!(status(cx), "Records 1 video", "it is still unticked");
+    test.click_in(cx, &card, "remove");
+    test.click(cx, "close-undo");
     assert_eq!(test.app.screens.forgotten(), [id.to_string()]);
+}
+
+/// The desktop does not say what was picked, so the user can.
+#[gpui_kit::test]
+fn what_is_ticked_can_be_renamed(cx: &mut TestAppContext) {
+    let test = open(cx);
+    test.app.screens.list(vec![asked()], Vec::new());
+    test.mode(cx, RecorderMode::Split);
+    settle(cx, "the way to a screen", |cx| {
+        test.has(cx, "split-pick-screen")
+    });
+    let names = || {
+        let sources = test.recorder().setup().split.sources.into_iter();
+        sources.map(|source| source.name).collect::<Vec<_>>()
+    };
+    for (name, count) in [("Game", 1), ("Chat", 2)] {
+        test.click(cx, "split-pick-screen");
+        settle(cx, "the screen", |_| names().len() == count);
+        // The name is selected already.
+        settle(cx, "the name", |cx| test.has(cx, "split-name"));
+        test.act(cx, |_, _| {});
+        test.type_text(cx, name);
+        test.press(cx, &["enter"]);
+    }
+    assert_eq!(names(), ["Game", "Chat"]);
+    // The list has the keyboard then, and no two names are the same: they are those of the files.
+    test.press(cx, &["down", "f2"]);
+    test.type_text(cx, "game");
+    test.press(cx, &["enter"]);
+    assert_eq!(names(), ["Game", "game 2"]);
+    test.press(cx, &["f2"]);
+    test.type_text(cx, "nothing");
+    test.press(cx, &["escape"]);
+    assert_eq!(names(), ["Game", "game 2"]);
+}
+
+/// A desktop that asks which screen it is.
+fn asked() -> CaptureSource {
+    CaptureSource {
+        info: SourceInfo::new("portal:display", SourceKind::Display, "Display"),
+        spec: deck_capture::SourceSpec::Picker {
+            target: PickTarget::Display,
+            key: "portal:display".into(),
+        },
+        size: None,
+        formats: Vec::new(),
+    }
+}
+
+/// Thirty windows are no thirty stops for Tab.
+#[gpui_kit::test]
+fn a_group_of_sources_is_one_stop_for_tab(cx: &mut TestAppContext) {
+    let test = open(cx);
+    let window = |n: usize| {
+        let (id, title) = (n.to_string(), format!("Window {n}"));
+        let app = if n < 20 { "Firefox" } else { "Celeste" };
+        CaptureSource {
+            info: SourceInfo::new(format!("window:{n}"), SourceKind::Window, &title)
+                .with_detail(app),
+            spec: deck_capture::SourceSpec::Window {
+                id,
+                app: app.into(),
+                title,
+            },
+            size: None,
+            formats: Vec::new(),
+        }
+    };
+    test.app
+        .screens
+        .list((0..30).map(window).collect(), Vec::new());
+    test.mode(cx, RecorderMode::Split);
+    settle(cx, "the windows", |cx| test.has(cx, "split-window:29"));
+    let names = || {
+        let sources = test.recorder().setup().split.sources.into_iter();
+        sources.map(|source| source.name).collect::<Vec<_>>()
+    };
+    // From the filter past the two ways, the frame rate and the rule.
+    test.click(cx, "split-filter");
+    test.press(cx, &["tab"; 5]);
+    test.press(cx, &["space", "right", "right", "space"]);
+    assert_eq!(names(), ["Window 0", "Window 2"]);
+    test.press(cx, &["end", "enter", "home", "space"]);
+    assert_eq!(names(), ["Window 2", "Window 29"]);
+    // The next stop is no window any more.
+    test.press(cx, &["tab"]);
+    test.press(cx, &["space"]);
+    let windows = names()
+        .into_iter()
+        .filter(|name| name.starts_with("Window"));
+    assert_eq!(windows.collect::<Vec<_>>(), ["Window 2", "Window 29"]);
+
+    // The filter goes by the name and by the application.
+    test.click(cx, "split-filter");
+    test.type_text(cx, "celeste");
+    assert!(test.has(cx, "split-window:25") && !test.has(cx, "split-window:3"));
+    assert_eq!(
+        test.label(cx, "recorder-status").split(' ').next(),
+        Some("Records"),
+        "what is ticked stays ticked"
+    );
 }
 
 /// A recording in split mode with a screen that is fine, one that is slow, a window that was closed
@@ -1847,6 +1980,7 @@ fn split_state() -> RecorderState {
         source: Some(source),
         health,
         bytes: 12_400_000,
+        recorded: Duration::from_secs(42),
         ..TrackState::default()
     };
     let fine = FrameReport {
@@ -1866,6 +2000,7 @@ fn split_state() -> RecorderState {
     right.frames = Some(slow);
     let mut window = track("Window", video("c"), TrackHealth::Interrupted);
     window.problem = Some("the window was closed".into());
+    window.recorded = Duration::from_secs(17);
     let id = "mixer:channel:1".into();
     let mut microphone = track("Microphone", TrackSource::Audio { id }, TrackHealth::Failed);
     microphone.kind = Some(TrackKind::LocalMic);
@@ -1902,23 +2037,18 @@ fn every_file_says_how_it_is_doing(cx: &mut TestAppContext) {
     );
     assert_eq!(
         file(cx, 2),
-        "Window: Ended, 0:42, 12.4 MB. The window was closed."
+        "Window: Ended, 0:17, 12.4 MB. The window was closed."
     );
     assert_eq!(
         file(cx, 3),
         "Microphone: Failed, 0:42, 12.4 MB. The device is gone."
     );
-    // The page says what helps.
-    let warning = test.label(cx, "rate-missed");
-    assert!(
-        warning.starts_with("\u{201c}Right\u{201d} gets 41.2 of 60 fps: the encoder is too slow."),
-        "{warning}"
-    );
+    // The page does not say the same once more, but that there is something and what helps.
+    assert!(!test.has(cx, "rate-missed"));
     let status = test.label(cx, "recorder-status");
-    assert!(
-        status.contains("41.2 of 60 fps, 87 frames lost"),
-        "{status}"
-    );
+    assert!(status.contains("1 file is losing frames"), "{status}");
+    assert!(!status.contains("41.2"), "{status}");
+    assert!(status.contains("Tick fewer videos"), "{status}");
 }
 
 #[gpui_kit::test]
@@ -1976,7 +2106,7 @@ fn the_virtual_camera_has_a_scene_of_its_own(cx: &mut TestAppContext) {
     let camera = test.app.services.camera.clone();
     assert_eq!(
         test.label(cx, "camera-scene"),
-        "Scene of the virtual camera: Same as the recorder"
+        "Scene of the virtual camera: Same as the recorder (One)"
     );
     let to_end = ScrollDelta::Pixels(point(px(0.0), px(-5000.0)));
     test.act(cx, |window, cx| window.scroll("recorder-side", to_end, cx));
@@ -1993,8 +2123,41 @@ fn the_virtual_camera_has_a_scene_of_its_own(cx: &mut TestAppContext) {
         test.label(cx, "camera-scene").ends_with(": Deleted scene")
     });
     test.click(cx, "camera-scene");
-    test.click_last_label(cx, "Same as the recorder");
+    test.click_last_label(cx, "Same as the recorder (One)");
     assert_eq!(camera.scene(), CameraScene::Active);
+}
+
+/// What the camera shows can be another scene than the one on the canvas, and in it a screen that was
+/// never chosen.
+#[gpui_kit::test]
+fn the_scene_of_the_camera_can_wait_for_a_screen(cx: &mut TestAppContext) {
+    let test = open(cx);
+    let screen = SourceSpec::Display {
+        id: picker(PickTarget::Display),
+    };
+    let mut item = SceneItem::new(screen, 0.0, 0.0, 1920.0, 1080.0);
+    item.name = "Desk".into();
+    let mut scenes = SceneCollection::of(Scene::new("One"));
+    scenes.scenes.push(Scene::new("Two").with_item(item));
+    let two = scenes.scenes[1].id.clone();
+    test.recorder().set_scenes(scenes).unwrap();
+    test.tab(cx, Tab::Output);
+    assert!(!test.has(cx, "camera-gap"));
+    let camera = test.app.services.camera.clone();
+    camera.set_scene(Some(&two)).unwrap();
+    settle(cx, "the gap", |cx| test.has(cx, "camera-gap"));
+    assert!(test.label(cx, "camera-gap").contains("Desk"));
+    let asks = |spec: &_| matches!(spec, deck_capture::SourceSpec::Picker { .. });
+    assert!(!test.app.screens.opened().iter().any(asks), "nobody asked");
+    // Turning it on asks, as starting a recording does.
+    settle(cx, "a way to a camera", |cx| {
+        test.label(cx, "camera-status").starts_with("Uses ")
+    });
+    test.click(cx, "virtual-camera");
+    settle(cx, "the dialog", |_| {
+        test.app.screens.opened().iter().any(asks)
+    });
+    settle(cx, "the choice", |cx| !test.has(cx, "camera-gap"));
 }
 
 /// In a small window at a large scale the notes scroll with the page instead of hiding it.
@@ -2002,14 +2165,25 @@ fn the_virtual_camera_has_a_scene_of_its_own(cx: &mut TestAppContext) {
 fn everything_scrolls_together_in_a_small_window(cx: &mut TestAppContext) {
     let test = open(cx);
     test.mode(cx, RecorderMode::Split);
-    test.page
-        .update(cx, |page, cx| page.pretend(split_state(), cx));
+    let ffmpeg = RecorderSettings {
+        ffmpeg_path: "/nowhere/ffmpeg".into(),
+        ..test.settings()
+    };
+    test.app.services.settings.set(&ffmpeg).unwrap();
+    settle(cx, "the missing ffmpeg", |_| {
+        !test
+            .app
+            .services
+            .diagnostics
+            .of(ServiceId::Recorder)
+            .is_empty()
+    });
     cx.simulate_window_resize(test.window, size(px(410.0), px(260.0)));
     cx.run_until_parked();
     test.act(cx, |_, _| {});
     test.act(cx, |window, _| {
         let all = window.find("studio").bounds();
-        let note = window.find("rate-missed").bounds();
+        let note = window.find("problem-ffmpeg").bounds();
         let tabs = window.find("recorder-tab").bounds();
         assert!(note.top() >= all.top(), "{note:?} in {all:?}");
         assert!(tabs.top() >= note.bottom(), "{tabs:?} below {note:?}");
@@ -2173,7 +2347,20 @@ fn no_page_speaks_of_discord(_: &mut TestAppContext) {
             .collect();
         assert!(found.is_empty(), "{place}: {found:?}");
     };
-    // A scene from a time when they were offered.
+    // What was saved at a time when they were offered.
+    let mut setup = test.recorder().setup();
+    let voice = "discord:1001:voice";
+    setup
+        .audio
+        .push(AudioTrackSpec::new(voice, "Voice on Discord"));
+    let person = Person {
+        user_id: "1001".into(),
+        name: "Discord Ann".into(),
+        ..Person::default()
+    };
+    let voice = IsoSource::audio("Voice", voice, SourceKind::DiscordUserAudio);
+    setup.sources.push(voice.owned_by(person));
+    test.recorder().set_setup(setup);
     let user_id = String::from("1001");
     let stream = SourceSpec::DiscordStream { user_id };
     let item = SceneItem::new(stream, 0.0, 0.0, 1920.0, 1080.0);
@@ -2265,7 +2452,13 @@ fn a_split_recording_is_made(cx: &mut TestAppContext) {
         test.click(cx, id);
     }
     test.click(cx, "record");
-    settle(cx, "recording", |_| {
+    settle(cx, "recording", |cx| {
+        // Not even while it starts there is a canvas.
+        assert!(
+            !test.has(cx, "stage"),
+            "{:?}",
+            test.recorder().state().phase
+        );
         test.recorder().state().elapsed > Duration::from_millis(1500)
     });
     settle(cx, "the frame rate", |cx| {

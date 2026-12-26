@@ -139,6 +139,21 @@ impl IsoSource {
         self
     }
 
+    /// What it is opened by; `None` for a picture that is described instead, such as a color.
+    pub fn id(&self) -> Option<&SourceId> {
+        match &self.media {
+            IsoMedia::Video {
+                source:
+                    SourceSpec::Display { id }
+                    | SourceSpec::Window { id, .. }
+                    | SourceSpec::Camera { id },
+                ..
+            } => Some(id),
+            IsoMedia::Video { .. } => None,
+            IsoMedia::Audio { source, .. } => Some(source),
+        }
+    }
+
     /// Whether both record the same thing, whatever they are called.
     pub fn same_media(&self, other: &Self) -> bool {
         match (&self.media, &other.media) {
@@ -316,6 +331,10 @@ impl SplitRules {
 pub struct SplitSetup {
     /// The sources, each with a file of its own.
     pub sources: Vec<IsoSource>,
+    /// Those of [`Self::sources`] that are not recorded now, by their [`IsoSource::id`]. They stay in the
+    /// list as they could not be found again: what the user picked in a dialog of the desktop is in no
+    /// other list.
+    pub off: Vec<SourceId>,
     /// The frame rate of every video that has none of its own.
     pub fps: FrameRate,
     /// What is recorded besides the sources.
@@ -326,9 +345,22 @@ impl Default for SplitSetup {
     fn default() -> Self {
         Self {
             sources: Vec::new(),
+            off: Vec::new(),
             fps: FrameRate::FPS_60,
             rules: SplitRules::default(),
         }
+    }
+}
+
+impl SplitSetup {
+    /// Whether this source stays in the list without being recorded.
+    pub fn is_off(&self, source: &IsoSource) -> bool {
+        source.id().is_some_and(|id| self.off.contains(id))
+    }
+
+    /// The sources that are recorded.
+    pub fn recorded(&self) -> impl Iterator<Item = &IsoSource> {
+        self.sources.iter().filter(|source| !self.is_off(source))
     }
 }
 
@@ -376,7 +408,7 @@ impl RecordingSetup {
     /// the people in the call that the rule adds.
     pub(crate) fn sources_in(&self, mode: RecorderMode, people: &[IsoSource]) -> Vec<IsoSource> {
         if mode == RecorderMode::Split {
-            return self.split.sources.clone();
+            return self.split.recorded().cloned().collect();
         }
         let mut all = self.sources.clone();
         for source in people.iter().filter(|source| self.call.covers(source)) {
@@ -572,6 +604,11 @@ mod tests {
         let split = setup.sources_in(RecorderMode::Split, &of("ben"));
         assert_eq!(split, [screen]);
         assert!(!setup.expects_people(RecorderMode::Split));
+        // Kept in the list, but not recorded for now.
+        setup.split.off = vec!["a".into()];
+        assert_eq!(setup.sources_in(RecorderMode::Split, &[]), []);
+        setup.split.off = vec!["b".into()];
+        assert_eq!(setup.sources_in(RecorderMode::Split, &[]).len(), 1);
         setup.split.rules.apps = true;
         assert!(setup.expects_people(RecorderMode::Split));
         assert_eq!(setup.sources_in(RecorderMode::Standard, &[]), of("ann"));

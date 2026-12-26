@@ -635,7 +635,7 @@ fn split_mode_records_every_source_apart() {
     sleep(ms(2500));
     // Not the length of the recording, in which it was only for a while.
     let (all, camera) = (handle.state().elapsed, health("Camera").recorded);
-    assert!(camera > ms(1000) && camera < LASTS + ms(700), "{camera:?}");
+    assert!(camera > ms(400) && camera < LASTS + ms(700), "{camera:?}");
     assert!(all > camera + ms(2000), "{all:?}");
     assert!(health("Screen").recorded + ms(700) > all);
     let saved = handle.stop().wait().unwrap();

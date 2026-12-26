@@ -100,20 +100,29 @@ impl Section for CaptureSettings {
 
 /// The pictures per second to ask a capture for, if `wanted` are recorded.
 ///
-/// A screen that the desktop sends is asked for more. The desktop sends a picture only when it draws
-/// one itself, and holds it back if the last was sent less than the asked time ago. So the rate that
-/// comes is that of the screen divided by a whole number, and never more than was asked for: asking a
-/// screen of 180 Hz for 60 gives 60 or 45, depending on microseconds, and asking for 120 gives 90. With
-/// some to spare it is 60 and 180. The recorder takes the picture that is on at the time of a frame, so
-/// too many do no harm.
-fn asked_rate(spec: &CaptureSpec, wanted: u32) -> FrameRate {
+/// Other desktops than KDE's hold back a screen's picture if the last was sent less than the asked time
+/// ago, and send only what they draw anyway. So what comes is the rate of the screen divided by a whole
+/// number, and never more than was asked for: 48 of a screen with 144 Hz that is asked for 60. Asked for
+/// twice as many, every screen that is fast enough sends as many as are recorded, or more.
+///
+/// KDE's has a clock of its own for every stream (`VsyncSource` in KWin), which keeps the asked rate
+/// whatever the screen has. There, more would do harm: of 75 pictures per second, 60 are recorded with
+/// uneven steps between them, which is seen as a judder. Of every other source just as many are wanted as
+/// are recorded, too.
+fn asked_rate(spec: &CaptureSpec, wanted: u32, keeps_rate: bool) -> FrameRate {
     let wanted = wanted.clamp(1, 1000);
     match spec {
-        // Few screens are faster than twice this, so what is between has to be reached.
-        CaptureSpec::Picker { .. } if wanted > 60 => FrameRate::new((wanted * 5).div_ceil(3), 1),
-        CaptureSpec::Picker { .. } => FrameRate::new(wanted * 5, 4),
+        CaptureSpec::Picker { .. } if !keeps_rate => FrameRate::new(wanted * 2, 1),
         _ => FrameRate::new(wanted, 1),
     }
+}
+
+/// Whether the desktop sends its screens at exactly the asked rate. `desktop` is the value of
+/// `XDG_CURRENT_DESKTOP`.
+fn keeps_rate(desktop: &str) -> bool {
+    desktop
+        .split(':')
+        .any(|name| name.eq_ignore_ascii_case("KDE"))
 }
 
 /// Why a source is not available. The text is for the user.
@@ -651,8 +660,9 @@ impl Media {
                     return Err(MediaError::OwnCamera);
                 }
                 let settings: CaptureSettings = this.0.settings.get();
+                let desktop = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
                 let options = CaptureOptions {
-                    frame_rate: asked_rate(spec, this.capture_rate()),
+                    frame_rate: asked_rate(spec, this.capture_rate(), keeps_rate(&desktop)),
                     cursor: settings.cursor,
                     ..CaptureOptions::default()
                 };
@@ -852,9 +862,9 @@ impl SourceProvider for DeckSources {
 fn source_error(error: MediaError) -> SourceError {
     let text = error.to_string();
     match error {
-        MediaError::NotFound(_) | MediaError::Capture(CaptureError::NotFound(_)) => {
-            SourceError::NotFound(text)
-        }
+        // These want only the name of what is missing.
+        MediaError::NotFound(id) => SourceError::NotFound(format!("the source \"{id}\"")),
+        MediaError::Capture(CaptureError::NotFound(what)) => SourceError::NotFound(what),
         MediaError::Capture(
             CaptureError::PermissionDenied { .. } | CaptureError::Cancelled | CaptureError::Stopped,
         )
@@ -882,24 +892,33 @@ mod tests {
     }
 
     #[test]
-    fn a_desktop_is_asked_for_some_to_spare() {
+    fn a_desktop_is_asked_for_what_gives_the_recorded_rate() {
         let picker = CaptureSpec::Picker {
             target: PickTarget::Display,
             key: "portal:display:1".into(),
         };
         let camera = CaptureSpec::Camera { id: "cam".into() };
-        assert_eq!(asked_rate(&camera, 60).fps(), 60.0);
-        // What a desktop makes of it: a multiple of the time between two of its own pictures.
+        assert_eq!(asked_rate(&camera, 60, false).fps(), 60.0);
+        assert!(keeps_rate("KDE") && keeps_rate("plasma:kde"));
+        assert!(!keeps_rate("GNOME") && !keeps_rate(""));
+        // More than are recorded would come with uneven steps.
+        for wanted in [30, 60, 120] {
+            assert_eq!(
+                asked_rate(&picker, wanted, true).fps(),
+                f64::from(wanted),
+                "KDE"
+            );
+        }
+        // What others make of it: a multiple of the time between two of their own pictures.
         let sent = |screen: f64, wanted: u32| {
-            let steps = (screen / asked_rate(&picker, wanted).fps() - 0.01).ceil();
+            let steps = (screen / asked_rate(&picker, wanted, false).fps() - 0.01).ceil();
             screen / steps.max(1.0)
         };
-        for screen in [60.0, 75.0, 120.0, 144.0, 180.0, 240.0, 360.0] {
-            assert!(sent(screen, 60) >= 60.0, "{screen}");
-            assert!(sent(screen, 30) >= 30.0, "{screen}");
-        }
-        for screen in [120.0, 144.0, 165.0, 180.0, 240.0, 360.0] {
-            assert!(sent(screen, 120) >= 120.0, "{screen}");
+        for screen in [60.0, 75.0, 100.0, 120.0, 144.0, 165.0, 170.0, 180.0, 240.0] {
+            for wanted in [30, 60, 120] {
+                let least = f64::from(wanted).min(screen);
+                assert!(sent(screen, wanted) >= least, "{wanted} of {screen}");
+            }
         }
     }
 
@@ -910,7 +929,10 @@ mod tests {
         assert!(!Media::is_not_chosen(&denied));
         assert!(Media::is_not_chosen(&source_error(MediaError::NotChosen)));
         let missing = source_error(MediaError::NotFound("x".into()));
-        assert!(matches!(missing, SourceError::NotFound(_)));
+        assert_eq!(missing.to_string(), "the source \"x\" is not available");
+        let missing = CaptureError::NotFound("the camera Webcam".into());
+        let missing = source_error(MediaError::Capture(missing));
+        assert_eq!(missing.to_string(), "the camera Webcam is not available");
         let off = source_error(ServiceError::Off(ServiceId::Capture).into());
         assert!(matches!(off, SourceError::Failed(_)));
     }
