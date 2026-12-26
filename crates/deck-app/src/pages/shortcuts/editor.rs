@@ -8,7 +8,8 @@ use crate::pages::{self, PageEntry};
 use crate::services::{BindError, BindingId, OnConflict, Request, Services};
 use crate::theme::{ActiveTokens as _, radius, text, u};
 use crate::ui::{
-    ListRow, ROW_INSET, ShortcutField, ShortcutFieldEvent, SteadyTooltip as _, icon, replaced_note,
+    EntryMenu as _, ListRow, ROW_INSET, ShortcutField, ShortcutFieldEvent, SteadyTooltip as _,
+    does, icon, replaced_note,
 };
 use deck_core::command::CommandId;
 use deck_core::platform::Platform;
@@ -16,6 +17,7 @@ use deck_core::shortcut::Shortcut;
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -29,6 +31,8 @@ pub(crate) fn home(owner: &str) -> Option<&'static PageEntry> {
         _ => None,
     })
 }
+
+const RESET: &str = "Reset to default";
 
 /// What an [`Editor`] tells the page.
 pub(super) enum EditorEvent {
@@ -233,6 +237,27 @@ impl Editor {
     ) {
         let result = (Services::global(cx).shortcuts).bind(&self.command, shortcut, on_conflict);
         self.finish(result, Wish::Bind, window, cx);
+    }
+
+    /// Whether there is a button that brings the default back.
+    fn can_reset(&self, cx: &App) -> bool {
+        self.chosen && self.conflict.is_none() && !self.field.read(cx).is_recording()
+    }
+
+    /// What can be done with the row, as with its buttons. While it asks something there is no menu.
+    fn menu(this: &Entity<Self>, menu: PopupMenu, cx: &App) -> PopupMenu {
+        let editor = this.read(cx);
+        if editor.conflict.is_some() {
+            return menu;
+        }
+        let menu = ShortcutField::menu(&editor.field, menu, cx);
+        if !editor.can_reset(cx) {
+            return menu;
+        }
+        let reset = PopupMenuItem::new(RESET);
+        menu.separator().item(does(this, reset, |this, window, cx| {
+            this.reset(OnConflict::Refuse, window, cx);
+        }))
     }
 
     fn reset(&mut self, on_conflict: OnConflict, window: &mut Window, cx: &mut Context<Self>) {
@@ -606,13 +631,13 @@ impl Render for Editor {
             .flex()
             .items_center()
             .gap(u(4.0))
-            .when(self.chosen && !is_asking && !is_recording, |this| {
+            .when(self.can_reset(cx), |this| {
                 this.child(
                     Button::new("reset")
                         .ghost()
                         .small()
                         .icon(icon("rotate-ccw", 14.0, color))
-                        .tooltip("Reset to default")
+                        .tooltip(RESET)
                         .accessibility_label(format!(
                             "Reset the shortcut for {} to its default",
                             self.title
@@ -652,7 +677,13 @@ impl Render for Editor {
                     }
                 })
                 .child(line)
-                .children(conflict),
+                .children(conflict)
+                .entry_menu_of(
+                    cx.weak_entity(),
+                    None,
+                    |_, _, _| {},
+                    |this, menu, _, cx| Self::menu(this, menu, cx),
+                ),
         )
     }
 }
