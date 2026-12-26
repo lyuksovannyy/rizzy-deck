@@ -40,6 +40,10 @@ opt-level = 3
 [profile.dev.package.deck-audio]
 opt-level = 3
 
+# The radial menu's geometry runs every frame while the menu is open.
+[profile.dev.package.deck-radial]
+opt-level = 3
+
 [profile.release]
 lto = "thin"
 codegen-units = 4

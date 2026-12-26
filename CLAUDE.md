@@ -31,10 +31,10 @@ GPUI. Every other crate is UI-free, so it builds and tests in seconds.
 | `deck-emoji` | Emojis and Unicode symbols from generated tables (`data/generate.py`), their search, text styles, what was used |
 | `deck-palette` | Palette engine: providers, ranking, web search engines, browsers, app launcher entries |
 | `deck-ai` | AI: HTTP APIs and local CLI harnesses (claude, codex, omp, pi, custom), streaming |
-| `deck-hotkeys` | Global shortcuts: XDG portal, evdev, X11, Windows, macOS |
+| `deck-hotkeys` | Global shortcuts: XDG portal, X11, Windows, macOS |
 | `deck-input` | Input simulation and focused-window detection |
 | `deck-macros` | Macro model and engine (pushie-compatible) |
-| `deck-clipboard` | Clipboard history: watching and setting the clipboard per OS, tabs and pins, search, limits, the store on disk. It never logs content |
+| `deck-clipboard` | Clipboard history: watching and setting the clipboard per OS, pins, hidden passwords and sensitive text, search, limits, the store on disk. It never logs content |
 | `deck-radial` | Radial menus: model, geometry, sessions, pointer capture per OS |
 | `deck-dsp` | Effects, voice changers, meters, spectrum (pure DSP, no I/O) |
 | `deck-audio` | Devices, streams, resampling, the mixer graph (channels; monitor, stream and microphone mixes), meters |
