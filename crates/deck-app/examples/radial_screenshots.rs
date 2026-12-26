@@ -191,6 +191,14 @@ fn main() -> Result<(), Box<dyn Error>> {
         SMALLEST,
         open_first,
     )?;
+    shortcut("Ctrl+N")?;
+    editor(
+        &mut cx,
+        &out,
+        "radial-editor-replaced-keys",
+        SMALLEST,
+        open_first,
+    )?;
     shortcut("Ctrl+Alt+R")?;
     editor(
         &mut cx,

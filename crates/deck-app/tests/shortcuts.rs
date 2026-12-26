@@ -893,6 +893,11 @@ fn the_shortcuts_that_come_with_it_do_not_collide(cx: &mut TestAppContext) {
     for (at, (shortcut, id)) in defaults.iter().enumerate() {
         let twin = defaults[..at].iter().find(|(other, _)| other == shortcut);
         assert_eq!(twin, None, "{id} has it, too");
+        // Nor do they take a key away from the windows.
+        for key in rizzy_deck::builtin_keys::ALL {
+            let is_free = key.shortcut() != Some(*shortcut) || key.same_as.contains(&id.as_str());
+            assert!(is_free, "{id} replaces {} ({})", key.title, key.keys);
+        }
     }
 
     // The page has them with their state, also when the desktop keeps the keys for itself.

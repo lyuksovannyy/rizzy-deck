@@ -1,0 +1,716 @@
+//! Keys that the windows use themselves: they give way to the shortcuts of the user, and a key that
+//! nothing uses changes nothing on the screen. No key reaches the system.
+
+use deck_core::command::Command;
+use deck_core::keys::{Key, Modifiers};
+use deck_core::shortcut::Shortcut;
+use deck_hotkeys::{BindingState, HotkeyStatus};
+use deck_macros::{Action, Macro, MacroId};
+use gpui_kit::base::Root;
+use gpui_kit::test::{ElementSnapshot, TestWindowExt as _};
+use gpui_kit::{
+    AnyWindowHandle, App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
+    KeyDownEvent, Keystroke, MouseButton, MouseMoveEvent, PlatformInput, Render, SharedString,
+    Styled as _, TestAppContext, Window, div, point, px, size,
+};
+use rizzy_deck::clipboard::HistoryView;
+use rizzy_deck::pages::Page;
+use rizzy_deck::pages::ai::AiPage;
+use rizzy_deck::pages::macros::MacrosPage;
+use rizzy_deck::pages::radial::RadialPage;
+use rizzy_deck::pages::recorder::RecorderPage;
+use rizzy_deck::pages::shortcuts::ShortcutsPage;
+use rizzy_deck::pages::soundboard::SoundboardPage;
+use rizzy_deck::palette::PaletteView;
+use rizzy_deck::services::headless::{Headless, settle};
+use rizzy_deck::services::{OnConflict, Request, ShortcutOwner};
+use rizzy_deck::{builtin_keys, keys, mod_key};
+use std::sync::Arc;
+
+struct Stage<'a> {
+    cx: &'a mut TestAppContext,
+    app: Headless,
+    window: AnyWindowHandle,
+    folder: tempfile::TempDir,
+}
+
+impl<'a> Stage<'a> {
+    fn new<P: Page>(cx: &'a mut TestAppContext) -> (Self, Entity<P>) {
+        Self::with(cx, |_| {})
+    }
+
+    fn with<P: Page>(
+        cx: &'a mut TestAppContext,
+        prepare: impl FnOnce(&Headless),
+    ) -> (Self, Entity<P>) {
+        let folder = tempfile::tempdir().unwrap();
+        let app = Headless::start(folder.path()).unwrap();
+        prepare(&app);
+        app.install(cx);
+        let (page, window) = app.open_page::<P>(cx);
+        let mut stage = Self {
+            cx,
+            app,
+            window,
+            folder,
+        };
+        stage.act(|window, _| window.activate_window());
+        (stage, page)
+    }
+
+    /// The soundboard with one sound, whose pad was clicked.
+    fn soundboard(cx: &'a mut TestAppContext) -> (Self, Entity<SoundboardPage>) {
+        let (mut stage, page) = Self::new::<SoundboardPage>(cx);
+        let pad = stage.app.services.soundboard.pad().unwrap();
+        let file = stage.folder.path().join("Horn.wav");
+        std::fs::write(&file, wav()).unwrap();
+        let board = pad.library(|library| library.current_board().id.clone());
+        for added in pad.import_files(&board, vec![file]) {
+            added.unwrap();
+        }
+        settle(stage.cx, "the sound", |cx| {
+            page.read_with(cx, |page, _| page.sound_names().len() == 1)
+        });
+        let id = pad.library(|library| library.current_board().sounds[0].id.clone());
+        stage.click(format!("sound-{id}"));
+        pad.stop_all();
+        settle(stage.cx, "silence", |_| pad.player().voices().is_empty());
+        stage.act(|_, _| {});
+        (stage, page)
+    }
+
+    /// The AI page with one conversation, whose list was clicked.
+    fn ai(cx: &'a mut TestAppContext) -> (Self, Entity<AiPage>) {
+        let mut chat = deck_ai::Conversation::new();
+        chat.title = "Apples".into();
+        chat.push_user("What about apples?");
+        let (mut stage, page) = Self::with::<AiPage>(cx, |app| {
+            app.services.ai.conversations().save(&chat).unwrap();
+        });
+        let hub = stage.cx.update(|cx| rizzy_deck::pages::ai::hub::hub(cx));
+        settle(stage.cx, "the list", |cx| {
+            hub.read_with(cx, |hub, _| hub.list().len() == 1)
+        });
+        stage.act(|_, _| {});
+        stage.click(format!("ai-{}", chat.id));
+        settle(stage.cx, "reading it", |cx| {
+            hub.read_with(cx, |hub, cx| !hub.current().read(cx).is_loading())
+        });
+        stage.act(|_, _| {});
+        (stage, page)
+    }
+
+    fn act<T>(&mut self, act: impl FnOnce(&mut Window, &mut App) -> T) -> T {
+        in_window(self.cx, self.window, act)
+    }
+
+    fn click(&mut self, id: impl Into<SharedString>) {
+        let id = id.into();
+        self.act(|window, cx| window.click(id, cx));
+    }
+
+    fn press(&mut self, keys: &str) {
+        self.act(|window, cx| window.press(keys, cx));
+    }
+
+    fn shows(&mut self, id: &'static str) -> bool {
+        self.act(|window, _| window.try_find(id).is_some())
+    }
+
+    fn is_keyboard(&mut self) -> bool {
+        self.act(|window, _| window.last_input_was_keyboard())
+    }
+
+    /// A shortcut of the user, as a voice or a macro has one.
+    fn bind(&mut self, shortcut: &str) -> ShortcutOwner {
+        let owner = self.app.services.shortcuts.owner("test");
+        let shortcut = keys::parse(shortcut).unwrap();
+        owner.register("one", shortcut, "Something else").unwrap();
+        self.wait_for_keys(shortcut, true);
+        owner
+    }
+
+    fn wait_for_keys(&mut self, shortcut: Shortcut, in_force: bool) {
+        let shortcuts = self.app.services.shortcuts.clone();
+        settle(self.cx, "the news about the keys", |_| {
+            shortcuts.is_in_force(shortcut) == in_force
+        });
+        self.act(|_, _| {});
+    }
+
+    fn report(&mut self, change: impl Fn(&mut HotkeyStatus) + Send + 'static) {
+        self.app.keys.report(change);
+    }
+
+    /// Whether the conversation or the sound is being renamed.
+    fn renames(&mut self) -> bool {
+        self.shows("ai-title") || self.shows("sound-details")
+    }
+
+    fn warning(&mut self, scope: &str) -> Option<String> {
+        let scope = SharedString::from(scope.to_owned());
+        self.act(|window, _| {
+            window.try_find(scope.clone())?;
+            let found = window.within(scope).try_find("replaces")?;
+            Some(found.label().unwrap_or_default().to_owned())
+        })
+    }
+}
+
+fn in_window<T>(
+    cx: &mut TestAppContext,
+    window: AnyWindowHandle,
+    act: impl FnOnce(&mut Window, &mut App) -> T,
+) -> T {
+    let result = cx
+        .update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            let result = act(window, cx);
+            window.render_frame(cx);
+            result
+        })
+        .unwrap();
+    cx.run_until_parked();
+    result
+}
+
+/// A second of a quiet tone.
+fn wav() -> Vec<u8> {
+    let samples: Vec<u8> = (0..8000_i32)
+        .flat_map(|at| (((at % 40) * 100 - 2000) as i16).to_le_bytes())
+        .collect();
+    let mut file = b"RIFF".to_vec();
+    file.extend((36 + samples.len() as u32).to_le_bytes());
+    file.extend(b"WAVEfmt ");
+    file.extend(16_u32.to_le_bytes());
+    for part in [1_u16, 1] {
+        file.extend(part.to_le_bytes());
+    }
+    for part in [8000_u32, 16000] {
+        file.extend(part.to_le_bytes());
+    }
+    for part in [2_u16, 16] {
+        file.extend(part.to_le_bytes());
+    }
+    file.extend(b"data");
+    file.extend((samples.len() as u32).to_le_bytes());
+    file.extend(samples);
+    file
+}
+
+const UNUSED: [&str; 6] = ["f1", "f3", "f9", "shift-f4", "alt-f5", "audiomute"];
+
+/// Presses it without a text, which `press` would make up for a media key.
+fn press_unused(window: &mut Window, key: &'static str, cx: &mut App) {
+    window.dispatch_event(
+        PlatformInput::KeyDown(KeyDownEvent {
+            keystroke: Keystroke::parse(key).unwrap(),
+            is_held: false,
+            prefer_character_input: false,
+        }),
+        cx,
+    );
+}
+
+/// Everything that says of itself what it is, in the order of the screen.
+fn elements(stage: &mut Stage) -> Vec<ElementSnapshot> {
+    let ids = [
+        "sound-keys",
+        "sounds",
+        "sound-details",
+        "ai-list",
+        "ai-title",
+        "ai-search",
+        "sidebar",
+    ];
+    stage.act(|window, _| ids.iter().flat_map(|id| window.find_all(*id)).collect())
+}
+
+fn unused_keys_change_nothing(stage: &mut Stage) {
+    assert!(!stage.is_keyboard(), "it was used with the mouse last");
+    let before = format!("{:?}", elements(stage));
+    for key in UNUSED {
+        stage.act(|window, cx| press_unused(window, key, cx));
+        assert!(!stage.is_keyboard(), "{key} shows the focus");
+        assert_eq!(format!("{:?}", elements(stage)), before, "{key}");
+    }
+    // Without a frame between the click and the key, and with the key held down.
+    stage.act(|window, cx| {
+        window.dispatch_event(
+            PlatformInput::MouseMove(MouseMoveEvent {
+                position: window.mouse_position(),
+                pressed_button: None,
+                modifiers: Default::default(),
+            }),
+            cx,
+        );
+        for _ in 0..3 {
+            window.press("f3", cx);
+            assert!(!window.last_input_was_keyboard());
+        }
+    });
+    stage.press("tab");
+    assert!(stage.is_keyboard(), "Tab shows the focus");
+    // What shows by now stays.
+    for key in UNUSED {
+        stage.act(|window, cx| press_unused(window, key, cx));
+        assert!(stage.is_keyboard(), "{key} hides the focus");
+    }
+}
+
+#[gpui_kit::test]
+fn unused_keys_change_nothing_on_the_soundboard(cx: &mut TestAppContext) {
+    let (mut stage, _page) = Stage::soundboard(cx);
+    assert!(!stage.shows("sound-keys"));
+    unused_keys_change_nothing(&mut stage);
+}
+
+#[gpui_kit::test]
+fn unused_keys_change_nothing_on_the_ai_page(cx: &mut TestAppContext) {
+    let (mut stage, _page) = Stage::ai(cx);
+    let focused = stage.act(|window, _| window.find("ai-list").focused());
+    assert_eq!(focused, Some(true), "it has a ring that could show");
+    unused_keys_change_nothing(&mut stage);
+}
+
+#[gpui_kit::test]
+fn keys_with_a_use_still_show_the_focus(cx: &mut TestAppContext) {
+    let (mut stage, _page) = Stage::soundboard(cx);
+    for key in ["right", "home", "x"] {
+        stage.act(|window, cx| window.hover("sounds", cx));
+        assert!(!stage.is_keyboard());
+        stage.press(key);
+        assert!(stage.is_keyboard(), "{key}");
+        assert!(stage.shows("sound-keys"), "{key}");
+    }
+}
+
+/// Counts the moves of the mouse that reach it.
+struct Listener(usize);
+
+impl Render for Listener {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let count = cx.listener(|this, _: &MouseMoveEvent, _, _| this.0 += 1);
+        div().size_full().on_mouse_move(count)
+    }
+}
+
+/// GPUI goes back to the mouse with a move, which is for the window alone.
+#[gpui_kit::test]
+fn no_view_hears_of_the_way_back(cx: &mut TestAppContext) {
+    let (stage, _page) = Stage::new::<AiPage>(cx);
+    let mut view = None;
+    let window = stage
+        .cx
+        .open_window(size(px(300.0), px(200.0)), |window, cx| {
+            let listener = cx.new(|_| Listener(0));
+            view = Some(listener.clone());
+            Root::new(listener, window, cx)
+        });
+    let view = view.unwrap();
+    in_window(stage.cx, window.into(), |window, cx| {
+        let position = point(px(50.0), px(40.0));
+        window.dispatch_event(
+            PlatformInput::MouseMove(MouseMoveEvent {
+                position,
+                pressed_button: Some(MouseButton::Left),
+                modifiers: Default::default(),
+            }),
+            cx,
+        );
+        assert_eq!(view.read(cx).0, 1);
+        window.press("f3", cx);
+        assert!(!window.last_input_was_keyboard());
+        assert_eq!(window.mouse_position(), position);
+        assert_eq!(view.read(cx).0, 1);
+    });
+}
+
+fn a_replaced_key_gives_way(stage: &mut Stage) {
+    let owner = stage.bind("F2");
+    stage.press("f2");
+    assert!(!stage.renames(), "the shortcut has the key");
+    assert!(!stage.is_keyboard(), "nothing reacts at all");
+    // Other modifiers are other keys.
+    for (key, is_replaced) in [("f2", true), ("shift-f2", false), ("shift-f10", false)] {
+        let key = Keystroke::parse(key).unwrap();
+        let found = stage.cx.update(|cx| builtin_keys::is_replaced(&key, cx));
+        assert_eq!(found, is_replaced, "{key:?}");
+    }
+
+    owner.unregister("one");
+    stage.wait_for_keys("F2".parse().unwrap(), false);
+}
+
+#[gpui_kit::test]
+fn a_replaced_key_gives_way_to_a_raw_handler_too(cx: &mut TestAppContext) {
+    let (mut stage, page) = Stage::soundboard(cx);
+    a_replaced_key_gives_way(&mut stage);
+    let pad = stage.app.services.soundboard.pad().unwrap();
+    let id = pad.library(|library| library.current_board().sounds[0].id.clone());
+    stage.click(format!("sound-{id}"));
+    stage.press("f2");
+    let is_open = page.read_with(stage.cx, |page, _| page.details().is_some());
+    assert!(is_open, "it renames again");
+}
+
+#[gpui_kit::test]
+fn a_replaced_key_gives_way_in_the_chats(cx: &mut TestAppContext) {
+    let (mut stage, _page) = Stage::ai(cx);
+    a_replaced_key_gives_way(&mut stage);
+    stage.click("ai-list");
+    stage.press("f2");
+    assert!(stage.renames(), "it renames again");
+}
+
+#[gpui_kit::test]
+fn a_key_counts_only_while_the_shortcut_works(cx: &mut TestAppContext) {
+    let (mut stage, _page) = Stage::ai(cx);
+    let _owner = stage.bind("F2");
+    let [f2, f9] = ["F2", "F9"].map(|keys| keys.parse::<Shortcut>().unwrap());
+    let set = |state: BindingState, effective: Option<Shortcut>| {
+        move |status: &mut HotkeyStatus| {
+            for binding in &mut status.bindings {
+                if binding.id == "test:one" {
+                    binding.state = state;
+                    binding.effective = effective;
+                }
+            }
+        }
+    };
+    for state in [BindingState::Failed, BindingState::WaitingForUser] {
+        stage.report(set(state, None));
+        stage.wait_for_keys(f2, false);
+        stage.press("f2");
+        assert!(stage.renames(), "{state:?}");
+        stage.press("escape");
+        assert!(!stage.renames());
+        stage.report(set(BindingState::Active, None));
+        stage.wait_for_keys(f2, true);
+    }
+    // The user gave it another key in the settings of the desktop.
+    stage.report(set(BindingState::Active, Some(f9)));
+    stage.wait_for_keys(f9, true);
+    let is_replaced =
+        |stage: &mut Stage, keys| stage.cx.update(|cx| builtin_keys::has_shortcut(keys, cx));
+    assert!(is_replaced(&mut stage, f9) && !is_replaced(&mut stage, f2));
+    stage.press("f2");
+    assert!(stage.renames());
+}
+
+fn popup<V: 'static + Render>(cx: &mut TestAppContext) -> Option<(Entity<V>, AnyWindowHandle)> {
+    cx.windows().into_iter().find_map(|window| {
+        let root = window.downcast::<Root>()?;
+        let view = root.read_with(cx, |root, _| root.view().clone()).ok()?;
+        Some((view.downcast::<V>().ok()?, window))
+    })
+}
+
+/// The popups read their keys before the key bindings, and must look for themselves.
+#[gpui_kit::test]
+fn the_clipboard_popup_gives_way(cx: &mut TestAppContext) {
+    let (mut stage, _page) = Stage::new::<AiPage>(cx);
+    let engine = stage.app.services.clipboard.engine().unwrap();
+    let text = deck_clipboard::content::Content::text("apples");
+    engine.add(text, None).unwrap();
+    let owner = stage.bind("Mod+P");
+    stage.app.services.request(Request::ToggleClipboard);
+    settle(stage.cx, "opening the popup", |cx| {
+        popup::<HistoryView>(cx)
+            .is_some_and(|(view, _)| view.read_with(cx, |view, _| !view.list().rows().is_empty()))
+    });
+    let (_, window) = popup::<HistoryView>(stage.cx).unwrap();
+    let pinned = || engine.snapshot().tabs[0].pinned.len();
+    in_window(stage.cx, window, |window, cx| {
+        window.press(mod_key!("p"), cx);
+    });
+    // Also while the actions are open.
+    for keys in [mod_key!("k"), mod_key!("p"), "escape"] {
+        in_window(stage.cx, window, |window, cx| window.press(keys, cx));
+    }
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    assert_eq!(pinned(), 0);
+
+    owner.unregister("one");
+    let shortcuts = stage.app.services.shortcuts.clone();
+    settle(stage.cx, "giving the keys back", |_| {
+        !shortcuts.is_in_force(keys::parse("Mod+P").unwrap())
+    });
+    in_window(stage.cx, window, |window, cx| {
+        window.press(mod_key!("p"), cx);
+    });
+    settle(stage.cx, "pinning", |_| pinned() == 1);
+}
+
+#[gpui_kit::test]
+fn the_palette_gives_way(cx: &mut TestAppContext) {
+    let (mut stage, _page) = Stage::new::<AiPage>(cx);
+    let owner = stage.bind("Mod+D");
+    stage.app.services.request(Request::ShowPalette);
+    settle(stage.cx, "opening the palette", |cx| {
+        popup::<PaletteView>(cx).is_some()
+    });
+    let (_, window) = popup::<PaletteView>(stage.cx).unwrap();
+    in_window(stage.cx, window, |window, cx| {
+        window.input("Quit Rizzy", cx);
+    });
+    settle(stage.cx, "finding the command", |cx| {
+        in_window(cx, window, |window, _| {
+            window.try_find("palette-actions").is_some()
+        })
+    });
+    let details = |cx: &mut TestAppContext| {
+        in_window(cx, window, |window, _| window.try_find("details").is_some())
+    };
+    in_window(stage.cx, window, |window, cx| {
+        window.press(mod_key!("d"), cx);
+    });
+    assert!(!details(stage.cx), "the shortcut has the keys");
+    owner.unregister("one");
+    let shortcuts = stage.app.services.shortcuts.clone();
+    settle(stage.cx, "giving the keys back", |_| {
+        !shortcuts.is_in_force(keys::parse("Mod+D").unwrap())
+    });
+    in_window(stage.cx, window, |window, cx| {
+        window.press(mod_key!("d"), cx);
+    });
+    assert!(details(stage.cx), "the details open again");
+}
+
+#[gpui_kit::test]
+fn the_recorder_knows_its_keys_with_their_modifiers(cx: &mut TestAppContext) {
+    let (mut stage, _page) = Stage::new::<RecorderPage>(cx);
+    stage.act(|window, cx| window.click("scenes", cx));
+    for keys in ["ctrl-f2", "shift-f2"] {
+        stage.press(keys);
+        assert!(!stage.shows("scene-name"), "{keys}");
+    }
+    stage.press("f2");
+    assert!(stage.shows("scene-name"));
+}
+
+const F2: &str = "In this app F2 was for Rename (Mixer, AI, Soundboard, Recorder). Remove this \
+                  shortcut or choose other keys to get it back.";
+
+#[gpui_kit::test]
+fn the_list_of_shortcuts_says_what_is_replaced(cx: &mut TestAppContext) {
+    let (mut stage, _page) = Stage::new::<ShortcutsPage>(cx);
+    let mut command = Command::new("aaa.one", "First").with_category("AAA");
+    command.default_shortcut = "F2".parse().ok();
+    let commands = &stage.app.services.commands;
+    commands.register(command, Arc::new(|_: &_| Ok(())));
+    stage.wait_for_keys("F2".parse().unwrap(), true);
+    let row = "command-aaa.one";
+    settle(stage.cx, "the row", |cx| {
+        in_window(cx, stage.window, |window, _| {
+            window.try_find(row).is_some()
+                && window.within(row).try_find("replaces").is_some()
+                && window.within(row).try_find("note").is_some()
+        })
+    });
+    assert_eq!(stage.warning(row).as_deref(), Some(F2));
+    let note = stage.act(|window, _| {
+        let note = window.within(row).find("note");
+        note.label().unwrap_or_default().to_owned()
+    });
+    assert_eq!(note, "Active", "how it is doing stays");
+
+    // While keys are chosen, it says nothing. A key that is replaced can be recorded again.
+    stage.act(|window, cx| window.within(row).click("record", cx));
+    assert_eq!(stage.warning(row), None);
+    let keys = stage.app.keys.clone();
+    settle(stage.cx, "the recording", |_| {
+        keys.finish_capture(Ok("Ctrl+Alt+F7".parse().unwrap()))
+    });
+    stage.wait_for_keys("Ctrl+Alt+F7".parse().unwrap(), true);
+    assert_eq!(stage.warning(row), None, "nothing is lost any more");
+
+    let owner = stage.app.services.shortcuts.owner("voices");
+    owner
+        .register("robot", "F2".parse().unwrap(), "Robot voice")
+        .unwrap();
+    stage.wait_for_keys("F2".parse().unwrap(), true);
+    let row = "owned-voices-robot";
+    settle(stage.cx, "the voice", |cx| {
+        in_window(cx, stage.window, |window, _| window.try_find(row).is_some())
+    });
+    assert_eq!(stage.warning(row).as_deref(), Some(F2));
+}
+
+fn makro(shortcut: &str) -> Macro {
+    let mut makro = Macro::new("one");
+    makro.id = MacroId::new("one");
+    makro.trigger.shortcut = keys::parse(shortcut);
+    makro.press = vec![Action::KeyTap {
+        key: Key::F13,
+        modifiers: Modifiers::NONE,
+        hold_ms: None,
+    }];
+    makro
+}
+
+#[gpui_kit::test]
+fn a_macro_says_what_it_replaces_and_the_keys_leave_the_list(cx: &mut TestAppContext) {
+    let (mut stage, page) = Stage::new::<MacrosPage>(cx);
+    stage.app.services.macros.save(makro("Mod+D")).unwrap();
+    stage.wait_for_keys(keys::parse("Mod+D").unwrap(), true);
+    settle(stage.cx, "the list", |cx| {
+        page.read_with(cx, |page, _| page.macros().len() == 1)
+    });
+    page.update(stage.cx, |_, cx| cx.notify());
+    let window = stage.window;
+    stage
+        .cx
+        .update_window(window, |_, window, cx| {
+            page.update(cx, |page, cx| page.open(&MacroId::new("one"), window, cx));
+        })
+        .unwrap();
+    stage.click("trigger-summary");
+    let warning = stage.act(|window, _| {
+        let found = window.try_find("replaces");
+        found.map(|found| found.label().unwrap_or_default().to_owned())
+    });
+    let warning = warning.expect("the editor warns");
+    assert!(
+        warning.contains("Duplicate (Macros, Recorder) and Show details (command palette)"),
+        "{warning}"
+    );
+
+    // A replaced key can still be recorded. Without the system's help the window reads it.
+    stage.app.keys.hide_keyboard();
+    let shortcuts = stage.app.services.shortcuts.clone();
+    settle(stage.cx, "the news", |_| !shortcuts.can_capture());
+    stage.act(|window, cx| {
+        window.click("record", cx);
+        window.press(mod_key!("d"), cx);
+    });
+    assert_eq!(page.read_with(stage.cx, |page, _| page.macros().len()), 1);
+    stage.click("record");
+    stage.press("f2");
+    stage.wait_for_keys("F2".parse().unwrap(), true);
+    let label = stage.act(|window, _| {
+        let found = window.find("replaces");
+        found.label().unwrap_or_default().to_owned()
+    });
+    assert_eq!(label, F2);
+
+    // The list of the keys follows.
+    let lists = |stage: &mut Stage| {
+        stage.act(|window, _| {
+            let list = window.within("keys-of-actions").try_find("Duplicate");
+            list.is_some()
+        })
+    };
+    stage.click("keys-hint");
+    assert!(lists(&mut stage));
+    let owner = stage.bind("Mod+D");
+    assert!(!lists(&mut stage));
+    owner.unregister("one");
+    stage.wait_for_keys(keys::parse("Mod+D").unwrap(), false);
+    assert!(lists(&mut stage));
+}
+
+#[gpui_kit::test]
+fn a_sound_says_what_it_replaces(cx: &mut TestAppContext) {
+    let (mut stage, _page) = Stage::soundboard(cx);
+    let pad = stage.app.services.soundboard.pad().unwrap();
+    let id = pad.library(|library| library.current_board().sounds[0].id.clone());
+    stage.press("e");
+    assert_eq!(stage.warning("sound-details"), None);
+    pad.edit_library(|library| {
+        library.update_sound(&id, |sound| sound.shortcut = "F2".parse().ok())
+    })
+    .unwrap();
+    stage.wait_for_keys("F2".parse().unwrap(), true);
+    assert_eq!(stage.warning("sound-details").as_deref(), Some(F2));
+}
+
+#[gpui_kit::test]
+fn a_radial_menu_says_what_it_replaces(cx: &mut TestAppContext) {
+    let (mut stage, _page) = Stage::new::<RadialPage>(cx);
+    let store = stage.app.services.radial.store().unwrap();
+    store
+        .edit(|library| {
+            let mut menu = deck_radial::RadialMenu::new("Main");
+            menu.shortcut = "F2".parse().ok();
+            library.add_menu(menu)
+        })
+        .unwrap();
+    stage.wait_for_keys("F2".parse().unwrap(), true);
+    let window = stage.window;
+    settle(stage.cx, "the menu", |cx| {
+        in_window(cx, window, |window, _| {
+            window.try_find(("menu", 0_usize)).is_some()
+        })
+    });
+    stage.act(|window, cx| window.click(("menu", 0_usize), cx));
+    let label = stage.act(|window, _| {
+        let found = window.find("replaces");
+        found.label().unwrap_or_default().to_owned()
+    });
+    assert_eq!(label, F2);
+}
+
+/// A shortcut for what the key does anyway takes nothing away, but the key acts only once.
+#[gpui_kit::test]
+fn a_command_that_does_the_same_replaces_nothing(cx: &mut TestAppContext) {
+    let (mut stage, _page) = Stage::new::<ShortcutsPage>(cx);
+    let mark = "recorder.mark".into();
+    let keys = keys::parse("Mod+B").unwrap();
+    let shortcuts = stage.app.services.shortcuts.clone();
+    shortcuts
+        .bind(&mark, Some(keys), OnConflict::Refuse)
+        .unwrap();
+    stage.wait_for_keys(keys, true);
+    assert_eq!(stage.warning("command-recorder.mark"), None);
+}
+
+/// Handlers that read the keys themselves are not in the keymap; the tests above press those.
+#[gpui_kit::test]
+fn every_key_binding_is_in_the_list(cx: &mut TestAppContext) {
+    let (stage, _page) = Stage::new::<AiPage>(cx);
+    // Moving in a list, and what every text field does with these.
+    let moves = ["Ctrl+N", "Ctrl+P", "Mod+Home", "Mod+End"].map(keys::parse);
+    let missing: Vec<String> = stage.cx.update(|cx| {
+        let bindings = cx.key_bindings();
+        let bindings = bindings.borrow();
+        let ours = bindings.bindings().filter(|binding| {
+            let name = binding.action().name();
+            // The Kit and Native Shell have namespaces of their own.
+            let space = name.split("::").next();
+            space.is_some_and(|space| OURS.contains(&space))
+        });
+        ours.filter_map(|binding| {
+            let [stroke] = binding.keystrokes() else {
+                return None;
+            };
+            let keys = keys::shortcut_of(stroke.inner())?;
+            let is_known = keys.is_valid_global().is_err()
+                || moves.contains(&Some(keys))
+                || (builtin_keys::ALL.iter()).any(|key| key.shortcut() == Some(keys));
+            (!is_known).then(|| format!("{keys}: {}", binding.action().name()))
+        })
+        .collect()
+    });
+    assert_eq!(missing, Vec::<String>::new());
+}
+
+const OURS: [&str; 17] = [
+    "ai",
+    "ai_answer",
+    "ai_composer",
+    "ai_list",
+    "ai_picker",
+    "clipboard_history",
+    "emoji",
+    "extensions",
+    "macro_picker",
+    "macros",
+    "main_window",
+    "menu",
+    "palette",
+    "recorder",
+    "settings",
+    "shortcuts",
+    "soundboard",
+];

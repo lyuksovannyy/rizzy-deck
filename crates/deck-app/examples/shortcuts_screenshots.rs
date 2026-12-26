@@ -117,6 +117,9 @@ fn usual(studio: &mut Studio) -> Result<()> {
     bind("recorder.toggle", "Ctrl+F9")?;
     bind("microphone.toggle_mute", "Ctrl+Alt+M")?;
     bind("mixer.open", "Ctrl+Alt+X")?;
+    // These do something in the windows of the application, which the rows say.
+    bind("soundboard.stop_all", "F2")?;
+    voices.register("robot", "Ctrl+N".parse()?, "Robot voice")?;
     studio.headless.keys.report(wayland);
     let plain = |_: &Entity<ShortcutsPage>, _: &mut Window, _: &mut App| {};
 
@@ -189,6 +192,14 @@ fn usual(studio: &mut Studio) -> Result<()> {
             page.show_only_bound(true, cx);
             page.unfold(false, cx);
         });
+    })?;
+    studio.page("shortcuts-narrow-replaced", SMALLEST, |page, window, cx| {
+        page.update(cx, |page, cx| {
+            page.show_only_bound(true, cx);
+            page.unfold(false, cx);
+        });
+        window.press(rizzy_deck::mod_key!("f"), cx);
+        window.input("robot v", cx);
     })?;
     studio.diagnostics("diagnostics-narrow", SMALLEST)?;
     let mark = "recorder.mark";
