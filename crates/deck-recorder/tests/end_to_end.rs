@@ -7,7 +7,7 @@ use deck_core::media::{
     audio_channel, video_channel,
 };
 use deck_core::paths::Paths;
-use deck_recorder::takes::{PROGRAM, Take};
+use deck_recorder::takes::Take;
 use deck_recorder::*;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
@@ -951,7 +951,10 @@ fn a_dead_encoder_is_replaced() {
     let [tile] = &take.tiles[..] else {
         panic!("{:?}", take.tiles);
     };
-    assert_eq!((tile.id.as_str(), tile.size()), (PROGRAM, Some((320, 180))));
+    assert_eq!(
+        (tile.id.as_str(), tile.size()),
+        (deck_recorder::takes::PROGRAM, Some((320, 180)))
+    );
     assert_eq!(tile.parts[1].from, ms(two.start_offset_ms));
     assert_eq!(two.start_offset_ms + two.duration_ms, manifest.duration_ms);
     // What the dead one had not written is counted.
