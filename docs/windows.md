@@ -51,6 +51,8 @@ destination, which adds some tens of milliseconds, and only while the deck runs.
 - Into the microphone of a program, or as a microphone of its own: needs a virtual cable that nothing else uses,
   as the deck plays into the cable and the other program records from it. The deck's own microphone takes one
   cable, so this needs a second one. The route says so when there is none.
+- The microphone that a program keeps besides goes into the same cable, once, and the volume and the mute of a
+  route are not for it. To try: mute a route into a call, and talk.
 
 ## The installer
 

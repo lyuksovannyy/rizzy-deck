@@ -25,6 +25,10 @@
 //!   which links to remove. A bus carries the [`OwnerTag`](crate::OwnerTag) of the deck, like its
 //!   other devices, and its links end with it.
 //!
+//! A bus is an output like any other, so the session manager might make it the default when the last
+//! real one is unplugged, and a call would hear everything that plays. While there are routes there
+//! is a silent output as well, which it prefers ([`DeckDevice::Silence`](crate::DeckDevice)).
+//!
 //! An application that is to hear the source *instead of* its microphone is moved to a virtual
 //! microphone that hears the bus, because the session manager would restore links that are cut by
 //! hand. One that is to hear it *besides* its microphone is linked to the bus as well.
@@ -179,7 +183,7 @@ impl AppRef {
     fn names(&self) -> Vec<String> {
         let starter = plain(&self.starter);
         let is_other = is_host(&starter) || STARTERS.contains(&starter.as_str());
-        let starter = Some(starter).filter(|_| !is_other);
+        let starter = (!is_other).then_some(starter);
         let names = [Some(plain(&self.name)), self.program(), starter];
         let names = names.into_iter().flatten();
         names.filter(|name| !name.is_empty()).collect()
