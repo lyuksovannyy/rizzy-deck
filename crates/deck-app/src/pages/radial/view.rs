@@ -1857,7 +1857,11 @@ impl RadialPage {
     fn undo_bar(&self, cx: &mut Context<Self>) -> Option<UndoBar> {
         let removed = &self.removed.as_ref()?.what;
         let undo = cx.listener(|this, _, _, cx| this.undo(cx));
-        Some(UndoBar::new(&removed.item.label, "the item", undo))
+        let bar = UndoBar::new(&removed.item.label, "the item", undo);
+        Some(bar.on_close(cx.listener(|this, _, _, cx| {
+            this.removed = None;
+            cx.notify();
+        })))
     }
 
     fn try_it(&self, cx: &App) {

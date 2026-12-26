@@ -9,7 +9,8 @@ use crate::services::{
 };
 use crate::theme::{ActiveTokens as _, radius, text, u};
 use crate::ui::{
-    ICON_GAP, Keycaps, Named as _, ROW_INSET, SectionHeader, ShortcutField, confirm, icon,
+    ICON_GAP, Keycaps, Named as _, ROW_INSET, SettingRow, ShortcutField, confirm, icon,
+    setting_group,
 };
 use deck_core::command::CommandId;
 use deck_core::settings::Section as _;
@@ -247,95 +248,31 @@ impl Options {
             } else {
                 about
             };
-            row(id, title.clone(), about, error, wide, control.clone(), cx)
+            SettingRow::new(format!("row-{id}"), title.clone(), about)
+                .error(error)
+                .wide(wide)
+                .render(control.clone(), cx)
         })
         .collect()
     }
-}
-
-/// A row with a title and what it is about on the left, and a control on the right.
-fn row(
-    id: &str,
-    title: SharedString,
-    about: SharedString,
-    error: Option<SharedString>,
-    wide: bool,
-    control: impl IntoElement,
-    cx: &App,
-) -> AnyElement {
-    let tokens = cx.tokens();
-    div()
-        .id(SharedString::from(format!("row-{id}")))
-        .test_support()
-        .flex()
-        .flex_wrap()
-        .items_center()
-        .justify_end()
-        .gap_x(u(24.0))
-        .gap_y(u(8.0))
-        .px(u(ROW_INSET))
-        .py(u(if about.is_empty() { 8.0 } else { 12.0 }))
-        .child(
-            div()
-                .flex_1()
-                .min_w(u(200.0))
-                .line_height(u(20.0))
-                .child(title)
-                .when(!about.is_empty(), |this| {
-                    this.child(div().text_color(tokens.text_secondary).child(about))
-                })
-                .when_some(error, |this, error| {
-                    this.child(div().text_color(tokens.danger).child(error))
-                }),
-        )
-        .child(
-            div()
-                .max_w_full()
-                .when(wide, |this| this.w_full())
-                .child(control),
-        )
-        .into_any_element()
-}
-
-/// A group of rows under a title, with lines between them.
-fn group(title: &'static str, rows: Vec<AnyElement>, cx: &App) -> impl IntoElement + use<> {
-    let separator = cx.tokens().separator;
-    let rows = rows.into_iter().enumerate().map(move |(index, row)| {
-        div()
-            .when(index > 0, |this| {
-                this.child(div().h(px(1.0)).mx(u(ROW_INSET)).bg(separator))
-            })
-            .child(row)
-    });
-    div()
-        .flex_none()
-        .pb(u(16.0))
-        .child(SectionHeader::new(title))
-        .children(rows)
 }
 
 impl Render for Options {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let services = Services::global(cx).clone();
         let shortcuts = vec![
-            row(
-                "toggle",
-                "Open the picker".into(),
-                "Works in every app. Press it again to close the picker.".into(),
-                None,
-                false,
-                self.toggle.clone(),
-                cx,
-            ),
-            row(
-                "style_text",
-                "Style the selected or copied text".into(),
-                "Opens the picker with that text in other letters.".into(),
-                None,
-                false,
-                self.style_text.clone(),
-                cx,
-            ),
+            SettingRow::new(
+                "row-toggle",
+                "Open the picker",
+                "Works in every app. Press it again to close the picker.",
+            )
+            .render(self.toggle.clone(), cx),
+            SettingRow::new(
+                "row-style_text",
+                "Style the selected or copied text",
+                "Opens the picker with that text in other letters.",
+            )
+            .render(self.style_text.clone(), cx),
         ];
         let keys = [
             ("Enter", "Deliver the selected entry and close the picker"),
@@ -352,17 +289,12 @@ impl Render for Options {
         ];
         let keys = keys.map(|(keys, does)| {
             let caps = Keycaps::parse(keys);
-            row(keys, does.into(), "".into(), None, false, caps, cx)
+            SettingRow::new(format!("row-{keys}"), does, "").render(caps, cx)
         });
         let forget = services.emoji.clone();
         let reset = services.emoji.clone();
         let memory = vec![
-            row(
-                "clear",
-                "Recently and frequently used".into(),
-                "Also what the search has learned from it.".into(),
-                None,
-                false,
+            SettingRow::new("row-clear", "Recently and frequently used", "Also what the search has learned from it.").render(
                 Button::new("emoji-clear")
                     .outline()
                     .small()
@@ -381,12 +313,7 @@ impl Render for Options {
                     }),
                 cx,
             ),
-            row(
-                "forms",
-                "Skin tones and variants of single emojis".into(),
-                "The ones that you chose with Alt+Enter or by holding the mouse button.".into(),
-                None,
-                false,
+            SettingRow::new("row-forms", "Skin tones and variants of single emojis", "The ones that you chose with Alt+Enter or by holding the mouse button.").render(
                 Button::new("emoji-reset-forms")
                     .outline()
                     .small()
@@ -412,11 +339,15 @@ impl Render for Options {
                     .px(u(8.0))
                     .pt(u(4.0))
                     .children(self.render_problem(cx))
-                    .child(group("Shortcuts", shortcuts, cx))
-                    .child(group("Picker", picker, cx))
-                    .child(group("Keys in the picker", keys.into(), cx))
-                    .child(group("Character categories to show", categories, cx))
-                    .child(group("Memory", memory, cx)),
+                    .child(setting_group("Shortcuts", shortcuts, cx))
+                    .child(setting_group("Picker", picker, cx))
+                    .child(setting_group("Keys in the picker", keys.into(), cx))
+                    .child(setting_group(
+                        "Character categories to show",
+                        categories,
+                        cx,
+                    ))
+                    .child(setting_group("Memory", memory, cx)),
             )
             .vertical_scrollbar(&self.scroll)
     }

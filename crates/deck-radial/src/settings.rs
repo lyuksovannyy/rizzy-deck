@@ -202,7 +202,7 @@ impl Section for RadialSettings {
             new(
                 "size",
                 "Size of radial menus",
-                SettingKind::number_in(0.6, 2.0, 0.05, "x"),
+                SettingKind::number_in(0.6, 2.0, 0.05, ""),
                 "Each menu can also have a size of its own.",
             )
             .with_keywords(["scale", "radius", "larger"]),

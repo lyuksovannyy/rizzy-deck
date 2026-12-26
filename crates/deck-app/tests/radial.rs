@@ -1323,6 +1323,13 @@ fn everything_on_the_ring_works_with_the_keyboard(cx: &mut TestAppContext) {
     hand.press("escape");
     assert_eq!(hand.selected(), (None, None));
     assert_eq!(hand.see(|editor| editor.panel()), Panel::Closed);
+
+    // The offer can be closed, and the item stays away.
+    hand.click_nth("slot", 0);
+    hand.press("delete");
+    hand.click("close-undo");
+    assert!(!hand.act(|window, _| window.try_find("undo-removal").is_some()));
+    assert_eq!(hand.labels()[0], None);
 }
 
 #[gpui_kit::test]

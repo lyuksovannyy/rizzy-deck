@@ -10,7 +10,9 @@ use crate::pages;
 use crate::services::{Delivery, deliver};
 use crate::services::{EmojiSettings, Services, StyleRows};
 use crate::theme::{ActiveTokens as _, radius, text, to_px, u};
-use crate::ui::{EmptyState, ICON_GAP, Keycaps, ListRow, ROW_INSET, SectionHeader, icon};
+use crate::ui::{
+    EmptyState, ICON_GAP, Keycaps, ListRow, ROW_INSET, SEARCH_HEIGHT, SectionHeader, icon,
+};
 use deck_core::settings::Section as _;
 use deck_emoji::{Catalog, Found, Kind, Usage, search, style};
 use gpui_kit::base::{
@@ -76,7 +78,6 @@ const RAIL_CONTEXT: &str = "EmojiRail";
 /// The skin tones, while they are open.
 const FORMS_CONTEXT: &str = "EmojiForms";
 
-const SEARCH_HEIGHT: f32 = 56.0;
 const FOOTER_HEIGHT: f32 = 40.0;
 /// The side of a cell, and the size of the emoji in it.
 const CELL: f32 = 44.0;
@@ -1502,7 +1503,10 @@ impl EmojiPicker {
                             .aria_label("Search emojis and symbols")
                             .appearance(false)
                             .px_0()
-                            .text_size(u(text::TITLE)),
+                            .text_size(u(match self.place {
+                                Place::Popup => text::TITLE,
+                                Place::Page => text::BODY,
+                            })),
                     ),
             )
     }

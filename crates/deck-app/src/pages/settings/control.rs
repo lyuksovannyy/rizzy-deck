@@ -833,8 +833,10 @@ impl SettingControl {
                     )
                     .child(
                         div()
-                            .w(u(56.0))
+                            // The slider gives way to a long one, such as "192 kbit/s".
+                            .min_w(u(56.0))
                             .flex_none()
+                            .whitespace_nowrap()
                             .text_right()
                             .text_color(tokens.text_secondary)
                             .child(self.number_label(shown)),
@@ -1031,9 +1033,7 @@ impl SettingControl {
     /// The number next to a slider. A share of one reads better in percent.
     fn number_label(&self, value: f64) -> String {
         match &self.setting.kind {
-            SettingKind::Number { min, max, unit, .. }
-                if unit.is_empty() && *min >= 0.0 && *max <= 2.0 =>
-            {
+            SettingKind::Number { min, max, unit, .. } if crate::ui::is_share(*min, *max, unit) => {
                 percent(value)
             }
             SettingKind::Number { unit, .. } => {

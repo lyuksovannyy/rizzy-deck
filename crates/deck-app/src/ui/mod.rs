@@ -13,6 +13,7 @@ mod scaffold;
 mod search_field;
 mod section_header;
 mod segmented;
+mod setting_row;
 mod shortcut_field;
 mod swatches;
 mod switch;
@@ -29,6 +30,7 @@ pub use scaffold::PageScaffold;
 pub use search_field::SearchField;
 pub use section_header::SectionHeader;
 pub use segmented::{Segmented, step};
+pub use setting_row::{SettingRow, setting_group};
 pub use shortcut_field::{ShortcutField, ShortcutFieldEvent};
 pub use swatches::{Swatches, color_button};
 pub use switch::Switch;
@@ -47,6 +49,10 @@ use gpui_kit::{Hsla, ParentElement as _, SharedString, Styled as _, div};
 pub const ROW_INSET: f32 = 12.0;
 /// The space between an icon and its text, in design pixels.
 pub const ICON_GAP: f32 = 12.0;
+
+/// The height of the row with the search field above a list, in design pixels. The palette and every
+/// popup like it have the same, so that the text is at one place in all of them.
+pub const SEARCH_HEIGHT: f32 = 56.0;
 
 /// The opacity of a control that cannot be used right now.
 pub const DISABLED: f32 = 0.5;
@@ -98,6 +104,11 @@ pub fn number(value: f64) -> String {
 pub fn percent(share: f64) -> String {
     // Without it, a value just below zero is "-0".
     format!("{:.0} %", (share * 100.0).round() + 0.0)
+}
+
+/// Whether a number between these, without a unit, is a share of one: it reads better in percent.
+pub fn is_share(min: f64, max: f64, unit: &str) -> bool {
+    unit.is_empty() && min >= 0.0 && max <= 2.0
 }
 
 #[cfg(test)]

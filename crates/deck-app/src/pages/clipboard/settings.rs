@@ -5,7 +5,7 @@ use crate::bridge;
 use crate::pages::settings::SettingControl;
 use crate::services::{ClipboardSettings, OPEN_HISTORY, Services};
 use crate::theme::{ActiveTokens as _, u};
-use crate::ui::{DISABLED, Named as _, ROW_INSET, SectionHeader, ShortcutField};
+use crate::ui::{Named as _, SettingRow, ShortcutField, setting_group};
 use deck_clipboard::SourceApp;
 use deck_clipboard::ignore::{is_ignored, is_password_manager};
 use deck_core::settings::{Section, SettingDescriptor};
@@ -13,7 +13,6 @@ use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::Button;
 use gpui_kit::component::scroll::ScrollableElement as _;
-use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 /// The settings below each title, by their keys.
@@ -200,15 +199,12 @@ impl ClipboardSettingsView {
             description
         };
         let is_disabled = lacks_primary || state.unavailable(cx).is_some();
-        let row = Row {
-            id: format!("clipboard-setting-{key}").into(),
-            title: setting.title.clone().into(),
-            description: description.into(),
-            error: state.error(),
-            is_wide: state.is_wide(),
-            is_tall: is_apps && self.edits_apps,
-            is_disabled,
-        };
+        let id = format!("clipboard-setting-{key}");
+        let row = SettingRow::new(id, setting.title.clone(), description)
+            .error(state.error())
+            .wide(state.is_wide())
+            .tall(is_apps && self.edits_apps)
+            .disabled(is_disabled);
         let control = control.clone();
         Some(match is_apps {
             true => {
@@ -242,95 +238,16 @@ fn summary_of(ignored: &[String]) -> String {
     }
 }
 
-/// A title with its explanation, and something to change it with.
-struct Row {
-    id: SharedString,
-    title: SharedString,
-    description: SharedString,
-    error: Option<SharedString>,
-    is_wide: bool,
-    /// The control is a list, and the title belongs at its top.
-    is_tall: bool,
-    is_disabled: bool,
-}
-
-impl Row {
-    fn new(id: &str, title: &str, description: impl Into<SharedString>) -> Self {
-        Self {
-            id: id.to_owned().into(),
-            title: title.to_owned().into(),
-            description: description.into(),
-            error: None,
-            is_wide: false,
-            is_tall: false,
-            is_disabled: false,
-        }
-    }
-
-    fn render(self, control: impl IntoElement, cx: &App) -> AnyElement {
-        let tokens = cx.tokens();
-        div()
-            .id(self.id)
-            .test_support()
-            .flex()
-            // The control goes below the text where there is no room for it beside it.
-            .flex_wrap()
-            .map(|this| match self.is_tall {
-                true => this.items_start(),
-                false => this.items_center(),
-            })
-            .justify_end()
-            .gap_x(u(24.0))
-            .gap_y(u(8.0))
-            .px(u(ROW_INSET))
-            .py(u(10.0))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w(u(200.0))
-                    .line_height(u(20.0))
-                    .child(
-                        div()
-                            .when(self.is_disabled, |this| this.opacity(DISABLED))
-                            .child(self.title),
-                    )
-                    .child(
-                        div()
-                            .text_color(tokens.text_secondary)
-                            .child(self.description),
-                    )
-                    .when_some(self.error, |this, error| {
-                        this.child(
-                            div()
-                                .id("error")
-                                .role(Role::Alert)
-                                .aria_label(error.clone())
-                                .test_support()
-                                .text_color(tokens.danger)
-                                .child(error),
-                        )
-                    }),
-            )
-            .child(
-                div()
-                    .max_w_full()
-                    .when(self.is_wide, |this| this.w_full())
-                    .child(control),
-            )
-            .into_any_element()
-    }
-}
-
 impl Render for ClipboardSettingsView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut groups: Vec<(&str, Vec<AnyElement>)> = GROUPS
+        let mut groups: Vec<(&'static str, Vec<AnyElement>)> = GROUPS
             .iter()
             .map(|(title, keys)| {
                 let rows = keys.iter().filter_map(|key| self.render_setting(key, cx));
                 (*title, rows.collect())
             })
             .collect();
-        let shortcut = Row::new(
+        let shortcut = SettingRow::new(
             "clipboard-shortcut",
             "Open the history from anywhere",
             "These keys open it above the other windows, and close it again.",
@@ -341,7 +258,7 @@ impl Render for ClipboardSettingsView {
 
         let engine = Services::global(cx).clipboard.engine().ok();
         let size = engine.map_or(0, |engine| engine.status().size);
-        let clear = Row::new(
+        let clear = SettingRow::new(
             "clipboard-clear",
             "Clear the history",
             format!(
@@ -382,13 +299,11 @@ impl Render for ClipboardSettingsView {
                     .size_full()
                     .px(u(8.0))
                     .py(u(8.0))
-                    .children(groups.into_iter().map(|(title, rows)| {
-                        div()
-                            .max_w(u(760.0))
-                            .pb(u(12.0))
-                            .child(SectionHeader::new(title))
-                            .children(rows)
-                    })),
+                    .children(
+                        groups
+                            .into_iter()
+                            .map(|(title, rows)| setting_group(title, rows, cx)),
+                    ),
             )
             .vertical_scrollbar(&self.scroll)
     }

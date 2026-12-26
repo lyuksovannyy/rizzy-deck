@@ -11,8 +11,8 @@ use crate::services::{
 use crate::shell::page_width;
 use crate::theme::{self, ActiveTokens as _, radius, text, u};
 use crate::ui::{
-    EmptyState, ICON_GAP, Keycaps, ListRow, Named as _, ROW_INSET, Removed, SectionHeader,
-    Unavailable, edge_fades, icon, step,
+    EmptyState, ICON_GAP, Keycaps, ListRow, Named as _, ROW_INSET, Removed, SEARCH_HEIGHT,
+    SectionHeader, Unavailable, edge_fades, icon, step,
 };
 use crate::{bridge, keys, mod_key};
 use deck_clipboard::{
@@ -90,7 +90,6 @@ const EDITOR_CONTEXT: &str = "ClipboardEditor";
 /// Around everything.
 const CONTEXT: &str = "ClipboardHistory";
 
-const SEARCH_HEIGHT: f32 = 52.0;
 const TABS_HEIGHT: f32 = 32.0;
 const FOOTER_HEIGHT: f32 = 40.0;
 const LIST_WIDTH: f32 = 380.0;

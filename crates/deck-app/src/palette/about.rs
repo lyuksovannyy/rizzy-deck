@@ -23,6 +23,10 @@ pub(crate) fn section_title(section: &str) -> String {
         "ai" => Some(ServiceId::Ai),
         _ => None,
     };
+    if section == "emoji" {
+        // Like its page.
+        return "Emojis".to_owned();
+    }
     if let Some(service) = service {
         return service.title().to_owned();
     }
@@ -50,11 +54,14 @@ fn describe(kind: &SettingKind, value: Option<&Value>) -> String {
             .find(|(option, _)| option == value)
             .map(|(_, label)| label.clone())
             .unwrap_or_default(),
-        (SettingKind::Number { unit, .. }, value) => {
+        (SettingKind::Number { min, max, unit, .. }, value) => {
             let number = value
                 .as_float()
                 .or_else(|| value.as_integer().map(|n| n as f64))
                 .unwrap_or_default();
+            if crate::ui::is_share(*min, *max, unit) {
+                return crate::ui::percent(number);
+            }
             format!("{} {unit}", crate::ui::number(number))
                 .trim_end()
                 .to_owned()
@@ -155,6 +162,9 @@ mod tests {
     fn titles_and_values_read_well() {
         assert_eq!(section_title("text_to_speech"), "Text to speech");
         assert_eq!(section_title("ai"), "AI");
+        assert_eq!(section_title("emoji"), "Emojis");
+        let share = SettingKind::number_in(0.6, 2.0, 0.05, "");
+        assert_eq!(describe(&share, Some(&1.0.into())), "100 %");
         assert_eq!(section_title("sunbird"), "Discord sources");
         let entries = Value::Array(vec![deck_core::toml::Table::new().into()]);
         assert_eq!(describe(&SettingKind::Entries, Some(&entries)), "1 entry");

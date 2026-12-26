@@ -3,7 +3,9 @@
 use super::model::*;
 use super::{SharedModel, model};
 use crate::theme::{ActiveTokens as _, radius, text, u};
-use crate::ui::{EmptyState, ICON_GAP, Keycaps, ListRow, ROW_INSET, SectionHeader, icon};
+use crate::ui::{
+    EmptyState, ICON_GAP, Keycaps, ListRow, ROW_INSET, SEARCH_HEIGHT, SectionHeader, icon,
+};
 use crate::{bridge, keys, mod_key};
 use deck_core::flume;
 use gpui_kit::base::{
@@ -50,7 +52,6 @@ const ACTIONS_CONTEXT: &str = "PaletteActions";
 /// Around everything, sub-views included.
 const CONTEXT: &str = "Palette";
 
-const SEARCH_HEIGHT: f32 = 56.0;
 const FOOTER_HEIGHT: f32 = 40.0;
 const CALCULATION_HEIGHT: f32 = 96.0;
 /// The widest a text at the end of a row gets, in design pixels: the title matters more.
