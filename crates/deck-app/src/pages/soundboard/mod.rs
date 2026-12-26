@@ -103,6 +103,8 @@ pub struct SoundboardPage {
     items: Vec<Item>,
     query: String,
     search: Entity<InputState>,
+    /// Its placeholder is the short one of a narrow page.
+    search_is_short: bool,
     selected: Option<SoundId>,
     /// A sound to select as soon as it is in the library.
     select_soon: Option<SoundId>,
@@ -267,6 +269,7 @@ impl Page for SoundboardPage {
             items: Vec::new(),
             query: String::new(),
             search,
+            search_is_short: false,
             selected: None,
             select_soon: None,
             rename_soon: None,
@@ -875,6 +878,15 @@ impl Render for SoundboardPage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let width = page_width(window);
         let narrow = width < NARROW_BELOW;
+        if self.search_is_short != narrow {
+            self.search_is_short = narrow;
+            let text = if narrow {
+                "Search\u{2026}"
+            } else {
+                "Search sounds\u{2026}"
+            };
+            (self.search).update(cx, |search, cx| search.set_placeholder(text, window, cx));
+        }
         let text_color = cx.tokens().text;
         let root = div()
             .key_context("Soundboard")

@@ -171,6 +171,16 @@ impl StripState {
         matches!(&self.config.source, SourceConfig::Push { key } if key.starts_with("soundboard."))
     }
 
+    /// Whether all there is to say about its source is what its name says already, as with
+    /// "Soundboard (Stream)".
+    fn is_named_after_source(&self) -> bool {
+        self.is_soundboard()
+            && self.config.name.starts_with(self.source.as_str())
+            && !self.is_muted_everywhere()
+            && !self.silenced[0]
+            && !matches!(self.stream, StreamState::Waiting(_))
+    }
+
     /// Whether the user chooses the device.
     fn has_device(&self) -> bool {
         self.route.is_none() && !matches!(self.config.source, SourceConfig::Push { .. })
@@ -1011,8 +1021,15 @@ impl Strip {
                                     .justify_center()
                                     .child(icon(&channel_icon, 16.0, self.color(cx))),
                             )
-                            .child(self.title(cx).truncate().flex_none().max_w(relative(0.6)))
-                            .child(self.source_line(cx).flex_1()),
+                            .map(|this| match self.state.is_named_after_source() {
+                                // The name needs the room: its end tells one from the other.
+                                true => this.child(self.title(cx).truncate().flex_1()),
+                                false => this
+                                    .child(
+                                        self.title(cx).truncate().flex_none().max_w(relative(0.6)),
+                                    )
+                                    .child(self.source_line(cx).flex_1()),
+                            }),
                     )
                     .child(self.link_button(cx))
                     .child(self.microphone_button(cx))
@@ -1276,6 +1293,38 @@ mod tests {
         assert_eq!(icon("wasapi-process:game.exe"), "app-window");
         assert_eq!(icon("wasapi:{0.0.1.00000000}.{a}"), "mic");
         assert_eq!(input_icon(&SourceConfig::default_input(), false), "mic");
+    }
+
+    #[test]
+    fn the_source_is_left_out_where_the_name_says_it() {
+        let state = |name: &str, key: &str| {
+            let config = ChannelConfig::new(name, SourceConfig::push(key));
+            StripState {
+                source: source_name(&config, None, None),
+                config,
+                index: 0,
+                count: 1,
+                route: None,
+                effects: 0,
+                stream: StreamState::Idle,
+                silenced: [false; MixId::COUNT],
+                solo_scope: SoloScope::Monitor,
+            }
+        };
+        let own = state("Soundboard (Stream)", "soundboard.stream");
+        assert!(own.is_named_after_source());
+        assert!(!state("Horns", "soundboard.stream").is_named_after_source());
+        assert!(!state("Discord call", "discord.call").is_named_after_source());
+        // What is wrong with it has to be said.
+        let mut other = own.clone();
+        other.config.muted = true;
+        assert!(!other.is_named_after_source());
+        let mut other = own.clone();
+        other.silenced[0] = true;
+        assert!(!other.is_named_after_source());
+        let mut other = own;
+        other.stream = StreamState::Waiting("gone".into());
+        assert!(!other.is_named_after_source());
     }
 
     #[test]
