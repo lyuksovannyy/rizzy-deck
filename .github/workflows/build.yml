@@ -26,8 +26,6 @@ on:
         default: true
   push:
     tags: ["v*"]
-    # Temporary, to try this before it is on main.
-    branches: [ci/build-binaries]
 
 concurrency:
   group: build-${{ github.ref }}
