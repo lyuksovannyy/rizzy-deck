@@ -90,7 +90,7 @@ use deck_palette::cache::Catalog;
 use deck_palette::open::{CommandLine, OpenError, Opener};
 use deck_palette::{PaletteDeps, Start};
 use deck_recorder::RecorderSettings;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -362,6 +362,8 @@ struct Keys {
     settings_opened: usize,
     /// How shortcuts get more modifiers, if not by themselves.
     more_modifiers: Option<MoreModifiers>,
+    /// The names by which the desktop knows some shortcuts.
+    names: BTreeMap<String, String>,
 }
 
 type StatusChange = Box<dyn Fn(&mut HotkeyStatus) + Send>;
@@ -419,6 +421,12 @@ impl FakeKeys {
     /// Lets more modifiers work in this way. Say it before anything is registered.
     pub fn set_more_modifiers(&self, how: MoreModifiers) {
         lock(&self.keys).more_modifiers = Some(how);
+    }
+
+    /// Lets the desktop know a shortcut by another name.
+    pub fn rename(&self, id: &str, name: &str) {
+        let names = &mut lock(&self.keys).names;
+        names.insert(id.to_owned(), name.to_owned());
     }
 
     /// How often the desktop's settings were opened.
@@ -528,6 +536,10 @@ impl GlobalKeys for FakeKeys {
             change(&mut status);
         }
         status
+    }
+
+    fn desktop_id(&self, id: &str) -> Option<String> {
+        lock(&self.keys).names.get(id).cloned()
     }
 
     fn more_modifiers(&self) -> MoreModifiers {

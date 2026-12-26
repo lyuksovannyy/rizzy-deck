@@ -12,7 +12,9 @@ use rizzy_deck::pages;
 use rizzy_deck::pages::diagnostics::{DiagnosticsPage, open_diagnostics};
 use rizzy_deck::pages::shortcuts::{ShortcutsPage, WelcomeSettings, greet};
 use rizzy_deck::services::headless::{Headless, settle};
-use rizzy_deck::services::{Backends, Diagnostic, Request, ServiceError, ServiceId, ShortcutOwner};
+use rizzy_deck::services::{
+    Backends, BindingId, Diagnostic, Request, ServiceError, ServiceId, ShortcutOwner,
+};
 use rizzy_deck::shell::MainWindow;
 use std::path::Path;
 use std::sync::Arc;
@@ -1028,4 +1030,22 @@ fn a_command_can_work_with_more_modifiers(cx: &mut TestAppContext) {
     let refuse = rizzy_deck::services::OnConflict::Refuse;
     shortcuts.bind(&id, None, refuse).unwrap();
     assert!(!shortcuts.has_more_modifiers(&id));
+}
+
+#[gpui_kit::test]
+fn the_line_for_hyprland_has_the_name_that_the_desktop_knows(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let (app, _owner, _page, _window) = open(cx, folder.path());
+    let id = BindingId::Owned {
+        owner: "soundboard".into(),
+        id: "sound.1".into(),
+    };
+    let line = || {
+        let line = app.services.shortcuts.hyprland_bind(&id, keys("F13"));
+        line.unwrap()
+    };
+    assert!(line().contains(":soundboard:sound.1\")"), "{}", line());
+    // Registered before the soundboard had its name.
+    app.keys.rename("soundboard:sound.1", "soundpad:sound.1");
+    assert!(line().contains(":soundpad:sound.1\")"), "{}", line());
 }

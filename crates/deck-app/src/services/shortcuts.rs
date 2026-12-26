@@ -68,6 +68,10 @@ pub trait GlobalKeys: Send + Sync {
     fn uses_of(&self, _shortcut: Shortcut) -> Vec<deck_hotkeys::KeyUse> {
         Vec::new()
     }
+    /// [`HotkeyManager::desktop_id`]
+    fn desktop_id(&self, _id: &str) -> Option<String> {
+        None
+    }
     /// [`deck_hotkeys::more_modifiers`]
     fn more_modifiers(&self) -> MoreModifiers {
         deck_hotkeys::more_modifiers()
@@ -77,6 +81,10 @@ pub trait GlobalKeys: Send + Sync {
 impl GlobalKeys for HotkeyManager {
     fn uses_of(&self, shortcut: Shortcut) -> Vec<deck_hotkeys::KeyUse> {
         self.uses_of(shortcut)
+    }
+
+    fn desktop_id(&self, id: &str) -> Option<String> {
+        self.desktop_id(id)
     }
 
     fn more_modifiers(&self) -> MoreModifiers {
@@ -906,6 +914,10 @@ impl Shortcuts {
         // Counted as X11 does.
         keys.push(format!("code:{}", shortcut.key()?.to_evdev() + 8));
         let (keys, app) = (keys.join(" + "), super::system::DESKTOP_ID);
+        // A shortcut from before a change of names still has the former one there.
+        let id = id.to_string();
+        let known = self.0.slot.get().ok().and_then(|it| it.desktop_id(&id));
+        let id = known.unwrap_or(id);
         Some(format!(
             "hl.bind(\"{keys}\", hl.dsp.global(\"{app}:{id}\"), {{ ignore_mods = true }})"
         ))
