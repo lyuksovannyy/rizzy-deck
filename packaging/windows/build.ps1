@@ -32,8 +32,8 @@ function Invoke-Cargo {
 }
 Push-Location $root
 try {
-    Invoke-Cargo build --release -p rizzy-deck
-    Invoke-Cargo build --release -p deck-vcam --features camera-source --example rizzy_deck_camera_source
+    Invoke-Cargo build --release --locked -p rizzy-deck
+    Invoke-Cargo build --release --locked -p deck-vcam --features camera-source --example rizzy_deck_camera_source
 } finally {
     Pop-Location
 }
