@@ -996,6 +996,54 @@ fn looking_at_the_sound_leaves_the_players_alone(cx: &mut TestAppContext) {
     assert!(sound.paused().is_empty(), "{:?}", sound.paused());
 }
 
+/// The output with the copy goes a while after the tab was left, and nobody notices.
+#[gpui_kit::test]
+fn the_copy_goes_after_the_sound_was_looked_at(cx: &mut TestAppContext) {
+    let sound = FakeSound::with_links();
+    let players = ["Spotify", "Brave"].map(|name| sound.play(name));
+    let system = sound.clone();
+    let test = open_with(
+        cx,
+        |_| {},
+        |backends| Backends {
+            routing: Some(Arc::new(move || Ok(Arc::new(system.clone())))),
+            copy_linger: Duration::from_millis(100),
+            ..backends
+        },
+    );
+    let mut setup = test.recorder().setup();
+    setup.audio = vec![AudioTrackSpec::new("mixer:desktop", "Desktop Audio")];
+    test.recorder().set_setup(setup);
+    let routing = test.app.services.routing.clone();
+    settle(cx, "the start", |_| {
+        test.app.services.audio.mixer().is_ok() && routing.devices().len() == 8
+    });
+    let outputs = |player| -> Vec<String> {
+        let graph = sound.graph();
+        let devices = graph.devices_of(player).into_iter();
+        devices.map(|id| graph.nodes[&id].name.clone()).collect()
+    };
+    let known = sound.changes().len();
+    for visit in 1..=2 {
+        test.tab(cx, Tab::Audio);
+        settle(cx, "the copies", |_| {
+            players.map(outputs) == [["test.speakers", "rizzy_deck.desktop"]; 2]
+        });
+        test.tab(cx, Tab::Sources);
+        settle(cx, "the removal", |_| {
+            let changes = sound.changes();
+            let removals = changes.iter().filter(|c| *c == "remove rizzy_deck.desktop");
+            removals.count() == visit
+        });
+        assert!(sound.paused().is_empty(), "{:?}", sound.paused());
+        assert_eq!(players.map(outputs), [["test.speakers"]; 2]);
+    }
+    let mut changes = sound.changes().split_off(known);
+    changes.retain(|change| !change.contains("link "));
+    let visit = ["create rizzy_deck.desktop", "remove rizzy_deck.desktop"];
+    assert_eq!(changes, [visit, visit].concat(), "nothing else happens");
+}
+
 #[gpui_kit::test]
 fn scenes_that_cannot_be_read_are_not_just_gone(cx: &mut TestAppContext) {
     let write = |folder: &TempDir| {
