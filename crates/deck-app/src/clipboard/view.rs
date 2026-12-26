@@ -2164,7 +2164,13 @@ impl HistoryView {
 }
 
 /// A button of the footer: what it does, and the keys that do the same.
-fn key_button(id: &'static str, label: &str, keycap: &str, color: Hsla, cx: &App) -> Stateful<Div> {
+fn key_button(
+    id: &'static str,
+    label: &str,
+    keycap: &str,
+    color: Hsla,
+    cx: &App,
+) -> impl StatefulInteractiveElement + ParentElement + IntoElement + use<> {
     let tokens = cx.tokens();
     let (hovered, pressed) = (tokens.hovered, tokens.pressed);
     let label = SharedString::from(label.to_owned());

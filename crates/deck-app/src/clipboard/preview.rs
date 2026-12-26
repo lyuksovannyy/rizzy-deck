@@ -341,19 +341,21 @@ impl HistoryView {
                 .when(!fit.is_tall, |this| this.rounded(px(radius::SMALL)))
         };
         let frame = match (full, small) {
-            (Some(slices), _) => frame.test_support().children(
-                slices
-                    .iter()
-                    .map(|(slice, share)| part(ImageSource::Render(slice.clone()), *share)),
-            ),
+            (Some(slices), _) => {
+                let slices = slices.iter();
+                let slices =
+                    slices.map(|(slice, share)| part(ImageSource::Render(slice.clone()), *share));
+                frame.test_support().children(slices).into_any_element()
+            }
             (None, Some(Some(small))) => frame
                 .test_support()
-                .child(part(ImageSource::Image(small), 1.0)),
+                .child(part(ImageSource::Image(small), 1.0))
+                .into_any_element(),
             // It is being read.
-            (None, _) => frame,
+            (None, _) => frame.into_any_element(),
         };
         if fit.is_tall {
-            return scrolling(preview, vec![frame.into_any_element()], cx);
+            return scrolling(preview, vec![frame], cx);
         }
         centered().child(frame).into_any_element()
     }

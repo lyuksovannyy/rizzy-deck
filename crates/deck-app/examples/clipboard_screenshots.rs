@@ -62,7 +62,9 @@ fn main() -> Result<()> {
     cx.allow_parking();
     let (services, requests) = (headless.services.clone(), headless.requests.clone());
     cx.update(|cx| app::install(services, requests, cx));
-    let only = args.map(|name| name.to_string_lossy().into_owned()).collect();
+    let only = args
+        .map(|name| name.to_string_lossy().into_owned())
+        .collect();
     let mut studio = Studio {
         cx,
         headless,
@@ -227,7 +229,15 @@ fn main() -> Result<()> {
 
 /// Something with a word far down that the search finds.
 fn build_log() -> String {
-    let crates = ["serde", "image", "flume", "wayland-client", "sha2", "x11rb", "toml"];
+    let crates = [
+        "serde",
+        "image",
+        "flume",
+        "wayland-client",
+        "sha2",
+        "x11rb",
+        "toml",
+    ];
     let mut log = String::new();
     for round in 0..12 {
         for name in crates {
@@ -255,7 +265,11 @@ fn tall_picture() -> Result<Vec<u8>> {
         // Paragraphs of grey lines, each of a length of its own.
         let (line, within) = (y / 22, y % 22);
         let is_heading = line % 14 == 0;
-        let length = if is_heading { 260 } else { 360 + (line * 97) % 170 };
+        let length = if is_heading {
+            260
+        } else {
+            360 + (line * 97) % 170
+        };
         let is_text = within < if is_heading { 14 } else { 9 } && line % 14 != 1 && line % 14 != 13;
         if is_text && (36..36 + length).contains(&x) && (x / 7 + line * 3) % 9 != 0 {
             let shade = if is_heading { 40 } else { 120 };

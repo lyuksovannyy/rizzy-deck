@@ -86,11 +86,11 @@ fn typed(cx: &mut TestAppContext, window: AnyWindowHandle, text: &str) {
 }
 
 /// Presses the keys of these letters, which go to no field.
-fn typed_keys(cx: &mut TestAppContext, window: AnyWindowHandle, letters: &str) {
-    for letter in letters.chars() {
+fn typed_keys(cx: &mut TestAppContext, window: AnyWindowHandle, letters: &[&'static str]) {
+    for letter in letters {
         act(cx, window, |window, cx| {
-            let mut keystroke = Keystroke::parse(&letter.to_string()).unwrap();
-            keystroke.key_char = Some(letter.to_string());
+            let mut keystroke = Keystroke::parse(letter).unwrap();
+            keystroke.key_char = Some((*letter).to_owned());
             window.dispatch_keystroke(keystroke, cx);
         });
     }
@@ -351,7 +351,7 @@ fn a_kind_can_be_shown_alone(cx: &mut TestAppContext) {
     assert_eq!(kinds(cx).len(), 5);
     // From the list of actions, by its first letter.
     press(cx, window, &["ctrl-k", "ctrl-shift-f"]);
-    typed_keys(cx, window, "l");
+    typed_keys(cx, window, &["l"]);
     press(cx, window, &["enter"]);
     assert_eq!(kinds(cx), [Kind::Link]);
     act(cx, window, |window, cx| window.click("clipboard-kinds", cx));
@@ -623,7 +623,7 @@ fn the_keys_of_the_actions_work_while_they_are_shown(cx: &mut TestAppContext) {
     assert_eq!(history(&engine).0, ["b"]);
     assert!(menu_is_open(cx));
     // The letters find an action: "UPPERCASE", and not "URL-Encoded".
-    typed_keys(cx, window, "up");
+    typed_keys(cx, window, &["u", "p"]);
     press(cx, window, &["enter"]);
     arrives(&app, "B");
 }
