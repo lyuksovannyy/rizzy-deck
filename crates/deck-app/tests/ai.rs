@@ -1,12 +1,16 @@
 //! The AI page and the palette's answers, with a script in place of the claude program.
 #![cfg(unix)]
 
+#[path = "support/menu.rs"]
+mod menu;
+
 use deck_ai::{AiSettings, Conversation, Detector, Message, Registry, Role, Secrets, Turn};
 use deck_core::command::Invocation;
 use deck_core::settings::SettingsStore;
 use gpui_kit::base::Root;
 use gpui_kit::test::TestWindowExt as _;
-use gpui_kit::{AnyWindowHandle, AppContext as _, Entity, TestAppContext, Window};
+use gpui_kit::{AnyWindowHandle, AppContext as _, Entity, SharedString, TestAppContext, Window};
+use menu::Menus;
 use rizzy_deck::mod_key;
 use rizzy_deck::pages::ai::AiPage;
 use rizzy_deck::pages::ai::hub::{Hub, Place, hub};
@@ -1292,4 +1296,113 @@ fn a_real_tool_answers(cx: &mut TestAppContext) {
         println!("{}", answer.message.content);
         assert!(answer.message.content.to_lowercase().contains("twenty"));
     });
+}
+
+#[gpui_kit::test]
+fn a_right_click_opens_what_can_be_done_with_a_conversation(cx: &mut TestAppContext) {
+    let fixture = open(cx);
+    let menus = Menus(fixture.window);
+    for text in ["apples", "pears"] {
+        fixture.press(cx, mod_key!("n"));
+        fixture.ask(cx, text);
+        fixture.answered(cx, 2);
+    }
+    let known = |cx: &TestAppContext| {
+        fixture.hub.read_with(cx, |hub, _| {
+            let list = hub.list().iter();
+            list.map(|known| (known.title.clone(), known.id.clone()))
+                .collect::<Vec<_>>()
+        })
+    };
+    settle(cx, "saving", |cx| known(cx).len() == 2);
+    let row = |cx: &TestAppContext, title: &str| {
+        let list = known(cx);
+        let (_, id) = list.iter().find(|(known, _)| known == title).unwrap();
+        SharedString::from(format!("ai-{id}"))
+    };
+    let of_chat = ["Rename", "Delete\u{2026}"];
+    let apples = row(cx, "apples");
+    menus.check(cx, apples.clone(), &of_chat);
+    fixture.until(cx, "reading", |session| !session.is_loading());
+    let title = |cx: &TestAppContext| {
+        let session = fixture.session(cx);
+        session.read_with(cx, |session, _| session.conversation().title.clone())
+    };
+    assert_eq!(title(cx), "apples", "it is the open one");
+    menus.check_keys(cx, &of_chat);
+
+    menus.take(cx, apples, "Rename");
+    fixture.write(cx, "Fruit");
+    fixture.press(cx, "enter");
+    assert_eq!(title(cx), "Fruit");
+    let pears = row(cx, "pears");
+    menus.take(cx, pears, "Delete\u{2026}");
+    assert_eq!(known(cx).len(), 2, "there is a question");
+    fixture.click(cx, "ok");
+    settle(cx, "deleting", |cx| known(cx).len() == 1);
+    assert_eq!(known(cx)[0].0, "Fruit");
+}
+
+#[gpui_kit::test]
+fn a_right_click_opens_what_can_be_done_with_an_answer(cx: &mut TestAppContext) {
+    let fixture = open(cx);
+    let menus = Menus(fixture.window);
+    for (text, turns) in [("one", 2), ("two", 4)] {
+        fixture.ask(cx, text);
+        fixture.answered(cx, turns);
+    }
+    // Only the last question can be changed, and only the last answer be asked for again.
+    menus.check_none(cx, ("message", 0_usize));
+    menus.check(cx, ("message", 1_usize), &["Copy answer"]);
+    menus.check(cx, ("message", 2_usize), &["Edit question"]);
+    menus.check(cx, ("message", 3_usize), &["Copy answer", "Ask again"]);
+    menus.take(cx, ("message", 1_usize), "Copy answer");
+    let copied = cx.read_from_clipboard().and_then(|item| item.text());
+    assert_eq!(copied.as_deref(), Some("You asked: one"));
+
+    let session = fixture.session(cx);
+    let at = |session: &Session| session.turns().get(3).map(|turn| turn.at_ms);
+    let before = session.read_with(cx, |session, _| at(session));
+    menus.take(cx, ("message", 3_usize), "Ask again");
+    fixture.until(cx, "another answer", |session| {
+        !session.is_answering() && at(session).is_some_and(|at| Some(at) > before)
+    });
+    menus.take(cx, ("message", 2_usize), "Edit question");
+    fixture.press(cx, mod_key!("a"));
+    fixture.ask(cx, "three");
+    fixture.answered(cx, 4);
+    session.read_with(cx, |session, _| assert_eq!(texts(session)[2], "three"));
+}
+
+#[gpui_kit::test]
+fn a_right_click_opens_what_can_be_done_with_a_provider(cx: &mut TestAppContext) {
+    let fixture = open(cx);
+    let menus = Menus(fixture.window);
+    add_server(&fixture, cx, "http://127.0.0.1:9/v1".into());
+    fixture.click(cx, "ai-providers-button");
+    // So high that nothing has to be scrolled.
+    let size = gpui_kit::size(gpui_kit::px(1080.0), gpui_kit::px(1800.0));
+    cx.simulate_window_resize(fixture.window, size);
+    let settings = || fixture.app.services.settings.get::<AiSettings>();
+    let preset = ["Show in provider lists", "Test connection"];
+    let own = [preset[0], preset[1], "Remove provider\u{2026}"];
+    menus.check(cx, "provider-claude", &preset);
+    menus.check(cx, "provider-near", &own);
+    menus.take(cx, "provider-near", own[0]);
+    assert!(!settings().provider("near").unwrap().enabled);
+    settle(cx, "the switch", |cx| {
+        fixture
+            .hub
+            .read_with(cx, |hub, _| !hub.provider("near").unwrap().config.enabled)
+    });
+    menus.take(cx, "provider-near", own[0]);
+    assert!(settings().provider("near").unwrap().enabled);
+    menus.take(cx, "provider-near", own[2]);
+    assert!(settings().provider("near").is_some(), "there is a question");
+    fixture.click(cx, "ok");
+    settle(cx, "removing", |_| settings().provider("near").is_none());
+
+    // The answer is in the form, which opens for it.
+    menus.take(cx, "provider-claude", preset[1]);
+    settle(cx, "the test", |cx| fixture.shows(cx, "test-worked"));
 }
