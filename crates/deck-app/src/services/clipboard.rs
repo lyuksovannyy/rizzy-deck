@@ -501,6 +501,14 @@ impl Clipboard {
         cleared.map_err(|error| ServiceError::unavailable(ServiceId::Clipboard, error))
     }
 
+    /// [`Engine::delete_damaged_index`]. Deletes files, so not on the main thread.
+    pub fn delete_damaged(&self) -> Result<(), ServiceError> {
+        let engine = self.engine()?;
+        let deleted = engine.delete_damaged_index();
+        self.forget_damage(&engine);
+        deleted.map_err(|error| ServiceError::unavailable(ServiceId::Clipboard, error))
+    }
+
     fn note(&self, event: Event) {
         let warn = |key, problem: String| {
             self.diagnostics

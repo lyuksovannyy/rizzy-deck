@@ -1,6 +1,6 @@
 //! The settings of the clipboard history on its own page, with the shortcut and what can be cleared.
 
-use super::ask_to_clear;
+use super::{ask_to_clear, ask_to_delete_damaged};
 use crate::bridge;
 use crate::pages::settings::SettingControl;
 use crate::services::{ClipboardSettings, OPEN_HISTORY, Services};
@@ -258,6 +258,8 @@ impl Render for ClipboardSettingsView {
             .insert(0, shortcut.render(self.shortcut.clone(), cx));
 
         let engine = Services::global(cx).clipboard.engine().ok();
+        // This lists a folder with a handful of files.
+        let has_damaged = (engine.as_ref()).is_some_and(|engine| engine.has_damaged_index());
         let size = engine.map_or(0, |engine| engine.status().size);
         let clear = SettingRow::new(
             "clipboard-clear",
@@ -286,6 +288,26 @@ impl Render for ClipboardSettingsView {
                     .on_click(|_, window, cx| ask_to_clear(true, window, cx)),
             );
         if let Some((_, rows)) = groups.last_mut() {
+            if has_damaged {
+                let damaged = SettingRow::new(
+                    "clipboard-damaged",
+                    "Damaged history file",
+                    "An earlier history could not be read, and its file was kept. The texts in it \
+                     can be read, also passwords that were saved.",
+                );
+                let delete = Button::new("delete-damaged")
+                    .outline()
+                    .small()
+                    .named("Delete file\u{2026}")
+                    .on_click(cx.listener(|_, _, window, cx| {
+                        let view = cx.weak_entity();
+                        ask_to_delete_damaged(window, cx, move |cx| {
+                            // Fails only while the window is being closed.
+                            let _ = view.update(cx, |_, cx| cx.notify());
+                        });
+                    }));
+                rows.push(damaged.render(delete, cx));
+            }
             rows.push(clear.render(buttons, cx));
         }
 

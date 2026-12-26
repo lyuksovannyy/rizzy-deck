@@ -530,6 +530,33 @@ fn ask_to_clear(pinned: bool, window: &mut Window, cx: &mut App) {
     });
 }
 
+/// Deletes the file of an earlier history that is damaged, after asking. `done` follows when it is
+/// gone.
+fn ask_to_delete_damaged(
+    window: &mut Window,
+    cx: &mut App,
+    done: impl Fn(&mut App) + Clone + 'static,
+) {
+    let clipboard = Services::global(cx).clipboard.clone();
+    let title = "Delete the damaged file?";
+    let text = "What is only in that file is lost for good. The history that you have now stays.";
+    crate::ui::confirm(title, text, "Delete file", window, cx, move |_, cx| {
+        let (clipboard, done) = (clipboard.clone(), done.clone());
+        let delete = cx.background_spawn(async move { clipboard.delete_damaged() });
+        cx.spawn(async move |cx| {
+            let deleted = delete.await;
+            cx.update(|cx| {
+                if let Err(error) = deleted {
+                    let notify = &Services::global(cx).notify;
+                    notify.error("The file was not deleted", error);
+                }
+                done(cx);
+            });
+        })
+        .detach();
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::is_plasma;

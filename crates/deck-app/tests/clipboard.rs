@@ -369,6 +369,22 @@ fn a_link_opens_in_the_browser(cx: &mut TestAppContext) {
     assert!(app.opened.list()[0].contains("https://www.example.com"));
 }
 
+/// What the footer says about it is read and spoken, and the user did not ask to see the password.
+#[gpui_kit::test]
+fn a_link_that_does_not_open_is_not_shown(cx: &mut TestAppContext) {
+    let (_folder, app, _) = start(cx);
+    app.opened.refuse();
+    copy(&app, &["https://me:hunter2@example.com"]);
+    let (_, window) = open(&app, cx);
+    press(cx, window, &["ctrl-o"]);
+    act(cx, window, |window, _| {
+        let notice = window.find("clipboard-message");
+        let said = notice.label().unwrap_or_default();
+        assert_eq!(said, "The link could not be opened: nothing opens it.");
+    });
+    assert!(popup(cx).is_some());
+}
+
 #[gpui_kit::test]
 fn unwanted_secrets_and_what_is_copied_during_a_pause_are_not_there(cx: &mut TestAppContext) {
     let (_folder, app, engine) = start(cx);
@@ -648,6 +664,45 @@ fn enter_takes_what_a_running_search_will_find(cx: &mut TestAppContext) {
     arrives(&app, "entry 1234");
 }
 
+/// The rows are still those of the search before, and the actions are for what was clicked.
+#[gpui_kit::test]
+fn a_right_click_during_a_search_is_about_the_entry_that_was_clicked(cx: &mut TestAppContext) {
+    let (_folder, app, engine) = start(cx);
+    let mut more = engine.config();
+    more.limits.entries = 10_000;
+    engine.configure(more).unwrap();
+    for index in 0..3500 {
+        engine
+            .add(Content::text(format!("entry {index}")), None)
+            .unwrap();
+    }
+    // The search shows the newest first: "entry 3499", "entry 3498", "entry 3497" and so on.
+    let click = |cx: &mut TestAppContext, query: &str| {
+        let (view, window) = open(&app, cx);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.input(query, cx);
+        })
+        .unwrap();
+        cx.update_window(window, |_, window, cx| {
+            window.right_click(("entry", 2usize), cx);
+        })
+        .unwrap();
+        // Before the search in the background can end by itself.
+        let current = shown(cx, &view).1;
+        let has_menu = has_menu(cx, window);
+        press(cx, window, &["escape"]);
+        if has_menu {
+            press(cx, window, &["escape"]);
+        }
+        settle(cx, "closing the popup", |cx| popup(cx).is_none());
+        (current, has_menu)
+    };
+    assert_eq!(click(cx, "entry 3497"), ("entry 3497".to_owned(), true));
+    // It is not among what is found, so there is nothing to act on.
+    assert!(!click(cx, "entry 1234").1);
+}
+
 #[gpui_kit::test]
 fn an_undo_and_the_editor_have_their_keys_in_the_footer(cx: &mut TestAppContext) {
     let (_folder, app, engine) = start(cx);
@@ -884,6 +939,12 @@ fn a_password_is_hidden_until_the_user_asks_for_it(cx: &mut TestAppContext) {
     assert!(!is_shown(cx));
     press(cx, window, &["up"]);
     assert!(!is_shown(cx));
+    // So does marking everything.
+    press(cx, window, &["ctrl-r"]);
+    assert!(is_shown(cx));
+    press(cx, window, &["ctrl-a"]);
+    assert!(!is_shown(cx));
+    press(cx, window, &["down", "up"]);
     // So does the end of the window.
     press(cx, window, &["ctrl-r", "escape"]);
     settle(cx, "closing the popup", |cx| popup(cx).is_none());
@@ -980,4 +1041,47 @@ fn leaving_the_page_hides_a_password_again(cx: &mut TestAppContext) {
     page.update(cx, |page, cx| page.open(View::Settings, cx));
     page.update(cx, |page, cx| page.open(View::History, cx));
     assert!(!label(cx, window, 0).contains("hunter2"));
+}
+
+#[gpui_kit::test]
+fn a_damaged_file_is_deleted_only_when_the_user_says_so(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let mut app = Headless::prepare(folder.path()).unwrap();
+    let dir = app.services.paths.data_dir.join("clipboard");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("index.json"), "{\"version\":2,\"hunter2").unwrap();
+    let backends = app.backends();
+    app.run(backends).unwrap();
+    app.install(cx);
+    copy(&app, &["new"]);
+    let engine = app.services.clipboard.engine().unwrap();
+    let is_reported = || {
+        let problems = app.services.diagnostics.of(ServiceId::Clipboard);
+        problems.iter().any(|problem| problem.kept_file().is_some())
+    };
+    assert!(engine.has_damaged_index() && is_reported());
+
+    let (page, window) = app.open_page::<ClipboardPage>(cx);
+    page.update(cx, |page, cx| page.open(View::Settings, cx));
+    let to_end = ScrollDelta::Pixels(point(px(0.0), px(-5000.0)));
+    let ask = |cx: &mut TestAppContext| {
+        act(cx, window, |window, cx| {
+            window.scroll("clipboard-settings", to_end, cx)
+        });
+        act(cx, window, |window, cx| window.click("delete-damaged", cx));
+    };
+    ask(cx);
+    press(cx, window, &["escape"]);
+    assert!(engine.has_damaged_index());
+    ask(cx);
+    act(cx, window, |window, cx| window.click("ok", cx));
+    settle(cx, "deleting it", |_| {
+        !engine.has_damaged_index() && !is_reported()
+    });
+    settle(cx, "taking the row away", |cx| {
+        act(cx, window, |window, _| {
+            window.try_find("delete-damaged").is_none()
+        })
+    });
+    assert_eq!(history(&engine).1, ["new"]);
 }

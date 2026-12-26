@@ -24,6 +24,7 @@ use deck_clipboard::{
 };
 use deck_core::settings::Section as _;
 use deck_core::shortcut::Shortcut;
+use deck_palette::open::OpenError;
 use gpui_kit::base::{
     ElementExt as _, TestSupportExt as _, VirtualListScrollHandle, v_virtual_list,
 };
@@ -896,6 +897,7 @@ impl HistoryView {
         self.finish_search(cx);
         if is("Mod+A") {
             self.list.mark_all();
+            self.look_at_current(cx);
         } else if is("Mod+Z") {
             if self.removed.is_none() {
                 return;
@@ -1007,7 +1009,7 @@ impl HistoryView {
                 match Services::global(cx).finder.opener().open_url(&link) {
                     Ok(()) if self.mode == Mode::Popup => cx.emit(HistoryEvent::Dismiss),
                     Ok(()) => {}
-                    Err(error) => self.fail(&error),
+                    Err(error) => self.fail(&unopened(error)),
                 }
             }
             Act::EditText(id) => {
@@ -1151,11 +1153,20 @@ impl HistoryView {
             return;
         }
         self.notice = None;
+        self.menu = None;
+        cx.notify();
+        // A search that still runs may put another entry in this place, or drop this one.
+        let Some(id) = self.list.rows().get(row).map(|entry| entry.id) else {
+            return;
+        };
+        self.finish_search(cx);
+        let Some(row) = self.list.rows().iter().position(|entry| entry.id == id) else {
+            return self.focus(window, cx);
+        };
         if !self.list.is_marked(row) {
             self.list.select(row);
         }
         self.look_at_current(cx);
-        self.menu = None;
         self.open_menu(Level::Main, window, cx);
         if let Some(menu) = &mut self.menu {
             menu.at = Some(at);
@@ -2130,6 +2141,16 @@ pub(crate) fn resume_button(cx: &App) -> Button {
 }
 
 /// An error as a sentence.
+/// Why a link was not opened, without the link: there may be a password or an address in it.
+fn unopened(error: OpenError) -> String {
+    let reason = match error {
+        OpenError::Refused { reason, .. } => reason,
+        OpenError::BadUrl(_) => "it is not a valid address".to_owned(),
+        other => other.to_string(),
+    };
+    format!("The link could not be opened: {reason}")
+}
+
 fn words(error: &ClipboardError) -> SharedString {
     sentence(&error.to_string()).into()
 }

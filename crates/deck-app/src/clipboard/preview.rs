@@ -43,8 +43,8 @@ const SLICE: u32 = 4096;
 /// Images are decoded again when the pane has grown by more than this many pixels.
 const STEP: f32 = 256.0;
 
-/// The text of an entry, as far as it is shown.
-#[derive(Debug, Clone, Default)]
+/// The text of an entry, as far as it is shown. Without `Debug`, because it may be a password.
+#[derive(Clone, Default)]
 pub(super) struct Shown {
     text: SharedString,
     /// Where the dots are that stand for something hidden.
