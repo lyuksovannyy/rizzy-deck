@@ -280,7 +280,7 @@ fn main() -> Result<()> {
         studio.wait(Duration::from_millis(50));
         let config = studio.app.services.audio.config()?;
         for channel in &config.channels {
-            // The one of the soundpad stays.
+            // The one of the soundboard stays.
             let _ = studio.app.services.audio.remove_channel(channel.id);
         }
     }

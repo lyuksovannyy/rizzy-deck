@@ -195,7 +195,7 @@ pub enum RowAction {
     },
     /// Invokes a command: one of the extension's own or one the capabilities name.
     Command {
-        /// The full id, such as "soundpad.stop-all" or "ext.color-tools.open".
+        /// The full id, such as "soundboard.stop-all" or "ext.color-tools.open".
         command: String,
         /// Its arguments.
         #[serde(default)]
@@ -777,7 +777,7 @@ pub(crate) mod tests {
     #[test]
     fn commands_are_named_below_the_extension() {
         let m = manifest(json!({
-            "capabilities": {"commands": ["soundpad.*"]},
+            "capabilities": {"commands": ["soundboard.*"]},
             "commands": [{"id": "go", "title": "Go", "subtitle": "Now"}]
         }));
         let (command, spec) = m.deck_commands().next().unwrap();
@@ -786,7 +786,7 @@ pub(crate) mod tests {
         assert_eq!(command.category, "Demo");
         assert_eq!(spec.action, CommandAction::Event);
         assert!(m.may_invoke("ext.demo.go"));
-        assert!(m.may_invoke("soundpad.stop"));
+        assert!(m.may_invoke("soundboard.stop"));
         assert!(!m.may_invoke("ext.demo.other"));
         assert!(!m.may_invoke("ext.other.go"));
     }

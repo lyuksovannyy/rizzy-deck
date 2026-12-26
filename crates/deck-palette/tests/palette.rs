@@ -125,10 +125,10 @@ fn deck_with(change: impl FnOnce(&mut PaletteDeps)) -> Deck {
         handler.clone(),
     );
     commands.register(
-        Command::new("soundpad.play", "Play a Sound").with_needed_args(),
+        Command::new("soundboard.play", "Play a Sound").with_needed_args(),
         handler.clone(),
     );
-    commands.register(Command::new("soundpad.stop", "Stop All Sounds"), handler);
+    commands.register(Command::new("soundboard.stop", "Stop All Sounds"), handler);
     let mut files = app("files", "Files");
     files.actions.push(AppAction {
         id: "new".into(),
@@ -234,9 +234,9 @@ fn commands_are_found_shown_and_run() {
     // One that needs arguments would only fail from here.
     assert!(!deck.titles("> play").contains(&"Play a Sound".to_owned()));
     // Commands come and go.
-    deck.commands.unregister("soundpad.stop");
+    deck.commands.unregister("soundboard.stop");
     assert!(deck.titles("> stop").is_empty());
-    let gone = Action::Invoke(Invocation::new("soundpad.stop"));
+    let gone = Action::Invoke(Invocation::new("soundboard.stop"));
     assert!(matches!(
         deck.palette.perform(&gone),
         Err(PerformError::Command(CommandError::NotFound(_)))
@@ -307,7 +307,7 @@ fn an_exact_alias_is_first() {
     deck.set(|settings| {
         settings.aliases = vec![Alias {
             alias: "fi".into(),
-            item: "command:soundpad.stop".into(),
+            item: "command:soundboard.stop".into(),
         }];
     });
     let first = deck.palette.query("fi").items[0].clone();
@@ -320,7 +320,7 @@ fn an_exact_alias_is_first() {
         settings.aliases = ["1+1", "x.org"]
             .map(|alias| Alias {
                 alias: alias.into(),
-                item: "command:soundpad.stop".into(),
+                item: "command:soundboard.stop".into(),
             })
             .into();
     });

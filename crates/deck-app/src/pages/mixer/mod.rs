@@ -224,7 +224,7 @@ impl MixerPage {
             ServiceError::Off(_) => EmptyState::new(
                 Self::ICON,
                 "The mixer is off",
-                "No audio device is open. The soundpad and the virtual microphone are silent.",
+                "No audio device is open. The soundboard and the virtual microphone are silent.",
             )
             .action(button("Turn on the mixer"))
             .into_any_element(),

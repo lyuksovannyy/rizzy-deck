@@ -5,6 +5,7 @@ use crate::manifest::{Person, TrackKind, TrackSource};
 use crate::pacing::FrameRate;
 use crate::scene::SourceSpec;
 use deck_core::media::{SourceId, SourceKind};
+use deck_core::renamed::current_title;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
@@ -258,6 +259,12 @@ impl RecordingSetup {
             true => CallRule::NOBODY,
             false => CallRule::default(),
         });
+        // The channels of the mixer that had another name when they were picked.
+        let tracks = setup.audio.iter_mut().map(|track| &mut track.name);
+        let sources = setup.sources.iter_mut().map(|source| &mut source.name);
+        for name in tracks.chain(sources) {
+            *name = current_title(name).to_owned();
+        }
         Ok(setup)
     }
 
@@ -281,6 +288,28 @@ impl RecordingSetup {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sources_with_the_old_name_of_the_soundboard_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("setup.json");
+        std::fs::write(
+            &path,
+            r#"{
+                "audio": [{ "source_id": "mixer:channel:3", "name": "Soundpad (Stream)" }],
+                "sources": [{ "name": "Horns", "type": "audio", "source": "mixer:channel:2",
+                              "kind": "soundpad" }]
+            }"#,
+        )
+        .unwrap();
+        let setup = RecordingSetup::load(&path).unwrap();
+        assert_eq!(setup.audio[0].name, "Soundboard (Stream)");
+        let horns = IsoSource::audio("Horns", "mixer:channel:2", SourceKind::Soundboard);
+        assert_eq!(setup.sources, [horns]);
+        setup.save(&path).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.to_lowercase().contains("soundpad"), "{text}");
+    }
 
     #[test]
     fn saves_and_loads() {

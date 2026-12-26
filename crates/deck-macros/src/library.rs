@@ -4,6 +4,8 @@ use crate::model::{Macro, MacroId};
 use crate::pushie::{self, PushieError};
 use deck_core::fs::{FsError, load_json, save_json};
 use deck_core::paths::{Paths, PathsError};
+use deck_core::renamed;
+use serde::Deserialize as _;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -124,7 +126,14 @@ impl MacroLibrary {
     }
 
     fn load_file(&self, path: &Path) -> Result<Macro, LibraryError> {
-        let mut makro: Macro = load_json(path)?;
+        let mut content: serde_json::Value = load_json(path)?;
+        let mut makro = Macro::deserialize(&content).map_err(|source| FsError::ParseJson {
+            path: path.to_owned(),
+            source,
+        })?;
+        if let Err(error) = renamed::update_commands(path, &mut content) {
+            log::warn!("a macro keeps the former ids of its commands: {error}");
+        }
         // The file name decides, so that a file someone copied is a macro of its own.
         let id = MacroId::new(path.file_stem().unwrap_or_default().to_string_lossy());
         if !id.is_valid() {
@@ -222,6 +231,31 @@ mod tests {
         let mut ids: Vec<_> = loaded.macros.iter().map(|m| m.id.as_str()).collect();
         ids.sort_unstable();
         assert_eq!(ids, ["copy", good.id.as_str()]);
+    }
+
+    #[test]
+    fn former_ids_of_commands_leave_the_file() {
+        let (_dir, library) = library();
+        let mut makro = Macro::new("Quiet");
+        makro.press = vec![crate::Action::InvokeCommand(
+            deck_core::command::Invocation::new("soundboard.stop_all"),
+        )];
+        library.save(&makro).unwrap();
+        let file = library.file(&makro.id).unwrap();
+        let new = std::fs::read_to_string(&file).unwrap();
+        let old = new.replace("soundboard.", "soundpad.");
+        assert_ne!(old, new);
+        std::fs::write(&file, old).unwrap();
+        assert_eq!(library.load().unwrap().macros, [makro.clone()]);
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(!text.contains("soundpad"), "{text}");
+        assert_eq!(library.load().unwrap().macros, [makro]);
+
+        // What is not a macro is left alone.
+        let odd = r#"{"command":"soundpad.stop_all"}"#;
+        std::fs::write(&file, odd).unwrap();
+        assert_eq!(library.load().unwrap().errors.len(), 1);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), odd);
     }
 
     #[test]

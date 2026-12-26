@@ -1334,7 +1334,7 @@ fn the_virtual_microphone_has_a_mix_of_its_own(cx: &mut TestAppContext) {
     let folder = tempfile::tempdir().unwrap();
     let mixer = open(folder.path(), cx);
     let window = mixer.window;
-    assert_eq!(sent(&mixer), ["Microphone", "Soundpad (Stream)"]);
+    assert_eq!(sent(&mixer), ["Microphone", "Soundboard (Stream)"]);
     let audio = mixer.services().audio.clone();
     let output = |mix| audio.config().unwrap().mix(mix).device.clone();
     let on = |name: &str| {

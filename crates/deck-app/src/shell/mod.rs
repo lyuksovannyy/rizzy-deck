@@ -19,6 +19,7 @@ use crate::system::tray::{Status, Tray};
 use crate::theme::{self, ActiveTokens as _, Tokens};
 use deck_core::command::Invocation;
 use deck_core::flume::Receiver;
+use deck_core::renamed;
 use deck_core::settings::General;
 use gpui_kit::base::Root;
 use gpui_kit::{App, ClipboardItem, Global, WindowBounds, WindowHandle};
@@ -138,7 +139,7 @@ fn handle(request: Request, cx: &mut App) {
         Request::OpenPage(page) => open_page(&page, cx),
         Request::OpenSetting(id) => {
             if let Some(id) = id {
-                settings::set_target(id, cx);
+                settings::set_target(renamed::current(&id).into_owned(), cx);
             }
             open_page(<settings::SettingsPage as pages::Page>::ID, cx);
         }

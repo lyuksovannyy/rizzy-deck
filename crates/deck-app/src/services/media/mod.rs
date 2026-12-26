@@ -342,7 +342,7 @@ impl Media {
         let desktop = AudioTrackSpec::new(desktop, name);
         let mut microphones = taps.iter().filter(|t| t.kind == SourceKind::Microphone);
         match microphones.next() {
-            // Not the stream mix: the soundpad and the applications in it are heard on the desktop,
+            // Not the stream mix: the soundboard and the applications in it are heard on the desktop,
             // too.
             Some(tap) if audio.desktop_has_mixer() => {
                 vec![desktop, AudioTrackSpec::new(tap.id.clone(), &tap.name)]

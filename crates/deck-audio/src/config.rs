@@ -87,7 +87,7 @@ pub enum SourceConfig {
     /// Audio another part of the application pushes, see
     /// [`MixerHandle::push_source`](crate::MixerHandle::push_source).
     Push {
-        /// Says who pushes, such as `soundpad` or `discord:1234`, so that the producer finds its
+        /// Says who pushes, such as `soundboard` or `discord:1234`, so that the producer finds its
         /// channel again after a restart. The mixer does not interpret it.
         key: String,
     },
@@ -467,7 +467,7 @@ mod tests {
                         gain_db: -80.0,
                         muted: true,
                     },
-                    ..ChannelConfig::new("Pads", SourceConfig::push("soundpad"))
+                    ..ChannelConfig::new("Pads", SourceConfig::push("soundboard"))
                 },
                 ChannelConfig {
                     id: ChannelId(2),
@@ -513,7 +513,7 @@ mod tests {
                       "source": { "type": "device", "device": "default" },
                       "monitor": { "muted": true } },
                     { "id": 8, "source": { "type": "device", "device": { "id": "alsa:hw:0" } } },
-                    { "id": 9, "source": { "type": "push", "key": "soundpad" } }
+                    { "id": 9, "source": { "type": "push", "key": "soundboard" } }
                 ],
                 "stream": { "device": "none", "gain_db": -6 },
                 "some_future_field": 1
@@ -524,7 +524,7 @@ mod tests {
         assert!(!json.channels[0].hear_in_monitor());
         assert_eq!(json.stream.gain_db, -6.0);
         assert_eq!(json.monitor.device, DeviceSelection::Default);
-        assert_eq!(json.channels[2].source, SourceConfig::push("soundpad"));
+        assert_eq!(json.channels[2].source, SourceConfig::push("soundboard"));
     }
 
     #[test]
@@ -562,9 +562,9 @@ mod tests {
             r#"{ "version": 1, "channels": [
                 { "id": 1, "source": { "type": "device", "device": "default" } },
                 { "id": 2, "source": { "type": "push", "key": "discord:42" } },
-                { "id": 3, "source": { "type": "push", "key": "soundpad.monitor" },
+                { "id": 3, "source": { "type": "push", "key": "soundboard.monitor" },
                   "stream": { "muted": true } },
-                { "id": 4, "source": { "type": "push", "key": "soundpad.stream" } }
+                { "id": 4, "source": { "type": "push", "key": "soundboard.stream" } }
             ] }"#,
         )
         .unwrap();

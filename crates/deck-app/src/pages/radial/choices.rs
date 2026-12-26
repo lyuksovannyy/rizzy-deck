@@ -338,7 +338,7 @@ pub fn starter(commands: &CommandRegistry) -> RadialMenu {
         (
             "Quick actions",
             &[
-                ("Stop sounds", "volume-x", "soundpad.stop_all"),
+                ("Stop sounds", "volume-x", "soundboard.stop_all"),
                 ("Record", "circle-dot", "recorder.toggle"),
                 ("Save replay", "rewind", "recorder.save_replay"),
                 ("Set a mark", "bookmark", "recorder.mark"),
@@ -352,7 +352,7 @@ pub fn starter(commands: &CommandRegistry) -> RadialMenu {
             "Tools",
             &[
                 ("Palette", "search", "palette.toggle"),
-                ("Next board", "music", "soundpad.board.next"),
+                ("Next board", "music", "soundboard.board.next"),
                 ("Pause", "pause", "recorder.pause"),
                 ("Replay on/off", "timer-reset", "recorder.toggle_replay"),
             ][..],
@@ -412,7 +412,7 @@ mod tests {
         let commands = CommandRegistry::new();
         // Nothing to offer still makes a menu that can be filled.
         assert_eq!(starter(&commands).pages.len(), 1);
-        for id in ["recorder.toggle", "palette.toggle", "soundpad.stop_all"] {
+        for id in ["recorder.toggle", "palette.toggle", "soundboard.stop_all"] {
             commands.register(Command::new(id, id), Arc::new(|_: &_| Ok(())));
         }
         let menu = starter(&commands);

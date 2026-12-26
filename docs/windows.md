@@ -65,7 +65,7 @@ One pass on Windows 10 and one on Windows 11, as unit tests cannot tell:
 4. The Desktop channel, "Sound of" a device and of a program: silence between sounds, a program that quits
    and comes back, and another default device in the middle of it.
 5. With VB-CABLE as the microphone in a Discord call and a new mixer, the others hear the user's microphone
-   and the soundpad, and neither themselves nor a video that plays. The recording has all of it.
+   and the soundboard, and neither themselves nor a video that plays. The recording has all of it.
    A program moved to a channel with a second cable is heard once in the headphones, and once in the
    recording after the Desktop channel was muted.
 6. The camera in the Camera app, a browser and Discord; in the picker of a 32-bit program, too.

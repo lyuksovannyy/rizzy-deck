@@ -1,4 +1,4 @@
-//! The mixer of the application: one engine, its effects, the soundpad in it, and its taps.
+//! The mixer of the application: one engine, its effects, the soundboard in it, and its taps.
 //!
 //! # For the Mixer page
 //!
@@ -17,11 +17,11 @@
 //! - Shortcuts, the palette and macros reach every channel and mix through commands, see
 //!   `audio/commands.rs`.
 //!
-//! # For the Soundpad page
+//! # For the Soundboard page
 //!
-//! [`super::Soundpad`] is all it needs. The player is a source of two channels, one for what the user
-//! hears and one for the others, so a sound for "both" plays in both. Their faders are the levels of the soundpad
-//! ([`Audio::soundpad_channel`]).
+//! [`super::Soundboard`] is all it needs. The player is a source of two channels, one for what the user
+//! hears and one for the others, so a sound for "both" plays in both. Their faders are the levels of the
+//! soundboard ([`Audio::soundboard_channel`]).
 //!
 //! # For the recorder
 //!
@@ -54,7 +54,7 @@ use deck_core::paths::Paths;
 use deck_core::settings::{Section, SettingDescriptor, SettingKind, SettingsStore};
 use deck_dsp::{ChainHandle, ProcessSpec, SpectrumAnalyzer};
 use deck_routing::{DeckDevice, DeviceRef, Direction, RouterEvent, RoutingConfig};
-use deck_soundpad::{Player, Target};
+use deck_soundboard::{Player, Target};
 use layout::FeedbackGuard;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -99,7 +99,7 @@ impl Section for AudioSettings {
                 .with_description(
                     "Off closes every audio device, the microphone included, and removes its \
                      own devices. Applications that played into a channel play on the real output \
-                     again. The soundpad and the virtual microphone are silent, and recordings \
+                     again. The soundboard and the virtual microphone are silent, and recordings \
                      have no sound, except for voices of a Discord call.",
                 )
                 .with_keywords(["microphone", "sound", "engine", "recording"]),
@@ -318,6 +318,7 @@ impl Audio {
         if is_old {
             self.split_microphone(&mut config, &mut extras);
         }
+        let is_renamed = layout::rename_channels(&mut config);
         *lock(&self.0.extras) = extras;
         *lock(&self.0.known) = Some(config.clone());
         let awaits_desktop = is_new && layout::HAS_DESKTOP;
@@ -332,7 +333,7 @@ impl Audio {
             events: None,
             config,
             is_new,
-            changed_at: is_old.then(Instant::now),
+            changed_at: (is_old || is_renamed).then(Instant::now),
             restart_at: None,
             is_metering: true,
             guard: FeedbackGuard::default(),
@@ -494,14 +495,14 @@ impl Audio {
         Ok(entry)
     }
 
-    /// The sound of the soundpad, if this is one of its channels.
-    fn renderer(&self, mixer: &MixerHandle, id: ChannelId) -> Option<deck_soundpad::Renderer> {
+    /// The sound of the soundboard, if this is one of its channels.
+    fn renderer(&self, mixer: &MixerHandle, id: ChannelId) -> Option<deck_soundboard::Renderer> {
         let SourceConfig::Push { key } = mixer.channel(id)?.source else {
             return None;
         };
         let target = Target::ALL
             .into_iter()
-            .find(|target| layout::soundpad_key(*target) == key)?;
+            .find(|target| layout::soundboard_key(*target) == key)?;
         let player = lock(&self.0.player);
         Some(player.as_ref()?.renderer(target))
     }
@@ -529,10 +530,10 @@ impl Audio {
         &self.0.presets
     }
 
-    /// The mixer channel in which the soundpad plays for this target.
-    pub fn soundpad_channel(&self, target: Target) -> Option<ChannelId> {
+    /// The mixer channel in which the soundboard plays for this target.
+    pub fn soundboard_channel(&self, target: Target) -> Option<ChannelId> {
         let mixer = self.mixer().ok()?;
-        mixer.channel_for_key(layout::soundpad_key(target))
+        mixer.channel_for_key(layout::soundboard_key(target))
     }
 
     /// The channel of the routing whose applications play into this mixer channel. Rules refer to
@@ -616,7 +617,9 @@ impl Audio {
         ];
         sources.extend(config.channels.iter().map(|channel| {
             let kind = match &channel.source {
-                SourceConfig::Push { key } if key.starts_with("soundpad") => SourceKind::Soundpad,
+                SourceConfig::Push { key } if key.starts_with("soundboard") => {
+                    SourceKind::Soundboard
+                }
                 SourceConfig::Device { .. } if self.app_channel(channel.id).is_some() => {
                     SourceKind::AppAudio
                 }
@@ -782,7 +785,7 @@ impl Audio {
     }
 
     /// Whether [`DESKTOP`] has what the mixer plays in it, too, because this system cannot tell them
-    /// apart. Recorded besides a mix, the soundpad would then be heard twice.
+    /// apart. Recorded besides a mix, the soundboard would then be heard twice.
     pub fn desktop_has_mixer(&self) -> bool {
         // Windows and macOS leave the deck out of the sound of the desktop.
         !cfg!(any(windows, target_os = "macos")) && !self.0.routing.can_copy_desktop()
@@ -1107,7 +1110,7 @@ impl Keeper {
         self.service.0.news.publish(AudioNews::Engine(event));
     }
 
-    /// Puts the chain back without its effects, since a soundpad channel is silent without it.
+    /// Puts the chain back without its effects, since a soundboard channel is silent without it.
     fn on_crashed_chain(&mut self, point: MeterPoint, reason: &str) {
         let target = match point {
             MeterPoint::Channel(id) => ChainTarget::Channel(id),

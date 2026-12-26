@@ -827,8 +827,9 @@ pub enum SourceKind {
     SystemAudio,
     /// What one application plays.
     AppAudio,
-    /// The soundpad.
-    Soundpad,
+    /// The soundboard.
+    #[serde(alias = "soundpad")]
+    Soundboard,
     /// The voice of one Discord user.
     DiscordUserAudio,
     /// A Discord screen share.
@@ -853,7 +854,7 @@ impl SourceKind {
             Self::Microphone
                 | Self::SystemAudio
                 | Self::AppAudio
-                | Self::Soundpad
+                | Self::Soundboard
                 | Self::DiscordUserAudio
                 | Self::Mix
         )
@@ -1267,6 +1268,10 @@ mod tests {
         assert_eq!(json["id"], "discord:42");
         assert_eq!(serde_json::from_value::<SourceInfo>(json).unwrap(), source);
         assert!(SourceKind::Mix.is_audio() && SourceKind::Text.is_visual());
+        // The name in the files of older versions.
+        let old: SourceKind = serde_json::from_str("\"soundpad\"").unwrap();
+        assert_eq!(old, SourceKind::Soundboard);
+        assert_eq!(serde_json::to_string(&old).unwrap(), "\"soundboard\"");
     }
 
     #[test]

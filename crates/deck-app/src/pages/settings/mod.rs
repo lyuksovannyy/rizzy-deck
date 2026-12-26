@@ -50,7 +50,7 @@ const SECTIONS: [&str; 13] = [
     "sunbird",
     "audio",
     "routing",
-    "soundpad",
+    "soundboard",
     "input",
     "ai",
 ];

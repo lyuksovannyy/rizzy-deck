@@ -596,7 +596,7 @@ mod tests {
                     { "type": "repeat", "count": 3, "actions": [{ "type": "stop" }] }
                 ] },
                 { "type": "if_focused", "apps": ["code"], "then": [{ "type": "paste" }], "otherwise": [] },
-                { "type": "invoke_command", "command": "soundpad.play", "args": { "sound": 7 } },
+                { "type": "invoke_command", "command": "soundboard.play", "args": { "sound": 7 } },
                 { "type": "mic_rules", "rules": ["discord", "!all"], "volume": 1.0 },
                 { "type": "delay", "ms": 10, "max_ms": 20 }
             ],
@@ -605,6 +605,22 @@ mod tests {
         let parsed: Macro = serde_json::from_value(json.clone()).unwrap();
         assert_eq!(parsed.trigger.mode, TriggerMode::Hold { repeat: true });
         assert_eq!(serde_json::to_value(&parsed).unwrap(), json);
+    }
+
+    #[test]
+    fn commands_with_their_former_id_are_stored_with_the_new_one() {
+        let nested = |command: &str| {
+            json!({ "id": "a", "name": "A", "press": [{ "type": "repeat", "count": 2, "actions": [
+                { "type": "invoke_command", "command": command, "args": "Air horn" }
+            ] }] })
+        };
+        let old: Macro = serde_json::from_value(nested("soundpad.play")).unwrap();
+        let new: Macro = serde_json::from_value(nested("soundboard.play")).unwrap();
+        assert_eq!(old, new);
+        let stored = serde_json::to_value(&old).unwrap();
+        let action = &stored["press"][0]["actions"][0];
+        assert_eq!(action["command"], "soundboard.play");
+        assert_eq!(action["args"], "Air horn");
     }
 
     #[test]

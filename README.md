@@ -1,7 +1,7 @@
 # Rizzy Deck
 
 A desktop deck for Linux, Windows and macOS. One program with a command palette, global shortcuts, macros,
-radial menus, a soundpad, an audio mixer with effects, and a scene recorder with a virtual camera.
+radial menus, a soundboard, an audio mixer with effects, and a scene recorder with a virtual camera.
 
 It is developed and run on Linux. **The Windows and macOS code is written and compiles, but nobody has run
 it on those systems yet.** [Status](#status) has the details.
@@ -17,9 +17,9 @@ it on those systems yet.** [Status](#status) has the details.
   and any command of the deck. They can be recorded.
 - **Radial menus**: a shortcut opens a ring of up to nine actions around the pointer, over any app. The wheel
   turns to more pages. While a menu is open, the app underneath does not get the mouse.
-- **Soundpad**: boards of sounds, played to your headphones, your microphone or both. Reads MP3, WAV, AIFF,
+- **Soundboard**: boards of sounds, played to your headphones, your microphone or both. Reads MP3, WAV, AIFF,
   FLAC, Ogg Vorbis, Opus, ALAC and AAC-LC.
-- **Mixer**: channels from devices, applications, the soundpad and Discord, with separate volumes for what
+- **Mixer**: channels from devices, applications, the soundboard and Discord, with separate volumes for what
   you hear and what others hear. Effects include equalizers, dynamics, noise removal (RNNoise), reverb,
   delay and voice changers.
 - **Recorder**: scenes of displays, windows, cameras, images and Discord streams. It records the scene, each
@@ -47,7 +47,7 @@ it on those systems yet.** [Status](#status) has the details.
 | Macros: simulated input | Works, needs access to `/dev/uinput` | Not run | Not run, needs Accessibility |
 | Macros: conditions on the focused window | Works on KDE and Hyprland [2] | Not run | Not run, needs Accessibility |
 | Radial menus | Partly: tested over a pretended mouse; keeping a real mouse from a game was not verified [3] | Not run | Not run, needs Accessibility |
-| Mixer and soundpad | Works on PipeWire | Not run | Not run |
+| Mixer and soundboard | Works on PipeWire | Not run | Not run |
 | Virtual microphone, output for streaming software | Works on PipeWire | Not run, needs a driver such as VB-CABLE | Not run, needs a driver such as BlackHole |
 | Moving an application to a mixer channel | Works on PipeWire | Not run, needs a cable of VB-CABLE for each channel | Not run, macOS 14.6 or later |
 | Recording what the computer plays; needs the mixer to be on | Works on PipeWire | Not run | Not run, macOS 14.6 or later |

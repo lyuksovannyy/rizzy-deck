@@ -109,7 +109,7 @@ pub const fn kind_icon(kind: SourceKind) -> &'static str {
         SourceKind::DiscordStream => "screen-share",
         SourceKind::Microphone | SourceKind::DiscordUserAudio => "mic",
         SourceKind::SystemAudio | SourceKind::AppAudio => "volume-2",
-        SourceKind::Soundpad => "drum",
+        SourceKind::Soundboard => "drum",
         SourceKind::Mix => "sliders-vertical",
     }
 }
@@ -338,7 +338,7 @@ mod tests {
             SourceKind::DiscordStream,
             SourceKind::Microphone,
             SourceKind::AppAudio,
-            SourceKind::Soundpad,
+            SourceKind::Soundboard,
             SourceKind::Mix,
         ]
         .map(kind_icon)

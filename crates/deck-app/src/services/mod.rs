@@ -8,7 +8,7 @@
 //! [`Services::shutdown`] stops them in the reverse order:
 //!
 //! 1. [`Routing`]: the virtual devices, which the mixer plays into,
-//! 2. [`Soundpad`], whose player is a source of the mixer, then [`Audio`],
+//! 2. [`Soundboard`], whose player is a source of the mixer, then [`Audio`],
 //! 3. [`Media`]: the screens and Discord, then [`Recorder`], then [`VirtualCamera`],
 //! 4. [`Input`], then [`Macros`], which press keys through it,
 //! 5. [`Ai`] and [`Extensions`], then [`Radial`],
@@ -35,10 +35,11 @@ mod overview;
 pub mod radial;
 mod rates;
 mod recorder;
+mod renamed;
 mod routing;
 mod saving;
 mod shortcuts;
-mod soundpad;
+mod soundboard;
 mod state;
 mod system;
 
@@ -75,7 +76,7 @@ pub use shortcuts::{
     BindError, BindingFailure, BindingHealth, BindingId, BindingInfo, Capture, CaptureError,
     CaptureUpdate, GlobalKeys, OnConflict, OwnedShortcut, ShortcutEvent, ShortcutOwner, Shortcuts,
 };
-pub use soundpad::Soundpad;
+pub use soundboard::Soundboard;
 pub use state::{ServiceError, ServiceId};
 pub use system::Backends;
 
@@ -155,7 +156,7 @@ pub struct Services {
     /// The mixer.
     pub audio: Audio,
     /// The sound library.
-    pub soundpad: Soundpad,
+    pub soundboard: Soundboard,
     /// Live pictures and sounds.
     pub media: Media,
     /// Scenes and recordings.
@@ -214,7 +215,8 @@ impl Services {
         }
         let defaults = SettingsStore::in_memory();
         register_sections(&settings, &defaults);
-        keybindings::adopt_soundpad_shortcuts(&settings);
+        renamed::bring_up_to_date(&settings);
+        keybindings::adopt_soundboard_shortcuts(&settings);
 
         let shortcuts = Shortcuts::new(
             &settings,
@@ -236,7 +238,7 @@ impl Services {
         let media = Media::new(&settings, &diagnostics, &audio, &states);
         let services = Self {
             notify: Notifier::new(requests.clone()),
-            soundpad: Soundpad::new(&settings, &diagnostics, &states),
+            soundboard: Soundboard::new(&settings, &diagnostics, &states),
             camera: VirtualCamera::new(&settings, &diagnostics, &recorder, &media, &states),
             media,
             input: Input::new(&settings, &diagnostics, requests.clone(), &states),
@@ -304,7 +306,7 @@ impl Services {
     fn run_start(&self, backends: Backends) {
         let Backends {
             routing,
-            soundpad,
+            soundboard,
             audio,
             capture,
             discord,
@@ -328,9 +330,9 @@ impl Services {
                 all.routing.start(&open, &all.paths, &all.lifecycle);
             });
         }
-        if soundpad {
-            self.step(ServiceId::Soundpad, |all| {
-                all.soundpad.start(
+        if soundboard {
+            self.step(ServiceId::Soundboard, |all| {
+                all.soundboard.start(
                     &all.paths,
                     &all.audio,
                     &all.shortcuts,
@@ -543,7 +545,7 @@ fn register_sections(settings: &SettingsStore, defaults: &SettingsStore) {
         store.register::<CalculatorSettings>();
         store.register::<AudioSettings>();
         store.register::<deck_routing::RoutingConfig>();
-        store.register::<deck_soundpad::SoundpadSettings>();
+        store.register::<deck_soundboard::SoundboardSettings>();
         store.register::<CaptureSettings>();
         store.register::<deck_recorder::RecorderSettings>();
         store.register::<CameraSettings>();

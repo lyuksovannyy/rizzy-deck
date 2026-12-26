@@ -50,7 +50,7 @@ fn everything_starts_without_devices_and_stops_in_reverse() {
     let app = Headless::start(folder.path()).unwrap();
     let all = &app.services;
     assert!(all.audio.mixer().is_ok());
-    assert!(all.soundpad.pad().is_ok());
+    assert!(all.soundboard.pad().is_ok());
     assert!(all.recorder.handle().is_ok());
     assert!(all.macros.engine().is_ok());
     assert!(all.ai.registry().is_ok());
@@ -77,7 +77,7 @@ fn everything_starts_without_devices_and_stops_in_reverse() {
     // sound from the mixer until its files are complete.
     assert!(place(ServiceId::Macros) < place(ServiceId::Input));
     assert!(place(ServiceId::Recorder) < place(ServiceId::Audio));
-    assert!(place(ServiceId::Audio) < place(ServiceId::Soundpad));
+    assert!(place(ServiceId::Audio) < place(ServiceId::Soundboard));
     assert_eq!(
         all.audio.mixer().map(drop),
         Err(ServiceError::Stopped(ServiceId::Audio))
@@ -433,11 +433,11 @@ fn a_channel_of_an_application_is_removed_with_its_output() {
 fn a_held_sound_ends_when_its_board_is_left() {
     let folder = tempfile::tempdir().unwrap();
     let app = Headless::start(folder.path()).unwrap();
-    let change = |settings: &mut deck_soundpad::SoundpadSettings| {
+    let change = |settings: &mut deck_soundboard::SoundboardSettings| {
         settings.current_board_only = true;
     };
     app.services.settings.update(change).unwrap();
-    let pad = app.services.soundpad.pad().unwrap();
+    let pad = app.services.soundboard.pad().unwrap();
     soon("the setting", || pad.settings().current_board_only);
     let file = folder.path().join("long.wav");
     std::fs::write(&file, silence(30)).unwrap();
@@ -446,14 +446,14 @@ fn a_held_sound_ends_when_its_board_is_left() {
     let other = pad
         .edit_library(|library| {
             library.update_sound(&sound, |sound| {
-                sound.mode = deck_soundpad::PlayMode::Hold;
+                sound.mode = deck_soundboard::PlayMode::Hold;
                 sound.shortcut = Some(keys("Ctrl+F5"));
             })?;
             library.add_board("Other")
         })
         .unwrap();
     pad.open_board(&board).unwrap();
-    let id = format!("soundpad:sound.{sound}");
+    let id = format!("soundboard:sound.{sound}");
     let is_bound = |bound: &[deck_hotkeys::HotkeySpec]| bound.iter().any(|spec| spec.id == id);
     assert!(app.keys.wait_for(is_bound));
 
@@ -463,6 +463,125 @@ fn a_held_sound_ends_when_its_board_is_left() {
     // The system lets go of a shortcut that is taken away.
     assert!(app.keys.wait_for(|bound| !is_bound(bound)));
     soon("the end of the sound", || pad.player().voices().is_empty());
+}
+
+/// Turns the files below a folder into those of a version that called it the soundpad.
+fn make_old(folder: &std::path::Path) {
+    for entry in std::fs::read_dir(folder).unwrap() {
+        let path = entry.unwrap().path();
+        let name = path.file_name().unwrap().to_str().unwrap().to_owned();
+        if path.is_dir() {
+            make_old(&path);
+        } else if name.ends_with(".json") || name.ends_with(".toml") {
+            let text = std::fs::read_to_string(&path).unwrap();
+            let old = text
+                .replace("soundboard", "soundpad")
+                .replace("Soundboard", "Soundpad");
+            std::fs::write(&path, old).unwrap();
+        }
+        if name == "soundboard" {
+            std::fs::rename(&path, path.with_file_name("soundpad")).unwrap();
+        }
+    }
+}
+
+#[test]
+fn everything_from_before_the_soundboard_had_its_name_still_works() {
+    let folder = tempfile::tempdir().unwrap();
+    let stop = "soundboard.stop_all";
+    let (sound, channels) = {
+        let app = Headless::start(folder.path()).unwrap();
+        let all = &app.services;
+        let file = folder.path().join("long.wav");
+        std::fs::write(&file, silence(30)).unwrap();
+        let pad = all.soundboard.pad().unwrap();
+        let board = pad.library(|library| library.current_board().id.clone());
+        let sound = pad.import_files(&board, [file]).remove(0).unwrap();
+        let mixer = all.audio.mixer().unwrap();
+        let stream = mixer.channel_for_key("soundboard.stream").unwrap();
+        mixer
+            .set_fader(stream, deck_audio::MixId::Stream, -9.0)
+            .unwrap();
+        (all.settings)
+            .set_value("soundboard.microphone_volume", 0.25)
+            .unwrap();
+        let bound = all
+            .shortcuts
+            .bind(&stop.into(), Some(keys("Ctrl+F7")), OnConflict::Refuse);
+        bound.unwrap();
+        let mut makro = deck_macros::Macro::new("Quiet");
+        makro.press = vec![deck_macros::Action::InvokeCommand(Invocation::new(stop))];
+        all.macros.save(makro).unwrap();
+        let store = all.radial.store().unwrap();
+        store
+            .edit(|library| {
+                let menu = deck_radial::RadialMenu::new("Sounds");
+                let page = menu.pages[0].id.clone();
+                library.menus = vec![menu];
+                let play = Invocation::with_args("soundboard.play", sound.as_str());
+                library.add_item(&page, Some(0), deck_radial::RadialItem::new("Horn", play))?;
+                Ok(())
+            })
+            .unwrap();
+        let channels = mixer.config().channels;
+        all.shutdown();
+        all.save_settings();
+        (sound, channels)
+    };
+    make_old(folder.path());
+    let data = Paths::with_root(folder.path()).data_dir;
+    assert!(data.join("soundpad/library.json").is_file());
+    assert!(!data.join("soundboard").exists());
+
+    let app = Headless::start(folder.path()).unwrap();
+    let all = &app.services;
+    assert_eq!(all.audio.mixer().unwrap().config().channels, channels);
+    let volume = all.settings.get_value("soundboard.microphone_volume");
+    assert_eq!(volume, Some(0.25.into()));
+    assert_eq!(all.shortcuts.of(&stop.into()), Some(keys("Ctrl+F7")));
+    let makro = &all.macros.list()[0];
+    let run = deck_macros::Action::InvokeCommand(Invocation::new(stop));
+    assert_eq!(makro.press, [run]);
+
+    // The item of the menu plays, and so does what still has the old id.
+    let pad = all.soundboard.pad().unwrap();
+    let library = all.radial.library();
+    let horn = library.menus[0].pages[0].slots.get(0).unwrap();
+    assert_eq!(horn.action.command.as_str(), "soundboard.play");
+    all.commands.invoke(&horn.action).unwrap();
+    soon("the sound", || !pad.player().voices().is_empty());
+    (all.commands)
+        .invoke(&Invocation::new("soundpad.stop_all"))
+        .unwrap();
+    soon("silence", || pad.player().voices().is_empty());
+    (all.commands)
+        .invoke(&Invocation::new(format!("soundpad.play.{sound}")))
+        .unwrap();
+    soon("the sound", || !pad.player().voices().is_empty());
+    let commands = all.commands.list();
+    assert!(commands.iter().all(|c| !c.id.is_under("soundpad")));
+
+    // The mixer writes its new names on its own, the settings with their next change.
+    all.save_settings();
+    all.shutdown();
+    let config = Paths::with_root(folder.path()).config_dir;
+    for file in ["settings.toml", "mixer.json"] {
+        let text = std::fs::read_to_string(config.join(file)).unwrap();
+        assert!(!text.to_lowercase().contains("soundpad"), "{file}: {text}");
+        assert!(text.contains("soundboard"), "{file}: {text}");
+    }
+    // Macros and menus have them since they were read.
+    let macros = std::fs::read_dir(data.join("macros")).unwrap();
+    let macros = macros.map(|entry| entry.unwrap().path());
+    let mut checked = 0;
+    for file in macros.chain([data.join("radial/menus.json")]) {
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(!text.contains("soundpad"), "{file:?}: {text}");
+        checked += usize::from(text.contains("soundboard."));
+    }
+    assert_eq!(checked, 2);
+    assert!(!data.join("soundpad").exists());
+    assert!(all.diagnostics.of(ServiceId::Soundboard).is_empty());
 }
 
 /// A silent sound file of this many seconds.
@@ -820,7 +939,7 @@ fn commands_have_icons_and_titles_in_one_style(cx: &mut TestAppContext) {
     let app = Headless::start(folder.path()).unwrap();
     install(cx, &app);
     let commands = app.services.commands.list();
-    for id in ["recorder.start", "soundpad.stop_all", "vcam.toggle"] {
+    for id in ["recorder.start", "soundboard.stop_all", "vcam.toggle"] {
         assert!(
             commands.iter().any(|command| command.id.as_str() == id),
             "no {id}"
@@ -877,7 +996,7 @@ fn the_empty_palette_starts_with_what_the_deck_is_for(cx: &mut TestAppContext) {
         shown[..7],
         [
             "command:recorder.start",
-            "command:soundpad.open",
+            "command:soundboard.open",
             "command:macros.open",
             "command:ai.ask",
             "command:microphone.toggle_mute",
@@ -889,7 +1008,7 @@ fn the_empty_palette_starts_with_what_the_deck_is_for(cx: &mut TestAppContext) {
     assert_eq!(shown[7], "command:recorder.open", "{shown:#?}");
     for unwanted in [
         "command:voice.set",
-        "command:soundpad.play",
+        "command:soundboard.play",
         "command:macros.run",
     ] {
         assert!(!shown.iter().any(|id| id == unwanted), "{unwanted}");

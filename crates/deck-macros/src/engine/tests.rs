@@ -559,7 +559,7 @@ fn the_host_does_the_rest() {
     };
     let entries = run_once(vec![
         Action::InvokeCommand(Invocation::with_args(
-            "soundpad.play",
+            "soundboard.play",
             serde_json::json!({ "id": 1 }),
         )),
         Action::RunProgram {
@@ -584,7 +584,7 @@ fn the_host_does_the_rest() {
     assert_eq!(
         entries,
         [
-            "invoke soundpad.play {\"id\":1}",
+            "invoke soundboard.play {\"id\":1}",
             "start editor a b c",
             "open https://example.com",
             "copy x",

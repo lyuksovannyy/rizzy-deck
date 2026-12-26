@@ -7,7 +7,7 @@
 //! - **An application** ([`Source::Process`]): what it and its child processes play, into whatever
 //!   output. The id has the name of the program, so it is found again after a restart.
 //! - **The desktop** ([`DESKTOP_SOUND`], [`Source::Desktop`]): everything except this program, so
-//!   that the monitor mix and the soundpad are not recorded a second time.
+//!   that the monitor mix and the soundboard are not recorded a second time.
 //!
 //! The last two need Windows 10 2004. Before that, the desktop is what the default output plays, the
 //! deck's own sound included, and there are no applications.

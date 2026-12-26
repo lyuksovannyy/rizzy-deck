@@ -12,7 +12,7 @@ pub mod radial;
 pub mod recorder;
 pub mod settings;
 pub mod shortcuts;
-pub mod soundpad;
+pub mod soundboard;
 
 use gpui_kit::{AnyView, App, AppContext as _, Context, FocusHandle, Render, Window};
 use std::rc::Rc;
@@ -112,7 +112,7 @@ pub fn all() -> &'static [PageEntry] {
     const PAGES: &[PageEntry] = &[
         PageEntry::of::<recorder::RecorderPage>(),
         PageEntry::of::<mixer::MixerPage>(),
-        PageEntry::of::<soundpad::SoundpadPage>(),
+        PageEntry::of::<soundboard::SoundboardPage>(),
         PageEntry::of::<macros::MacrosPage>(),
         PageEntry::of::<radial::RadialPage>(),
         PageEntry::of::<ai::AiPage>(),
@@ -127,8 +127,9 @@ pub fn all() -> &'static [PageEntry] {
 /// How many pages, from the end of [`all`], are at the bottom of the sidebar.
 pub const FOOTER_PAGES: usize = 2;
 
-/// The page with this id.
+/// The page with this id, or the one that had it [before](deck_core::renamed).
 pub fn find(id: &str) -> Option<&'static PageEntry> {
+    let id = &*deck_core::renamed::current(id);
     all().iter().find(|page| page.id == id)
 }
 
@@ -152,5 +153,11 @@ mod tests {
             let icon = Assets.load(&icon_path(page.icon)).unwrap();
             assert!(icon.is_some(), "{}", page.icon);
         }
+    }
+
+    #[test]
+    fn the_former_id_of_a_page_finds_it() {
+        assert_eq!(find("soundpad").unwrap().id, "soundboard");
+        assert!(find("nowhere").is_none());
     }
 }
