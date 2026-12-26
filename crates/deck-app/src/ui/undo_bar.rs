@@ -1,4 +1,4 @@
-use super::{Named as _, ROW_INSET, icon};
+use super::{ActionTooltip as _, Named as _, ROW_INSET, icon};
 use crate::theme::{ActiveTokens as _, radius, text, u};
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::Sizable as _;
@@ -120,7 +120,7 @@ impl RenderOnce for UndoBar {
                     .named("Undo")
                     .map(|this| match &self.action {
                         Some((action, context)) => {
-                            this.tooltip_with_action("Bring it back", &**action, Some(context))
+                            this.tooltip_with_keys("Bring it back", &**action, context, cx)
                         }
                         None => this.tooltip("Bring it back"),
                     })
