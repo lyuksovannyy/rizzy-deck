@@ -883,10 +883,7 @@ impl RadialPage {
                 }
             }
             _ => {
-                let own = BindingId::Owned {
-                    owner: OWNER.into(),
-                    id: id.to_string(),
-                };
+                let own = binding_of(&id);
                 let field = cx.new(|cx| {
                     ShortcutField::new("Shortcut", shortcut, window, cx).belonging_to(own)
                 });
@@ -895,7 +892,13 @@ impl RadialPage {
                     let ShortcutFieldEvent::Changed(shortcut) = event else {
                         return;
                     };
-                    let set = change(cx, |library| library.set_shortcut(&of, *shortcut));
+                    let shortcuts = &Services::global(cx).shortcuts;
+                    let more = shortcuts.starts_with_more_modifiers(*shortcut);
+                    let set = change(cx, |library| {
+                        library.set_shortcut(&of, *shortcut)?;
+                        library.menu_mut(&of)?.more_modifiers = more;
+                        Ok(())
+                    });
                     if let Err(error) = set {
                         let stored = this.library.menu(&of).and_then(|menu| menu.shortcut);
                         field.update(cx, |field, cx| {
@@ -909,6 +912,14 @@ impl RadialPage {
             }
         }
         cx.notify();
+    }
+}
+
+/// What the shortcuts service calls the shortcut of a menu.
+fn binding_of(menu: &MenuId) -> BindingId {
+    BindingId::Owned {
+        owner: OWNER.into(),
+        id: menu.to_string(),
     }
 }
 

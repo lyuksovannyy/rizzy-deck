@@ -24,10 +24,10 @@ use deck_core::injected::{KeyEffect, OwnInput};
 use deck_core::keys::Modifiers;
 use deck_core::platform::Platform;
 use deck_core::settings::{Section, SettingsError, SettingsStore};
-use deck_core::shortcut::{InvalidGlobalShortcut, Shortcut};
+use deck_core::shortcut::{InvalidGlobalShortcut, Shortcut, share_out};
 use deck_hotkeys::{
     BackendKind, BindingState, BindingStatus, CaptureOptions, HotkeyError, HotkeyEvent,
-    HotkeyManager, HotkeySpec, HotkeyState, HotkeyStatus, RawEvent,
+    HotkeyManager, HotkeySpec, HotkeyState, HotkeyStatus, MoreModifiers, RawEvent,
 };
 use deck_palette::PaletteSettings;
 use std::collections::{BTreeMap, BTreeSet};
@@ -68,11 +68,19 @@ pub trait GlobalKeys: Send + Sync {
     fn uses_of(&self, _shortcut: Shortcut) -> Vec<deck_hotkeys::KeyUse> {
         Vec::new()
     }
+    /// [`deck_hotkeys::more_modifiers`]
+    fn more_modifiers(&self) -> MoreModifiers {
+        deck_hotkeys::more_modifiers()
+    }
 }
 
 impl GlobalKeys for HotkeyManager {
     fn uses_of(&self, shortcut: Shortcut) -> Vec<deck_hotkeys::KeyUse> {
         self.uses_of(shortcut)
+    }
+
+    fn more_modifiers(&self) -> MoreModifiers {
+        self.more_modifiers()
     }
 
     fn replace_all(&self, specs: Vec<HotkeySpec>) -> Vec<(HotkeySpec, HotkeyError)> {
@@ -228,6 +236,78 @@ pub struct BindingInfo {
     pub shortcut: Shortcut,
     /// How it is doing.
     pub health: BindingHealth,
+    /// How its further combinations are doing.
+    pub combinations: Combinations,
+}
+
+/// How a binding does with [more modifiers](Shortcut::with_more_modifiers) held.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Combinations {
+    /// Whether it was asked to work with them, and this system can do that.
+    pub is_on: bool,
+    /// Those that run another binding of ours, with what that does.
+    pub elsewhere: Vec<(Shortcut, String)>,
+    /// Those that do not work, with the reason as the end of a sentence.
+    pub missing: Vec<(Shortcut, String)>,
+    /// What serves the binding, while it works.
+    pub backend: Option<BackendKind>,
+    /// Whether the desktop has all of them on one entry of its settings, as KDE does.
+    pub is_one_entry: bool,
+}
+
+impl Combinations {
+    /// What does not work: "Works, but not as Ctrl+F13: another program has it."
+    pub fn problem(&self) -> Option<String> {
+        let mut reasons: Vec<&String> = Vec::new();
+        for (_, why) in &self.missing {
+            if !reasons.contains(&why) {
+                reasons.push(why);
+            }
+        }
+        let mut text = String::new();
+        for (index, why) in reasons.into_iter().enumerate() {
+            let same = self.missing.iter().filter(|(_, other)| other == why);
+            let (names, is_one) = names_of(same.map(|(keys, _)| *keys));
+            let why = match is_one {
+                true => why.clone(),
+                false => why.replace(" has it", " has them"),
+            };
+            text.push_str(match index {
+                0 => "Works, but not as ",
+                _ => " Nor as ",
+            });
+            text.push_str(&format!("{names}: {why}."));
+        }
+        (!text.is_empty()).then_some(text)
+    }
+
+    /// Which run something else of ours: "Ctrl+F13 runs \u{201c}Mute\u{201d} instead."
+    pub fn others(&self) -> Option<String> {
+        let mut titles = (self.elsewhere.iter().map(|(_, title)| title)).collect::<Vec<_>>();
+        titles.sort();
+        titles.dedup();
+        let texts = titles.into_iter().map(|title| {
+            let same = self.elsewhere.iter().filter(|(_, other)| other == title);
+            let (names, is_one) = names_of(same.map(|(keys, _)| *keys));
+            let runs = if is_one { "runs" } else { "run" };
+            format!("{names} {runs} \u{201c}{title}\u{201d} instead.")
+        });
+        let text = texts.collect::<Vec<_>>().join(" ");
+        (!text.is_empty()).then_some(text)
+    }
+}
+
+/// "Ctrl+F13", "Ctrl+F13 and Shift+F13", "Ctrl+F13, Shift+F13 and 5 more". Whether it is only one.
+fn names_of(keys: impl Iterator<Item = Shortcut>) -> (String, bool) {
+    let names: Vec<String> = keys
+        .map(|keys| keys.display_for(Platform::current()))
+        .collect();
+    let text = match names.as_slice() {
+        [first, second, _, _, ..] => format!("{first}, {second} and {} more", names.len() - 2),
+        [most @ .., last] if !most.is_empty() => format!("{} and {last}", most.join(", ")),
+        names => names.concat(),
+    };
+    (text, names.len() == 1)
 }
 
 /// What to do when the keys are taken.
@@ -281,6 +361,8 @@ pub struct OwnedShortcut {
     pub id: String,
     /// The keys.
     pub shortcut: Shortcut,
+    /// Whether it also works with [more modifiers](Shortcut::with_more_modifiers) held.
+    pub more_modifiers: bool,
     /// What it does, for the user and the desktop's own list.
     pub description: String,
 }
@@ -303,18 +385,31 @@ struct Owner {
     events: Sender<ShortcutEvent>,
 }
 
+/// A binding that is wanted.
+#[derive(Debug, Clone)]
+struct Wanted {
+    id: BindingId,
+    title: String,
+    shortcut: Shortcut,
+    /// Whether it wants more modifiers.
+    more: bool,
+}
+
 struct Inner {
     slot: Slot<Arc<dyn GlobalKeys>>,
     owners: Mutex<BTreeMap<String, Owner>>,
     /// The bindings that the system knows, with their keys, by the names that it has for them.
-    bound: Mutex<BTreeMap<String, Shortcut>>,
+    bound: Mutex<BTreeMap<String, (Shortcut, Vec<Shortcut>)>>,
     /// The ones of them that are down.
     held: Mutex<BTreeSet<String>>,
     let_go: Condvar,
     /// The bindings that did not get to the system, and why.
     rejected: Mutex<BTreeMap<BindingId, BindingHealth>>,
     /// The keys that carry out a binding right now; see [`in_force`].
-    in_force: Mutex<BTreeMap<BindingId, Shortcut>>,
+    in_force: Mutex<BTreeMap<BindingId, Vec<Shortcut>>>,
+    /// The combinations that other bindings of ours have, with what those do.
+    elsewhere: Mutex<BTreeMap<BindingId, Vec<(Shortcut, String)>>>,
+    combinations: Mutex<BTreeMap<BindingId, Combinations>>,
     /// The bindings that the system has taken or refused, with the keys that it was asked for.
     answered: Mutex<BTreeMap<BindingId, Shortcut>>,
     capture_problem: Mutex<Option<String>>,
@@ -363,6 +458,8 @@ impl Shortcuts {
             let_go: Condvar::new(),
             rejected: Mutex::default(),
             in_force: Mutex::default(),
+            elsewhere: Mutex::default(),
+            combinations: Mutex::default(),
             answered: Mutex::default(),
             capture_problem: Mutex::default(),
             settings: settings.clone(),
@@ -499,23 +596,29 @@ impl Shortcuts {
     }
 
     /// The bindings that are wanted, in the order in which they get their keys.
-    fn wanted(&self) -> Vec<(BindingId, String, Shortcut)> {
+    fn wanted(&self) -> Vec<Wanted> {
         let bindings = Bindings::load(&self.0.settings);
         let mut commands = self.0.commands.list_with_former();
         commands.retain(|command| !command.needs_args);
         commands.sort_by(|a, b| a.id.cmp(&b.id));
         let commands = commands.into_iter().filter_map(|command| {
-            let shortcut = bindings.of(&command)?;
-            Some((BindingId::Command(command.id), command.title, shortcut))
+            Some(Wanted {
+                shortcut: bindings.of(&command)?,
+                more: bindings.has_more_modifiers(command.id.as_str()),
+                id: BindingId::Command(command.id),
+                title: command.title,
+            })
         });
         let owners = lock(&self.0.owners);
         let owned = owners.iter().flat_map(|(owner, owned)| {
-            owned.shortcuts.iter().map(|shortcut| {
-                let id = BindingId::Owned {
+            owned.shortcuts.iter().map(|shortcut| Wanted {
+                id: BindingId::Owned {
                     owner: owner.clone(),
                     id: shortcut.id.clone(),
-                };
-                (id, shortcut.description.clone(), shortcut.shortcut)
+                },
+                title: shortcut.description.clone(),
+                shortcut: shortcut.shortcut,
+                more: shortcut.more_modifiers,
             })
         });
         commands.chain(owned).collect()
@@ -533,7 +636,13 @@ impl Shortcuts {
 
     /// Makes the system know exactly the bindings that are wanted.
     fn apply(&self, keys: &dyn GlobalKeys) {
-        let (specs, mut rejected) = plan(self.wanted());
+        let can_have_more = can_have_more(keys.more_modifiers());
+        let Plan {
+            specs,
+            mut rejected,
+            elsewhere,
+        } = plan(self.wanted(), can_have_more);
+        *lock(&self.0.elsewhere) = elsewhere;
         let ids: BTreeMap<String, BindingId> = specs
             .iter()
             .map(|(id, spec)| (spec.id.clone(), id.clone()))
@@ -579,8 +688,9 @@ impl Shortcuts {
         let wanted = self.wanted();
         *lock(&self.0.in_force) = in_force(&wanted, status);
         *lock(&self.0.answered) = answered(&wanted, status, &lock(&self.0.rejected));
+        *lock(&self.0.combinations) = self.combinations(&wanted, status);
         let titles: BTreeMap<BindingId, String> = (wanted.into_iter())
-            .map(|(id, title, _)| (id, title))
+            .map(|wanted| (wanted.id, wanted.title))
             .collect();
         problems.extend(lock(&self.0.rejected).iter().map(|(id, health)| {
             let title = titles.get(id).cloned().unwrap_or_else(|| id.to_string());
@@ -596,6 +706,35 @@ impl Shortcuts {
         }));
         (self.0.diagnostics).replace(ServiceId::Shortcuts, "binding:", problems);
         self.0.changes.publish(());
+    }
+
+    /// How the bindings do with more modifiers held.
+    fn combinations(
+        &self,
+        wanted: &[Wanted],
+        status: &HotkeyStatus,
+    ) -> BTreeMap<BindingId, Combinations> {
+        let how = self.more_modifiers();
+        let can_have_more = can_have_more(how);
+        let elsewhere = lock(&self.0.elsewhere);
+        let of = |wanted: &Wanted| {
+            let binding = (status.binding(&wanted.id.to_string()))
+                .filter(|it| it.state == BindingState::Active && it.shortcut == wanted.shortcut);
+            let is_on = wanted.more && can_have_more;
+            let backend = binding.and_then(|it| it.backend);
+            Combinations {
+                is_on,
+                elsewhere: (elsewhere.get(&wanted.id).cloned())
+                    .filter(|_| is_on)
+                    .unwrap_or_default(),
+                missing: binding.map(|it| it.missing.clone()).unwrap_or_default(),
+                backend,
+                is_one_entry: how == MoreModifiers::Quiet && backend == Some(BackendKind::Portal),
+            }
+        };
+        (wanted.iter())
+            .map(|wanted| (wanted.id.clone(), of(wanted)))
+            .collect()
     }
 
     fn dispatch(&self, event: &HotkeyEvent) {
@@ -624,9 +763,10 @@ impl Shortcuts {
     }
 
     fn note_held(&self, id: &str, pressed: bool) {
-        // Without a modifier there is nothing in it that would change another shortcut.
+        // Without a modifier there is nothing in it that would change another shortcut. What the user holds
+        // besides it is not a part of it, and letting go of the key says nothing about that.
         let has_modifiers = (lock(&self.0.bound).get(id))
-            .is_some_and(|shortcut| shortcut.modifiers != Modifiers::NONE);
+            .is_some_and(|(shortcut, _)| shortcut.modifiers != Modifiers::NONE);
         let mut held = lock(&self.0.held);
         if pressed && has_modifiers {
             held.insert(id.to_owned());
@@ -640,7 +780,7 @@ impl Shortcuts {
     /// now may never be reported as released.
     fn note_bound(&self, specs: &[HotkeySpec]) {
         let new: BTreeMap<_, _> = (specs.iter())
-            .map(|spec| (spec.id.clone(), spec.shortcut))
+            .map(|spec| (spec.id.clone(), (spec.shortcut, spec.also.clone())))
             .collect();
         let old = std::mem::replace(&mut *lock(&self.0.bound), new.clone());
         lock(&self.0.held).retain(|id| new.contains_key(id) && new.get(id) == old.get(id));
@@ -698,9 +838,16 @@ impl Shortcuts {
     pub fn list(&self) -> Vec<BindingInfo> {
         let status = self.0.slot.get().map(|keys| keys.status()).ok();
         let rejected = lock(&self.0.rejected).clone();
+        let combinations = lock(&self.0.combinations).clone();
         self.wanted()
             .into_iter()
-            .map(|(id, title, shortcut)| {
+            .map(|wanted| {
+                let Wanted {
+                    id,
+                    title,
+                    shortcut,
+                    ..
+                } = wanted;
                 let known = || {
                     let binding = status.as_ref()?.binding(&id.to_string())?;
                     Some(BindingHealth::System(binding.clone()))
@@ -711,6 +858,7 @@ impl Shortcuts {
                     .or_else(known)
                     .unwrap_or(BindingHealth::Unknown);
                 BindingInfo {
+                    combinations: combinations.get(&id).cloned().unwrap_or_default(),
                     id,
                     title,
                     shortcut,
@@ -720,16 +868,70 @@ impl Shortcuts {
             .collect()
     }
 
+    /// How a shortcut gets to work with more modifiers held on this system. Cheap.
+    pub fn more_modifiers(&self) -> MoreModifiers {
+        let keys = self.0.slot.get();
+        keys.map_or_else(
+            |_| deck_hotkeys::more_modifiers(),
+            |keys| keys.more_modifiers(),
+        )
+    }
+
+    /// Whether a shortcut that the user has just recorded is to work with more modifiers held. Not where
+    /// that costs the user something.
+    pub fn starts_with_more_modifiers(&self, shortcut: Option<Shortcut>) -> bool {
+        self.more_modifiers() == MoreModifiers::Quiet
+            && shortcut.is_some_and(Shortcut::suggests_more_modifiers)
+    }
+
+    /// How a binding does with more modifiers held. Cheap: it does not ask the system.
+    pub fn combinations_of(&self, id: &BindingId) -> Combinations {
+        let combinations = lock(&self.0.combinations);
+        combinations.get(id).cloned().unwrap_or_default()
+    }
+
+    /// The line for the configuration of Hyprland that runs a binding whatever modifiers are held. The key
+    /// is named by its code, since most layouts have another name for F13.
+    pub fn hyprland_bind(&self, id: &BindingId, shortcut: Shortcut) -> Option<String> {
+        let names = [
+            (Modifiers::META, "SUPER"),
+            (Modifiers::CTRL, "CTRL"),
+            (Modifiers::ALT, "ALT"),
+            (Modifiers::SHIFT, "SHIFT"),
+        ];
+        let held = names
+            .iter()
+            .filter(|(one, _)| shortcut.modifiers.contains(*one));
+        let mut keys: Vec<String> = held.map(|(_, name)| (*name).to_owned()).collect();
+        // Counted as X11 does.
+        keys.push(format!("code:{}", shortcut.key()?.to_evdev() + 8));
+        let (keys, app) = (keys.join(" + "), super::system::DESKTOP_ID);
+        Some(format!(
+            "hl.bind(\"{keys}\", hl.dsp.global(\"{app}:{id}\"), {{ ignore_mods = true }})"
+        ))
+    }
+
+    /// Whether the shortcut of a command also works with more modifiers held, as far as it is up to the
+    /// settings.
+    pub fn has_more_modifiers(&self, command: &CommandId) -> bool {
+        Bindings::load(&self.0.settings).has_more_modifiers(command.as_str())
+    }
+
+    /// Lets the shortcut of a command also work with more modifiers held, or no longer.
+    pub fn set_more_modifiers(&self, command: &CommandId, on: bool) -> Result<(), SettingsError> {
+        keybindings::store_more_modifiers(&self.0.settings, command.as_str(), on)
+    }
+
     /// Whether pressing these keys carries out a binding right now. Cheap: it does not ask the
     /// system.
     pub fn is_in_force(&self, shortcut: Shortcut) -> bool {
-        (lock(&self.0.in_force).values()).any(|keys| *keys == shortcut)
+        (lock(&self.0.in_force).values()).any(|keys| keys.contains(&shortcut))
     }
 
     /// The bindings that these keys carry out right now.
     pub fn in_force_on(&self, shortcut: Shortcut) -> Vec<BindingId> {
         let in_force = lock(&self.0.in_force);
-        let found = in_force.iter().filter(|(_, keys)| **keys == shortcut);
+        let found = in_force.iter().filter(|(_, keys)| keys.contains(&shortcut));
         found.map(|(id, _)| id.clone()).collect()
     }
 
@@ -743,10 +945,10 @@ impl Shortcuts {
         }
         let wanted = self.wanted();
         let named = uses.into_iter().filter_map(|found| {
-            let (id, title, _) = wanted.iter().find(|(id, ..)| id.to_string() == found.id)?;
+            let binding = (wanted.iter()).find(|wanted| wanted.id.to_string() == found.id)?;
             Some(KeyUse {
-                id: id.clone(),
-                title: title.clone(),
+                id: binding.id.clone(),
+                title: binding.title.clone(),
                 effect: found.effect,
                 is_exact: found.is_exact,
             })
@@ -774,10 +976,10 @@ impl Shortcuts {
     }
 
     /// The keys that carry out this binding right now, which are not those that were asked for
-    /// where the desktop gave it others. `None` while pressing them does nothing. Cheap, like
-    /// [`Self::is_in_force`].
-    pub fn keys_in_force(&self, id: &BindingId) -> Option<Shortcut> {
-        lock(&self.0.in_force).get(id).copied()
+    /// where the desktop gave it others. Those that were asked for come first. None while pressing them
+    /// does nothing. Cheap, like [`Self::is_in_force`].
+    pub fn keys_in_force(&self, id: &BindingId) -> Vec<Shortcut> {
+        lock(&self.0.in_force).get(id).cloned().unwrap_or_default()
     }
 
     /// The system's own view, with the backends and why some are not available. May take a moment.
@@ -790,17 +992,12 @@ impl Shortcuts {
         self.0.changes.subscribe()
     }
 
-    /// Who has these keys, not counting `except`.
+    /// Who has these keys as its own, not counting `except`. One that only has them as a further
+    /// combination gives way.
     pub fn taken_by(&self, shortcut: Shortcut, except: Option<&BindingId>) -> Option<BindingInfo> {
         let mut wanted = self.wanted().into_iter();
-        let (id, title, shortcut) =
-            wanted.find(|(id, _, keys)| *keys == shortcut && Some(id) != except)?;
-        Some(BindingInfo {
-            id,
-            title,
-            shortcut,
-            health: BindingHealth::Unknown,
-        })
+        let is_it = |it: &Wanted| it.shortcut == shortcut && Some(&it.id) != except;
+        wanted.find(is_it).map(Wanted::into_info)
     }
 
     /// Gives a command these keys, or none at all with `None`. Takes effect at once and is saved.
@@ -817,13 +1014,19 @@ impl Shortcuts {
             .get(command.as_str())
             .ok_or_else(|| BindError::UnknownCommand(command.clone()))?;
         let Some(shortcut) = shortcut else {
-            keybindings::store(&self.0.settings, vec![(entry, Some(Binding::Unbound))])?;
+            let choice = vec![(entry, Some(Binding::Unbound))];
+            keybindings::store(&self.0.settings, choice, false)?;
             return Ok(());
         };
         shortcut.is_valid_global()?;
         let mut choices = self.make_room(command, shortcut, on_conflict)?;
+        // Other keys have a default of their own.
+        let with_more = match self.of(command) == Some(shortcut) {
+            true => self.has_more_modifiers(command),
+            false => self.starts_with_more_modifiers(Some(shortcut)),
+        };
         choices.push((entry, Some(Binding::Keys(shortcut))));
-        keybindings::store(&self.0.settings, choices)?;
+        keybindings::store(&self.0.settings, choices, with_more)?;
         Ok(())
     }
 
@@ -839,7 +1042,7 @@ impl Shortcuts {
             None => Vec::new(),
         };
         choices.push((entry, None));
-        keybindings::store(&self.0.settings, choices)?;
+        keybindings::store(&self.0.settings, choices, false)?;
         Ok(())
     }
 
@@ -847,7 +1050,7 @@ impl Shortcuts {
     /// has by now is left without one; these are returned, each with who has its keys.
     pub fn reset_all(&self) -> Result<Vec<(Command, BindingInfo)>, BindError> {
         let owned: Vec<_> = (self.wanted().into_iter())
-            .filter(|(id, ..)| matches!(id, BindingId::Owned { .. }))
+            .filter(|wanted| matches!(wanted.id, BindingId::Owned { .. }))
             .collect();
         let mut choices = Vec::new();
         let mut left = Vec::new();
@@ -856,21 +1059,15 @@ impl Shortcuts {
                 continue;
             }
             let default = default_of(&command);
-            let holder = (owned.iter()).find(|(_, _, keys)| Some(*keys) == default);
-            if let Some((id, title, shortcut)) = holder.cloned() {
-                let holder = BindingInfo {
-                    id,
-                    title,
-                    shortcut,
-                    health: BindingHealth::Unknown,
-                };
-                left.push((command.clone(), holder));
+            let holder = (owned.iter()).find(|wanted| Some(wanted.shortcut) == default);
+            if let Some(holder) = holder.cloned() {
+                left.push((command.clone(), holder.into_info()));
                 choices.push((command, Some(Binding::Unbound)));
             } else {
                 choices.push((command, None));
             }
         }
-        keybindings::store(&self.0.settings, choices)?;
+        keybindings::store(&self.0.settings, choices, false)?;
         Ok(left)
     }
 
@@ -883,10 +1080,11 @@ impl Shortcuts {
         on_conflict: OnConflict,
     ) -> Result<Vec<(Command, Option<Binding>)>, BindError> {
         let mut losers = Vec::new();
-        for (id, title, keys) in self.wanted() {
-            if keys != shortcut {
+        for wanted in self.wanted() {
+            if wanted.shortcut != shortcut {
                 continue;
             }
+            let Wanted { id, title, .. } = wanted;
             match &id {
                 BindingId::Command(id) if id == command => {}
                 BindingId::Command(id) if on_conflict == OnConflict::Replace => {
@@ -1018,35 +1216,35 @@ struct Sources {
 /// The bindings that work, with the keys that carry them out. One that is about to work counts, so
 /// that nothing flickers while it is set up. One that waits for an answer of the user, that failed
 /// or that was refused does not: its keys do nothing.
-fn in_force(
-    wanted: &[(BindingId, String, Shortcut)],
-    status: &HotkeyStatus,
-) -> BTreeMap<BindingId, Shortcut> {
-    let keys_of = |id: &BindingId, wanted: Shortcut| {
-        let binding = status.binding(&id.to_string())?;
+fn in_force(wanted: &[Wanted], status: &HotkeyStatus) -> BTreeMap<BindingId, Vec<Shortcut>> {
+    let keys_of = |wanted: &Wanted| {
+        let binding = status.binding(&wanted.id.to_string())?;
         // The system has not heard of a change yet.
-        if binding.shortcut != wanted {
+        if binding.shortcut != wanted.shortcut {
             return None;
         }
-        let keys = match binding.state {
-            BindingState::Active => binding.effective.unwrap_or(wanted),
-            BindingState::Starting => wanted,
+        let asked = std::iter::once(&binding.shortcut).chain(&binding.also);
+        let mut keys: Vec<Shortcut> = match binding.state {
+            BindingState::Active if !binding.keys.is_empty() => binding.keys.clone(),
+            BindingState::Active | BindingState::Starting => asked.copied().collect(),
             BindingState::WaitingForUser | BindingState::Disabled | BindingState::Failed => {
                 return None;
             }
         };
         // Whatever the desktop's wording was read as, typing and moving must go on.
-        keys.is_valid_global().is_ok().then_some(keys)
+        keys.retain(|keys| keys.is_valid_global().is_ok());
+        keys.sort_by_key(|keys| *keys != wanted.shortcut);
+        (!keys.is_empty()).then_some(keys)
     };
     let wanted = wanted.iter();
     wanted
-        .filter_map(|(id, _, shortcut)| Some((id.clone(), keys_of(id, *shortcut)?)))
+        .filter_map(|wanted| Some((wanted.id.clone(), keys_of(wanted)?)))
         .collect()
 }
 
 /// The bindings about which the system has said yes or no, or that were not even passed on to it.
 fn answered(
-    wanted: &[(BindingId, String, Shortcut)],
+    wanted: &[Wanted],
     status: &HotkeyStatus,
     rejected: &BTreeMap<BindingId, BindingHealth>,
 ) -> BTreeMap<BindingId, Shortcut> {
@@ -1057,22 +1255,51 @@ fn answered(
             })
     };
     (wanted.iter())
-        .filter(|(id, _, shortcut)| is_answered(id, *shortcut))
-        .map(|(id, _, shortcut)| (id.clone(), *shortcut))
+        .filter(|wanted| is_answered(&wanted.id, wanted.shortcut))
+        .map(|wanted| (wanted.id.clone(), wanted.shortcut))
         .collect()
 }
 
-/// Gives each shortcut to the first binding that wants it.
-fn plan(
-    wanted: Vec<(BindingId, String, Shortcut)>,
-) -> (
-    Vec<(BindingId, HotkeySpec)>,
-    BTreeMap<BindingId, BindingHealth>,
-) {
+impl Wanted {
+    fn into_info(self) -> BindingInfo {
+        BindingInfo {
+            id: self.id,
+            title: self.title,
+            shortcut: self.shortcut,
+            health: BindingHealth::Unknown,
+            combinations: Combinations::default(),
+        }
+    }
+}
+
+/// Whether bindings can ask for more modifiers here.
+const fn can_have_more(how: MoreModifiers) -> bool {
+    matches!(how, MoreModifiers::Quiet | MoreModifiers::Listed)
+}
+
+/// What the system is to know.
+struct Plan {
+    specs: Vec<(BindingId, HotkeySpec)>,
+    /// The bindings that are not passed on, and why.
+    rejected: BTreeMap<BindingId, BindingHealth>,
+    /// The combinations that a binding would have if they were not another's, with what that one does.
+    elsewhere: BTreeMap<BindingId, Vec<(Shortcut, String)>>,
+}
+
+/// Gives each shortcut to the first binding that wants it, and then the further combinations as
+/// [`share_out`] says.
+fn plan(wanted: Vec<Wanted>, can_have_more: bool) -> Plan {
     let mut taken: BTreeMap<Shortcut, String> = BTreeMap::new();
     let mut rejected = BTreeMap::new();
     let mut specs = Vec::new();
-    for (id, title, shortcut) in wanted {
+    let mut own = Vec::new();
+    for wanted in wanted {
+        let Wanted {
+            id,
+            title,
+            shortcut,
+            more,
+        } = wanted;
         if let Err(error) = shortcut.is_valid_global() {
             rejected.insert(id, BindingHealth::Refused(error.to_string()));
         } else if let Some(with) = taken.get(&shortcut) {
@@ -1081,9 +1308,29 @@ fn plan(
             taken.insert(shortcut, title.clone());
             let spec = HotkeySpec::new(id.to_string(), shortcut, title);
             specs.push((id, spec));
+            own.push((shortcut, more && can_have_more));
         }
     }
-    (specs, rejected)
+    let shares = share_out(&own);
+    for (share, (_, spec)) in shares.iter().zip(&specs) {
+        let share = share.iter().map(|keys| (*keys, spec.description.clone()));
+        taken.extend(share);
+    }
+    let mut elsewhere = BTreeMap::new();
+    for ((share, (id, spec)), (shortcut, more)) in shares.into_iter().zip(&mut specs).zip(own) {
+        if more {
+            let all = shortcut.with_more_modifiers().into_iter();
+            let lost = all.filter(|keys| !share.contains(keys));
+            let lost = lost.filter_map(|keys| Some((keys, taken.get(&keys)?.clone())));
+            elsewhere.insert(id.clone(), lost.collect());
+        }
+        spec.also = share;
+    }
+    Plan {
+        specs,
+        rejected,
+        elsewhere,
+    }
 }
 
 /// A feature's shortcuts that are not commands. Dropping it gives them back.
@@ -1132,6 +1379,7 @@ impl ShortcutOwner {
         let new = OwnedShortcut {
             id: id.into(),
             shortcut,
+            more_modifiers: false,
             description: description.into(),
         };
         self.change(|shortcuts| {
@@ -1209,6 +1457,74 @@ mod tests {
         text.parse().unwrap()
     }
 
+    fn wanted(id: &BindingId, title: &str, shortcut: &str, more: bool) -> Wanted {
+        Wanted {
+            id: id.clone(),
+            title: title.into(),
+            shortcut: keys(shortcut),
+            more,
+        }
+    }
+
+    #[test]
+    fn combinations_are_shared_out_and_say_who_has_them() {
+        let id = |id: &str| BindingId::Command(id.into());
+        let list = || {
+            vec![
+                wanted(&id("a"), "Voice", "F13", true),
+                wanted(&id("b"), "Mute", "Ctrl+F13", false),
+                // Refused, so it takes nothing from the first one.
+                wanted(&id("c"), "Clash", "Ctrl+F13", true),
+            ]
+        };
+        let shared = plan(list(), true);
+        assert_eq!(shared.specs.len(), 2);
+        assert_eq!(shared.specs[0].1.also.len(), 6);
+        assert!(shared.specs[1].1.also.is_empty());
+        let mute = [(keys("Ctrl+F13"), "Mute".to_owned())];
+        assert_eq!(shared.elsewhere[&id("a")], mute);
+        // Where the system cannot do it, nothing is asked for.
+        let without = plan(list(), false);
+        assert!(without.specs.iter().all(|(_, spec)| spec.also.is_empty()));
+        assert!(without.elsewhere.is_empty());
+    }
+
+    #[test]
+    fn combinations_that_do_not_work_are_named() {
+        let show = |text: &str| keys(text).display_for(Platform::current());
+        let because = |list: &[(&str, &str)]| Combinations {
+            missing: (list.iter())
+                .map(|(text, why)| (keys(text), (*why).to_owned()))
+                .collect(),
+            ..Combinations::default()
+        };
+        let taken = "another program has it";
+        let one = because(&[("Ctrl+F13", taken)]).problem();
+        let [ctrl, shift] = ["Ctrl+F13", "Shift+F13"].map(show);
+        let expected = format!("Works, but not as {ctrl}: another program has it.");
+        assert_eq!(one, Some(expected));
+        let two = because(&[("Ctrl+F13", taken), ("Shift+F13", taken)]).problem();
+        let expected = format!("Works, but not as {ctrl} and {shift}: another program has them.");
+        assert_eq!(two, Some(expected));
+        let gone = "removed in the desktop's settings";
+        let many = [("Ctrl+F13", taken), ("Shift+F13", gone)];
+        let expected = format!(
+            "Works, but not as {ctrl}: another program has it. Nor as {shift}: removed in the \
+             desktop's settings."
+        );
+        assert_eq!(because(&many).problem(), Some(expected));
+        let mixed = [("Ctrl+F13", taken), ("Alt+F13", gone), ("Shift+F13", taken)];
+        let mixed = because(&mixed).problem().unwrap();
+        assert_eq!(mixed.matches("another program").count(), 1, "{mixed}");
+        assert_eq!(Combinations::default().problem(), None);
+        let others = Combinations {
+            elsewhere: vec![(keys("Ctrl+F13"), "Mute".into())],
+            ..Combinations::default()
+        };
+        let expected = format!("{ctrl} runs \u{201c}Mute\u{201d} instead.");
+        assert_eq!(others.others(), Some(expected));
+    }
+
     #[test]
     fn a_failure_names_the_remedy_for_its_cause() {
         let backend = |backend, available, message: &str| BackendStatus {
@@ -1225,8 +1541,10 @@ mod tests {
             id: "a:b".into(),
             description: "B".into(),
             shortcut: keys(shortcut),
+            also: Vec::new(),
             effective_text: None,
-            effective: None,
+            keys: Vec::new(),
+            missing: Vec::new(),
             state: BindingState::Failed,
             backend: None,
             consumed: false,
@@ -1273,8 +1591,10 @@ mod tests {
                     id: id.to_string(),
                     description: "One".into(),
                     shortcut: keys("F2"),
+                    also: vec![keys("Ctrl+F2")],
                     effective_text: None,
-                    effective: effective.map(keys),
+                    keys: effective.map(keys).into_iter().collect(),
+                    missing: Vec::new(),
                     state,
                     backend: None,
                     consumed: true,
@@ -1285,24 +1605,26 @@ mod tests {
                 capture_problem: None,
             };
             let wanted = [
-                (id.clone(), "One".into(), keys(asked)),
+                wanted(&id, "One", asked, true),
                 // It lost its keys to the other one, so the system does not know it.
-                (other.clone(), "Command".into(), keys(asked)),
+                wanted(&other, "Command", asked, false),
             ];
             let found = in_force(&wanted, &status);
             assert!(!found.contains_key(&other));
-            found.get(&id).copied()
+            let found = found.get(&id).cloned().unwrap_or_default();
+            found.iter().map(Shortcut::to_string).collect::<Vec<_>>()
         };
+        let none = [""; 0];
         use BindingState::*;
-        assert_eq!(found("F2", Active, Some("F2")), Some(keys("F2")));
-        assert_eq!(found("F2", Active, None), Some(keys("F2")));
-        assert_eq!(found("F2", Active, Some("F9")), Some(keys("F9")));
-        assert_eq!(found("F2", Active, Some("A")), None);
-        assert_eq!(found("F2", Starting, None), Some(keys("F2")));
+        assert_eq!(found("F2", Active, Some("F2")), ["F2"]);
+        assert_eq!(found("F2", Active, None), ["F2", "Ctrl+F2"], "not told");
+        assert_eq!(found("F2", Active, Some("F9")), ["F9"]);
+        assert_eq!(found("F2", Active, Some("A")), none);
+        assert_eq!(found("F2", Starting, None), ["F2", "Ctrl+F2"]);
         for state in [WaitingForUser, Disabled, Failed] {
-            assert_eq!(found("F2", state, Some("F2")), None, "{state:?}");
+            assert_eq!(found("F2", state, Some("F2")), none, "{state:?}");
         }
-        assert_eq!(found("F3", Active, Some("F2")), None, "old news");
+        assert_eq!(found("F3", Active, Some("F2")), none, "old news");
     }
 
     #[test]
@@ -1316,7 +1638,7 @@ mod tests {
             &OwnInput::default(),
         );
         let id = BindingId::Command("a.b".into());
-        lock(&shortcuts.0.in_force).insert(id.clone(), keys("F2"));
+        lock(&shortcuts.0.in_force).insert(id.clone(), vec![keys("F2")]);
         assert!(shortcuts.is_in_force(keys("F2")));
         assert_eq!(shortcuts.in_force_on(keys("F2")), [id]);
         let changes = shortcuts.subscribe();
@@ -1332,12 +1654,15 @@ mod tests {
             owner: "macros".into(),
             id: id.into(),
         };
-        let (specs, rejected) = plan(vec![
-            (command.clone(), "Command".into(), keys("Ctrl+F5")),
-            (owned("one"), "One".into(), keys("Ctrl+F5")),
-            (owned("two"), "Two".into(), keys("Ctrl+F6")),
-            (owned("three"), "Three".into(), keys("A")),
-        ]);
+        let list = vec![
+            wanted(&command, "Command", "Ctrl+F5", false),
+            wanted(&owned("one"), "One", "Ctrl+F5", false),
+            wanted(&owned("two"), "Two", "Ctrl+F6", false),
+            wanted(&owned("three"), "Three", "A", false),
+        ];
+        let Plan {
+            specs, rejected, ..
+        } = plan(list, true);
         let ids: Vec<_> = specs.iter().map(|(_, spec)| spec.id.as_str()).collect();
         assert_eq!(ids, ["command:a.b", "macros:two"]);
         assert_eq!(

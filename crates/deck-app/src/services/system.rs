@@ -23,7 +23,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 /// How the desktop knows the application where it wants a name in reverse domain notation.
-const DESKTOP_ID: &str = "app.rizzydeck.RizzyDeck";
+pub(super) const DESKTOP_ID: &str = "app.rizzydeck.RizzyDeck";
 
 /// Which back ends [`Services::start`] starts, and how it opens them. What is `None` or false stays
 /// off. Tests take [`Backends::none`] or [`Headless::backends`](super::headless::Headless::backends) and change fields.

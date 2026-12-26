@@ -379,18 +379,57 @@ pub struct Replaced {
 
 /// What this binding took its keys from, while it is in force.
 pub fn replaced_by(id: &BindingId, cx: &App) -> Option<Replaced> {
-    let keys = shortcuts(cx)?.keys_in_force(id)?;
+    let keys = shortcuts(cx)?.keys_in_force(id);
     let command = match id {
         BindingId::Command(id) => Some(id.as_str()),
         BindingId::Owned { .. } => None,
     };
-    describe(keys, command, ALL)
+    let (own, more) = keys.split_first()?;
+    let own = describe(*own, command, ALL);
+    // One that it has besides its own, so the user may not expect it.
+    let more = (more.iter()).filter_map(|keys| describe_more(*keys, command, ALL));
+    own.into_iter().chain(more).reduce(|all, next| Replaced {
+        text: format!("{} {}", all.text, next.text).into(),
+        detail: format!("{} {}", all.detail, next.detail).into(),
+    })
 }
 
 /// How many are named before the rest is only counted.
 const MOST_NAMED: usize = 3;
 
 fn describe(keys: Shortcut, command: Option<&str>, all: &[&BuiltinKey]) -> Option<Replaced> {
+    let (named, was) = used_for(keys, command, all)?;
+    let keys = keys.display_for(Platform::current());
+    Some(Replaced {
+        text: format!("Replaces {named} in this app.").into(),
+        detail: format!(
+            "In this app {keys} was for {was}. Remove this shortcut or choose other keys to get it \
+             back."
+        )
+        .into(),
+    })
+}
+
+/// The same for a further combination of a shortcut.
+fn describe_more(keys: Shortcut, command: Option<&str>, all: &[&BuiltinKey]) -> Option<Replaced> {
+    let (named, was) = used_for(keys, command, all)?;
+    let keys = keys.display_for(Platform::current());
+    Some(Replaced {
+        text: format!("{keys} was for {named} in this app.").into(),
+        detail: format!(
+            "In this app {keys} was for {was}. It belongs to this shortcut too, as that also works \
+             with more modifiers held."
+        )
+        .into(),
+    })
+}
+
+/// What the keys do in this app: in short, and with the places.
+fn used_for(
+    keys: Shortcut,
+    command: Option<&str>,
+    all: &[&BuiltinKey],
+) -> Option<(String, String)> {
     let same = |key: &BuiltinKey| command.is_some_and(|id| key.same_as.contains(&id));
     let mut found: Vec<(&str, Vec<&str>)> = Vec::new();
     let gone = all.iter().filter(|key| key.shortcut() == Some(keys));
@@ -413,16 +452,7 @@ fn describe(keys: Shortcut, command: Option<&str>, all: &[&BuiltinKey]) -> Optio
     }
     let with_places = found.iter();
     let with_places = with_places.map(|(title, at)| format!("{title} ({})", at.join(", ")));
-    let was = listed(&with_places.collect::<Vec<_>>());
-    let keys = keys.display_for(Platform::current());
-    Some(Replaced {
-        text: format!("Replaces {} in this app.", listed(&named)).into(),
-        detail: format!(
-            "In this app {keys} was for {was}. Remove this shortcut or choose other keys to get it \
-             back."
-        )
-        .into(),
-    })
+    Some((listed(&named), listed(&with_places.collect::<Vec<_>>())))
 }
 
 /// "A", "A and B", "A, B and C".
@@ -481,6 +511,11 @@ mod tests {
             Some("Replaces New macro, New chat and Add board in this app.")
         );
         assert_eq!(text("F9", None), None);
+        let more = describe_more(keys::parse("Shift+F6").unwrap(), None, ALL).unwrap();
+        assert!(
+            more.text.contains(" was for Previous ") && more.text.ends_with(" in this app."),
+            "{more:?}"
+        );
         assert_eq!(text("Shift+F2", None), None);
     }
 
