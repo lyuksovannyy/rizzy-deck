@@ -1,6 +1,6 @@
 [package]
 name = "deck-hotkeys"
-description = "Global shortcuts for rizzy-deck: XDG portal, evdev, X11, Windows and macOS"
+description = "Global shortcuts for rizzy-deck: XDG portal, X11, Windows and macOS"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

@@ -7,7 +7,7 @@ use crate::{BackendKind, HotkeyError};
 use deck_core::platform::{NO_INPUT_DEVICES_ENV, PlatformError};
 use deck_core::shortcut::Shortcut;
 
-/// Whether a backend reads input devices, installs hooks or takes keys from other programs. The
+/// Whether a backend watches the keyboard, installs hooks or takes keys from other programs. The
 /// portal does not: the desktop has the keys there, and asks the user.
 pub(crate) const fn touches_input(kind: BackendKind) -> bool {
     !matches!(kind, BackendKind::Portal)
@@ -110,15 +110,8 @@ mod tests {
 
     #[test]
     fn no_backend_that_touches_the_input_is_used() {
-        use BackendKind::{Evdev, MacEventTap, MacHotkey, WindowsHook, WindowsHotkey, X11};
-        for kind in [
-            Evdev,
-            X11,
-            WindowsHotkey,
-            WindowsHook,
-            MacHotkey,
-            MacEventTap,
-        ] {
+        use BackendKind::{MacEventTap, MacHotkey, WindowsHook, WindowsHotkey, X11};
+        for kind in [X11, WindowsHotkey, WindowsHook, MacHotkey, MacEventTap] {
             let hub = Arc::new(Hub::new());
             hub.set_backends(block(vec![Box::new(Untouched(kind))]));
             let spec = HotkeySpec::new("a", "Ctrl+F9".parse().unwrap(), "test");

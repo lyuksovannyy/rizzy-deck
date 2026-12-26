@@ -37,6 +37,15 @@ pub enum HotkeyError {
         /// How to allow it, as whole sentences.
         fix: String,
     },
+    /// Only the desktop can register shortcuts here, and it has no way to express this one.
+    #[error(
+        "{} do not work as global shortcuts here: only the desktop can register them, and it takes \
+         keys only", if .shortcut.mouse().is_some() { "Mouse buttons" } else { "Modifier keys alone" }
+    )]
+    KeysOnly {
+        /// A mouse button, or a modifier key on its own.
+        shortcut: Shortcut,
+    },
     /// This system cannot do it at all.
     #[error(transparent)]
     Unsupported(#[from] PlatformError),

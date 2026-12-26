@@ -150,7 +150,9 @@ impl Backend for Portal {
             backend: KIND,
             available: availability.is_ok(),
             message: match availability {
-                Ok(()) => "Registers keys with the desktop. It has no mouse buttons.".to_owned(),
+                Ok(()) => {
+                    "Registers keys with the desktop, which takes no mouse buttons.".to_owned()
+                }
                 Err(problem) => problem,
             },
         }
@@ -158,8 +160,8 @@ impl Backend for Portal {
 
     fn can_observe(&self) -> Result<(), HotkeyError> {
         Err(PlatformError::unsupported(
-            "Watching the keyboard",
-            "the desktop portal only reports registered shortcuts",
+            "Watching the keyboard and mouse",
+            "only the desktop sees them, and it reports nothing but registered shortcuts",
         )
         .into())
     }
@@ -286,7 +288,9 @@ impl From<zbus::Error> for End {
                         | "org.freedesktop.DBus.Error.UnknownMethod"
                 ) =>
             {
-                "This desktop has no portal for global shortcuts.".to_owned()
+                "This desktop has no portal for global shortcuts. KDE Plasma, GNOME 48 and Hyprland \
+                 have one."
+                    .to_owned()
             }
             zbus::Error::MethodError(_, Some(text), _) => {
                 format!(

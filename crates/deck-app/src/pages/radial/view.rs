@@ -1484,7 +1484,13 @@ impl RadialPage {
         let place = self.place_of(menu, cx);
         let how = match menu.activation {
             Activation::Hold => "Open while the keys are down. Letting go picks the item.",
-            Activation::Tap => "Stays open until you click an item. Escape closes it.",
+            // The menu never has the keyboard, so Escape has to come from the shortcuts service.
+            Activation::Tap if Services::global(cx).shortcuts.can_capture() => {
+                "Stays open until you click an item. Escape or a right click closes it."
+            }
+            Activation::Tap => {
+                "Stays open until you click an item. A right click or the same keys close it."
+            }
         };
         let shortcut = (self.shortcut.as_ref())
             .filter(|(of, _)| *of == menu.id)

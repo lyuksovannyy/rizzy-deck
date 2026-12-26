@@ -119,8 +119,10 @@ impl Backends {
         };
         let state_dir = services.paths.state_dir.clone();
         let shortcuts = move || {
+            let is_separate = std::env::var_os(HOME_ENV).is_some();
+            let config = hotkeys(is_separate, deck_hotkeys::only_the_desktop())?;
             let keys: Arc<dyn GlobalKeys> =
-                Arc::new(HotkeyManager::new(hotkeys().with_state_dir(&state_dir)));
+                Arc::new(HotkeyManager::new(config.with_state_dir(&state_dir)));
             Ok(keys)
         };
         let (capture_paths, recorder) = (services.paths.clone(), services.settings.clone());
@@ -173,24 +175,31 @@ fn find_ffmpeg(settings: &RecorderSettings) -> Result<PathBuf, CaptureError> {
     }
 }
 
-fn hotkeys() -> HotkeyConfig {
+/// How to get global shortcuts. The desktop keeps one list of them per application, and an instance
+/// beside the usual one would replace that list. So where they come from the desktop only, a separate
+/// instance has none.
+fn hotkeys(is_separate: bool, only_the_desktop: bool) -> Result<HotkeyConfig, ServiceError> {
     let config = HotkeyConfig::new(DESKTOP_ID, deck_core::APP_NAME);
-    if std::env::var_os(HOME_ENV).is_some() {
-        // The desktop keeps one list of shortcuts per application. A separate instance would
-        // replace the list of the usual one.
-        log::info!(
-            "not using the desktop's shortcuts, because {HOME_ENV} makes this a separate instance"
-        );
-        return config.with_backends([
-            BackendKind::Evdev,
+    if is_separate {
+        if only_the_desktop {
+            let problem = format!(
+                "this Rizzy Deck runs from a folder of its own ({HOME_ENV}), and the desktop keeps \
+                 one list of shortcuts for the usual one"
+            );
+            let error = ServiceError::unavailable(ServiceId::Shortcuts, problem);
+            return Err(error.with_fix(format!(
+                "Start Rizzy Deck without {HOME_ENV} to use global shortcuts"
+            )));
+        }
+        return Ok(config.with_backends([
             BackendKind::X11,
             BackendKind::WindowsHotkey,
             BackendKind::WindowsHook,
             BackendKind::MacHotkey,
             BackendKind::MacEventTap,
-        ]);
+        ]));
     }
-    match std::env::current_exe() {
+    Ok(match std::env::current_exe() {
         Ok(path) => config.with_desktop_entry(DesktopEntry {
             exec: path.display().to_string(),
             icon: APP_ID.to_owned(),
@@ -201,7 +210,7 @@ fn hotkeys() -> HotkeyConfig {
             log::warn!("the desktop cannot be told where this program is: {error}");
             config
         }
-    }
+    })
 }
 
 #[cfg(test)]
@@ -218,5 +227,18 @@ mod tests {
             panic!("it was found");
         };
         assert!(hint.contains("/nowhere/ffmpeg"), "{hint}");
+    }
+
+    #[test]
+    fn a_separate_instance_stays_out_of_the_list_of_the_desktop() {
+        assert_eq!(hotkeys(false, true).unwrap().backends, []);
+        let beside = hotkeys(true, false).unwrap();
+        assert!(!beside.backends.is_empty());
+        assert!(!beside.backends.contains(&BackendKind::Portal));
+        let Err(ServiceError::Unavailable { problem, fix, .. }) = hotkeys(true, true) else {
+            panic!("it would replace the shortcuts of the usual one");
+        };
+        assert!(problem.contains(HOME_ENV), "{problem}");
+        assert!(fix.is_some());
     }
 }

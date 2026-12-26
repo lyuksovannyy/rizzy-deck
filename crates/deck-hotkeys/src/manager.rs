@@ -1,7 +1,7 @@
 //! The public entry point.
 
 use crate::hub::Hub;
-use crate::types::{BindingStatus, HotkeyEvent, HotkeyStatus, RawEvent};
+use crate::types::{BindingStatus, HotkeyEvent, HotkeyStatus, RawEvent, is_observed_only};
 use crate::{BackendKind, CaptureOptions, HotkeyConfig, HotkeyError, HotkeySpec};
 use deck_core::keys::Modifiers;
 use deck_core::platform::{NO_INPUT_DEVICES_ENV, PlatformError, input_devices_allowed};
@@ -24,7 +24,7 @@ impl HotkeyManager {
     /// Starts the backends of this system.
     ///
     /// This does not fail: what is missing shows in [`Self::status`], and may still turn up (a
-    /// permission granted later, a keyboard plugged in).
+    /// permission granted later, a portal that starts).
     pub fn new(config: HotkeyConfig) -> Self {
         let hub = Arc::new(Hub::new());
         let mut backends = crate::platform::backends(&hub, &config);
@@ -145,8 +145,7 @@ impl HotkeyManager {
     /// # Errors
     ///
     /// Besides [`HotkeyError::Cancelled`] and [`HotkeyError::TimedOut`], an error that says what
-    /// is missing where the keyboard cannot be watched, such as on Wayland outside the `input`
-    /// group. The app's own window can then record the keys while it has the focus.
+    /// is missing where the keyboard cannot be watched, such as on Wayland. The app's own window can then record the keys while it has the focus.
     pub fn capture_next(&self, timeout: Duration) -> Result<Shortcut, HotkeyError> {
         self.hub.capture(CaptureOptions::new(timeout), |_| ())
     }
@@ -212,14 +211,25 @@ fn candidates(
         .map(|backend| backend.kind())
         .collect();
     if kinds.is_empty() {
-        return Err(PlatformError::unsupported(
-            format!("The shortcut {shortcut}"),
-            "no way to register it here; choose another key",
-        )
-        .into());
+        return Err(not_supported(backends.iter().map(|it| it.kind()), shortcut));
     }
     prefer(&mut kinds, spec);
     Ok(kinds)
+}
+
+/// Why none of the backends of this system can serve a shortcut.
+fn not_supported(
+    mut backends: impl Iterator<Item = BackendKind>,
+    shortcut: Shortcut,
+) -> HotkeyError {
+    if is_observed_only(shortcut) && backends.any(|kind| kind == BackendKind::Portal) {
+        return HotkeyError::KeysOnly { shortcut };
+    }
+    PlatformError::unsupported(
+        format!("The shortcut {shortcut}"),
+        "no way to register it here; choose another key",
+    )
+    .into()
 }
 
 /// Puts the backends that leave the keys to the focused program first, if that is wanted.
@@ -236,14 +246,34 @@ mod tests {
 
     #[test]
     fn keys_to_pass_on_go_to_a_backend_that_only_watches() {
+        use BackendKind::{Portal, WindowsHook, X11};
         let order = |pass_through| {
             let spec = HotkeySpec::new("a", "Ctrl+F9".parse().unwrap(), "test");
-            let mut kinds = [BackendKind::Portal, BackendKind::X11, BackendKind::Evdev];
+            // Never together on one system; what counts here is only their order.
+            let mut kinds = [Portal, X11, WindowsHook];
             prefer(&mut kinds, &spec.with_pass_through(pass_through));
             kinds
         };
-        use BackendKind::{Evdev, Portal, X11};
-        assert_eq!(order(false), [Portal, X11, Evdev]);
-        assert_eq!(order(true), [Evdev, Portal, X11]);
+        assert_eq!(order(false), [Portal, X11, WindowsHook]);
+        assert_eq!(order(true), [WindowsHook, Portal, X11]);
+    }
+
+    #[test]
+    fn says_what_the_desktop_does_not_take() {
+        let why = |kind, keys: &str| {
+            not_supported(std::iter::once(kind), keys.parse().unwrap()).to_string()
+        };
+        let mouse = why(BackendKind::Portal, "Mouse4");
+        assert!(mouse.starts_with("Mouse buttons do not work"), "{mouse}");
+        let modifier = why(BackendKind::Portal, "ControlRight");
+        assert!(
+            modifier.starts_with("Modifier keys alone do not"),
+            "{modifier}"
+        );
+        for text in [mouse, modifier] {
+            assert!(text.contains("only the desktop"), "{text}");
+        }
+        // There the button itself is the problem.
+        assert!(why(BackendKind::X11, "Mouse5").contains("Mouse5"));
     }
 }

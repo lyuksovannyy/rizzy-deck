@@ -469,6 +469,25 @@ fn a_macro_that_is_off_has_no_shortcut(cx: &mut TestAppContext) {
     settle(cx, "its return", |_| is_bound(&stage));
 }
 
+/// As on a Wayland desktop.
+#[gpui_kit::test]
+fn without_the_keyboard_of_the_system_nothing_pretends_to_record(cx: &mut TestAppContext) {
+    let stage = Stage::new(cx, vec![makro("one", "F13", vec![wait(1)])]);
+    stage.app.keys.hide_keyboard();
+    stage.open(cx, "one");
+    stage.click(cx, "record-actions");
+    assert!(!stage.shows(cx, "recording"));
+    stage.act(cx, |window, _| {
+        let problem = window.find("record-problem");
+        let text = problem.label().unwrap_or_default();
+        assert!(
+            text.contains("the test hides it. Add the actions"),
+            "{text}"
+        );
+        assert!(window.try_find("record-again").is_none(), "it cannot help");
+    });
+}
+
 #[gpui_kit::test]
 fn recorded_keys_are_trimmed_and_added(cx: &mut TestAppContext) {
     let stage = Stage::new(cx, vec![makro("one", "F13", vec![wait(1)])]);

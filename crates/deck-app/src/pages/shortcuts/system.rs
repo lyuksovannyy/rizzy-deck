@@ -66,38 +66,24 @@ pub(super) struct Situation {
     pub parts: Vec<Part>,
 }
 
-/// Explains what the shortcuts service found. `separate` says that this instance keeps away from
-/// the desktop's list of shortcuts, because it runs beside the usual one.
-pub(super) fn explain(status: &HotkeyStatus, separate: bool) -> Situation {
+/// Explains what the shortcuts service found.
+pub(super) fn explain(status: &HotkeyStatus) -> Situation {
     let is_waiting = (status.bindings.iter()).any(|it| it.state == BindingState::WaitingForUser);
     let mut parts: Vec<Part> = (status.backends.iter())
         .map(|backend| part(backend, is_waiting))
         .collect();
     let find = |kind| (status.backends.iter()).find(|backend| backend.backend == kind);
-    if separate && find(BackendKind::Evdev).is_some() && find(BackendKind::Portal).is_none() {
-        parts.insert(
-            0,
-            Part {
-                title: "Desktop shortcuts",
-                state: State::Off,
-                text: "Not used by this window: it runs from a folder of its own \
-                       (RIZZY_DECK_HOME), and the desktop keeps one list of shortcuts for the \
-                       usual Rizzy Deck."
-                    .into(),
-                remedy: None,
-            },
-        );
-    }
     if let Some(problem) = &status.capture_problem
-        // The part about the input devices says it already.
-        && find(BackendKind::Evdev).is_none_or(|backend| backend.available)
+        // The part about the permission says it already.
         && find(BackendKind::MacEventTap).is_none_or(|backend| backend.available)
     {
         parts.push(Part {
             title: "Recording",
             state: State::Off,
             text: format!(
-                "New shortcuts are recorded only while this window has the keyboard. {problem}"
+                "New shortcuts are recorded only while this window has the keyboard, and macros \
+                 cannot be recorded. {}",
+                crate::services::sentence(problem)
             ),
             remedy: None,
         });
@@ -139,15 +125,11 @@ pub(super) fn explain_failure(error: &ServiceError) -> (String, Option<String>) 
 fn summary(status: &HotkeyStatus) -> String {
     let available =
         |kind| (status.backends.iter()).any(|backend| backend.backend == kind && backend.available);
-    use BackendKind::{Evdev, MacEventTap, MacHotkey, Portal, WindowsHook, WindowsHotkey, X11};
+    use BackendKind::{MacEventTap, MacHotkey, Portal, WindowsHook, WindowsHotkey, X11};
     let mouse = "Mouse buttons work too.";
-    let more = if available(Portal) && !available(Evdev) {
-        "Mouse buttons need access to the input devices."
-    } else if available(Portal) || available(X11) || available(WindowsHook) {
-        mouse
-    } else if available(Evdev) {
-        "The app in front gets the keys, too."
-    } else if available(MacEventTap) {
+    let more = if available(Portal) {
+        "Mouse buttons do not work as shortcuts here."
+    } else if available(X11) || available(WindowsHook) || available(MacEventTap) {
         mouse
     } else if available(MacHotkey) {
         "Mouse buttons need the Input Monitoring permission."
@@ -166,19 +148,10 @@ fn part(backend: &BackendStatus, is_waiting: bool) -> Part {
         BackendKind::Portal => (
             "Desktop shortcuts",
             "Your desktop asks once before it allows a new shortcut. If you change the keys in the \
-             desktop's settings, those keys apply.",
+             desktop's settings, those keys apply. The desktop takes keys only: mouse buttons and \
+             single modifier keys do not work as shortcuts, and the app in front never gets the \
+             keys of a shortcut.",
             Some(Remedy::DesktopSettings),
-        ),
-        BackendKind::Evdev => (
-            "Input devices",
-            if backend.available {
-                "Mouse buttons and single modifier keys work as shortcuts, and macros can be \
-                 recorded. The app in front gets these keys, too."
-            } else {
-                "With access to them, mouse buttons and single modifier keys work as shortcuts, \
-                 macros can be recorded, and you can record keys that another app uses."
-            },
-            None,
         ),
         BackendKind::X11 => (
             "X11",
@@ -222,10 +195,7 @@ fn part(backend: &BackendStatus, is_waiting: bool) -> Part {
         text: if backend.available {
             text.into()
         } else {
-            // The sentence before has just said what for.
-            let missing =
-                (backend.message).replacen("Reading keys and mouse buttons needs", "This needs", 1);
-            format!("{text} {missing}")
+            format!("{text} {}", backend.message)
         },
         remedy: match remedy {
             // Nothing is listed there without the portal.
@@ -257,16 +227,20 @@ mod tests {
     }
 
     #[test]
-    fn a_wayland_desktop_without_the_input_group() {
-        let mut status = status(&[(BackendKind::Portal, true), (BackendKind::Evdev, false)]);
-        status.capture_problem = Some("Why.".into());
-        let found = explain(&status, false);
+    fn a_wayland_desktop_says_what_it_does_not_take() {
+        let mut status = status(&[(BackendKind::Portal, true)]);
+        status.capture_problem = Some("why".into());
+        let found = explain(&status);
         assert!(!found.urgent);
-        assert!(found.summary.contains("need access to the input devices"));
-        assert_eq!(found.parts.len(), 2, "the missing group is told once");
-        assert_eq!(found.parts[0].remedy, Some(Remedy::DesktopSettings));
-        assert_eq!(found.parts[0].state, State::On);
-        assert!(found.parts[1].text.ends_with(" Why."));
+        assert!(found.summary.contains("Mouse buttons do not work"));
+        assert_eq!(found.parts.len(), 2);
+        let (desktop, recording) = (&found.parts[0], &found.parts[1]);
+        assert_eq!(desktop.remedy, Some(Remedy::DesktopSettings));
+        assert_eq!(desktop.state, State::On);
+        assert!(desktop.text.contains("single modifier keys do not work"));
+        assert_eq!(recording.state, State::Off);
+        assert!(recording.text.contains("macros cannot be recorded"));
+        assert!(recording.text.ends_with(" Why."));
     }
 
     #[test]
@@ -276,7 +250,7 @@ mod tests {
         status
             .bindings
             .push(sample(keys, BindingState::WaitingForUser));
-        let found = explain(&status, false);
+        let found = explain(&status);
         assert!(found.urgent && found.summary.contains("dialog"));
         assert!(!found.broken, "the dialog is all there is to see to");
         assert_eq!(found.parts[0].state, State::Waiting);
@@ -284,42 +258,29 @@ mod tests {
 
     #[test]
     fn says_when_nothing_works() {
-        let status = status(&[(BackendKind::Portal, false), (BackendKind::Evdev, false)]);
-        let found = explain(&status, false);
+        let status = status(&[(BackendKind::Portal, false)]);
+        let found = explain(&status);
         assert!(found.urgent && found.broken);
         assert_eq!(found.parts[0].remedy, None, "there is nothing to open");
-    }
-
-    #[test]
-    fn a_separate_instance_says_why_it_has_no_desktop_shortcuts() {
-        let status = status(&[(BackendKind::Evdev, true)]);
-        let found = explain(&status, true);
-        assert_eq!(found.parts.len(), 2);
-        assert!(found.parts[0].text.contains("RIZZY_DECK_HOME"));
-        assert_eq!(explain(&status, false).parts.len(), 1);
     }
 
     #[test]
     fn every_system_has_words() {
         for kind in [
             BackendKind::Portal,
-            BackendKind::Evdev,
             BackendKind::X11,
             BackendKind::WindowsHotkey,
             BackendKind::WindowsHook,
             BackendKind::MacHotkey,
             BackendKind::MacEventTap,
         ] {
-            let found = explain(&status(&[(kind, true)]), false);
+            let found = explain(&status(&[(kind, true)]));
             assert!(!found.summary.is_empty(), "{kind}");
         }
-        let mac = explain(
-            &status(&[
-                (BackendKind::MacHotkey, true),
-                (BackendKind::MacEventTap, false),
-            ]),
-            false,
-        );
+        let mac = explain(&status(&[
+            (BackendKind::MacHotkey, true),
+            (BackendKind::MacEventTap, false),
+        ]));
         assert_eq!(mac.parts[1].remedy, Some(Remedy::InputMonitoring));
     }
 }

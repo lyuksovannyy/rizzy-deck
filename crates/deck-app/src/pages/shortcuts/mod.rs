@@ -29,7 +29,6 @@ use crate::ui::{
     icon,
 };
 use deck_core::command::{Command, CommandId};
-use deck_core::paths::HOME_ENV;
 use deck_core::platform::Platform;
 use deck_core::settings::Section as _;
 use deck_core::shortcut::Shortcut;
@@ -456,8 +455,7 @@ impl ShortcutsPage {
                 return Some(section("unavailable", line, cx).into_any_element());
             }
         };
-        let separate = std::env::var_os(HOME_ENV).is_some();
-        let situation = system::explain(status, separate);
+        let situation = system::explain(status);
         let unfolded = self.unfolded.unwrap_or(situation.broken);
         Some(self.render_situation(situation, unfolded, cx))
     }

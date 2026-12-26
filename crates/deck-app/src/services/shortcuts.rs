@@ -170,47 +170,35 @@ pub struct BindingFailure {
 impl BindingFailure {
     /// Explains a binding in the state [`BindingState::Failed`], which is a part of `status`.
     pub fn of(binding: &BindingStatus, status: &HotkeyStatus) -> Self {
-        let backend = |kind| (status.backends.iter()).find(|found| found.backend == kind);
-        let attempt = |kind| {
-            let mut attempts = binding.attempts.iter();
-            attempts
-                .find(|attempt| attempt.backend == kind && attempt.state == BindingState::Failed)
-        };
-        // The desktop runs, but did not give out these keys.
-        if let Some(refusal) = attempt(BackendKind::Portal)
-            && backend(BackendKind::Portal).is_some_and(|portal| portal.available)
-        {
-            let (reason, rest) = match refusal.message.split_once(". ") {
-                Some((reason, rest)) => (format!("{reason}."), rest),
-                None => (super::sentence(&refusal.message), ""),
-            };
-            let or = "Or choose other keys.";
+        let failed = (binding.attempts.iter()).find(|attempt| {
+            attempt.backend == BackendKind::Portal && attempt.state == BindingState::Failed
+        });
+        let Some(failed) = failed else {
             return Self {
-                reason,
-                fix: if rest.is_empty() {
-                    "Set them in the desktop's shortcut settings. ".to_owned() + or
-                } else {
-                    format!("{rest} {or}")
-                },
-                desktop_settings: true,
-            };
-        }
-        let needs_devices =
-            binding.shortcut.mouse().is_some() || attempt(BackendKind::Evdev).is_some();
-        if let Some(devices) = backend(BackendKind::Evdev)
-            && needs_devices
-            && !devices.available
-        {
-            return Self {
-                reason: "The input devices cannot be read.".to_owned(),
-                fix: devices.message.clone(),
+                reason: super::sentence(&binding.reason),
+                fix: "Choose other keys.".to_owned(),
                 desktop_settings: false,
             };
-        }
+        };
+        let (reason, rest) = match failed.message.split_once(". ") {
+            Some((reason, rest)) => (format!("{reason}."), rest),
+            None => (super::sentence(&failed.message), ""),
+        };
+        let portal = (status.backends.iter()).find(|it| it.backend == BackendKind::Portal);
+        // Whether the desktop runs, but did not give out these keys. Other keys help then.
+        let desktop_settings = portal.is_some_and(|portal| portal.available);
+        let fix = match (desktop_settings, rest) {
+            (true, "") => {
+                "Set them in the desktop's shortcut settings. Or choose other keys.".to_owned()
+            }
+            (true, rest) => format!("{rest} Or choose other keys."),
+            (false, "") => "Start Rizzy Deck again if this does not end by itself.".to_owned(),
+            (false, rest) => rest.to_owned(),
+        };
         Self {
-            reason: super::sentence(&binding.reason),
-            fix: "Choose other keys.".to_owned(),
-            desktop_settings: false,
+            reason,
+            fix,
+            desktop_settings,
         }
     }
 }
@@ -1077,38 +1065,29 @@ mod tests {
             reason: "All of it".into(),
             attempts,
         };
-        let group = "It needs the \"input\" group. Run \"sudo usermod -aG input $USER\".";
         let mut status = HotkeyStatus {
             bindings: Vec::new(),
-            backends: vec![
-                backend(BackendKind::Portal, true, "Works."),
-                backend(BackendKind::Evdev, false, group),
-            ],
+            backends: vec![backend(BackendKind::Portal, true, "Works.")],
             capture_problem: None,
         };
         let refusal = "It gave no keys. You can still set them.";
-        let refused = binding(
-            "Ctrl+Alt+X",
-            vec![
-                failed(BackendKind::Portal, refusal),
-                failed(BackendKind::Evdev, group),
-            ],
-        );
+        let refused = binding("Ctrl+Alt+X", vec![failed(BackendKind::Portal, refusal)]);
         let found = BindingFailure::of(&refused, &status);
         assert!(found.desktop_settings);
         assert_eq!(found.reason, "It gave no keys.");
-        assert!(found.fix.starts_with("You can still set them. "));
+        assert_eq!(found.fix, "You can still set them. Or choose other keys.");
 
-        let mouse = binding("Mouse4", vec![failed(BackendKind::Evdev, group)]);
-        let found = BindingFailure::of(&mouse, &status);
-        assert_eq!((found.fix.as_str(), found.desktop_settings), (group, false));
-
-        // Without the portal its settings have nothing to offer.
+        // Without a portal its settings have nothing to offer, and other keys do not help.
         status.backends[0].available = false;
-        assert_eq!(BindingFailure::of(&refused, &status).fix, group);
+        let missing = "There is no portal. KDE Plasma has one.";
+        let none = binding("Ctrl+Alt+X", vec![failed(BackendKind::Portal, missing)]);
+        let found = BindingFailure::of(&none, &status);
+        assert_eq!(found.reason, "There is no portal.");
+        assert_eq!(found.fix, "KDE Plasma has one.");
+        assert!(!found.desktop_settings);
 
-        status.backends.clear();
-        let found = BindingFailure::of(&refused, &status);
+        let taken = binding("Ctrl+Alt+X", vec![failed(BackendKind::X11, "Taken.")]);
+        let found = BindingFailure::of(&taken, &status);
         assert_eq!(found.reason, "All of it.");
         assert_eq!(found.fix, "Choose other keys.");
     }
