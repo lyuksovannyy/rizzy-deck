@@ -18,12 +18,21 @@ $root = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
 if (-not $env:CARGO_TARGET_DIR) {
     $env:CARGO_TARGET_DIR = Join-Path $env:LOCALAPPDATA "rizzy-deck\build"
 }
+$arm = ($env:PROCESSOR_ARCHITECTURE -eq "ARM64") -or ($env:PROCESSOR_ARCHITEW6432 -eq "ARM64")
 if (-not $env:LIBCLANG_PATH) {
     $llvm = Join-Path $env:ProgramFiles "LLVM\bin"
     if (-not (Test-Path (Join-Path $llvm "libclang.dll"))) {
         throw "libclang.dll was not found. Install LLVM (winget install LLVM.LLVM), or set LIBCLANG_PATH to its folder."
     }
     $env:LIBCLANG_PATH = $llvm
+}
+# On ARM the crate "ring" compiles its C code with a program called clang, and the installer of LLVM does
+# not add it to the PATH.
+if ($arm -and -not (Get-Command clang -CommandType Application -ErrorAction SilentlyContinue)) {
+    if (-not (Test-Path (Join-Path $env:LIBCLANG_PATH "clang.exe"))) {
+        throw "clang.exe was not found, which a build on ARM needs. Install LLVM (winget install LLVM.LLVM)."
+    }
+    $env:Path += ";$env:LIBCLANG_PATH"
 }
 # Without this the program needs the Visual C++ runtime, which a new Windows does not have, and
 # neither does the camera service that loads the component.
@@ -73,7 +82,6 @@ if (-not $iscc) {
     throw "Inno Setup was not found. Install it with: winget install JRSoftware.InnoSetup"
 }
 $version = [regex]::Match((Get-Content (Join-Path $root "Cargo.toml") -Raw), '(?m)^version = "([^"]+)"').Groups[1].Value
-$arm = $env:PROCESSOR_ARCHITECTURE -eq "ARM64"
 $options = "/DVersion=$version", "/DProgram=$program", "/DCamera=$camera", "/O$release"
 if ($arm) { $options += "/DArm64" }
 & $iscc @options (Join-Path $PSScriptRoot "rizzy-deck.iss")

@@ -14,7 +14,7 @@
 #                installs for all users, needs an administrator, and registers the virtual camera of
 #                Windows 11.
 #   -Yes         ask nothing and take the answer in capitals: [Y/n] is yes, [y/N] is no. So drivers
-#                are never set up this way.
+#                are never set up this way. Windows still asks for an administrator where one is needed.
 #   -DryRun      ask nothing and print every command instead of running it
 #   -Debug       a debug build: built faster, runs slower
 #   -Uninstall   remove what -Install put in place; your settings and content stay
@@ -185,18 +185,48 @@ function Test-Libclang {
     $places = @(Join-Path $env:ProgramFiles "LLVM\bin")
     # As build.ps1 has it: the variable goes first, and then nothing else is tried.
     if ($env:LIBCLANG_PATH) { $places = @($env:LIBCLANG_PATH) }
-    [bool]($places | Where-Object { Test-Path (Join-Path $_ "libclang.dll") })
+    $found = @($places | Where-Object { Test-Path (Join-Path $_ "libclang.dll") })
+    if (-not $found) { return $false }
+    # On ARM the build also runs clang itself; see build.ps1.
+    (-not $isArm) -or [bool](Get-ProgramPath "clang") -or (Test-Path (Join-Path $found[0] "clang.exe"))
 }
 
-function Test-InnoSetup {
+function Find-InnoSetup {
     if (Get-ProgramPath "iscc") { return $true }
     $places = $programFiles86, $env:ProgramFiles, (Join-Path $env:LOCALAPPDATA "Programs")
     [bool]($places | ForEach-Object { Get-ChildItem (Join-Path $_ "Inno Setup *\ISCC.exe") -ErrorAction SilentlyContinue })
 }
 
+# rizzy-deck.iss needs 6.3. The version is taken from the list of installed programs; one that is not in
+# there, such as a portable one, is believed to be new enough.
+function Test-InnoSetup {
+    if (-not (Find-InnoSetup)) { return $false }
+    $versions = @()
+    foreach ($place in "HKLM:\Software", "HKLM:\Software\WOW6432Node", "HKCU:\Software") {
+        Get-ItemProperty "$place\Microsoft\Windows\CurrentVersion\Uninstall\Inno Setup *_is1" -ErrorAction SilentlyContinue |
+            ForEach-Object {
+                $number = [regex]::Match("$($_.DisplayVersion)", '^\d+\.\d+')
+                if ($number.Success) { $versions += [version]$number.Value }
+            }
+    }
+    ($versions.Count -eq 0) -or [bool]($versions | Where-Object { $_ -ge [version]"6.3" })
+}
+
 function Test-Toolchain {
     if (-not (Get-ProgramPath "rustup")) { return $false }
     [bool](& rustup toolchain list | Where-Object { $_ -like "$channel-*-msvc*" })
+}
+
+# The project is built with Microsoft's tools; the GNU ones cannot link it. With the GNU ones as rustup's
+# default, the build would take them even if the others are installed, too.
+# "rustup show" would tell, but older versions install the toolchain on the way.
+function Assert-MsvcHost {
+    $rustupHome = if ($env:RUSTUP_HOME) { $env:RUSTUP_HOME } else { Join-Path $env:USERPROFILE ".rustup" }
+    $settings = Join-Path $rustupHome "settings.toml"
+    if ((Test-Path $settings) -and (Select-String -Quiet -Path $settings -Pattern 'default_host_triple.*-gnu')) {
+        $machine = if ($isArm) { "aarch64" } else { "x86_64" }
+        throw "Your rustup makes programs for the GNU tools, and this project needs those of Microsoft. Change it with: rustup set default-host $machine-pc-windows-msvc"
+    }
 }
 
 # ---------------------------------------------------------------- the tools of the build
@@ -217,8 +247,11 @@ $tools = @(
     }
 )
 if ($Installer) {
+    # For this user only, unless there is an old one to update, which can be for all users.
+    $oldInno = Find-InnoSetup
     $tools += @{
-        Name = "Inno Setup, which makes the installer"; Id = "JRSoftware.InnoSetup"; Admin = $true
+        Name = "Inno Setup 6.3 or later, which makes the installer"; Id = "JRSoftware.InnoSetup"; Admin = $oldInno
+        More = if ($oldInno) { @() } else { @("--scope", "user") }
         Test = { Test-InnoSetup }
     }
 }
@@ -242,7 +275,7 @@ function Invoke-Deps($missing) {
     foreach ($tool in $missing) {
         $why = if ($tool.Admin) { " Its installer asks for an administrator, because it installs for all users." } else { "" }
         if (-not (Read-Answer "Install $($tool.Name)?$why" $true)) { throw "The build needs $($tool.Name)." }
-        $more = @()
+        $more = @($tool.More | Where-Object { $_ })
         if ($tool.Id -like "*BuildTools") {
             if (Find-VisualStudio @("-products", "Microsoft.VisualStudio.Product.BuildTools")) {
                 throw "The Build Tools are installed, but without C++ or the Windows SDK. Open ""Visual Studio Installer"" from the Start menu, choose Modify, and tick ""Desktop development with C++""."
@@ -258,17 +291,10 @@ function Invoke-Deps($missing) {
     }
     if (-not $missing) { Say "  Nothing to install; the tools are there." }
 
+    Assert-MsvcHost
     if (Test-Toolchain) {
         Say "  Nothing to install; Rust $channel is there."
     } else {
-        # The project is built with Microsoft's tools; the GNU ones cannot link it.
-        # "rustup show" would tell, but older versions install the toolchain on the way.
-        $rustupHome = if ($env:RUSTUP_HOME) { $env:RUSTUP_HOME } else { Join-Path $env:USERPROFILE ".rustup" }
-        $settings = Join-Path $rustupHome "settings.toml"
-        if ((Test-Path $settings) -and (Select-String -Quiet -Path $settings -Pattern 'default_host_triple.*-gnu')) {
-            $machine = if ($isArm) { "aarch64" } else { "x86_64" }
-            throw "Your rustup makes programs for the GNU tools, and this project needs those of Microsoft. Change it with: rustup set default-host $machine-pc-windows-msvc"
-        }
         Invoke-Checked "rustup" @("toolchain", "install", $channel, "--profile", "minimal", "-c", "rustfmt", "-c", "clippy")
     }
     $script:Deps = $false
@@ -282,6 +308,7 @@ function Invoke-Build {
     if (-not $DryRun) {
         Update-Path
         if (-not (Get-ProgramPath "cargo")) { throw "cargo is missing. $self -Deps installs it." }
+        Assert-MsvcHost
         if (-not (Test-CppTools)) { throw "The C++ tools of Microsoft are missing. $self -Deps installs them." }
     }
     $env:CARGO_TARGET_DIR = $target
@@ -313,6 +340,18 @@ function Copy-Changed($from, $to) {
     return $true
 }
 
+# Runs an installer or uninstaller of Inno Setup. With -Yes it only shows its progress.
+function Start-Setup($path) {
+    $options = @{}
+    $shown = ""
+    if ($Yes) {
+        $options.ArgumentList = "/SILENT /NORESTART"
+        $shown = " -ArgumentList ""/SILENT /NORESTART"""
+    }
+    Say "  > Start-Process ""$path""$shown -Wait"
+    if (-not $DryRun) { Start-Process $path -Wait -PassThru @options }
+}
+
 function Invoke-InstallerProgram {
     # Without a build there is no name yet.
     $setup = Get-ChildItem (Join-Path $built "rizzy-deck-*-setup.exe") -ErrorAction SilentlyContinue |
@@ -324,10 +363,27 @@ function Invoke-InstallerProgram {
     Say "  It installs to $env:ProgramFiles and registers the camera, for which it needs an administrator."
     Say "  It is not signed, so Windows warns about it."
     if (-not (Read-Answer "Run the installer now?" $true)) { throw "The installer is at $setup" }
-    Say "  > Start-Process ""$setup"" -Wait"
+    $process = Start-Setup $setup
     if ($DryRun) { return }
-    $process = Start-Process $setup -Wait -PassThru
     if ($process.ExitCode -ne 0) { throw "The installer ended with code $($process.ExitCode)." }
+}
+
+# Only what this script put there. The folder goes if nothing else is in it.
+function Remove-UserCopy {
+    Stop-RizzyDeck $program
+    foreach ($file in $program, (Join-Path $folder "licenses\emoji-unicode.txt"), (Join-Path $folder "licenses\emoji-aliases.txt"), $shortcut) {
+        Say "  > Remove-Item ""$file"""
+        if (-not $DryRun -and (Test-Path $file)) { Remove-Item $file -Force }
+    }
+    foreach ($empty in (Join-Path $folder "licenses"), $folder) {
+        if (-not $DryRun -and (Test-Path $empty) -and -not (Get-ChildItem $empty -Force)) { Remove-Item $empty }
+    }
+}
+
+$loginKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
+function Get-LoginEntry {
+    Get-ItemProperty $loginKey -Name "rizzy-deck" -ErrorAction SilentlyContinue |
+        Select-Object -ExpandProperty "rizzy-deck"
 }
 
 function Invoke-Install {
@@ -335,6 +391,18 @@ function Invoke-Install {
     Write-Title "Install"
     if ($Installer) {
         Invoke-InstallerProgram
+        if ((Test-Path $program) -or (Test-Path $shortcut)) {
+            Say "  The copy that this script installed for you alone is still there. Both are called Rizzy Deck in"
+            Say "  the Start menu."
+            if (Read-Answer "Remove the copy in $folder? Your settings and content stay." $true) {
+                Remove-UserCopy
+                if ("$(Get-LoginEntry)" -like "*$program*") {
+                    $script:notes += "The removed copy was started at login. Turn that off and on again in the settings of the app."
+                }
+            } else {
+                $script:notes += "There are two copies of Rizzy Deck: $program and the one in $env:ProgramFiles."
+            }
+        }
         $script:Install = $false
         return
     }
@@ -387,29 +455,19 @@ function Invoke-Uninstall {
     if ($DryRun -or (Test-Path $program) -or (Test-Path $shortcut)) {
         $found = $true
         if (Read-Answer "Remove $folder and the Start menu entry?" $true) {
-            Stop-RizzyDeck $program
-            # Only what this script put there. The folder goes if nothing else is in it.
-            foreach ($file in $program, (Join-Path $folder "licenses\emoji-unicode.txt"), (Join-Path $folder "licenses\emoji-aliases.txt"), $shortcut) {
-                Say "  > Remove-Item ""$file"""
-                if (-not $DryRun -and (Test-Path $file)) { Remove-Item $file -Force }
-            }
-            foreach ($empty in (Join-Path $folder "licenses"), $folder) {
-                if (-not $DryRun -and (Test-Path $empty) -and -not (Get-ChildItem $empty -Force)) { Remove-Item $empty }
-            }
+            Remove-UserCopy
         }
     }
     if (Test-Path $installerKey) {
         $found = $true
         $remover = (Get-ItemProperty $installerKey).UninstallString.Trim('"')
         if (Read-Answer "Run the uninstaller of the copy for all users? It needs an administrator, because that copy is in $env:ProgramFiles." $true) {
-            Say "  > Start-Process ""$remover"" -Wait"
-            if (-not $DryRun) { Start-Process $remover -Wait }
+            Start-Setup $remover | Out-Null
         }
     }
     if (-not $found) { Say "  Rizzy Deck is not installed; nothing to remove." }
-    $run = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
-    if (Get-ItemProperty $run -Name "rizzy-deck" -ErrorAction SilentlyContinue) {
-        $script:notes += "The app added itself to the login. Remove that with: Remove-ItemProperty $run rizzy-deck"
+    if (Get-LoginEntry) {
+        $script:notes += "The app added itself to the login. Remove that with: Remove-ItemProperty $loginKey rizzy-deck"
     }
     Write-DataPlaces
     Write-Lists
