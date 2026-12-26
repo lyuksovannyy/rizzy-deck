@@ -220,7 +220,8 @@ It installs into `~/.local`; `PREFIX` changes that, and `--uninstall` removes it
 
 ### Build on Windows
 
-Not tried on Windows; the code was only type-checked from Linux. The expected steps:
+The workflow **Build** does this on GitHub's machines (see [Downloads and CI](#downloads-and-ci)). There the
+program was built and started with `--version`; nobody has used it on Windows yet.
 
 1. Install the Visual Studio Build Tools with the C++ workload, and LLVM for libclang
    (`winget install LLVM.LLVM`). Set `LIBCLANG_PATH` to `C:\Program Files\LLVM\bin`.
@@ -233,7 +234,9 @@ The installer is not signed, so Windows warns before it starts. The program alon
 
 ### Build on macOS
 
-Not tried on macOS; the code was only type-checked from Linux. With Xcode installed:
+The workflow **Build** does this on GitHub's machines, for Apple silicon and Intel (see
+[Downloads and CI](#downloads-and-ci)). There the program was built and started with `--version`; nobody has
+used it on a Mac yet. With Xcode installed:
 
 ```sh
 scripts/bundle-macos.sh
