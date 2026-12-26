@@ -36,6 +36,48 @@ pub use recorder::{Recorder, SimulatedEvent};
 /// How long the list of displays is used before it is read again.
 const DISPLAYS_TTL: Duration = Duration::from_secs(2);
 
+/// How long to wait between two [strokes](InputSimulator::strokes).
+const STROKE_PAUSE: Duration = Duration::from_millis(2);
+
+/// A key to press together with the modifiers that pick one of its characters.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Stroke {
+    /// The key.
+    pub key: Key,
+    /// With Shift.
+    pub shift: bool,
+    /// With AltGr, the right Alt key.
+    pub alt_gr: bool,
+}
+
+/// Without the key: strokes can be a password.
+impl std::fmt::Debug for Stroke {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Stroke")
+    }
+}
+
+/// How far [`InputSimulator::strokes`] got.
+#[derive(Debug)]
+#[must_use]
+pub struct Strokes {
+    /// How many were pressed, from the first on. The others did not reach the application.
+    pub pressed: usize,
+    /// Why it ended.
+    pub end: StrokesEnd,
+}
+
+/// Why [`InputSimulator::strokes`] ended.
+#[derive(Debug)]
+pub enum StrokesEnd {
+    /// All were pressed.
+    Done,
+    /// The caller said so.
+    Stopped,
+    /// The next one could not be pressed. The error does not name the key.
+    Failed(InputError),
+}
+
 /// Simulates a keyboard and a mouse.
 ///
 /// Keys are positions, as everywhere in `deck-core`: `key_tap(Key::Q)` types "a" on an AZERTY
@@ -68,6 +110,11 @@ pub trait InputSimulator: Send {
     /// that are held already stay held, and so does the key or button, see
     /// [`key_tap`](Self::key_tap).
     fn shortcut(&mut self, shortcut: Shortcut) -> Result<()>;
+
+    /// Presses keys one after the other, as fast as applications can follow. Asks `go_on` before each
+    /// one, and stops at the first "no". Whatever happens, it leaves no key down that was not down
+    /// before. It neither logs a key nor names one in an error.
+    fn strokes(&mut self, strokes: &[Stroke], go_on: &mut dyn FnMut() -> bool) -> Strokes;
 
     /// Types text, any Unicode. `\n` is Enter and `\t` is Tab. Modifiers held through this
     /// simulator are lifted meanwhile. On Linux see [`linux::text`] for how, and for the limits.
@@ -391,6 +438,45 @@ impl<B: Backend> Simulator<B> {
     }
 }
 
+impl<B: Backend> Simulator<B> {
+    /// Presses one stroke. An error comes with whether the key itself went down.
+    fn stroke(&mut self, stroke: Stroke) -> Result<(), (bool, InputError)> {
+        let modifiers = [
+            (stroke.shift, Key::ShiftLeft),
+            (stroke.alt_gr, Key::AltRight),
+        ];
+        let missing: Vec<Key> = (modifiers.into_iter())
+            .filter(|(wanted, key)| *wanted && !self.keys.contains(key))
+            .map(|(_, key)| key)
+            .collect();
+        let was_held = self.keys.contains(&stroke.key);
+        let mut arrived = false;
+        let result = self.with_keys(missing.into_iter(), |this| {
+            if was_held {
+                this.key_up(stroke.key)?;
+            }
+            this.key_down(stroke.key)?;
+            arrived = true;
+            if was_held {
+                return Ok(());
+            }
+            // Once more if it fails: a key that stays down repeats itself.
+            this.key_up(stroke.key).or_else(|_| this.key_up(stroke.key))
+        });
+        result.map_err(|error| (arrived, error))
+    }
+
+    /// The error, but not which key it is about.
+    fn without_key(&self, error: InputError) -> InputError {
+        match error {
+            InputError::UnmappedKey { backend, .. } => {
+                InputError::service(backend, "it has no code for one of the keys")
+            }
+            error => error,
+        }
+    }
+}
+
 impl<B: Backend> InputSimulator for Simulator<B> {
     fn backend(&self) -> &'static str {
         self.backend.name()
@@ -439,6 +525,28 @@ impl<B: Backend> InputSimulator for Simulator<B> {
             Trigger::Key(key) => this.key_tap(key),
             Trigger::Mouse(button) => this.button_click(button),
         })
+    }
+
+    fn strokes(&mut self, strokes: &[Stroke], go_on: &mut dyn FnMut() -> bool) -> Strokes {
+        for (pressed, stroke) in strokes.iter().enumerate() {
+            if pressed > 0 {
+                std::thread::sleep(STROKE_PAUSE);
+            }
+            if !go_on() {
+                let end = StrokesEnd::Stopped;
+                return Strokes { pressed, end };
+            }
+            if let Err((arrived, error)) = self.stroke(*stroke) {
+                return Strokes {
+                    pressed: pressed + usize::from(arrived),
+                    end: StrokesEnd::Failed(self.without_key(error)),
+                };
+            }
+        }
+        Strokes {
+            pressed: strokes.len(),
+            end: StrokesEnd::Done,
+        }
     }
 
     fn type_text(&mut self, text: &str) -> Result<()> {
@@ -755,6 +863,85 @@ mod tests {
         assert!(s.held_keys().is_empty());
         let events = s.backend_ref().events();
         assert_eq!(events.len(), 4, "{events:?}");
+    }
+
+    const PLAIN: Stroke = Stroke {
+        key: Key::A,
+        shift: false,
+        alt_gr: false,
+    };
+
+    #[test]
+    fn strokes_press_their_modifiers() {
+        let mut s = simulator();
+        let strokes = [
+            PLAIN,
+            Stroke {
+                key: Key::B,
+                shift: true,
+                alt_gr: true,
+            },
+        ];
+        let done = s.strokes(&strokes, &mut || true);
+        assert!(matches!(done.end, StrokesEnd::Done) && done.pressed == 2);
+        assert_eq!(
+            s.backend_ref().take(),
+            [
+                K(Key::A, true),
+                K(Key::A, false),
+                K(Key::ShiftLeft, true),
+                K(Key::AltRight, true),
+                K(Key::B, true),
+                K(Key::B, false),
+                K(Key::AltRight, false),
+                K(Key::ShiftLeft, false),
+            ]
+        );
+    }
+
+    #[test]
+    fn strokes_stop_when_told() {
+        let mut s = simulator();
+        let mut asked = 0;
+        let stopped = s.strokes(&[PLAIN; 5], &mut || {
+            asked += 1;
+            asked < 3
+        });
+        assert!(matches!(stopped.end, StrokesEnd::Stopped));
+        assert_eq!((stopped.pressed, asked), (2, 3));
+        assert_eq!(s.backend_ref().events().len(), 4);
+        assert!(s.held_keys().is_empty());
+    }
+
+    #[test]
+    fn strokes_that_fail_say_how_far_they_got() {
+        let mut s = simulator();
+        let shifted = Stroke {
+            key: Key::B,
+            shift: true,
+            alt_gr: false,
+        };
+        s.backend_ref().fail_on(Some(K(Key::B, true)));
+        let failed = s.strokes(&[PLAIN, shifted, PLAIN], &mut || true);
+        assert!(matches!(failed.end, StrokesEnd::Failed(_)));
+        assert_eq!(failed.pressed, 1);
+        assert!(s.held_keys().is_empty(), "Shift was let go");
+        // The letter is there, although its key could not be let go.
+        s.backend_ref().fail_on(Some(K(Key::B, false)));
+        let failed = s.strokes(&[PLAIN, shifted, PLAIN], &mut || true);
+        assert_eq!(failed.pressed, 2);
+        s.backend_ref().fail_on(None);
+    }
+
+    #[test]
+    fn strokes_never_name_a_key() {
+        let error = simulator().without_key(InputError::UnmappedKey {
+            backend: "test",
+            key: Key::IntlYen,
+        });
+        let printed = format!("{error} {error:?} {PLAIN:?}");
+        assert!(printed.starts_with("test: it has no code"), "{printed}");
+        assert!(!printed.contains("Yen") && printed.ends_with(" Stroke"));
     }
 
     #[test]

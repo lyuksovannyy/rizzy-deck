@@ -652,7 +652,7 @@ fn focused(process: &str) -> FocusedWindow {
         title: String::new(),
         pid: Some(1),
         process: Some(process.to_owned()),
-        executable: None,
+        ..FocusedWindow::default()
     }
 }
 

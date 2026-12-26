@@ -89,6 +89,7 @@ fn with_process(app_id: String, title: String, pid: Option<u32>) -> FocusedWindo
         pid,
         process,
         executable,
+        ..FocusedWindow::default()
     }
 }
 

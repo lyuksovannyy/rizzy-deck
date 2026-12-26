@@ -95,6 +95,7 @@ mod tests {
             pid: None,
             process: process.map(Into::into),
             executable: path.map(Into::into),
+            ..FocusedWindow::default()
         };
         let name = |window: FocusedWindow| name_of(&window);
         assert_eq!(

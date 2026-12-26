@@ -7,6 +7,7 @@ license.workspace = true
 
 [dependencies]
 deck-core = { path = "../deck-core" }
+deck-layout = { path = "../deck-layout" }
 flume = "0.12"
 log = "0.4"
 parking_lot = "0.12"
@@ -81,6 +82,7 @@ objc2-foundation = { version = "0.3", default-features = false, features = [
 ] }
 
 [dev-dependencies]
+deck-layout = { path = "../deck-layout", features = ["testing"] }
 env_logger = { version = "0.11", default-features = false }
 tempfile = "3.27"
 

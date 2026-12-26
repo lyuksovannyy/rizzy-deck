@@ -87,6 +87,7 @@ fn describe(app: &NSRunningApplication, title: String) -> FocusedWindow {
             .and_then(|path| Some(path.file_name()?.to_string_lossy().into_owned()))
             .or_else(|| app.localizedName().map(|name| name.to_string())),
         executable,
+        ..FocusedWindow::default()
     }
 }
 
