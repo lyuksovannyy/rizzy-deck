@@ -212,15 +212,17 @@ impl StreamEnder {
     /// Ends it. [`CaptureStream::error`] then gives this reason.
     pub fn end(&self, reason: CaptureError) {
         self.shared.error.lock().get_or_insert(reason);
-        let _ = self.stop.try_send(());
+        // The mark first: a worker that wakes up without it takes this for an end of its own, and
+        // writes another reason over the one given here.
         self.shared.stop();
+        let _ = self.stop.try_send(());
     }
 }
 
 impl Drop for CaptureStream {
     fn drop(&mut self) {
-        let _ = self.stop.try_send(());
         self.shared.stop();
+        let _ = self.stop.try_send(());
         // The thread closes devices on its way out, and opening the same one again right after
         // this must work. A driver that hangs must not hang the caller, though.
         if self.done.recv_timeout(Duration::from_secs(3)) == Err(flume::RecvTimeoutError::Timeout) {
@@ -745,6 +747,29 @@ mod tests {
         .unwrap();
         assert!(stream.is_running());
         stream.ender().end(CaptureError::Stopped);
+        let ended = stream.next_frame(Duration::from_secs(5));
+        assert_eq!(ended.unwrap_err(), CaptureError::Stopped);
+    }
+
+    #[test]
+    fn a_worker_is_marked_as_stopped_before_it_is_woken() {
+        // Woken without the mark, it would replace the reason that was given with one of its own.
+        let (tx, rx) = flume::bounded(1);
+        let stream = spawn(Backend::Generator, &options(), move |sink, stop| {
+            let waiting = stop.receiver().clone();
+            stop.on_stop(move || {
+                // Called right after the mark was made.
+                let _ = tx.try_send(waiting.is_empty());
+            });
+            sink.ready();
+            while !stop.is_set() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Ok(())
+        })
+        .unwrap();
+        stream.ender().end(CaptureError::Stopped);
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(true));
         let ended = stream.next_frame(Duration::from_secs(5));
         assert_eq!(ended.unwrap_err(), CaptureError::Stopped);
     }
