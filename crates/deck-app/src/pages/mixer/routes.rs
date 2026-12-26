@@ -10,7 +10,8 @@ use crate::bridge;
 use crate::services::{AudioSettings, RouteHealth, RouteInfo, RouteMeters, ServiceError, Services};
 use crate::theme::{ActiveTokens as _, radius, text, u};
 use crate::ui::{
-    DISABLED, EmptyState, ICON_GAP, ROW_INSET, Removed, Switch, UndoBar, Weight, icon, page_action,
+    DISABLED, EmptyState, EntryMenu as _, ICON_GAP, ROW_INSET, Removed, Switch, UndoBar, Weight,
+    does, icon, page_action,
 };
 use deck_routing::{
     AppRef, AudioRoute, MAX_ROUTE_VOLUME, RouteDestination, RouteSource, RoutingConfig,
@@ -18,7 +19,7 @@ use deck_routing::{
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -421,91 +422,79 @@ impl RoutesView {
             .icon(icon("ellipsis", 14.0, cx.tokens().text_secondary))
             .tooltip("More")
             .accessibility_label(format!("More for {title}"))
-            .dropdown_menu(move |menu, _, _| {
-                let (rename, edit, remove) = (this.clone(), this.clone(), this.clone());
-                let (mono, keep) = (this.clone(), this.clone());
-                let is_mono = route.mono;
-                let of_call = match &route.destination {
-                    RouteDestination::App {
-                        app,
-                        keep_microphone,
-                    } => Some((app.label().to_owned(), *keep_microphone)),
-                    _ => None,
-                };
-                let (named, edited, id) = (route.clone(), route.clone(), route.id.clone());
-                let title = title.clone();
-                let menu = match of_call {
-                    None => menu,
-                    Some((app, keeps)) => {
-                        let id = id.clone();
-                        menu.item(
-                            PopupMenuItem::new(format!("{app} hears your microphone, too"))
-                                .checked(keeps)
-                                .on_click(move |_, _, cx| {
-                                    // Fails only while the window is being closed.
-                                    let _ = keep.update(cx, |this, cx| {
-                                        let routes = &this.services.routes;
-                                        let result = routes.set_keep_microphone(&id, !keeps);
-                                        this.change(result, cx);
-                                    });
-                                }),
-                        )
-                    }
-                };
-                let mono_id = id.clone();
-                menu.item(
-                    PopupMenuItem::new("Mono: the same on both sides")
-                        .checked(is_mono)
-                        .on_click(move |_, _, cx| {
-                            // Fails only while the window is being closed.
-                            let _ = mono.update(cx, |this, cx| {
-                                let result = this.services.routes.set_mono(&mono_id, !is_mono);
-                                this.change(result, cx);
-                            });
-                        }),
-                )
-                .separator()
-                .item(
-                    PopupMenuItem::new("Rename\u{2026}").on_click(move |_, window, cx| {
-                        let (this, id) = (rename.clone(), named.id.clone());
-                        let current = match named.name.is_empty() {
-                            true => title.clone(),
-                            false => named.name.clone(),
-                        };
-                        ask_name(
-                            "Rename the route",
-                            "Shortcuts, the palette and radial menus call it that, too.",
-                            "Rename",
-                            current,
-                            window,
-                            cx,
-                            move |name, _, cx| {
-                                // Fails only while the window is being closed.
-                                let _ = this.update(cx, |this, cx| {
-                                    let result = this.services.routes.rename(&id, &name);
-                                    this.change(result, cx);
-                                });
-                            },
-                        );
-                    }),
-                )
-                .item(
-                    PopupMenuItem::new("Change source or destination\u{2026}").on_click(
-                        move |_, window, cx| {
-                            let route = edited.clone();
-                            // Fails only while the window is being closed.
-                            let _ = edit.update(cx, |this, cx| {
-                                this.open_editor(Some(route), window, cx);
-                            });
-                        },
-                    ),
-                )
-                .separator()
-                .item(PopupMenuItem::new("Remove").on_click(move |_, _, cx| {
-                    // Fails only while the window is being closed.
-                    let _ = remove.update(cx, |this, cx| this.remove(&id, cx));
-                }))
+            .dropdown_menu(move |menu, _, _| match this.upgrade() {
+                Some(this) => Self::menu(&this, menu, &route, &title),
+                None => menu,
             })
+    }
+
+    /// What can be done with a route.
+    fn menu(this: &Entity<Self>, menu: PopupMenu, route: &AudioRoute, title: &str) -> PopupMenu {
+        let id = || route.id.clone();
+        let of_call = match &route.destination {
+            RouteDestination::App {
+                app,
+                keep_microphone,
+            } => Some((app.label().to_owned(), *keep_microphone)),
+            _ => None,
+        };
+        let menu = match of_call {
+            None => menu,
+            Some((app, keeps)) => {
+                let id = id();
+                let item = PopupMenuItem::new(format!("{app} hears your microphone, too"));
+                menu.item(does(this, item.checked(keeps), move |this, _, cx| {
+                    let result = this.services.routes.set_keep_microphone(&id, !keeps);
+                    this.change(result, cx);
+                }))
+            }
+        };
+        let (is_mono, mono, removed) = (route.mono, id(), id());
+        let (rename, named, edited) = (this.downgrade(), route.clone(), route.clone());
+        let current = match route.name.is_empty() {
+            true => title.to_owned(),
+            false => route.name.clone(),
+        };
+        menu.item(does(
+            this,
+            PopupMenuItem::new("Mono: the same on both sides").checked(is_mono),
+            move |this, _, cx| {
+                let result = this.services.routes.set_mono(&mono, !is_mono);
+                this.change(result, cx);
+            },
+        ))
+        .separator()
+        .item(
+            PopupMenuItem::new("Rename\u{2026}").on_click(move |_, window, cx| {
+                let (this, id) = (rename.clone(), named.id.clone());
+                ask_name(
+                    "Rename the route",
+                    "Shortcuts, the palette and radial menus call it that, too.",
+                    "Rename",
+                    current.clone(),
+                    window,
+                    cx,
+                    move |name, _, cx| {
+                        // Fails only while the window is being closed.
+                        let _ = this.update(cx, |this, cx| {
+                            let result = this.services.routes.rename(&id, &name);
+                            this.change(result, cx);
+                        });
+                    },
+                );
+            }),
+        )
+        .item(does(
+            this,
+            PopupMenuItem::new("Change source or destination\u{2026}"),
+            move |this, window, cx| this.open_editor(Some(edited.clone()), window, cx),
+        ))
+        .separator()
+        .item(does(
+            this,
+            PopupMenuItem::new("Remove"),
+            move |this, _, cx| this.remove(&removed, cx),
+        ))
     }
 
     /// The buttons at the right end of a route.
@@ -836,7 +825,22 @@ impl RoutesView {
                         .child(buttons),
                 ),
         };
-        row.into_any_element()
+        let (route, title, focus) = (
+            route.clone(),
+            info.title.clone(),
+            self.rows.get(&route.id).cloned(),
+        );
+        row.entry_menu_of(
+            cx.weak_entity(),
+            None,
+            move |_, window, cx| {
+                if let Some(focus) = &focus {
+                    focus.focus(window, cx);
+                }
+            },
+            move |this, menu, _, _| Self::menu(this, menu, &route, &title),
+        )
+        .into_any_element()
     }
 
     fn add_button(id: &'static str, weight: Weight, compact: bool, cx: &Context<Self>) -> Button {

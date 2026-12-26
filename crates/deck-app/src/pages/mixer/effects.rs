@@ -7,7 +7,9 @@ use super::voice::VoiceChanger;
 use super::widgets::{IconToggle, Typing, ask_name, note, report, text_button};
 use crate::services::{AudioNews, ChainTarget, Services, Spectrum};
 use crate::theme::{ActiveTokens as _, radius, text, u};
-use crate::ui::{EmptyState, Removed, UndoBar, confirm, icon};
+use crate::ui::{
+    EmptyState, EntryMenu as _, EntryMenus as _, Removed, UndoBar, confirm, does, icon, keyed_item,
+};
 use crate::{bridge, builtin_keys};
 use deck_audio::MixId;
 use deck_dsp::presets::LoadedPresets;
@@ -149,6 +151,11 @@ pub struct EffectsView {
     last_tick: Instant,
     ticks: Option<Task<()>>,
     focus: FocusHandle,
+    /// Where the selected effect is, for its menu.
+    current_row: FocusHandle,
+    /// The height that the picture keeps while the menu of an effect is open, which would not be at its
+    /// effect any more otherwise: whether it is the high one.
+    kept_height: Option<bool>,
     list_scroll: ScrollHandle,
     pub(super) panel_scroll: ScrollHandle,
     pub(super) width: f32,
@@ -187,7 +194,13 @@ impl EffectsView {
             ),
             bridge::deliver(voice.subscribe(), cx, |this, _, cx| this.refresh(cx)),
         ];
-        let graph = cx.new(|_| Graph::new());
+        let view = cx.weak_entity();
+        let graph = cx.new(|_| {
+            Graph::new(move |menu, cx| match view.upgrade() {
+                Some(view) => Self::band_menu(&view, menu, cx),
+                None => menu,
+            })
+        });
         cx.subscribe(&graph, |this, _, event, cx| this.on_graph(*event, cx))
             .detach();
         let focus = cx.focus_handle().tab_stop(true);
@@ -211,6 +224,8 @@ impl EffectsView {
             last_tick: Instant::now(),
             ticks: None,
             focus,
+            current_row: cx.focus_handle(),
+            kept_height: None,
             list_scroll: ScrollHandle::new(),
             panel_scroll: ScrollHandle::new(),
             width: 0.0,
@@ -402,6 +417,7 @@ impl EffectsView {
     /// Shows the settings of another effect, or of the input.
     pub fn select(&mut self, id: Option<NodeId>, cx: &mut Context<Self>) {
         self.catalog = None;
+        self.kept_height = None;
         if self.selected != id {
             self.selected = id;
             self.band = 0;
@@ -410,6 +426,71 @@ impl EffectsView {
             self.show_selected(cx);
         }
         cx.notify();
+    }
+
+    /// Whether the picture has the curve of an equalizer, which needs more height.
+    fn is_tall(&self) -> bool {
+        self.equalizer().is_some() && self.catalog.is_none()
+    }
+
+    /// Whether the picture has that height now.
+    fn shows_tall(&self) -> bool {
+        self.kept_height.unwrap_or_else(|| self.is_tall())
+    }
+
+    /// Selects the effect below the pointer, whose menu opens then. Nothing moves until it is closed.
+    fn right_click(&mut self, id: NodeId, window: &mut Window, cx: &mut Context<Self>) {
+        let (was_tall, offset) = (self.shows_tall(), self.panel_scroll.offset());
+        self.focus.focus(window, cx);
+        self.select(Some(id), cx);
+        self.kept_height = Some(was_tall);
+        if self.is_narrow() {
+            // The list is in there, too.
+            self.panel_scroll.set_offset(offset);
+        }
+    }
+
+    /// What can be done with an effect.
+    fn node_menu(this: &Entity<Self>, menu: PopupMenu, id: NodeId, cx: &App) -> PopupMenu {
+        let view = this.read(cx);
+        let Some(at) = view.index_of(id) else {
+            return menu;
+        };
+        let node = &view.state.nodes[at];
+        let label = match node.bypassed {
+            true => "Switch on",
+            false => "Switch off",
+        };
+        // The effects of the voice changer come last and stay there.
+        let last = view.place(usize::MAX).saturating_sub(1);
+        let (up, down) = (
+            &builtin_keys::MOVE_EFFECT_UP,
+            &builtin_keys::MOVE_EFFECT_DOWN,
+        );
+        menu.item(does(
+            this,
+            keyed_item(label, "Space"),
+            move |this, _, cx| {
+                this.toggle(id, cx);
+            },
+        ))
+        .separator()
+        .item(does(
+            this,
+            keyed_item("Move up", up.keys).disabled(node.is_voice || at == 0),
+            move |this, _, cx| this.move_to(id, at.saturating_sub(1), cx),
+        ))
+        .item(does(
+            this,
+            keyed_item("Move down", down.keys).disabled(node.is_voice || at >= last),
+            move |this, _, cx| this.move_to(id, at + 1, cx),
+        ))
+        .separator()
+        .item(does(
+            this,
+            keyed_item("Remove", "Delete").danger(),
+            move |this, _, cx| this.remove(id, cx),
+        ))
     }
 
     /// Changes the chain, and says so if that did not work.
@@ -1156,6 +1237,22 @@ impl EffectsView {
                 .plain()
                 .on_click(cx.listener(move |this, _, _, cx| this.remove(id, cx))),
         )
+        .entry_menu_of(
+            cx.weak_entity(),
+            (self.selected == Some(id)).then_some(&self.current_row),
+            move |this, window, cx| this.right_click(id, window, cx),
+            move |this, menu, _, cx| {
+                let popup = cx.entity();
+                this.update(cx, |_, cx| {
+                    let closed = cx.subscribe(&popup, |this, _, _: &DismissEvent, cx| {
+                        this.kept_height = None;
+                        cx.notify();
+                    });
+                    closed.detach();
+                });
+                Self::node_menu(this, menu, id, cx)
+            },
+        )
     }
 
     fn render_list(&self, keyboard: bool, cx: &Context<Self>) -> AnyElement {
@@ -1192,6 +1289,7 @@ impl EffectsView {
             })
             .test_support()
             .track_focus(&self.focus)
+            .entry_menus(&self.current_row)
             .on_key_down(cx.listener(Self::on_key))
             .flex()
             .flex_col()
@@ -1291,7 +1389,7 @@ impl Render for EffectsView {
         let keyboard = self.focus.is_focused(window) && window.last_input_was_keyboard();
         let line = cx.tokens().separator;
         let narrow = self.is_narrow();
-        let tall = self.equalizer().is_some() && self.catalog.is_none();
+        let tall = self.shows_tall();
         let graph = div()
             .flex_none()
             .h(u(match (narrow, tall) {

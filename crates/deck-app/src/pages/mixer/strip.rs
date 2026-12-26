@@ -7,7 +7,7 @@ use crate::builtin_keys::{self, BuiltinKey};
 use crate::services::{Audio, ChainTarget, ServiceError, Services};
 use crate::theme::{self, ActiveTokens as _, radius, text, u};
 use crate::ui::SteadyTooltip as _;
-use crate::ui::{confirm, icon, percent};
+use crate::ui::{EntryMenu as _, confirm, does, icon, percent};
 use deck_audio::{
     AudioError, ChannelConfig, ChannelId, DeviceInfo, DeviceSelection, Direction, Endpoint, MixId,
     MixerHandle, SoloScope, SourceConfig, StreamState,
@@ -696,18 +696,6 @@ impl Strip {
         window: &mut Window,
         cx: &mut Context<PopupMenu>,
     ) -> PopupMenu {
-        // An entry that does something to the strip.
-        fn does(
-            this: &Entity<Strip>,
-            item: PopupMenuItem,
-            action: impl Fn(&mut Strip, &mut Window, &mut Context<Strip>) + 'static,
-        ) -> PopupMenuItem {
-            let this = this.downgrade();
-            item.on_click(move |_, window, cx| {
-                // Fails only when the channel is gone.
-                let _ = this.update(cx, |this, cx| action(this, window, cx));
-            })
-        }
         let state = this.read(cx).state.clone();
         let narrow = this.read(cx).narrow;
         let config = state.config.clone();
@@ -1352,6 +1340,12 @@ impl Render for Strip {
                 true => self.render_flat(cx),
                 false => self.render_tall(cx),
             })
+            .entry_menu_of(
+                cx.weak_entity(),
+                None,
+                |this, window, cx| this.focus.focus(window, cx),
+                Self::menu,
+            )
     }
 }
 

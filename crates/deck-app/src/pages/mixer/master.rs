@@ -7,7 +7,7 @@ use super::widgets::{IconToggle, Typing, picker, report, value_button};
 use crate::services::{ServiceError, Services};
 use crate::theme::{ActiveTokens as _, radius, text, u};
 use crate::ui::SteadyTooltip as _;
-use crate::ui::icon;
+use crate::ui::{EntryMenu as _, does, icon};
 use deck_audio::{
     AudioError, DeviceSelection, Direction, Endpoint, MixConfig, MixId, MixerHandle, SoloScope,
     StreamState,
@@ -228,36 +228,40 @@ impl Master {
         div().w(u(LEVEL)).flex_none().child(content)
     }
 
-    /// What is rarely needed: whom a solo is for.
+    /// What is rarely needed: whom a solo is for. Only the monitor mix has something here.
+    fn menu(this: &Entity<Self>, menu: PopupMenu, cx: &App) -> PopupMenu {
+        let master = this.read(cx);
+        if master.mix != MixId::Monitor {
+            return menu;
+        }
+        let both = master.state.solo_scope == SoloScope::Both;
+        let item = PopupMenuItem::new("Solo silences the stream, too").checked(both);
+        menu.item(does(this, item, move |this, _, cx| {
+            let scope = match both {
+                true => SoloScope::Monitor,
+                false => SoloScope::Both,
+            };
+            this.act(cx, |mixer, _| mixer.set_solo_scope(scope));
+        }))
+    }
+
     fn menu_button(&self, cx: &Context<Self>) -> Option<impl IntoElement + use<>> {
         if self.mix != MixId::Monitor {
             return None;
         }
         let this = cx.weak_entity();
-        let both = self.state.solo_scope == SoloScope::Both;
         let button = Button::new("mix-menu")
             .ghost()
             .xsmall()
             .icon(icon("ellipsis", 14.0, cx.tokens().text_secondary))
             .tooltip("More")
             .accessibility_label("More for the Monitor mix");
-        Some(button.dropdown_menu(move |menu, _, _| {
-            let this = this.clone();
-            menu.item(
-                PopupMenuItem::new("Solo silences the stream, too")
-                    .checked(both)
-                    .on_click(move |_, _, cx| {
-                        let scope = match both {
-                            true => SoloScope::Monitor,
-                            false => SoloScope::Both,
-                        };
-                        // Fails only while the window is being closed.
-                        let _ = this.update(cx, |this, cx| {
-                            this.act(cx, |mixer, _| mixer.set_solo_scope(scope));
-                        });
-                    }),
-            )
-        }))
+        Some(
+            button.dropdown_menu(move |menu, _, cx| match this.upgrade() {
+                Some(this) => Self::menu(&this, menu, cx),
+                None => menu,
+            }),
+        )
     }
 
     /// The device the mix is played to, as a button that changes it.
@@ -527,6 +531,12 @@ impl Render for Master {
                 true => self.render_flat(cx),
                 false => self.render_tall(cx),
             })
+            .entry_menu_of(
+                cx.weak_entity(),
+                None,
+                |_, _, _| {},
+                |this, menu, _, cx| Self::menu(this, menu, cx),
+            )
     }
 }
 
