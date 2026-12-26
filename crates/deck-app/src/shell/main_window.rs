@@ -1,7 +1,7 @@
 //! The main window: title bar, sidebar and the open page.
 
 use super::{APP_ID, Shell, Slot};
-use crate::builtin_keys;
+use crate::builtin_keys::{self, Where};
 use crate::pages::diagnostics::{DiagnosticsPage, Indicator};
 use crate::pages::shortcuts::{self, Welcome, WelcomeDone};
 use crate::pages::{self, FOOTER_PAGES, OpenedPage, Page as _, PageEntry};
@@ -229,8 +229,10 @@ impl MainWindow {
                         if compact {
                             this.justify_center()
                         } else {
-                            this.child(div().flex_1().child("Search"))
-                                .child(Keycaps::parse(builtin_keys::OPEN_PALETTE.keys))
+                            this.child(div().flex_1().child("Search")).child(
+                                Keycaps::parse(builtin_keys::OPEN_PALETTE.keys)
+                                    .at(Where::MainWindow),
+                            )
                         }
                     }),
             );

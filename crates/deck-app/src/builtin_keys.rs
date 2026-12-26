@@ -75,6 +75,16 @@ impl Where {
             Self::Emoji => "emoji picker",
         }
     }
+
+    /// The place with this key context, where a tooltip names keys that a command of the user may
+    /// have as well. The recorder is not one: its tooltips name the keys of the command themselves.
+    pub(crate) fn of_context(context: &str) -> Option<Self> {
+        match context {
+            "Ai" => Some(Self::Ai),
+            "Extensions" => Some(Self::Extensions),
+            _ => None,
+        }
+    }
 }
 
 /// A key that does something in a window of this application.
@@ -251,6 +261,7 @@ builtin_keys! {
     MOVE_PIN_DOWN: Clipboard, "Alt+Down", "Move";
     SCROLL_PREVIEW_UP: Clipboard, "Alt+PageUp", "Scroll the preview";
     SCROLL_PREVIEW_DOWN: Clipboard, "Alt+PageDown", "Scroll the preview";
+    MARK_ALL: Clipboard, "Mod+A", "Select all entries";
     MERGE_ENTRIES: Clipboard, "Mod+M", "Merge";
     MOVE_TO_TAB: Clipboard, "Mod+Shift+M", "Move to a tab";
     COPY_TO_TAB: Clipboard, "Mod+Shift+D", "Copy to a tab";
@@ -308,6 +319,30 @@ pub fn has_shortcut(shortcut: Shortcut, cx: &App) -> bool {
 /// The same in their written form.
 pub fn are_replaced(keys: &str, cx: &App) -> bool {
     keys::parse(keys).is_some_and(|shortcut| has_shortcut(shortcut, cx))
+}
+
+/// Whether the keys no longer do in this place what they did. They still do when the shortcut that
+/// has them is for a command that does [the same](BuiltinKey::same_as).
+pub fn is_taken_at(shortcut: Shortcut, place: Option<Where>, cx: &App) -> bool {
+    shortcuts(cx).is_some_and(|shortcuts| {
+        let mut owners = shortcuts.in_force_on(shortcut).into_iter();
+        owners.any(|id| !does_the_same(&id, shortcut, place, ALL))
+    })
+}
+
+fn does_the_same(
+    id: &BindingId,
+    shortcut: Shortcut,
+    place: Option<Where>,
+    all: &[&BuiltinKey],
+) -> bool {
+    let BindingId::Command(id) = id else {
+        return false;
+    };
+    let mut here = all
+        .iter()
+        .filter(|key| Some(key.place) == place && key.shortcut() == Some(shortcut));
+    here.any(|key| key.same_as.contains(&id.as_str()))
 }
 
 /// What a shortcut of the user took the keys from.
@@ -455,6 +490,31 @@ mod tests {
         assert_eq!(
             text("Mod+K", Some("palette.toggle")).as_deref(),
             Some("Replaces Show actions in this app.")
+        );
+    }
+
+    #[test]
+    fn a_hint_stays_where_the_shortcut_does_the_same() {
+        let palette = BindingId::Command("palette.toggle".into());
+        let keys = keys::parse("Mod+K").unwrap();
+        let same = |id: &BindingId, place| does_the_same(id, keys, place, ALL);
+        assert!(same(&palette, Some(Where::MainWindow)));
+        assert!(!same(&palette, Some(Where::Palette)), "Show actions");
+        assert!(!same(&palette, None));
+        let other = BindingId::Command("recorder.mark".into());
+        assert!(!same(&other, Some(Where::MainWindow)));
+        let owned = BindingId::Owned {
+            owner: "macros".into(),
+            id: "palette.toggle".into(),
+        };
+        assert!(!same(&owned, Some(Where::MainWindow)));
+    }
+
+    #[test]
+    fn marking_every_entry_is_listed() {
+        assert_eq!(
+            text("Mod+A", None).as_deref(),
+            Some("Replaces Select all entries in this app.")
         );
     }
 

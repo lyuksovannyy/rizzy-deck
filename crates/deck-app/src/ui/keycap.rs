@@ -1,5 +1,6 @@
+use crate::builtin_keys::{self, Where};
+use crate::keys;
 use crate::theme::{ActiveTokens as _, radius, text, to_px, u};
-use crate::{builtin_keys, keys};
 use deck_core::platform::Platform;
 use deck_core::shortcut::Shortcut;
 use gpui_kit::prelude::FluentBuilder as _;
@@ -15,6 +16,8 @@ pub struct Keycaps {
     parts: Vec<SharedString>,
     /// The keys of something that this application does in its own window.
     builtin: Option<Shortcut>,
+    /// Where it does that.
+    place: Option<Where>,
     wraps: bool,
 }
 
@@ -28,6 +31,7 @@ impl Keycaps {
                 .map(Into::into)
                 .collect(),
             builtin: None,
+            place: None,
             wraps: false,
         }
     }
@@ -49,9 +53,17 @@ impl Keycaps {
             None => Self {
                 parts: Vec::new(),
                 builtin: None,
+                place: None,
                 wraps: false,
             },
         }
+    }
+
+    /// Says where the keys work. They are still drawn then when the user's shortcut is for a command
+    /// that does the same as they do there.
+    pub fn at(mut self, place: Where) -> Self {
+        self.place = Some(place);
+        self
     }
 
     /// How wide they are, for a row that leaves something out when there is no room.
@@ -84,7 +96,7 @@ impl Keycaps {
 
 impl RenderOnce for Keycaps {
     fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
-        if (self.builtin).is_some_and(|keys| builtin_keys::has_shortcut(keys, cx)) {
+        if (self.builtin).is_some_and(|keys| builtin_keys::is_taken_at(keys, self.place, cx)) {
             // Without a gap around it, either.
             return div().hidden();
         }

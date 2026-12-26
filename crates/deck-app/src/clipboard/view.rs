@@ -2200,7 +2200,7 @@ fn key_button(
         .active(move |style| style.bg(pressed))
         .text_color(color)
         .child(label)
-        .child(Keycaps::parse(keycap))
+        .child(Keycaps::parse(keycap).at(builtin_keys::Where::Clipboard))
 }
 
 /// The number that picks a row together with Ctrl. It lights up while Ctrl is held.
