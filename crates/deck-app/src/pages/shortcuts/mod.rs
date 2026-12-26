@@ -16,7 +16,6 @@ pub use welcome::{Welcome, WelcomeSettings, greet};
 
 use super::Page;
 use super::diagnostics::{from_failure, header, header_link, row};
-use crate::mod_key;
 use crate::services::{
     BindingHealth, BindingId, BindingInfo, Keybindings, Level, Notice, Request, ServiceError,
     ServiceId, Services,
@@ -111,7 +110,7 @@ impl Page for ShortcutsPage {
         // Those of the inner context beat the keys of a text field.
         for context in ["Shortcuts", "Shortcuts > Input"] {
             cx.bind_keys([
-                KeyBinding::new(mod_key!("f"), Search, Some(context)),
+                builtin_keys::SEARCH_SHORTCUTS.bind(Search, Some(context), cx),
                 KeyBinding::new("down", NextShortcut, Some(context)),
                 KeyBinding::new("up", PreviousShortcut, Some(context)),
             ]);

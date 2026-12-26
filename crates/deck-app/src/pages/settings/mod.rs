@@ -13,8 +13,6 @@ pub use control::{SettingControl, SettingValues};
 pub(crate) use entries::{EntryForm, EntryFormEvent};
 
 use super::Page;
-use crate::bridge;
-use crate::mod_key;
 use crate::palette::section_title;
 use crate::services::{Request, Services};
 use crate::shell::page_width;
@@ -22,6 +20,7 @@ use crate::theme::{ActiveTokens as _, radius, text, u};
 use crate::ui::{
     DISABLED, EmptyState, ListRow, PageScaffold, ROW_INSET, SearchField, SectionHeader,
 };
+use crate::{bridge, builtin_keys};
 use deck_core::settings::{General, Section as _, SettingDescriptor};
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::input::{InputEvent, InputState};
@@ -104,13 +103,9 @@ impl Page for SettingsPage {
 
     fn install(cx: &mut App) {
         cx.default_global::<Target>();
-        cx.bind_keys([KeyBinding::new(mod_key!("f"), Search, Some("Settings"))]);
+        cx.bind_keys([builtin_keys::SEARCH_SETTINGS.bind(Search, Some("Settings"), cx)]);
         // Beats the search inside a text field.
-        cx.bind_keys([KeyBinding::new(
-            mod_key!("f"),
-            Search,
-            Some("Settings > Input"),
-        )]);
+        cx.bind_keys([builtin_keys::SEARCH_SETTINGS.bind(Search, Some("Settings > Input"), cx)]);
     }
 
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
