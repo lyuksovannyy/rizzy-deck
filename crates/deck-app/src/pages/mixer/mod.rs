@@ -35,6 +35,8 @@ use apps::Apps;
 use channels::{Channels, ShowEffects};
 use deck_audio::AudioEvent;
 use deck_core::APP_NAME;
+use deck_core::settings::Section as _;
+use deck_soundboard::SoundboardSettings;
 use deck_sunbird::Event;
 use effects::EffectsView;
 use gpui_kit::prelude::FluentBuilder as _;
@@ -97,7 +99,7 @@ pub struct MixerPage {
     shows_problems: bool,
     visible: bool,
     focus: FocusHandle,
-    _tasks: [Task<()>; 4],
+    _tasks: [Task<()>; 5],
     /// How often it was drawn, for tests and measurements.
     pub renders: usize,
 }
@@ -327,6 +329,12 @@ impl Page for MixerPage {
                 this.on_news(&news, cx);
             }),
             bridge::deliver(services.changes(), cx, |this, _, cx| this.check(cx)),
+            bridge::deliver(services.settings.subscribe(), cx, |this, changes, cx| {
+                // Its volumes are on its channel.
+                if (changes.iter()).any(|change| change.section == SoundboardSettings::NAME) {
+                    this.channels.update(cx, Channels::refresh);
+                }
+            }),
             bridge::deliver(services.diagnostics.subscribe(), cx, |this, _, cx| {
                 this.check(cx);
             }),

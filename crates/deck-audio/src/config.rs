@@ -11,6 +11,9 @@ use std::collections::HashSet;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
+/// The key of the push source that comes in two versions, see [`SourceConfig::is_split`].
+pub const SPLIT_KEY: &str = "soundboard";
+
 /// The most channels a mixer can have.
 pub const MAX_CHANNELS: usize = 64;
 
@@ -70,6 +73,29 @@ impl MixId {
     pub(crate) const fn index(self) -> usize {
         self as usize
     }
+
+    /// Who listens to it, which says what a [split](SourceConfig::is_split) channel gives it.
+    #[must_use]
+    pub const fn side(self) -> Side {
+        match self {
+            Self::Monitor => Side::User,
+            Self::Stream | Self::Microphone => Side::Others,
+        }
+    }
+}
+
+/// The two versions of the sound in a [split](SourceConfig::is_split) channel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Side {
+    /// What the user hears: all that the monitor mix gets.
+    User,
+    /// What everybody else hears: all that the stream and the microphone mix get.
+    Others,
+}
+
+impl Side {
+    /// Both of them.
+    pub const ALL: [Self; 2] = [Self::User, Self::Others];
 }
 
 /// Where a channel's audio comes from.
@@ -128,6 +154,20 @@ impl SourceConfig {
         }
     }
 
+    /// Whether the channel has one version of its sound for the user and another one for everybody
+    /// else, see [`Side`]. The mixes get theirs and never the other one, whatever the faders and mutes
+    /// of the channel say: a sound that is for others alone cannot reach the user through this channel.
+    ///
+    /// Each side has a processor of its own ([`set_side_processor`]), which makes the sound or adds to
+    /// it. What is pushed into the channel is in both.
+    ///
+    /// The key says it, and nothing that is saved beside it, so that no file can undo it.
+    ///
+    /// [`set_side_processor`]: crate::MixerHandle::set_side_processor
+    pub fn is_split(&self) -> bool {
+        matches!(self, Self::Push { key } if key == SPLIT_KEY)
+    }
+
     /// A push source with this key.
     pub fn push(key: impl Into<String>) -> Self {
         Self::Push { key: key.into() }
@@ -173,6 +213,10 @@ pub struct ChannelConfig {
     /// Whether the channel is in the [`Microphone`](MixId::Microphone) mix, as loud as in the stream.
     /// Only for what others should hear from the user: never for the call itself.
     pub to_microphone: bool,
+    /// The id of a channel that is the [`Side::User`] of this one now. Recordings and shortcuts from
+    /// before still name it, and no other channel gets it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub joined: Option<ChannelId>,
 }
 
 impl ChannelConfig {
@@ -393,6 +437,9 @@ impl MixerConfig {
         self.next_channel_id = self.next_channel_id.max(1);
         for i in 0..self.channels.len() {
             self.reserve_id(self.channels[i].id);
+            if let Some(joined) = self.channels[i].joined {
+                self.reserve_id(joined);
+            }
         }
         self.channels.truncate(MAX_CHANNELS);
         let mut seen = HashSet::new();
@@ -404,6 +451,9 @@ impl MixerConfig {
                 self.channels[i].id = id;
             }
             sanitize_channel(&mut self.channels[i]);
+        }
+        for channel in &mut self.channels {
+            channel.joined.take_if(|joined| seen.contains(joined));
         }
         for mix in MixId::ALL {
             sanitize_db(&mut self.mix_mut(mix).gain_db);
@@ -578,6 +628,28 @@ mod tests {
         // From then on the file says what is wanted.
         config.save(&path).unwrap();
         assert_eq!(MixerConfig::load_versioned(&path).unwrap(), (config, 2));
+    }
+
+    #[test]
+    fn the_id_of_a_joined_channel_is_not_given_out() {
+        let mut config = MixerConfig {
+            channels: vec![ChannelConfig {
+                id: ChannelId(3),
+                joined: Some(ChannelId(7)),
+                ..ChannelConfig::new("Pads", SourceConfig::push(SPLIT_KEY))
+            }],
+            ..MixerConfig::default()
+        }
+        .sanitized();
+        assert_eq!(config.free_id(), ChannelId(8));
+        assert_eq!(config.channels[0].joined, Some(ChannelId(7)));
+        // A damaged file has it twice: the channel that is there keeps it.
+        config.channels.push(ChannelConfig {
+            id: ChannelId(7),
+            ..ChannelConfig::default()
+        });
+        assert_eq!(config.sanitized().channels[0].joined, None);
+        assert!(!SourceConfig::push("soundboard.stream").is_split());
     }
 
     #[test]

@@ -16,11 +16,12 @@
 //!
 //! The commands of the channels follow the mixer: [`Commands::sync`] is called when it changed.
 
-use super::{Audio, AudioServiceError, ChainTarget};
+use super::{Audio, AudioServiceError, ChainTarget, joined_into};
 use crate::services::notify::{Level, Notice, Notifier};
 use deck_audio::gain::{MAX_DB, MIN_DB};
 use deck_audio::{ChannelId, MixId, MixerConfig, MixerHandle};
 use deck_core::command::{Command, CommandError, CommandId, CommandRegistry, Invocation, category};
+use deck_core::renamed;
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -290,6 +291,52 @@ fn wanted(config: &MixerConfig) -> Vec<(Command, Place, Change)> {
             Change::Solo(None),
         );
     }
+    all.extend(former(config));
+    all
+}
+
+/// The commands of a channel that is a part of another one now, for what still runs them.
+fn former(config: &MixerConfig) -> Vec<(Command, Place, Change)> {
+    let mut all = Vec::new();
+    for channel in &config.channels {
+        let Some(joined) = channel.joined else {
+            continue;
+        };
+        let name = &channel.name;
+        let own = Place::Channel(channel.id, Some(MixId::Monitor));
+        let whole = Place::Channel(channel.id, None);
+        for (action, title, place, change) in [
+            ("toggle_mute", "Mute or Unmute", own, Change::Mute(None)),
+            (
+                "toggle_mute.monitor",
+                "Mute or Unmute",
+                own,
+                Change::Mute(None),
+            ),
+            ("mute", "Mute", own, Change::Mute(Some(true))),
+            ("unmute", "Unmute", own, Change::Mute(Some(false))),
+            ("volume_up", "Turn Up", own, Change::VolumeBy(STEP_DB)),
+            ("volume_down", "Turn Down", own, Change::VolumeBy(-STEP_DB)),
+            ("toggle_solo", "Solo", whole, Change::Solo(None)),
+            (
+                "toggle_effects",
+                "Toggle Effects on",
+                whole,
+                Change::Effects(None),
+            ),
+        ] {
+            let title = match place == own {
+                true => format!("{title} {name} for You"),
+                false => format!("{title} {name}"),
+            };
+            let command = Command::new(format!("mixer.channel.{joined}.{action}"), title)
+                .with_category(category::MIXER)
+                .with_icon("volume-2")
+                .with_subtitle("Mixer channel")
+                .as_former();
+            all.push((command, place, change));
+        }
+    }
     all
 }
 
@@ -311,11 +358,38 @@ fn place(args: &Args, config: &MixerConfig) -> Result<Place, String> {
     let channels = &config.channels;
     let found = (channels.iter().find(|channel| is_id(channel.id)))
         .or_else(|| channels.iter().find(|channel| is_name(&channel.name)));
-    match (found, wanted) {
-        (Some(channel), _) => Ok(Place::Channel(channel.id, args.mix)),
+    let found = found.map(|channel| channel.id);
+    match (found.or_else(|| former_place(wanted, config, true)), wanted) {
+        (Some(id), _) => Ok(Place::Channel(id, args.mix)),
+        // The part of the user is in no other mix.
+        (None, _) if let Some(id) = former_place(wanted, config, false) => match args.mix {
+            None | Some(MixId::Monitor) => Ok(Place::Channel(id, Some(MixId::Monitor))),
+            Some(mix) => Err(format!(
+                "what you hear of this channel is not in the {} mix",
+                mix_name(mix)
+            )),
+        },
         (None, Name::Id(id)) => Err(format!("there is no channel {id}")),
         (None, Name::Text(text)) => Err(format!("there is no channel \"{text}\"")),
     }
+}
+
+/// The channel that has what another one was before, by the id or the name that the application gave
+/// that: the part for the others, or the one for the user.
+fn former_place(wanted: &Name, config: &MixerConfig, for_others: bool) -> Option<ChannelId> {
+    let title = match wanted {
+        Name::Id(id) if !for_others => return joined_into(config, ChannelId(*id)),
+        Name::Id(_) => return None,
+        Name::Text(text) => renamed::current_title(text).to_lowercase(),
+    };
+    let (part, id) = match for_others {
+        true => ("soundboard (microphone)", None),
+        false => ("soundboard (me)", title.parse().ok()),
+    };
+    let mut channels = config.channels.iter();
+    let own = channels.find(|channel| channel.joined.is_some() && title == part);
+    let by_id = || joined_into(config, ChannelId(id?));
+    own.map(|channel| channel.id).or_else(by_id)
 }
 
 /// Does it. A switch says what it did, since the user may not see the mixer.
@@ -351,7 +425,8 @@ fn apply(audio: &Audio, place: Place, change: Change) -> Result<Option<String>, 
                 Place::Mix(mix) => mixer.set_mix_muted(mix, muted)?,
                 Place::Channel(id, None) if !muted => Audio::unmute_channel(&mixer, id)?,
                 Place::Channel(id, None) => mixer.set_muted(id, true)?,
-                Place::Channel(id, Some(mix)) => mixer.set_send_muted(id, mix, muted)?,
+                Place::Channel(id, Some(mix)) if !muted => Audio::let_into(&mixer, id, mix)?,
+                Place::Channel(id, Some(mix)) => mixer.set_send_muted(id, mix, true)?,
             }
             let state = if muted { "muted" } else { "on" };
             Some(match place {
@@ -393,7 +468,7 @@ fn is_muted(config: &MixerConfig, place: Place) -> bool {
     match place {
         Place::Mix(mix) => config.mix(mix).muted,
         Place::Channel(id, mix) => config.channel(id).is_some_and(|channel| match mix {
-            Some(mix) => channel.send(mix).muted,
+            Some(mix) => channel.muted || channel.send(mix).muted,
             // As the mixer shows it: one that is in no mix is muted as well.
             None => channel.muted || MixId::ALL.iter().all(|mix| channel.send(*mix).muted),
         }),

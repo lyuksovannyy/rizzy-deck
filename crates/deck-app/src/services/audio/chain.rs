@@ -68,6 +68,9 @@ pub(super) type SharedAnalyzer = Arc<Mutex<Option<SpectrumAnalyzer>>>;
 /// The editing side of a chain that is in the mixer, or will be.
 pub(super) struct Entry {
     pub handle: ChainHandle,
+    /// The same effects for what the user hears, in a [split](deck_audio::SourceConfig::is_split)
+    /// channel. `handle` has those for the others there, and the readings come from it.
+    twin: Option<ChainHandle>,
     pub analyzer: SharedAnalyzer,
     /// Whether the mixer that runs now has the other side.
     pub attached: bool,
@@ -83,6 +86,7 @@ impl Entry {
         handle.set_enabled(stored.enabled);
         Self {
             handle,
+            twin: None,
             analyzer: Arc::default(),
             attached: false,
         }
@@ -99,11 +103,35 @@ impl Entry {
     pub fn processor(&mut self, spec: ProcessSpec, soundboard: Option<Renderer>) -> ChainProcessor {
         let chain = self.handle.rebuild(spec);
         *super::lock(&self.analyzer) = self.handle.take_spectrum();
-        ChainProcessor {
-            chain,
-            soundboard,
-            sample_rate: spec.sample_rate,
-            channels: 2,
+        ChainProcessor::new(chain, soundboard)
+    }
+
+    /// The same for a split channel: the effects for what the user hears. [`Self::processor`] has those
+    /// for the others.
+    pub fn twin_processor(
+        &mut self,
+        spec: ProcessSpec,
+        soundboard: Option<Renderer>,
+    ) -> ChainProcessor {
+        let mut twin = Chain::new(spec).1;
+        twin.follow(&self.handle);
+        let chain = twin.rebuild(spec);
+        self.twin = Some(twin);
+        ChainProcessor::new(chain, soundboard)
+    }
+
+    /// Hands an edit of `handle` to the other side. Call it after each one.
+    pub fn follow(&mut self) {
+        if let Some(twin) = &mut self.twin {
+            twin.follow(&self.handle);
+        }
+    }
+
+    /// See [`ChainHandle::maintain`].
+    pub fn maintain(&mut self) {
+        self.handle.maintain();
+        if let Some(twin) = &mut self.twin {
+            twin.maintain();
         }
     }
 }
@@ -115,6 +143,17 @@ pub(super) struct ChainProcessor {
     soundboard: Option<Renderer>,
     sample_rate: u32,
     channels: u16,
+}
+
+impl ChainProcessor {
+    fn new(chain: Chain, soundboard: Option<Renderer>) -> Self {
+        Self {
+            sample_rate: chain.spec().sample_rate,
+            channels: 2,
+            chain,
+            soundboard,
+        }
+    }
 }
 
 thread_local! {

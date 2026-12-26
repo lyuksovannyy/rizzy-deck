@@ -92,17 +92,16 @@ impl<'a> Stage<'a> {
         (stage, page)
     }
 
-    /// The mixer without devices, so that no meter moves, and the strip that the soundboard has for
-    /// calls. A button of it was clicked twice.
+    /// The mixer without devices, so that no meter moves, and the strip of the soundboard. A
+    /// button of it was clicked twice.
     fn mixer(cx: &'a mut TestAppContext) -> (Self, ElementId) {
         let (mut stage, page) = Self::new::<MixerPage>(cx);
         let audio = stage.app.services.audio.clone();
-        let channel = deck_soundboard::Target::Microphone;
         settle(stage.cx, "the strips", |cx| {
             page.read_with(cx, |page, cx| page.channels().read(cx).strips().len() >= 2)
-                && audio.soundboard_channel(channel).is_some()
+                && audio.soundboard_channel().is_some()
         });
-        let strip = ElementId::from(("strip", audio.soundboard_channel(channel).unwrap().0));
+        let strip = ElementId::from(("strip", audio.soundboard_channel().unwrap().0));
         for _ in 0..2 {
             stage.act(|window, cx| window.within(strip.clone()).click("monitor-mute", cx));
         }
@@ -112,7 +111,7 @@ impl<'a> Stage<'a> {
     /// Whether the soundboard goes to calls.
     fn sends_sounds(&self) -> bool {
         let audio = &self.app.services.audio;
-        let id = (audio.soundboard_channel(deck_soundboard::Target::Microphone)).unwrap();
+        let id = audio.soundboard_channel().unwrap();
         audio.config().unwrap().channel(id).unwrap().to_microphone
     }
 

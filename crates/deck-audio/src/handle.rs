@@ -1,8 +1,8 @@
 //! Controlling the mixer from any thread.
 
 use crate::config::{
-    ChannelConfig, ChannelId, MAX_CHANNELS, MixConfig, MixId, MixerConfig, SendConfig, SoloScope,
-    SourceConfig, sanitize_channel,
+    ChannelConfig, ChannelId, MAX_CHANNELS, MixConfig, MixId, MixerConfig, SendConfig, Side,
+    SoloScope, SourceConfig, sanitize_channel,
 };
 use crate::device::{DeviceId, DeviceList, DeviceSelection, Direction};
 use crate::error::AudioError;
@@ -162,8 +162,11 @@ pub struct StreamStatus {
 /// All meters at one moment.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Meters {
-    /// In display order, before the faders and after input gain, processor and mute.
+    /// In display order, before the faders and after input gain, processor and mute. Of a
+    /// [split](SourceConfig::is_split) channel it is what the user gets.
     pub channels: Vec<(ChannelId, Meter)>,
+    /// What others get of the split channels.
+    pub others: Vec<(ChannelId, Meter)>,
     /// What the user hears.
     pub monitor: Meter,
     /// What the audience gets.
@@ -180,9 +183,10 @@ pub(crate) struct EngineStats {
     pub late_blocks: AtomicU64,
 }
 
+/// Everything there is one of for each [`Side`] is in the order of [`Side::ALL`].
 struct ChannelRuntime {
-    meter: Arc<MeterCell>,
-    processor_latency: Arc<AtomicU32>,
+    meters: [Arc<MeterCell>; 2],
+    processor_latency: [Arc<AtomicU32>; 2],
     /// Changes whenever the source does, so that a device stream opened for an old one is refused.
     generation: u64,
     /// See [`MixerHandle::hold_from_microphone`].
@@ -543,7 +547,8 @@ impl MixerHandle {
         Ok(PushSource::new(writer, spec.live))
     }
 
-    /// Puts an effect chain into the channel, or takes it out.
+    /// Puts an effect chain into the channel, or takes it out. A [split](SourceConfig::is_split)
+    /// channel needs one for each side, see [`Self::set_side_processor`].
     ///
     /// [`Processor::prepare`] is called here, on the caller's thread.
     pub fn set_processor(
@@ -551,16 +556,27 @@ impl MixerHandle {
         id: ChannelId,
         processor: Option<Box<dyn Processor>>,
     ) -> Result<(), AudioError> {
+        self.set_side_processor(id, Side::User, processor)
+    }
+
+    /// The same for one side of a split channel. In every other channel the one for the user is for
+    /// all, and the one for others does not run.
+    pub fn set_side_processor(
+        &self,
+        id: ChannelId,
+        side: Side,
+        processor: Option<Box<dyn Processor>>,
+    ) -> Result<(), AudioError> {
         let latency = {
             let control = self.shared.control.lock();
             let channel = control.channels.get(&id);
             let channel = channel.ok_or(AudioError::UnknownChannel(id))?;
-            channel.processor_latency.clone()
+            channel.processor_latency[side as usize].clone()
         };
         // Preparing may take long, so not under the lock.
         let slot = self.prepare(processor, latency);
         let mut control = self.shared.control.lock();
-        control.send(Command::SetProcessor(id, slot))
+        control.send(Command::SetProcessor(id, side, slot))
     }
 
     /// Puts an effect chain in front of a mix's master fader, or takes it out.
@@ -575,11 +591,12 @@ impl MixerHandle {
         control.send(Command::SetMixProcessor(mix, slot))
     }
 
-    /// How many frames the channel's processor delays it.
+    /// How many frames the channel's processor delays it, the slower one if it has two.
     pub fn processor_latency(&self, id: ChannelId) -> Option<u32> {
         let control = self.shared.control.lock();
         let channel = control.channels.get(&id)?;
-        Some(channel.processor_latency.load(Ordering::Relaxed))
+        let sides = channel.processor_latency.iter();
+        sides.map(|frames| frames.load(Ordering::Relaxed)).max()
     }
 
     /// How many frames the mix's processor delays it.
@@ -708,15 +725,16 @@ impl MixerHandle {
     /// The levels right now. Cheap enough to call for every frame drawn.
     pub fn meters(&self) -> Meters {
         let control = self.shared.control.lock();
-        let channels = control.config.channels.iter().map(|channel| {
-            let meter = control.channels.get(&channel.id);
-            (
-                channel.id,
-                meter.map(|c| c.meter.load()).unwrap_or_default(),
-            )
-        });
+        let level = |channel: &ChannelConfig, side: Side| {
+            let meters = control.channels.get(&channel.id).map(|c| &c.meters);
+            let level = meters.map(|meters| meters[side as usize].load());
+            (channel.id, level.unwrap_or_default())
+        };
+        let channels = control.config.channels.iter();
+        let split = channels.clone().filter(|c| c.source.is_split());
         Meters {
-            channels: channels.collect(),
+            channels: channels.map(|c| level(c, Side::User)).collect(),
+            others: split.map(|c| level(c, Side::Others)).collect(),
             monitor: self.shared.mix_meters[0].load(),
             stream: self.shared.mix_meters[1].load(),
             microphone: self.shared.mix_meters[2].load(),
@@ -940,8 +958,8 @@ impl Control {
     /// Puts a channel into the graph.
     fn start_channel(&mut self, config: &ChannelConfig, shared: &Shared) -> Result<(), AudioError> {
         let runtime = ChannelRuntime {
-            meter: Arc::default(),
-            processor_latency: Arc::default(),
+            meters: Default::default(),
+            processor_latency: Default::default(),
             generation: self.next_id(),
             held: self.holds_microphones && config.source.is_microphone(),
         };
@@ -953,11 +971,13 @@ impl Control {
             muted: config.muted,
             solo: config.solo,
             held: runtime.held,
+            is_split: config.source.is_split(),
             sends: MixId::ALL.map(|mix| {
                 let send = config.send(mix);
                 (db_to_gain(send.gain_db), send.muted)
             }),
-            meter: MeterInput::new(runtime.meter.clone(), sample_rate),
+            meters: [0, 1]
+                .map(|side: usize| MeterInput::new(runtime.meters[side].clone(), sample_rate)),
             ramp_frames: ramp_frames(sample_rate),
             block_samples: shared.block_frames * usize::from(shared.format.channels),
         });
@@ -1012,6 +1032,7 @@ impl Control {
         if self.holds_microphones && source.is_microphone() {
             self.hold(id, true)?;
         }
+        self.send(Command::Channel(id, ChannelParam::Split(source.is_split())))?;
         let rt = initial_source(&source, shared.format.sample_rate);
         self.send(Command::SetSource(id, Box::new(rt)))?;
         self.config_mut(id)?.source = source;
@@ -1214,7 +1235,10 @@ impl Shared {
             .channels
             .iter()
             .filter(|(id, _)| !control.captures.contains_key(id))
-            .map(|(id, channel)| (MeterPoint::Channel(*id), channel.meter.load().clipped));
+            .map(|(id, channel)| {
+                let clipped = channel.meters.iter().map(|meter| meter.load().clipped);
+                (MeterPoint::Channel(*id), clipped.sum())
+            });
         let mixes = MixId::ALL.map(|mix| {
             let meter = &self.mix_meters[mix.index()];
             (MeterPoint::Mix(mix), meter.load().clipped)

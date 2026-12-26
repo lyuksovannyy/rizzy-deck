@@ -150,6 +150,10 @@ pub struct Command {
     /// shortcuts, which have none to give, leave it out.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub needs_args: bool,
+    /// Whether it is there only for the shortcuts, macros and extensions that have it from before, as
+    /// something else does the same now. [`CommandRegistry::list`] leaves it out.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_former: bool,
 }
 
 impl Command {
@@ -164,6 +168,7 @@ impl Command {
             icon: None,
             default_shortcut: None,
             needs_args: false,
+            is_former: false,
         }
     }
 
@@ -199,6 +204,13 @@ impl Command {
     #[must_use]
     pub fn with_needed_args(mut self) -> Self {
         self.needs_args = true;
+        self
+    }
+
+    /// Marks it as one from before, see [`Self::is_former`].
+    #[must_use]
+    pub fn as_former(mut self) -> Self {
+        self.is_former = true;
         self
     }
 
@@ -387,8 +399,15 @@ impl CommandRegistry {
         found.map(|(command, _)| command.clone())
     }
 
-    /// Every command, ordered by id.
+    /// Every command, ordered by id, without the [former](Command::is_former) ones.
     pub fn list(&self) -> Vec<Command> {
+        let mut all = self.list_with_former();
+        all.retain(|command| !command.is_former);
+        all
+    }
+
+    /// The same with the former ones, for whoever keeps what the user chose for a command.
+    pub fn list_with_former(&self) -> Vec<Command> {
         let commands = self.commands.read();
         commands
             .values()
@@ -448,6 +467,16 @@ mod tests {
             registry.register(Command::new(*id, *id), noop());
         }
         registry
+    }
+
+    #[test]
+    fn a_former_command_runs_and_is_not_offered() {
+        let registry = with(&["mixer.new"]);
+        registry.register(Command::new("mixer.old", "Old").as_former(), noop());
+        assert_eq!(registry.list().len(), 1);
+        assert_eq!(registry.list_with_former().len(), 2);
+        assert!(registry.get("mixer.old").is_some());
+        assert_eq!(registry.invoke(&Invocation::new("mixer.old")), Ok(()));
     }
 
     #[test]

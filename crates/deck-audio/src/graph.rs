@@ -7,7 +7,7 @@
 //! Processors are foreign code. One that panics is taken out and reported, and the mix goes on; only
 //! the panic itself, which allocates, breaks the rule.
 
-use crate::config::{ChannelId, MAX_CHANNELS, MixId, SoloScope};
+use crate::config::{ChannelId, MAX_CHANNELS, MixId, Side, SoloScope};
 use crate::gain::Ramp;
 use crate::handle::MeterPoint;
 use crate::meter::MeterInput;
@@ -34,6 +34,8 @@ pub(crate) enum ChannelParam {
     SendMuted(MixId, bool),
     /// Kept out of the microphone mix, whatever its send says.
     Held(bool),
+    /// Whether it has another sound for others than for the user.
+    Split(bool),
 }
 
 pub(crate) enum Command {
@@ -41,7 +43,7 @@ pub(crate) enum Command {
     RemoveChannel(ChannelId),
     Channel(ChannelId, ChannelParam),
     SetSource(ChannelId, Box<RtSource>),
-    SetProcessor(ChannelId, Option<ProcessorSlot>),
+    SetProcessor(ChannelId, Side, Option<ProcessorSlot>),
     MixFader(MixId, f32),
     MixMuted(MixId, bool),
     SetMixProcessor(MixId, Option<ProcessorSlot>),
@@ -140,33 +142,56 @@ pub(crate) struct ChannelInit {
     pub solo: bool,
     /// Kept out of the microphone mix from the first block on.
     pub held: bool,
+    pub is_split: bool,
     /// Fader and mute per mix.
     pub sends: [(f32, bool); MixId::COUNT],
-    pub meter: MeterInput,
+    /// One for each [`Side`].
+    pub meters: [MeterInput; 2],
     pub ramp_frames: u32,
     pub block_samples: usize,
+}
+
+/// The sound of a channel for one [`Side`], behind its processor.
+struct Lane {
+    processor: Option<ProcessorSlot>,
+    /// One, or zero while muted.
+    gate: Ramp,
+    meter: MeterInput,
+    block: Vec<f32>,
+    /// Delay from capture to `block`, if it holds live audio.
+    latency: Option<Duration>,
+    /// Whether the processor makes some audio.
+    is_active: bool,
+}
+
+impl Lane {
+    /// Runs the processor on what is in the block. `source` is the delay of that.
+    fn finish(&mut self, channels: usize, sample_rate: u32, source: Option<Duration>) {
+        let ran = ProcessorSlot::run(&mut self.processor, &mut self.block);
+        self.is_active = ran.is_active;
+        self.gate.apply(&mut self.block, channels);
+        self.meter.add(&self.block, channels);
+        self.latency = source.map(|source| source + frames_to_time(ran.delay, sample_rate));
+    }
 }
 
 pub(crate) struct Channel {
     id: ChannelId,
     source: Box<RtSource>,
     input_gain: Ramp,
-    /// One, or zero while muted.
-    gate: Ramp,
     solo: bool,
     /// Kept out of the microphone mix for as long as the user is muted.
     held: bool,
-    processor: Option<ProcessorSlot>,
+    /// Whether the second lane is in use. Otherwise every mix gets the first one.
+    is_split: bool,
+    /// In the order of [`Side::ALL`].
+    lanes: [Lane; 2],
     sends: [MixSend; MixId::COUNT],
     /// Removed by the user and fading out.
     leaving: bool,
-    meter: MeterInput,
-    block: Vec<f32>,
-    /// Delay from capture to `block`, if it holds live audio.
-    latency: Option<Duration>,
     /// Whether anything of the source gets as far as the faders.
     audible: bool,
-    /// Whether the source had audio for `block`, or the processor makes some.
+    /// Whether the source had audio for the block, or a processor makes some.
     is_active: bool,
 }
 
@@ -177,10 +202,17 @@ impl Channel {
             id: init.id,
             source: init.source,
             input_gain: ramp(init.input_gain),
-            gate: ramp(if init.muted { 0.0 } else { 1.0 }),
             solo: init.solo,
             held: init.held,
-            processor: None,
+            is_split: init.is_split,
+            lanes: init.meters.map(|meter| Lane {
+                processor: None,
+                gate: ramp(if init.muted { 0.0 } else { 1.0 }),
+                meter,
+                block: vec![0.0; init.block_samples],
+                latency: None,
+                is_active: false,
+            }),
             // The faders fade in from silence, so a channel never starts with a click.
             sends: init.sends.map(|(fader, muted)| MixSend {
                 fader,
@@ -188,9 +220,6 @@ impl Channel {
                 ramp: ramp(0.0),
             }),
             leaving: false,
-            meter: init.meter,
-            block: vec![0.0; init.block_samples],
-            latency: None,
             audible: false,
             is_active: false,
         }
@@ -198,15 +227,36 @@ impl Channel {
 
     fn render(&mut self, channels: usize, sample_rate: u32, now: Duration) {
         // Asked before the gains move, because the block in which one reaches zero is still heard.
-        self.audible = !self.leaving && !self.input_gain.is_silent() && !self.gate.is_silent();
-        let is_fed = self.source.read(&mut self.block, channels, now);
-        self.input_gain.apply(&mut self.block, channels);
-        let ran = ProcessorSlot::run(&mut self.processor, &mut self.block);
-        self.is_active = is_fed || ran.is_active;
-        self.gate.apply(&mut self.block, channels);
-        self.meter.add(&self.block, channels);
+        self.audible = !self.leaving && !self.input_gain.is_silent() && !self.is_shut();
+        let [first, second] = &mut self.lanes;
+        let is_fed = self.source.read(&mut first.block, channels, now);
+        self.input_gain.apply(&mut first.block, channels);
         let source = self.source.latency();
-        self.latency = source.map(|source| source + frames_to_time(ran.delay, sample_rate));
+        if self.is_split {
+            second.block.copy_from_slice(&first.block);
+            second.finish(channels, sample_rate, source);
+        }
+        first.finish(channels, sample_rate, source);
+        self.is_active = is_fed || first.is_active || (self.is_split && second.is_active);
+    }
+
+    /// Whether nothing passes the mute any more. It is the same for both lanes.
+    fn is_shut(&self) -> bool {
+        self.lanes[0].gate.is_silent()
+    }
+
+    fn set_gate(&mut self, gain: f32) {
+        for lane in &mut self.lanes {
+            lane.gate.set(gain);
+        }
+    }
+
+    /// Where the sound for this side is.
+    fn lane_of(&self, side: Side) -> usize {
+        match side {
+            Side::Others if self.is_split => 1,
+            Side::User | Side::Others => 0,
+        }
     }
 }
 
@@ -317,28 +367,29 @@ impl Graph {
         }
         for channel in &mut self.channels {
             channel.render(self.width, self.sample_rate, now);
-            let latency = channel.latency;
             // The taps of a removed channel are gone, and its id may be in use again.
             let taps = if channel.leaving {
                 &mut []
             } else {
                 &mut self.taps[..]
             };
-            write_taps(
-                taps,
-                TapPoint::ChannelPreFader(channel.id),
-                &channel.block,
-                time,
-                latency,
-                Duration::ZERO,
-            );
+            for (point, side) in [
+                (TapPoint::ChannelPreFader(channel.id), Side::Others),
+                (TapPoint::ChannelForUser(channel.id), Side::User),
+            ] {
+                let lane = &channel.lanes[channel.lane_of(side)];
+                let (block, latency) = (&lane.block, lane.latency);
+                write_taps(taps, point, block, time, latency, Duration::ZERO);
+            }
             for mix in MixId::ALL {
+                let lane = &channel.lanes[channel.lane_of(mix.side())];
+                let latency = lane.latency;
                 let ramp = &mut channel.sends[mix.index()].ramp;
                 let point = TapPoint::ChannelPostFader(channel.id, mix);
                 if ramp.is_silent() {
                     self.scratch.fill(0.0);
                 } else {
-                    self.scratch.copy_from_slice(&channel.block);
+                    self.scratch.copy_from_slice(&lane.block);
                     ramp.apply(&mut self.scratch, self.width);
                     let mix = &mut self.mixes[mix.index()];
                     for (sum, sample) in mix.block.iter_mut().zip(&self.scratch) {
@@ -390,9 +441,10 @@ impl Graph {
 
     /// Lets go of removed channels that have faded out, and of processors that panicked.
     fn sweep(&mut self) {
-        let channels = self.channels.iter_mut().map(|channel| {
+        let channels = self.channels.iter_mut().flat_map(|channel| {
             let point = MeterPoint::Channel(channel.id);
-            (point, &mut channel.processor)
+            let lanes = channel.lanes.iter_mut();
+            lanes.map(move |lane| (point, &mut lane.processor))
         });
         let mixes = MixId::ALL.into_iter().zip(&mut self.mixes);
         let mixes = mixes.map(|(id, mix)| (MeterPoint::Mix(id), &mut mix.processor));
@@ -413,7 +465,7 @@ impl Graph {
             && let Some(at) = self
                 .channels
                 .iter()
-                .position(|channel| channel.leaving && channel.gate.is_silent())
+                .position(|channel| channel.leaving && channel.is_shut())
         {
             let channel = self.channels.swap_remove(at);
             self.discard(Garbage::Channel(channel));
@@ -486,16 +538,17 @@ impl Graph {
                 let channel = self.channel(id)?;
                 channel.leaving = true;
                 channel.solo = false;
-                channel.gate.set(0.0);
+                channel.set_gate(0.0);
                 None
             }
             Command::Channel(id, param) => {
                 let channel = self.channel(id)?;
                 match param {
                     ChannelParam::InputGain(gain) => channel.input_gain.set(gain),
-                    ChannelParam::Muted(muted) => channel.gate.set(if muted { 0.0 } else { 1.0 }),
+                    ChannelParam::Muted(muted) => channel.set_gate(if muted { 0.0 } else { 1.0 }),
                     ChannelParam::Solo(solo) => channel.solo = solo,
                     ChannelParam::Held(held) => channel.held = held,
+                    ChannelParam::Split(is_split) => channel.is_split = is_split,
                     ChannelParam::Fader(mix, gain) => channel.sends[mix.index()].fader = gain,
                     ChannelParam::SendMuted(mix, muted) => {
                         channel.sends[mix.index()].muted = muted;
@@ -507,8 +560,10 @@ impl Graph {
                 Some(channel) => std::mem::replace(&mut channel.source, source),
                 None => source,
             })),
-            Command::SetProcessor(id, processor) => match self.channel(id) {
-                Some(channel) => ProcessorSlot::replace(&mut channel.processor, processor),
+            Command::SetProcessor(id, side, processor) => match self.channel(id) {
+                Some(channel) => {
+                    ProcessorSlot::replace(&mut channel.lanes[side as usize].processor, processor)
+                }
                 None => processor.map(Garbage::Processor),
             },
             Command::MixFader(mix, gain) => {

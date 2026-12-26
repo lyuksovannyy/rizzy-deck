@@ -235,7 +235,7 @@ fn empty_and_full(out: &Path) -> Done {
     shot.click(cx, "dismiss-import")?;
     // Somebody has switched the microphone off in the mixer.
     let mixer = app.services.audio.mixer()?;
-    let calls = (app.services.audio).soundboard_channel(deck_soundboard::Target::Microphone);
+    let calls = app.services.audio.soundboard_channel();
     let calls = calls.ok_or("no channel for calls")?;
     mixer.set_send_muted(calls, deck_audio::MixId::Microphone, true)?;
     shot.wait(cx)?;

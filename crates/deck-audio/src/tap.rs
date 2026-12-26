@@ -21,8 +21,11 @@ const JUMP: Duration = Duration::from_millis(20);
 /// Where a [`Tap`] listens.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TapPoint {
-    /// A channel after its input gain, processor and mute, before the faders.
+    /// A channel after its input gain, processor and mute, before the faders. Of a
+    /// [split](crate::SourceConfig::is_split) channel it is what others get.
     ChannelPreFader(ChannelId),
+    /// The same, but what the user gets of a split channel.
+    ChannelForUser(ChannelId),
     /// What a channel contributes to a mix, after that mix's fader.
     ChannelPostFader(ChannelId, MixId),
     /// A finished mix, exactly as it is sent to its output device.
@@ -32,7 +35,9 @@ pub enum TapPoint {
 impl TapPoint {
     pub(crate) fn channel(self) -> Option<ChannelId> {
         match self {
-            Self::ChannelPreFader(id) | Self::ChannelPostFader(id, _) => Some(id),
+            Self::ChannelPreFader(id)
+            | Self::ChannelForUser(id)
+            | Self::ChannelPostFader(id, _) => Some(id),
             Self::Mix(_) => None,
         }
     }

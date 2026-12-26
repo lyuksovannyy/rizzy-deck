@@ -43,7 +43,8 @@
 //! virtual microphone carries into calls. A channel is in it as loud as in the stream, if
 //! [`ChannelConfig::to_microphone`] says so; the call itself must stay out, or the others would hear
 //! themselves. The stream and the microphone mix usually go to virtual devices that `deck-routing`
-//! creates. Solo affects the monitor mix only, unless [`SoloScope::Both`] is chosen.
+//! creates. A [split](SourceConfig::is_split) channel, the one of the soundboard, has one sound for the
+//! monitor mix and another one for the two others. Solo affects the monitor mix only, unless [`SoloScope::Both`] is chosen.
 //!
 //! # What is open when
 //!
@@ -123,8 +124,8 @@ mod tap;
 
 pub use channel_map::ChannelMap;
 pub use config::{
-    ChannelConfig, ChannelId, MAX_CHANNELS, MixConfig, MixId, MixerConfig, SendConfig, SoloScope,
-    SourceConfig,
+    ChannelConfig, ChannelId, MAX_CHANNELS, MixConfig, MixId, MixerConfig, SPLIT_KEY, SendConfig,
+    Side, SoloScope, SourceConfig,
 };
 pub use cpal_backend::CpalBackend;
 pub use device::{
