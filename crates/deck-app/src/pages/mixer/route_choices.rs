@@ -109,7 +109,11 @@ fn program_of(installed: &App) -> Option<String> {
 /// The installed application that a stream belongs to. Its program tells, and the name of the stream
 /// only if that says nothing.
 fn find_app<'a>(installed: &'a [App], app: &AppRef) -> Option<&'a App> {
-    let by = |known: &str| installed.iter().find(|installed| is_called(installed, known));
+    let by = |known: &str| {
+        installed
+            .iter()
+            .find(|installed| is_called(installed, known))
+    };
     let by_program = app.has_own_program().then(|| by(&app.binary)).flatten();
     by_program.or_else(|| {
         let is_library = LIBRARIES.contains(&app.name.to_lowercase().as_str());
@@ -430,7 +434,11 @@ pub fn look(services: &Services, draft: &Draft) -> Offers {
     // One that is not there cannot howl, and there are hundreds of them. The one that is chosen is
     // checked anyway.
     if let Some(destination) = &draft.destination {
-        for offer in offers.sources.iter_mut().filter(|offer| !offer.choice.only_found) {
+        for offer in offers
+            .sources
+            .iter_mut()
+            .filter(|offer| !offer.choice.only_found)
+        {
             offer.problem = problem_of(&offer.end, destination);
         }
     }

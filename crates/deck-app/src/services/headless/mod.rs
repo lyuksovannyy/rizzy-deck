@@ -43,6 +43,7 @@
 //! | Simulated keys and mouse | [`Headless::typed`] |
 //! | The clipboard, for texts copied by [`Input::copy`](super::Input::copy) | [`Headless::copied`] |
 //! | Opening addresses, files and programs, also from macros | [`Headless::opened`] |
+//! | The installed programs | None, or those of [`Headless::install_apps`] |
 //! | Screens, windows and cameras | [`FakeScreens`]: one of each, with a test pattern |
 //! | The virtual camera | [`FakeCamera`] |
 //! | The mouse of radial menus, and where it is | [`FakeRadial`] |
@@ -80,6 +81,7 @@ use deck_hotkeys::{
     HotkeyStatus, RawEvent,
 };
 use deck_input::Simulator;
+use deck_palette::apps::App;
 use deck_palette::cache::Catalog;
 use deck_palette::open::{CommandLine, OpenError, Opener};
 use deck_palette::{PaletteDeps, Start};
@@ -127,6 +129,7 @@ pub struct Headless {
     pub camera: FakeCamera,
     /// The mouse, as radial menus take it.
     pub radial: FakeRadial,
+    installed: Arc<Mutex<Vec<App>>>,
 }
 
 impl Headless {
@@ -154,9 +157,12 @@ impl Headless {
         let screens = FakeScreens::new(&paths);
         let opened = Opened::default();
         let opener = opened.clone();
+        let installed: Arc<Mutex<Vec<App>>> = Arc::default();
+        let apps = installed.clone();
         let (services, requests) =
             Services::build(paths, settings, |settings, commands, paths| PaletteDeps {
                 opener: Arc::new(opener),
+                apps: Catalog::new(None, move || lock(&apps).clone()),
                 ..palette(settings, commands, paths)
             });
         Ok(Self {
@@ -169,7 +175,14 @@ impl Headless {
             screens,
             camera: FakeCamera::default(),
             radial: FakeRadial::default(),
+            installed,
         })
+    }
+
+    /// Installs these programs, in place of those there were.
+    pub fn install_apps(&self, apps: Vec<App>) {
+        *lock(&self.installed) = apps;
+        self.services.finder.engine().apps().refresh();
     }
 
     /// The back ends that stand in for the real ones.

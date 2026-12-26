@@ -31,7 +31,8 @@ use deck_core::flume::{self, Receiver, Selector};
 use deck_core::platform::PlatformError;
 use deck_core::settings::{Section as _, SettingsError, SettingsStore};
 use deck_routing::{
-    AudioRoute, MAX_ROUTE_VOLUME, RouteDestination, RouteState, RouteStatus, RouterEvent, RoutingConfig, RoutingError,
+    AudioRoute, MAX_ROUTE_VOLUME, RouteDestination, RouteState, RouteStatus, RouterEvent,
+    RoutingConfig, RoutingError,
 };
 use relays::Relays;
 use std::collections::BTreeMap;

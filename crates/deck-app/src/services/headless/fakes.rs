@@ -13,9 +13,9 @@ use deck_core::media::{SourceInfo, VideoFrame};
 use deck_core::paths::Paths;
 use deck_macros::{ActionError, Exit, RunningProgram};
 use deck_routing::{
-    AppInfo, Capabilities, DeviceSpec, Direction, Graph, GraphEvent, Link, MoveOutcome, Node,
-    NodeClass, NodeId, NodeState, Port, PortDirection, PortId, RoutingBackend, RoutingError,
-    VirtualDevice, Volume, pair_ports,
+    AppInfo, Capabilities, DEFAULT_NAMESPACE, DeviceSpec, Direction, Graph, GraphEvent, Link,
+    MoveOutcome, Node, NodeClass, NodeId, NodeState, OwnerTag, Port, PortDirection, PortId,
+    RoutingBackend, RoutingError, VirtualDevice, Volume, pair_ports,
 };
 use deck_vcam::{
     Availability, BackendInfo, BackendKind, CameraDevice, OutputFormat, Picture, Setup, VcamConfig,
@@ -581,6 +581,22 @@ impl FakeSound {
         self.add(app, app, NodeClass::RecordingStream)
     }
 
+    /// Starts a program with this executable that plays something under another name.
+    pub fn play_as(&self, name: &str, binary: &str) -> NodeId {
+        let stream = self.play(name);
+        // Fails only if the stream has ended.
+        let _ = self.edit(stream, |node| node.app.binary = binary.to_owned());
+        stream
+    }
+
+    /// The same with one that records.
+    pub fn record_as(&self, name: &str, binary: &str) -> NodeId {
+        let stream = self.record(name);
+        // Fails only if the stream has ended.
+        let _ = self.edit(stream, |node| node.app.binary = binary.to_owned());
+        stream
+    }
+
     /// Connects another output, and returns it.
     pub fn plug_in(&self, name: &str) -> NodeId {
         let id = format!("test.{}", name.to_lowercase().replace(' ', "-"));
@@ -730,7 +746,10 @@ impl RoutingBackend for FakeSound {
             Direction::Recording => NodeClass::Source,
         };
         let node = self.add(&spec.name, &spec.description, class);
-        self.edit(node, |node| node.is_virtual = true)?;
+        self.edit(node, |node| {
+            node.is_virtual = true;
+            node.owner = Some(OwnerTag::current(DEFAULT_NAMESPACE));
+        })?;
         if self.has_links() {
             self.change(|graph| add_ports(graph, node, true));
         }

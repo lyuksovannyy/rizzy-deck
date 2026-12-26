@@ -89,7 +89,16 @@ const HOSTS: [&str; 33] = [
 
 /// Programs that start others, as [`plain`] writes them.
 const STARTERS: [&str; 10] = [
-    "flatpak", "snap", "steam", "sh", "bash", "env", "gtklaunch", "xdgopen", "lutris", "explorer",
+    "flatpak",
+    "snap",
+    "steam",
+    "sh",
+    "bash",
+    "env",
+    "gtklaunch",
+    "xdgopen",
+    "lutris",
+    "explorer",
 ];
 
 /// The letters and digits of a name: "Signal Desktop" and "signal-desktop.exe" are the same.

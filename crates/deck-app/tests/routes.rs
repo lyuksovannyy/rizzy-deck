@@ -87,6 +87,59 @@ impl Stage {
         self.act(cx, |window, cx| window.press("enter", cx));
     }
 
+    fn type_text(&self, cx: &mut TestAppContext, text: &'static str) {
+        self.act(cx, |window, cx| window.input(text, cx));
+    }
+
+    fn press(&self, cx: &mut TestAppContext, key: &'static str) {
+        self.act(cx, |window, cx| window.press(key, cx));
+    }
+
+    /// Chooses an entry in the menu of a route.
+    fn menu(&self, cx: &mut TestAppContext, route: usize, entry: &'static str) {
+        self.control(cx, route, "route-menu");
+        self.act(cx, |window, cx| {
+            let entry = window.find_by_label(entry).bounds().center();
+            click_at(window, entry, cx);
+        });
+    }
+
+    /// The names of the entries in the open list, and the line below them.
+    fn list(&self, cx: &mut TestAppContext) -> (Vec<String>, Option<String>) {
+        cx.update_window(self.window, |_, window, cx| {
+            window.render_frame(cx);
+            let entry = |index: usize| {
+                let entry = window.try_find(("choice", index))?;
+                entry.label().map(str::to_owned)
+            };
+            let entries = (0..).map_while(entry).collect();
+            let note = window.try_find("note");
+            (
+                entries,
+                note.and_then(|note| note.label().map(str::to_owned)),
+            )
+        })
+        .unwrap()
+    }
+
+    /// Whether the editor has the keyboard itself.
+    fn is_in_editor(&self, cx: &mut TestAppContext) -> bool {
+        let handle = self.editor(cx, |editor| editor.focus_handle().clone());
+        let handle = handle.expect("the editor is open");
+        cx.update_window(self.window, |_, window, _| handle.is_focused(window))
+            .unwrap()
+    }
+
+    fn settle_verdict(&self, cx: &mut TestAppContext) {
+        settle(cx, "the answer of the router", |cx| {
+            self.editor(cx, |editor| editor.is_ready()) == Some(true)
+        });
+    }
+
+    fn settle_closed(&self, cx: &mut TestAppContext) {
+        settle(cx, "the route", |cx| self.editor(cx, |_| ()).is_none());
+    }
+
     fn has(&self, cx: &mut TestAppContext, id: &'static str) -> bool {
         cx.update_window(self.window, |_, window, cx| {
             window.render_frame(cx);
@@ -224,17 +277,22 @@ fn only_pairs_that_work_are_offered(cx: &mut TestAppContext) {
             .editor(cx, refused)
             .is_some_and(|bad| bad == ["Discord"])
     });
-    // It is not in the list, and what is typed becomes the name of a microphone.
-    stage.act(cx, |window, cx| window.input("Discord", cx));
-    let shown = cx
-        .update_window(stage.window, |_, window, cx| {
-            window.render_frame(cx);
-            let first = window.find(("choice", 0usize)).label().map(str::to_owned);
-            (first, window.find("note").label().map(str::to_owned))
-        })
-        .unwrap();
-    assert_eq!(shown.0.as_deref(), Some("New microphone called “Discord”"));
-    assert!(shown.1.unwrap().contains("Discord would hear itself"));
+    // Nobody asked for that, so nothing is said about it.
+    let (entries, note) = stage.list(cx);
+    assert!(
+        !entries.iter().any(|entry| entry == "Discord"),
+        "{entries:?}"
+    );
+    assert_eq!(note, None);
+    // Now they do. What is typed can only become the name of a microphone.
+    stage.type_text(cx, "Discord");
+    let (entries, note) = stage.list(cx);
+    assert_eq!(entries, ["New microphone called “Discord”"]);
+    let note = note.unwrap();
+    assert!(
+        note.starts_with("“Discord” is not offered. Discord would hear itself"),
+        "{note}"
+    );
 
     // The router refuses it as well, whoever asks.
     let app = deck_routing::AppRef {
@@ -286,12 +344,13 @@ fn the_controls_of_a_route(cx: &mut TestAppContext) {
     assert!(route().muted);
     settle(cx, "silence", |_| bus().is_some_and(|volume| volume.muted));
     stage.control(cx, 0, "mute");
-    stage.control(cx, 0, "mono");
+    stage.menu(cx, 0, "Mono: the same on both sides");
     assert!(route().mono && !route().muted);
     settle(cx, "the level of mono", |_| {
         bus().is_some_and(|volume| volume.level < 0.8 && !volume.muted)
     });
-    stage.control(cx, 0, "mono");
+    stage.menu(cx, 0, "Mono: the same on both sides");
+    assert!(!route().mono);
 
     // The volume is heard at once and kept when it rests.
     stage.control(cx, 0, "volume");
@@ -441,7 +500,11 @@ fn a_way_back_through_the_mixer_is_a_loop(cx: &mut TestAppContext) {
         services.routes.check(&route(DeckSound::Monitor)).is_err()
     });
     let error = services.routes.save(route(DeckSound::Monitor)).unwrap_err();
-    assert!(error.to_string().contains("howl"), "{error}");
+    assert_eq!(
+        error.to_string(),
+        "this would howl: Monitor mix → Music channel → Monitor mix. Choose another output, or take \
+         the Music channel out of the monitor mix"
+    );
     // The channel is not in the microphone.
     assert!(services.routes.check(&route(DeckSound::Microphone)).is_ok());
     let mixer = services.audio.mixer().unwrap();
@@ -468,11 +531,7 @@ fn a_removed_route_comes_back(cx: &mut TestAppContext) {
         let view = stage.view(cx);
         view.read_with(cx, |view, _| view.routes().len() == 2)
     });
-    stage.control(cx, 0, "route-menu");
-    stage.act(cx, |window, cx| {
-        let entry = window.find_by_label("Remove").bounds().center();
-        click_at(window, entry, cx);
-    });
+    stage.menu(cx, 0, "Remove");
     let names = || -> Vec<String> {
         stage
             .routes()
@@ -484,6 +543,230 @@ fn a_removed_route_comes_back(cx: &mut TestAppContext) {
     assert!(stage.has(cx, "undo-bar"));
     stage.click(cx, "undo-removal");
     assert_eq!(names(), ["One", "Two"]);
+}
+
+fn state(stage: &Stage, cx: &mut TestAppContext, route: usize) -> String {
+    cx.update_window(stage.window, |_, window, cx| {
+        window.render_frame(cx);
+        let state = window.within(("route", route)).find("route-state");
+        state.label().unwrap_or_default().to_owned()
+    })
+    .unwrap()
+}
+
+/// A call that has not begun: the application is not in the list, and its name is typed.
+#[gpui_kit::test]
+fn an_application_that_does_not_run_can_be_named(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let stage = open(folder.path(), cx);
+    stage.click(cx, "add-first-route");
+    stage.settle_offers(cx);
+    stage.type_and_take(cx, "celeste");
+    stage.type_text(cx, "Signal Desktop");
+    let (entries, _) = stage.list(cx);
+    let app = "Application called “Signal Desktop”";
+    assert_eq!(entries, [app, "New microphone called “Signal Desktop”"]);
+    stage.press(cx, "enter");
+    stage.settle_verdict(cx);
+    let remarks = stage.editor(cx, |editor| editor.remarks()).unwrap();
+    assert_eq!(remarks, ["It waits for Signal Desktop to record."]);
+    stage.press(cx, "enter");
+    stage.settle_closed(cx);
+    let waiting = RouteHealth::Waiting("Signal Desktop to record".into());
+    stage.settle_health(cx, "waiting", &waiting);
+    // Its streams are called something else than the application.
+    stage.sound.record("signal-desktop");
+    stage.settle_health(cx, "the call", &RouteHealth::Active);
+}
+
+/// Everything that is installed is found, but does not fill the list before it is asked for.
+#[gpui_kit::test]
+fn installed_applications_are_found(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let stage = open(folder.path(), cx);
+    stage.app.install_apps(vec![
+        installed("Signal", "signal-desktop"),
+        installed("Discord", "discord"),
+    ]);
+    stage.sound.play("Spotify");
+    stage.click(cx, "add-first-route");
+    stage.settle_offers(cx);
+    stage.type_and_take(cx, "celeste");
+    let is_signal = |entry: &String| entry.contains("Signal");
+    let (entries, _) = stage.list(cx);
+    assert!(!entries.iter().any(is_signal), "{entries:?}");
+    // The outputs are seen without scrolling past applications that do not record.
+    assert_eq!(entries[..2], ["Discord", "New virtual microphone"]);
+    assert_eq!(entries[2..], ["Default output", "Test Speakers", "Spotify"]);
+    stage.type_and_take(cx, "sign");
+    stage.settle_verdict(cx);
+    stage.press(cx, "enter");
+    stage.settle_closed(cx);
+    assert_eq!(stage.routes()[0].destination, "Signal");
+    stage.sound.record("signal-desktop");
+    stage.settle_health(cx, "the call", &RouteHealth::Active);
+}
+
+fn installed(name: &str, program: &str) -> deck_palette::apps::App {
+    use deck_palette::apps::{App, Launch};
+    use deck_palette::open::CommandLine;
+    App {
+        id: format!("{program}.desktop"),
+        name: name.into(),
+        description: String::new(),
+        keywords: Vec::new(),
+        icon: None,
+        path: None,
+        launch: Launch::Command(CommandLine::new(program, Vec::<String>::new())),
+        actions: Vec::new(),
+    }
+}
+
+#[gpui_kit::test]
+fn a_long_list_shows_the_other_kinds_as_well(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let stage = open(folder.path(), cx);
+    for number in 10..40 {
+        stage.sound.play(&format!("App {number}"));
+    }
+    stage.click(cx, "add-first-route");
+    stage.settle_offers(cx);
+    let (entries, _) = stage.list(cx);
+    assert_eq!(entries[5], "Show all 32");
+    assert_eq!(entries[6], "Microphone with effects");
+    stage.act(cx, |window, cx| window.click(("choice", 5usize), cx));
+    let (entries, _) = stage.list(cx);
+    assert_eq!(entries[31], "Discord");
+    assert!(!entries.iter().any(|entry| entry == "Show all 32"));
+}
+
+#[gpui_kit::test]
+fn the_keyboard_stays_at_the_editor_and_its_route(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let stage = open(folder.path(), cx);
+    stage.save(deck(DeckSound::Stream), microphone("One"));
+    settle(cx, "the route", |cx| {
+        let view = stage.view(cx);
+        view.read_with(cx, |view, _| view.routes().len() == 1)
+    });
+    // Escape closes the list, and a second one the editor.
+    stage.click(cx, "add-route");
+    stage.settle_offers(cx);
+    assert!(stage.has(cx, "choices"));
+    stage.press(cx, "escape");
+    assert!(!stage.has(cx, "choices"));
+    assert!(stage.is_in_editor(cx));
+    stage.press(cx, "escape");
+    assert_eq!(stage.editor(cx, |_| ()), None);
+    // Back at the button that opened it.
+    let is_at = |cx: &mut TestAppContext, id: &'static str| {
+        cx.update_window(stage.window, |_, window, cx| {
+            window.render_frame(cx);
+            window.find(id).focused() == Some(true)
+        })
+        .unwrap()
+    };
+    assert!(is_at(cx, "add-route"));
+
+    // From the menu of a route it opens with the keyboard in it, too.
+    stage.menu(cx, 0, "Change source or destination…");
+    assert!(stage.is_in_editor(cx));
+    stage.press(cx, "tab");
+    assert!(is_at(cx, "route-source"));
+    stage.press(cx, "escape");
+
+    // After a route was made, Tab goes to its controls.
+    stage.click(cx, "add-route");
+    stage.settle_offers(cx);
+    stage.type_and_take(cx, "celeste");
+    stage.type_and_take(cx, "discord");
+    stage.settle_verdict(cx);
+    stage.press(cx, "enter");
+    stage.settle_closed(cx);
+    stage.press(cx, "tab");
+    let is_there = cx
+        .update_window(stage.window, |_, window, cx| {
+            window.render_frame(cx);
+            window.within(("route", 1usize)).find("volume").focused()
+        })
+        .unwrap();
+    assert_eq!(is_there, Some(true));
+}
+
+/// What a route takes away is said, where it is chosen and where it is seen.
+#[gpui_kit::test]
+fn a_route_says_who_is_not_heard_any_more(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let stage = open(folder.path(), cx);
+    stage.click(cx, "add-first-route");
+    stage.settle_offers(cx);
+    stage.type_and_take(cx, "celeste");
+    stage.type_and_take(cx, "discord");
+    stage.settle_verdict(cx);
+    // The user goes on being heard unless they say otherwise.
+    let remarks = |cx: &mut TestAppContext| stage.editor(cx, |editor| editor.remarks()).unwrap();
+    assert!(remarks(cx).is_empty());
+    stage.click(cx, "keep-microphone");
+    let lost = "Discord hears Celeste instead of your microphone: others will not hear you.";
+    settle(cx, "the remark", |cx| remarks(cx) == [lost]);
+    stage.click(cx, "route-save");
+    stage.settle_closed(cx);
+    stage.settle_health(cx, "the sound", &RouteHealth::Active);
+    assert_eq!(state(&stage, cx, 0), "Active, in place of its microphone");
+    stage.menu(cx, 0, "Discord hears your microphone, too");
+    let is_kept = |stage: &Stage| {
+        matches!(
+            stage.config().routes[0].destination,
+            RouteDestination::App {
+                keep_microphone: true,
+                ..
+            }
+        )
+    };
+    assert!(is_kept(&stage));
+    settle(cx, "the microphone", |cx| {
+        state(&stage, cx, 0) == "Active, together with its microphone"
+    });
+    stage.control(cx, 0, "audible");
+    settle(cx, "the end of the sound here", |cx| {
+        state(&stage, cx, 0).ends_with("You do not hear Celeste")
+    });
+}
+
+/// Discord, by the names that its streams really have.
+#[gpui_kit::test]
+fn applications_are_called_what_people_call_them(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let stage = open(folder.path(), cx);
+    stage.sound.play_as("Chromium", "vesktop");
+    stage.sound.play_as("vesktop", "vesktop");
+    stage.sound.record_as("WEBRTC VoiceEngine", "vesktop");
+    stage
+        .app
+        .install_apps(vec![installed("Vesktop", "vesktop")]);
+    stage.click(cx, "add-first-route");
+    stage.settle_offers(cx);
+    let titles = |cx: &mut TestAppContext| {
+        stage.editor(cx, |editor| {
+            let offers = editor.offers();
+            let sources = offers.sources.iter();
+            let destinations = offers.destinations.iter();
+            (
+                (sources.map(|offer| offer.choice.title.to_string())).collect::<Vec<_>>(),
+                (destinations.map(|offer| offer.choice.title.to_string())).collect::<Vec<_>>(),
+            )
+        })
+    };
+    let (sources, destinations) = titles(cx).unwrap();
+    for list in [&sources, &destinations] {
+        let of_it = list.iter().filter(|title| title.as_str() == "Vesktop");
+        assert_eq!(of_it.count(), 1, "{list:?}");
+        assert!(
+            !list.iter().any(|title| title == "WEBRTC VoiceEngine"),
+            "{list:?}"
+        );
+    }
+    assert_eq!(destinations[1], "Vesktop", "it records");
 }
 
 fn click_at(window: &mut Window, position: gpui_kit::Point<gpui_kit::Pixels>, cx: &mut App) {

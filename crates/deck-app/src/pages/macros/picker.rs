@@ -258,6 +258,15 @@ impl Picker {
         cx.notify();
     }
 
+    /// Looks for this, as if the user had typed it.
+    pub fn search_for(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let text = text.to_owned();
+        self.search
+            .update(cx, |search, cx| search.set_value(text, window, cx));
+        self.selected = 0;
+        self.find(cx);
+    }
+
     /// Replaces the entries, such as when a slow list has arrived.
     pub fn set_choices(&mut self, choices: Vec<Choice>, cx: &mut Context<Self>) {
         self.choices = choices;
@@ -273,7 +282,10 @@ impl Picker {
             let is_same = |title: &str| title.to_lowercase() == query.to_lowercase();
             let mut choices = self.choices.iter();
             let is_known = choices.any(|choice| choice.id == query || is_same(&choice.title))
-                || self.left_out.iter().any(|left_out| is_same(&left_out.title));
+                || self
+                    .left_out
+                    .iter()
+                    .any(|left_out| is_same(&left_out.title));
             let typed = self.typed.iter().enumerate();
             let typed = typed.filter(|(_, typed)| typed.always || !is_known);
             self.found.extend(typed.map(|(index, _)| Found {
@@ -569,9 +581,10 @@ impl Render for Picker {
                     )
                     .child(
                         // Seen without scrolling, or nobody would know that there is more.
-                        div().absolute().inset_0().child(
-                            Scrollbar::vertical(&self.scroll).mode(ScrollbarMode::Always),
-                        ),
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .child(Scrollbar::vertical(&self.scroll).mode(ScrollbarMode::Always)),
                     )
                     .into_any_element()
             })

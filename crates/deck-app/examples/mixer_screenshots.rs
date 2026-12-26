@@ -16,6 +16,8 @@ use deck_audio::{ChannelConfig, Meter, Meters, MixId};
 use deck_core::accent::Accent;
 use deck_core::settings::{Appearance, Theme};
 use deck_dsp::{ChainSlot, CompressorParams, EffectConfig, EffectKind, EqBand, ParametricEqParams};
+use deck_palette::apps::{App, Launch};
+use deck_palette::open::CommandLine;
 use deck_routing::{
     AppRef, AudioRoute, DeckSound, DeviceRef, Direction, MatchField, RouteDestination, RouteDevice,
     RouteMode, RouteSource, RoutingConfig, RoutingRule,
@@ -323,6 +325,7 @@ fn routes(folder: &Path, out: &Path) -> Result<()> {
     let mut studio = Studio::with(folder, out, &system, || {
         Ok(Box::new(RoutesAudio::default()))
     })?;
+    install(&studio.app, &folder.join("icons"))?;
     system.plug_in("Desk Speakers");
     system.play("Celeste");
     let song = system.play("Firefox");
@@ -379,6 +382,13 @@ fn routes(folder: &Path, out: &Path) -> Result<()> {
     };
     choose(&mut studio, End::Source, "Discord")?;
     studio.shoot(window, "routes-add-destination")?;
+    let search = editor.read_with(&studio.cx, |editor, _| editor.picker().cloned());
+    let search = search.ok_or("no list")?;
+    // A program that does not run is found when it is asked for.
+    studio.cx.update_window(window, |_, window, cx| {
+        search.update(cx, |list, cx| list.search_for("sig", window, cx));
+    })?;
+    studio.shoot(window, "routes-add-search")?;
     choose(&mut studio, End::Source, "Celeste")?;
     studio.wait(Duration::from_millis(300));
     choose(&mut studio, End::Destination, "Discord")?;
@@ -458,6 +468,106 @@ fn routes(folder: &Path, out: &Path) -> Result<()> {
     })?;
     studio.shoot(window, "routes-narrow-add")?;
     studio.close(window)?;
+    drop((page, view));
+
+    // What is hard: many routes and applications, long names, a warning, silence, and the accent
+    // that problems have too.
+    system.record("Discord");
+    for name in [
+        "Microsoft Flight Simulator 2024 Premium Deluxe Edition",
+        "Audacity",
+        "Blender",
+        "Hades",
+        "Krita",
+        "Telegram",
+        "VLC",
+    ] {
+        system.play(name);
+    }
+    let quad = system.plug_in("HyperX QuadCast S USB Condenser Microphone Analog Stereo");
+    let quad = services.routing.graph()?.node(quad).map(RouteDevice::of);
+    let everything = RouteSource::Output {
+        device: RouteDevice::default(),
+    };
+    let mut call = AudioRoute::new("", everything, to("Discord"));
+    call.name = "Everything into the call".into();
+    services.routes.save(call)?;
+    let flight = of("Microsoft Flight Simulator 2024 Premium Deluxe Edition");
+    let mut flight = AudioRoute::new(
+        "",
+        flight,
+        RouteDestination::Output {
+            device: quad.ok_or("no output")?,
+        },
+    );
+    flight.muted = true;
+    services.routes.save(flight)?;
+    studio.wear(Accent::Red, Theme::Dark, 1.0)?;
+    let (page, window) = studio.window(WINDOW)?;
+    page.update(&mut studio.cx, |page, cx| page.open_tab(Tab::Routes, cx));
+    studio.wait(Duration::from_millis(1500));
+    studio.shoot(window, "routes-crowded")?;
+    let view = page.read_with(&studio.cx, |page, _| page.routes().clone());
+    studio.cx.update_window(window, |_, window, cx| {
+        view.update(cx, |view, cx| view.add(window, cx));
+    })?;
+    studio.shoot(window, "routes-add-crowded")?;
+    studio.close(window)?;
+    drop((page, view));
+
+    studio.wear(Accent::Green, Theme::Dark, 1.0)?;
+    let (page, window) = studio.window(size(px(1920.0), px(1080.0)))?;
+    page.update(&mut studio.cx, |page, cx| page.open_tab(Tab::Routes, cx));
+    studio.wait(Duration::from_millis(1500));
+    studio.shoot(window, "routes-wide")?;
+    studio.close(window)?;
+    Ok(())
+}
+
+/// Installs some programs with icons of their own, and leaves one of those that play without.
+fn install(app: &Headless, folder: &Path) -> Result<()> {
+    std::fs::create_dir_all(folder)?;
+    let apps = [
+        ("Celeste", "#5b6ee1", "M5 17 L10 7 L13 12 L15 9 L19 17 Z"),
+        ("Discord", "#4c9f70", "M6 8 H18 V15 H12 L8 18 V15 H6 Z"),
+        (
+            "Firefox",
+            "#d9653b",
+            "M12 5 A7 7 0 1 0 19 12 L14 12 L12 9 Z",
+        ),
+        (
+            "Signal",
+            "#3a76f0",
+            "M12 6 A6 5 0 1 0 12 16 L16 18 L15 15 A6 5 0 0 0 12 6 Z",
+        ),
+        (
+            "Audacity",
+            "#8a5bd1",
+            "M6 11 H8 V13 H6 Z M10 7 H12 V17 H10 Z M14 9 H16 V15 H14 Z",
+        ),
+    ];
+    let mut installed = Vec::new();
+    for (name, color, shape) in apps {
+        let file = folder.join(format!("{name}.svg"));
+        let picture = format!(
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\" width=\"64\" \
+             height=\"64\"><rect width=\"24\" height=\"24\" rx=\"6\" fill=\"{color}\"/>\
+             <path d=\"{shape}\" fill=\"#ffffff\"/></svg>"
+        );
+        std::fs::write(&file, picture)?;
+        let program = name.to_lowercase();
+        installed.push(App {
+            id: format!("{program}.desktop"),
+            name: name.into(),
+            description: String::new(),
+            keywords: Vec::new(),
+            icon: Some(deck_palette::Icon::Image(file)),
+            path: None,
+            launch: Launch::Command(CommandLine::new(program, Vec::<String>::new())),
+            actions: Vec::new(),
+        });
+    }
+    app.install_apps(installed);
     Ok(())
 }
 

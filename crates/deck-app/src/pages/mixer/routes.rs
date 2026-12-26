@@ -620,18 +620,29 @@ impl RoutesView {
         let warns = info.health == RouteHealth::Active && info.warning.is_some();
         let state = state_text(info);
         let dot = |color: Hsla, is_filled: bool| {
-            div().h(u(16.0)).w(u(12.0)).flex_none().flex().items_center().child(
-                div()
-                    .size(u(6.0))
-                    .rounded_full()
-                    .border_1()
-                    .border_color(color)
-                    .when(is_filled, |dot| dot.bg(color)),
-            )
+            div()
+                .h(u(16.0))
+                .w(u(12.0))
+                .flex_none()
+                .flex()
+                .items_center()
+                .child(
+                    div()
+                        .size(u(6.0))
+                        .rounded_full()
+                        .border_1()
+                        .border_color(color)
+                        .when(is_filled, |dot| dot.bg(color)),
+                )
         };
         let alert = |color: Hsla| {
             let mark = icon("triangle-alert", 12.0, color);
-            div().h(u(16.0)).flex_none().flex().items_center().child(mark)
+            div()
+                .h(u(16.0))
+                .flex_none()
+                .flex()
+                .items_center()
+                .child(mark)
         };
         // Not only by the color, which can be that of the accent.
         let mark = match &info.health {
@@ -820,9 +831,7 @@ impl RoutesView {
             let is_open = this.down.is_none() && this.editor.is_none();
             let weight = Weight::beside_empty(this.routes.is_empty());
             let focus = this.add_focus.clone();
-            is_open.then(|| {
-                Self::add_button("add-route", weight, compact, cx).track_focus(&focus)
-            })
+            is_open.then(|| Self::add_button("add-route", weight, compact, cx).track_focus(&focus))
         })
     }
 }
@@ -846,13 +855,20 @@ fn state_text(info: &RouteInfo) -> String {
         RouteHealth::Active if route.muted => "Muted".to_owned(),
         RouteHealth::Active => match (&info.microphone, &route.destination) {
             (Some(name), _) => {
-                format!("Active. Choose \u{201c}{name}\u{201d} as the microphone in any application")
+                format!(
+                    "Active. Choose \u{201c}{name}\u{201d} as the microphone in any application"
+                )
             }
             (None, RouteDestination::Output { .. }) if unheard.is_some() => {
                 return format!("Active, heard only on {}", info.destination);
             }
             (None, RouteDestination::App { .. }) if is_voice(&route.source) => "Active".to_owned(),
-            (None, RouteDestination::App { keep_microphone, .. }) => match keep_microphone {
+            (
+                None,
+                RouteDestination::App {
+                    keep_microphone, ..
+                },
+            ) => match keep_microphone {
                 true => "Active, together with its microphone".to_owned(),
                 false => "Active, in place of its microphone".to_owned(),
             },
@@ -909,7 +925,10 @@ impl Render for RoutesView {
                     .pt(u(4.0))
                     .pb(u(16.0))
                     .children(self.editor.clone().map(|editor| wide().child(editor)))
-                    .children(self.pause.map(|pause| wide().child(self.render_pause(pause, cx))))
+                    .children(
+                        self.pause
+                            .map(|pause| wide().child(self.render_pause(pause, cx))),
+                    )
                     .children(rows.into_iter().map(|row| wide().child(row))),
             )
             .vertical_scrollbar(&self.scroll)
