@@ -57,6 +57,11 @@ calls (Windows has a default for each), and gives both back when the mixer stops
 `IPolicyConfig`, is not documented by Microsoft; where it does not answer, the Mixer says so, and you
 choose the cable under Settings > System > Sound > Input.
 
+A cable that is muted lets nothing through. So Rizzy Deck's own mute mutes the real microphone and leaves the
+cable alone, and calls still hear sounds and routes. When Windows or a program mutes the cable, everything is
+silent; the Soundboard page says so and has a button that unmutes both. The deck does not unmute the cable by
+itself: a key that switches the mute would then never find it muted, and could not unmute the voice again.
+
 ## The installer
 
 `packaging\windows\build.ps1` builds the program, its camera component and an installer, and says at its
@@ -87,7 +92,8 @@ One pass on Windows 10 and one on Windows 11, as unit tests cannot tell:
 6. The system microphone: with the mixer on, Sound > Input shows the cable, for calls too, and Discord set to
    "Default" hears the soundboard. Another microphone picked there is recorded by the mixer within a second, and
    the cable is the default again. After quitting, and after ending the program in the Task Manager and starting
-   it again with the switch off, the real microphone is back.
+   it again with the switch off, the real microphone is back. Muted with Rizzy Deck's shortcut, the voice is
+   gone and a sound is still heard; muted in Settings, both are gone and the Soundboard page offers "Unmute".
 7. Routes, in the mixer: a program to a second output, heard on both; the same with "Keep it audible" off, for
    which the program is moved to a spare cable. A program to the microphone of another one with VB-CABLE: the
    other program is moved to the cable's input, hears the first, and has its own microphone again when the route

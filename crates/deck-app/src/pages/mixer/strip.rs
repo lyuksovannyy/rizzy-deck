@@ -604,7 +604,7 @@ impl Strip {
             .aria_toggled(sent.into())
             .test_support()
             .h(u(IconToggle::SIZE))
-            .px(u(4.0))
+            .px(u(2.0))
             .flex_none()
             .flex()
             .items_center()

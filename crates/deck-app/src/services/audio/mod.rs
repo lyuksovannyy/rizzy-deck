@@ -566,12 +566,16 @@ impl Audio {
         mixer.channel_for_key(layout::soundboard_key(target))
     }
 
+    /// The output that plays into the deck's microphone, if it is there.
+    pub fn microphone_feed(&self) -> Option<DeviceId> {
+        let feed = (self.0.routing).resolve(&DeviceRef::Microphone, Direction::Playback)?;
+        self.output_of(&feed.name)
+    }
+
     /// Plays the microphone mix into the deck's microphone.
     pub fn connect_microphone(&self) -> Result<(), AudioServiceError> {
-        let feed = (self.0.routing).resolve(&DeviceRef::Microphone, Direction::Playback);
-        let feed = feed.and_then(|feed| self.output_of(&feed.name));
         let unknown = || AudioServiceError::UnknownSource("the virtual microphone".into());
-        let device = DeviceSelection::Id(feed.ok_or_else(unknown)?);
+        let device = DeviceSelection::Id(self.microphone_feed().ok_or_else(unknown)?);
         Ok((self.mixer()?).select_output(MixId::Microphone, device)?)
     }
 

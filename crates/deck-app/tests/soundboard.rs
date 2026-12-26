@@ -1258,6 +1258,13 @@ fn every_reason_for_silence_is_told_and_repaired(cx: &mut TestAppContext) {
 
     // The outputs of the mixes.
     let outputs = mixer.config();
+    let speakers = deck_audio::DeviceSelection::Id(deck_audio::DeviceId::new("test:speakers"));
+    (mixer.select_output(MixId::Microphone, speakers)).unwrap();
+    test.wait_for_status(
+        "Only you hear sounds: The microphone mix does not go to the virtual microphone.",
+    );
+    test.repair();
+    test.wait_for_status(FINE);
     for mix in [MixId::Microphone, MixId::Monitor] {
         (mixer.select_output(mix, deck_audio::DeviceSelection::None)).unwrap();
     }

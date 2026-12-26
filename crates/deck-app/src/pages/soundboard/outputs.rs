@@ -275,7 +275,10 @@ impl Outputs {
                            routes stay on in the routing settings.";
                 return Some(Problem::new(text, Way::UnmuteSystem).fix(fix));
             }
-            if config.microphone.device == DeviceSelection::None {
+            let is_apart = |feed| config.microphone.device != DeviceSelection::Id(feed);
+            if config.microphone.device == DeviceSelection::None
+                || services.audio.microphone_feed().is_some_and(is_apart)
+            {
                 let text = "The microphone mix does not go to the virtual microphone.";
                 return Some(Problem::new(text, Way::Connect));
             }
@@ -304,7 +307,7 @@ impl Outputs {
             match mixer.stream_status(Endpoint::Mix(MixId::Microphone)).state {
                 StreamState::Waiting(reason) => {
                     let text = "The mixer is not connected to the virtual microphone yet.";
-                    let fix = "It keeps trying. If this stays, choose the microphone again as the \
+                    let fix = "It keeps trying. If this stays, look in the mixer what is wrong with the \
                                output of the microphone mix.";
                     Some(Problem {
                         reason: Some(reason.to_string()),
