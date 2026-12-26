@@ -275,7 +275,7 @@ The build needs:
   - Rust $CHANNEL through rustup (https://rustup.rs)
   - a C and C++ compiler, make, pkg-config, git
   - clang with libclang
-  - the development files of PipeWire 0.3.65 or later with SPA, ALSA, xkbcommon, xkbcommon-x11, xcb and
+  - the development files of PipeWire 0.3.68 or later with SPA, ALSA, xkbcommon, xkbcommon-x11, xcb and
     fontconfig. pkg-config calls them: $LIBRARIES
 At run time:
   - a graphics driver with Vulkan or OpenGL
@@ -605,8 +605,12 @@ check_libraries() {
   done
   [[ -z "$missing" ]] ||
     stop "The development files of these libraries are missing:$missing. $SELF --deps installs them."
-  pkg-config --atleast-version=0.3.65 libpipewire-0.3 ||
-    stop "PipeWire is $(pkg-config --modversion libpipewire-0.3), and the build needs 0.3.65 or later."
+  # The crate libspa names SPA_MEDIA_SUBTYPE_opus, which came with that version. Only headers are at stake.
+  pkg-config --atleast-version=0.3.68 libpipewire-0.3 ||
+    stop "PipeWire is $(pkg-config --modversion libpipewire-0.3), and the build needs the headers of 0.3.68 or later.
+On Debian 12, this builds them and touches nothing of the system but packages for it:
+  scripts/linux-build-deps.sh \"\$HOME/.cache/rizzy-deck/pipewire\"
+  export PKG_CONFIG_PATH=\"\$HOME/.cache/rizzy-deck/pipewire/lib/pkgconfig\""
 }
 
 do_build() {
