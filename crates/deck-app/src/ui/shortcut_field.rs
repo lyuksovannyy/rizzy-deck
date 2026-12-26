@@ -22,6 +22,9 @@ use std::time::Duration;
 /// How long the service waits for the keys.
 const PATIENCE: Duration = Duration::from_secs(60);
 
+/// Shown instead of taking the keys of a macro for those of the user.
+const BUSY: &str = "A macro is pressing keys. Stop it to record a shortcut.";
+
 /// What a [`ShortcutField`] tells its owner.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ShortcutFieldEvent {
@@ -249,9 +252,18 @@ impl ShortcutField {
                 cx.stop_propagation();
                 // Fails only while the window is being closed.
                 let _ = field.update(cx, |field, cx| {
-                    if !field.is_global() {
-                        field.record(read(&event.keystroke), window, cx);
+                    if field.is_global() {
+                        return;
                     }
+                    // A window cannot tell whose keyboard a key is from.
+                    if Services::global(cx).shortcuts.are_keys_ours() {
+                        field.set_error(Some(BUSY.into()), cx);
+                        return;
+                    }
+                    if field.error.as_deref() == Some(BUSY) {
+                        field.set_error(None, cx);
+                    }
+                    field.record(read(&event.keystroke), window, cx);
                 });
             }
         });

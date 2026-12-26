@@ -5,6 +5,8 @@
 //!   settings and of the registry are followed.
 //! - **Owners.** A feature with bindings that are not commands (a macro that runs while a key is
 //!   held, push-to-talk) takes a [`ShortcutOwner`] and gets presses and releases.
+//! - **Keys of the deck itself.** What a macro presses runs none of them; see
+//!   [`deck_core::injected`]. [`Shortcuts::own_keys`] says what the app in front gets of it.
 //! - **Recording.** [`Shortcuts::start_capture`] waits for the user to press keys anywhere.
 //!
 //! When two bindings want the same keys, commands go first, then the owners by name. The other one
@@ -18,6 +20,7 @@ use crate::commands::TOGGLE_PALETTE;
 use deck_core::bus::Bus;
 use deck_core::command::{Command, CommandId, CommandRegistry, Invocation};
 use deck_core::flume::{self, Receiver, Selector, Sender};
+use deck_core::injected::{KeyEffect, OwnInput};
 use deck_core::keys::Modifiers;
 use deck_core::platform::Platform;
 use deck_core::settings::{Section, SettingsError, SettingsStore};
@@ -35,6 +38,9 @@ use std::time::{Duration, Instant};
 /// How long changes must rest before the system hears of them, so that a list of commands that is
 /// built up one by one is registered once.
 const SETTLE: Duration = Duration::from_millis(50);
+
+/// How long after the deck has pressed a key our windows may still get it.
+const OWN_KEYS: Duration = Duration::from_millis(250);
 
 /// What the shortcuts service needs from the system. [`HotkeyManager`] is the real one.
 pub trait GlobalKeys: Send + Sync {
@@ -309,6 +315,7 @@ struct Inner {
     wake: Sender<()>,
     woken: Receiver<()>,
     changes: Bus<()>,
+    own: OwnInput,
 }
 
 /// The shortcuts service. Clones share it; any thread may use it.
@@ -322,6 +329,7 @@ impl Shortcuts {
         requests: Sender<Request>,
         diagnostics: &Diagnostics,
         states: &Bus<ServiceId>,
+        own: &OwnInput,
     ) -> Self {
         let (wake, woken) = flume::bounded(1);
         Self(Arc::new(Inner {
@@ -340,6 +348,7 @@ impl Shortcuts {
             wake,
             woken,
             changes: Bus::new(),
+            own: own.clone(),
         }))
     }
 
@@ -694,6 +703,30 @@ impl Shortcuts {
         let in_force = lock(&self.0.in_force);
         let found = in_force.iter().filter(|(_, keys)| **keys == shortcut);
         found.map(|(id, _)| id.clone()).collect()
+    }
+
+    /// [`Self::in_force_on`] with what each of them does.
+    pub fn titles_in_force_on(&self, shortcut: Shortcut) -> Vec<(BindingId, String)> {
+        let ids = self.in_force_on(shortcut);
+        if ids.is_empty() {
+            return Vec::new();
+        }
+        let wanted = self.wanted().into_iter();
+        let ours = wanted.filter(|(id, ..)| ids.contains(id));
+        ours.map(|(id, title, _)| (id, title)).collect()
+    }
+
+    /// What becomes of a key that the deck presses while it belongs to a shortcut of ours: it never
+    /// runs it, but not every desktop hands it on to the app in front. `None` while the system knows
+    /// no shortcuts of ours. Cheap.
+    pub fn own_keys(&self) -> Option<KeyEffect> {
+        self.0.own.effect()
+    }
+
+    /// Whether the deck is pressing keys, or was a moment ago: the keys that a window gets then may not
+    /// be the user's. Cheap.
+    pub fn are_keys_ours(&self) -> bool {
+        self.0.own.is_busy(OWN_KEYS)
     }
 
     /// The keys that carry out this binding right now, which are not those that were asked for
@@ -1218,6 +1251,7 @@ mod tests {
             flume::unbounded().0,
             &Diagnostics::default(),
             &Bus::new(),
+            &OwnInput::default(),
         );
         let id = BindingId::Command("a.b".into());
         lock(&shortcuts.0.in_force).insert(id.clone(), keys("F2"));
