@@ -2,7 +2,7 @@
 
 use crate::hub::Hub;
 use crate::types::{BindingStatus, HotkeyEvent, HotkeyStatus, KeyUse, RawEvent, is_observed_only};
-use crate::{BackendKind, CaptureOptions, HotkeyConfig, HotkeyError, HotkeySpec};
+use crate::{BackendKind, CaptureOptions, HotkeyConfig, HotkeyError, HotkeySpec, MoreModifiers};
 use deck_core::keys::Modifiers;
 use deck_core::platform::{NO_INPUT_DEVICES_ENV, PlatformError, input_devices_allowed};
 use deck_core::shortcut::Shortcut;
@@ -18,6 +18,8 @@ use std::time::Duration;
 pub struct HotkeyManager {
     hub: Arc<Hub>,
     config: HotkeyConfig,
+    /// See [`Self::more_modifiers`].
+    pub(crate) how_more: MoreModifiers,
 }
 
 impl HotkeyManager {
@@ -43,7 +45,11 @@ impl HotkeyManager {
         let hub = Arc::new(Hub::with_own_input(config.own_input.clone()));
         let backends = open(&hub, &config);
         hub.set_backends(backends);
-        Self { hub, config }
+        Self {
+            hub,
+            config,
+            how_more: crate::more_modifiers(),
+        }
     }
 
     /// Registers a shortcut, or changes the one with this id.
@@ -200,6 +206,11 @@ impl HotkeyManager {
     /// desktops have that (portal version 2).
     pub fn open_desktop_settings(&self) -> Result<(), HotkeyError> {
         self.hub.open_settings()
+    }
+
+    /// How shortcuts get [further keys](HotkeySpec::also) here.
+    pub fn more_modifiers(&self) -> MoreModifiers {
+        self.how_more
     }
 
     /// The configuration it was made with.

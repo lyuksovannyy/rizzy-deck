@@ -7,7 +7,7 @@
 use crate::hub::{Backend, Hub};
 use crate::router::{BackendState, Binding, Effective, active_without};
 use crate::types::BackendStatus;
-use crate::{BackendKind, HotkeyConfig, HotkeyError, HotkeyManager};
+use crate::{BackendKind, HotkeyConfig, HotkeyError, HotkeyManager, MoreModifiers};
 use deck_core::injected::{Gate, InForce, KeyEffect, Keys, Lift, Lifted, Out, OwnInput, Source};
 use deck_core::keys::{Key, Modifiers};
 use deck_core::platform::PlatformError;
@@ -167,11 +167,18 @@ impl FakeDesktop {
     pub fn manager(&self) -> HotkeyManager {
         let config =
             HotkeyConfig::new("dev.rizzydeck.Test", "Test").with_own_input(self.0.own.clone());
-        HotkeyManager::with_backends(config, |hub, _| {
+        let mut manager = HotkeyManager::with_backends(config, |hub, _| {
             let gate: Arc<dyn Gate> = Arc::new(self.clone());
             self.0.own.set_gate(Arc::downgrade(&gate));
             vec![Box::new(FakeBackend::start(self, hub, gate))]
-        })
+        });
+        // Not that of the desktop on which the test runs.
+        manager.how_more = match self.0.profile {
+            Profile::Kde | Profile::KdeWithoutLift | Profile::X11 => MoreModifiers::Quiet,
+            Profile::Gnome => MoreModifiers::Listed,
+            Profile::Hyprland => MoreModifiers::ByHand,
+        };
+        manager
     }
 
     /// The user presses a key or lets it go.
