@@ -249,6 +249,9 @@ builtin_keys! {
     NEXT_KIND: Clipboard, "Mod+I", "Next kind";
     PREVIOUS_KIND: Clipboard, "Mod+Shift+I", "Previous kind";
     SAVE_ENTRY: Clipboard, "Mod+Enter", "Save";
+    SAVE_NOTE: Clipboard, "Enter", "Save";
+    DELIVER_ENTRY: Clipboard, "Enter", "Deliver";
+    DELIVER_OTHERWISE: Clipboard, "Shift+Enter", "Copy or paste instead";
     COPY_ENTRY: Clipboard, "Mod+C", "Copy";
     UNDO_ENTRY: Clipboard, "Mod+Z", "Undo";
     PLAIN_TEXT: Clipboard, "Mod+Shift+V", "Paste as plain text";
@@ -262,6 +265,7 @@ builtin_keys! {
     MOVE_PIN_DOWN: Clipboard, "Alt+Down", "Move";
     SCROLL_PREVIEW_UP: Clipboard, "Alt+PageUp", "Scroll the preview";
     SCROLL_PREVIEW_DOWN: Clipboard, "Alt+PageDown", "Scroll the preview";
+    REMOVE_ENTRY: Clipboard, "Delete", "Remove";
     MARK_ALL: Clipboard, "Mod+A", "Select all entries";
     MERGE_ENTRIES: Clipboard, "Mod+M", "Merge";
     FILTER_KIND: Clipboard, "Mod+Shift+F", "Filter by kind";
@@ -520,20 +524,77 @@ mod tests {
         );
     }
 
-    /// The actions of the clipboard history name their keys themselves.
     #[test]
     fn the_keys_of_the_clipboard_actions_are_listed() {
-        let source = include_str!("clipboard/menu.rs");
-        let source = source.split("#[cfg(test)]").next().unwrap();
-        let written = source.split('"').skip(1).step_by(2);
-        let written: Vec<_> = written
-            .filter(|text| text.starts_with("Mod+") || text.starts_with("Alt+"))
+        let in_the_list: Vec<_> = (ALL.iter())
+            .filter(|key| key.place == Where::Clipboard)
+            .map(|key| key.shortcut())
             .collect();
-        assert!(!written.is_empty());
-        for keys in written {
-            let mut all = ALL.iter();
-            let is_listed = all.any(|key| key.place == Where::Clipboard && key.keys == keys);
-            assert!(is_listed, "{keys} is missing in the list of built-in keys");
+        let items = crate::clipboard::menu::tests::every_item();
+        let offered: Vec<_> = (items.iter())
+            .filter(|item| item.shortcut.is_some())
+            .collect();
+        assert_eq!(offered.len(), items.len(), "each has keys");
+        for item in &offered {
+            let title = &item.title;
+            assert!(in_the_list.contains(&item.shortcut), "{title} is missing");
         }
+
+        // The other way round: nothing is listed that is gone. These are not in the menu.
+        let of_the_view = [
+            &CLIPBOARD_ACTIONS,
+            &CLIPBOARD_PAGE_ACTIONS,
+            &SEARCH_CLIPBOARD,
+            &NEXT_KIND,
+            &PREVIOUS_KIND,
+            &SAVE_ENTRY,
+            &COPY_ENTRY,
+            &UNDO_ENTRY,
+            &MARK_ALL,
+            &PICK_FIRST,
+            &PICK_SECOND,
+            &PICK_THIRD,
+            &PICK_FOURTH,
+            &PICK_FIFTH,
+            &PICK_SIXTH,
+            &PICK_SEVENTH,
+            &PICK_EIGHTH,
+            &PICK_NINTH,
+        ]
+        .map(|key| key.shortcut());
+        for keys in in_the_list {
+            let is_used =
+                of_the_view.contains(&keys) || offered.iter().any(|item| item.shortcut == keys);
+            assert!(is_used, "{keys:?} does nothing in the clipboard history");
+        }
+
+        // Both take their keys from here, so that a hint can go together with its key.
+        let sources = [
+            include_str!("clipboard/menu.rs"),
+            include_str!("clipboard/view.rs"),
+        ];
+        for source in sources {
+            let source = source.split("#[cfg(test)]").next().unwrap();
+            for own in ["\"Mod+", "\"Alt+", "\"Shift+", "mod_key!"] {
+                assert!(!source.contains(own), "{own} is written there");
+            }
+        }
+    }
+
+    #[test]
+    fn the_keys_of_the_emoji_picker_say_what_they_do() {
+        assert_eq!(
+            text("F6", None).as_deref(),
+            Some("Replaces Next part in this app.")
+        );
+        let detail = describe(keys::parse("Mod+R").unwrap(), None, ALL).unwrap();
+        let detail = detail.detail;
+        assert!(
+            detail.contains("Show or hide sensitive text (Clipboard)"),
+            "{detail}"
+        );
+        // There is one history, without tabs.
+        assert_eq!(text("Mod+Shift+M", None), None);
+        assert_eq!(text("Mod+Shift+D", None), None);
     }
 }

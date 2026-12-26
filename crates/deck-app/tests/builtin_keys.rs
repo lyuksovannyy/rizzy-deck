@@ -9,7 +9,7 @@ use deck_macros::{Action, Macro, MacroId};
 use gpui_kit::base::Root;
 use gpui_kit::test::{ElementSnapshot, TestWindowExt as _};
 use gpui_kit::{
-    AnyWindowHandle, App, AppContext as _, Bounds, Context, ElementId, Entity,
+    AnyWindowHandle, App, AppContext as _, Bounds, Context, ElementId, Entity, Focusable as _,
     InteractiveElement as _, IntoElement, KeyDownEvent, Keystroke, MouseButton, MouseMoveEvent,
     PlatformInput, Render, ScaledPixels, SharedString, Styled as _, TestAppContext, Window, div,
     point, px, size,
@@ -18,6 +18,7 @@ use rizzy_deck::clipboard::HistoryView;
 use rizzy_deck::emoji::EmojiPicker;
 use rizzy_deck::pages::Page;
 use rizzy_deck::pages::ai::AiPage;
+use rizzy_deck::pages::emoji::{EmojiPage, open_settings};
 use rizzy_deck::pages::macros::MacrosPage;
 use rizzy_deck::pages::radial::RadialPage;
 use rizzy_deck::pages::recorder::RecorderPage;
@@ -240,6 +241,10 @@ fn elements(stage: &mut Stage) -> Vec<ElementSnapshot> {
         "ai-title",
         "ai-search",
         "sidebar",
+        "clipboard-menu",
+        "clipboard-primary",
+        "emoji-about",
+        "emoji-add",
     ];
     stage.act(|window, _| ids.iter().flat_map(|id| window.find_all(*id)).collect())
 }
@@ -312,7 +317,22 @@ fn a_tooltip_stays(stage: &mut Stage, id: impl Into<ElementId>) {
     assert!(painted(stage).len() < with.len(), "{id:?}: it is gone");
 }
 
+/// Waits for what fades away by itself, such as a scrollbar. That goes by the real time.
+fn rest(stage: &mut Stage) {
+    let mut before = painted(stage);
+    for _ in 0..100 {
+        std::thread::sleep(Duration::from_millis(100));
+        let now = painted(stage);
+        if now == before {
+            return;
+        }
+        before = now;
+    }
+    panic!("the window does not come to rest");
+}
+
 fn unused_keys_change_nothing(stage: &mut Stage) {
+    rest(stage);
     assert!(!stage.is_keyboard(), "it was used with the mouse last");
     let before = format!("{:?}", elements(stage));
     let picture = painted(stage);
@@ -339,6 +359,7 @@ fn unused_keys_change_nothing(stage: &mut Stage) {
     });
     stage.press("tab");
     assert!(stage.is_keyboard(), "Tab shows the focus");
+    rest(stage);
     let picture = painted(stage);
     // What shows by now stays.
     for key in UNUSED {
@@ -642,6 +663,241 @@ fn the_clipboard_popup_gives_way(cx: &mut TestAppContext) {
         window.press(mod_key!("p"), cx);
     });
     settle(stage.cx, "pinning", |_| pinned() == 1);
+}
+
+impl Stage<'_> {
+    /// Opens the popup of the clipboard history, and goes on in its window.
+    fn open_clipboard(&mut self) -> Entity<HistoryView> {
+        self.app.services.request(Request::ToggleClipboard);
+        settle(self.cx, "opening the popup", |cx| {
+            popup::<HistoryView>(cx).is_some_and(|(view, _)| {
+                view.read_with(cx, |view, _| !view.list().rows().is_empty())
+            })
+        });
+        let (view, window) = popup::<HistoryView>(self.cx).unwrap();
+        self.window = window;
+        self.act(|_, _| {});
+        view
+    }
+
+    /// The same for the emoji picker.
+    fn open_emojis(&mut self) -> Entity<EmojiPicker> {
+        (self.app.services).request(Request::ToggleEmoji(Default::default()));
+        settle(self.cx, "opening the picker", |cx| {
+            popup::<EmojiPicker>(cx).is_some()
+        });
+        let (picker, window) = popup::<EmojiPicker>(self.cx).unwrap();
+        self.window = window;
+        self.act(|_, _| {});
+        picker
+    }
+
+    fn free(&mut self, owner: &ShortcutOwner, shortcut: &str) {
+        owner.unregister("one");
+        self.wait_for_keys(keys::parse(shortcut).unwrap(), false);
+    }
+
+    /// How many surfaces are painted within an element. Each keycap is one.
+    fn surfaces(&mut self, id: impl Into<ElementId>) -> usize {
+        let id = id.into();
+        self.act(|window, _| {
+            let around = window.find(id).bounds().scale(window.scale_factor());
+            let quads = window.painted_quads().into_iter();
+            quads
+                .filter(|quad| !quad.bounds.is_empty() && around.contains(&quad.bounds.center()))
+                .count()
+        })
+    }
+}
+
+fn copies(stage: &Stage, text: &str) {
+    use deck_clipboard::content::{Content, KDE_SECRET};
+    let engine = stage.app.services.clipboard.engine().unwrap();
+    let secret = Content::text(text).with(KDE_SECRET, *b"secret");
+    engine.add(secret, None).unwrap();
+}
+
+/// The place of an action in the open list of actions.
+fn action(stage: &mut Stage, title: &str) -> Option<usize> {
+    stage.act(|window, _| {
+        (0..20).find(|index| {
+            let row = window.try_find(("clipboard-action", *index));
+            row.is_some_and(|row| row.label() == Some(title))
+        })
+    })
+}
+
+#[gpui_kit::test]
+fn showing_a_password_gives_way(cx: &mut TestAppContext) {
+    let (mut stage, _page) = Stage::new::<AiPage>(cx);
+    copies(&stage, "hunter2");
+    let view = stage.open_clipboard();
+    let is_shown = |stage: &mut Stage| {
+        let texts = view.read_with(stage.cx, |view, _| view.readable());
+        texts.iter().any(|text| text.contains("hunter2"))
+    };
+    let right_click = |stage: &mut Stage| {
+        stage.act(|window, cx| window.right_click(("entry", 0_usize), cx));
+        assert!(stage.shows("clipboard-menu"));
+    };
+    // Whether the row has room for keys.
+    let hint = |stage: &mut Stage, title: &str| {
+        let place = action(stage, title).unwrap_or_else(|| panic!("no {title}"));
+        stage.act(|window, _| {
+            let row = window.within(("clipboard-action", place));
+            row.find("trailing").bounds().size.width > px(0.0)
+        })
+    };
+    right_click(&mut stage);
+    assert!(hint(&mut stage, "Show"));
+    stage.press("escape");
+
+    let owner = stage.bind("Mod+R");
+    stage.press(mod_key!("r"));
+    assert!(!is_shown(&mut stage), "the shortcut has the keys");
+    right_click(&mut stage);
+    assert!(!hint(&mut stage, "Show"), "without its keys");
+    stage.press(mod_key!("r"));
+    assert!(!is_shown(&mut stage));
+    assert!(stage.shows("clipboard-menu"), "nothing reacts");
+    // The action itself is still there.
+    let place = action(&mut stage, "Show").unwrap();
+    stage.act(|window, cx| window.click(("clipboard-action", place), cx));
+    assert!(is_shown(&mut stage));
+    stage.press(mod_key!("r"));
+    assert!(is_shown(&mut stage), "hiding gives way, too");
+    right_click(&mut stage);
+    assert!(!hint(&mut stage, "Hide"));
+    stage.press("escape");
+
+    stage.free(&owner, "Mod+R");
+    right_click(&mut stage);
+    assert!(hint(&mut stage, "Hide"));
+    stage.press(mod_key!("r"));
+    assert!(!is_shown(&mut stage));
+    stage.press(mod_key!("r"));
+    assert!(is_shown(&mut stage));
+}
+
+#[gpui_kit::test]
+fn the_number_of_an_entry_goes_with_its_keys(cx: &mut TestAppContext) {
+    let (mut stage, _page) = Stage::new::<AiPage>(cx);
+    copies(&stage, "hunter2");
+    stage.open_clipboard();
+    let with_number = stage.surfaces(("entry", 0_usize));
+    let owner = stage.bind("Mod+1");
+    assert!(stage.surfaces(("entry", 0_usize)) < with_number);
+    stage.press(mod_key!("1"));
+    assert!(
+        popup::<HistoryView>(stage.cx).is_some(),
+        "nothing is picked"
+    );
+    stage.free(&owner, "Mod+1");
+    assert_eq!(stage.surfaces(("entry", 0_usize)), with_number);
+}
+
+#[gpui_kit::test]
+fn unused_keys_change_nothing_in_the_clipboard_popup(cx: &mut TestAppContext) {
+    let (mut stage, _page) = Stage::new::<AiPage>(cx);
+    copies(&stage, "hunter2");
+    let view = stage.open_clipboard();
+    stage.act(|window, cx| window.hover(("entry", 0_usize), cx));
+    unused_keys_change_nothing(&mut stage);
+    // Nor in the actions, from the button and from a right click. What is painted of the latter is
+    // not among the surfaces that GPUI tells of.
+    for from_button in [true, false] {
+        stage.act(|window, cx| match from_button {
+            true => window.click("clipboard-actions", cx),
+            false => window.right_click(("entry", 0_usize), cx),
+        });
+        assert!(stage.shows("clipboard-menu"));
+        rest(&mut stage);
+        let before = format!("{:?}", elements(&mut stage));
+        let picture = painted(&mut stage);
+        for key in UNUSED {
+            stage.act(|window, cx| press_unused(window, key, cx));
+            assert!(!stage.is_keyboard(), "{key} shows the focus");
+            assert_eq!(format!("{:?}", elements(&mut stage)), before, "{key}");
+            same_picture(&mut stage, &picture, key);
+        }
+        stage.press("escape");
+        assert!(!stage.shows("clipboard-menu"));
+    }
+    let texts = view.read_with(stage.cx, |view, _| view.readable());
+    assert!(!texts.iter().any(|text| text.contains("hunter2")));
+}
+
+#[gpui_kit::test]
+fn unused_keys_change_nothing_in_the_emoji_picker(cx: &mut TestAppContext) {
+    let (mut stage, _page) = Stage::new::<AiPage>(cx);
+    let picker = stage.open_emojis();
+    let now = |stage: &mut Stage| {
+        picker.read_with(stage.cx, |picker, _| {
+            (picker.current_category(), picker.selected_place())
+        })
+    };
+    let first = now(&mut stage);
+    stage.act(|window, cx| window.hover("emoji-pick", cx));
+    // It ends with Tab, which has a use here.
+    unused_keys_change_nothing(&mut stage);
+    let second = now(&mut stage);
+    assert_ne!(second.0, first.0, "Tab goes to the next category");
+    stage.press("shift-tab");
+    assert_eq!(now(&mut stage), first);
+}
+
+#[gpui_kit::test]
+fn unused_keys_leave_a_tooltip_of_the_emoji_picker(cx: &mut TestAppContext) {
+    let (mut stage, _page) = Stage::new::<AiPage>(cx);
+    stage.open_emojis();
+    a_tooltip_stays(&mut stage, "emoji-next-category");
+    a_tooltip_stays(&mut stage, "emoji-category-people");
+}
+
+#[gpui_kit::test]
+fn the_parts_of_the_emoji_picker_give_way(cx: &mut TestAppContext) {
+    let (mut stage, _page) = Stage::new::<AiPage>(cx);
+    let picker = stage.open_emojis();
+    let is_typing = |stage: &mut Stage| {
+        let picker = picker.clone();
+        stage.act(move |window, cx| picker.focus_handle(cx).is_focused(window))
+    };
+    assert!(is_typing(&mut stage));
+    let owner = stage.bind("F6");
+    stage.press("f6");
+    assert!(is_typing(&mut stage), "the shortcut has the key");
+    stage.press("shift-f6");
+    assert!(!is_typing(&mut stage), "this is another one");
+    // Tab is still for the categories.
+    let category = |stage: &mut Stage| picker.read_with(stage.cx, |it, _| it.current_category());
+    let before = category(&mut stage);
+    stage.press("tab");
+    assert_ne!(category(&mut stage), before);
+    stage.free(&owner, "F6");
+    stage.press("f6");
+    assert!(is_typing(&mut stage), "around the end");
+    stage.press("f6");
+    assert!(!is_typing(&mut stage));
+}
+
+#[gpui_kit::test]
+fn the_page_lists_the_keys_of_the_emoji_picker(cx: &mut TestAppContext) {
+    let (mut stage, _page) = Stage::new::<EmojiPage>(cx);
+    stage.cx.update(open_settings);
+    let window = stage.window;
+    settle(stage.cx, "showing the settings", |cx| {
+        in_window(cx, window, |window, _| {
+            window.try_find("emoji-options").is_some() || window.try_find("row-F6").is_some()
+        })
+    });
+    for row in ["row-Tab", "row-Shift+Tab", "row-F6", "row-Shift+F6"] {
+        assert!(stage.shows(row), "{row}");
+    }
+    let owner = stage.bind("F6");
+    assert!(!stage.shows("row-F6"));
+    assert!(stage.shows("row-Shift+F6") && stage.shows("row-Tab"));
+    stage.free(&owner, "F6");
+    assert!(stage.shows("row-F6"));
 }
 
 #[gpui_kit::test]

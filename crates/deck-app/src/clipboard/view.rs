@@ -7,6 +7,7 @@ use super::look::{
 use super::menu::{Act, Item, Level, Situation};
 use super::preview::{CODE, FullImage, PADDING, Preview, Shown, decode, outline_of, wanted_width};
 use super::spoiler::{Veil, dots_in, spoiler};
+use crate::builtin_keys::{self, BuiltinKey, Where};
 use crate::services::{
     ClipboardSettings, Delivery, Form, Request, ServiceId, Services, deliver_entries,
     describe_pause, sentence,
@@ -17,7 +18,7 @@ use crate::ui::{
     EmptyState, ICON_GAP, Keycaps, ListRow, Named as _, ROW_INSET, Removed, SEARCH_HEIGHT,
     SectionHeader, Unavailable, edge_fades, icon,
 };
-use crate::{bridge, builtin_keys, keys, mod_key};
+use crate::{bridge, keys};
 use deck_clipboard::{
     ClipboardError, Engine, Entry, EntryId, Event, Found, Kind, Passwords, Snapshot, Status,
     excerpt, highlight, highlight_note,
@@ -115,8 +116,18 @@ const REST: Duration = Duration::from_millis(80);
 const WORD: Duration = Duration::from_secs(1);
 /// A history with more entries than this is searched in the background.
 const MANY: usize = 3000;
-/// How many entries have a key of their own in the popup.
-const QUICK: usize = 9;
+/// The keys that pick the first entries in the popup.
+const QUICK_KEYS: [&BuiltinKey; 9] = [
+    &builtin_keys::PICK_FIRST,
+    &builtin_keys::PICK_SECOND,
+    &builtin_keys::PICK_THIRD,
+    &builtin_keys::PICK_FOURTH,
+    &builtin_keys::PICK_FIFTH,
+    &builtin_keys::PICK_SIXTH,
+    &builtin_keys::PICK_SEVENTH,
+    &builtin_keys::PICK_EIGHTH,
+    &builtin_keys::PICK_NINTH,
+];
 
 pub(super) fn bind_keys(cx: &mut App) {
     let within = |context: &str| [format!("{context} > Input"), context.to_owned()];
@@ -141,25 +152,22 @@ pub(super) fn bind_keys(cx: &mut App) {
     for context in &within(LIST_CONTEXT) {
         let context = Some(context.as_str());
         bindings.extend([
-            KeyBinding::new(mod_key!("i"), NextKind, context),
-            KeyBinding::new(mod_key!("shift-i"), PreviousKind, context),
+            builtin_keys::NEXT_KIND.bind(NextKind, context, cx),
+            builtin_keys::PREVIOUS_KIND.bind(PreviousKind, context, cx),
         ]);
     }
     for context in &within(PAGE_CONTEXT) {
-        bindings.push(KeyBinding::new(
-            mod_key!("."),
-            ToggleActions,
-            Some(context.as_str()),
-        ));
+        let context = Some(context.as_str());
+        bindings.push(builtin_keys::CLIPBOARD_PAGE_ACTIONS.bind(ToggleActions, context, cx));
     }
     for context in &within(POPUP_CONTEXT) {
         let context = Some(context.as_str());
-        bindings.extend([KeyBinding::new(mod_key!("k"), ToggleActions, context)]);
+        bindings.push(builtin_keys::CLIPBOARD_ACTIONS.bind(ToggleActions, context, cx));
     }
     for context in &within(EDITOR_CONTEXT) {
         let context = Some(context.as_str());
         bindings.extend([
-            KeyBinding::new(mod_key!("enter"), Save, context),
+            builtin_keys::SAVE_ENTRY.bind(Save, context, cx),
             KeyBinding::new("escape", Back, context),
         ]);
     }
@@ -168,7 +176,7 @@ pub(super) fn bind_keys(cx: &mut App) {
         KeyBinding::new("home", SelectFirst, Some(LIST_CONTEXT)),
         KeyBinding::new("end", SelectLast, Some(LIST_CONTEXT)),
         KeyBinding::new("escape", Back, Some(CONTEXT)),
-        KeyBinding::new(mod_key!("f"), FocusSearch, Some(CONTEXT)),
+        builtin_keys::SEARCH_CLIPBOARD.bind(FocusSearch, Some(CONTEXT), cx),
     ]);
     cx.bind_keys(bindings);
 }
@@ -186,8 +194,8 @@ impl Mode {
     /// The keys that open the actions.
     fn actions_keys(self) -> &'static str {
         match self {
-            Self::Popup => "Mod+K",
-            Self::Page => "Mod+.",
+            Self::Popup => builtin_keys::CLIPBOARD_ACTIONS.keys,
+            Self::Page => builtin_keys::CLIPBOARD_PAGE_ACTIONS.keys,
         }
     }
 
@@ -229,7 +237,10 @@ impl Subject {
 
     /// The keys that save it. Enter makes a new line in a long text.
     fn save_keys(&self) -> &'static str {
-        if self.is_long() { "Mod+Enter" } else { "Enter" }
+        match self.is_long() {
+            true => builtin_keys::SAVE_ENTRY.keys,
+            false => builtin_keys::SAVE_NOTE.keys,
+        }
     }
 }
 
@@ -857,7 +868,7 @@ impl HistoryView {
             // The keys that the actions show work while they are shown, too. Enter is a key binding
             // and means the selected one.
             let act = (shortcut.filter(|_| menu.level == Level::Main))
-                .filter(|shortcut| Some(*shortcut) != keys::parse("Enter"))
+                .filter(|shortcut| Some(*shortcut) != builtin_keys::DELIVER_ENTRY.shortcut())
                 .and_then(|keys| self.with_situation(cx, |situation| situation.with_keys(keys)));
             let letter = (keystroke.key_char.as_deref())
                 .filter(|_| {
@@ -881,15 +892,15 @@ impl HistoryView {
         let Some(shortcut) = shortcut else {
             return;
         };
-        let is = |keys: &str| keys::parse(keys) == Some(shortcut);
+        let is = |key: &BuiltinKey| key.shortcut() == Some(shortcut);
         if self.input.focus_handle(cx).is_focused(window) {
             let field = self.input.read(cx);
             let has_selection = !field.selected_value().is_empty();
             let is_typed = !field.value().is_empty();
             let at_end = field.cursor() == field.value().len();
-            let is_for_field = (is("Delete") && (has_selection || !at_end))
-                || (is("Mod+C") && has_selection)
-                || ((is("Mod+A") || is("Mod+Z")) && is_typed);
+            let is_for_field = (is(&builtin_keys::REMOVE_ENTRY) && (has_selection || !at_end))
+                || (is(&builtin_keys::COPY_ENTRY) && has_selection)
+                || ((is(&builtin_keys::MARK_ALL) || is(&builtin_keys::UNDO_ENTRY)) && is_typed);
             if is_for_field {
                 return;
             }
@@ -899,15 +910,15 @@ impl HistoryView {
         }
         // What the keys mean depends on what the search finds.
         self.finish_search(cx);
-        if is("Mod+A") {
+        if is(&builtin_keys::MARK_ALL) {
             self.list.mark_all();
             self.look_at_current(cx);
-        } else if is("Mod+Z") {
+        } else if is(&builtin_keys::UNDO_ENTRY) {
             if self.removed.is_none() {
                 return;
             }
             self.undo(cx);
-        } else if is("Mod+C") {
+        } else if is(&builtin_keys::COPY_ENTRY) {
             if self.list.targets().is_empty() {
                 return;
             }
@@ -921,7 +932,7 @@ impl HistoryView {
             match act {
                 // Enter is a key binding, which knows what is focused.
                 None => return,
-                Some(_) if is("Enter") => return,
+                Some(_) if is(&builtin_keys::DELIVER_ENTRY) => return,
                 Some(act) => self.perform(act, window, cx),
             }
         }
@@ -934,7 +945,8 @@ impl HistoryView {
         if self.mode != Mode::Popup {
             return None;
         }
-        let row = (0..QUICK).find(|row| quick_keys(*row) == Some(shortcut))?;
+        let mut keys = QUICK_KEYS.iter();
+        let row = keys.position(|key| key.shortcut() == Some(shortcut))?;
         (row < self.list.rows().len()).then_some(row)
     }
 
@@ -1494,7 +1506,8 @@ impl HistoryView {
             true => format!("{}, hidden, {about}", kind_name(entry)),
             false => format!("{}, {title}, {about}", kind_name(entry)),
         };
-        let quick = self.mode == Mode::Popup && row < QUICK;
+        let quick = self.mode == Mode::Popup
+            && (QUICK_KEYS.get(row)).is_some_and(|key| !builtin_keys::are_replaced(key.keys, cx));
         let is_picking = self.is_picking;
         div()
             .id(("entry", row))
@@ -1599,7 +1612,7 @@ impl HistoryView {
                     .child(kinds(kind))
                     .child(icon("chevron-down", 14.0, color)),
             )
-            .child(Keycaps::parse("Mod+I"))
+            .child(Keycaps::parse(builtin_keys::NEXT_KIND.keys).at(Where::Clipboard))
             .on_prepaint({
                 let buttons = self.menu_buttons.clone();
                 move |bounds, _, _| buttons.set([buttons.get()[0], bounds])
@@ -1824,8 +1837,14 @@ impl HistoryView {
                 .text_color(tokens.text_secondary)
                 .child(div().min_w_0().truncate().child(title))
                 .child(
-                    key_button("undo-removal", "Undo", "Mod+Z", tokens.text, cx)
-                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.undo(cx))),
+                    key_button(
+                        "undo-removal",
+                        "Undo",
+                        builtin_keys::UNDO_ENTRY.keys,
+                        tokens.text,
+                        cx,
+                    )
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.undo(cx))),
                 )
                 .into_any_element();
         }
@@ -1944,10 +1963,18 @@ impl HistoryView {
             }))
             .when_some(primary, |this, item| {
                 this.child(
-                    key_button("clipboard-primary", &item.title, "Enter", tokens.text, cx)
-                        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                    key_button(
+                        "clipboard-primary",
+                        &item.title,
+                        builtin_keys::DELIVER_ENTRY.keys,
+                        tokens.text,
+                        cx,
+                    )
+                    .on_click(cx.listener(
+                        move |this, _: &ClickEvent, window, cx| {
                             this.perform(item.act.clone(), window, cx);
-                        })),
+                        },
+                    )),
                 )
                 .child(line())
             })
@@ -2038,7 +2065,7 @@ impl HistoryView {
                                     .destructive(item.is_destructive)
                                     .position(index, count)
                                     .when_some(item.shortcut, |row, keys| {
-                                        row.trailing(Keycaps::builtin(keys))
+                                        row.trailing(Keycaps::builtin(keys).at(Where::Clipboard))
                                     })
                                     .when(item.is_chosen, |row| {
                                         row.trailing(icon("check", 16.0, tokens.accent_text))
@@ -2098,7 +2125,7 @@ fn key_button(
         .active(move |style| style.bg(pressed))
         .text_color(color)
         .child(label)
-        .child(Keycaps::parse(keycap).at(builtin_keys::Where::Clipboard))
+        .child(Keycaps::parse(keycap).at(Where::Clipboard))
 }
 
 /// The number that picks a row together with Ctrl. It lights up while Ctrl is held.
@@ -2161,11 +2188,6 @@ fn words(error: &ClipboardError) -> SharedString {
 
 fn kind_index(kind: Kind) -> usize {
     Kind::ALL.iter().position(|it| *it == kind).unwrap_or(0)
-}
-
-/// Ctrl+1 for the first row, and so on.
-fn quick_keys(row: usize) -> Option<Shortcut> {
-    keys::parse(&format!("Mod+{}", row + 1))
 }
 
 /// The height of a line, in design pixels.

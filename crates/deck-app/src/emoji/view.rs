@@ -1603,7 +1603,12 @@ impl EmojiPicker {
                         .steady_tooltip(move |window, cx| {
                             let title = title.clone();
                             Tooltip::element(move |_, cx| {
-                                hint(title.clone(), "Tab", "goes to the next category", cx)
+                                hint(
+                                    title.clone(),
+                                    builtin_keys::NEXT_CATEGORY.keys,
+                                    "goes to the next category",
+                                    cx,
+                                )
                             })
                             .build(window, cx)
                         })
@@ -1750,16 +1755,24 @@ impl EmojiPicker {
         if self.forms.is_some() {
             buttons.push(button(BACK, "Back", "Escape"));
         } else if has_forms {
-            buttons.push(button(VARIANTS, "Variants", "Alt+Enter"));
+            buttons.push(button(
+                VARIANTS,
+                "Variants",
+                builtin_keys::EMOJI_VARIANTS.keys,
+            ));
         }
         if self.layout.items.is_empty() {
             return buttons;
         }
         // The results have no categories.
         if self.query.is_empty() && self.forms.is_none() {
-            buttons.push(button(CATEGORY, "Category", "Tab"));
+            buttons.push(button(
+                CATEGORY,
+                "Category",
+                builtin_keys::NEXT_CATEGORY.keys,
+            ));
         }
-        buttons.push(button(ADD, "Add", "Shift+Enter"));
+        buttons.push(button(ADD, "Add", builtin_keys::COLLECT_EMOJI.keys));
         let primary = match self.place {
             Place::Page => Delivery::Copy,
             Place::Popup => self.settings.delivery,
@@ -1770,13 +1783,20 @@ impl EmojiPicker {
             true => primary.name().to_owned(),
             false => format!("{} {count}", primary.name()),
         };
-        buttons.push(button(PICK, &label, "Enter"));
+        buttons.push(button(PICK, &label, builtin_keys::PICK_EMOJI.keys));
         buttons
     }
 
     /// Leaves out of the footer what there is no room for beside the name: first how to go to the
-    /// next category, then how to collect, and then what "Alt+Enter" is called. Returns how much room the name and the details have.
-    fn fit_footer(&self, buttons: &mut Vec<FooterButton>, name: Pixels, window: &Window) -> Pixels {
+    /// next category, then how to collect, and then what "Alt+Enter" is called. Returns how much room
+    /// the name and the details have.
+    fn fit_footer(
+        &self,
+        buttons: &mut Vec<FooterButton>,
+        name: Pixels,
+        window: &Window,
+        cx: &App,
+    ) -> Pixels {
         let settings = match self.place {
             Place::Popup => 28.0 + 1.0 + 2.0 * FOOTER_GAP,
             Place::Page => 0.0,
@@ -1792,7 +1812,9 @@ impl EmojiPicker {
                 buttons.retain(|button| button.id != id);
             }
         }
+        // While the user's shortcut has the keys, only the word is left of it.
         if room(buttons) < name
+            && !builtin_keys::are_replaced(builtin_keys::EMOJI_VARIANTS.keys, cx)
             && let Some(button) = buttons.iter_mut().find(|button| button.id == VARIANTS)
         {
             button.label = SharedString::default();
@@ -1807,7 +1829,7 @@ impl EmojiPicker {
         let size = to_px(u(text::BODY), window);
         let name_width = glyphs::width_of(&name, None, size, window.text_system());
         let mut buttons = self.footer_buttons();
-        let room = self.fit_footer(&mut buttons, name_width, window);
+        let room = self.fit_footer(&mut buttons, name_width, window, cx);
         let has_details = room - name_width - to_px(u(ICON_GAP), window)
             >= to_px(u(LEAST_DETAILS), window)
             && !more.is_empty();
@@ -2074,14 +2096,26 @@ impl FooterButton {
 /// What the tooltip of a button says: a title, and keys with what they do.
 fn tip(id: &str) -> Option<(&'static str, &'static str, &'static str)> {
     match id {
-        CATEGORY => Some(("Next category", "Shift+Tab", "goes to the previous one")),
+        CATEGORY => Some((
+            "Next category",
+            builtin_keys::PREVIOUS_CATEGORY.keys,
+            "goes to the previous one",
+        )),
         ADD => Some((
             "Keep it and pick another",
             "Backspace",
             "removes the last one",
         )),
-        PICK => Some(("Deliver and close", "Mod+C", "always copies")),
-        VARIANTS => Some(("Skin tones and other variants", "Alt+Enter", "opens them")),
+        PICK => Some((
+            "Deliver and close",
+            builtin_keys::COPY_EMOJI.keys,
+            "always copies",
+        )),
+        VARIANTS => Some((
+            "Skin tones and other variants",
+            builtin_keys::EMOJI_VARIANTS.keys,
+            "opens them",
+        )),
         _ => None,
     }
 }
