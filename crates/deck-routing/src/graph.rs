@@ -150,6 +150,9 @@ pub struct Node {
     pub target: Option<String>,
     /// Who created it, if rizzy-deck did.
     pub owner: Option<OwnerTag>,
+    /// How much the system prefers a device as the default while the user has not chosen one; the
+    /// highest wins. 0 where the system does not tell.
+    pub priority: i64,
 }
 
 impl Node {
@@ -173,6 +176,7 @@ impl Node {
             attached_to: None,
             target: None,
             owner: None,
+            priority: 0,
         }
     }
 
@@ -394,6 +398,54 @@ impl Graph {
                 .any(|l| l.output_port == *o && l.input_port == *i)
         };
         !pairs.is_empty() && pairs.iter().all(has)
+    }
+
+    /// Whether what a node gives is heard in another one, however many links and filters are
+    /// between them.
+    pub fn is_heard_in(&self, from: NodeId, to: NodeId) -> bool {
+        self.is_heard_without(from, to, |_| false)
+    }
+
+    /// The same without the nodes that `is_left_out`.
+    pub(crate) fn is_heard_without(
+        &self,
+        from: NodeId,
+        to: NodeId,
+        is_left_out: impl Fn(&Node) -> bool,
+    ) -> bool {
+        let mut seen = BTreeSet::from([from]);
+        let mut open = vec![from];
+        while let Some(node) = open.pop() {
+            let linked = self.links.iter().filter(|link| link.output_node == node);
+            let mut next: Vec<NodeId> = linked.map(|link| link.input_node).collect();
+            let group = |id| self.node(id).and_then(|n| n.link_group.as_ref());
+            if let Some(group) = group(node) {
+                let members = self.nodes.values();
+                let members = members.filter(|n| n.link_group.as_ref() == Some(group));
+                next.extend(members.map(|n| n.id));
+            }
+            next.retain(|id| !self.node(*id).is_some_and(&is_left_out));
+            if next.contains(&to) {
+                return true;
+            }
+            open.extend(next.into_iter().filter(|id| seen.insert(*id)));
+        }
+        false
+    }
+
+    /// Whether a device gives what a program makes, such as a noise filter, which may record any
+    /// microphone for it. Programs that only play into it do not count.
+    pub fn is_made(&self, device: NodeId) -> bool {
+        let own = Some(std::process::id());
+        let records = |node: &&Node| {
+            let is_device = node.is_sink() || node.is_source();
+            !is_device
+                && node.app.process_id != own
+                && (node.link_group.is_some()
+                    || self.links.iter().any(|link| link.input_node == node.id))
+        };
+        let mut programs = self.nodes.values().filter(records);
+        programs.any(|node| self.is_heard_in(node.id, device))
     }
 
     /// What is different in `newer`.

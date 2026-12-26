@@ -12,7 +12,7 @@
 #[path = "../tests/support/sound.rs"]
 mod sound;
 
-use deck_audio::{ChannelConfig, Meter, Meters, MixId};
+use deck_audio::{ChannelConfig, DeviceSelection, Meter, Meters, MixId};
 use deck_core::accent::Accent;
 use deck_core::settings::{Appearance, Theme};
 use deck_dsp::{ChainSlot, CompressorParams, EffectConfig, EffectKind, EqBand, ParametricEqParams};
@@ -20,7 +20,7 @@ use deck_palette::apps::{App, Launch};
 use deck_palette::open::CommandLine;
 use deck_routing::{
     AppRef, AudioRoute, DeckSound, DeviceRef, Direction, MatchField, RouteDestination, RouteDevice,
-    RouteMode, RouteSource, RoutingConfig, RoutingRule,
+    RouteMode, RouteSource, RoutingBackend as _, RoutingConfig, RoutingRule,
 };
 use gpui_kit::base::Root;
 use gpui_kit::{
@@ -81,6 +81,9 @@ impl Studio {
         audio: impl Fn() -> Result<Box<dyn deck_audio::Backend>, ServiceError> + Send + Sync + 'static,
     ) -> Result<Self> {
         let mut app = Headless::prepare(folder)?;
+        // The one that the mixer records, under the same name.
+        system.plug_in_microphone("shure", "Shure MV7");
+        system.choose_microphone("shure");
         let apps = system.clone();
         let backends = Backends {
             routing: Some(Arc::new(move || Ok(Arc::new(apps.clone())))),
@@ -148,6 +151,38 @@ impl Studio {
         Ok(())
     }
 
+    /// The options of the system microphone, with an application that has one of its own.
+    fn shoot_system_microphone(
+        &mut self,
+        page: &Entity<MixerPage>,
+        window: AnyWindowHandle,
+        system: &FakeSound,
+    ) -> Result<()> {
+        let call = system.record("Discord");
+        let graph = system.graph();
+        let shure = graph.node_by_name("shure").ok_or("no microphone")?.id;
+        system.move_stream(call, Some(shure))?;
+        self.wait(Duration::from_millis(500));
+        let toggle = |studio: &mut Self| {
+            page.update(&mut studio.cx, |page, cx| {
+                let line = page.system_microphone().clone();
+                line.update(cx, |line, cx| line.toggle_options(cx));
+            });
+        };
+        toggle(self);
+        self.shoot(window, "system-microphone")?;
+        toggle(self);
+        system.stop(call);
+        // It is given up for another output of the microphone mix.
+        let mixer = self.app.services.audio.mixer()?;
+        let output = mixer.config().microphone.device;
+        mixer.select_output(MixId::Microphone, DeviceSelection::None)?;
+        self.shoot(window, "system-microphone-failed")?;
+        mixer.select_output(MixId::Microphone, output)?;
+        self.wait(Duration::from_millis(500));
+        Ok(())
+    }
+
     /// Shows the effects of a channel, with the second one chosen.
     fn open_effects(
         &mut self,
@@ -211,6 +246,7 @@ fn main() -> Result<()> {
     system.play("Podcast Player");
     let (page, window) = studio.window(WINDOW)?;
     studio.shoot(window, "channels")?;
+    studio.shoot_system_microphone(&page, window, &system)?;
     page.update(&mut studio.cx, |page, cx| {
         page.open_tab(Tab::Applications, cx)
     });

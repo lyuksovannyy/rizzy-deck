@@ -50,6 +50,7 @@ it on those systems yet.** [Status](#status) has the details.
 | Macros: conditions on the focused window | Works on KDE and Hyprland [2] | Not run | Not run, needs Accessibility |
 | Radial menus | Partly: tested over a pretended mouse; keeping a real mouse from a game was not verified [3] | Not run | Not run, needs Accessibility |
 | Mixer and soundboard | Works on PipeWire | Not run | Not run |
+| Being the system microphone: calls hear effects and sounds with nothing to choose [4] | Works on PipeWire, tested in a session of its own | Not run, needs a driver such as VB-CABLE | Not run, needs a driver such as BlackHole |
 | Virtual microphone, output for streaming software | Works on PipeWire | Not run, needs a driver such as VB-CABLE | Not run, needs a driver such as BlackHole |
 | Moving an application to a mixer channel | Works on PipeWire | Not run, needs a cable of VB-CABLE for each channel | Not run, macOS 14.6 or later |
 | Routes: the sound of an application or device into an application's microphone, a virtual microphone or another output | Works on PipeWire | Not run; an application is copied to an output or a virtual cable | Not run, macOS 14.6 or later for applications; needs a virtual device to be a microphone |
@@ -71,6 +72,13 @@ it on those systems yet.** [Status](#status) has the details.
 3. Taking the mouse needs the `input` group; without it the menu's window takes the clicks, but a game that has
    locked the pointer still sees its motion. The menu opens at the pointer on KDE, Hyprland and X11, and in the
    middle of the screen on other Wayland desktops.
+4. While the mixer runs, Rizzy Deck Microphone is the default input of the system and the mixer records the
+   microphone that was the default before. The line above the channels in the Mixer shows it and switches it
+   off. An application that was set to another microphone by name keeps that one, unless you ask for it to be
+   moved. If the program is killed, the next start puts the default right. Muting it mutes the real microphone,
+   too. A noise filter as the mixer's microphone has to record your real microphone by name: one that records
+   the default input would record Rizzy Deck, so the default is given back then and the Mixer says why. A mixer
+   without a microphone in its microphone mix asks before it takes over.
 
 The Windows code is written for Windows 10 2004 or later, the macOS code for macOS 14.2 or later.
 [docs/windows.md](docs/windows.md) and [docs/macos.md](docs/macos.md) say what each feature needs there and what

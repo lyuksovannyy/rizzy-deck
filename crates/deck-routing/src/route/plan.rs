@@ -29,6 +29,10 @@ pub(crate) struct World<'a> {
     pub is_ours: &'a dyn Fn(&Link) -> bool,
     /// Whether somebody else has moved this stream away from where the router put it.
     pub is_overridden: &'a dyn Fn(&Node) -> bool,
+    /// The microphone that the deck's stands for while that is the default input of the system.
+    /// `Some(None)` if there is none now. The default microphone of a route is this one: with the
+    /// deck's own, the user would be heard with everything that the mixer plays into it.
+    pub inherited: Option<Option<NodeId>>,
     /// The node of a virtual device of the deck.
     pub node_of: &'a dyn Fn(&DeckDevice) -> Option<NodeId>,
     /// Why a virtual device of the deck is missing.
@@ -176,6 +180,15 @@ impl Ways {
                 }
             }
         };
+        // The router cuts this link while the deck's microphone may hear itself, and makes it again.
+        // A route must not become a circle with that.
+        let microphone = |side| (world.resolve)(&DeviceRef::Microphone, side);
+        if let (Some(feed), Some(microphone)) = (
+            microphone(Direction::Playback),
+            microphone(Direction::Recording),
+        ) {
+            ways.add(Place::Node(feed), recorded(graph, microphone));
+        }
         for path in &world.config.mixer_paths {
             for from in places(&path.from) {
                 for to in places(&path.to) {
@@ -307,7 +320,10 @@ impl Planner<'_> {
         };
         let found = match &device.name {
             // It is the default while there is no real one.
-            None => (graph.default_device(side)).filter(|device| !is_silence(device)),
+            None => match (side, self.world.inherited) {
+                (Direction::Recording, Some(real)) => real.and_then(|id| graph.node(id)),
+                _ => (graph.default_device(side)).filter(|device| !is_silence(device)),
+            },
             Some(name) => graph.device(side, name),
         };
         found.map(|node| node.id).ok_or_else(|| {

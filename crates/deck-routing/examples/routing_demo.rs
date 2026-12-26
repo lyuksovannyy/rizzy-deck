@@ -35,6 +35,8 @@ fn main() -> std::result::Result<(), Box<dyn Error>> {
             "Rizzy Tone",
             DeviceRef::Channel("music".into()),
         )],
+        // The default devices stay as they are.
+        system_microphone: false,
         ..RoutingConfig::default()
     };
     let options = RouterOptions {

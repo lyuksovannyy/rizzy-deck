@@ -116,6 +116,21 @@ pub trait RoutingBackend: Send + Sync {
     /// if [`Graph::configured_defaults`] can be `None` on this system.
     fn set_default(&self, direction: Direction, name: Option<&str>) -> Result<()>;
 
+    /// The default microphone for calls, on systems that keep it apart from the default one
+    /// (Windows). `None` where there is one default for everything.
+    fn default_call_microphone(&self) -> Option<String> {
+        None
+    }
+
+    /// Sets [`default_call_microphone`](Self::default_call_microphone).
+    fn set_default_call_microphone(&self, name: &str) -> Result<()> {
+        let _ = name;
+        Err(RoutingError::unsupported(
+            "a microphone for calls only",
+            "set the default microphone instead",
+        ))
+    }
+
     /// Links every channel of a node to the matching channel of another; see
     /// [`pair_ports`](crate::pair_ports).
     fn link_nodes(&self, output: NodeId, input: NodeId) -> Result<()> {

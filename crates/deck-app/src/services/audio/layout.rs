@@ -448,138 +448,74 @@ pub(super) fn sync_routes(
     Ok(())
 }
 
-/// Something that follows the default device of the system.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) enum Follower {
-    /// A channel that records the default input.
-    Channel(ChannelId),
-    /// The monitor mix on the default output.
-    Monitor,
-}
-
-/// Keeps the mixer from hearing itself.
+/// Keeps the monitor mix from playing into itself.
 ///
-/// The user may make a device of the deck the default of the system, so that every application uses
-/// it. What follows the default in the mixer then has to use a real device, or the deck's microphone
-/// would record itself, and the monitor mix would play into its own channel.
+/// The user may make a channel of the deck the default output, so that every application plays into
+/// it. The monitor mix then has to play on a real device if it follows the default. The same for the
+/// default input is up to [`super::own::Guarded`].
 #[derive(Debug, Default)]
 pub(super) struct FeedbackGuard {
-    /// Who was moved off the default, and onto what.
-    moved: BTreeMap<Follower, DeviceId>,
+    /// Where the monitor mix was moved off the default.
+    moved: Option<DeviceId>,
+    /// The default output that was not ours.
+    last: Option<DeviceId>,
 }
 
 impl FeedbackGuard {
-    /// Moves the followers off a default device that is `ours`, and back when it is not any more.
-    /// `last` is the default device before, in the order input, output.
+    /// Moves the monitor mix off a default device that is `ours`, and back when it is not any more.
     pub fn follow(
         &mut self,
         mixer: &MixerHandle,
         devices: &DeviceList,
         ours: impl Fn(&deck_audio::DeviceInfo) -> bool,
-        last: &mut [Option<DeviceId>; 2],
     ) -> Result<(), AudioError> {
-        let config = mixer.config();
-        for (index, direction) in [Direction::Input, Direction::Output]
-            .into_iter()
-            .enumerate()
-        {
-            let default = devices.default_device(direction);
-            let substitute = match default {
-                Some(device) if ours(device) => {
-                    let real =
-                        |device: &&deck_audio::DeviceInfo| !ours(device) && !device.is_loopback;
-                    let before = last[index].as_ref();
-                    let before = before
-                        .and_then(|id| devices.find(direction, id))
-                        .filter(real);
-                    before
-                        .or_else(|| devices.of(direction).find(real))
-                        .map(|device| device.id.clone())
-                }
-                Some(device) => {
-                    last[index] = Some(device.id.clone());
-                    None
-                }
-                None => None,
-            };
-            let is_ours = default.is_some_and(&ours);
-            let followers: Vec<(Follower, DeviceSelection)> = match direction {
-                Direction::Input => config
-                    .channels
-                    .iter()
-                    .filter_map(|channel| match &channel.source {
-                        SourceConfig::Device { device } => {
-                            Some((Follower::Channel(channel.id), device.clone()))
-                        }
-                        _ => None,
-                    })
-                    .collect(),
-                Direction::Output => vec![(Follower::Monitor, config.monitor.device.clone())],
-            };
-            for (follower, device) in followers {
-                let current = match &device {
-                    DeviceSelection::Id(id) => Some(id),
-                    _ => None,
-                };
-                let moved = self.moved.get(&follower);
-                if moved.is_some() && moved != current {
-                    // The user chose another device meanwhile.
-                    self.moved.remove(&follower);
-                }
-                let follows =
-                    device == DeviceSelection::Default || self.moved.contains_key(&follower);
-                if !follows {
-                    continue;
-                }
-                let wanted = match (&substitute, is_ours) {
-                    (Some(id), _) => {
-                        self.moved.insert(follower, id.clone());
-                        DeviceSelection::Id(id.clone())
-                    }
-                    // Better silent than howling.
-                    (None, true) => continue,
-                    (None, false) => {
-                        self.moved.remove(&follower);
-                        DeviceSelection::Default
-                    }
-                };
-                if wanted == device {
-                    continue;
-                }
-                match follower {
-                    Follower::Channel(id) => {
-                        mixer.set_source(id, SourceConfig::Device { device: wanted })?;
-                    }
-                    Follower::Monitor => mixer.select_output(MixId::Monitor, wanted)?,
-                }
-            }
+        let direction = Direction::Output;
+        let default = devices.default_device(direction);
+        let is_ours = default.is_some_and(&ours);
+        if let Some(device) = default.filter(|_| !is_ours) {
+            self.last = Some(device.id.clone());
         }
-        // Channels that were removed.
-        self.moved.retain(|follower, _| match follower {
-            Follower::Channel(id) => config.channel(*id).is_some(),
-            Follower::Monitor => true,
-        });
+        let device = mixer.config().monitor.device;
+        let current = match &device {
+            DeviceSelection::Id(id) => Some(id),
+            _ => None,
+        };
+        if self.moved.is_some() && self.moved.as_ref() != current {
+            // The user chose another device meanwhile.
+            self.moved = None;
+        }
+        if device != DeviceSelection::Default && self.moved.is_none() {
+            return Ok(());
+        }
+        let wanted = if is_ours {
+            let real = |device: &&deck_audio::DeviceInfo| !ours(device);
+            let before = self.last.as_ref();
+            let before = before.and_then(|id| devices.find(direction, id));
+            let Some(real) = before
+                .filter(real)
+                .or_else(|| devices.of(direction).find(real))
+            else {
+                // Better silent than howling.
+                return Ok(());
+            };
+            self.moved = Some(real.id.clone());
+            DeviceSelection::Id(real.id.clone())
+        } else {
+            self.moved = None;
+            DeviceSelection::Default
+        };
+        if wanted != device {
+            mixer.select_output(MixId::Monitor, wanted)?;
+        }
         Ok(())
     }
 
     /// The configuration as the user made it, for the file.
     pub fn restore(&self, config: &mut MixerConfig) {
-        for (follower, id) in &self.moved {
-            let ours = DeviceSelection::Id(id.clone());
-            match follower {
-                Follower::Monitor if config.monitor.device == ours => {
-                    config.monitor.device = DeviceSelection::Default;
-                }
-                Follower::Channel(channel) => {
-                    let mut channels = config.channels.iter_mut();
-                    if let Some(channel) = channels.find(|c| c.id == *channel)
-                        && channel.source == (SourceConfig::Device { device: ours })
-                    {
-                        channel.source = SourceConfig::default_input();
-                    }
-                }
-                Follower::Monitor => {}
-            }
+        if let Some(id) = &self.moved
+            && config.monitor.device == DeviceSelection::Id(id.clone())
+        {
+            config.monitor.device = DeviceSelection::Default;
         }
     }
 }
@@ -973,49 +909,37 @@ mod tests {
     }
 
     #[test]
-    fn the_mixer_never_records_its_own_microphone() {
+    fn the_monitor_mix_never_plays_into_its_own_channel() {
         let offline = offline();
         let mixer = offline.handle();
-        mixer
-            .select_output(MixId::Monitor, DeviceSelection::Default)
-            .unwrap();
-        furnish(&mixer, true).unwrap();
+        let select = |device| mixer.select_output(MixId::Monitor, device).unwrap();
+        select(DeviceSelection::Default);
         let ours = |device: &DeviceInfo| device.name.starts_with("deck");
-        let source = || mixer.config().channels[0].source.clone();
-        let on = |id: &str| SourceConfig::Device {
-            device: DeviceSelection::Id(DeviceId::new(id)),
-        };
+        let output = || mixer.config().monitor.device.clone();
+        let on = |id: &str| DeviceSelection::Id(DeviceId::new(id));
         let list = |deck: bool| {
             DeviceList(vec![
-                device("webcam", Direction::Input, false),
-                device("headset", Direction::Input, !deck),
-                device("deck mic", Direction::Input, deck),
+                device("screen", Direction::Output, false),
                 device("speakers", Direction::Output, !deck),
                 device("deck system", Direction::Output, deck),
             ])
         };
         let mut guard = FeedbackGuard::default();
-        let mut last = [None, None];
-        guard.follow(&mixer, &list(false), ours, &mut last).unwrap();
-        assert_eq!(source(), SourceConfig::default_input());
+        guard.follow(&mixer, &list(false), ours).unwrap();
+        assert_eq!(output(), DeviceSelection::Default);
 
-        guard.follow(&mixer, &list(true), ours, &mut last).unwrap();
-        assert_eq!(source(), on("headset"), "the default from before");
-        let speakers = DeviceSelection::Id(DeviceId::new("speakers"));
-        assert_eq!(mixer.config().monitor.device, speakers);
+        guard.follow(&mixer, &list(true), ours).unwrap();
+        assert_eq!(output(), on("speakers"), "the default from before");
         let mut stored = mixer.config();
         guard.restore(&mut stored);
-        assert_eq!(stored.channels[0].source, SourceConfig::default_input());
         assert_eq!(stored.monitor.device, DeviceSelection::Default);
-
-        guard.follow(&mixer, &list(false), ours, &mut last).unwrap();
-        assert_eq!(source(), SourceConfig::default_input());
+        guard.follow(&mixer, &list(false), ours).unwrap();
+        assert_eq!(output(), DeviceSelection::Default);
 
         // A device that the user picks is left alone.
-        guard.follow(&mixer, &list(true), ours, &mut last).unwrap();
-        let id = mixer.config().channels[0].id;
-        mixer.set_source(id, on("webcam")).unwrap();
-        guard.follow(&mixer, &list(false), ours, &mut last).unwrap();
-        assert_eq!(source(), on("webcam"));
+        guard.follow(&mixer, &list(true), ours).unwrap();
+        select(on("screen"));
+        guard.follow(&mixer, &list(false), ours).unwrap();
+        assert_eq!(output(), on("screen"));
     }
 }

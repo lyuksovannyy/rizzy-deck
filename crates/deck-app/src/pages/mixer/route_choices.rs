@@ -138,6 +138,9 @@ struct Catalog<'a> {
     config: &'a RoutingConfig,
     graph: &'a Graph,
     installed: &'a [App],
+    /// The microphone that the deck's stands for while that is the default input of the system. The
+    /// default microphone of a route is this one.
+    inherited: Option<&'a str>,
 }
 
 /// What a device or a sound is drawn with.
@@ -194,7 +197,9 @@ impl Catalog<'_> {
     /// The devices that are not the deck's own, after the default one.
     fn devices(&self, direction: Direction) -> Vec<(RouteDevice, String)> {
         let default = self.graph.default_device(direction);
-        let detail = default.map_or_else(|| "None now".to_owned(), |d| d.label().to_owned());
+        let inherited = (self.inherited).filter(|_| direction == Direction::Recording);
+        let detail = inherited.or_else(|| default.map(Node::label));
+        let detail = detail.unwrap_or("None now").to_owned();
         let foreign = self.graph.devices(direction);
         let foreign = foreign.filter(|device| device.owner.is_none());
         std::iter::once((RouteDevice::default(), detail))
@@ -416,10 +421,12 @@ pub fn look(services: &Services, draft: &Draft) -> Offers {
     };
     let capabilities = (services.routing).with_router(|router| router.backend().capabilities());
     let installed = installed(services);
+    let inherited = services.routing.system_microphone().inherited;
     let catalog = Catalog {
         config: &config,
         graph: &graph,
         installed: &installed,
+        inherited: inherited.as_ref().map(|real| real.label.as_str()),
     };
     let single_streams = capabilities.is_ok_and(|able| able.port_links);
     let mut offers = Offers {

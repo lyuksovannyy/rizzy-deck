@@ -12,6 +12,8 @@
 //! - [`Router`] keeps the graph the way a [`RoutingConfig`] (settings section "routing") wants it:
 //!   it creates the devices of the deck, applies [`RoutingRule`]s to streams as they appear, sets
 //!   the default devices, and puts everything back when dropped.
+//! - The router also makes the deck's microphone the default input of the system, and says which
+//!   real microphone the mixer has to record instead ([`Router::system_microphone`]).
 //! - [`MicControl`] and [`MicRules`] are the microphone actions of macros, with pushie's rules.
 //! - An [`AudioRoute`] sends the sound of one thing to another: of an application, a device or the
 //!   deck itself into the input of an application, a virtual microphone or an output. The [`Router`]
@@ -109,7 +111,10 @@ pub use route::{
     AppRef, AudioRoute, CarryInput, CarryJob, DeckSound, MAX_ROUTE_VOLUME, MixerEnd, MixerPath,
     ParseSoundError, RouteDestination, RouteDevice, RouteSource, RouteState, RouteStatus,
 };
-pub use router::{Router, RouterEvent, RouterOptions};
+pub use router::{
+    DirectRecorder, MicrophoneState, RealMicrophone, Router, RouterEvent, RouterOptions,
+    SystemMicrophone,
+};
 pub use rules::{
     DeviceRef, MatchField, ParseDeviceError, PlannedRoute, RouteMode, RoutingRule, is_routable,
     matches_pattern, plan_routes,

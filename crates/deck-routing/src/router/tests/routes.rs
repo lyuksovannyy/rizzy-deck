@@ -51,9 +51,11 @@ fn to_microphone(name: &str) -> RouteDestination {
     RouteDestination::Microphone { name: name.into() }
 }
 
+/// The microphone of the system stays as it is. Both together are in the tests of that.
 fn with(routes: Vec<AudioRoute>) -> RoutingConfig {
     RoutingConfig {
         routes,
+        system_microphone: false,
         ..RoutingConfig::default()
     }
 }

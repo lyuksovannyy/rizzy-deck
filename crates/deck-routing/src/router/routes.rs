@@ -104,6 +104,7 @@ impl Inner {
                 work.overridden
                     .contains_key(&self.key_of(stream, by_process))
             },
+            inherited: self.inherited_node(graph, config, state),
             node_of: &|device| Some(own_node(graph, state.devices.get(device)?)?.id),
             problem_of: &|device| {
                 // Without the silence there is no bus either.

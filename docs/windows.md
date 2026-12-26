@@ -54,6 +54,14 @@ destination, which adds some tens of milliseconds, and only while the deck runs.
 - The microphone that a program keeps besides goes into the same cable, once, and the volume and the mute of a
   route are not for it. To try: mute a route into a call, and talk.
 
+## The system microphone
+
+Windows lets no program create an audio device, so the microphone of the deck is the output side of a cable.
+With one set as the virtual microphone, the deck makes it the default input, for ordinary programs and for
+calls (Windows has a default for each), and gives both back when the mixer stops. The interface for that,
+`IPolicyConfig`, is not documented by Microsoft; where it does not answer, the Mixer says so, and you
+choose the cable under Settings > System > Sound > Input.
+
 ## The installer
 
 `packaging\windows\build.ps1` builds the program, its camera component and an installer, and says at its
@@ -81,12 +89,16 @@ One pass on Windows 10 and one on Windows 11, as unit tests cannot tell:
    and the soundboard, and neither themselves nor a video that plays. The recording has all of it.
    A program moved to a channel with a second cable is heard once in the headphones, and once in the
    recording after the Desktop channel was muted.
-6. Routes, in the mixer: a program to a second output, heard on both; the same with "Keep it audible" off, for
+6. The system microphone: with the mixer on, Sound > Input shows the cable, for calls too, and Discord set to
+   "Default" hears the soundboard. Another microphone picked there is recorded by the mixer within a second, and
+   the cable is the default again. After quitting, and after ending the program in the Task Manager and starting
+   it again with the switch off, the real microphone is back.
+7. Routes, in the mixer: a program to a second output, heard on both; the same with "Keep it audible" off, for
    which the program is moved to a spare cable. A program to the microphone of another one with VB-CABLE: the
    other program is moved to the cable's input, hears the first, and has its own microphone again when the route
    is off or the deck quits. Each route's meter, and what it says without a cable. The delay between the
    original and the copy, which should be some tens of milliseconds.
-7. The camera in the Camera app, a browser and Discord; in the picker of a 32-bit program, too.
-8. Capturing displays, windows and a camera, with two displays of the same model.
-9. The palette: icons of programs, starting a program, a file and a web page, and all of them in front.
-10. A macro that runs a script (`.cmd`), a document and a shortcut, without a console window.
+8. The camera in the Camera app, a browser and Discord; in the picker of a 32-bit program, too.
+9. Capturing displays, windows and a camera, with two displays of the same model.
+10. The palette: icons of programs, starting a program, a file and a web page, and all of them in front.
+11. A macro that runs a script (`.cmd`), a document and a shortcut, without a console window.

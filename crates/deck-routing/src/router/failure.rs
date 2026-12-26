@@ -47,6 +47,11 @@ impl Failure {
         }
     }
 
+    /// Tries again later, whatever the reason was.
+    pub fn keep_trying(&mut self) {
+        self.retry = Some(Instant::now() + delay(self.tries));
+    }
+
     /// Tries again at once, whatever the reason was. The same failure is not reported again.
     pub fn retry_now(&mut self) {
         self.retry = Some(Instant::now());

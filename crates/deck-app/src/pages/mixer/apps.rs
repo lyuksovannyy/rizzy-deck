@@ -1487,6 +1487,7 @@ mod tests {
             target: None,
             link_group: None,
             owner: None,
+            priority: 0,
         }
     }
 

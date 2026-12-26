@@ -47,7 +47,7 @@ mod system;
 pub use ai::{Ai, AiNews, AiServiceError, Prompt};
 pub use audio::{
     Audio, AudioNews, AudioServiceError, AudioSettings, ChainTarget, DESKTOP, DiscordPlace,
-    Spectrum, TapStream, tap_id,
+    MixMicrophone, Spectrum, TapStream, tap_id,
 };
 pub use camera::{
     CameraBackend, CameraError, CameraOutput, CameraSettings, CameraSink, VirtualCamera,
