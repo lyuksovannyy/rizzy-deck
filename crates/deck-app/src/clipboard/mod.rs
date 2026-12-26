@@ -2,9 +2,9 @@
 //! and the page of the main window share.
 //!
 //! [`HistoryView`] is that view. `list` has what is shown and selected and `menu` the actions, both
-//! without a window. `spoiler` decides which texts may be read. The history itself is in `deck-clipboard`, behind
-//! [`services::Clipboard`](crate::services::Clipboard), and the window of the popup is with the
-//! others in [`shell`](crate::shell).
+//! without a window. `spoiler` decides which texts may be read. The history itself is in
+//! `deck-clipboard`, behind [`services::Clipboard`](crate::services::Clipboard), and the window of
+//! the popup is with the others in [`shell`](crate::shell).
 
 pub mod list;
 mod look;

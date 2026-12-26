@@ -14,7 +14,7 @@ it on those systems yet.** [Status](#status) has the details.
 - **Palette**: a window over any app that runs commands, starts applications, calculates (functions, number
   bases, units, dates), finds settings, searches the web and asks a language model.
 - **Emoji picker**: Super+. opens every emoji and several thousand Unicode symbols over any app, sorted by
-  category. The search knows the names, keywords and shortcodes of Unicode, GitHub, Slack and Discord, and
+  category; Tab goes to the next one. The search knows the names, keywords and shortcodes of Unicode, GitHub, Slack and Discord, and
   writes what it does not find in other letters: 🇭​🇪​🇱​🇱​🇴, 𝓱𝓮𝓵𝓵𝓸, 1️⃣2️⃣3️⃣.
 - **Global shortcuts** for every command, sound, voice and macro. On Linux they come from the
   desktop's shortcut portal on Wayland, which takes keys only, and from the X11 server, which also takes mouse
@@ -132,7 +132,7 @@ rest keeps working.
 | Recording | `ffmpeg` 5.1 or later in the `PATH` |
 | Virtual camera | the kernel module `v4l2loopback`, loaded with `exclusive_caps=1`. Without it, a PipeWire camera is used, which fewer programs see |
 | Emojis in color | a font with them, such as Noto Color Emoji (`noto-fonts-emoji`). What no font has is left out |
-| Simulated keys and mouse, pasting an emoji | write access to `/dev/uinput` |
+| Simulated keys and mouse, pasting an emoji or an entry of the clipboard history | write access to `/dev/uinput` |
 | Global shortcuts on Wayland | an XDG desktop portal with global shortcuts, such as that of KDE Plasma |
 | Keeping the mouse from games in radial menus | the group `input` |
 
@@ -174,7 +174,7 @@ too.
 
 macOS asks for these permissions: Screen Recording to capture displays and windows, System Audio Recording for
 the sound of applications, Camera, Microphone, Accessibility for macros, radial menus and pasting, and Input
-Monitoring for mouse buttons as shortcuts.
+Monitoring for shortcuts with mouse buttons, media keys or a lone modifier and for recording macros.
 
 ## Build
 
