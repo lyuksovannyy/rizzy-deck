@@ -182,7 +182,8 @@ fn sizes_of(take: &Take, tiles: &[usize]) -> Vec<(u32, u32)> {
 /// else with `usual`, that of the settings. [`Placed::input`] is a place in `tiles`.
 ///
 /// A custom layout is the one of the take, or else `usual_custom`, in which [`Placed::input`] is a
-/// [rank](ranks). Without either it is a spiral, which the user then changes.
+/// [rank](ranks). Without either it is a spiral, which the user then changes. A single video fills the stage
+/// unless the take itself has a custom layout: its place among others means nothing here.
 ///
 /// A video of unknown size counts as 16:9.
 pub fn arrange(
@@ -212,7 +213,7 @@ pub fn arrange(
                 places: places.collect(),
             });
         }
-        let usual = usual_custom?;
+        let usual = usual_custom.filter(|_| tiles.len() > 1)?;
         let ranks = ranks(&sizes);
         let places = usual.places.iter().filter_map(|place| {
             Some(Placed {
@@ -280,8 +281,16 @@ mod tests {
         };
         // The biggest is the second, then the third. The first has no place yet.
         let all = of(&view, &[0, 1, 2]);
-        assert_eq!(all[0].0, 0);
-        assert_eq!(all[1..], [(1, left), (2, right)]);
+        assert_eq!(all[..2], [(1, left), (2, right)]);
+        assert_eq!(all[2].0, 0);
+        // One alone fills the stage.
+        let whole = StageRect::new(0.0, 0.0, STAGE.width, STAGE.height);
+        let (tile, rect) = of(&view, &[2])[0];
+        let wanted = whole.fitted((1920, 1080));
+        assert!(
+            tile == 2 && (rect.width - wanted.width).abs() < 0.01,
+            "{rect:?}"
+        );
 
         // The user moves the third, while the second is hidden, and looks at all again.
         let before = CustomLayout {
@@ -301,6 +310,8 @@ mod tests {
             STAGE,
             Some(&before),
         ));
+        let own = view.custom.as_ref().map(|own| own.places.len());
+        assert_eq!((of(&view, &[2]), own), (vec![(2, right)], Some(3)));
         let all = of(&view, &[0, 1, 2]);
         assert_eq!(all[0], (1, left));
         assert!(all.contains(&(2, right)));

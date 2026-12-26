@@ -193,8 +193,8 @@ pub enum Layout<'a> {
     Grid,
     /// [`LayoutMode::SideBySide`].
     SideBySide,
-    /// [`LayoutMode::Custom`]. A video that it does not place goes to the place it has in
-    /// [`Self::Spiral`], below the others.
+    /// [`LayoutMode::Custom`]. A video that it does not place goes where there is room, or else to the
+    /// place it has in [`Self::Spiral`], above the others.
     Custom(&'a Arrangement),
 }
 
@@ -255,10 +255,58 @@ fn custom(arrangement: &Arrangement, sizes: &[(u32, u32)], stage: StageSize) -> 
     placed.retain(|place| {
         (is_placed.get_mut(place.input)).is_some_and(|done| !std::mem::replace(done, true))
     });
-    let mut others = layout(&Layout::Spiral, sizes, stage);
-    others.retain(|place| !is_placed[place.input]);
-    others.extend(placed);
-    others
+    let spiral = spiral(sizes, stage);
+    if placed.is_empty() {
+        return spiral;
+    }
+    // Above the others, as they are opaque: a video that was just turned on must not stay hidden.
+    for mut place in spiral {
+        if is_placed[place.input] {
+            continue;
+        }
+        let room = free_room(&placed, stage, sizes[place.input]);
+        let area = |rect: StageRect| rect.width * rect.height;
+        if let Some(room) = room.filter(|room| area(*room) * 4.0 >= area(place.rect)) {
+            place.rect = room;
+        }
+        placed.push(place);
+    }
+    placed
+}
+
+/// The largest rectangle of the shape of `size` that touches none of these.
+fn free_room(taken: &[Placed], stage: StageSize, size: (u32, u32)) -> Option<StageRect> {
+    let across = taken.iter().map(|place| (place.rect.x, place.rect.width));
+    let mut lefts: Vec<f32> = across.clone().map(|(x, width)| x + width + GAP).collect();
+    lefts.push(0.0);
+    let mut rights: Vec<f32> = across.map(|(x, _)| x - GAP).collect();
+    rights.push(stage.width);
+    let mut best: Option<StageRect> = None;
+    for left in &lefts {
+        for right in rights.iter().filter(|right| *right > left) {
+            // What is taken between these two, from the top to the bottom.
+            let between = taken.iter().map(|place| place.rect);
+            let between = between.filter(|rect| {
+                rect.x < right + GAP - 0.01 && rect.x + rect.width > left - GAP + 0.01
+            });
+            let mut taken: Vec<(f32, f32)> = between
+                .map(|rect| (rect.y - GAP, rect.y + rect.height + GAP))
+                .collect();
+            taken.push((stage.height, stage.height));
+            taken.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let mut top = 0.0_f32;
+            for (start, end) in taken {
+                if start > top {
+                    let room = StageRect::new(*left, top, right - left, start - top).fitted(size);
+                    if best.is_none_or(|best| room.width > best.width) {
+                        best = Some(room);
+                    }
+                }
+                top = top.max(end);
+            }
+        }
+    }
+    best
 }
 
 /// Equal cells; those of a last row that is not full are in its middle.
@@ -640,14 +688,50 @@ mod tests {
             &REAL,
             StageSize::new(1300.0, 700.0),
         );
-        assert_eq!(placed[0].input, 1);
+        assert_eq!(placed[2].input, 1);
         assert_eq!(
-            placed[1..],
+            placed[..2],
             [
                 place(2, 50.0, 0.0, 1200.0, 600.0),
                 place(0, 1050.0, 500.0, 200.0, 100.0)
             ]
         );
+    }
+
+    #[test]
+    fn a_video_without_a_place_is_seen() {
+        const HD: (u32, u32) = (1920, 1080);
+        let place = |input, x, y, width, height| Placed {
+            input,
+            rect: StageRect::new(x, y, width, height),
+        };
+        let with = |places: Vec<Placed>, sizes: &[(u32, u32)]| {
+            let saved = Arrangement {
+                stage: STAGE,
+                places,
+            };
+            layout(&Layout::Custom(&saved), sizes, STAGE)
+        };
+        // The other one has nearly all of the stage: it goes above that.
+        let placed = with(vec![place(0, 0.0, 12.0, 1200.0, 675.0)], &[HD; 2]);
+        assert_eq!((placed[0].input, placed[1].input), (0, 1));
+        assert!(placed[1].rect.width > 300.0, "{placed:?}");
+        // There is room beside a small one, which is not covered either.
+        let small = place(1, 500.0, 300.0, 160.0, 90.0);
+        let placed = with(vec![small], &[HD; 3]);
+        assert_eq!(placed[0], small);
+        for (n, a) in placed.iter().enumerate() {
+            for b in &placed[..n] {
+                let (a, b) = (a.rect, b.rect);
+                let is_apart = a.x + a.width <= b.x
+                    || b.x + b.width <= a.x
+                    || a.y + a.height <= b.y
+                    || b.y + b.height <= a.y;
+                assert!(is_apart, "{a:?} is on {b:?}");
+            }
+            assert!(a.rect.width >= 160.0, "{a:?}");
+            assert_eq!(a.rect, a.rect.kept_on(STAGE));
+        }
     }
 
     /// The table of the design, in which the stage is a picture in the pixels of the first video. There
