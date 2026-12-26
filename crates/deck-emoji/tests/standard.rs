@@ -203,6 +203,23 @@ fn symbols_are_single_characters_without_duplicates() {
 }
 
 #[test]
+fn categories_begin_with_the_common_characters() {
+    let catalog = Catalog::get();
+    for (id, beginning) in [
+        ("greek", "ΑΒΓΔΕΖΗΘΙΚΛΜΝΞΟΠΡΣΤΥΦΧΨΩαβγδεζηθικλμνξοπρςστυφχψω"),
+        ("small", "⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻⁼⁽⁾ⁿⁱ₀₁₂₃₄₅₆₇₈₉"),
+        ("arrows", "←→↑↓"),
+        ("currency", "$€£¥"),
+        ("letterlike", "™"),
+    ] {
+        let entries = catalog.category(id).unwrap().entries.clone();
+        let texts = catalog.entries()[entries].iter().map(|entry| entry.text());
+        let first: String = texts.take(beginning.chars().count()).collect();
+        assert_eq!(first, beginning, "{id}");
+    }
+}
+
+#[test]
 fn everything_has_a_name_and_emojis_have_shortcodes() {
     let entries = Catalog::get().entries();
     let emojis = entries.iter().filter(|entry| entry.kind == Kind::Emoji);

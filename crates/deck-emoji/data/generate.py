@@ -7,8 +7,8 @@ Downloads the pinned versions below into CACHE_DIR (default: a temporary folder)
 tests/data/emoji-test.txt, which the tests compare the result with. Python 3.9 or later, nothing
 else. To move to a newer standard, change the versions, run it, and run the tests of the crate.
 
-The formats are described in src/data.rs and src/style.rs, which read them. kaomoji.txt is written
-by hand; there is no standard for those.
+The formats are described in src/data.rs and src/style.rs, which read them. kaomoji.txt and
+aliases.txt are written by hand; there is no standard for those.
 """
 
 import html.entities
@@ -265,9 +265,37 @@ def ranges(*spans):
     return {c for start, end in spans for c in range(start, end + 1)}
 
 
+def span(start, end):
+    return "".join(map(chr, range(start, end + 1)))
+
+
+# What a category begins with, since the order of the code points begins with whatever was added to a
+# block first. The rest follows in that order.
+COMMON = {
+    "arrows": "\u2190\u2192\u2191\u2193\u2194\u2195\u2196\u2197\u2198\u2199\u21d0\u21d2\u21d1\u21d3\u21d4\u21d5"
+    "\u21a9\u21aa\u21ba\u21bb\u21e6\u21e8\u21e7\u21e9\u27f5\u27f6\u27f7\u27f8\u27f9\u27fa\u21a6\u21b5\u21e5\u279c\u27a4",
+    "math": "+\u2212\u00d7\u00f7=\u2260\u2248\u2261\u00b1<>\u2264\u2265\u221e\u221a\u2211\u220f\u222b\u2202\u2206"
+    "\u2208\u2209\u2205\u2229\u222a\u2282\u2283\u2200\u2203\u00ac\u2227\u2228\u2234\u2235",
+    "geometric": "\u25a0\u25a1\u25cf\u25cb\u25b2\u25b3\u25bc\u25bd\u25c6\u25c7\u25b6\u25c0\u25b7\u25c1\u25aa\u25ab"
+    "\u25c9\u25ce\u25d0\u25d1\u25e6",
+    "symbols": "\u2605\u2606\u2600\u2601\u2602\u2603\u260e\u2610\u2611\u2612\u2620\u2622\u2623\u262e\u262f\u262d"
+    "\u2639\u263a\u2640\u2642\u2691\u2696\u2699\u26a0\u2318\u2325\u232b\u2326\u23ce\u23cf\u23fb",
+    "dingbats": "\u2713\u2714\u2717\u2718\u2715\u2716\u271a\u2726\u2727\u272a\u2736\u2739\u2744\u2764\u2766\u2767\u2702\u2709\u270e",
+    "currency": "$\u20ac\u00a3\u00a5\u00a2\u20b9\u20bd\u20a9\u20bf\u20ba\u20b4\u20ab\u20aa\u20a6\u20b1\u0e3f\u00a4",
+    # Typography, then the spaces; the rest is mostly on the keyboard.
+    "punctuation": "\u2013\u2014\u2026\u2022\u00b7\u201c\u201d\u2018\u2019\u201e\u201a\u00ab\u00bb\u2039\u203a\u00bf\u00a1"
+    "\u203d\u00a7\u00b6\u2020\u2021\u00b0\u2032\u2033\u2030\u00a9\u00ae\u00a0\u202f\u2009\u200a\u2002\u2003\u200b\u200d\u2060\u00ad\u2011",
+    "letterlike": "\u2122\u2120\u2117\u2116\u2103\u2109\u00bd\u2153\u2154\u00bc\u00be\u2155\u215b\u215c\u215d\u215e\u00b5\u2126"
+    "\u2113\u2105\u212e\u2135",
+    "small": "\u2070\u00b9\u00b2\u00b3" + span(0x2074, 0x207E) + "\u207f\u2071" + span(0x2080, 0x208E),
+    "greek": span(0x391, 0x3A1) + span(0x3A3, 0x3A9) + span(0x3B1, 0x3C9)
+    + "\u0386\u0388\u0389\u038a\u038c\u038e\u038f\u03aa\u03ab\u03ac\u03ad\u03ae\u03af\u0390\u03b0\u03ca\u03cb\u03cc\u03cd\u03ce",
+}
+
+
 def categories(chars):
     """The symbols of each category. A character belongs to the first that wants it, in the order
-    of `claims`; the file has them in the order of `shown`."""
+    of `claims`; the file has them in the order of `shown`. In each, the ones of COMMON come first."""
     named = lambda word: {c for c, d in chars.items() if word in d[0].split()}
     script = lambda tag: {
         c for c, d in chars.items() if d[4].startswith(tag) and len(d[4].split()) == 2 and d[1][0] in "LNS"
@@ -306,7 +334,12 @@ def categories(chars):
              "letterlike", "small", "greek", "latin", "music", "games", "braille", "enclosed"]
     seen, found = set(), {}
     for name, wanted in claims.items():
-        found[name] = sorted(c for c in wanted & chars.keys() if c not in seen)
+        first = {ord(c): place for place, c in enumerate(COMMON.get(name, ""))}
+        assert len(first) == len(COMMON.get(name, "")), f"{name} has a character twice"
+        strange = first.keys() - ((wanted & chars.keys()) - seen)
+        assert not strange, f"not in {name}: {[hex(c) for c in strange]}"
+        own = (c for c in wanted & chars.keys() if c not in seen)
+        found[name] = sorted(own, key=lambda c: (first.get(c, len(first)), c))
         seen.update(found[name])
     return [(name, found[name]) for name in shown]
 

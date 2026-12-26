@@ -1,8 +1,8 @@
 ! Unicode 18.0.0, CLDR 49.1.0. Written by generate.py; do not edit.
 # arrows
 2190	leftwards arrow	larr slarr LeftArrow leftarrow ShortLeftArrow	left-pointing arrow;left;left-pointing
-2191	upwards arrow	uarr UpArrow uparrow ShortUpArrow	up-pointing arrow;up;up-pointing
 2192	rightwards arrow	rarr srarr RightArrow rightarrow ShortRightArrow	right-pointing arrow;z notation total function;right;right-pointing
+2191	upwards arrow	uarr UpArrow uparrow ShortUpArrow	up-pointing arrow;up;up-pointing
 2193	downwards arrow	darr DownArrow downarrow ShortDownArrow	down-pointing arrow;down;down-pointing
 2194	left right arrow	harr LeftRightArrow leftrightarrow	left-right arrow;z notation relation;left-right;shape;direction;horizontal;sideways;arrows;horizontal arrows
 2195	up down arrow	varr UpDownArrow updownarrow	up-down arrow;up-down;blue-square;direction;way;vertical;arrows;intercardinal;northwest
@@ -10,6 +10,31 @@
 2197	north east arrow	nearr nearrow UpperRightArrow	up-right arrow;direction;intercardinal;northeast;up-right;blue-square;point;diagonal;upper
 2198	south east arrow	searr searrow LowerRightArrow	down-right arrow;direction;down-right;intercardinal;southeast;blue-square;diagonal;lower;right arrow
 2199	south west arrow	swarr swarrow LowerLeftArrow	down-left arrow;direction;down-left;intercardinal;southwest;blue-square;diagonal;left arrow;lower
+21D0	leftwards double arrow	lArr Leftarrow DoubleLeftArrow
+21D2	rightwards double arrow	rArr Implies Rightarrow DoubleRightArrow
+21D1	upwards double arrow	uArr Uparrow DoubleUpArrow
+21D3	downwards double arrow	dArr Downarrow DoubleDownArrow
+21D4	left right double arrow	iff hArr Leftrightarrow DoubleLeftRightArrow	left-right double arrow
+21D5	up down double arrow	vArr Updownarrow DoubleUpDownArrow
+21A9	leftwards arrow with hook	larrhk hookleftarrow	right arrow curving left;return;curving;left;right;back;blue-square;undo;enter;curved;email;reply
+21AA	rightwards arrow with hook	rarrhk hookrightarrow	left arrow curving right;curving;left;right;blue-square;return;rotate;direction;email;forward;right curved
+21BA	anticlockwise open circle arrow	olarr circlearrowleft	anticlockwise open-circle arrow
+21BB	clockwise open circle arrow	orarr circlearrowright	clockwise open-circle arrow
+21E6	leftwards white arrow		leftwards hollow arrow;hollow
+21E8	rightwards white arrow		rightwards hollow arrow;group select (iso/iec 9995-7);hollow
+21E7	upwards white arrow		upwards hollow arrow;shift;level 2 select (iso/iec 9995-7);hollow
+21E9	downwards white arrow		downwards hollow arrow;hollow
+27F5	long leftwards arrow	xlarr LongLeftArrow longleftarrow
+27F6	long rightwards arrow	xrarr LongRightArrow longrightarrow
+27F7	long left right arrow	xharr LongLeftRightArrow longleftrightarrow
+27F8	long leftwards double arrow	xlArr Longleftarrow DoubleLongLeftArrow
+27F9	long rightwards double arrow	xrArr Longrightarrow DoubleLongRightArrow
+27FA	long left right double arrow	xhArr Longleftrightarrow DoubleLongLeftRightArrow
+21A6	rightwards arrow from bar	map mapsto RightTeeArrow	z notation maplet
+21B5	downwards arrow with corner leftwards	crarr	downwards arrow corner leftwards;downwards arrow with leftwards corner
+21E5	rightwards arrow to bar	rarrb RightArrowBar	rightwards arrow bar;rightward tab
+279C	heavy round-tipped rightwards arrow
+27A4	black rightwards arrowhead
 219A	leftwards arrow with stroke	nlarr nleftarrow	leftwards arrow stroke
 219B	rightwards arrow with stroke	nrarr nrightarrow	rightwards arrow stroke
 219C	leftwards wave arrow
@@ -22,11 +47,8 @@
 21A3	rightwards arrow with tail	rarrtl rightarrowtail	rightwards arrow tail;z notation total injection
 21A4	leftwards arrow from bar	mapstoleft LeftTeeArrow
 21A5	upwards arrow from bar	mapstoup UpTeeArrow
-21A6	rightwards arrow from bar	map mapsto RightTeeArrow	z notation maplet
 21A7	downwards arrow from bar	mapstodown DownTeeArrow	depth symbol
 21A8	up down arrow with base		up-down arrow with base
-21A9	leftwards arrow with hook	larrhk hookleftarrow	right arrow curving left;return;curving;left;right;back;blue-square;undo;enter;curved;email;reply
-21AA	rightwards arrow with hook	rarrhk hookrightarrow	left arrow curving right;curving;left;right;blue-square;return;rotate;direction;email;forward;right curved
 21AB	leftwards arrow with loop	larrlp looparrowleft	leftwards arrow loop
 21AC	rightwards arrow with loop	rarrlp looparrowright	rightwards arrow loop
 21AD	left right wave arrow	harrw leftrightsquigarrow	left-right wave arrow
@@ -37,13 +59,10 @@
 21B2	downwards arrow with tip leftwards	ldsh	downwards arrow tip leftwards;downwards arrow with leftwards tip
 21B3	downwards arrow with tip rightwards	rdsh	downwards arrow tip rightwards;downwards arrow with rightwards tip
 21B4	rightwards arrow with corner downwards		rightwards arrow corner downwards;line feed;rightwards arrow with downwards corner
-21B5	downwards arrow with corner leftwards	crarr	downwards arrow corner leftwards;downwards arrow with leftwards corner
 21B6	anticlockwise top semicircle arrow	cularr curvearrowleft	anticlockwise top-semicircle arrow
 21B7	clockwise top semicircle arrow	curarr curvearrowright	clockwise top-semicircle arrow
 21B8	north west arrow to long bar		north west arrow long bar;home;north-west arrow to long bar;north-west
 21B9	leftwards arrow to bar over rightwards arrow to bar		leftwards over rightwards arrow bars;tab with shift tab;bars
-21BA	anticlockwise open circle arrow	olarr circlearrowleft	anticlockwise open-circle arrow
-21BB	clockwise open circle arrow	orarr circlearrowright	clockwise open-circle arrow
 21BC	leftwards harpoon with barb upwards	lharu LeftVector leftharpoonup	leftwards harpoon barb upwards;leftwards harpoon with upwards barb
 21BD	leftwards harpoon with barb downwards	lhard DownLeftVector leftharpoondown	leftwards harpoon barb downwards;leftwards harpoon with downwards barb
 21BE	upwards harpoon with barb rightwards	uharr RightUpVector upharpoonright	upwards harpoon barb rightwards;upwards harpoon with rightwards barb
@@ -64,12 +83,6 @@
 21CD	leftwards double arrow with stroke	nlArr nLeftarrow	leftwards double arrow stroke
 21CE	left right double arrow with stroke	nhArr nLeftrightarrow	left right double arrow stroke;left-right double arrow with stroke
 21CF	rightwards double arrow with stroke	nrArr nRightarrow	rightwards double arrow stroke
-21D0	leftwards double arrow	lArr Leftarrow DoubleLeftArrow
-21D1	upwards double arrow	uArr Uparrow DoubleUpArrow
-21D2	rightwards double arrow	rArr Implies Rightarrow DoubleRightArrow
-21D3	downwards double arrow	dArr Downarrow DoubleDownArrow
-21D4	left right double arrow	iff hArr Leftrightarrow DoubleLeftRightArrow	left-right double arrow
-21D5	up down double arrow	vArr Updownarrow DoubleUpDownArrow
 21D6	north west double arrow	nwArr	north-west double arrow;north-west
 21D7	north east double arrow	neArr	north-east double arrow;north-east
 21D8	south east double arrow	seArr	south-east double arrow;south-east
@@ -85,11 +98,6 @@
 21E2	rightwards dashed arrow
 21E3	downwards dashed arrow
 21E4	leftwards arrow to bar	larrb LeftArrowBar	leftwards arrow bar;leftward tab
-21E5	rightwards arrow to bar	rarrb RightArrowBar	rightwards arrow bar;rightward tab
-21E6	leftwards white arrow		leftwards hollow arrow;hollow
-21E7	upwards white arrow		upwards hollow arrow;shift;level 2 select (iso/iec 9995-7);hollow
-21E8	rightwards white arrow		rightwards hollow arrow;group select (iso/iec 9995-7);hollow
-21E9	downwards white arrow		downwards hollow arrow;hollow
 21EA	upwards white arrow from bar		upwards hollow arrow from bar;caps lock;hollow
 21EB	upwards white arrow on pedestal		level 2 lock
 21EC	upwards white arrow on pedestal with horizontal bar		capitals (caps) lock
@@ -127,7 +135,6 @@
 2799	heavy rightwards arrow
 279A	heavy north east arrow
 279B	drafting point rightwards arrow
-279C	heavy round-tipped rightwards arrow
 279D	triangle-headed rightwards arrow
 279E	heavy triangle-headed rightwards arrow
 279F	dashed triangle-headed rightwards arrow
@@ -135,7 +142,6 @@
 27A1	black rightwards arrow		right arrow;cardinal;direction;east;right;blue-square;next;pointing
 27A2	three-d top-lighted rightwards arrowhead
 27A3	three-d bottom-lighted rightwards arrowhead
-27A4	black rightwards arrowhead
 27A5	heavy black curved downwards and rightwards arrow
 27A6	heavy black curved upwards and rightwards arrow
 27A7	squat black rightwards arrow
@@ -166,12 +172,6 @@
 27F2	anticlockwise gapped circle arrow
 27F3	clockwise gapped circle arrow
 27F4	right arrow with circled plus
-27F5	long leftwards arrow	xlarr LongLeftArrow longleftarrow
-27F6	long rightwards arrow	xrarr LongRightArrow longrightarrow
-27F7	long left right arrow	xharr LongLeftRightArrow longleftrightarrow
-27F8	long leftwards double arrow	xlArr Longleftarrow DoubleLongLeftArrow
-27F9	long rightwards double arrow	xrArr Longrightarrow DoubleLongRightArrow
-27FA	long left right double arrow	xhArr Longleftrightarrow DoubleLongLeftRightArrow
 27FB	long leftwards arrow from bar		maps from
 27FC	long rightwards arrow from bar	xmap longmapsto	maps to
 27FD	long leftwards double arrow from bar
@@ -612,37 +612,53 @@
 1F8D8	long left right arrow with dependent lobe
 # math
 2B	plus sign	plus	add
-3C	less-than sign	LT lt	less;open;tag;than;less than;open tag
-3D	equals sign	equals	equal
-3E	greater-than sign	GT gt	close;greater;tag;than;greater than;close tag
-7C	vertical line	vert verbar VerticalLine	vertical bar;pipe;bar;pike;sheffer;stick;stroke;vbar;sheffer stroke
-7E	tilde
-AC	not sign	not	negation;angled dash (in typography)
-B1	plus-minus sign	pm plusmn PlusMinus	biquintile (astrological aspect: 144°)
+2212	minus sign	minus	subtract
 D7	multiplication sign	times	z notation cartesian product;multiply;times
 F7	division sign	div divide	obelus;divide
+3D	equals sign	equals	equal
+2260	not equal to	ne NotEqual	not equal;inequality;inequation
+2248	almost equal to	ap asymp thkap approx TildeTilde thickapprox	almost equal;asymptotic to;approximate;approximation;about;around
+2261	identical to	equiv Congruent	exact;triple
+B1	plus-minus sign	pm plusmn PlusMinus	biquintile (astrological aspect: 144°)
+3C	less-than sign	LT lt	less;open;tag;than;less than;open tag
+3E	greater-than sign	GT gt	close;greater;tag;than;greater than;close tag
+2264	less-than or equal to	le leq	less-than or equal;equals;inequality;less than or equal to
+2265	greater-than or equal to	ge geq GreaterEqual	greater-than or equal;equals;inequality;greater than or equal to
+221E	infinity	infin	infinity sign
+221A	square root	Sqrt radic	radical sign;radical;radix;surd
+2211	n-ary summation	Sum sum	summation sign;mathematics;sigma
+220F	n-ary product	prod Product	product sign;logic
+222B	integral	int Integral	calculus
+2202	partial differential	part PartialD	partial derivative
+2206	increment		laplace operator;forward difference;symmetric difference (in set theory);triangle
+2208	element of	in isin isinv Element	contains;membership;set
+2209	not an element of	notin notinva NotElement	not an element;set
+2205	empty set	empty emptyv emptyset varnothing	null set;mathematics;operator;null;null sign;set operator
+2229	intersection	cap	cap;hat;set
+222A	union	cup	cup;collection;set
+2282	subset of	sub subset	included in set;set
+2283	superset of	sup supset Superset	includes in set;mathematics;operator;set;proper;proper superset;set operator
+2200	for all	ForAll forall	universal quantifier;any;given;universal
+2203	there exists	exist Exists	existential quantifier;existential;mathematics;quantifier
+AC	not sign	not	negation;angled dash (in typography)
+2227	logical and	and wedge	wedge;conjunction;ac;atque
+2228	logical or	or vee	vee;disjunction
+2234	therefore	there4 Therefore therefore	logic
+2235	because	becaus Because because	logic
+7C	vertical line	vert verbar VerticalLine	vertical bar;pipe;bar;pike;sheffer;stick;stroke;vbar;sheffer stroke
+7E	tilde
 3F6	greek reversed lunate epsilon symbol	bepsi backepsilon	reversed straight epsilon
 2044	fraction slash	frasl	solidus (in typography);stroke;virgule
 2052	commercial minus sign		abzüglich (german);med avdrag av (swedish);piska (swedish;"whip")
-2200	for all	ForAll forall	universal quantifier;any;given;universal
 2201	complement	comp complement
-2202	partial differential	part PartialD	partial derivative
-2203	there exists	exist Exists	existential quantifier;existential;mathematics;quantifier
 2204	there does not exist	nexist nexists NotExists
-2205	empty set	empty emptyv emptyset varnothing	null set;mathematics;operator;null;null sign;set operator
-2206	increment		laplace operator;forward difference;symmetric difference (in set theory);triangle
 2207	nabla	Del nabla	backward difference;gradient;del;triangle
-2208	element of	in isin isinv Element	contains;membership;set
-2209	not an element of	notin notinva NotElement	not an element;set
 220A	small element of
 220B	contains as member	ni niv SuchThat ReverseElement	such that;element
 220C	does not contain as member	notni notniva NotReverseElement
 220D	small contains as member
 220E	end of proof		end proof;q.e.d.;halmos;qed;tombstone
-220F	n-ary product	prod Product	product sign;logic
 2210	n-ary coproduct	coprod Coproduct	coproduct sign
-2211	n-ary summation	Sum sum	summation sign;mathematics;sigma
-2212	minus sign	minus	subtract
 2213	minus-or-plus sign	mp mnplus MinusPlus	plus-minus;minus-plus
 2214	dot plus	plusdo dotplus
 2215	division slash		stroke;virgule
@@ -650,11 +666,9 @@ F7	division sign	div divide	obelus;divide
 2217	asterisk operator	lowast	star
 2218	ring operator	compfn SmallCircle	composite function;apl jot;composition
 2219	bullet operator
-221A	square root	Sqrt radic	radical sign;radical;radix;surd
 221B	cube root
 221C	fourth root
 221D	proportional to	prop vprop propto varpropto Proportional	proportionality;is proportional
-221E	infinity	infin	infinity sign
 221F	right angle	angrt	with (in chess notation);mathematics
 2220	angle	ang angle	acute
 2221	measured angle	angmsd measuredangle
@@ -663,11 +677,6 @@ F7	division sign	div divide	obelus;divide
 2224	does not divide	nmid nsmid nshortmid NotVerticalBar
 2225	parallel to	par spar parallel shortparallel DoubleVerticalBar
 2226	not parallel to	npar nspar nparallel nshortparallel NotDoubleVerticalBar
-2227	logical and	and wedge	wedge;conjunction;ac;atque
-2228	logical or	or vee	vee;disjunction
-2229	intersection	cap	cap;hat;set
-222A	union	cup	cup;collection;set
-222B	integral	int Integral	calculus
 222C	double integral	Int	calculus
 222D	triple integral	tint iiint
 222E	contour integral	oint conint ContourIntegral	analysis;complex;complex analysis
@@ -676,8 +685,6 @@ F7	division sign	div divide	obelus;divide
 2231	clockwise integral	cwint
 2232	clockwise contour integral	cwconint ClockwiseContourIntegral
 2233	anticlockwise contour integral	awconint CounterClockwiseContourIntegral
-2234	therefore	there4 Therefore therefore	logic
-2235	because	becaus Because because	logic
 2236	ratio	ratio
 2237	proportion	Colon Proportion	proportionality
 2238	dot minus	minusd dotminus	saturating subtraction
@@ -696,7 +703,6 @@ F7	division sign	div divide	obelus;divide
 2245	approximately equal to	cong TildeFullEqual	approximately equal;congruence;equality;isomorphism;mathematics
 2246	approximately but not actually equal to	simne
 2247	neither approximately nor actually equal to	ncong NotTildeFullEqual
-2248	almost equal to	ap asymp thkap approx TildeTilde thickapprox	almost equal;asymptotic to;approximate;approximation;about;around
 2249	not almost equal to	nap napprox NotTildeTilde
 224A	almost equal or equal to	ape approxeq
 224B	triple tilde	apid
@@ -720,12 +726,8 @@ F7	division sign	div divide	obelus;divide
 225D	equal to by definition
 225E	measured by
 225F	questioned equal to	equest questeq
-2260	not equal to	ne NotEqual	not equal;inequality;inequation
-2261	identical to	equiv Congruent	exact;triple
 2262	not identical to	nequiv NotCongruent
 2263	strictly equivalent to		strictly equivalent;equality;mathematics
-2264	less-than or equal to	le leq	less-than or equal;equals;inequality;less than or equal to
-2265	greater-than or equal to	ge geq GreaterEqual	greater-than or equal;equals;inequality;greater than or equal to
 2266	less-than over equal to	lE leqq LessFullEqual	less-than over equal;inequality;mathematics
 2267	greater-than over equal to	gE geqq GreaterFullEqual	greater-than over equal;inequality;mathematics
 2268	less-than but not equal to	lnE lneqq
@@ -754,8 +756,6 @@ F7	division sign	div divide	obelus;divide
 227F	succeeds or equivalent to	scsim succsim SucceedsTilde
 2280	does not precede	npr nprec NotPrecedes
 2281	does not succeed	nsc nsucc NotSucceeds	mathematics;operator;set;ordered;ordered set;set operator
-2282	subset of	sub subset	included in set;set
-2283	superset of	sup supset Superset	includes in set;mathematics;operator;set;proper;proper superset;set operator
 2284	not a subset of	nsub
 2285	not a superset of	nsup
 2286	subset of or equal to	sube subseteq SubsetEqual	subset equal;mathematics
@@ -1715,6 +1715,25 @@ F7	division sign	div divide	obelus;divide
 # geometric
 25A0	black square		filled square;moding mark (in ideographic text);filled
 25A1	white square	squ Square square	hollow square;quadrature;alchemical symbol for salt;hollow
+25CF	black circle		filled circle;filled
+25CB	white circle	cir	hollow circle;hollow;ring
+25B2	black up-pointing triangle		filled up-pointing triangle;arrow;filled;up
+25B3	white up-pointing triangle	xutri bigtriangleup	hollow up-pointing triangle;trine;hollow
+25BC	black down-pointing triangle		filled down-pointing triangle;arrow;down;filled
+25BD	white down-pointing triangle	xdtri bigtriangledown	hollow down-pointing triangle;hamilton operator;hollow
+25C6	black diamond		filled diamond;filled
+25C7	white diamond		hollow diamond;hollow
+25B6	black right-pointing triangle		play button;arrow;button;right;blue-square;direction;forward;pointing;right triangle
+25C0	black left-pointing triangle		reverse button;arrow;button;left;blue-square;direction;backward;pointing
+25B7	white right-pointing triangle		hollow right-pointing triangle;z notation range restriction;hollow
+25C1	white left-pointing triangle		hollow left-pointing triangle;z notation domain restriction;hollow
+25AA	black small square	squf squarf blacksquare FilledVerySmallSquare	square bullet;geometric;shape;icon
+25AB	white small square	EmptyVerySmallSquare	geometric;shape;icon
+25C9	fisheye		hollow circle containing filled circle;tainome (japanese;a kind of bullet);cicles;circle;circled;concentric;containing;dot;filled;hollow;ward;black;circles;small;white;circled dot;concentric circles filled;white circle containing black small circle;white circle containing black circle
+25CE	bullseye		concentric circles;circle;circles;concentric;double;target
+25D0	circle with left half black		circle left half filled;filled;circle with left half filled
+25D1	circle with right half black		circle right half filled;filled;circle with right half filled
+25E6	white bullet		hollow bullet;hollow
 25A2	white square with rounded corners		hollow square with rounded corners;hollow
 25A3	white square containing black small square		hollow square containing filled square;filled;hollow
 25A4	square with horizontal fill
@@ -1723,46 +1742,28 @@ F7	division sign	div divide	obelus;divide
 25A7	square with upper left to lower right fill		square upper left lower right fill
 25A8	square with upper right to lower left fill		square upper right lower left fill
 25A9	square with diagonal crosshatch fill		square diagonal crosshatch fill
-25AA	black small square	squf squarf blacksquare FilledVerySmallSquare	square bullet;geometric;shape;icon
-25AB	white small square	EmptyVerySmallSquare	geometric;shape;icon
 25AC	black rectangle		filled rectangle;filled
 25AD	white rectangle	rect	hollow rectangle;hollow
 25AE	black vertical rectangle	marker	filled vertical rectangle;histogram marker;filled
 25AF	white vertical rectangle
 25B0	black parallelogram		filled parallelogram;filled
 25B1	white parallelogram	fltns
-25B2	black up-pointing triangle		filled up-pointing triangle;arrow;filled;up
-25B3	white up-pointing triangle	xutri bigtriangleup	hollow up-pointing triangle;trine;hollow
 25B4	black up-pointing small triangle	utrif blacktriangle	filled up-pointing small triangle;filled
 25B5	white up-pointing small triangle	utri triangle	hollow up-pointing small triangle;hollow
-25B6	black right-pointing triangle		play button;arrow;button;right;blue-square;direction;forward;pointing;right triangle
-25B7	white right-pointing triangle		hollow right-pointing triangle;z notation range restriction;hollow
 25B8	black right-pointing small triangle	rtrif blacktriangleright	filled right-pointing small triangle;filled;black right-pointing triangle
 25B9	white right-pointing small triangle	rtri triangleright	hollow right-pointing small triangle;hollow
 25BA	black right-pointing pointer		filled right-pointing pointer;filled
 25BB	white right-pointing pointer		hollow right-pointing pointer;forward arrow indicator;hollow
-25BC	black down-pointing triangle		filled down-pointing triangle;arrow;down;filled
-25BD	white down-pointing triangle	xdtri bigtriangledown	hollow down-pointing triangle;hamilton operator;hollow
 25BE	black down-pointing small triangle	dtrif blacktriangledown	filled down-pointing small triangle;filled
 25BF	white down-pointing small triangle	dtri triangledown	hollow down-pointing small triangle;hollow
-25C0	black left-pointing triangle		reverse button;arrow;button;left;blue-square;direction;backward;pointing
-25C1	white left-pointing triangle		hollow left-pointing triangle;z notation domain restriction;hollow
 25C2	black left-pointing small triangle	ltrif blacktriangleleft	filled left-pointing small triangle;filled
 25C3	white left-pointing small triangle	ltri triangleleft	hollow left-pointing small triangle;hollow
 25C4	black left-pointing pointer		filled left-pointing pointer;filled
 25C5	white left-pointing pointer		hollow left-pointing pointer;backward arrow indicator;hollow
-25C6	black diamond		filled diamond;filled
-25C7	white diamond		hollow diamond;hollow
 25C8	white diamond containing black small diamond		hollow diamond containing filled diamond;filled;hollow;white diamond containing black diamond
-25C9	fisheye		hollow circle containing filled circle;tainome (japanese;a kind of bullet);cicles;circle;circled;concentric;containing;dot;filled;hollow;ward;black;circles;small;white;circled dot;concentric circles filled;white circle containing black small circle;white circle containing black circle
 25CA	lozenge	loz lozenge	diamond;rhombus
-25CB	white circle	cir	hollow circle;hollow;ring
 25CC	dotted circle
 25CD	circle with vertical fill
-25CE	bullseye		concentric circles;circle;circles;concentric;double;target
-25CF	black circle		filled circle;filled
-25D0	circle with left half black		circle left half filled;filled;circle with left half filled
-25D1	circle with right half black		circle right half filled;filled;circle with right half filled
 25D2	circle with lower half black		circle lower half filled;filled;circle with lower half filled
 25D3	circle with upper half black		circle upper half filled;filled;circle with upper half filled
 25D4	circle with upper right quadrant black		circle upper right quadrant filled;filled;circle with upper-right quadrant filled
@@ -1783,7 +1784,6 @@ F7	division sign	div divide	obelus;divide
 25E3	black lower left triangle		filled lower left triangle;filled;filled lower-left triangle;lower-left;black lower-left triangle
 25E4	black upper left triangle		filled upper left triangle;filled;filled upper-left triangle;upper-left;black upper-left triangle
 25E5	black upper right triangle		filled upper right triangle;filled;filled upper-right triangle;upper-right;black upper-right triangle
-25E6	white bullet		hollow bullet;hollow
 25E7	square with left half black
 25E8	square with right half black
 25E9	square with upper left diagonal half black
@@ -1945,6 +1945,37 @@ F7	division sign	div divide	obelus;divide
 1F7FE	lower right flattened right triangle
 1F7FF	rhombus
 # symbols
+2605	black star	starf bigstar
+2606	white star	star
+2600	black sun with rays		clear weather;weather;bright;space;nature;brightness;summer;beach;spring;sunshine
+2601	cloud		cloudy weather;weather;sky;cloudy;overcast
+2602	umbrella		rainy weather;clothing;rain;weather;spring;open
+2603	snowman		snowy weather;winter;christmas;cold;man;snow;season;weather;xmas;frozen;snowflakes;snowing
+260E	black telephone	phone	technology;communication;dial;rotary;landline
+2610	ballot box
+2611	ballot box with check		check box with check;checked;done;off;tick;✓;ok;agree;confirm;black-square;vote;election;yes;checkbox;mark;tick box with tick
+2612	ballot box with x
+2620	skull and crossbones		poison;danger;pirate;bone;dead;death;face;monster;deadly;scary;evil;body;halloween
+2622	radioactive sign		nuclear;danger;international;radiation;symbol
+2623	biohazard sign		danger
+262E	peace symbol		healing;peaceful;hippie
+262F	yin yang		difficult;lives;religion;tao;taoist;total;yinyang;balance
+262D	hammer and sickle
+2639	white frowning face		frowning face;frown;upset;megafrown;unhappy
+263A	white smiling face		smiling face;have a nice day!;blush;pleased;happy;outlined;smile;massage;happiness;smiley
+2640	female sign	female	venus;alchemical symbol for copper;woman;women;lady;girl;symbol
+2642	male sign	male	mars;alchemical symbol for iron;man;boy;men;symbol
+2691	black flag
+2696	scales		balance scale;legal term;jurisprudence;libra;balance;justice;scale;tool;weight;zodiac;law;fairness
+2699	gear		technology;tools;cog;cogwheel;tool
+26A0	warning sign		wip;caution;exclamation;alert;error;problem;issue;symbol
+2318	place of interest sign		command key (1.0);operating system key (iso/iec 9995-7)
+2325	option key
+232B	erase to the left		delete to the left key
+2326	erase to the right		delete to the right key
+23CE	return symbol
+23CF	eject symbol		eject button;button;blue-square
+23FB	power symbol
 2300	diameter sign
 2302	house
 2305	projective	barwed barwedge
@@ -1966,7 +1997,6 @@ F7	division sign	div divide	obelus;divide
 2315	telephone recorder	telrec
 2316	position indicator	target	true position
 2317	viewdata square
-2318	place of interest sign		command key (1.0);operating system key (iso/iec 9995-7)
 2319	turned not sign		line marker
 231C	top left corner	ulcorn ulcorner
 231D	top right corner	urcorn urcorner
@@ -1976,13 +2006,10 @@ F7	division sign	div divide	obelus;divide
 2321	bottom half integral
 2322	frown	frown sfrown
 2323	smile	smile ssmile
-2325	option key
-2326	erase to the right		delete to the right key
 2327	x in a rectangle box		clear key
 2328	keyboard		computer;technology;type;input;text
 2329	left-pointing angle bracket
 232A	right-pointing angle bracket
-232B	erase to the left		delete to the left key
 232C	benzene ring
 232D	cylindricity	cylcty
 232E	all around-profile	profalar
@@ -2139,8 +2166,6 @@ F7	division sign	div divide	obelus;divide
 23CB	dentistry symbol light vertical and top left
 23CC	dentistry symbol light vertical and bottom left
 23CD	square foot
-23CE	return symbol
-23CF	eject symbol		eject button;button;blue-square
 23D0	vertical line extension
 23D1	metrical breve
 23D2	metrical long over short
@@ -2178,7 +2203,6 @@ F7	division sign	div divide	obelus;divide
 23F8	double vertical bar		pause button;pause;button;blue-square;symbol
 23F9	black square for stop		stop button;button;blue-square;symbol
 23FA	black circle for record		record button;button;blue-square;symbol
-23FB	power symbol
 23FC	power on-off symbol
 23FD	power on symbol
 23FE	power sleep symbol
@@ -2236,13 +2260,7 @@ F7	division sign	div divide	obelus;divide
 2448	ocr dash		on us;micr on us symbol
 2449	ocr customer account number		dash;micr dash symbol
 244A	ocr double backslash
-2600	black sun with rays		clear weather;weather;bright;space;nature;brightness;summer;beach;spring;sunshine
-2601	cloud		cloudy weather;weather;sky;cloudy;overcast
-2602	umbrella		rainy weather;clothing;rain;weather;spring;open
-2603	snowman		snowy weather;winter;christmas;cold;man;snow;season;weather;xmas;frozen;snowflakes;snowing
 2604	comet		space
-2605	black star	starf bigstar
-2606	white star	star
 2607	lightning
 2608	thunderstorm
 2609	sun		alchemical symbol for gold
@@ -2250,11 +2268,7 @@ F7	division sign	div divide	obelus;divide
 260B	descending node		alchemical symbol for purify
 260C	conjunction		alchemical symbol for day
 260D	opposition
-260E	black telephone	phone	technology;communication;dial;rotary;landline
 260F	white telephone
-2610	ballot box
-2611	ballot box with check		check box with check;checked;done;off;tick;✓;ok;agree;confirm;black-square;vote;election;yes;checkbox;mark;tick box with tick
-2612	ballot box with x
 2613	saltire		st. andrew's cross
 2616	white shogi piece
 2617	black shogi piece
@@ -2266,10 +2280,7 @@ F7	division sign	div divide	obelus;divide
 261D	white up pointing index		index pointing up;finger;hand;point;this;fingers;direction;body;secret
 261E	white right pointing index		fist (typographic term)
 261F	white down pointing index
-2620	skull and crossbones		poison;danger;pirate;bone;dead;death;face;monster;deadly;scary;evil;body;halloween
 2621	caution sign
-2622	radioactive sign		nuclear;danger;international;radiation;symbol
-2623	biohazard sign		danger
 2624	caduceus
 2625	ankh
 2626	orthodox cross		christian;religion;suppedaneum
@@ -2279,9 +2290,6 @@ F7	division sign	div divide	obelus;divide
 262A	star and crescent		muslim;islam;ramadan;religion
 262B	farsi symbol		symbol of iran (1.0)
 262C	adi shakti		khanda
-262D	hammer and sickle
-262E	peace symbol		healing;peaceful;hippie
-262F	yin yang		difficult;lives;religion;tao;taoist;total;yinyang;balance
 2630	trigram for heaven		qian2
 2631	trigram for lake		dui4
 2632	trigram for fire		li2
@@ -2291,16 +2299,12 @@ F7	division sign	div divide	obelus;divide
 2636	trigram for mountain		gen4
 2637	trigram for earth		kun1
 2638	wheel of dharma		buddhist;religion;hinduism;buddhism;sikhism;jainism;helm
-2639	white frowning face		frowning face;frown;upset;megafrown;unhappy
-263A	white smiling face		smiling face;have a nice day!;blush;pleased;happy;outlined;smile;massage;happiness;smiley
 263B	black smiling face
 263C	white sun with rays		compass
 263D	first quarter moon		alchemical symbol for silver
 263E	last quarter moon		alchemical symbol for silver
 263F	mercury		alchemical symbol for quicksilver;intersexuality
-2640	female sign	female	venus;alchemical symbol for copper;woman;women;lady;girl;symbol
 2641	earth		alchemical symbol for antimony
-2642	male sign	male	mars;alchemical symbol for iron;man;boy;men;symbol
 2643	jupiter		alchemical symbol for tin
 2644	saturn		alchemical symbol for lead
 2645	uranus		alchemical symbol for platinum
@@ -2333,21 +2337,17 @@ F7	division sign	div divide	obelus;divide
 268E	digram for lesser yang
 268F	digram for greater yin
 2690	white flag
-2691	black flag
 2692	hammer and pick		mining;working day (in timetables);tool;tools;build;create
 2694	crossed swords		military term;battleground (on maps);killed in action;weapon
 2695	staff of aesculapius		medical symbol;medical term;medicine;symbol;health;hospital;asclepius;asklepios;care;doctor;rod;snake
-2696	scales		balance scale;legal term;jurisprudence;libra;balance;justice;scale;tool;weight;zodiac;law;fairness
 2697	alembic		chemical term;chemistry;tool;distilling;science;experiment
 2698	flower		botanical term
-2699	gear		technology;tools;cog;cogwheel;tool
 269A	staff of hermes
 269B	atom symbol		nuclear installation (on maps);atheist;science;physics;chemistry
 269C	fleur-de-lis		knights;decorative;scout;new;orleans;saints;scouts
 269D	outlined white star
 269E	three lines converging right		someone speaking
 269F	three lines converging left		background speaking
-26A0	warning sign		wip;caution;exclamation;alert;error;problem;issue;symbol
 26A2	doubled female sign		female homosexuality
 26A3	doubled male sign		male homosexuality
 26A4	interlocked female and male sign		heterosexuality
@@ -2956,30 +2956,39 @@ F7	division sign	div divide	obelus;divide
 1F93B	modern pentathlon
 1F946	rifle		marksmanship;shooting;hunting
 # dingbats
+2713	check mark	check checkmark
+2714	heavy check mark		check mark;checked;checkmark;done;tick;✓;ok;nike;answer;yes;heavy tick mark
+2717	ballot x	cross
+2718	heavy ballot x
+2715	multiplication x
+2716	heavy multiplication x		multiply;cancel;×;math;calculation;symbol;heavy multiplication sign
+271A	heavy greek cross
+2726	black four pointed star
+2727	white four pointed star
+272A	circled white star
+2736	six pointed black star	sext
+2739	twelve pointed black star
+2744	snowflake		winter;cold;weather;snow;season;christmas;xmas;snowing
+2764	heavy black heart		red heart;love;emotion;red;like;valentines
+2766	floral heart		aldus leaf
+2767	rotated floral heart bullet		hedera;ivy leaf
+2702	black scissors		cut;cutting;paper;tool;stationery
+2709	envelope		sealed envelope;letter;e-mail;postal;inbox;communication;✉ letter
+270E	lower right pencil
 2700	black safety scissors
 2701	upper blade scissors
-2702	black scissors		cut;cutting;paper;tool;stationery
 2703	lower blade scissors
 2704	white scissors
 2706	telephone location sign
 2707	tape drive
 2708	airplane		flight;aeroplane;fly;flying;jet;plane;travel;vehicle;transportation
-2709	envelope		sealed envelope;letter;e-mail;postal;inbox;communication;✉ letter
 270C	victory hand		scissors in rock;paper;scissors game;peace;fingers;ohyeah;two;air;body;quotes
 270D	writing hand		write;lower left ballpoint pen;stationery;compose;body
-270E	lower right pencil
 270F	pencil		stationery;write;paper;writing;school;study;lead;typos
 2710	upper right pencil
 2711	white nib
 2712	black nib		pen;stationery;writing;write;fountain;✒ fountain
-2713	check mark	check checkmark
-2714	heavy check mark		check mark;checked;checkmark;done;tick;✓;ok;nike;answer;yes;heavy tick mark
-2715	multiplication x
-2716	heavy multiplication x		multiply;cancel;×;math;calculation;symbol;heavy multiplication sign
-2717	ballot x	cross
-2718	heavy ballot x
 2719	outlined greek cross
-271A	heavy greek cross
 271B	open centre cross
 271C	heavy open centre cross
 271D	latin cross		christian;christ;religion;christianity;christian cross
@@ -2991,10 +3000,7 @@ F7	division sign	div divide	obelus;divide
 2723	four balloon-spoked asterisk
 2724	heavy four balloon-spoked asterisk
 2725	four club-spoked asterisk
-2726	black four pointed star
-2727	white four pointed star
 2729	stress outlined white star
-272A	circled white star
 272B	open centre black star
 272C	black centre white star
 272D	outlined black star
@@ -3006,10 +3012,8 @@ F7	division sign	div divide	obelus;divide
 2733	eight spoked asterisk		eight-spoked asterisk;*;eight-spoked;star;sparkle;green-square
 2734	eight pointed black star		eight-pointed star;*;eight-pointed;orange-square;shape;polygon;orange
 2735	eight pointed pinwheel star
-2736	six pointed black star	sext
 2737	eight pointed rectilinear black star
 2738	heavy eight pointed rectilinear black star
-2739	twelve pointed black star
 273A	sixteen pointed asterisk		starburst
 273B	teardrop-spoked asterisk
 273C	open centre teardrop-spoked asterisk
@@ -3020,7 +3024,6 @@ F7	division sign	div divide	obelus;divide
 2741	eight petalled outlined black florette
 2742	circled open centre eight pointed star
 2743	heavy teardrop-spoked pinwheel asterisk
-2744	snowflake		winter;cold;weather;snow;season;christmas;xmas;snowing
 2745	tight trifoliate snowflake
 2746	heavy chevron snowflake
 2747	sparkle		*;stars;green-square;awesome;good;fireworks
@@ -3046,10 +3049,7 @@ F7	division sign	div divide	obelus;divide
 2761	curved stem paragraph sign ornament
 2762	heavy exclamation mark ornament
 2763	heavy heart exclamation mark ornament		heart exclamation;bang;punctuation;decoration;love;above;an;as;dot;red
-2764	heavy black heart		red heart;love;emotion;red;like;valentines
 2765	rotated heavy black heart bullet
-2766	floral heart		aldus leaf
-2767	rotated floral heart bullet		hedera;ivy leaf
 2768	medium left parenthesis ornament
 2769	medium right parenthesis ornament
 276A	medium flattened left parenthesis ornament
@@ -3114,10 +3114,22 @@ F7	division sign	div divide	obelus;divide
 1F67F	reverse checker board
 # currency
 24	dollar sign	dollar	milréis;escudo;money;peso;usd;aud;cad;cash;dollars
-A2	cent sign	cent	cents
+20AC	euro sign	euro	currency;eur
 A3	pound sign	pound	pound sterling;irish punt;lira;etc.;currency;egp;gbp;quid;sterling
-A4	currency sign	curren	Unknown Currency;unknown currency
 A5	yen sign	yen	yuan sign (renminbi);cny;currency;jpy;yuan
+A2	cent sign	cent	cents
+20B9	indian rupee sign		indian rupee;currency;inr
+20BD	ruble sign		currency;rouble
+20A9	won sign		kpw;krw
+20BF	bitcoin sign		btc
+20BA	turkish lira sign		Turkish Lira
+20B4	hryvnia sign		Ukrainian Hryvnia
+20AB	dong sign		Vietnamese Dong
+20AA	new sheqel sign		Israeli New Shekel;shekel;israeli shekel
+20A6	naira sign		Nigerian Naira
+20B1	peso sign		filipino peso sign;pesos
+E3F	thai currency symbol baht		Thai Baht
+A4	currency sign	curren	Unknown Currency;unknown currency
 58F	armenian dram sign		Armenian Dram
 60B	afghani sign		Afghan Afghani
 7FE	nko dorome sign
@@ -3127,7 +3139,6 @@ A5	yen sign	yen	yuan sign (renminbi);cny;currency;jpy;yuan
 9FB	bengali ganda mark
 AF1	gujarati rupee sign
 BF9	tamil rupee sign		rupai
-E3F	thai currency symbol baht		Thai Baht
 17DB	khmer currency symbol riel		Cambodian Riel
 20A0	euro-currency sign
 20A1	colon sign		Costa Rican Colón
@@ -3135,32 +3146,21 @@ E3F	thai currency symbol baht		Thai Baht
 20A3	french franc sign		french franc;currency;france
 20A4	lira sign		currency;italy
 20A5	mill sign		mil
-20A6	naira sign		Nigerian Naira
 20A7	peseta sign		Spanish Peseta
 20A8	rupee sign		currency
-20A9	won sign		kpw;krw
-20AA	new sheqel sign		Israeli New Shekel;shekel;israeli shekel
-20AB	dong sign		Vietnamese Dong
-20AC	euro sign	euro	currency;eur
 20AD	kip sign		Laotian Kip
 20AE	tugrik sign		Mongolian Tugrik
 20AF	drachma sign
 20B0	german penny sign		german penny;currency;pfennig
-20B1	peso sign		filipino peso sign;pesos
 20B2	guarani sign		Paraguayan Guarani
 20B3	austral sign		ara;currency;argentina
-20B4	hryvnia sign		Ukrainian Hryvnia
 20B5	cedi sign		Ghanaian Cedi
 20B6	livre tournois sign		livre tournois;currency;france
 20B7	spesmilo sign		currency
 20B8	tenge sign		Kazakhstani Tenge
-20B9	indian rupee sign		indian rupee;currency;inr
-20BA	turkish lira sign		Turkish Lira
 20BB	nordic mark sign
 20BC	manat sign		Azerbaijani Manat
-20BD	ruble sign		currency;rouble
 20BE	lari sign		Georgian Lari
-20BF	bitcoin sign		btc
 20C0	som sign
 20C1	saudi riyal sign
 20C2	rufiyaa sign
@@ -3181,6 +3181,45 @@ FFE6	fullwidth won sign
 1E2FF	wancho ngun sign		rupee
 1ECB0	indic siyaq rupee mark
 # punctuation
+2013	en dash	ndash
+2014	em dash	mdash
+2026	horizontal ellipsis	mldr hellip	three dot leader;dots;omission
+2022	bullet	bull bullet	black small circle;dot
+B7	middle dot	middot CenterDot centerdot	midpoint (in typography);georgian comma;greek middle dot (ano teleia);interpunct;middot
+201C	left double quotation mark	ldquo OpenCurlyDoubleQuote	left quotation mark;double turned comma quotation mark;quote;smart;curly quotes;double quote;smart quotation
+201D	right double quotation mark	rdquo rdquor CloseCurlyDoubleQuote	right quotation mark;double comma quotation mark;quote;smart;curly quotes;double quote;smart quotation
+2018	left single quotation mark	lsquo OpenCurlyQuote	left apostrophe;single turned comma quotation mark;apostrophe;quote;smart;curly quote;single quote;smart quote
+2019	right single quotation mark	rsquo rsquor CloseCurlyQuote	right apostrophe;single comma quotation mark;apostrophe;quote;smart;curly quote;single quote;smart quote
+201E	double low-9 quotation mark	bdquo ldquor	low right quotation mark;low double comma quotation mark;low;quote;right;smart
+201A	single low-9 quotation mark	sbquo lsquor	low right apostrophe;low single comma quotation mark;apostrophe;low;quote;right
+AB	left-pointing double angle quotation mark	laquo	left guillemet;chevrons (in typography);brackets;carets;chevron;guillemet;left;quote
+BB	right-pointing double angle quotation mark	raquo	right guillemet;brackets;carets;chevron;guillemet;quote;right
+2039	single left-pointing angle quotation mark	lsaquo	left pointing single guillemet
+203A	single right-pointing angle quotation mark	rsaquo	right pointing single guillemet
+BF	inverted question mark	iquest	turned question mark
+A1	inverted exclamation mark	iexcl	bang;point
+203D	interrobang		interabang
+A7	section sign	sect	paragraph;part;silcrow
+B6	pilcrow sign	para	paragraph mark;paragraph sign;alinea;mark;paragraph;paraph
+2020	dagger	dagger	dagger sign;obelisk;long cross;oblong cross;obelus;dagger symbol
+2021	double dagger	Dagger ddagger	double dagger sign;diesis;double obelisk;obelisk;obelus;double dagger symbol
+B0	degree sign	deg	hour;proof
+2032	prime	prime	minutes;feet
+2033	double prime	Prime	seconds;inches
+2030	per mille sign	permil	per mille;permille;per thousand;mil;permil;per mil;per mill
+A9	copyright sign	COPY copy	c;ip;license;circle;law;legal
+AE	registered sign	REG reg circledR	registered trade mark sign (1.0);r;alphabet;circle;trademark
+A0	no-break space	nbsp NonBreakingSpace	nbsp	NBSP
+202F	narrow no-break space		no-break thin space;nnbsp	NNBSP
+2009	thin space	thinsp ThinSpace	narrow space	THIN
+200A	hair space	hairsp VeryThinSpace		HAIR
+2002	en space	ensp	nut	EN
+2003	em space	emsp	mutton	EM
+200B	zero width space	ZeroWidthSpace NegativeThinSpace NegativeThickSpace NegativeMediumSpace NegativeVeryThinSpace	zwsp	ZWSP
+200D	zero width joiner	zwj	zwj	ZWJ
+2060	word joiner	NoBreak	wj	WJ
+AD	soft hyphen	shy	discretionary hyphen;shy	SHY
+2011	non-breaking hyphen
 21	exclamation mark	excl	factorial;bang;point
 22	quotation mark	QUOT quot	double quote
 23	number sign	num	hash sign;pound sign (weight);hashtag;hash;crosshatch;octothorpe;lb;pound
@@ -3206,23 +3245,11 @@ FFE6	fullwidth won sign
 60	grave accent	grave DiacriticalGrave	backtick;backquote;tone
 7B	left curly bracket	lcub lbrace	open curly bracket;opening curly bracket (1.0);left brace;brace;gullwing;open;curly brace;curly bracket
 7D	right curly bracket	rcub rbrace	close curly bracket;closing curly bracket (1.0);right brace;brace;close;gullwing;curly brace;curly bracket
-A0	no-break space	nbsp NonBreakingSpace	nbsp	NBSP
-A1	inverted exclamation mark	iexcl	bang;point
 A6	broken bar	brvbar	broken vertical bar (1.0);parted rule (in typography)
-A7	section sign	sect	paragraph;part;silcrow
 A8	diaeresis	die Dot uml DoubleDot	tréma;umlaut
-A9	copyright sign	COPY copy	c;ip;license;circle;law;legal
-AB	left-pointing double angle quotation mark	laquo	left guillemet;chevrons (in typography);brackets;carets;chevron;guillemet;left;quote
-AD	soft hyphen	shy	discretionary hyphen;shy	SHY
-AE	registered sign	REG reg circledR	registered trade mark sign (1.0);r;alphabet;circle;trademark
 AF	macron	macr strns	overline;apl overbar
-B0	degree sign	deg	hour;proof
 B4	acute accent	acute DiacriticalAcute	tone
-B6	pilcrow sign	para	paragraph mark;paragraph sign;alinea;mark;paragraph;paraph
-B7	middle dot	middot CenterDot centerdot	midpoint (in typography);georgian comma;greek middle dot (ano teleia);interpunct;middot
 B8	cedilla	cedil Cedilla
-BB	right-pointing double angle quotation mark	raquo	right guillemet;brackets;carets;chevron;guillemet;quote;right
-BF	inverted question mark	iquest	turned question mark
 2C2	modifier letter left arrowhead
 2C3	modifier letter right arrowhead
 2C4	modifier letter up arrowhead
@@ -3255,64 +3282,38 @@ BF	inverted question mark	iquest	turned question mark
 2DF	modifier letter cross accent
 2000	en quad			EN QD
 2001	em quad		mutton quad	EM QD
-2002	en space	ensp	nut	EN
-2003	em space	emsp	mutton	EM
 2004	three-per-em space	emsp13	thick space	1/3 EM
 2005	four-per-em space	emsp14	mid space	1/4 EM
 2006	six-per-em space			1/6 EM
 2007	figure space	numsp		FIG
 2008	punctuation space	puncsp		PUNC
-2009	thin space	thinsp ThinSpace	narrow space	THIN
-200A	hair space	hairsp VeryThinSpace		HAIR
-200B	zero width space	ZeroWidthSpace NegativeThinSpace NegativeThickSpace NegativeMediumSpace NegativeVeryThinSpace	zwsp	ZWSP
 200C	zero width non-joiner	zwnj	zwnj	ZWNJ
-200D	zero width joiner	zwj	zwj	ZWJ
 200E	left-to-right mark	lrm	lrm	LRM
 200F	right-to-left mark	rlm	rlm	RLM
 2010	hyphen	dash hyphen	dash
-2011	non-breaking hyphen
 2012	figure dash
-2013	en dash	ndash
-2014	em dash	mdash
 2015	horizontal bar	horbar	quotation dash;dash;line
 2016	double vertical line	Vert Verbar
 2017	double low line
-2018	left single quotation mark	lsquo OpenCurlyQuote	left apostrophe;single turned comma quotation mark;apostrophe;quote;smart;curly quote;single quote;smart quote
-2019	right single quotation mark	rsquo rsquor CloseCurlyQuote	right apostrophe;single comma quotation mark;apostrophe;quote;smart;curly quote;single quote;smart quote
-201A	single low-9 quotation mark	sbquo lsquor	low right apostrophe;low single comma quotation mark;apostrophe;low;quote;right
 201B	single high-reversed-9 quotation mark		single reversed comma quotation mark
-201C	left double quotation mark	ldquo OpenCurlyDoubleQuote	left quotation mark;double turned comma quotation mark;quote;smart;curly quotes;double quote;smart quotation
-201D	right double quotation mark	rdquo rdquor CloseCurlyDoubleQuote	right quotation mark;double comma quotation mark;quote;smart;curly quotes;double quote;smart quotation
-201E	double low-9 quotation mark	bdquo ldquor	low right quotation mark;low double comma quotation mark;low;quote;right;smart
 201F	double high-reversed-9 quotation mark		double reversed comma quotation mark
-2020	dagger	dagger	dagger sign;obelisk;long cross;oblong cross;obelus;dagger symbol
-2021	double dagger	Dagger ddagger	double dagger sign;diesis;double obelisk;obelisk;obelus;double dagger symbol
-2022	bullet	bull bullet	black small circle;dot
 2023	triangular bullet
 2024	one dot leader
 2025	two dot leader	nldr
-2026	horizontal ellipsis	mldr hellip	three dot leader;dots;omission
 2027	hyphenation point		dash;hyphen
 202A	left-to-right embedding		lre	LRE
 202B	right-to-left embedding		rle	RLE
 202C	pop directional formatting		pdf	PDF
 202D	left-to-right override		lro	LRO
 202E	right-to-left override		rlo	RLO
-202F	narrow no-break space		no-break thin space;nnbsp	NNBSP
-2030	per mille sign	permil	per mille;permille;per thousand;mil;permil;per mil;per mill
 2031	per ten thousand sign	pertenk	permyriad
-2032	prime	prime	minutes;feet
-2033	double prime	Prime	seconds;inches
 2034	triple prime	tprime	lines (old measure;1/12 of an inch)
 2035	reversed prime	bprime backprime
 2036	reversed double prime
 2037	reversed triple prime
 2038	caret
-2039	single left-pointing angle quotation mark	lsaquo	left pointing single guillemet
-203A	single right-pointing angle quotation mark	rsaquo	right pointing single guillemet
 203B	reference mark		japanese kome;urdu paragraph separator
 203C	double exclamation mark		!;!!;punctuation;surprise;red
-203D	interrobang		interabang
 203E	overline	oline OverBar	spacing overscore;overstrike;vinculum
 203F	undertie		greek enotikon
 2040	character tie		z notation sequence concatenation
@@ -3345,7 +3346,6 @@ BF	inverted question mark	iquest	turned question mark
 205D	tricolon		epidaurean acrophonic symbol three
 205E	vertical four dots
 205F	medium mathematical space	MediumSpace	mmsp	MMSP
-2060	word joiner	NoBreak	wj	WJ
 2061	function application	af ApplyFunction		F()
 2062	invisible times	it InvisibleTimes		INV ×
 2063	invisible separator	ic InvisibleComma	invisible comma	INV ,
@@ -3478,20 +3478,35 @@ BF	inverted question mark	iquest	turned question mark
 301F	low double prime quotation mark
 3020	postal mark face
 # letterlike
-B5	micro sign	micro	measure;mu
-BC	vulgar fraction one quarter	frac14
+2122	trade mark sign	TRADE trade	trade mark;trademark;brand;law;legal
+2120	service mark
+2117	sound recording copyright	copysr	published;phonorecord sign
+2116	numero sign	numero
+2103	degree celsius		degrees centigrade
+2109	degree fahrenheit
 BD	vulgar fraction one half	half frac12
+2153	vulgar fraction one third	frac13
+2154	vulgar fraction two thirds	frac23
+BC	vulgar fraction one quarter	frac14
 BE	vulgar fraction three quarters	frac34
+2155	vulgar fraction one fifth	frac15
+215B	vulgar fraction one eighth	frac18
+215C	vulgar fraction three eighths	frac38
+215D	vulgar fraction five eighths	frac58
+215E	vulgar fraction seven eighths	frac78
+B5	micro sign	micro	measure;mu
+2126	ohm sign
+2113	script small l	ell	mathematical symbol 'ell';liter (traditional symbol)
+2105	care of	incare
+212E	estimated symbol
+2135	alef symbol	aleph alefsym
 2100	account of
 2101	addressed to the subject		aux soins (de)
 2102	double-struck capital c	Copf complexes	the set of complex numbers
-2103	degree celsius		degrees centigrade
 2104	centre line symbol		clone
-2105	care of	incare
 2106	cada una
 2107	euler constant
 2108	scruple
-2109	degree fahrenheit
 210A	script small g	gscr	real number symbol
 210B	script capital h	Hscr hamilt HilbertSpace	hamiltonian operator
 210C	black-letter capital h	Hfr Poincareplane	hilbert space
@@ -3501,11 +3516,8 @@ BE	vulgar fraction three quarters	frac34
 2110	script capital i	Iscr imagline
 2111	black-letter capital i	Im Ifr image imagpart	imaginary part
 2112	script capital l	Lscr lagran Laplacetrf	laplace transform
-2113	script small l	ell	mathematical symbol 'ell';liter (traditional symbol)
 2114	l b bar symbol		pounds
 2115	double-struck capital n	Nopf naturals	natural number
-2116	numero sign	numero
-2117	sound recording copyright	copysr	published;phonorecord sign
 2118	script capital p	wp weierp	weierstrass elliptic function
 2119	double-struck capital p	Popf primes
 211A	double-struck capital q	Qopf rationals	the set of rational numbers
@@ -3514,13 +3526,10 @@ BE	vulgar fraction three quarters	frac34
 211D	double-struck capital r	Ropf reals	the set of real numbers
 211E	prescription take	rx	recipe;cross ratio
 211F	response
-2120	service mark
 2121	telephone sign
-2122	trade mark sign	TRADE trade	trade mark;trademark;brand;law;legal
 2123	versicle
 2124	double-struck capital z	Zopf integers	the set of integers
 2125	ounce sign
-2126	ohm sign
 2127	inverted ohm sign	mho	mho
 2128	black-letter capital z	Zfr zeetrf
 2129	turned greek small letter iota	iiota
@@ -3528,14 +3537,12 @@ BE	vulgar fraction three quarters	frac34
 212B	angstrom sign
 212C	script capital b	Bscr bernou Bernoullis	bernoulli function
 212D	black-letter capital c	Cfr Cayleys
-212E	estimated symbol
 212F	script small e	escr	error;natural exponent
 2130	script capital e	Escr expectation	emf (electromotive force)
 2131	script capital f	Fscr Fouriertrf	fourier transform
 2132	turned capital f		claudian digamma inversum
 2133	script capital m	Mscr phmmat Mellintrf	m-matrix (physics);german mark currency symbol;before wwii
 2134	script small o	oscr order orderof	order;of inferior order to
-2135	alef symbol	aleph alefsym
 2136	bet symbol	beth
 2137	gimel symbol	gimel
 2138	dalet symbol	daleth
@@ -3565,18 +3572,11 @@ BE	vulgar fraction three quarters	frac34
 2150	vulgar fraction one seventh
 2151	vulgar fraction one ninth
 2152	vulgar fraction one tenth
-2153	vulgar fraction one third	frac13
-2154	vulgar fraction two thirds	frac23
-2155	vulgar fraction one fifth	frac15
 2156	vulgar fraction two fifths	frac25
 2157	vulgar fraction three fifths	frac35
 2158	vulgar fraction four fifths	frac45
 2159	vulgar fraction one sixth	frac16
 215A	vulgar fraction five sixths	frac56
-215B	vulgar fraction one eighth	frac18
-215C	vulgar fraction three eighths	frac38
-215D	vulgar fraction five eighths	frac58
-215E	vulgar fraction seven eighths	frac78
 215F	fraction numerator one
 2160	roman numeral one
 2161	roman numeral two
@@ -3623,10 +3623,39 @@ BE	vulgar fraction three quarters	frac34
 218A	turned digit two
 218B	turned digit three
 # small
-AA	feminine ordinal indicator	ordf
+2070	superscript zero
+B9	superscript one	sup1
 B2	superscript two	sup2	squared
 B3	superscript three	sup3	cubed
-B9	superscript one	sup1
+2074	superscript four
+2075	superscript five
+2076	superscript six
+2077	superscript seven
+2078	superscript eight
+2079	superscript nine
+207A	superscript plus sign
+207B	superscript minus
+207C	superscript equals sign
+207D	superscript left parenthesis
+207E	superscript right parenthesis
+207F	superscript latin small letter n
+2071	superscript latin small letter i
+2080	subscript zero
+2081	subscript one
+2082	subscript two
+2083	subscript three
+2084	subscript four
+2085	subscript five
+2086	subscript six
+2087	subscript seven
+2088	subscript eight
+2089	subscript nine
+208A	subscript plus sign
+208B	subscript minus
+208C	subscript equals sign
+208D	subscript left parenthesis
+208E	subscript right parenthesis
+AA	feminine ordinal indicator	ordf
 BA	masculine ordinal indicator	ordm
 2B0	modifier letter small h
 2B1	modifier letter small h with hook
@@ -3740,35 +3769,6 @@ BA	masculine ordinal indicator	ordm
 1DBD	modifier letter small z with curl
 1DBE	modifier letter small ezh
 1DBF	modifier letter small theta
-2070	superscript zero
-2071	superscript latin small letter i
-2074	superscript four
-2075	superscript five
-2076	superscript six
-2077	superscript seven
-2078	superscript eight
-2079	superscript nine
-207A	superscript plus sign
-207B	superscript minus
-207C	superscript equals sign
-207D	superscript left parenthesis
-207E	superscript right parenthesis
-207F	superscript latin small letter n
-2080	subscript zero
-2081	subscript one
-2082	subscript two
-2083	subscript three
-2084	subscript four
-2085	subscript five
-2086	subscript six
-2087	subscript seven
-2088	subscript eight
-2089	subscript nine
-208A	subscript plus sign
-208B	subscript minus
-208C	subscript equals sign
-208D	subscript left parenthesis
-208E	subscript right parenthesis
 208F	modifier letter high and low vertical line
 2090	latin subscript small letter a
 2091	latin subscript small letter e
@@ -3794,26 +3794,6 @@ A7F3	modifier letter capital f
 A7F4	modifier letter capital q
 107A5	modifier letter small q
 # greek
-370	greek capital letter heta
-371	greek small letter heta
-372	greek capital letter archaic sampi
-373	greek small letter archaic sampi
-374	greek numeral sign		dexia keraia
-376	greek capital letter pamphylian digamma
-377	greek small letter pamphylian digamma
-37A	greek ypogegrammeni		iota subscript
-37B	greek small reversed lunate sigma symbol
-37C	greek small dotted lunate sigma symbol
-37D	greek small reversed dotted lunate sigma symbol
-37F	greek capital letter yot
-386	greek capital letter alpha with tonos
-388	greek capital letter epsilon with tonos
-389	greek capital letter eta with tonos
-38A	greek capital letter iota with tonos
-38C	greek capital letter omicron with tonos
-38E	greek capital letter upsilon with tonos
-38F	greek capital letter omega with tonos
-390	greek small letter iota with dialytika and tonos
 391	greek capital letter alpha	Alpha
 392	greek capital letter beta	Beta
 393	greek capital letter gamma	Gamma	gamma function
@@ -3838,13 +3818,6 @@ A7F4	modifier letter capital q
 3A7	greek capital letter chi	Chi
 3A8	greek capital letter psi	Psi
 3A9	greek capital letter omega	ohm Omega
-3AA	greek capital letter iota with dialytika
-3AB	greek capital letter upsilon with dialytika
-3AC	greek small letter alpha with tonos
-3AD	greek small letter epsilon with tonos
-3AE	greek small letter eta with tonos
-3AF	greek small letter iota with tonos
-3B0	greek small letter upsilon with dialytika and tonos
 3B1	greek small letter alpha	alpha
 3B2	greek small letter beta	beta
 3B3	greek small letter gamma	gamma
@@ -3870,11 +3843,38 @@ A7F4	modifier letter capital q
 3C7	greek small letter chi	chi
 3C8	greek small letter psi	psi
 3C9	greek small letter omega	omega
+386	greek capital letter alpha with tonos
+388	greek capital letter epsilon with tonos
+389	greek capital letter eta with tonos
+38A	greek capital letter iota with tonos
+38C	greek capital letter omicron with tonos
+38E	greek capital letter upsilon with tonos
+38F	greek capital letter omega with tonos
+3AA	greek capital letter iota with dialytika
+3AB	greek capital letter upsilon with dialytika
+3AC	greek small letter alpha with tonos
+3AD	greek small letter epsilon with tonos
+3AE	greek small letter eta with tonos
+3AF	greek small letter iota with tonos
+390	greek small letter iota with dialytika and tonos
+3B0	greek small letter upsilon with dialytika and tonos
 3CA	greek small letter iota with dialytika
 3CB	greek small letter upsilon with dialytika
 3CC	greek small letter omicron with tonos
 3CD	greek small letter upsilon with tonos
 3CE	greek small letter omega with tonos
+370	greek capital letter heta
+371	greek small letter heta
+372	greek capital letter archaic sampi
+373	greek small letter archaic sampi
+374	greek numeral sign		dexia keraia
+376	greek capital letter pamphylian digamma
+377	greek small letter pamphylian digamma
+37A	greek ypogegrammeni		iota subscript
+37B	greek small reversed lunate sigma symbol
+37C	greek small dotted lunate sigma symbol
+37D	greek small reversed dotted lunate sigma symbol
+37F	greek capital letter yot
 3CF	greek capital kai symbol
 3D0	greek beta symbol		curled beta
 3D1	greek theta symbol	thetav thetasym vartheta	script theta
