@@ -76,10 +76,9 @@ xcrun --find metal >/dev/null 2>&1 ||
     "install Xcode and run: xcodebuild -downloadComponent MetalToolchain" >&2
 [[ -z "${DOCS_RS:-}" ]] || fail "DOCS_RS is set, which puts empty shaders into the program"
 
-case "$(uname -m)" in
-  arm64) HOST=aarch64-apple-darwin ;;
-  *) HOST=x86_64-apple-darwin ;;
-esac
+# Under Rosetta "uname -m" names the wrong processor.
+HOST=x86_64-apple-darwin
+[[ "$(sysctl -n hw.optional.arm64 2>/dev/null || true)" != 1 ]] || HOST=aarch64-apple-darwin
 TARGET="${TARGET:-$HOST}"
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$HOME/.cache/rizzy-deck/target}"
 [[ ! -d "$CARGO_TARGET_DIR/stand-ins" ]] ||
