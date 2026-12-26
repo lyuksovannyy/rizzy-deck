@@ -60,8 +60,8 @@ choose the cable under Settings > System > Sound > Input.
 A cable that is muted lets nothing through. So Rizzy Deck's own mute mutes the real microphone and leaves the
 cable alone, and calls still hear sounds and routes. When Windows or a program mutes the cable, everything is
 silent; the Soundboard page says so and has a button that unmutes it, and your voice with it while the cable
-is the system microphone. The deck does not unmute the cable by
-itself: a key that switches the mute would then never find it muted, and could not unmute the voice again.
+is the system microphone. The deck does not unmute the cable by itself: a key that switches the mute would
+then never find it muted, and could not unmute the voice again.
 
 ## The installer
 
