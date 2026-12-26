@@ -111,6 +111,7 @@ pub const kCGMouseEventButtonNumber: u32 = 3;
 pub const kCGKeyboardEventAutorepeat: u32 = 8;
 pub const kCGKeyboardEventKeycode: u32 = 9;
 pub const kCGEventSourceUserData: u32 = 42;
+pub const kCGEventSourceStateHIDSystemState: i32 = 1;
 
 pub const kCGEventFlagMaskShift: u64 = 0x2_0000;
 pub const kCGEventFlagMaskControl: u64 = 0x4_0000;
@@ -121,6 +122,7 @@ pub const kCGEventFlagMaskCommand: u64 = 0x10_0000;
 unsafe extern "C" {
     pub fn AXIsProcessTrusted() -> u8;
     pub fn CGPreflightListenEventAccess() -> bool;
+    pub fn CGEventSourceKeyState(state: i32, key: u16) -> bool;
     pub fn CGRequestListenEventAccess() -> bool;
     pub fn CGEventTapCreate(
         tap: u32,

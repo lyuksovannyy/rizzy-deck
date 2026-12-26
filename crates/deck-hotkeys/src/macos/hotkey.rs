@@ -8,7 +8,7 @@ use crate::hub::{Backend, Hub};
 use crate::router::{BackendState, Binding};
 use crate::types::{BackendStatus, is_observed_only};
 use crate::{BackendKind, HotkeyError};
-use deck_core::injected;
+use deck_core::injected::{Gate, InForce, KeyEffect, Keys, Lift, Lifted, Source};
 use deck_core::keys::{Key, Modifiers};
 use deck_core::platform::PlatformError;
 use deck_core::shortcut::Shortcut;
@@ -21,11 +21,13 @@ use std::time::{Duration, Instant};
 const KIND: BackendKind = BackendKind::MacHotkey;
 /// Tells our hotkeys from those of other code in this process.
 const SIGNATURE: u32 = ffi::code(*b"rzdk");
+/// How long the deck waits for a shortcut to move to the event tap before it presses the key anyway.
+const MOVES_WITHIN: Duration = Duration::from_millis(500);
 
 struct Registered {
     token: u64,
     id: u32,
-    key: Option<Key>,
+    shortcut: Shortcut,
     /// The user holds it, so its release counts.
     down: bool,
     hotkey: ffi::EventHotKeyRef,
@@ -51,12 +53,45 @@ pub(super) struct Hotkeys(Arc<Shared>);
 
 impl Hotkeys {
     pub fn new(hub: &Arc<Hub>) -> Self {
-        Self(Arc::new(Shared {
+        let shared = Arc::new(Shared {
             hub: Arc::clone(hub),
             carbon: Mutex::default(),
-        }))
+        });
+        let gate: Arc<dyn Gate> = Arc::<Shared>::clone(&shared);
+        hub.own_input().set_gate(Arc::downgrade(&gate));
+        Self(shared)
     }
 }
+
+/// Lifting a shortcut means that it moves to the event tap for good, see the module above.
+impl Gate for Shared {
+    fn lift(&self, _: Key, tokens: &[u64]) -> Lift {
+        let until = Instant::now() + MOVES_WITHIN;
+        let tap = BackendKind::MacEventTap;
+        // Without the permission it would only go there and come back.
+        if !super::tap::is_trusted() || !self.hub.move_to(tap, tokens, MOVES_WITHIN) {
+            return Lift::Kept;
+        }
+        // Carbon has been told by now. The main thread works in order, so it is done after this.
+        let (done, wait) = flume::bounded(1);
+        on_main(move || {
+            let _ = done.send(());
+        });
+        match wait.recv_deadline(until) {
+            Ok(()) => Lift::Lifted(Box::new(Moved)),
+            Err(_) => Lift::Kept,
+        }
+    }
+
+    fn effect(&self) -> KeyEffect {
+        KeyEffect::Passes
+    }
+}
+
+/// There is nothing to give back: the tap knows our keys by their mark.
+struct Moved;
+
+impl Lifted for Moved {}
 
 /// Runs `work` on the main thread later, in order.
 fn on_main(work: impl FnOnce() + Send + 'static) {
@@ -163,6 +198,11 @@ impl Shared {
                 };
                 reports.push((binding.token, state));
             }
+            let in_force = carbon.hotkeys.iter().map(|hotkey| InForce {
+                token: hotkey.token,
+                keys: Keys::Known(vec![hotkey.shortcut]),
+            });
+            (self.hub.own_input()).set_in_force(Source::MacHotkey, in_force.collect());
         }
         for (token, state) in reports {
             self.hub.report(KIND, token, state);
@@ -206,6 +246,7 @@ impl Shared {
     fn close(self: &Arc<Self>) {
         let mut carbon = self.carbon.lock();
         carbon.closed = true;
+        (self.hub.own_input()).set_in_force(Source::MacHotkey, Vec::new());
         for hotkey in carbon.hotkeys.drain(..) {
             // SAFETY: registered by us and forgotten here.
             unsafe { ffi::UnregisterEventHotKey(hotkey.hotkey) };
@@ -220,14 +261,11 @@ impl Shared {
         }
     }
 
-    /// The binding that a press or release is for. `None` if it is not ours, or not the user's:
-    /// Carbon does not say that a key was simulated, so a macro would start other macros.
+    /// The binding that a press or release is for. `None` if it is not one of ours, or a release
+    /// without a press.
     fn token_of(&self, id: u32, down: bool) -> Option<u64> {
         let mut carbon = self.carbon.lock();
         let hotkey = carbon.hotkeys.iter_mut().find(|hotkey| hotkey.id == id)?;
-        if down && hotkey.key.is_some_and(injected::was_key_simulated) {
-            return None;
-        }
         let was_down = std::mem::replace(&mut hotkey.down, down);
         (down || was_down).then_some(hotkey.token)
     }
@@ -259,7 +297,7 @@ fn register(binding: &Binding, id: u32) -> Result<Registered, String> {
         ffi::noErr => Ok(Registered {
             token: binding.token,
             id,
-            key: binding.shortcut.key(),
+            shortcut: binding.shortcut,
             down: false,
             hotkey,
         }),

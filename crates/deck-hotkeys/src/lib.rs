@@ -90,6 +90,8 @@
 
 mod blocked;
 mod error;
+#[cfg(any(test, windows))]
+mod held;
 mod hub;
 mod manager;
 mod matcher;

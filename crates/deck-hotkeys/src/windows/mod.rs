@@ -12,17 +12,22 @@
 //! - `RegisterHotKey` does not tell the two Enter keys apart: a shortcut with the main one also
 //!   fires for the one on the numpad and keeps it from other programs. One with the numpad's own
 //!   Enter is therefore left to the hook. If both are bound, each key runs its own.
-//! - Input that the deck simulates is no input of the user: the hooks skip what has its mark, and for
-//!   `RegisterHotKey`, which does not show the mark, the simulator notes the keys
-//!   ([`deck_core::injected`]). Nor is text that programs insert as characters (`VK_PACKET`).
+//! - Input that the deck simulates is no input of the user ([`deck_core::injected`]): the hooks skip
+//!   what has its mark, which `RegisterHotKey` does not show. It would also keep the key from the
+//!   focused program. So the shortcut is given back for the moment of the press ([`HotkeyGate`]) and
+//!   registered again right after it. Should its message come all the same, its time tells. Nor is
+//!   text that programs insert as characters (`VK_PACKET`) input of the user.
+//! - A shortcut that the user holds stays held while the deck presses and releases the same key
+//!   ([`Reading`]).
 //! - Neither sees keys typed into a program that runs as administrator, unless this one does too.
 
+use crate::held::Reading;
 use crate::hub::{Backend, Hub, Observe};
 use crate::matcher::Matcher;
 use crate::router::{BackendState, Binding};
 use crate::types::{BackendStatus, is_observed_only};
 use crate::{BackendKind, HotkeyConfig, HotkeyError, INJECTED_MARKER};
-use deck_core::injected;
+use deck_core::injected::{Gate, InForce, KeyEffect, Keys, Lift, Lifted, Source};
 use deck_core::keys::{Key, Modifiers, MouseButton};
 use deck_core::platform::PlatformError;
 use deck_core::shortcut::{Shortcut, Trigger};
@@ -31,11 +36,14 @@ use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::io;
 use std::ptr::null_mut;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{ERROR_HOTKEY_ALREADY_REGISTERED, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::StationsAndDesktops::{
+    CloseDesktop, DESKTOP_READOBJECTS, OpenInputDesktop,
+};
 use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, MAPVK_VSC_TO_VK_EX, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN,
@@ -58,6 +66,8 @@ const ALTGR_CTRL: u32 = 0x21d;
 /// After an exclusive recording the hook stays until the recorded keys are up, as the focused
 /// program would get their repeats. But not for longer than this after the last sign of them.
 const LET_GO: Duration = Duration::from_secs(10);
+/// How long the deck waits for a shortcut to be given back before it presses the key anyway.
+const LIFTS_WITHIN: Duration = Duration::from_millis(50);
 
 pub(crate) fn backends(hub: &Arc<Hub>, config: &HotkeyConfig) -> Vec<Box<dyn Backend>> {
     let kinds = match config.backends.as_slice() {
@@ -65,6 +75,8 @@ pub(crate) fn backends(hub: &Arc<Hub>, config: &HotkeyConfig) -> Vec<Box<dyn Bac
         chosen => chosen,
     };
     let thread = Arc::new(MessageThread::start(hub));
+    let gate: Arc<dyn Gate> = Arc::new(HotkeyGate(Arc::downgrade(&thread)));
+    hub.own_input().set_gate(Arc::downgrade(&gate));
     kinds
         .iter()
         .filter(|kind| matches!(kind, BackendKind::WindowsHotkey | BackendKind::WindowsHook))
@@ -72,6 +84,7 @@ pub(crate) fn backends(hub: &Arc<Hub>, config: &HotkeyConfig) -> Vec<Box<dyn Bac
             Box::new(Windows {
                 kind,
                 thread: Arc::clone(&thread),
+                _gate: Arc::clone(&gate),
             })
         })
         .collect()
@@ -80,6 +93,10 @@ pub(crate) fn backends(hub: &Arc<Hub>, config: &HotkeyConfig) -> Vec<Box<dyn Bac
 enum Order {
     Bind(BackendKind, Vec<Binding>),
     Observe(Observe),
+    /// Give these shortcuts back to Windows, and say so.
+    Lift(Vec<u64>, Sender<()>),
+    /// Register them again.
+    Restore(Vec<u64>),
     Stop,
 }
 
@@ -138,9 +155,70 @@ impl Drop for MessageThread {
     }
 }
 
+/// Gives registered shortcuts back while the deck presses their key.
+struct HotkeyGate(Weak<MessageThread>);
+
+impl Gate for HotkeyGate {
+    fn lift(&self, _: Key, tokens: &[u64]) -> Lift {
+        let Some(thread) = self.0.upgrade() else {
+            return Lift::Kept;
+        };
+        let (done, wait) = flume::bounded(1);
+        if thread.order(Order::Lift(tokens.to_vec(), done)).is_err() {
+            return Lift::Kept;
+        }
+        // Dropped in any case: an order that is late is still carried out.
+        let away = Away {
+            thread: Weak::clone(&self.0),
+            tokens: tokens.to_vec(),
+        };
+        match wait.recv_timeout(LIFTS_WITHIN) {
+            Ok(()) => Lift::Lifted(Box::new(away)),
+            Err(_) => Lift::Kept,
+        }
+    }
+
+    fn effect(&self) -> KeyEffect {
+        KeyEffect::Passes
+    }
+}
+
+/// Shortcuts that are given back.
+struct Away {
+    thread: Weak<MessageThread>,
+    tokens: Vec<u64>,
+}
+
+impl Away {
+    fn restore(&mut self) {
+        let tokens = std::mem::take(&mut self.tokens);
+        if !tokens.is_empty()
+            && let Some(thread) = self.thread.upgrade()
+        {
+            // Without the thread there is nothing to restore either.
+            let _ = thread.order(Order::Restore(tokens));
+        }
+    }
+}
+
+impl Lifted for Away {
+    /// A key that is down does not run a shortcut that is registered now.
+    fn pressed(&mut self) {
+        self.restore();
+    }
+}
+
+impl Drop for Away {
+    fn drop(&mut self) {
+        self.restore();
+    }
+}
+
 struct Windows {
     kind: BackendKind,
     thread: Arc<MessageThread>,
+    /// Known to [`deck_core::injected::OwnInput`] for as long as a backend has it.
+    _gate: Arc<dyn Gate>,
 }
 
 impl Backend for Windows {
@@ -205,8 +283,11 @@ impl Backend for Windows {
 struct Hotkey {
     id: i32,
     token: u64,
+    shortcut: Shortcut,
     key: Key,
     vk: u16,
+    /// Given back for a moment. It stays in the list with its id, as a press may be in the queue.
+    is_away: bool,
 }
 
 impl Hotkey {
@@ -215,6 +296,20 @@ impl Hotkey {
         let Some((key, vk)) = key.and_then(|key| Some((key, vk_of(key)?))) else {
             return Err("Windows has no code for this key.".to_owned());
         };
+        let mut hotkey = Self {
+            id,
+            token: binding.token,
+            shortcut: binding.shortcut,
+            key,
+            vk,
+            is_away: true,
+        };
+        hotkey.take()?;
+        Ok(hotkey)
+    }
+
+    /// Asks Windows for it.
+    fn take(&mut self) -> Result<(), String> {
         let modifiers = [
             (Modifiers::CTRL, MOD_CONTROL),
             (Modifiers::ALT, MOD_ALT),
@@ -222,10 +317,10 @@ impl Hotkey {
             (Modifiers::META, MOD_WIN),
         ];
         let modifiers = (modifiers.iter())
-            .filter(|(one, _)| binding.shortcut.modifiers.contains(*one))
+            .filter(|(one, _)| self.shortcut.modifiers.contains(*one))
             .fold(MOD_NOREPEAT, |all, (_, bit)| all | bit);
         // SAFETY: plain numbers; without a window the message goes to this thread.
-        if unsafe { RegisterHotKey(null_mut(), id, modifiers, vk.into()) } == 0 {
+        if unsafe { RegisterHotKey(null_mut(), self.id, modifiers, self.vk.into()) } == 0 {
             let error = io::Error::last_os_error();
             let taken = ERROR_HOTKEY_ALREADY_REGISTERED as i32;
             return Err(if error.raw_os_error() == Some(taken) {
@@ -234,20 +329,45 @@ impl Hotkey {
                 format!("Windows refused it: {error}.")
             });
         }
-        Ok(Self {
-            id,
-            token: binding.token,
-            key,
-            vk,
-        })
+        self.is_away = false;
+        Ok(())
+    }
+
+    fn give_back(&mut self) {
+        if !std::mem::replace(&mut self.is_away, true) {
+            // SAFETY: gives back what `take` got on this thread.
+            unsafe { UnregisterHotKey(null_mut(), self.id) };
+        }
     }
 }
 
 impl Drop for Hotkey {
     fn drop(&mut self) {
-        // SAFETY: gives back what `register` got on this thread.
-        unsafe { UnregisterHotKey(null_mut(), self.id) };
+        self.give_back();
     }
+}
+
+/// Every shortcut that runs this one: Windows only sees the virtual-key code, which some keys share.
+fn same_for_windows(shortcut: Shortcut) -> Vec<Shortcut> {
+    /// What the numpad sends without Num Lock.
+    const TWINS: [(Key, Key); 11] = [
+        (Key::Enter, Key::NumpadEnter),
+        (Key::Insert, Key::Numpad0),
+        (Key::End, Key::Numpad1),
+        (Key::Down, Key::Numpad2),
+        (Key::PageDown, Key::Numpad3),
+        (Key::Left, Key::Numpad4),
+        (Key::Right, Key::Numpad6),
+        (Key::Home, Key::Numpad7),
+        (Key::Up, Key::Numpad8),
+        (Key::PageUp, Key::Numpad9),
+        (Key::Delete, Key::NumpadDecimal),
+    ];
+    let twin = TWINS
+        .iter()
+        .find(|(key, _)| shortcut.key() == Some(*key))
+        .map(|(_, twin)| Shortcut::new(shortcut.modifiers, *twin));
+    std::iter::once(shortcut).chain(twin).collect()
 }
 
 /// The virtual-key code of a key in the user's layout.
@@ -270,6 +390,19 @@ fn vk_of(key: Key) -> Option<u16> {
 fn is_down(vk: u16) -> bool {
     // SAFETY: a plain number. The sign bit says that it is down now.
     unsafe { GetAsyncKeyState(vk.into()) < 0 }
+}
+
+/// Whether the hooks hear of the keys. They do not on the lock screen and the one of UAC.
+fn is_desktop_ours() -> bool {
+    // SAFETY: plain numbers, and the handle is closed once.
+    unsafe {
+        let desktop = OpenInputDesktop(0, 0, DESKTOP_READOBJECTS);
+        if desktop.is_null() {
+            return false;
+        }
+        CloseDesktop(desktop);
+    }
+    true
 }
 
 /// Removed when dropped.
@@ -299,6 +432,15 @@ impl Drop for Hook {
     }
 }
 
+/// A registered shortcut that the user holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct HeldKey {
+    token: u64,
+    key: Key,
+    vk: u16,
+    reading: Reading,
+}
+
 struct State {
     hub: Arc<Hub>,
     orders: Receiver<Order>,
@@ -306,7 +448,7 @@ struct State {
     hotkeys: Vec<Hotkey>,
     next_id: i32,
     /// The registered shortcuts that are down.
-    held: Vec<(u64, Key, u16)>,
+    held: Vec<HeldKey>,
     /// Those whose key was already down when they were registered. Its repeats are no press.
     held_before: Vec<(u64, u16)>,
     /// Runs while something is held.
@@ -469,6 +611,14 @@ impl State {
                     self.start_timer();
                 }
                 Order::Bind(BackendKind::WindowsHotkey, bindings) => self.register(&bindings),
+                Order::Lift(tokens, done) => {
+                    let hotkeys = self.hotkeys.iter_mut();
+                    for hotkey in hotkeys.filter(|it| tokens.contains(&it.token)) {
+                        hotkey.give_back();
+                    }
+                    let _ = done.send(());
+                }
+                Order::Restore(tokens) => self.restore(&tokens),
                 Order::Bind(_, bindings) => {
                     let list = bindings.iter().map(|it| (it.shortcut, it.token));
                     self.matcher.set_bindings(list);
@@ -493,6 +643,7 @@ impl State {
         }
         let why = cannot_listen("its thread ended");
         log::error!("{why}");
+        (self.hub.own_input()).set_in_force(Source::WindowsHotkey, Vec::new());
         let fail = |kind, token| (self.hub).report(kind, token, BackendState::Failed(why.clone()));
         self.hub.cannot_observe(BackendKind::WindowsHook, &why);
         for hotkey in &self.hotkeys {
@@ -510,7 +661,7 @@ impl State {
                 Order::Observe(observe) if observe.all => {
                     self.hub.cannot_observe(BackendKind::WindowsHook, &why);
                 }
-                Order::Observe(_) => {}
+                Order::Observe(_) | Order::Lift(..) | Order::Restore(_) => {}
                 Order::Stop => return,
             }
         }
@@ -520,9 +671,10 @@ impl State {
         self.hotkeys
             .retain(|hotkey| bindings.iter().any(|it| it.token == hotkey.token));
         self.held
-            .retain(|(token, ..)| bindings.iter().any(|it| it.token == *token));
+            .retain(|held| bindings.iter().any(|it| it.token == held.token));
         self.held_before
             .retain(|(token, _)| bindings.iter().any(|it| it.token == *token));
+        let mut reports = Vec::new();
         for binding in bindings {
             if self.hotkeys.iter().any(|it| it.token == binding.token) {
                 continue;
@@ -539,10 +691,51 @@ impl State {
                 }
                 Err(why) => BackendState::Failed(why),
             };
-            (self.hub).report(BackendKind::WindowsHotkey, binding.token, state);
+            reports.push((binding.token, state));
+        }
+        self.say_what_is_in_force();
+        for (token, state) in reports {
+            (self.hub).report(BackendKind::WindowsHotkey, token, state);
         }
         let _ = self.update_hooks();
         self.start_timer();
+    }
+
+    fn say_what_is_in_force(&self) {
+        let hotkeys = self.hotkeys.iter().map(|hotkey| InForce {
+            token: hotkey.token,
+            keys: Keys::Known(same_for_windows(hotkey.shortcut)),
+        });
+        (self.hub.own_input()).set_in_force(Source::WindowsHotkey, hotkeys.collect());
+    }
+
+    /// Registers shortcuts again that were given back.
+    fn restore(&mut self, tokens: &[u64]) {
+        let mut lost = Vec::new();
+        self.hotkeys.retain_mut(|hotkey| {
+            if !hotkey.is_away || !tokens.contains(&hotkey.token) {
+                return true;
+            }
+            match hotkey.take() {
+                Ok(()) => true,
+                Err(why) => {
+                    log::warn!("{} did not come back: {why}", hotkey.shortcut);
+                    lost.push((hotkey.token, why));
+                    false
+                }
+            }
+        });
+        if lost.is_empty() {
+            return;
+        }
+        self.held
+            .retain(|held| !lost.iter().any(|(token, _)| *token == held.token));
+        self.say_what_is_in_force();
+        for (token, why) in lost {
+            let state = BackendState::Failed(why);
+            (self.hub).report(BackendKind::WindowsHotkey, token, state);
+        }
+        let _ = self.update_hooks();
     }
 
     /// Installs and removes the hooks as they are needed.
@@ -566,7 +759,9 @@ impl State {
             self.altgr_ctrl = false;
             // The next repeat of a key that is already down must not look like a press.
             let is_held = |key: &Key| key.to_windows_vk().is_some_and(is_down);
-            for key in Key::all().filter(is_held) {
+            // The release of a key of ours will not be looked at.
+            let is_ours = |key: &Key| self.hub.own_input().holds(*key);
+            for key in Key::all().filter(|key| is_held(key) && !is_ours(key)) {
                 self.matcher.assume_held(key.into());
             }
         }
@@ -602,18 +797,26 @@ impl State {
         let Some(&Hotkey { token, key, vk, .. }) = hotkey else {
             return;
         };
-        let is_repeat = self.held.iter().any(|(held, ..)| *held == token)
+        let is_repeat = self.held.iter().any(|held| held.token == token)
             || self.held_before.iter().any(|(held, _)| *held == token);
         // The hook, which comes first, has seen which Enter it is.
         let numpad = Trigger::Key(Key::NumpadEnter);
         let is_other_enter = key == Key::Enter
             && self.matcher.is_held(numpad)
             && (self.watched.iter()).any(|it| it.shortcut.trigger == numpad);
-        if is_repeat || is_other_enter || injected::is_echo(key, tick) {
+        if is_repeat || is_other_enter {
             return;
         }
-        self.held.push((token, key, vk));
-        (self.hub).input(BackendKind::WindowsHotkey, token, true, Instant::now());
+        let kind = BackendKind::WindowsHotkey;
+        if !(self.hub).reported(kind, token, true, Instant::now(), Some(tick)) {
+            return;
+        }
+        self.held.push(HeldKey {
+            token,
+            key,
+            vk,
+            reading: Reading::default(),
+        });
         let _ = self.update_hooks();
         self.start_timer();
     }
@@ -630,12 +833,13 @@ impl State {
     }
 
     /// Releases the registered shortcuts for which `is_up` holds.
-    fn release(&mut self, is_up: impl Fn(Key, u16) -> bool) {
+    fn release(&mut self, mut is_up: impl FnMut(&mut HeldKey) -> bool) {
         let hub = &self.hub;
-        self.held.retain(|&(token, key, vk)| {
-            let up = is_up(key, vk);
+        self.held.retain_mut(|held| {
+            let up = is_up(held);
             if up {
-                hub.input(BackendKind::WindowsHotkey, token, false, Instant::now());
+                let kind = BackendKind::WindowsHotkey;
+                hub.input(kind, held.token, false, Instant::now());
             }
             !up
         });
@@ -643,7 +847,15 @@ impl State {
 
     /// `WM_TIMER`: finds the releases that the hook missed, and puts the hook away.
     fn check_held(&mut self) {
-        self.release(|_, vk| !is_down(vk));
+        let is_sure = |held: &HeldKey| held.reading == Reading::Sure;
+        // Only asked where it matters.
+        let hears_releases =
+            self.held.iter().all(is_sure) || (self.keyboard.is_some() && is_desktop_ours());
+        let now = Instant::now();
+        self.release(|held| {
+            let is_down = is_down(held.vk);
+            held.reading.is_over(is_down, hears_releases, now)
+        });
         self.held_before.retain(|&(_, vk)| is_down(vk));
         if self.let_go.is_some_and(|at| at <= Instant::now()) {
             self.swallowed.clear();
@@ -665,6 +877,9 @@ impl State {
     /// True to keep the key from the other programs.
     fn key(&mut self, event: &KBDLLHOOKSTRUCT) -> bool {
         if is_foreign(event) {
+            if event.dwExtraInfo == INJECTED_MARKER {
+                self.sent(event);
+            }
             return false;
         }
         if event.scanCode == ALTGR_CTRL {
@@ -676,7 +891,7 @@ impl State {
         };
         let down = event.flags & LLKHF_UP == 0;
         if !down {
-            self.release(|held, _| held == key);
+            self.release(|held| held.key == key);
             // They share a code, so a new hook takes one that is down for both.
             let twin = match key {
                 Key::Enter => Some(Trigger::Key(Key::NumpadEnter)),
@@ -701,6 +916,17 @@ impl State {
             is_swallowed
         } else {
             self.swallowed.remove(&trigger)
+        }
+    }
+
+    /// The deck pressed or released a key. The one of the user may be down as well.
+    fn sent(&mut self, event: &KBDLLHOOKSTRUCT) {
+        let (down, now) = (event.flags & LLKHF_UP == 0, Instant::now());
+        let key = key_of(event);
+        for held in &mut self.held {
+            if Some(held.key) == key || u32::from(held.vk) == event.vkCode {
+                held.reading.sent(down, now);
+            }
         }
     }
 
@@ -772,6 +998,7 @@ impl Drop for State {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use deck_core::injected::OwnInput;
 
     fn event(vk: u32, code: u32, flags: u32) -> KBDLLHOOKSTRUCT {
         KBDLLHOOKSTRUCT {
@@ -833,6 +1060,7 @@ mod tests {
         let backend = |kind| Windows {
             kind,
             thread: Arc::clone(&thread),
+            _gate: Arc::new(HotkeyGate(Arc::downgrade(&thread))),
         };
         let (hotkey, hook) = (
             backend(BackendKind::WindowsHotkey),
@@ -841,5 +1069,80 @@ mod tests {
         let numpad = Shortcut::new(Modifiers::CTRL, Key::NumpadEnter);
         assert!(!hotkey.supports(numpad) && hook.supports(numpad));
         assert!(hotkey.supports(Shortcut::new(Modifiers::CTRL, Key::Enter)));
+    }
+
+    /// A thread's state that registers nothing with Windows.
+    fn state(keys: &[&str]) -> (State, Vec<u64>, flume::Receiver<crate::HotkeyEvent>) {
+        let own = OwnInput::with_clock(|| 5_000);
+        let hub = Arc::new(Hub::with_own_input(own));
+        hub.set_backends(Vec::new());
+        let kind = BackendKind::WindowsHotkey;
+        let events = hub.events();
+        let (_, orders) = flume::unbounded();
+        let mut state = State::new(Arc::clone(&hub), orders);
+        for (keys, id) in keys.iter().zip(1..) {
+            let shortcut: Shortcut = keys.parse().unwrap();
+            let spec = crate::HotkeySpec::new(*keys, shortcut, "");
+            let _ = hub.update(false, |router, _| router.insert(spec, vec![kind]));
+            let key = shortcut.key().unwrap();
+            let vk = key.to_windows_vk().unwrap();
+            let token = u64::try_from(id).unwrap();
+            state.hotkeys.push(Hotkey {
+                id,
+                token,
+                shortcut,
+                key,
+                vk,
+                is_away: true,
+            });
+            hub.report(kind, token, BackendState::Active(None));
+        }
+        state.say_what_is_in_force();
+        let tokens = state.hotkeys.iter().map(|it| it.token).collect();
+        (state, tokens, events)
+    }
+
+    fn marked(vk: u32, flags: u32) -> KBDLLHOOKSTRUCT {
+        KBDLLHOOKSTRUCT {
+            dwExtraInfo: INJECTED_MARKER,
+            ..event(vk, 0, flags)
+        }
+    }
+
+    #[test]
+    #[ignore = "installs an input hook: run only when asked by the user"]
+    fn a_press_that_was_queued_before_the_lift_counts() {
+        let (mut state, _, events) = state(&["F13"]);
+        // It is away, as after `Order::Lift`, and the message comes only now.
+        assert!(state.hotkeys[0].is_away);
+        state.hotkey(1, 4_000);
+        assert_eq!(events.drain().count(), 1);
+        assert_eq!(state.held.len(), 1);
+    }
+
+    #[test]
+    fn our_own_key_up_does_not_end_a_hold() {
+        let (mut state, tokens, _) = state(&["F13"]);
+        state.held.push(HeldKey {
+            token: tokens[0],
+            key: Key::F13,
+            vk: 0x7c,
+            reading: Reading::default(),
+        });
+        assert!(!state.key(&marked(0x7c, 0)));
+        assert_eq!(state.held[0].reading, Reading::Ours);
+        assert!(!state.key(&marked(0x7c, LLKHF_UP)));
+        assert!(matches!(state.held[0].reading, Reading::LetGo(_)));
+        // The user's own does.
+        state.key(&event(0x7c, 0, LLKHF_UP));
+        assert!(state.held.is_empty());
+    }
+
+    #[test]
+    fn keys_that_windows_takes_for_one_are_all_named() {
+        let names = |keys: &str| same_for_windows(keys.parse().unwrap());
+        assert_eq!(names("F13").len(), 1);
+        let enter = names("Ctrl+Enter");
+        assert_eq!(enter[1], Shortcut::new(Modifiers::CTRL, Key::NumpadEnter));
     }
 }

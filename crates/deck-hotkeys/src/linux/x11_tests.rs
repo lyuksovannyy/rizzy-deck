@@ -256,6 +256,8 @@ fn keys_to_pass_on_are_watched_and_not_grabbed() {
         id: "a".into(),
         shortcut: keys.parse().unwrap(),
         pass_through,
+        takes_keys: false,
+        is_handed_over: false,
         description: String::new(),
     };
     assert!(!is_watched(&binding("Ctrl+F9", false)));

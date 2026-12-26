@@ -22,6 +22,13 @@ pub(crate) struct Binding {
     /// Whether the focused program should get the keys, too. Only set if one of the backends can
     /// do that, so that switching it does not make the desktop bind everything again for nothing.
     pub pass_through: bool,
+    /// Whether the event tap keeps the keys from the focused program, as it stands in for Carbon.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub takes_keys: bool,
+    /// The user holds it, and another backend saw the press. For the one that starts now, which
+    /// reports the release.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub is_handed_over: bool,
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub description: String,
 }
@@ -57,6 +64,8 @@ impl BackendState {
 struct Entry {
     binding: Binding,
     candidates: Vec<BackendKind>,
+    /// The one that goes first after all.
+    preferred: Option<BackendKind>,
     /// Of the backends it is offered to.
     states: BTreeMap<BackendKind, BackendState>,
     pressed: Option<BackendKind>,
@@ -67,7 +76,19 @@ impl Entry {
     fn serving(&self) -> Option<BackendKind> {
         let working =
             |kind: &&BackendKind| matches!(self.states.get(kind), Some(BackendState::Active(_)));
-        self.candidates.iter().find(working).copied()
+        self.in_order().iter().find(working).copied()
+    }
+
+    /// The candidates, the preferred one first.
+    fn in_order(&self) -> Vec<BackendKind> {
+        let mut candidates = self.candidates.clone();
+        candidates.sort_by_key(|kind| Some(*kind) != self.preferred);
+        candidates
+    }
+
+    /// Whether the focused program does not get its keys while `kind` serves it.
+    fn consumes(&self, kind: BackendKind) -> bool {
+        self.binding.takes_keys || kind.consumes(self.binding.shortcut, self.binding.pass_through)
     }
 }
 
@@ -133,14 +154,49 @@ impl Router {
                 id: spec.id.clone(),
                 shortcut: spec.shortcut,
                 pass_through,
+                takes_keys: false,
+                is_handed_over: false,
                 description: spec.description,
             },
             candidates,
+            preferred: None,
             states: BTreeMap::new(),
             pressed: None,
         };
         offer(&mut entry, &mut self.dirty);
         self.entries.insert(spec.id, entry);
+    }
+
+    /// Moves a binding to another of its backends for as long as it exists, which then keeps the keys
+    /// from the focused program as the first one did. What the user holds stays held. If that backend
+    /// fails, the binding comes back. False if it cannot serve this binding.
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    pub fn prefer(&mut self, token: u64, kind: BackendKind) -> bool {
+        let Some(entry) = by_token(&mut self.entries, token) else {
+            return false;
+        };
+        if !entry.candidates.contains(&kind) {
+            return false;
+        }
+        if entry.preferred == Some(kind) {
+            return true;
+        }
+        entry.preferred = Some(kind);
+        entry.binding.takes_keys = true;
+        if entry.pressed.is_some() {
+            entry.pressed = Some(kind);
+        }
+        self.changed.insert(entry.binding.id.clone());
+        // It may serve it already without taking the keys.
+        self.dirty.insert(kind);
+        offer(entry, &mut self.dirty);
+        true
+    }
+
+    /// The backend whose presses of this binding count.
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    pub fn serving(&mut self, token: u64) -> Option<BackendKind> {
+        by_token(&mut self.entries, token)?.serving()
     }
 
     /// Removes a binding, releasing it first. False if there is none.
@@ -231,7 +287,11 @@ impl Router {
         self.entries
             .values()
             .filter(|entry| entry.states.contains_key(&kind))
-            .map(|entry| entry.binding.clone())
+            .map(|entry| Binding {
+                is_handed_over: entry.pressed == Some(kind)
+                    && entry.states.get(&kind) == Some(&BackendState::Starting),
+                ..entry.binding.clone()
+            })
             .collect()
     }
 
@@ -292,7 +352,7 @@ fn release(entry: &mut Entry, events: &mut Vec<HotkeyEvent>) {
 /// Offers the binding to the backends whose turn it is and takes it back from the others.
 fn offer(entry: &mut Entry, dirty: &mut BTreeSet<BackendKind>) {
     let mut whose_turn = true;
-    for kind in &entry.candidates {
+    for kind in &entry.in_order() {
         if !whose_turn {
             if entry.states.remove(kind).is_some() {
                 dirty.insert(*kind);
@@ -309,9 +369,9 @@ fn offer(entry: &mut Entry, dirty: &mut BTreeSet<BackendKind>) {
 
 fn status_of(entry: &Entry) -> BindingStatus {
     let shortcut = entry.binding.shortcut;
-    let consumes = |kind: BackendKind| kind.consumes(shortcut, entry.binding.pass_through);
-    let attempts: Vec<BackendAttempt> = entry
-        .candidates
+    let consumes = |kind: BackendKind| entry.consumes(kind);
+    let candidates = entry.in_order();
+    let attempts: Vec<BackendAttempt> = candidates
         .iter()
         .filter_map(|kind| Some((*kind, entry.states.get(kind)?)))
         .map(|(backend, state)| {
@@ -381,6 +441,9 @@ fn serves(kind: BackendKind, consumes: bool) -> String {
             "Watched with an input hook. The focused program sees the press as well."
         }
         BackendKind::MacHotkey => "Registered with macOS.",
+        BackendKind::MacEventTap if consumes => {
+            "Taken with an event tap, so that a macro can press the same keys."
+        }
         BackendKind::MacEventTap => {
             "Watched with an event tap. The focused program sees the press as well."
         }
@@ -453,6 +516,49 @@ mod tests {
         press(&mut r, Portal, t, true);
         press(&mut r, Portal, t, false);
         assert_eq!(events(&mut r), [("a".into(), true), ("a".into(), false)]);
+    }
+
+    #[test]
+    fn a_held_binding_is_handed_over_to_the_preferred_backend() {
+        use BackendKind::{MacEventTap, MacHotkey};
+        let (mut r, t) = router(&[MacHotkey, MacEventTap]);
+        r.report(MacHotkey, t, BackendState::Active(None));
+        press(&mut r, MacHotkey, t, true);
+        r.take_dirty();
+        assert!(r.prefer(t, MacEventTap) && r.prefer(t, MacEventTap));
+        assert_eq!(dirty(&mut r), [MacHotkey, MacEventTap]);
+        assert!(r.bindings_of(MacHotkey).is_empty());
+        let binding = &r.bindings_of(MacEventTap)[0];
+        assert!(binding.takes_keys && binding.is_handed_over);
+        // The old backend goes, and what it still says does not count.
+        press(&mut r, MacHotkey, t, false);
+        r.report(MacEventTap, t, BackendState::Active(None));
+        assert_eq!(r.serving(t), Some(MacEventTap));
+        assert_eq!(events(&mut r), [("a".into(), true)], "still held");
+        assert!(!r.bindings_of(MacEventTap)[0].is_handed_over);
+        assert!(r.status()[0].consumed);
+        press(&mut r, MacEventTap, t, false);
+        assert_eq!(events(&mut r), [("a".into(), false)]);
+        // The same binding again does not take it back.
+        r.insert(spec("a", "Ctrl+F9"), vec![MacHotkey, MacEventTap]);
+        assert_eq!(r.serving(t), Some(MacEventTap));
+    }
+
+    #[test]
+    fn a_binding_that_the_preferred_backend_cannot_serve_comes_back() {
+        use BackendKind::{MacEventTap, MacHotkey};
+        let (mut r, t) = router(&[MacHotkey, MacEventTap]);
+        r.report(MacHotkey, t, BackendState::Active(None));
+        press(&mut r, MacHotkey, t, true);
+        r.prefer(t, MacEventTap);
+        r.report(MacEventTap, t, BackendState::Failed("Not allowed.".into()));
+        assert_eq!(events(&mut r), [("a".into(), true), ("a".into(), false)]);
+        assert_eq!(r.bindings_of(MacHotkey).len(), 1);
+        r.report(MacHotkey, t, BackendState::Active(None));
+        press(&mut r, MacHotkey, t, true);
+        assert_eq!(events(&mut r), [("a".into(), true)]);
+        let (mut r, t) = router(&[MacHotkey]);
+        assert!(!r.prefer(t, MacEventTap));
     }
 
     #[test]
