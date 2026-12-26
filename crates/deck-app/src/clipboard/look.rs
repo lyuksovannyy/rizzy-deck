@@ -1,5 +1,6 @@
 //! Entries in words and icons.
 
+use super::spoiler::Veil;
 use deck_clipboard::{Entry, Kind};
 use gpui_kit::SharedString;
 use std::path::Path;
@@ -8,8 +9,29 @@ use std::time::{SystemTime, UNIX_EPOCH};
 /// How much of a text a row shows at most, in characters. More does not fit into any window.
 const ROW_TEXT: usize = 200;
 
-/// The Lucide name of the icon of a kind.
-pub fn icon_of(kind: Kind) -> &'static str {
+/// How many bytes of a text are looked at for a row. With line breaks and indentation there have to be
+/// more of them than are shown.
+const ROW_BYTES: usize = 4096;
+
+/// What an entry is called: its kind, or that it is a password.
+pub fn kind_name(entry: &Entry) -> &'static str {
+    match entry.is_secret() {
+        true => "Password",
+        false => entry.kind.name(),
+    }
+}
+
+/// The Lucide name of the icon of an entry.
+pub fn icon_of(entry: &Entry) -> &'static str {
+    match entry.is_secret() {
+        true => SECRET_ICON,
+        false => kind_icon(entry.kind),
+    }
+}
+
+const SECRET_ICON: &str = "key-round";
+
+fn kind_icon(kind: Kind) -> &'static str {
     match kind {
         Kind::Text => "text-align-start",
         Kind::Link => "link",
@@ -35,8 +57,8 @@ pub fn kinds(kind: Option<Kind>) -> &'static str {
     kind.map_or("All kinds", plural)
 }
 
-/// What an entry holds, in one line.
-pub fn content_line(entry: &Entry) -> String {
+/// What an entry holds, in one line, as far as it may be read.
+pub fn content_line(entry: &Entry, veil: &Veil) -> String {
     match entry.kind {
         Kind::Image => match &entry.picture {
             Some(picture) => format!("Image, {} \u{d7} {}", picture.width, picture.height),
@@ -49,7 +71,7 @@ pub fn content_line(entry: &Entry) -> String {
                 several => format!("{} files: {}", several.len(), several.join(", ")),
             }
         }
-        Kind::Text | Kind::Link | Kind::Color => one_line(&entry.text),
+        Kind::Text | Kind::Link | Kind::Color => one_line(&veil.text(entry, ROW_BYTES).text),
     }
 }
 
@@ -74,10 +96,10 @@ fn one_line(text: &str) -> String {
     line
 }
 
-/// The name of an entry: its note if it has one, else what it holds.
-pub fn title_of(entry: &Entry) -> SharedString {
+/// The name of an entry: its note if it has one, else what it holds, as far as it may be read.
+pub fn title_of(entry: &Entry, veil: &Veil) -> SharedString {
     if entry.note.is_empty() {
-        content_line(entry).into()
+        content_line(entry, veil).into()
     } else {
         one_line(&entry.note).into()
     }
@@ -188,8 +210,8 @@ mod tests {
     #[test]
     fn every_kind_has_an_icon() {
         use gpui_kit::AssetSource as _;
-        for kind in Kind::ALL {
-            let path = crate::assets::icon_path(icon_of(kind));
+        for icon in Kind::ALL.map(kind_icon).into_iter().chain([SECRET_ICON]) {
+            let path = crate::assets::icon_path(icon);
             assert!(crate::assets::Assets.load(&path).is_ok(), "{path}");
         }
     }

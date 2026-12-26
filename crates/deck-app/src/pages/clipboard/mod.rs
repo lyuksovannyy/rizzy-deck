@@ -1,4 +1,4 @@
-//! The clipboard history in the main window: the same list as in the popup, with tabs, bulk actions
+//! The clipboard history in the main window: the same list as in the popup, with bulk actions
 //! and the file of pinned entries, and the settings of the feature.
 
 mod settings;
@@ -13,7 +13,7 @@ use crate::services::{
 use crate::shell::page_width;
 use crate::theme::{ActiveTokens as _, u};
 use crate::ui::{Named as _, PageScaffold, Segmented, Weight, icon, page_action};
-use deck_clipboard::{ClipboardError, Engine, HISTORY};
+use deck_clipboard::{ClipboardError, Engine};
 use deck_core::command::Command;
 use deck_core::platform::Platform;
 use deck_hotkeys::BindingState;
@@ -119,6 +119,9 @@ impl Page for ClipboardPage {
                 history.update(cx, |history, cx| history.focus(window, cx));
             });
         }
+        if !visible {
+            self.history.update(cx, |history, cx| history.cover(cx));
+        }
     }
 }
 
@@ -175,10 +178,11 @@ impl ClipboardPage {
     /// Shows another part of the page.
     pub fn open(&mut self, view: View, cx: &mut Context<Self>) {
         self.view = view;
+        self.history.update(cx, |history, cx| history.cover(cx));
         cx.notify();
     }
 
-    /// Asks for a file, and writes the pinned entries of all tabs into it.
+    /// Asks for a file, and writes the pinned entries into it.
     fn export(&mut self, cx: &mut Context<Self>) {
         let services = Services::global(cx).clone();
         let Ok(engine) = services.clipboard.engine() else {
@@ -195,9 +199,14 @@ impl ClipboardPage {
             };
             let done = cx.background_spawn(async move { export_pins(&engine, &file) });
             match done.await {
-                Ok(count) => {
+                Ok((count, has_secrets)) => {
                     let title = format!("Exported {}", entries(count));
-                    let notice = "Anyone who has the file can read them.";
+                    let notice = match has_secrets {
+                        true => {
+                            "Anyone who has the file can read them. Passwords were left out of it."
+                        }
+                        false => "Anyone who has the file can read them.",
+                    };
                     services.notify.success(title, notice);
                 }
                 Err(error) => services.notify.error("Nothing was exported", error),
@@ -240,7 +249,7 @@ impl ClipboardPage {
                 }
                 Ok(count) => {
                     let title = format!("Imported {}", entries(count));
-                    let text = "They are pinned in the default tab.";
+                    let text = "They are pinned.";
                     services.notify.success(title, text);
                 }
                 Err(error) => services.notify.error("Nothing was imported", error),
@@ -263,7 +272,7 @@ impl ClipboardPage {
             id: "apps-notice",
             reason: "Ignored apps are recorded here.".into(),
             fix: "This desktop does not tell which app you copy in. What a password manager marks \
-                  as a secret is still left out."
+                  as secret is still hidden, or not kept, as you set it."
                 .into(),
             desktop_settings: false,
             settings: None,
@@ -372,12 +381,12 @@ fn open_desktop_settings(cx: &mut App) {
     .detach();
 }
 
-/// The pinned entries of all tabs.
-fn export_pins(engine: &Engine, file: &Path) -> Result<usize, ClipboardError> {
-    let snapshot = engine.snapshot();
-    let pinned = snapshot.tabs.iter().flat_map(|tab| &tab.pinned);
-    let ids: Vec<_> = pinned.map(|entry| entry.id).collect();
-    engine.export(file, &ids)
+/// Writes the pinned entries. Returns how many, and whether there were passwords, which are left out.
+fn export_pins(engine: &Engine, file: &Path) -> Result<(usize, bool), ClipboardError> {
+    let pinned = engine.snapshot().pinned;
+    let ids: Vec<_> = pinned.iter().map(|entry| entry.id).collect();
+    let has_secrets = pinned.iter().any(|entry| entry.is_secret());
+    Ok((engine.export(file, &ids)?, has_secrets))
 }
 
 fn no_dialog(services: &Services, error: &dyn std::fmt::Display) {
@@ -444,7 +453,6 @@ impl Render for ClipboardPage {
             .collect();
         let view = cx.weak_entity();
         let titles = VIEWS.map(|view| match view {
-            // "History" is the first of the tabs below.
             View::History => "Entries".into(),
             View::Settings => "Settings".into(),
         });
@@ -487,19 +495,19 @@ impl Render for ClipboardPage {
     }
 }
 
-/// Removes everything of the default tab for good, after asking.
+/// Removes everything for good, after asking.
 fn ask_to_clear(pinned: bool, window: &mut Window, cx: &mut App) {
     let clipboard = Services::global(cx).clipboard.clone();
     let has_damaged = (clipboard.engine()).is_ok_and(|engine| engine.has_damaged_index());
     let (title, text, ok) = match pinned {
         false => (
             "Clear the history?",
-            "Every entry that is not pinned is deleted. Your own tabs stay.",
+            "Every entry that is not pinned is deleted.",
             "Clear history",
         ),
         true => (
             "Delete everything?",
-            "The whole history is deleted, with the pinned entries and what is in your own tabs.",
+            "The whole history is deleted, with the pinned entries.",
             "Delete everything",
         ),
     };
@@ -509,8 +517,7 @@ fn ask_to_clear(pinned: bool, window: &mut Window, cx: &mut App) {
     };
     crate::ui::confirm(title, text, ok, window, cx, move |_, cx| {
         let clipboard = clipboard.clone();
-        let clear = cx
-            .background_spawn(async move { clipboard.clear((!pinned).then_some(HISTORY), pinned) });
+        let clear = cx.background_spawn(async move { clipboard.clear(pinned) });
         cx.spawn(async move |cx| {
             if let Err(error) = clear.await {
                 cx.update(|cx| {

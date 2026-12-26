@@ -1,10 +1,13 @@
 //! What is known about the selected entry: all of its text, its picture, its files or its color.
 
-use super::look::{ago, bytes, file_name, is_code, now};
+use super::look::{ago, bytes, file_name, is_code, kind_name, now};
+use super::spoiler::{Veil, spoiler};
 use super::view::HistoryView;
 use crate::theme::{self, ActiveTokens as _, radius, text, u};
 use crate::ui::{ICON_GAP, SectionHeader, edge_fades, icon};
-use deck_clipboard::{Color, Engine, Entry, EntryId, Kind, Notation, occurrences};
+use deck_clipboard::{
+    Color, Engine, Entry, EntryId, Kind, Masked, Notation, Passwords, occurrences,
+};
 use deck_core::color::Rgb;
 use gpui_kit::base::{ElementExt as _, TestSupportExt as _};
 use gpui_kit::component::ActiveTheme as _;
@@ -44,19 +47,47 @@ const STEP: f32 = 256.0;
 #[derive(Debug, Clone, Default)]
 pub(super) struct Shown {
     text: SharedString,
+    /// Where the dots are that stand for something hidden.
+    hidden: Vec<Range<usize>>,
     is_cut: bool,
-    /// Characters and lines of all of it.
+    /// Characters and lines of all of it. Not known of a secret that is hidden.
     counts: Option<(usize, usize)>,
 }
 
 impl Shown {
-    pub fn new(all: &str) -> Self {
-        let end = all.floor_char_boundary(SHOWN);
+    /// All of a text. With `hides` without what is sensitive in it.
+    pub fn new(all: &str, hides: bool) -> Self {
+        let Masked { text, hidden } = match hides {
+            true => Masked::start(all, SHOWN, false),
+            false => Masked::plain(all, SHOWN),
+        };
         Self {
-            text: all[..end].to_owned().into(),
-            is_cut: end < all.len(),
+            text: text.into(),
+            hidden,
+            is_cut: all.len() > SHOWN,
             counts: Some((all.chars().count(), all.lines().count().max(1))),
         }
+    }
+
+    /// The text of an entry that has all of it, as far as it may be read.
+    pub fn of(entry: &Entry, veil: &Veil) -> Self {
+        if entry.is_secret() && !veil.is_revealed(entry.id) {
+            let Masked { text, hidden } = veil.text(entry, SHOWN);
+            return Self {
+                text: text.into(),
+                hidden,
+                ..Self::default()
+            };
+        }
+        match Self::hides(entry, veil) {
+            true => Self::new(&entry.text, true),
+            false => Self::new(&veil.text(entry, usize::MAX).text, false),
+        }
+    }
+
+    /// Whether something in the text of this entry is to be hidden.
+    pub fn hides(entry: &Entry, veil: &Veil) -> bool {
+        veil.hides && entry.kind != Kind::Files && !veil.is_revealed(entry.id)
     }
 }
 
@@ -66,6 +97,8 @@ pub(super) struct Preview {
     pub entry: Arc<Entry>,
     /// `None` while the text is being read.
     pub text: Option<Result<Shown, SharedString>>,
+    /// Whether something in it is hidden.
+    pub hides: bool,
     pub scroll: ScrollHandle,
     /// What the search found in it.
     marks: Vec<Range<usize>>,
@@ -74,10 +107,11 @@ pub(super) struct Preview {
 }
 
 impl Preview {
-    pub fn new(entry: Arc<Entry>, text: Option<Result<Shown, SharedString>>) -> Self {
+    pub fn new(entry: Arc<Entry>, text: Option<Result<Shown, SharedString>>, hides: bool) -> Self {
         Self {
             entry,
             text,
+            hides,
             scroll: ScrollHandle::new(),
             marks: Vec::new(),
             seek: Rc::default(),
@@ -91,6 +125,19 @@ impl Preview {
             _ => Vec::new(),
         };
         self.seek.set(self.marks.first().map(|range| range.start));
+    }
+
+    /// The text as it is shown.
+    pub fn readable(&self) -> Option<String> {
+        match &self.text {
+            Some(Ok(shown)) => Some(shown.text.to_string()),
+            _ => None,
+        }
+    }
+
+    /// Whether something in the text is hidden.
+    pub fn is_hiding(&self) -> bool {
+        matches!(&self.text, Some(Ok(shown)) if !shown.hidden.is_empty())
     }
 
     /// Whether there is more than fits.
@@ -242,7 +289,7 @@ impl HistoryView {
                         this.font_family(cx.theme().mono_font_family.clone())
                             .text_size(u(CODE))
                     })
-                    .child(text)
+                    .child(spoiler(text, shown.hidden.clone(), cx))
                     .on_prepaint(move |bounds, window, _| {
                         let Some(place) = seek.take() else { return };
                         let Some(place) = layout.position_for_index(place) else {
@@ -267,7 +314,7 @@ impl HistoryView {
             }
         };
         let title = match entry.note.is_empty() {
-            true => entry.kind.name().into(),
+            true => kind_name(entry).into(),
             false => SharedString::from(entry.note.clone()),
         };
         Some(
@@ -299,7 +346,7 @@ impl HistoryView {
                         .flex_none()
                         .px(u(PADDING))
                         .py(u(12.0))
-                        .child(lines(details(preview), cx)),
+                        .child(lines(details(preview, self.passwords()), cx)),
                 )
                 .text_color(tokens.text)
                 .when(matches!(preview.text, Some(Err(_))), |this| {
@@ -389,7 +436,7 @@ fn scrolling(preview: &Preview, content: Vec<AnyElement>, cx: &App) -> AnyElemen
 }
 
 /// Where it is from, and how large it is.
-fn details(preview: &Preview) -> Vec<(&'static str, String)> {
+fn details(preview: &Preview, passwords: Passwords) -> Vec<(&'static str, String)> {
     let entry = &preview.entry;
     let mut lines = Vec::new();
     if let Some(app) = &entry.app {
@@ -400,6 +447,15 @@ fn details(preview: &Preview) -> Vec<(&'static str, String)> {
         copied.push_str(&format!(", {} times", entry.copies));
     }
     lines.push(("Copied", copied));
+    if entry.is_secret() {
+        let kept = match passwords {
+            Passwords::Always => "On this computer, not encrypted",
+            Passwords::Never | Passwords::UntilQuit => "Until Rizzy Deck quits",
+        };
+        lines.push(("Kept", kept.to_owned()));
+        // Not even how long it is.
+        return lines;
+    }
     let size = bytes(entry.size().max(entry.text_size));
     lines.push(match (&entry.picture, &preview.text) {
         // Their size would be that of the list, and not that of the files.
@@ -610,7 +666,7 @@ mod tests {
 
     #[test]
     fn a_long_text_is_cut_between_characters() {
-        let shown = Shown::new(&"ä".repeat(SHOWN));
+        let shown = Shown::new(&"ä".repeat(SHOWN), true);
         assert!(shown.is_cut);
         assert_eq!(shown.counts, Some((SHOWN, 1)));
         assert_eq!(shown.text.len(), SHOWN);

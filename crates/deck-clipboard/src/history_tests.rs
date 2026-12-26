@@ -18,6 +18,7 @@ fn entry(text: &str, copied: u64) -> Entry {
         copies: 1,
         picture: None,
         color: None,
+        secret: None,
     }
 }
 
@@ -35,11 +36,11 @@ fn texts(list: &[Arc<Entry>]) -> Vec<&str> {
 }
 
 fn unpinned(history: &History) -> Vec<&str> {
-    texts(&history.tabs()[0].entries)
+    texts(history.entries())
 }
 
 fn pinned(history: &History) -> Vec<&str> {
-    texts(&history.tabs()[0].pinned)
+    texts(history.pinned())
 }
 
 #[test]
@@ -49,7 +50,7 @@ fn the_newest_is_on_top_and_nothing_is_there_twice() {
     let again = history.add(entry("a", 9));
     assert_eq!(again, ids[0]);
     assert_eq!(unpinned(&history), ["a", "c", "b"]);
-    let top = &history.tabs()[0].entries[0];
+    let top = &history.entries()[0];
     assert_eq!((top.copied, top.copies), (9, 2));
 }
 
@@ -100,7 +101,7 @@ fn a_clock_that_is_set_back_does_not_bury_new_entries() {
     history.add(entry("a", 100));
     history.add(entry("b", 50));
     assert_eq!(unpinned(&history), ["b", "a"]);
-    assert_eq!(history.tabs()[0].entries[0].copied, 100);
+    assert_eq!(history.entries()[0].copied, 100);
 }
 
 #[test]
@@ -127,8 +128,7 @@ fn limits_drop_the_oldest_and_spare_the_pins() {
 #[test]
 fn the_budget_drops_the_oldest_but_never_the_newest() {
     let (mut history, ids) = history(&["aaaa", "bbbb", "cccc", "dddd"]);
-    let tab = history.add_tab("Kept").unwrap();
-    history.put_in(&[ids[1]], tab, false).unwrap();
+    history.set_pinned(&[ids[1]], true);
     let bytes = |bytes| Limits {
         bytes,
         ..Limits::default()
@@ -138,7 +138,7 @@ fn the_budget_drops_the_oldest_but_never_the_newest() {
     assert_eq!(unpinned(&history), ["dddd", "cccc"]);
     assert_eq!(history.trim(&bytes(1), 0), 1);
     assert_eq!(unpinned(&history), ["dddd"]);
-    assert_eq!(texts(&history.tab(tab).unwrap().entries), ["bbbb"]);
+    assert_eq!(pinned(&history), ["bbbb"]);
 }
 
 #[test]
@@ -152,13 +152,13 @@ fn removed_entries_go_back_where_they_were() {
     history.restore(removed);
     assert_eq!(history, before);
 
-    let removed = history.clear(None, false);
+    let removed = history.clear(false);
     assert_eq!(pinned(&history), ["a", "b"]);
     assert_eq!(unpinned(&history), [""; 0]);
     history.restore(removed);
     assert_eq!(history, before);
 
-    let removed = history.clear(Some(HISTORY), true);
+    let removed = history.clear(true);
     assert_eq!(removed.len(), 4);
     history.restore(removed);
     assert_eq!(history, before);
@@ -174,73 +174,6 @@ fn what_was_copied_again_is_not_doubled_by_an_undo() {
 }
 
 #[test]
-fn entries_move_and_copy_between_tabs() {
-    let (mut history, ids) = history(&["a", "b", "c"]);
-    let work = history.add_tab(" Work ").unwrap();
-    assert_eq!(history.tab(work).unwrap().name, "Work");
-    history.put_in(&[ids[2], ids[1]], work, true).unwrap();
-    assert_eq!(texts(&history.tab(work).unwrap().entries), ["c", "b"]);
-    assert_eq!(unpinned(&history), ["c", "b", "a"]);
-    assert_ne!(history.tab(work).unwrap().entries[0].id, ids[2]);
-
-    history.put_in(&[ids[0], ids[1]], work, false).unwrap();
-    assert_eq!(texts(&history.tab(work).unwrap().entries), ["a", "c", "b"]);
-    assert_eq!(unpinned(&history), ["c"]);
-    assert_eq!(history.tab_of(ids[0]), Some(work));
-
-    // Back by its age.
-    history.put_in(&[ids[0]], HISTORY, false).unwrap();
-    assert_eq!(unpinned(&history), ["c", "a"]);
-    let nowhere = history.put_in(&[ids[0]], TabId(99), false);
-    assert!(matches!(nowhere, Err(ClipboardError::NoSuchTab)));
-}
-
-#[test]
-fn tabs_have_names_of_their_own() {
-    let mut history = History::default();
-    let work = history.add_tab("Work").unwrap();
-    assert!(history.add_tab("work").is_err());
-    assert!(history.add_tab("  ").is_err());
-    history.rename_tab(work, "WORK").unwrap();
-    assert!(history.rename_tab(HISTORY, "x").is_err());
-    assert!(history.remove_tab(HISTORY).is_err());
-    history.remove_tab(work).unwrap();
-    assert_eq!(history.tabs().len(), 1);
-}
-
-#[test]
-fn using_an_entry_moves_it_to_the_top_of_the_default_history_only() {
-    let (mut history, ids) = history(&["a", "b", "c"]);
-    history.used(ids[0], 8);
-    assert_eq!(unpinned(&history), ["a", "c", "b"]);
-    let work = history.add_tab("Work").unwrap();
-    history.put_in(&[ids[1], ids[2]], work, false).unwrap();
-    history.used(ids[2], 9);
-    assert_eq!(texts(&history.tab(work).unwrap().entries), ["b", "c"]);
-}
-
-#[test]
-fn an_index_edited_by_hand_is_put_right() {
-    let (mut broken, ids) = history(&["a", "b"]);
-    broken.next = 0;
-    let twice = broken.tabs[0].entries[0].clone();
-    broken.tabs[0].pinned.push(twice);
-    broken.tabs.insert(0, Tab::new(TabId(7), "Work"));
-    broken.repair();
-    assert_eq!(broken.tabs()[0].id, HISTORY);
-    assert_eq!(unpinned(&broken), ["a"]);
-    assert_eq!(pinned(&broken), ["b"]);
-    assert!(broken.next > ids[1].0 && broken.next > 7);
-
-    let mut empty = History {
-        next: 0,
-        tabs: Vec::new(),
-    };
-    empty.repair();
-    assert_eq!(empty, History::default());
-}
-
-#[test]
 fn an_entry_does_not_show_its_text_in_a_log() {
     let shown = format!("{:?}", entry("hunter2", 0));
     assert!(!shown.contains("hunter2"), "{shown}");
@@ -249,8 +182,6 @@ fn an_entry_does_not_show_its_text_in_a_log() {
 #[test]
 fn many_entries_go_back_among_the_ones_that_came_meanwhile() {
     let (mut history, ids) = history(&["a", "b", "c", "d"]);
-    let work = history.add_tab("Work").unwrap();
-    history.put_in(&ids, work, true).unwrap();
     history.set_pinned(&ids[..3], true);
     let removed = history.remove(&[ids[0], ids[2], ids[3]]);
     history.move_pin(ids[1], 1);
@@ -258,15 +189,6 @@ fn many_entries_go_back_among_the_ones_that_came_meanwhile() {
     history.restore(removed);
     assert_eq!(pinned(&history), ["a", "b", "c"]);
     assert_eq!(unpinned(&history), ["new", "d"]);
-
-    let of_tab: Vec<_> = history.tab(work).unwrap().entries[..2]
-        .iter()
-        .map(|entry| entry.id)
-        .collect();
-    let removed = history.remove(&of_tab);
-    history.remove_tab(work).unwrap();
-    history.restore(removed);
-    assert_eq!(history.tabs()[0].len(), 5, "nothing is doubled");
 }
 
 /// With a look at every entry for each entry this takes minutes.
@@ -278,21 +200,18 @@ fn a_long_history_is_changed_as_a_whole() {
         .collect();
     assert_eq!(history.add_pinned(entries.clone()), 50_000);
     assert_eq!(history.add_pinned(entries), 0);
-    let ids: Vec<_> = history.tabs()[0].all().map(|entry| entry.id).collect();
+    let ids: Vec<_> = history.all().map(|entry| entry.id).collect();
     let before = history.clone();
     let started = std::time::Instant::now();
     let removed = history.remove(&ids);
-    assert!(history.tabs()[0].is_empty());
+    assert_eq!(history.all().count(), 0);
     history.restore(removed);
     assert_eq!(history, before);
     history.set_pinned(&ids, false);
-    assert_eq!(history.tabs()[0].entries[0].text, "entry 49999");
+    assert_eq!(history.entries()[0].text, "entry 49999");
     history.set_pinned(&ids, true);
     assert_eq!(history, before);
-    let work = history.add_tab("Work").unwrap();
-    history.put_in(&ids, work, false).unwrap();
-    assert_eq!(history.tab(work).unwrap().len(), 50_000);
-    assert_eq!(history.entries(&ids).len(), 50_000);
+    assert_eq!(history.by_ids(&ids).len(), 50_000);
     let took = started.elapsed();
     assert!(took < std::time::Duration::from_secs(20), "{took:?}");
 }
@@ -310,4 +229,170 @@ fn imported_entries_join_the_ones_that_are_there() {
     assert_eq!(unpinned(&history), ["a"]);
     let b = history.entry(ids[1]).unwrap();
     assert_eq!((b.note.as_str(), b.copied), ("from the file", 1));
+}
+
+#[test]
+fn using_an_entry_moves_it_to_the_top_unless_it_is_pinned() {
+    let (mut history, ids) = history(&["a", "b", "c", "d"]);
+    history.used(ids[0], 8);
+    assert_eq!(unpinned(&history), ["a", "d", "c", "b"]);
+    history.set_pinned(&[ids[1], ids[2]], true);
+    history.used(ids[2], 9);
+    assert_eq!(pinned(&history), ["b", "c"]);
+}
+
+#[test]
+fn an_index_edited_by_hand_is_put_right() {
+    let (mut broken, ids) = history(&["a", "b"]);
+    broken.next = 0;
+    broken.pinned.push(broken.entries[0].clone());
+    let saved = serde_json::to_string(&broken).unwrap();
+    let history: History = serde_json::from_str(&saved).unwrap();
+    assert_eq!(unpinned(&history), ["a"]);
+    assert_eq!(pinned(&history), ["b"]);
+    assert!(history.next > ids[1].0);
+}
+
+#[test]
+fn what_is_no_history_is_not_taken_for_an_empty_one() {
+    for text in [
+        "{}",
+        r#"{"next": 1}"#,
+        r#"{"next": 1, "pinned": []}"#,
+        r#"{"next": 1, "pinned": [], "entries": [], "tabs": []}"#,
+        r#"{"next": 1, "tabs": [{"id": 0}]}"#,
+    ] {
+        assert!(serde_json::from_str::<History>(text).is_err(), "{text}");
+    }
+}
+
+/// An index of version 1 with these tabs: their number, their pinned entries and the others.
+fn tabbed(tabs: &[(u64, &[Entry], &[Entry])]) -> History {
+    let mut next = 100;
+    let mut entries = |list: &[Entry]| -> Vec<Entry> {
+        let list = list.iter().cloned().map(|mut entry| {
+            next += 1;
+            entry.id = EntryId(next);
+            entry
+        });
+        list.collect()
+    };
+    let tabs: Vec<_> = (tabs.iter())
+        .map(|(id, pinned, others)| {
+            serde_json::json!({
+                "id": id,
+                "name": format!("Tab {id}"),
+                "pinned": entries(pinned),
+                "entries": entries(others),
+            })
+        })
+        .collect();
+    let saved = serde_json::json!({ "next": 1, "tabs": tabs });
+    serde_json::from_value(saved).unwrap()
+}
+
+#[test]
+fn the_tabs_of_an_earlier_version_become_one_history() {
+    let history = tabbed(&[
+        // The default one need not be the first.
+        (
+            7,
+            &[entry("work pin", 5)],
+            &[entry("w1", 30), entry("w2", 12)],
+        ),
+        (0, &[entry("pin", 9)], &[entry("new", 40), entry("old", 10)]),
+        (8, &[], &[entry("s", 20)]),
+    ]);
+    assert!(history.is_joined());
+    assert_eq!(pinned(&history), ["pin", "work pin"]);
+    assert_eq!(unpinned(&history), ["new", "w1", "s", "w2", "old"]);
+    let times: Vec<_> = history.all().map(|entry| entry.copied).collect();
+    assert_eq!(times, [9, 5, 40, 30, 20, 12, 10]);
+    assert!(history.all().all(|entry| entry.id.0 < history.next));
+
+    let alone = tabbed(&[(0, &[], &[entry("a", 1)])]);
+    assert!(!alone.is_joined(), "nothing came from elsewhere");
+}
+
+#[test]
+fn what_was_in_several_tabs_is_there_once_with_all_that_it_had() {
+    let noted = |text: &str, copied, note: &str, mime: &str| Entry {
+        note: note.into(),
+        formats: vec![StoredFormat {
+            mime: mime.into(),
+            blob: None,
+        }],
+        copies: copied as u32,
+        ..entry(text, copied)
+    };
+    let history = tabbed(&[
+        (0, &[], &[noted("x", 5, "one", "a"), noted("y", 4, "", "a")]),
+        (3, &[noted("x", 2, "", "b")], &[noted("y", 9, "why", "a")]),
+        (
+            4,
+            &[],
+            &[noted("x", 3, "two", "a"), noted("y", 1, "why", "a")],
+        ),
+    ]);
+    assert_eq!(pinned(&history), ["x"], "pinned in one of them");
+    assert_eq!(unpinned(&history), ["y"]);
+    let (x, y) = (&history.pinned()[0], &history.entries()[0]);
+    assert_eq!((x.note.as_str(), x.copied, x.copies), ("one\ntwo", 5, 5));
+    assert_eq!((y.note.as_str(), y.copied, y.copies), ("why", 9, 9));
+    let formats: Vec<_> = x
+        .formats
+        .iter()
+        .map(|format| format.mime.as_str())
+        .collect();
+    assert_eq!(formats, ["b", "a"]);
+}
+
+fn secret(text: &str, copied: u64) -> Entry {
+    Entry {
+        text: String::new(),
+        text_size: 0,
+        formats: Vec::new(),
+        secret: Some(Secret::new(text)),
+        ..entry(text, copied)
+    }
+}
+
+#[test]
+fn a_text_that_was_a_secret_once_stays_one() {
+    let (mut history, _) = history(&["a"]);
+    let id = history.add(secret("hunter2", 5));
+    assert_eq!(history.add(entry("hunter2", 6)), id);
+    let kept = history.entry(id).unwrap();
+    assert!(kept.is_secret() && kept.text.is_empty() && kept.formats.is_empty());
+    assert_eq!((kept.copied, kept.copies), (6, 2));
+
+    // The other way around, a password manager says so later.
+    let id = history.add(entry("letmein", 7));
+    assert_eq!(history.add(secret("letmein", 8)), id);
+    let kept = history.entry(id).unwrap();
+    assert!(kept.is_secret() && kept.text.is_empty() && kept.formats.is_empty());
+    // What the user pinned to have it at hand is not taken away.
+    let id = history.add(entry("jane", 9));
+    history.set_pinned(&[id], true);
+    history.add(secret("jane", 10));
+    let kept = history.entry(id).unwrap();
+    assert_eq!((kept.text.as_str(), kept.is_secret()), ("jane", false));
+    // Nor is a secret shown because it is in a file that is imported.
+    history.add(secret("s3cret", 11));
+    history.add_pinned(vec![entry("s3cret", 0)]);
+    assert!(history.pinned().last().unwrap().is_secret());
+
+    assert!(history.drop_secrets());
+    assert!(!history.drop_secrets());
+    assert_eq!(pinned(&history), ["jane"]);
+}
+
+#[test]
+fn a_secret_tells_neither_its_text_nor_its_length() {
+    let (short, long) = (secret("x", 0), secret("correct horse battery staple", 0));
+    assert_eq!(short.size(), long.size());
+    assert_eq!(short.masked(99), long.masked(99));
+    assert!(short.has_text() && !short.is_editable() && !short.is_formatted());
+    let shown = format!("{long:?} {:?}", long.secret);
+    assert!(!shown.contains("horse"), "{shown}");
 }

@@ -7,8 +7,8 @@
 //! The services run over the stand-ins of [`rizzy_deck::services::headless`]: the clipboard of the
 //! user is neither read nor changed.
 
-use deck_clipboard::content::{Content, HTML, PNG, URIS};
-use deck_clipboard::{Config, Engine, EntryId, HISTORY, Kind, Options};
+use deck_clipboard::content::{Content, HTML, KDE_SECRET, PNG, URIS};
+use deck_clipboard::{Config, Engine, EntryId, Kind, Options};
 use deck_core::accent::Accent;
 use deck_core::paths::Paths;
 use deck_core::settings::{Appearance, Theme};
@@ -119,7 +119,6 @@ fn main() -> Result<()> {
     studio.popup("clipboard-kinds", POPUP, press(kinds))?;
     let to_the_end = vec![mod_key!("k"), "up"];
     studio.popup("clipboard-actions-end", POPUP, press(to_the_end))?;
-    studio.popup("clipboard-empty-tab", POPUP, press(vec!["shift-tab"]))?;
     studio.popup("clipboard-note", POPUP, press(vec![mod_key!("t")]))?;
 
     studio.page("clipboard-page", WINDOW, View::History, |_, _, _| {})?;
@@ -139,22 +138,45 @@ fn main() -> Result<()> {
     add("Spectacle", Content::new().with(PNG, tall_picture()?))?;
     studio.popup("clipboard-tall-image", POPUP, |_, _, _| {})?;
     drop(engine.remove(&extra));
-    let mut tabs = Vec::new();
-    for name in [
-        "Addresses",
-        "A tab with a name that is much too long",
-        "Release notes",
-        "Regular expressions",
-        "Snippets for work",
-        "Kaomoji",
+    // Nothing of these is real.
+    let key = format!("ghp_{}", "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8");
+    let secret = |text: &str| Content::text(text).with(KDE_SECRET, *b"secret");
+    let mut hidden = Vec::new();
+    for (app, content) in [
+        ("Kate", Content::text(HIDDEN.replace("{token}", &key))),
+        ("Firefox", Content::text("maria.meyer@example.com")),
+        (
+            "Konsole",
+            Content::text(format!("export GITHUB_TOKEN={key}")),
+        ),
+        ("Bitwarden", secret("correct horse battery staple")),
     ] {
-        tabs.push(engine.add_tab(name)?);
+        hidden.push(engine.add(content, Some(app.to_owned()))?);
     }
-    let last_tab = press(vec!["shift-tab", "shift-tab"]);
-    studio.popup("clipboard-many-tabs", POPUP, last_tab)?;
-    for tab in tabs {
-        engine.remove_tab(tab)?;
-    }
+    studio.popup("clipboard-password", POPUP, |_, _, _| {})?;
+    studio.popup(
+        "clipboard-password-shown",
+        POPUP,
+        press(vec![mod_key!("r")]),
+    )?;
+    studio.popup("clipboard-spoilers", POPUP, press(vec!["down"; 3]))?;
+    let right_click = |_: &Entity<HistoryView>, window: &mut Window, cx: &mut App| {
+        window.right_click(("entry", 4usize), cx);
+    };
+    studio.popup("clipboard-context-menu", POPUP, right_click)?;
+    let right_click = |_: &Entity<ClipboardPage>, window: &mut Window, cx: &mut App| {
+        window.right_click(("entry", 7usize), cx);
+    };
+    studio.page(
+        "clipboard-page-context-menu",
+        WINDOW,
+        View::History,
+        right_click,
+    )?;
+    studio.wear(Theme::Light, Accent::Blue, 1.0)?;
+    studio.popup("clipboard-spoilers-light", POPUP, press(vec!["down"; 3]))?;
+    studio.wear(Theme::Dark, Accent::Green, 1.0)?;
+    drop(engine.remove(&hidden));
     let mark = |_: &Entity<ClipboardPage>, window: &mut Window, cx: &mut App| {
         window.press("down", cx);
         window.press("shift-down", cx);
@@ -221,7 +243,7 @@ fn main() -> Result<()> {
         View::History,
         |_, _, _| {},
     )?;
-    engine.clear(None, true)?;
+    engine.clear(true)?;
     studio.popup("clipboard-paused-empty", POPUP, |_, _, _| {})?;
     engine.resume()?;
     studio.popup("clipboard-empty", POPUP, |_, _, _| {})
@@ -246,6 +268,10 @@ fn build_log() -> String {
     }
     log + "error: linker `cc` not found\n  |\n  = note: No such file or directory (os error 2)\n"
 }
+
+const HIDDEN: &str = "For the new account, write to maria.meyer@example.com and ask her for \
+    the token, which is {token} for now.\n\nCard: 4242 4242 4242 4242, 12/27\n\n\
+    -----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASC\n-----END PRIVATE KEY-----\n";
 
 const CODE: &str = "pub fn read(path: &Path) -> io::Result<Vec<Line>> {
     let text = fs::read_to_string(path)?;
@@ -309,7 +335,7 @@ fn fill(folder: &Path) -> Result<()> {
         "Thunderbird",
         Content::text("Thank you for your message. I will answer it within two days."),
     )?;
-    let work = add(
+    add(
         5 * 24 * HOUR,
         "Konsole",
         Content::text("ssh deploy@build.example.com"),
@@ -349,10 +375,6 @@ fn fill(folder: &Path) -> Result<()> {
 
     engine.set_pinned(&[greeting, address], true);
     engine.set_note(address, "Address of Ana")?;
-    let tab = engine.add_tab("Work")?;
-    engine.put_in(&[work], tab, true)?;
-    engine.add_tab("Snippets")?;
-    assert_eq!(engine.snapshot().tabs[0].id, HISTORY);
     engine.stop();
     Ok(())
 }

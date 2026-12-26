@@ -1,12 +1,16 @@
-//! The history: entries in tabs, newest first, with the pinned ones in a section of their own.
+//! The history: entries, newest first, with the pinned ones in a section of their own.
 //!
 //! This is the model alone. It does not know the clipboard, the disk or the time; the
 //! [engine](crate::Engine) brings them together. Entries are shared and never change in place, so a
 //! view keeps a copy of the list at the cost of a pointer per entry.
+//!
+//! Earlier versions had several histories, called tabs. An index that has them is read as one
+//! history with everything in it; see [`History::of_tabs`].
 
 use crate::blobs::Blob;
 use crate::error::{ClipboardError, Result};
 use crate::kind::{Color, Kind};
+use crate::sensitive::Masked;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -17,19 +21,6 @@ use std::sync::Arc;
 )]
 #[serde(transparent)]
 pub struct EntryId(pub u64);
-
-/// Identifies a tab; never used twice.
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
-)]
-#[serde(transparent)]
-pub struct TabId(pub u64);
-
-/// The tab that receives what is copied.
-pub const HISTORY: TabId = TabId(0);
-
-/// What the default tab is called.
-const HISTORY_NAME: &str = "History";
 
 /// Texts up to this many bytes are kept in the index; of longer ones it has the start, for the list
 /// and the search.
@@ -61,6 +52,32 @@ pub struct StoredFormat {
     pub blob: Option<Arc<Blob>>,
 }
 
+/// A text that its application marked as a secret, such as a password. Nothing but
+/// [`Engine::text_of`](crate::Engine::text_of) and [`Engine::content_of`](crate::Engine::content_of)
+/// hands it out.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Secret(Arc<str>);
+
+impl Secret {
+    pub(crate) fn new(text: &str) -> Self {
+        Self(text.into())
+    }
+
+    pub(crate) fn text(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for Secret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Secret")
+    }
+}
+
+/// The size of a secret is told in steps of this many bytes, so that it does not tell the length.
+const SECRET_STEP: u64 = 1024;
+
 /// Something that was copied.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct Entry {
@@ -69,7 +86,8 @@ pub struct Entry {
     /// What it is.
     pub kind: Kind,
     /// The plain text, or the paths of the files with one per line. Of a long text the start only;
-    /// see [`Entry::is_whole`].
+    /// see [`Entry::is_whole`]. Empty for a [secret](Entry::secret), so that no search, list or
+    /// preview has it by accident. To show it, take [`Entry::masked`].
     pub text: String,
     /// How long the whole text is, in bytes.
     pub text_size: u64,
@@ -93,6 +111,9 @@ pub struct Entry {
     /// The color.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub color: Option<Color>,
+    /// What its application marked as a secret. Then it has nothing else: no text and no formats.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret: Option<Secret>,
 }
 
 // The text and the note never reach a log.
@@ -114,12 +135,29 @@ impl Entry {
 
     /// Whether it can be pasted as plain text.
     pub fn has_text(&self) -> bool {
-        !self.text.is_empty()
+        self.is_secret() || !self.text.is_empty()
+    }
+
+    /// Whether its application marked it as a secret.
+    pub fn is_secret(&self) -> bool {
+        self.secret.is_some()
     }
 
     /// Whether the user can edit its text.
     pub fn is_editable(&self) -> bool {
-        matches!(self.kind, Kind::Text | Kind::Link | Kind::Color)
+        !self.is_secret() && matches!(self.kind, Kind::Text | Kind::Link | Kind::Color)
+    }
+
+    /// The first `most` bytes of its text, with everything [sensitive](crate::sensitive) hidden. A
+    /// secret is a row of dots, whatever its length. Lists of files are not looked at.
+    pub fn masked(&self, most: usize) -> Masked {
+        if self.is_secret() {
+            return Masked::secret();
+        }
+        match self.kind {
+            Kind::Files | Kind::Image => Masked::plain(&self.text, most),
+            _ => Masked::start(&self.text, most, !self.is_whole()),
+        }
     }
 
     /// Whether it is more than plain text.
@@ -134,8 +172,15 @@ impl Entry {
 
     /// What it takes, in bytes.
     pub fn size(&self) -> u64 {
-        let blobs = self.blobs().map(|blob| blob.size()).sum::<u64>();
-        self.text.len() as u64 + blobs
+        self.blobs().map(|blob| blob.size()).sum::<u64>() + self.inline_size()
+    }
+
+    /// What it takes in the index.
+    fn inline_size(&self) -> u64 {
+        let secret = (self.secret.as_ref()).map_or(0, |it| {
+            (it.text().len() as u64).next_multiple_of(SECRET_STEP)
+        });
+        self.text.len() as u64 + secret
     }
 
     /// Every blob it needs.
@@ -156,6 +201,21 @@ impl Entry {
         }
     }
 
+    /// Takes over what `other`, which is the same thing from another tab, has and this one lacks.
+    fn join(&mut self, other: &Entry) {
+        self.keep_formats_of(other);
+        self.copied = self.copied.max(other.copied);
+        self.copies = self.copies.max(other.copies);
+        if self.app.is_none() {
+            self.app.clone_from(&other.app);
+        }
+        if self.note.is_empty() {
+            self.note.clone_from(&other.note);
+        } else if !other.note.is_empty() && !self.note.lines().any(|line| line == other.note) {
+            self.note = format!("{}\n{}", self.note, other.note);
+        }
+    }
+
     pub(crate) fn blobs_mut(&mut self) -> impl Iterator<Item = &mut Arc<Blob>> {
         let formats = self.formats.iter_mut();
         let formats = formats.filter_map(|format| format.blob.as_mut());
@@ -163,81 +223,14 @@ impl Entry {
     }
 }
 
-/// A list of entries.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct Tab {
-    /// Its name in this history.
-    pub id: TabId,
-    /// What the user calls it.
-    pub name: String,
-    /// The pinned entries, in the order that the user gave them.
-    pub pinned: Vec<Arc<Entry>>,
-    /// The others, the newest first.
-    pub entries: Vec<Arc<Entry>>,
-}
-
-impl Tab {
-    fn new(id: TabId, name: impl Into<String>) -> Self {
-        Self {
-            id,
-            name: name.into(),
-            pinned: Vec::new(),
-            entries: Vec::new(),
-        }
-    }
-
-    /// The pinned entries, then the others.
-    pub fn all(&self) -> impl Iterator<Item = &Arc<Entry>> {
-        self.pinned.iter().chain(&self.entries)
-    }
-
-    /// How many entries there are.
-    pub fn len(&self) -> usize {
-        self.pinned.len() + self.entries.len()
-    }
-
-    /// Whether there are none.
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-
-    /// An entry that is the same, and whether it is pinned.
-    fn same(&self, digest: &str) -> Option<(bool, usize)> {
-        let find = |list: &[Arc<Entry>]| list.iter().position(|entry| entry.digest == digest);
-        find(&self.pinned)
-            .map(|index| (true, index))
-            .or_else(|| find(&self.entries).map(|index| (false, index)))
-    }
-
-    /// Puts entries among the others by their time, above the ones of the same time.
-    fn insert_by_time(&mut self, mut new: Vec<Arc<Entry>>) {
-        // Stable, so that two of the same time stay as they are.
-        new.sort_by_key(|entry| std::cmp::Reverse(entry.copied));
-        let mut merged = Vec::with_capacity(self.entries.len() + new.len());
-        let mut new = new.into_iter().peekable();
-        for old in self.entries.drain(..) {
-            while let Some(entry) = new.next_if(|entry| entry.copied >= old.copied) {
-                merged.push(entry);
-            }
-            merged.push(old);
-        }
-        merged.extend(new);
-        self.entries = merged;
-    }
-
-    fn digests(&self) -> HashSet<String> {
-        self.all().map(|entry| entry.digest.clone()).collect()
-    }
-}
-
-/// What stays in the default history.
+/// What stays in the history.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Limits {
     /// The most entries, without the pinned ones.
     pub entries: usize,
     /// The oldest, in seconds.
     pub age: Option<u64>,
-    /// The most bytes in all tabs together.
+    /// The most bytes of everything together, the pinned entries as well.
     pub bytes: u64,
 }
 
@@ -254,7 +247,6 @@ impl Default for Limits {
 /// An entry that was taken out, and where it was before anything was.
 #[derive(Debug)]
 struct Taken {
-    tab: TabId,
     pinned: bool,
     index: usize,
     entry: Arc<Entry>,
@@ -282,55 +274,157 @@ impl Removed {
     }
 }
 
-/// All tabs.
+/// Everything that is kept.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "Saved")]
 pub struct History {
     next: u64,
-    tabs: Vec<Tab>,
+    /// The pinned entries, in the order that the user gave them.
+    pinned: Vec<Arc<Entry>>,
+    /// The others, the newest first.
+    entries: Vec<Arc<Entry>>,
+    /// Whether this was made of several histories just now.
+    #[serde(skip_serializing)]
+    is_joined: bool,
+}
+
+/// A history as an index has it: of this version, or of one that had tabs.
+#[derive(Deserialize)]
+struct Saved {
+    next: u64,
+    pinned: Option<Vec<Arc<Entry>>>,
+    entries: Option<Vec<Arc<Entry>>>,
+    tabs: Option<Vec<SavedTab>>,
+}
+
+/// One of the histories of an earlier version. Its name is not taken over.
+#[derive(Deserialize)]
+struct SavedTab {
+    id: u64,
+    pinned: Vec<Arc<Entry>>,
+    entries: Vec<Arc<Entry>>,
+}
+
+impl TryFrom<Saved> for History {
+    type Error = &'static str;
+
+    fn try_from(saved: Saved) -> Result<Self, Self::Error> {
+        let mut history = match (saved.pinned, saved.entries, saved.tabs) {
+            (Some(pinned), Some(entries), None) => Self {
+                next: saved.next,
+                pinned,
+                entries,
+                is_joined: false,
+            },
+            (None, None, Some(tabs)) => Self::of_tabs(saved.next, tabs),
+            // Taking it for an empty one would write over it.
+            _ => return Err("not a history"),
+        };
+        history.repair();
+        Ok(history)
+    }
 }
 
 impl Default for History {
     fn default() -> Self {
         Self {
             next: 1,
-            tabs: vec![Tab::new(HISTORY, HISTORY_NAME)],
+            pinned: Vec::new(),
+            entries: Vec::new(),
+            is_joined: false,
         }
     }
 }
 
 impl History {
-    /// Every tab, the default one first.
-    pub fn tabs(&self) -> &[Tab] {
-        &self.tabs
+    /// One history of the tabs that earlier versions had. The pinned entries of the default tab come
+    /// first, then those of the others in their order; everything else is sorted by its time. What
+    /// was in several tabs is there once, pinned if it was in one of them, with the formats and the
+    /// notes of all.
+    fn of_tabs(next: u64, mut tabs: Vec<SavedTab>) -> Self {
+        /// The tab that received what was copied.
+        const DEFAULT: u64 = 0;
+        tabs.sort_by_key(|tab| tab.id != DEFAULT);
+        let is_joined = tabs.iter().any(|tab| tab.id != DEFAULT);
+        let mut history = Self {
+            next,
+            is_joined,
+            ..Self::default()
+        };
+        let mut pinned = Vec::new();
+        let mut entries = Vec::new();
+        for tab in tabs {
+            pinned.extend(tab.pinned);
+            entries.push(tab.entries);
+        }
+        // Where the entry with a digest is.
+        let mut places: HashMap<String, (bool, usize)> = HashMap::new();
+        let mut others: Vec<Arc<Entry>> = Vec::new();
+        let all = pinned.into_iter().map(|entry| (true, entry));
+        for (is_pinned, entry) in all.chain(entries.into_iter().flatten().map(|it| (false, it))) {
+            let twin = match places.get(&entry.digest) {
+                Some((true, index)) => &mut history.pinned[*index],
+                Some((false, index)) => &mut others[*index],
+                None => {
+                    let list = match is_pinned {
+                        true => &mut history.pinned,
+                        false => &mut others,
+                    };
+                    places.insert(entry.digest.clone(), (is_pinned, list.len()));
+                    list.push(entry);
+                    continue;
+                }
+            };
+            Arc::make_mut(twin).join(&entry);
+        }
+        history.insert_by_time(others);
+        history
     }
 
-    /// Puts right what an index edited by hand may have wrong: the default tab exists and is first,
-    /// and no name is given twice.
-    pub(crate) fn repair(&mut self) {
-        match self.tabs.iter().position(|tab| tab.id == HISTORY) {
-            Some(0) => {}
-            Some(index) => self.tabs[..=index].rotate_right(1),
-            None => self.tabs.insert(0, Tab::new(HISTORY, HISTORY_NAME)),
-        }
-        let mut tabs = HashSet::new();
-        self.tabs.retain(|tab| tabs.insert(tab.id));
+    /// Whether this was made of several histories when it was read. Then there may be more entries
+    /// than the [`Limits`] allow, which did not count for those.
+    pub(crate) fn is_joined(&self) -> bool {
+        self.is_joined
+    }
+
+    /// The pinned entries, in the order that the user gave them.
+    pub fn pinned(&self) -> &[Arc<Entry>] {
+        &self.pinned
+    }
+
+    /// The others, the newest first.
+    pub fn entries(&self) -> &[Arc<Entry>] {
+        &self.entries
+    }
+
+    /// The pinned entries, then the others.
+    pub fn all(&self) -> impl Iterator<Item = &Arc<Entry>> {
+        self.pinned.iter().chain(&self.entries)
+    }
+
+    /// Puts right what an index edited by hand may have wrong: no name is given twice.
+    fn repair(&mut self) {
         let mut seen = HashSet::new();
-        for tab in &mut self.tabs {
-            tab.pinned.retain(|entry| seen.insert(entry.id));
-            tab.entries.retain(|entry| seen.insert(entry.id));
-        }
-        let entries = seen.iter().map(|id| id.0).max().unwrap_or(0);
-        let tabs = tabs.iter().map(|id| id.0).max().unwrap_or(0);
-        self.next = self.next.max(entries.max(tabs).saturating_add(1));
+        self.pinned.retain(|entry| seen.insert(entry.id));
+        self.entries.retain(|entry| seen.insert(entry.id));
+        let last = seen.iter().map(|id| id.0).max().unwrap_or(0);
+        self.next = self.next.max(last.saturating_add(1));
     }
 
     /// Changes every entry, or drops it.
     pub(crate) fn retain_mut(&mut self, mut keep: impl FnMut(&mut Entry) -> bool) {
-        for tab in &mut self.tabs {
-            for list in [&mut tab.pinned, &mut tab.entries] {
-                list.retain_mut(|entry| keep(Arc::make_mut(entry)));
-            }
+        for list in [&mut self.pinned, &mut self.entries] {
+            list.retain_mut(|entry| keep(Arc::make_mut(entry)));
         }
+    }
+
+    /// Drops every secret, the pinned ones as well. Whether there was one.
+    pub(crate) fn drop_secrets(&mut self) -> bool {
+        let before = self.pinned.len() + self.entries.len();
+        for list in [&mut self.pinned, &mut self.entries] {
+            list.retain(|entry| !entry.is_secret());
+        }
+        before != self.pinned.len() + self.entries.len()
     }
 
     fn next(&mut self) -> u64 {
@@ -339,79 +433,64 @@ impl History {
         next
     }
 
-    fn tab_mut(&mut self, id: TabId) -> Result<&mut Tab> {
-        let tab = self.tabs.iter_mut().find(|tab| tab.id == id);
-        tab.ok_or(ClipboardError::NoSuchTab)
-    }
-
-    /// A tab.
-    pub fn tab(&self, id: TabId) -> Option<&Tab> {
-        self.tabs.iter().find(|tab| tab.id == id)
-    }
-
-    /// Where an entry is: its tab, whether it is pinned, and its place there.
-    fn find(&self, id: EntryId) -> Option<(usize, bool, usize)> {
-        self.tabs.iter().enumerate().find_map(|(tab, list)| {
-            let find = |list: &[Arc<Entry>]| list.iter().position(|entry| entry.id == id);
-            find(&list.pinned)
-                .map(|index| (tab, true, index))
-                .or_else(|| find(&list.entries).map(|index| (tab, false, index)))
-        })
-    }
-
-    fn list(&mut self, tab: usize, pinned: bool) -> &mut Vec<Arc<Entry>> {
-        let tab = &mut self.tabs[tab];
-        if pinned {
-            &mut tab.pinned
-        } else {
-            &mut tab.entries
+    fn list(&mut self, pinned: bool) -> &mut Vec<Arc<Entry>> {
+        match pinned {
+            true => &mut self.pinned,
+            false => &mut self.entries,
         }
+    }
+
+    /// Whether the first entry that `is_it` is pinned, and its place there.
+    fn position(&self, is_it: impl Fn(&Entry) -> bool) -> Option<(bool, usize)> {
+        let find = |list: &[Arc<Entry>]| list.iter().position(|entry| is_it(entry));
+        find(&self.pinned)
+            .map(|index| (true, index))
+            .or_else(|| find(&self.entries).map(|index| (false, index)))
+    }
+
+    fn find(&self, id: EntryId) -> Option<(bool, usize)> {
+        self.position(|entry| entry.id == id)
     }
 
     /// An entry.
     pub fn entry(&self, id: EntryId) -> Option<&Arc<Entry>> {
-        self.tabs
-            .iter()
-            .flat_map(Tab::all)
-            .find(|entry| entry.id == id)
+        self.all().find(|entry| entry.id == id)
     }
 
     /// Whether the entry is pinned.
     pub fn is_pinned(&self, id: EntryId) -> bool {
-        self.find(id).is_some_and(|(_, pinned, _)| pinned)
+        self.find(id).is_some_and(|(pinned, _)| pinned)
     }
 
-    /// The tab of the entry.
-    pub fn tab_of(&self, id: EntryId) -> Option<TabId> {
-        self.find(id).map(|(tab, ..)| self.tabs[tab].id)
-    }
-
-    /// Adds something that was copied, on top of the default history. The same thing moves to the
-    /// top instead of being added again, and stays where it is if it is pinned; it takes the
-    /// formats of the new copy. A format that the new copy does not have is kept: copying the plain
-    /// text of a formatted entry does not take its formatting away. The id of `entry` does not
-    /// matter.
+    /// Adds something that was copied, on top. The same thing moves to the top instead of being added
+    /// again, and stays where it is if it is pinned; it takes the formats of the new copy. A format
+    /// that the new copy does not have is kept: copying the plain text of a formatted entry does not
+    /// take its formatting away. The id of `entry` does not matter.
+    ///
+    /// A text that is there as a secret stays one when it is copied once more without the mark, and
+    /// one that is there without becomes a secret, unless the user pinned it.
     pub fn add(&mut self, mut entry: Entry) -> EntryId {
-        let history = &mut self.tabs[0];
-        if let Some((pinned, index)) = history.same(&entry.digest) {
-            let list = if pinned {
-                &mut history.pinned
-            } else {
-                &mut history.entries
-            };
-            let old = &list[index];
+        if let Some((pinned, index)) = self.position(|it| it.digest == entry.digest) {
+            let old = self.list(pinned)[index].clone();
+            let app = entry.app.take().or_else(|| old.app.clone());
+            if old.is_secret() || (pinned && entry.is_secret()) {
+                entry = Entry {
+                    copied: entry.copied,
+                    ..(*old).clone()
+                };
+            }
+            entry.app = app;
             entry.id = old.id;
             entry.note.clone_from(&old.note);
             entry.copies = old.copies.saturating_add(1);
-            entry.keep_formats_of(old);
-            if entry.app.is_none() {
-                entry.app.clone_from(&old.app);
+            if !entry.is_secret() {
+                entry.keep_formats_of(&old);
             }
             let id = entry.id;
             if pinned {
-                list[index] = Arc::new(entry);
+                self.pinned[index] = Arc::new(entry);
             } else {
-                list.remove(index);
+                self.entries.remove(index);
                 self.push(entry);
             }
             return id;
@@ -422,61 +501,69 @@ impl History {
         id
     }
 
-    /// Puts it on top of the default history.
+    /// Puts it on top of the entries that are not pinned.
     fn push(&mut self, mut entry: Entry) {
-        let entries = &mut self.tabs[0].entries;
         // Clocks are set back now and then; the top stays the newest.
-        let newest = entries.first().map_or(0, |first| first.copied);
+        let newest = self.entries.first().map_or(0, |first| first.copied);
         entry.copied = entry.copied.max(newest);
-        entries.insert(0, Arc::new(entry));
+        self.entries.insert(0, Arc::new(entry));
     }
 
-    /// Notes that an entry was used at this time. In the default history it moves to the top.
+    /// Notes that an entry was used at this time, which moves it to the top unless it is pinned.
     pub fn used(&mut self, id: EntryId, now: u64) {
-        let Some((tab, pinned, index)) = self.find(id) else {
-            return;
-        };
-        if tab == 0 && !pinned {
-            let entry = self.tabs[0].entries.remove(index);
-            let mut entry = Arc::unwrap_or_clone(entry);
+        if let Some((false, index)) = self.find(id) {
+            let mut entry = Arc::unwrap_or_clone(self.entries.remove(index));
             entry.copied = now;
             self.push(entry);
         }
     }
 
+    /// Puts entries among the ones that are not pinned by their time, above the ones of the same
+    /// time.
+    fn insert_by_time(&mut self, mut new: Vec<Arc<Entry>>) {
+        // Stable, so that two of the same time stay as they are.
+        new.sort_by_key(|entry| std::cmp::Reverse(entry.copied));
+        let mut merged = Vec::with_capacity(self.entries.len() + new.len());
+        let mut new = new.into_iter().peekable();
+        for old in self.entries.drain(..) {
+            while let Some(entry) = new.next_if(|entry| entry.copied >= old.copied) {
+                merged.push(entry);
+            }
+            merged.push(old);
+        }
+        merged.extend(new);
+        self.entries = merged;
+    }
+
     /// Takes the entries out for which `is_wanted` holds, in one pass over every list.
     fn take_where(&mut self, mut is_wanted: impl FnMut(&Entry, bool) -> bool) -> Vec<Taken> {
         let mut taken = Vec::new();
-        for list in &mut self.tabs {
-            let id = list.id;
-            for (pinned, entries) in [(true, &mut list.pinned), (false, &mut list.entries)] {
-                let mut index = 0;
-                entries.retain(|entry| {
-                    let goes = is_wanted(entry, pinned);
-                    if goes {
-                        taken.push(Taken {
-                            tab: id,
-                            pinned,
-                            index,
-                            entry: entry.clone(),
-                        });
-                    }
-                    index += 1;
-                    !goes
-                });
-            }
+        for (pinned, entries) in [(true, &mut self.pinned), (false, &mut self.entries)] {
+            let mut index = 0;
+            entries.retain(|entry| {
+                let goes = is_wanted(entry, pinned);
+                if goes {
+                    let entry = entry.clone();
+                    taken.push(Taken {
+                        pinned,
+                        index,
+                        entry,
+                    });
+                }
+                index += 1;
+                !goes
+            });
         }
         taken
     }
 
     /// Entries by their ids, in this order, without those that are gone.
-    pub fn entries(&self, ids: &[EntryId]) -> Vec<Arc<Entry>> {
+    pub fn by_ids(&self, ids: &[EntryId]) -> Vec<Arc<Entry>> {
         if let [id] = ids {
             return self.entry(*id).cloned().into_iter().collect();
         }
         let wanted: HashSet<_> = ids.iter().collect();
-        let all = self.tabs.iter().flat_map(Tab::all);
-        let found = all.filter(|entry| wanted.contains(&entry.id));
+        let found = self.all().filter(|entry| wanted.contains(&entry.id));
         let found: HashMap<_, _> = found.map(|entry| (entry.id, entry)).collect();
         let found = ids.iter().filter_map(|id| found.get(id));
         found.map(|entry| Arc::clone(entry)).collect()
@@ -488,30 +575,27 @@ impl History {
         let mut taken = self
             .take_where(|entry, is_pinned| is_pinned != pinned && places.contains_key(&entry.id));
         taken.sort_by_key(|taken| places.get(&taken.entry.id));
-        for list in &mut self.tabs {
-            let of_tab = taken.extract_if(.., |taken| taken.tab == list.id);
-            let new = of_tab.map(|taken| taken.entry);
-            if pinned {
-                list.pinned.extend(new);
-            } else {
-                let new = new.collect();
-                list.insert_by_time(new);
-            }
+        let new = taken.into_iter().map(|taken| taken.entry);
+        if pinned {
+            self.pinned.extend(new);
+        } else {
+            self.insert_by_time(new.collect());
         }
     }
 
     /// Moves a pinned entry up or down among the pinned ones by this many places. Whether it moved.
     pub fn move_pin(&mut self, id: EntryId, by: isize) -> bool {
-        let Some((tab, true, index)) = self.find(id) else {
+        let Some((true, index)) = self.find(id) else {
             return false;
         };
-        let pinned = &mut self.tabs[tab].pinned;
-        let to = index.saturating_add_signed(by).min(pinned.len() - 1);
+        let to = index
+            .saturating_add_signed(by)
+            .min(self.pinned.len().saturating_sub(1));
         if to == index {
             return false;
         }
-        let entry = pinned.remove(index);
-        pinned.insert(to, entry);
+        let entry = self.pinned.remove(index);
+        self.pinned.insert(to, entry);
         true
     }
 
@@ -524,43 +608,23 @@ impl History {
         }
     }
 
-    /// Puts entries back where they were. If a tab is gone, they go to the default history; what was
-    /// copied again meanwhile is not doubled.
+    /// Puts entries back where they were. What was copied again meanwhile is not doubled.
     pub fn restore(&mut self, removed: Removed) {
-        let mut ids: HashSet<_> = (self.tabs.iter().flat_map(Tab::all))
-            .map(|entry| entry.id)
-            .collect();
-        let tabs: HashSet<_> = self.tabs.iter().map(|tab| tab.id).collect();
-        let mut removed = removed.entries;
-        for list in &mut self.tabs {
-            let is_here = |taken: &mut Taken| {
-                taken.tab == list.id || (list.id == HISTORY && !tabs.contains(&taken.tab))
-            };
-            let mut back: Vec<Taken> = removed.extract_if(.., is_here).collect();
-            if back.is_empty() {
-                continue;
-            }
-            let mut digests = list.digests();
-            back.retain(|taken| {
-                !ids.contains(&taken.entry.id) && digests.insert(taken.entry.digest.clone())
-            });
-            ids.extend(back.iter().map(|taken| taken.entry.id));
-            let (pinned, others): (Vec<_>, Vec<_>) =
-                back.into_iter().partition(|taken| taken.pinned);
-            put_back(&mut list.pinned, pinned);
-            if list.id == HISTORY {
-                list.insert_by_time(others.into_iter().map(|taken| taken.entry).collect());
-            } else {
-                put_back(&mut list.entries, others);
-            }
-        }
+        let mut ids: HashSet<_> = self.all().map(|entry| entry.id).collect();
+        let mut digests: HashSet<_> = self.all().map(|entry| entry.digest.clone()).collect();
+        let mut back = removed.entries;
+        back.retain(|taken| {
+            ids.insert(taken.entry.id) && digests.insert(taken.entry.digest.clone())
+        });
+        let (pinned, others): (Vec<_>, Vec<_>) = back.into_iter().partition(|taken| taken.pinned);
+        put_back(&mut self.pinned, pinned);
+        self.insert_by_time(others.into_iter().map(|taken| taken.entry).collect());
     }
 
-    /// Adds entries to the pinned ones of the default history, without those that are pinned there
-    /// already. One that is there and not pinned is pinned. Returns how many are new.
+    /// Adds entries to the pinned ones, without those that are pinned already. One that is there and
+    /// not pinned is pinned. Returns how many are new.
     pub fn add_pinned(&mut self, new: Vec<Entry>) -> usize {
-        let history = &self.tabs[0];
-        let mut pinned: HashSet<String> = (history.pinned.iter())
+        let mut pinned: HashSet<String> = (self.pinned.iter())
             .map(|entry| entry.digest.clone())
             .collect();
         let new: Vec<_> = (new.into_iter())
@@ -568,7 +632,7 @@ impl History {
             .collect();
         let digests: HashSet<&str> = new.iter().map(|entry| entry.digest.as_str()).collect();
         let mut old: HashMap<String, Arc<Entry>> = HashMap::new();
-        (self.tabs[0].entries).retain(|entry| {
+        self.entries.retain(|entry| {
             let is_same = digests.contains(entry.digest.as_str());
             if is_same {
                 old.insert(entry.digest.clone(), entry.clone());
@@ -578,6 +642,11 @@ impl History {
         let count = new.len();
         for mut entry in new {
             match old.get(&entry.digest) {
+                // It stays hidden.
+                Some(old) if old.is_secret() => {
+                    self.pinned.push(old.clone());
+                    continue;
+                }
                 Some(old) => {
                     entry.id = old.id;
                     entry.copies = old.copies;
@@ -589,162 +658,58 @@ impl History {
                 }
                 None => entry.id = EntryId(self.next()),
             }
-            self.tabs[0].pinned.push(Arc::new(entry));
+            self.pinned.push(Arc::new(entry));
         }
         count
     }
 
-    /// Takes out everything of one tab, or of all, but the pinned entries unless they are asked for.
-    pub fn clear(&mut self, tab: Option<TabId>, pinned: bool) -> Removed {
-        let mut removed = Removed::default();
-        for list in &mut self.tabs {
-            if tab.is_some_and(|tab| tab != list.id) {
-                continue;
-            }
-            let id = list.id;
-            let taken = |pinned| {
-                move |(index, entry)| Taken {
-                    tab: id,
-                    pinned,
-                    index,
-                    entry,
-                }
-            };
-            if pinned {
-                let pins = list.pinned.drain(..).enumerate();
-                removed.entries.extend(pins.map(taken(true)));
-            }
-            let entries = list.entries.drain(..).enumerate();
-            removed.entries.extend(entries.map(taken(false)));
+    /// Takes everything out, but the pinned entries unless they are asked for.
+    pub fn clear(&mut self, pinned: bool) -> Removed {
+        Removed {
+            entries: self.take_where(|_, is_pinned| pinned || !is_pinned),
+            era: 0,
         }
-        removed
     }
 
     /// Changes an entry in its place.
     pub fn change(&mut self, id: EntryId, change: impl FnOnce(&mut Entry)) -> Result<()> {
-        let (tab, pinned, index) = self.find(id).ok_or(ClipboardError::NoSuchEntry)?;
-        let entry = Arc::make_mut(&mut self.list(tab, pinned)[index]);
+        let (pinned, index) = self.find(id).ok_or(ClipboardError::NoSuchEntry)?;
+        let entry = Arc::make_mut(&mut self.list(pinned)[index]);
         change(entry);
         entry.id = id;
-        Ok(())
-    }
-
-    /// Moves entries to another tab, or puts copies there. What the tab has already is not doubled.
-    pub fn put_in(&mut self, ids: &[EntryId], tab: TabId, copy: bool) -> Result<()> {
-        let mut digests = (self.tab(tab)).ok_or(ClipboardError::NoSuchTab)?.digests();
-        let places = places_of(ids);
-        let own: HashSet<_> = (self.tab(tab).into_iter().flat_map(Tab::all))
-            .map(|entry| entry.id)
-            .collect();
-        let is_wanted = |entry: &Entry| places.contains_key(&entry.id) && !own.contains(&entry.id);
-        let mut found: Vec<(bool, Arc<Entry>)> = if copy {
-            let mut found = Vec::new();
-            for list in &self.tabs {
-                for (pinned, entries) in [(true, &list.pinned), (false, &list.entries)] {
-                    let wanted = entries.iter().filter(|entry| is_wanted(entry));
-                    found.extend(wanted.map(|entry| (pinned, entry.clone())));
-                }
-            }
-            found
-        } else {
-            let taken = self.take_where(|entry, _| is_wanted(entry)).into_iter();
-            taken.map(|taken| (taken.pinned, taken.entry)).collect()
-        };
-        found.sort_by_key(|(_, entry)| places.get(&entry.id));
-        found.retain(|(_, entry)| digests.insert(entry.digest.clone()));
-        if copy {
-            for (_, entry) in &mut found {
-                Arc::make_mut(entry).id = EntryId(self.next());
-            }
-        }
-        let target = self.tab_mut(tab)?;
-        let (pinned, others): (Vec<_>, Vec<_>) = found.into_iter().partition(|(pinned, _)| *pinned);
-        let entries = |list: Vec<(bool, Arc<Entry>)>| list.into_iter().map(|(_, entry)| entry);
-        target.pinned.extend(entries(pinned));
-        if tab == HISTORY {
-            target.insert_by_time(entries(others).collect());
-        } else {
-            // The first one ends up on top.
-            target.entries.splice(0..0, entries(others));
-        }
-        Ok(())
-    }
-
-    fn check_name(&self, name: &str, except: Option<TabId>) -> Result<String> {
-        let name = name.trim();
-        if name.is_empty() {
-            return Err(ClipboardError::TabName("the tab needs a name"));
-        }
-        let taken = (self.tabs.iter())
-            .any(|tab| Some(tab.id) != except && tab.name.eq_ignore_ascii_case(name));
-        if taken {
-            return Err(ClipboardError::TabName("another tab has this name"));
-        }
-        Ok(name.to_owned())
-    }
-
-    /// Adds a tab after the others.
-    pub fn add_tab(&mut self, name: &str) -> Result<TabId> {
-        let name = self.check_name(name, None)?;
-        let id = TabId(self.next());
-        self.tabs.push(Tab::new(id, name));
-        Ok(id)
-    }
-
-    /// Gives a tab another name.
-    pub fn rename_tab(&mut self, id: TabId, name: &str) -> Result<()> {
-        if id == HISTORY {
-            return Err(ClipboardError::DefaultTab);
-        }
-        let name = self.check_name(name, Some(id))?;
-        self.tab_mut(id)?.name = name;
-        Ok(())
-    }
-
-    /// Removes a tab with everything in it.
-    pub fn remove_tab(&mut self, id: TabId) -> Result<()> {
-        if id == HISTORY {
-            return Err(ClipboardError::DefaultTab);
-        }
-        self.tab_mut(id)?;
-        self.tabs.retain(|tab| tab.id != id);
         Ok(())
     }
 
     /// What everything takes, in bytes. Data that several entries share counts once.
     pub fn size(&self) -> u64 {
         let mut seen = HashSet::new();
-        self.tabs
-            .iter()
-            .flat_map(Tab::all)
+        self.all()
             .map(|entry| {
                 let blobs = entry.blobs().filter(|blob| seen.insert(blob.hash()));
-                entry.text.len() as u64 + blobs.map(|blob| blob.size()).sum::<u64>()
+                entry.inline_size() + blobs.map(|blob| blob.size()).sum::<u64>()
             })
             .sum()
     }
 
-    /// Drops the oldest entries of the default history until the limits hold. Pinned entries and
-    /// other tabs are never touched, and neither is the newest entry. Returns how many were dropped.
+    /// Drops the oldest entries until the limits hold. Pinned entries are never touched, and neither
+    /// is the newest entry. Returns how many were dropped.
     pub fn trim(&mut self, limits: &Limits, now: u64) -> usize {
-        let before = self.tabs[0].entries.len();
-        self.tabs[0].entries.truncate(limits.entries);
+        let before = self.entries.len();
+        self.entries.truncate(limits.entries);
         if let Some(age) = limits.age {
             let oldest = now.saturating_sub(age);
-            let entries = &mut self.tabs[0].entries;
-            entries.truncate(entries.partition_point(|entry| entry.copied >= oldest));
+            let fresh = self.entries.partition_point(|entry| entry.copied >= oldest);
+            self.entries.truncate(fresh);
         }
         // Adding up what is shared takes a set, so it is only done when the plain sum is too much.
-        let rough: u64 = (self.tabs.iter().flat_map(Tab::all))
-            .map(|entry| entry.size())
-            .sum();
+        let rough: u64 = self.all().map(|entry| entry.size()).sum();
         if rough > limits.bytes {
             let mut size = self.size();
-            while size > limits.bytes && self.tabs[0].entries.len() > 1 {
+            while size > limits.bytes && self.entries.len() > 1 {
                 let mut over = size - limits.bytes;
                 // Drop as many as it takes if nothing is shared, then look again.
-                while over > 0 && self.tabs[0].entries.len() > 1 {
-                    let Some(entry) = self.tabs[0].entries.pop() else {
+                while over > 0 && self.entries.len() > 1 {
+                    let Some(entry) = self.entries.pop() else {
                         break;
                     };
                     over = over.saturating_sub(entry.size().max(1));
@@ -752,7 +717,7 @@ impl History {
                 size = self.size();
             }
         }
-        before - self.tabs[0].entries.len()
+        before - self.entries.len()
     }
 }
 

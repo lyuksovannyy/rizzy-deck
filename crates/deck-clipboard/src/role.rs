@@ -33,8 +33,8 @@ pub enum Role {
     /// A note that a clipboard manager put there what was on a clipboard before, by itself. Nobody
     /// copied anything.
     Reoffer,
-    /// The content is a secret, which no history may keep. An offer has this only while its content
-    /// is to stay one; see [`Backend::set`](crate::backend::Backend::set).
+    /// The content is a secret, which a history keeps only as [`Passwords`](crate::Passwords) says. An
+    /// offer has this only while its content is to stay one; see [`Backend::set`](crate::backend::Backend::set).
     Secret,
 }
 

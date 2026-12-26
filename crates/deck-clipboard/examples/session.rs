@@ -8,7 +8,7 @@
 
 use deck_clipboard::backend::{self, Backend};
 use deck_clipboard::content::{Content, HTML, PNG, TEXT, URIS, uris_of};
-use deck_clipboard::{Config, Engine, Event, Kind, Options, Skipped};
+use deck_clipboard::{Config, Engine, Event, Kind, Options, Passwords, Skipped};
 use std::io::Read as _;
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
@@ -151,7 +151,7 @@ fn check(engine: &Engine, ours: &dyn Backend) -> Outcome {
         let start = Instant::now();
         holders.push(copy(what)?);
         expect(&format!("{what}: recorded"), news(5000))?;
-        let entry = engine.snapshot().tabs[0].entries[0].clone();
+        let entry = engine.snapshot().entries[0].clone();
         let is_same = match kind {
             Kind::Files => engine.content_of(&entry)?.files() == content(what).files(),
             _ => engine.content_of(&entry)? == content(what),
@@ -163,7 +163,22 @@ fn check(engine: &Engine, ours: &dyn Backend) -> Outcome {
         println!("     after {:?}", start.elapsed());
     }
     holders.push(copy("secret")?);
-    expect("secret: not recorded", !news(700))?;
+    expect("secret: recorded", news(5000))?;
+    let entry = engine.snapshot().entries[0].clone();
+    let is_hidden = entry.is_secret() && entry.text.is_empty();
+    expect("secret: hidden", is_hidden)?;
+    let put = ours.set(&engine.content_of(&entry)?, false)?;
+    let is_marked = ours.has(put) && ours.current()?.sensitive;
+    expect("secret: marked again when it is put back", is_marked)?;
+    drop(engine.remove(&[entry.id]));
+    let none = Config {
+        passwords: Passwords::Never,
+        ..engine.config()
+    };
+    engine.configure(none)?;
+    news(700);
+    holders.push(copy("secret")?);
+    expect("secret: not recorded if none are wanted", !news(700))?;
     expect("secret: refused", {
         matches!(
             engine.capture(),
@@ -171,7 +186,7 @@ fn check(engine: &Engine, ours: &dyn Backend) -> Outcome {
         )
     })?;
 
-    let entries = engine.snapshot().tabs[0].entries.clone();
+    let entries = engine.snapshot().entries.clone();
     for (entry, (what, _)) in entries.iter().rev().zip(kinds) {
         let content = engine.content_of(entry)?;
         let put = ours.set(&content, false)?;

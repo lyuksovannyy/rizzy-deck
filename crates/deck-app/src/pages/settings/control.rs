@@ -32,6 +32,8 @@ const TYPING_PAUSE: Duration = Duration::from_millis(600);
 const MAX_SLIDER_STEPS: f64 = 400.0;
 /// More options than this do not fit next to each other.
 const MAX_SEGMENTS: usize = 4;
+/// Nor do options with more letters than this together.
+const MAX_LETTERS: usize = 48;
 /// The width of text fields and sliders, in design pixels.
 const WIDTH: f32 = 240.0;
 const GLASS: &str = "appearance.glass";
@@ -252,7 +254,7 @@ impl SettingControl {
                     Kind::Number(field)
                 }
             }
-            SettingKind::Choice { options } if options.len() <= MAX_SEGMENTS => Kind::Segments,
+            SettingKind::Choice { options } if fits_in_a_row(options) => Kind::Segments,
             SettingKind::Choice { options } => {
                 let selected = option_index(options, value);
                 let items = options
@@ -1064,6 +1066,12 @@ fn as_shortcut(value: Option<&Value>) -> Option<Shortcut> {
 
 fn as_accent(value: Option<&Value>) -> Option<Accent> {
     value?.as_str()?.parse().ok()
+}
+
+/// Whether the options are few and short enough to stand next to each other.
+fn fits_in_a_row(options: &[(Value, String)]) -> bool {
+    let letters = options.iter().map(|(_, label)| label.chars().count());
+    options.len() <= MAX_SEGMENTS && letters.sum::<usize>() <= MAX_LETTERS
 }
 
 /// The option with this value. A whole number may be stored as either kind of number.

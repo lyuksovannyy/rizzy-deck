@@ -142,6 +142,13 @@ pub fn is_ignored(list: &[String], app: &SourceApp) -> bool {
     })
 }
 
+/// [`is_ignored`] for what an application marked as a secret. That a password manager is on the list
+/// does not matter then: what becomes of passwords is a setting of its own, and the list is for what
+/// is copied there without a mark.
+pub fn is_ignored_for_secrets(list: &[String], app: &SourceApp) -> bool {
+    let others = list.iter().filter(|entry| !is_password_manager(entry));
+    is_ignored(&others.cloned().collect::<Vec<_>>(), app)
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -210,6 +217,16 @@ mod tests {
         let blank = [String::new(), "  ".into(), ".".into()];
         assert!(!is_ignored(&blank, &app("Firefox", &["firefox"])));
         assert!(!is_ignored(&blank, &SourceApp::default()));
+    }
+
+    #[test]
+    fn secrets_come_from_password_managers_unless_the_user_named_the_app() {
+        let list = ["KeePassXC".to_owned(), "Signal".to_owned()];
+        assert!(!is_ignored_for_secrets(
+            &list,
+            &app("KeePassXC", &["keepassxc"])
+        ));
+        assert!(is_ignored_for_secrets(&list, &app("Signal", &["signal"])));
     }
 
     #[test]

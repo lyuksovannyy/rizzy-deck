@@ -1,6 +1,6 @@
 //! What the list shows and what is selected in it, without a window.
 
-use deck_clipboard::{Entry, EntryId, Found, HISTORY, Kind, Search, Tab, TabId};
+use deck_clipboard::{Entry, EntryId, Found, Kind, Search, Snapshot};
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -13,13 +13,12 @@ pub enum Line {
     Row(usize),
 }
 
-/// The entries of a tab that match, and the selection.
+/// The entries that match, and the selection.
 ///
 /// One entry is the current one, which the keys move. Several can be marked, for actions on all of
 /// them.
 #[derive(Debug, Default)]
 pub struct List {
-    tab: TabId,
     search: Search,
     rows: Vec<Arc<Entry>>,
     /// How many of `rows` are pinned; they come first.
@@ -34,22 +33,17 @@ pub struct List {
 }
 
 impl List {
-    /// The tab that is shown.
-    pub fn tab(&self) -> TabId {
-        self.tab
-    }
-
     /// The kind that is shown, if not all are.
     pub fn kind(&self) -> Option<Kind> {
         self.search.kind
     }
 
-    /// What finds the entries of the tab, for running it elsewhere.
+    /// What finds the entries, for running it elsewhere.
     pub fn searching(&self) -> &Search {
         &self.search
     }
 
-    /// Whether not all of the tab is shown.
+    /// Whether not all entries are shown.
     pub fn is_filtered(&self) -> bool {
         self.search.kind.is_some() || !self.search.query.trim().is_empty()
     }
@@ -120,15 +114,7 @@ impl List {
         }
     }
 
-    /// Goes to another tab, whose entries follow with [`Self::take`]. The selection starts anew.
-    pub fn set_tab(&mut self, tab: TabId) {
-        if self.tab != tab {
-            self.tab = tab;
-            self.forget();
-        }
-    }
-
-    /// Searches for something else; as [`Self::set_tab`].
+    /// Searches for something else, whose entries follow with [`Self::take`]. The selection starts anew.
     pub fn set_query(&mut self, query: &str) {
         if self.search.query != query {
             query.clone_into(&mut self.search.query);
@@ -136,7 +122,7 @@ impl List {
         }
     }
 
-    /// Wants entries of one kind, or all of them; as [`Self::set_tab`].
+    /// Wants entries of one kind, or all of them; as [`Self::set_query`].
     pub fn set_kind(&mut self, kind: Option<Kind>) {
         if self.search.kind != kind {
             self.search.kind = kind;
@@ -144,10 +130,9 @@ impl List {
         }
     }
 
-    /// Shows this tab.
-    pub fn show(&mut self, tab: &Tab) {
-        self.set_tab(tab.id);
-        self.take(self.search.run(tab));
+    /// Shows this history.
+    pub fn show(&mut self, history: &Snapshot) {
+        self.take(self.search.run(history));
     }
 
     /// Shows what [`Self::searching`] found.
@@ -160,11 +145,7 @@ impl List {
 
         self.lines.clear();
         let is_searched = !self.search.query.trim().is_empty();
-        let rest = match self.tab {
-            _ if is_searched => "Results",
-            HISTORY => "Recent",
-            _ => "Entries",
-        };
+        let rest = if is_searched { "Results" } else { "Recent" };
         for row in 0..self.rows.len() {
             if self.pinned > 0 && row == 0 {
                 self.lines.push(Line::Header("Pinned"));
@@ -302,7 +283,7 @@ mod tests {
 
     fn list(engine: &Engine) -> List {
         let mut list = List::default();
-        list.show(&engine.snapshot().tabs[0]);
+        list.show(&engine.snapshot());
         list
     }
 
@@ -335,11 +316,11 @@ mod tests {
         let (_folder, engine, _) = engine(&["a", "b"]);
         let mut list = list(&engine);
         engine.add(Content::text("c"), None).unwrap();
-        list.show(&engine.snapshot().tabs[0]);
+        list.show(&engine.snapshot());
         assert_eq!(list.entry().unwrap().text, "c", "nobody chose \"b\"");
         list.move_by(1, false);
         engine.add(Content::text("d"), None).unwrap();
-        list.show(&engine.snapshot().tabs[0]);
+        list.show(&engine.snapshot());
         assert_eq!(list.entry().unwrap().text, "b");
     }
 
@@ -349,10 +330,10 @@ mod tests {
         let mut list = list(&engine);
         list.select(1);
         drop(engine.remove(&ids[1..2]));
-        list.show(&engine.snapshot().tabs[0]);
+        list.show(&engine.snapshot());
         assert_eq!(list.entry().unwrap().text, "a");
         drop(engine.remove(&ids[..1]));
-        list.show(&engine.snapshot().tabs[0]);
+        list.show(&engine.snapshot());
         assert_eq!(list.entry().unwrap().text, "c");
     }
 
@@ -362,7 +343,7 @@ mod tests {
         engine.set_pinned(&ids[..1], true);
         let mut list = list(&engine);
         list.set_query("word");
-        list.show(&engine.snapshot().tabs[0]);
+        list.show(&engine.snapshot());
         assert_eq!(texts(list.rows()), ["pinned word", "word"]);
         assert_eq!(list.current(), 0);
         assert_eq!(list.lines()[2], Line::Header("Results"));
@@ -390,7 +371,7 @@ mod tests {
         assert_eq!(list.targets().len(), 4);
         assert!(!list.targets_are_pinned());
         engine.set_pinned(&ids, true);
-        list.show(&engine.snapshot().tabs[0]);
+        list.show(&engine.snapshot());
         assert!(list.targets_are_pinned());
         list.move_by(1, false);
         assert_eq!(list.targets().len(), 1);
@@ -407,7 +388,7 @@ mod tests {
         list.move_by(50, false);
         assert_eq!(list.current(), 1);
         list.set_query("nothing like that");
-        list.show(&engine.snapshot().tabs[0]);
+        list.show(&engine.snapshot());
         assert!(list.targets().is_empty() && list.lines().is_empty());
         list.move_by(1, false);
         list.extend_to(3);

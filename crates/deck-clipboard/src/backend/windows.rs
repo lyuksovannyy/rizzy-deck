@@ -19,7 +19,7 @@
 //! metafile, or a picture that the program draws itself. Then the clipboard is not whole.
 
 use super::{Backend, Current, Offer, PutId, Received, Selection, Sink, USUAL_PASTE, Unread};
-use crate::content::{Content, HTML, PNG, RTF, TEXT, URIS, uris_of};
+use crate::content::{Content, HTML, KDE_SECRET, PNG, RTF, TEXT, URIS, uris_of};
 use crate::error::{ClipboardError, Result};
 use crate::ignore::SourceApp;
 use flume::{Receiver, Sender};
@@ -58,8 +58,9 @@ const BETWEEN_TRIES: Duration = Duration::from_millis(10);
 /// How long a caller waits for the thread.
 const ANSWER: Duration = Duration::from_secs(5);
 
-/// Marks of content that is not for a history. The first two are Microsoft's; the last is an older
-/// custom that password managers follow.
+/// Marks of content that is not for a history. The first three are Microsoft's; the last is an older
+/// custom that password managers follow. The third alone is no sign of a secret: it only keeps
+/// something from being sent to other computers, and nothing here does that.
 const EXCLUDE: &str = "ExcludeClipboardContentFromMonitorProcessing";
 const CAN_INCLUDE: &str = "CanIncludeInClipboardHistory";
 const CAN_UPLOAD: &str = "CanUploadToCloudClipboard";
@@ -763,7 +764,7 @@ impl Listener {
             if unsafe { EmptyClipboard() } == 0 {
                 return Err(last_error("emptying the clipboard"));
             }
-            if passing {
+            if passing || content.get(KDE_SECRET).is_some() {
                 open.write(self.formats.exclude, &[0; 4])?;
                 open.write(self.formats.can_include, &[0; 4])?;
                 open.write(self.formats.can_upload, &[0; 4])?;

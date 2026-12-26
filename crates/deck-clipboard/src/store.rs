@@ -19,7 +19,9 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 /// The format of the index. Raise it when an older version would lose something by saving.
-const VERSION: u32 = 1;
+///
+/// 1 had tabs, and no secrets. 2 is one history; see [`History`] for how the former is read.
+const VERSION: u32 = 2;
 
 /// Where the files are.
 #[derive(Debug, Clone)]

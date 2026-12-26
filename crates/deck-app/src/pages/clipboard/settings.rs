@@ -38,7 +38,10 @@ const GROUPS: [(&str, &[&str]); 4] = [
             "max_total",
         ],
     ),
-    ("Privacy", &["ignored_apps", "in_memory"]),
+    (
+        "Privacy",
+        &["passwords", "hide_sensitive", "ignored_apps", "in_memory"],
+    ),
 ];
 
 /// The view; see the module.
@@ -117,19 +120,17 @@ impl ClipboardSettingsView {
         }
         let seen = services.clipboard.engine().map(|engine| {
             let mut seen: Vec<String> = Vec::new();
-            for tab in engine.snapshot().tabs {
-                for app in tab.all().filter_map(|entry| entry.app.clone()) {
-                    let is_new = !seen.contains(&app)
-                        && !is_ignored(
-                            &ignored,
-                            &SourceApp {
-                                name: app.clone(),
-                                ids: Vec::new(),
-                            },
-                        );
-                    if is_new && seen.len() < SUGGESTIONS {
-                        seen.push(app);
-                    }
+            for app in engine.snapshot().all().filter_map(|it| it.app.clone()) {
+                let is_new = !seen.contains(&app)
+                    && !is_ignored(
+                        &ignored,
+                        &SourceApp {
+                            name: app.clone(),
+                            ids: Vec::new(),
+                        },
+                    );
+                if is_new && seen.len() < SUGGESTIONS {
+                    seen.push(app);
                 }
             }
             seen
@@ -193,7 +194,7 @@ impl ClipboardSettingsView {
             "This desktop does not show it to other programs.".to_owned()
         } else if is_apps && clipboard.ignores_nothing() {
             "These are recorded: this desktop does not tell which app you copy in. What a password \
-             manager marks as a secret is still never kept."
+             manager marks as secret still follows the setting Passwords."
                 .to_owned()
         } else {
             description

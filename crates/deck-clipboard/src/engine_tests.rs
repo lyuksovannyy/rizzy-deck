@@ -1,7 +1,6 @@
 use super::*;
 use crate::backend::fake::Fake;
 use crate::content::PNG;
-use crate::history::HISTORY;
 use crate::ignore::SourceApp;
 use std::sync::atomic::{AtomicU64, Ordering};
 use tempfile::TempDir;
@@ -59,11 +58,11 @@ impl Setup {
     }
 
     fn list(&self) -> Vec<Arc<Entry>> {
-        self.engine.snapshot().tabs[0].entries.clone()
+        self.engine.snapshot().entries.clone()
     }
 
     fn pins(&self) -> Vec<Arc<Entry>> {
-        self.engine.snapshot().tabs[0].pinned.clone()
+        self.engine.snapshot().pinned.clone()
     }
 
     fn texts(&self) -> Vec<String> {
@@ -147,9 +146,29 @@ fn every_format_comes_back_as_it_was() {
     assert_eq!(content(0).plain_text().unwrap(), "/tmp/a b\n/tmp/c");
 }
 
+fn passwords(passwords: Passwords) -> Config {
+    Config {
+        passwords,
+        ..Config::default()
+    }
+}
+
+/// A password as a password manager copies it.
+fn copy_secret(setup: &Setup, text: &str) {
+    setup.time.fetch_add(1, Ordering::Relaxed);
+    let secret = Content::text(text).with(content::KDE_SECRET, *b"secret");
+    setup.fake.copy(secret);
+}
+
+/// What would give a text away: the text, its digest, which confirms a guess, and its base64.
+fn traces(text: &str) -> [String; 3] {
+    let encoded = base64::Engine::encode(&base64::prelude::BASE64_STANDARD, text);
+    [text.to_owned(), hash_of(text.as_bytes()), encoded]
+}
+
 #[test]
-fn secrets_are_not_even_read() {
-    let setup = Setup::new(Config::default());
+fn secrets_are_not_even_read_if_none_are_wanted() {
+    let setup = Setup::new(passwords(Passwords::Never));
     let secret = Content::text("hunter2");
     setup
         .fake
@@ -159,15 +178,275 @@ fn secrets_are_not_even_read() {
     assert_eq!(setup.texts(), [""; 0]);
     assert_eq!(setup.fake.asked(), [""; 0]);
     assert_eq!(setup.engine.status().skipped, None);
-    // Not when the user pins the clipboard either.
+    // Not when the user pins the clipboard, nor by hand.
     setup.fake.copy_as(secret, true, None, Selection::Clipboard);
-    let refused = setup.engine.capture().unwrap_err();
-    assert!(matches!(
-        refused,
-        ClipboardError::NotKept(Skipped::Sensitive)
-    ));
+    for refused in [setup.engine.capture(), setup.engine.add(marked, None)] {
+        assert!(matches!(
+            refused,
+            Err(ClipboardError::NotKept(Skipped::Sensitive))
+        ));
+    }
     setup.engine.flush();
     assert_eq!(setup.files(), [""; 0]);
+    assert!(!is_on_disk(setup.dir.path(), "hunter2"));
+}
+
+#[test]
+fn a_secret_is_there_until_the_engine_stops_and_never_on_the_disk() {
+    assert_eq!(Config::default().passwords, Passwords::UntilQuit);
+    let setup = Setup::new(Config::default());
+    setup.copy("before");
+    copy_secret(&setup, "hunter2-correct-horse");
+    // One that is longer than what fits into the index.
+    let long = "long-secret ".repeat(3000);
+    copy_secret(&setup, &long);
+    let list = setup.list();
+    assert_eq!(list.len(), 3);
+    let (id, entry) = (list[1].id, &list[1]);
+    assert!(entry.is_secret());
+    assert_eq!((entry.text.as_str(), entry.text_size), ("", 0));
+    assert_eq!(entry.masked(1000), crate::Masked::secret());
+    assert_eq!(list[0].masked(1000), entry.masked(1000));
+
+    // Whatever is done with it.
+    setup.engine.set_pinned(&[id], true);
+    setup.engine.set_note(id, "the bank").unwrap();
+    setup.engine.used(list[0].id);
+    copy_secret(&setup, "hunter2-correct-horse");
+    // And cut out of the field where it was pasted, without a mark.
+    setup.copy("hunter2-correct-horse");
+    let merged = setup.engine.merge(&[list[2].id, id], "+").unwrap();
+    assert!(setup.engine.snapshot().entry(merged).unwrap().is_secret());
+    let removed = setup.engine.remove(&[list[0].id]);
+    setup.engine.flush();
+    setup.engine.restore(removed);
+    setup.engine.pause(None).unwrap();
+    setup.engine.resume().unwrap();
+    setup.engine.flush();
+    let dir = setup.dir.path();
+    for trace in [
+        traces("hunter2-correct-horse"),
+        traces(&long),
+        traces("before+hunter2-correct-horse"),
+    ] {
+        for trace in trace {
+            assert!(!is_on_disk(dir, &trace), "{trace}");
+        }
+    }
+    assert!(!is_on_disk(dir, "the bank"), "nor that there is one");
+    assert!(is_on_disk(dir, "before"));
+    assert_eq!(setup.files(), [""; 0]);
+
+    // It is pasted like anything else, and marked again.
+    let content = setup.engine.content(id).unwrap();
+    assert_eq!(content.plain_text().unwrap(), "hunter2-correct-horse");
+    assert!(content.get(content::KDE_SECRET).is_some());
+    assert_eq!(
+        setup.engine.text_of(&setup.pins()[0]).unwrap(),
+        "hunter2-correct-horse"
+    );
+    assert!(setup.engine.edit(id, "x").is_err());
+
+    let setup = setup.again(Config::default());
+    assert_eq!(setup.texts(), ["before"]);
+    assert!(setup.pins().is_empty());
+}
+
+#[test]
+fn no_search_finds_what_is_in_a_secret() {
+    let setup = Setup::new(passwords(Passwords::Always));
+    let app = SourceApp {
+        name: "Vault".into(),
+        ids: vec!["vault".into()],
+    };
+    let secret = Content::text("hunter2 zebra");
+    setup
+        .fake
+        .copy_as(secret, true, Some(app), Selection::Clipboard);
+    let found = |query: &str| {
+        let (query, kind) = (query.to_owned(), None);
+        let search = crate::Search { query, kind };
+        search.run(&setup.engine.snapshot()).entries.len()
+    };
+    for query in ["hunter2", "zebra", "h", "2", "hz", "vault hunter2", "•"] {
+        assert_eq!(found(query), 0, "{query}");
+    }
+    // By where it is from, and by what the user wrote.
+    assert_eq!(found("vault"), 1);
+    let id = setup.list()[0].id;
+    setup.engine.set_note(id, "the bank").unwrap();
+    assert_eq!(found("bank"), 1);
+}
+
+#[test]
+fn secrets_are_saved_only_if_the_user_wants_that() {
+    let setup = Setup::new(passwords(Passwords::Always));
+    copy_secret(&setup, "hunter2");
+    let id = setup.list()[0].id;
+    setup.engine.set_pinned(&[id], true);
+    setup.engine.flush();
+    assert!(is_on_disk(setup.dir.path(), "hunter2"));
+    let setup = setup.again(passwords(Passwords::Always));
+    let entry = setup.pins()[0].clone();
+    assert!(entry.is_secret() && entry.text.is_empty());
+    assert_eq!(setup.engine.text_of(&entry).unwrap(), "hunter2");
+
+    // It leaves the disk at once, and stays until the engine stops.
+    setup
+        .engine
+        .configure(passwords(Passwords::UntilQuit))
+        .unwrap();
+    assert!(!is_on_disk(setup.dir.path(), "hunter2"));
+    assert_eq!(setup.pins().len(), 1);
+    setup
+        .engine
+        .configure(passwords(Passwords::Always))
+        .unwrap();
+    assert!(is_on_disk(setup.dir.path(), "hunter2"));
+
+    // The setting may have changed while the engine did not run.
+    let setup = setup.again(Config::default());
+    assert_eq!(setup.pins().len(), 0);
+    assert!(!is_on_disk(setup.dir.path(), "hunter2"));
+
+    copy_secret(&setup, "hunter2");
+    setup.copy("other");
+    setup.engine.configure(passwords(Passwords::Never)).unwrap();
+    assert_eq!(setup.texts(), ["other"]);
+}
+
+#[test]
+fn a_secret_is_kept_from_a_password_manager_and_not_from_an_app_that_the_user_named() {
+    let mut config = Config::default();
+    config.ignored.push("Diary".into());
+    let setup = Setup::new(config);
+    let from = |name: &str, marked| {
+        let owner = SourceApp {
+            name: name.into(),
+            ids: vec![name.to_lowercase()],
+        };
+        let text = Content::text(format!("{name} {marked}"));
+        (setup.fake).copy_as(text, marked, Some(owner), Selection::Clipboard);
+    };
+    from("KeePassXC", false);
+    from("Diary", true);
+    assert_eq!(setup.list().len(), 0);
+    from("KeePassXC", true);
+    let list = setup.list();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].app.as_deref(), Some("KeePassXC"));
+}
+
+#[test]
+fn of_a_secret_only_the_text_is_kept() {
+    let setup = Setup::new(Config::default());
+    let mark = |content: Content| content.with(content::KDE_SECRET, *b"secret");
+    setup
+        .fake
+        .copy(mark(Content::text("pass").with(HTML, *b"<b>pass</b>")));
+    assert_eq!(setup.fake.asked(), [TEXT]);
+    setup.fake.copy(mark(Content::new().with(PNG, png(2, 2))));
+    setup.fake.copy(mark(Content::text("  ")));
+    assert_eq!(setup.list().len(), 1);
+    assert!(setup.engine.capture().is_err());
+
+    // Pinned while it is on the clipboard, it is a secret as well.
+    setup.engine.pause(None).unwrap();
+    copy_secret(&setup, "hunter2");
+    let id = setup.engine.capture().unwrap();
+    assert!(setup.engine.snapshot().entry(id).unwrap().is_secret());
+    assert_eq!(setup.engine.status().skipped, None);
+}
+
+#[test]
+fn secrets_are_not_exported() {
+    let setup = Setup::new(passwords(Passwords::Always));
+    copy_secret(&setup, "hunter2");
+    setup.copy("text");
+    let ids: Vec<EntryId> = setup.list().iter().map(|entry| entry.id).collect();
+    let file = setup.dir.path().join("pins.json");
+    assert_eq!(setup.engine.export(&file, &ids).unwrap(), 1);
+    assert!(!std::fs::read_to_string(file).unwrap().contains("hunter2"));
+}
+
+/// The index of a version that had tabs, as that version wrote it: ids, times and pins in two tabs
+/// of the user next to the default one.
+const TABS: &str = include_str!("../tests/data/index-with-tabs.json");
+
+#[test]
+fn an_index_with_tabs_is_read_as_one_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let index = dir.path().join("clipboard/index.json");
+    std::fs::create_dir_all(index.parent().unwrap()).unwrap();
+    std::fs::write(&index, TABS).unwrap();
+    // Fewer than there are, and all of them are older than a day.
+    let mut config = Config::default();
+    config.limits.entries = 2;
+    config.limits.age = Some(1);
+    let setup = Setup::at(dir, config.clone());
+    let shown = |setup: &Setup| {
+        let texts = |list: Vec<Arc<Entry>>| -> Vec<String> {
+            list.iter().map(|entry| entry.text.clone()).collect()
+        };
+        (texts(setup.pins()), texts(setup.list()))
+    };
+    let all = (
+        vec!["a pinned text".to_owned(), "ssh build".into()],
+        vec![
+            "newest".to_owned(),
+            "from the tab Work".into(),
+            "in both".into(),
+            "a snippet".into(),
+            "oldest".into(),
+        ],
+    );
+    assert_eq!(shown(&setup), all);
+    let entry = setup.list()[2].clone();
+    assert_eq!((entry.copied, entry.note.as_str()), (300, "a note"));
+
+    // Without a change the file is as it was, and nothing is lost by looking at it.
+    assert_eq!(std::fs::read_to_string(&index).unwrap(), TABS);
+    let setup = setup.again(config.clone());
+    assert_eq!(shown(&setup), all);
+    // The limits hold again when something is copied. They spare the pins.
+    setup.copy("another");
+    assert_eq!(setup.texts(), ["another"]);
+    assert_eq!(setup.pins().len(), 2);
+    let setup = setup.again(Config::default());
+    assert_eq!(setup.texts(), ["another"]);
+    assert_eq!(setup.pins().len(), 2);
+    let saved = std::fs::read_to_string(&index).unwrap();
+    assert!(saved.starts_with(r#"{"version":2,"#) && !saved.contains("tabs"));
+}
+
+#[test]
+fn a_damaged_index_with_tabs_is_set_aside() {
+    let whole: serde_json::Value = serde_json::from_str(TABS).unwrap();
+    let mut without_entries = whole.clone();
+    without_entries["history"]["tabs"][1]
+        .as_object_mut()
+        .unwrap()
+        .remove("entries");
+    let mut without_tabs = whole;
+    without_tabs["history"]
+        .as_object_mut()
+        .unwrap()
+        .remove("tabs");
+    let broken = [
+        TABS[..TABS.len() / 2].to_owned(),
+        without_entries.to_string(),
+        without_tabs.to_string(),
+    ];
+    for broken in broken {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("index.json"), &broken).unwrap();
+        let options = Options::new(dir.path(), Config::default());
+        let (engine, aside) = Engine::open(options).unwrap();
+        engine.add(Content::text("new"), None).unwrap();
+        drop(engine);
+        let kept = std::fs::read_to_string(aside.unwrap().kept).unwrap();
+        assert_eq!(kept, broken);
+    }
 }
 
 #[test]
@@ -339,17 +618,17 @@ fn clearing_deletes_the_files_even_while_a_view_shows_them() {
     let pinned = setup.list()[0].id;
     setup.engine.set_pinned(&[pinned], true);
     let shown = setup.engine.snapshot();
-    setup.engine.clear(None, false).unwrap();
+    setup.engine.clear(false).unwrap();
     assert_eq!(setup.files().len(), 2, "the pinned image and its thumbnail");
     assert!(setup.engine.content(pinned).is_ok());
-    setup.engine.clear(None, true).unwrap();
+    setup.engine.clear(true).unwrap();
     assert_eq!(setup.files(), [""; 0]);
     assert!(
         !std::fs::read_to_string(setup.index())
             .unwrap()
             .contains("image/png")
     );
-    assert!(setup.engine.content_of(&shown.tabs[0].pinned[0]).is_err());
+    assert!(setup.engine.content_of(&shown.pinned[0]).is_err());
 }
 
 #[test]
@@ -416,7 +695,7 @@ fn the_clipboard_is_pinned_even_during_a_pause() {
 }
 
 #[test]
-fn pins_and_tabs_are_there_after_a_restart() {
+fn pins_are_there_after_a_restart() {
     let setup = Setup::new(Config::default());
     for text in ["a", "b", "c"] {
         setup.copy(text);
@@ -424,11 +703,9 @@ fn pins_and_tabs_are_there_after_a_restart() {
     let list = setup.list();
     setup.engine.set_pinned(&[list[2].id, list[1].id], true);
     setup.engine.move_pin(list[1].id, -1);
-    let work = setup.engine.add_tab("Work").unwrap();
-    setup.engine.put_in(&[list[0].id], work, false).unwrap();
-    let before = setup.engine.snapshot().tabs;
+    let before = (setup.pins(), setup.list());
     let setup = setup.again(Config::default());
-    assert_eq!(setup.engine.snapshot().tabs, before);
+    assert_eq!((setup.pins(), setup.list()), before);
     setup.copy("d");
     assert!(setup.list()[0].id > list[0].id, "ids are not used again");
 }
@@ -509,7 +786,7 @@ fn a_damaged_index_is_set_aside_with_its_files() {
     drop(engine);
     let (engine, aside) = Engine::open(options()).unwrap();
     assert_eq!(aside, None);
-    assert_eq!(engine.snapshot().tabs[0].entries.len(), 1);
+    assert_eq!(engine.snapshot().entries.len(), 1);
     let blobs = dir.path().join("clipboard/blobs");
     assert_eq!(blobs.read_dir().unwrap().count(), 2);
 }
@@ -738,7 +1015,7 @@ fn clearing_and_the_memory_mode_leave_nothing_of_a_damaged_history() {
     let (engine, aside) = Engine::open(options(&dir, false)).unwrap();
     assert!(aside.is_some() && engine.has_damaged_index());
     assert!(is_on_disk(dir.path(), "hunter2"));
-    engine.clear(Some(HISTORY), false).unwrap();
+    engine.clear(false).unwrap();
     assert!(!engine.has_damaged_index());
     assert!(!is_on_disk(dir.path(), "hunter2"));
 
@@ -777,7 +1054,7 @@ fn what_was_cleared_does_not_come_back_with_an_undo() {
     setup.copy("a");
     setup.copy("b");
     let removed = setup.engine.remove(&[setup.list()[0].id]);
-    setup.engine.clear(None, true).unwrap();
+    setup.engine.clear(true).unwrap();
     setup.engine.restore(removed);
     assert_eq!(setup.texts(), [""; 0]);
 }
