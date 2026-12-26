@@ -16,9 +16,11 @@ it on those systems yet.** [Status](#status) has the details.
 - **Emoji picker**: Super+. opens every emoji and several thousand Unicode symbols over any app, sorted by
   category. The search knows the names, keywords and shortcodes of Unicode, GitHub, Slack and Discord, and
   writes what it does not find in other letters: 🇭​🇪​🇱​🇱​🇴, 𝓱𝓮𝓵𝓵𝓸, 1️⃣2️⃣3️⃣.
-- **Global shortcuts** for every command, sound, voice and macro, including mouse buttons.
+- **Global shortcuts** for every command, sound, voice and macro. On Linux they come from the
+  desktop's shortcut portal on Wayland, which takes keys only, and from the X11 server, which also takes mouse
+  buttons.
 - **Macros**: keys, text, mouse, delays, loops, conditions on the focused window, programs, microphone rules
-  and any command of the deck. They can be recorded.
+  and any command of the deck. They can be recorded, except on Wayland.
 - **Radial menus**: a shortcut opens a ring of up to nine actions around the pointer, over any app. The wheel
   turns to more pages. While a menu is open, the app underneath does not get the mouse.
 - **Clipboard history**: Super+V (Shift+Cmd+V on macOS) opens what you copied, over any app: text with its
@@ -57,7 +59,8 @@ it on those systems yet.** [Status](#status) has the details.
 | Emoji picker: the window, finding, copying | Partly: the window works in a nested KDE session (Wayland) [6]; keys and copying are tested without a display | Not run | Not run |
 | Emoji picker: pasting into the app you were in | Partly: the paste itself works on KDE (Wayland), run once into Kate with an emoji and a styled text; picking in the window with Enter is tested with a pretended keyboard only; needs access to `/dev/uinput`, else it copies | Not run | Not run, needs Accessibility |
 | Keyboard shortcuts | Works on KDE (Wayland) [1] | Not run | Not run |
-| Mouse buttons as shortcuts | Works, needs the `input` group | Not run | Not run, needs Input Monitoring |
+| Mouse buttons as shortcuts | No on Wayland; partly in an X11 session, only tried under Xwayland [7] | Not run | Not run, needs Input Monitoring |
+| Macros: recording them | No on Wayland; partly in an X11 session, only tried under Xwayland [7] | Not run | Not run, needs Input Monitoring |
 | Macros: simulated input | Works, needs access to `/dev/uinput` | Not run | Not run, needs Accessibility |
 | Macros: conditions on the focused window | Works on KDE and Hyprland [2] | Not run | Not run, needs Accessibility |
 | Radial menus | Partly: tested over a pretended mouse; keeping a real mouse from a game was not verified [3] | Not run | Not run, needs Accessibility |
@@ -84,7 +87,8 @@ it on those systems yet.** [Status](#status) has the details.
 2. GNOME needs an extension. GNOME, Sway and i3 were not tried.
 3. Taking the mouse needs the `input` group; without it the menu's window takes the clicks, but a game that has
    locked the pointer still sees its motion. The menu opens at the pointer on KDE, Hyprland and X11, and in the
-   middle of the screen on other Wayland desktops.
+   middle of the screen on other Wayland desktops. Escape does not close a menu on Wayland, because only the
+   desktop sees the keyboard; a right click does.
 4. On Wayland it needs a compositor with `ext-data-control-v1` or `wlr-data-control-unstable-v1`, such as KDE
    Plasma, Sway or Hyprland; only the first one, on KDE, was tried. GNOME has neither, and the page says so. On
    KDE another clipboard manager usually has Super+V, which KDE calls Meta+V: the Clipboard page says how to free it.
@@ -98,6 +102,10 @@ it on those systems yet.** [Status](#status) has the details.
 6. KDE gives Super+. to its own emoji selector. Free it in System Settings under Keyboard, Shortcuts, "Emoji
    Selector", or choose other keys for the picker on the page Emojis. Super+. also opens the panel of Windows;
    macOS gets Control+Command+. because Command+. cancels there.
+7. On Wayland only the desktop sees the keyboard and mouse. Its portal reports when the keys of a registered
+   shortcut go down and up, so holding a shortcut works, but it has no mouse buttons and no single modifier keys,
+   it always keeps the keys from the app in front, and it tells of no other key. A new shortcut is recorded only
+   while the window of Rizzy Deck has the keyboard.
 
 The Windows code is written for Windows 10 2004 or later, the macOS code for macOS 14.2 or later.
 [docs/windows.md](docs/windows.md) and [docs/macos.md](docs/macos.md) say what each feature needs there and what
@@ -122,7 +130,8 @@ rest keeps working.
 | Virtual camera | the kernel module `v4l2loopback`, loaded with `exclusive_caps=1`. Without it, a PipeWire camera is used, which fewer programs see |
 | Emojis in color | a font with them, such as Noto Color Emoji (`noto-fonts-emoji`). What no font has is left out |
 | Simulated keys and mouse, pasting an emoji | write access to `/dev/uinput` |
-| Mouse buttons as shortcuts, recording macros, keeping the mouse from games in radial menus | the group `input` |
+| Global shortcuts on Wayland | an XDG desktop portal with global shortcuts, such as that of KDE Plasma |
+| Keeping the mouse from games in radial menus | the group `input` |
 
 Access to `/dev/uinput` for whoever sits at the computer:
 
@@ -133,8 +142,8 @@ sudo udevadm control --reload
 sudo udevadm trigger --action=add /dev/uinput
 ```
 
-The group `input`, after which you log out and in again. Every program you run can then read your
-keyboard:
+The group `input`, which only radial menus use. Log out and in again afterwards. Every program you run can
+then read your keyboard:
 
 ```sh
 sudo usermod -aG input $USER
@@ -254,7 +263,8 @@ rizzy-deck --help
 | Macros, radial menus, sounds, scenes, clipboard history, recent emojis | `~/.local/share/rizzy-deck` | `%LOCALAPPDATA%\rizzy-deck\data` | `~/Library/Application Support/rizzy-deck/data` |
 | Log | `~/.local/state/rizzy-deck` | `%LOCALAPPDATA%\rizzy-deck\state` | `~/Library/Application Support/rizzy-deck/state` |
 
-`RIZZY_DECK_HOME` puts all of them below another folder, as a separate instance. With
+`RIZZY_DECK_HOME` puts all of them below another folder, as a separate instance. On Wayland such an instance
+has no global shortcuts, because the desktop keeps one list of them for the usual one. With
 `RIZZY_DECK_NO_INPUT_DEVICES=1` the program creates no virtual keyboard or mouse, reads no input device and
 installs no input hook. Without it, Linux sees a virtual keyboard once the program first presses a key, and a
 virtual mouse or pointer only once a macro clicks, scrolls or moves the pointer.
