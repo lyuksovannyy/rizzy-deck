@@ -27,6 +27,7 @@ pub mod ignore;
 mod kind;
 pub mod role;
 mod search;
+pub mod sensitive;
 mod store;
 mod transform;
 
@@ -37,4 +38,5 @@ pub use history::{Entry, EntryId, HISTORY, Limits, Picture, Removed, Tab, TabId}
 pub use ignore::{Focus, SourceApp};
 pub use kind::{Color, Kind, Notation, parse_color};
 pub use search::{Found, Search, excerpt, highlight, highlight_note, occurrences};
+pub use sensitive::Masked;
 pub use transform::Transform;
