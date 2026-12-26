@@ -147,14 +147,17 @@ impl PictureFeed {
     }
 
     /// Whether it gets to this time without opening the file again: a little ahead, or as far back as pictures
-    /// are kept.
+    /// are kept. One that was opened just now is on its way there. Otherwise, holding down the key for a step
+    /// back would open the file again and again, without a picture before the key is let go.
     pub fn reaches(&self, at: Duration) -> bool {
-        const AHEAD: Duration = Duration::from_millis(500);
-        let Some((first, last)) = self.behind.front().zip(self.now()) else {
-            return false;
+        let (first, last) = match self.behind.front().zip(self.now()) {
+            Some((first, last)) => (first.pts(), last.pts()),
+            None if self.has_ended => return false,
+            None => (self.start, self.start),
         };
         let rate = self.setup.rate;
-        first.pts() <= rate.time_of(rate.index_at(at)) && at <= last.pts() + AHEAD
+        let index = rate.index_at(at);
+        first <= rate.time_of(index) && index <= rate.index_at(last) + PICTURES_BEHIND as u64
     }
 
     /// Goes back to this time, which it [`reaches`](Self::reaches).

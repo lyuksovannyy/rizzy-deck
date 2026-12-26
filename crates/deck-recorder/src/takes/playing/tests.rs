@@ -295,6 +295,26 @@ fn steps_go_back_further_than_pictures_are_kept() {
 }
 
 #[test]
+fn steps_back_do_not_open_a_file_that_is_on_its_way() {
+    let rig = Rig::new(1, 0);
+    rig.shows(0);
+    // It takes longer to get to a time than the key takes to come again.
+    let file = &rig.take.tiles[0].parts[0].file;
+    rig.media
+        .change(file, |file| file.delay = Duration::from_millis(5));
+    rig.player.seek(5 * SECOND, Seek::Exact);
+    rig.shows(300);
+    let asked = rig.asked(is_pictures);
+    for _ in 0..10 {
+        rig.player.step(-1);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    rig.shows(290);
+    assert_eq!(rig.asked(is_pictures) - asked, 1);
+    rig.close();
+}
+
+#[test]
 fn a_video_that_is_not_watched_is_not_decoded() {
     let rig = Rig::new(2, 0);
     rig.shows(0);

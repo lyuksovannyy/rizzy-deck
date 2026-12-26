@@ -391,22 +391,27 @@ async fn measure(
     player.seek(length / 2, Seek::Exact);
     sleep(Duration::from_millis(1500)).await;
     for (name, step) in [("forward", 1), ("back", -1)] {
-        let mut times = Vec::new();
-        for _ in 0..40 {
-            let since = Instant::now();
-            let before = player.state().position;
+        // As fast as a key that is held down.
+        let first = Instant::now();
+        for _ in 0..80 {
             player.step(step);
-            while player.state().position == before && since.elapsed() < Duration::from_secs(2) {
-                sleep(Duration::from_micros(500)).await;
-            }
-            let last = log.lock().unwrap().last().map(|seen| seen.0);
-            times.extend(last.and_then(|last| last.checked_duration_since(since)));
-            sleep(Duration::from_millis(30)).await;
+            sleep(Duration::from_millis(33)).await;
         }
+        sleep(Duration::from_millis(500)).await;
+        let mut shown: Vec<_> = {
+            let log = log.lock().unwrap();
+            let new = log.iter().filter(|seen| seen.0 >= first);
+            new.map(|seen| (seen.1, seen.0)).collect()
+        };
+        shown.dedup_by_key(|seen| seen.0);
+        let since = shown
+            .iter()
+            .map(|seen| seen.1)
+            .scan(first, |last, now| Some(now - std::mem::replace(last, now)));
         println!(
-            "steps {name} with a new picture: {} of 40, {}",
-            times.len(),
-            sorted(times)
+            "80 steps {name}, {} pictures, from one to the next: {}",
+            shown.len(),
+            sorted(since)
         );
     }
     let keys = (0..tiles).filter_map(|tile| player.key_pictures(tile));
