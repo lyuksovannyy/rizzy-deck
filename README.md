@@ -9,6 +9,49 @@ it on those systems yet.** [Status](#status) has the details.
 
 ![The recorder page with a scene, its sources and the preview](docs/screenshots/recorder-studio.png)
 
+## Setup
+
+One script installs what the build needs, builds the program and installs it. From a clone of this repository:
+
+| | Run |
+|---|---|
+| Linux, macOS | `scripts/setup.sh` |
+| Windows | `powershell -ExecutionPolicy Bypass -File scripts\setup.ps1` |
+
+It knows Arch, Debian 12, Ubuntu 24.04, Fedora, openSUSE (Leap 16 or Tumbleweed) and what is based on them; on
+others it lists what to install and stops.
+
+**What was tried**: in containers of Debian 13, installing packages, a ready program and the optional programs, and
+removing the program again; on Debian 12, Ubuntu 24.04, Arch, Fedora 45 and Tumbleweed, the packages to run it. The
+packages for a build were only looked up there, and Rust, the build, device rules, kernel modules and everything on
+macOS were only run as a dry run. The Windows script was not run at all.
+
+It prints a plan, shows every command before it runs, and asks before it uses root or an administrator:
+
+1. **Packages and Rust**: compilers and libraries from your package manager, and Rust through rustup.
+2. **Build**: several minutes and several GB of disk.
+3. **Install**: for your user, with an entry in the application menu. On macOS into Applications, or into the
+   Applications folder of your home if you are not an administrator.
+4. **Optional steps**, one question each: ffmpeg, PipeWire and the portal, tesseract for a coming feature,
+   access to `/dev/uinput`, the group `input`, the virtual camera, a virtual audio device, and the permissions of
+   macOS. Just Enter means no for everything that touches groups, device rules, kernel modules or drivers. The
+   end tells how to undo each.
+
+| Linux, macOS | Windows | |
+|---|---|---|
+| `--dry-run` | `-DryRun` | Print the commands and run none |
+| `--yes` | `-Yes` | Ask nothing; the steps that Enter declines are left out |
+| `--deps`, `--build`, `--install`, `--optional` | `-Deps`, `-Build`, `-Install`, `-Optional` | Only these steps |
+| `--debug` | `-Debug` | A debug build |
+| `--binary <file>` | `-Binary <file>` | Install this ready program: no build and no Rust, only the packages to run it. On macOS the app |
+| | `-Installer` | Build and run the installer, for all users and with the virtual camera of Windows 11 |
+| `--uninstall` | `-Uninstall` | Remove the program; settings and content stay |
+
+Run it again after an update of the code, or after it was interrupted: it does only what is missing.
+
+A ready program for Linux only starts where glibc is at least as new as where it was built: one from an up-to-date
+Arch does not start on Debian 13 or Ubuntu 24.04. The script says so, and installs it only if you insist.
+
 ## Features
 
 - **Palette**: a window over any app that runs commands, starts applications, calculates (functions, number
@@ -178,24 +221,25 @@ Monitoring for shortcuts with mouse buttons, media keys or a lone modifier and f
 
 ## Build
 
-You need Rust through [rustup](https://rustup.rs). `rust-toolchain.toml` picks the version (1.101).
+[Setup](#setup) does all of this with one script. By hand, you need Rust through [rustup](https://rustup.rs). `rust-toolchain.toml` picks the version (1.101).
 
 A release build compiles several hundred crates and takes several minutes. The program is about 140 MB.
 
 ### Build on Linux
 
-You need a C compiler, `pkg-config`, libclang, and the development files of PipeWire, ALSA, xkbcommon with its
-X11 part, and xcb.
+You need a C and C++ compiler, `pkg-config`, clang with libclang, and the development files of PipeWire 0.3.65 or
+later, ALSA, xkbcommon with its X11 part, xcb and fontconfig.
 
 ```sh
 # Arch
-sudo pacman -S --needed base-devel clang pipewire alsa-lib libxkbcommon libxkbcommon-x11 libxcb
+sudo pacman -S --needed base-devel clang pipewire alsa-lib libxkbcommon libxkbcommon-x11 libxcb \
+  fontconfig
 ```
 
 ```sh
 # Debian, Ubuntu (package names not tried)
-sudo apt install build-essential pkg-config libclang-dev libpipewire-0.3-dev libasound2-dev \
-  libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev
+sudo apt install build-essential pkg-config clang libclang-dev libpipewire-0.3-dev libasound2-dev \
+  libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libfontconfig-dev
 ```
 
 ```sh
@@ -230,7 +274,8 @@ The installer is not signed, so Windows warns before it starts. The program alon
 
 ### Build on macOS
 
-Not tried on macOS; the code was only type-checked from Linux. With Xcode installed:
+Not tried on macOS; the code was only type-checked from Linux. With the command line tools of Apple
+(`xcode-select --install`), or Xcode should the build ask for the Metal compiler:
 
 ```sh
 scripts/bundle-macos.sh
@@ -243,8 +288,8 @@ trying things, but has no notifications and no login item under its name.
 
 ### Build without libclang
 
-`cargo build --release -p rizzy-deck --no-default-features` leaves out extensions in TypeScript. On Windows
-and macOS that removes the need for libclang. On Linux, PipeWire still needs it.
+`cargo build --release -p rizzy-deck --no-default-features` leaves out extensions in TypeScript and, on
+Linux, capturing the screen on Wayland, which needs PipeWire's files. With `--features tsx` added, extensions stay.
 
 ## Use
 
