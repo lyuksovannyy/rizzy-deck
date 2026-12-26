@@ -2,12 +2,13 @@
 //! encoder, the folder, and the virtual camera.
 
 use super::RecorderPage;
+use super::sharing::Offer;
 use super::sources::is_voice;
 use super::studio::is_stacked;
 use super::text::{bytes, item_name, kind_icon, preference, preference_name, source_icon};
 use super::widgets::{
-    Titled as _, Tone, check_box, choice, commands, control_size, copy_button, field, hint,
-    icon_button, line, note, section_line,
+    ROW_WITH_DETAIL, Titled as _, Tone, check_box, choice, commands, control_size, copy_button,
+    field, hint, icon_button, line, note, section_line,
 };
 use crate::services::{
     CameraScene, Media, MediaSource, Request, ServiceId, Services, Use, person, sources_of,
@@ -414,7 +415,14 @@ impl RecorderPage {
         if settings.record_sources || settings.replay_sources {
             let everyone = everyone_title(self.setup.call).filter(|_| self.has_calls());
             let chosen = everyone.into_iter();
-            let chosen: Vec<String> = chosen.chain(self.files_apart().map(iso_title)).collect();
+            let files = self.files_apart().map(|source| {
+                let title = iso_title(source);
+                match self.offer_of_file(source) {
+                    Some(offer) => format!("{title} ({})", offer.state.to_lowercase()),
+                    None => title,
+                }
+            });
+            let chosen: Vec<String> = chosen.chain(files).collect();
             let (text, color) = if chosen.is_empty() {
                 ("None chosen yet".to_owned(), cx.tokens().text_secondary)
             } else {
@@ -570,7 +578,8 @@ impl RecorderPage {
             sign,
             title.into(),
             is_on,
-            false,
+            "",
+            None,
             cx,
         )
         .on_click(cx.listener(move |this, _, _, cx| {
@@ -765,6 +774,14 @@ impl RecorderPage {
         found
     }
 
+    /// What to say about a file whose source is not chosen or not shared.
+    fn offer_of_file(&self, source: &IsoSource) -> Option<Offer> {
+        match &source.media {
+            IsoMedia::Video { source: spec, .. } => self.offer(spec, &iso_title(source)),
+            IsoMedia::Audio { .. } => None,
+        }
+    }
+
     /// The whole row is the check box.
     fn render_candidate(&self, candidate: Candidate, cx: &mut Context<Self>) -> AnyElement {
         let Candidate {
@@ -781,7 +798,32 @@ impl RecorderPage {
         };
         // It has a file with or without being chosen.
         let is_covered = !is_on && source.owner.is_some() && self.setup.call.covers(&source);
-        check_row(id, name, title, is_on || is_covered, is_missing, cx)
+        // Only what is ticked: nobody misses the others.
+        let offer = self.offer_of_file(&source).filter(|_| is_on);
+        let about = match &offer {
+            Some(offer) => offer.state,
+            None if is_missing => "Not here now",
+            None => "",
+        };
+        let ask = offer.map(|offer| {
+            let media = source.media.clone();
+            let button = Button::new("ask-again")
+                .outline()
+                .xsmall()
+                .title(offer.short)
+                .accessibility_label(offer.label)
+                .tooltip(offer.reason)
+                .disabled(offer.is_waiting)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    // The row has a tick of its own.
+                    cx.stop_propagation();
+                    if let IsoMedia::Video { source, .. } = &media {
+                        this.ask_for(source, cx);
+                    }
+                }));
+            button.into_any_element()
+        });
+        check_row(id, name, title, is_on || is_covered, about, ask, cx)
             .when(is_covered, |this| {
                 this.aria_disabled(true).opacity(crate::ui::DISABLED)
             })
@@ -1457,23 +1499,32 @@ pub fn free_name(name: &str, sources: &[IsoSource]) -> String {
 }
 
 /// A row that is a check box as a whole.
+/// Something that can be ticked. `about` stands below the title, `action` before the box.
 fn check_row(
     id: String,
     sign: &'static str,
     title: String,
     is_on: bool,
-    is_missing: bool,
+    about: &'static str,
+    action: Option<AnyElement>,
     cx: &App,
 ) -> impl StatefulInteractiveElement + Styled + IntoElement + use<> {
     let tokens = cx.tokens();
     div()
         .id(SharedString::from(id))
         .role(Role::CheckBox)
-        .aria_label(format!("Record {title} into its own file"))
+        .aria_label(match about {
+            "" => format!("Record {title} into its own file"),
+            about => format!("Record {title} into its own file, {}", about.to_lowercase()),
+        })
         .aria_toggled(if is_on { Toggled::True } else { Toggled::False })
         .test_support()
         .tab_index(0)
-        .h(u(32.0))
+        .h(u(if about.is_empty() {
+            32.0
+        } else {
+            ROW_WITH_DETAIL
+        }))
         .w_full()
         .flex()
         .items_center()
@@ -1486,11 +1537,23 @@ fn check_row(
         .hover(|style| style.bg(tokens.hovered))
         .active(|style| style.bg(tokens.pressed))
         .child(icon(sign, 16.0, tokens.text_secondary))
-        .child(div().flex_1().min_w_0().truncate().child(if is_missing {
-            format!("{title} (not here now)")
-        } else {
-            title
-        }))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .child(div().truncate().line_height(u(20.0)).child(title))
+                .when(!about.is_empty(), |this| {
+                    this.child(
+                        div()
+                            .truncate()
+                            .text_size(u(text::SMALL))
+                            .line_height(u(16.0))
+                            .text_color(tokens.text_tertiary)
+                            .child(about),
+                    )
+                }),
+        )
+        .children(action)
         .child(check_box(is_on, cx))
 }
 

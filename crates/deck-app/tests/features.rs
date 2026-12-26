@@ -90,14 +90,15 @@ fn screens_windows_and_cameras_show_a_pattern() {
         Err(MediaError::NotChosen)
     );
     app.screens.answer(Answer::Cancel);
-    media.ask(&picker);
+    let shown = deck_recorder::SourceSpec::Display { id: picker.clone() };
+    media.ask(&shown);
     let declined = MediaError::NotShared(NotShared::Declined);
     assert_eq!(media.open_video(&picker).map(drop), Err(declined.clone()));
     app.screens.answer(Answer::Choose);
     assert_eq!(media.open_video(&picker).map(drop), Err(declined));
     assert_eq!(app.screens.asks(), 1);
-    soon("the end of the question", || !media.is_asking(&picker));
-    media.ask(&picker);
+    soon("the end of the question", || !media.is_asking(&shown));
+    media.ask(&shown);
     next(media.open_video(&picker).unwrap().items());
     assert_eq!(app.screens.asks(), 2);
     media.forget_choice(&picker).unwrap();

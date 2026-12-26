@@ -40,6 +40,7 @@ use deck_capture::{
 };
 use deck_core::bus::Bus;
 use deck_core::flume::Receiver;
+use deck_core::fs::{FsError, SetAside};
 use deck_core::media::{AudioChunk, SourceId, SourceInfo, SourceKind, VideoFrame};
 use deck_core::settings::{Section, SettingDescriptor, SettingKind, SettingsStore};
 use deck_macos::Permission;
@@ -237,6 +238,10 @@ pub trait CaptureBackend: Send + Sync {
     fn remembers(&self, key: &str) -> bool;
     /// [`Capture::remembered`]
     fn remembered(&self) -> Vec<String>;
+    /// [`Capture::without_question`]
+    fn without_question(&self, target: PickTarget) -> Option<CaptureSpec>;
+    /// [`Capture::set_damaged_choices_aside`]
+    fn set_damaged_choices_aside(&self) -> Result<Option<SetAside>, FsError>;
     /// [`Capture::not_shared`]
     fn not_shared(&self) -> BTreeMap<String, NotShared>;
     /// [`Capture::set_not_shared`]
@@ -270,6 +275,14 @@ impl CaptureBackend for Capture {
 
     fn remembered(&self) -> Vec<String> {
         self.remembered()
+    }
+
+    fn without_question(&self, target: PickTarget) -> Option<CaptureSpec> {
+        self.without_question(target)
+    }
+
+    fn set_damaged_choices_aside(&self) -> Result<Option<SetAside>, FsError> {
+        self.set_damaged_choices_aside()
     }
 
     fn not_shared(&self) -> BTreeMap<String, NotShared> {
@@ -348,8 +361,10 @@ impl Media {
         match open() {
             Ok(capture) => {
                 self.0.diagnostics.clear_failure(ServiceId::Capture);
+                self.check_choices(&*capture);
                 // Before anything can be opened.
                 self.0.shares.load(&capture);
+                self.follow_pickers(&*capture);
                 let _ = self.0.capture.ready(capture);
             }
             Err(error) => {
@@ -368,11 +383,32 @@ impl Media {
             while this.0.videos.len() > 0 && std::time::Instant::now() < until {
                 std::thread::sleep(Duration::from_millis(10));
             }
+            this.end_questions();
             let left = this.0.videos.len();
             if left > 0 {
                 log::warn!("{left} pictures are still open");
             }
         });
+    }
+
+    /// Tells the user if the file with what they chose and refused is damaged.
+    fn check_choices(&self, capture: &dyn CaptureBackend) {
+        let lost = "Your screens and windows have to be chosen again";
+        let problem = match capture.set_damaged_choices_aside() {
+            Ok(aside) => aside.map(|aside| Diagnostic::set_aside(ServiceId::Capture, &aside, lost)),
+            Err(error) => {
+                let (file, reason) = (error.path(), error.to_string());
+                Some(Diagnostic::stuck_file(
+                    ServiceId::Capture,
+                    file,
+                    &reason,
+                    lost,
+                ))
+            }
+        };
+        if let Some(problem) = problem {
+            self.0.diagnostics.report(problem);
+        }
     }
 
     /// Whether screens, windows and cameras can be listed and opened, and if not, why.
@@ -526,6 +562,7 @@ impl Media {
             .map(|source| (source.info, source.spec))
             .collect();
         self.0.shares.follow_listing(&listing, &found.problems);
+        self.follow_pickers(&*capture);
         *lock(&self.0.listing) = listing;
     }
 
@@ -573,13 +610,6 @@ impl Media {
     pub fn forget_choice(&self, id: &SourceId) -> Result<(), MediaError> {
         self.forget_refusal(id);
         Ok(self.0.capture.get()?.forget(id.as_str())?)
-    }
-
-    /// Whether opening this id shows no dialog: it is not one that asks, or the user has picked
-    /// something for it before.
-    pub fn remembers_choice(&self, id: &SourceId) -> bool {
-        !Self::is_picker(id)
-            || (self.0.capture.get()).is_ok_and(|capture| capture.remembers(id.as_str()))
     }
 
     /// Opens a picture by its id. Blocks.
@@ -634,7 +664,7 @@ impl Media {
             let is_live = |source: &VideoSource| match source {
                 VideoSource::Capture(CaptureSpec::Picker { key, .. }) => {
                     // Never one for which the desktop would ask the user again.
-                    (self.0.capture.get()).is_ok_and(|capture| capture.remembers(key))
+                    self.remembers_choice(&key.as_str().into())
                 }
                 VideoSource::Capture(spec) => matches!(
                     spec,
@@ -736,34 +766,13 @@ impl Media {
     fn resolve(&self, spec: &SourceSpec) -> Result<VideoSource, MediaError> {
         let discord = |user: &str, kind| Ok(VideoSource::Discord(source_id(user, kind).into()));
         match spec {
-            SourceSpec::Display { id } => self.find_video(id).or_else(|error| match error {
-                MediaError::NotFound(_) => Ok(VideoSource::Capture(CaptureSpec::Display {
-                    id: id.as_str().to_owned(),
-                })),
-                other => Err(other),
-            }),
-            SourceSpec::Window { id, title } => {
-                if let Ok(found) = self.find_video(id) {
-                    return Ok(found);
+            SourceSpec::Display { id }
+            | SourceSpec::Window { id, .. }
+            | SourceSpec::Camera { id } => self.find_video(id).or_else(|error| match error {
+                // It was listed anew without a result.
+                MediaError::NotFound(_) => {
+                    self.capture_of(spec).map(VideoSource::Capture).ok_or(error)
                 }
-                // After a restart the window has another id. The same title is the next best thing.
-                let listing = lock(&self.0.listing);
-                let mut windows = listing.iter();
-                let same = windows
-                    .find(|(info, _)| info.kind == SourceKind::Window && info.name == *title)
-                    .map(|(_, spec)| spec.clone());
-                Ok(VideoSource::Capture(same.unwrap_or_else(|| {
-                    CaptureSpec::Window {
-                        id: id.as_str().to_owned(),
-                        app: String::new(),
-                        title: title.clone(),
-                    }
-                })))
-            }
-            SourceSpec::Camera { id } => self.find_video(id).or_else(|error| match error {
-                MediaError::NotFound(_) => Ok(VideoSource::Capture(CaptureSpec::Camera {
-                    id: id.as_str().to_owned(),
-                })),
                 other => Err(other),
             }),
             SourceSpec::DiscordCamera { .. } | SourceSpec::DiscordStream { .. }

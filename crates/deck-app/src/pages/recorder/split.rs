@@ -435,9 +435,11 @@ impl RecorderPage {
                     SourceKind::Display | SourceKind::Window => true,
                     _ => return false,
                 };
+                let IsoMedia::Video { source, .. } = &pick.source.media else {
+                    return false;
+                };
                 // Never one that is not shared, unless the user is being asked for it.
-                let is_open =
-                    media.sharing(&pick.id) == Sharing::Ready || media.is_asking(&pick.id);
+                let is_open = media.sharing(source) == Sharing::Ready || media.is_asking(source);
                 is_quiet && !pick.is_missing && is_open
             })
             .map(|pick| (pick.id.clone(), pick.is_on()))
@@ -501,10 +503,9 @@ impl RecorderPage {
     /// What to say about something that is not shared.
     fn offer_for(&self, pick: &Pick) -> Option<Offer> {
         match &pick.source.media {
-            IsoMedia::Video { source, .. } if !pick.is_missing => {
-                self.offer(source, &pick.source.name)
-            }
-            _ => None,
+            // Also one that is in no list: nothing is listed that the system does not allow.
+            IsoMedia::Video { source, .. } => self.offer(source, &pick.source.name),
+            IsoMedia::Audio { .. } => None,
         }
     }
 
@@ -1182,10 +1183,10 @@ impl RecorderPage {
         let offer = self.offer_for(pick);
         let has_picture = seen.is_some_and(Thumb::has_picture) && offer.is_none();
         let size = seen.and_then(|thumb| thumb.size);
-        let about = if pick.is_missing {
-            "Not here now".to_owned()
-        } else if let Some(offer) = &offer {
+        let about = if let Some(offer) = &offer {
             offer.state.to_owned()
+        } else if pick.is_missing {
+            "Not here now".to_owned()
         } else if let Some(error) = &error {
             error.clone()
         } else {

@@ -341,8 +341,8 @@ pub(super) fn left_out(
     let mut left: Vec<(SourceId, String)> = Vec::new();
     for (name, source) in pictures {
         if let Some(id) = Media::shared_id(source)
-            && media.sharing(id) != Sharing::Ready
-            && !media.is_asking(id)
+            && media.sharing(source) != Sharing::Ready
+            && !media.is_asking(source)
         {
             left.push((id.clone(), name.clone()));
         }

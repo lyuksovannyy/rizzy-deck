@@ -108,11 +108,11 @@ fn is_of_macos(lacking: Option<&deck_capture::CaptureError>) -> bool {
 impl RecorderPage {
     /// What to say about a source that is not chosen or not shared; `None` if it can be shown.
     pub(super) fn offer(&self, source: &SourceSpec, name: &str) -> Option<Offer> {
-        let id = Media::shared_id(source)?;
         let media = self.media();
-        let sharing = media.sharing(id);
-        let lacking = media.lacking_permission(id);
-        Offer::new(sharing, lacking.as_ref(), source, name, media.is_asking(id))
+        let sharing = media.sharing(source);
+        let lacking = media.lacking_permission(source);
+        let is_waiting = media.is_asking(source);
+        Offer::new(sharing, lacking.as_ref(), source, name, is_waiting)
     }
 
     pub(super) fn offer_of(&self, item: &SceneItem) -> Option<Offer> {
@@ -130,14 +130,14 @@ impl RecorderPage {
             return;
         };
         let media = self.media().clone();
-        if is_of_macos(media.lacking_permission(id).as_ref()) {
+        if is_of_macos(media.lacking_permission(source).as_ref()) {
             self.allow_screens(cx);
             return;
         }
-        if media.sharing(id) == Sharing::Ready {
+        if media.sharing(source) == Sharing::Ready {
             return;
         }
-        media.ask(id);
+        media.ask(source);
         if let Ok(recorder) = &self.recorder {
             recorder.retry_source(source);
         }
@@ -167,9 +167,8 @@ impl RecorderPage {
         let used = pictures_of(what, &self.setup, scene, &self.settings).into_iter();
         used.map(|(_, source)| source)
             .filter(|source| {
-                Media::shared_id(source).is_some_and(|id| {
-                    self.media().sharing(id) == Sharing::NotChosen && !self.media().is_asking(id)
-                })
+                let media = self.media();
+                media.sharing(source) == Sharing::NotChosen && !media.is_asking(source)
             })
             .collect()
     }

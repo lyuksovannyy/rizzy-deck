@@ -221,10 +221,10 @@ fn main() -> Result<()> {
     })?;
     app.screens.answer(Answer::Cancel);
     for item in &recorder.scenes().scenes[0].items {
-        if let SourceSpec::Window { id, .. } = &item.source {
-            app.services.media.ask(id);
+        if let source @ SourceSpec::Window { .. } = &item.source {
+            app.services.media.ask(source);
             wait("the refusal", || {
-                matches!(app.services.media.sharing(id), Sharing::NotShared(_))
+                matches!(app.services.media.sharing(source), Sharing::NotShared(_))
             });
         }
     }
@@ -238,6 +238,22 @@ fn main() -> Result<()> {
     recorder.set_scenes(alone)?;
     shots.take("recorder-not-shared", WINDOW, |_, _| {})?;
     recorder.set_scenes(both)?;
+    let setup = recorder.setup();
+    let mut apart = setup.clone();
+    for name in ["Second screen", "Chat on the laptop beside the desk"] {
+        let id = Media::new_picker_id(deck_capture::PickTarget::Display);
+        let source = SourceSpec::Display { id };
+        app.services.media.ask(&source);
+        wait("the refusal", || {
+            matches!(app.services.media.sharing(&source), Sharing::NotShared(_))
+        });
+        apart.sources.push(IsoSource::video(name, source));
+    }
+    recorder.set_setup(apart);
+    shots.take("recorder-files-not-shared", WINDOW, |page, cx| {
+        page.open_tab(Tab::Output, cx);
+    })?;
+    recorder.set_setup(setup);
     app.screens.answer(Answer::Choose);
     let ffmpeg = settings.ffmpeg_path.clone();
     settings.ffmpeg_path = folder.path().join("ffmpeg").display().to_string();
@@ -906,7 +922,7 @@ impl Shots<'_> {
             cx.update_window(window, |_, window, cx| window.click("recorder-mode", cx))?;
             settle(cx, window)?;
         }
-        if name == "recorder-files" {
+        if name.starts_with("recorder-files") {
             cx.update_window(window, |_, window, cx| {
                 window.click("choose-files", cx);
                 window.render_frame(cx);

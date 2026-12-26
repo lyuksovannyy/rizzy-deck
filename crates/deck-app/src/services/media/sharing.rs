@@ -7,17 +7,20 @@
 //! 3. What is refused stays refused: an error, and the desktop hears nothing.
 //! 4. A remembered choice is opened. The desktop asks only if that choice is of no use any more, which
 //!    nobody can know before.
-//! 5. A picker without a choice is an error, too.
+//! 5. A picker without a choice is an error, too. Only where the system has nobody to ask, it shows what
+//!    [`CaptureBackend::without_question`] says.
 //!
 //! A refusal in step 4 came to a question that nobody had asked for. The other remembered choices are
 //! likely as old, so none of them is tried any more ([`NotShared::Skipped`]): one refusal, not one for
 //! every screen. Nothing but the user brings a source back: no time, no page and no restart. A lacking
 //! permission of the system is the exception: it is looked for whenever sources are listed.
+//!
+//! A question that is still open when the program ends was not answered, which is a no as well.
 
-use super::{CaptureBackend, CaptureSpec, Media, MediaError};
+use super::{CaptureBackend, CaptureSpec, Media, MediaError, VideoSource, picker};
 use crate::services::state::lock;
-use deck_capture::{CaptureError, CaptureOptions, CaptureStream, NotShared};
-use deck_core::media::{SourceId, SourceInfo, VideoFrame};
+use deck_capture::{CaptureError, CaptureOptions, CaptureStream, NotShared, PickTarget};
+use deck_core::media::{SourceId, SourceInfo, SourceKind, VideoFrame};
 use deck_macos::Permission;
 use deck_recorder::{SourceError, SourceSpec};
 use std::collections::{HashMap, HashSet};
@@ -27,6 +30,7 @@ use std::time::{Duration, Instant};
 /// How long what was asked for stays open, so that whoever shows or records it can take it over. Not every
 /// desktop remembers the choice.
 const HANDOVER: Duration = Duration::from_secs(2);
+const PICKERS: [PickTarget; 3] = [PickTarget::Display, PickTarget::Window, PickTarget::Any];
 
 /// Whether a source can be opened without asking the user.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -63,8 +67,12 @@ struct State {
     permits: HashSet<String>,
     /// What is being opened with a permit.
     asking: HashSet<String>,
+    /// The pickers that are being opened without one. Their remembered choice may be used up already.
+    trying: HashSet<String>,
     /// What is open now.
     open: HashSet<String>,
+    /// The kinds of picker that open without a question, because there is nobody to ask.
+    unasked: HashSet<PickTarget>,
 }
 
 /// The state of all sources, by the key of [`key_of`].
@@ -85,18 +93,21 @@ impl Drop for OpenShare {
         let Self(media, key) = self;
         lock(&media.0.shares.state).open.remove(key);
         // Not every desktop remembers what was chosen.
-        if Media::is_picker(&key.as_str().into()) && !media.remembers(key) {
+        let id = SourceId::from(key.as_str());
+        if Media::is_picker(&id) && !media.remembers_choice(&id) {
             media.0.changes.publish(());
         }
     }
 }
 
-/// Somebody opens a source with a permit for as long as this lives.
-struct Asking<'a>(&'a Media, &'a str);
+/// Somebody opens a source for as long as this lives.
+struct Opening<'a>(&'a Media, &'a str);
 
-impl Drop for Asking<'_> {
+impl Drop for Opening<'_> {
     fn drop(&mut self) {
-        lock(&self.0.0.shares.state).asking.remove(self.1);
+        let mut state = lock(&self.0.0.shares.state);
+        state.asking.remove(self.1);
+        state.trying.remove(self.1);
     }
 }
 
@@ -191,16 +202,23 @@ impl Media {
             }
             has_permit
         };
-        let asking = has_permit.then(|| Asking(self, &key));
-        if !has_permit {
-            self.look(spec, &key)?;
-        }
-        let opened = self.0.capture.get()?.open(spec, options);
+        let opening = Opening(self, &key);
+        let shown = match has_permit {
+            true => spec.clone(),
+            false => {
+                let shown = self.look(spec, &key)?;
+                if may_ask(&shown) {
+                    lock(&shares.state).trying.insert(key.clone());
+                }
+                shown
+            }
+        };
+        let opened = self.0.capture.get()?.open(&shown, options);
         match opened {
             Ok(stream) => {
                 self.forget_refusal_of(&key);
                 lock(&shares.state).open.insert(key.clone());
-                drop(asking);
+                drop(opening);
                 if has_permit {
                     self.0.changes.publish(());
                 }
@@ -220,7 +238,7 @@ impl Media {
                     // The user has said yes, and something else is wrong.
                     self.forget_refusal_of(&key);
                 }
-                drop(asking);
+                drop(opening);
                 self.0.changes.publish(());
                 Err(error)
             }
@@ -239,21 +257,52 @@ impl Media {
         }
     }
 
-    /// Steps 3 to 5.
-    fn look(&self, spec: &CaptureSpec, key: &str) -> Result<(), MediaError> {
+    /// Steps 3 to 5: what to open.
+    fn look(&self, spec: &CaptureSpec, key: &str) -> Result<CaptureSpec, MediaError> {
         if let Some(refusal) = lock(&self.0.shares.state).refused.get(key) {
             return Err(refusal.error());
         }
         // While the service stops, that is the error.
-        self.0.capture.get()?;
-        if is_picker(spec) && !self.remembers(key) {
-            return Err(MediaError::NotChosen);
+        let capture = self.0.capture.get()?;
+        match spec {
+            // Not the picker itself: a portal that comes up in this moment would ask.
+            CaptureSpec::Picker { target, .. } if !capture.remembers(key) => {
+                (capture.without_question(*target)).ok_or(MediaError::NotChosen)
+            }
+            _ => Ok(spec.clone()),
         }
-        Ok(())
     }
 
-    fn remembers(&self, key: &str) -> bool {
-        (self.0.capture.get()).is_ok_and(|capture| capture.remembers(key))
+    /// Finds out which pickers have nobody to ask. Not for the main thread.
+    pub(super) fn follow_pickers(&self, capture: &dyn CaptureBackend) {
+        let unasked = PICKERS.into_iter();
+        let unasked = unasked.filter(|target| capture.without_question(*target).is_some());
+        let unasked = unasked.collect();
+        lock(&self.0.shares.state).unasked = unasked;
+    }
+
+    /// Whether opening this id shows no dialog: it is not one that asks, the user has picked something for it
+    /// before, or there is nobody to ask. Cheap.
+    pub fn remembers_choice(&self, id: &SourceId) -> bool {
+        let Some(target) = picker(id) else {
+            return true;
+        };
+        let is_known = {
+            let state = lock(&self.0.shares.state);
+            state.unasked.contains(&target) || state.trying.contains(id.as_str())
+        };
+        is_known || (self.0.capture.get()).is_ok_and(|capture| capture.remembers(id.as_str()))
+    }
+
+    /// Takes questions that are still open for unanswered ones, because the program ends. Those that the
+    /// user has asked for keep the answer they had.
+    pub(super) fn end_questions(&self) {
+        let open: Vec<String> = lock(&self.0.shares.state).trying.iter().cloned().collect();
+        for key in open {
+            let why = NotShared::Unanswered;
+            log::info!("{key} is not opened again by itself: {why}");
+            self.refuse(&key, Refusal { why, told: None });
+        }
     }
 
     /// Remembers a refusal, and returns the error for whoever wanted the source.
@@ -313,15 +362,43 @@ impl Media {
         }
     }
 
-    /// The key of a source that was picked or listed.
-    fn share_of(&self, id: &SourceId) -> Option<String> {
-        if Self::is_picker(id) {
-            return Some(id.as_str().to_owned());
+    /// What is opened for a screen, window or camera, by the last list. Cheap.
+    pub(super) fn capture_of(&self, source: &SourceSpec) -> Option<CaptureSpec> {
+        let id = Self::shared_id(source)?;
+        if let Some(target) = picker(id) {
+            let key = id.as_str().to_owned();
+            return Some(CaptureSpec::Picker { target, key });
         }
         let listing = lock(&self.0.listing);
-        let mut sources = listing.iter();
-        let (_, spec) = sources.find(|(info, _)| info.id == *id)?;
-        key_of(spec)
+        let listed = |is_it: &dyn Fn(&SourceInfo) -> bool| {
+            let mut sources = listing.iter();
+            let found = sources.find(|(info, _)| is_it(info));
+            found.map(|(_, spec)| spec.clone())
+        };
+        if let Some(found) = listed(&|info| info.id == *id) {
+            return Some(found);
+        }
+        let id = id.as_str().to_owned();
+        Some(match source {
+            // After a restart the window has another id. The same title is the next best thing.
+            SourceSpec::Window { title, .. } => {
+                let is_same = |info: &SourceInfo| {
+                    info.kind == SourceKind::Window && !title.is_empty() && info.name == *title
+                };
+                listed(&is_same).unwrap_or_else(|| CaptureSpec::Window {
+                    id,
+                    app: String::new(),
+                    title: title.clone(),
+                })
+            }
+            SourceSpec::Camera { .. } => CaptureSpec::Camera { id },
+            _ => CaptureSpec::Display { id },
+        })
+    }
+
+    /// The name under which the answer for a source is known.
+    fn share_of(&self, source: &SourceSpec) -> Option<String> {
+        key_of(&self.capture_of(source)?)
     }
 
     /// The id of a source that the user or the system can refuse.
@@ -335,8 +412,8 @@ impl Media {
     }
 
     /// Whether this source can be opened without asking the user, and if not, why. Cheap.
-    pub fn sharing(&self, id: &SourceId) -> Sharing {
-        let Some(key) = self.share_of(id) else {
+    pub fn sharing(&self, source: &SourceSpec) -> Sharing {
+        let Some(key) = self.share_of(source) else {
             return Sharing::Ready;
         };
         {
@@ -349,23 +426,23 @@ impl Media {
                 return Sharing::Ready;
             }
         }
-        match self.remembers_choice(id) {
+        match self.remembers_choice(&key.into()) {
             true => Sharing::Ready,
             false => Sharing::NotChosen,
         }
     }
 
     /// Whether the user was asked for this source and has not answered yet, or is about to be asked.
-    pub fn is_asking(&self, id: &SourceId) -> bool {
-        self.share_of(id).is_some_and(|key| {
+    pub fn is_asking(&self, source: &SourceSpec) -> bool {
+        self.share_of(source).is_some_and(|key| {
             let state = lock(&self.0.shares.state);
             state.asking.contains(&key) || state.permits.contains(&key)
         })
     }
 
     /// What the system said when it did not allow this source.
-    pub fn lacking_permission(&self, id: &SourceId) -> Option<CaptureError> {
-        let key = self.share_of(id)?;
+    pub fn lacking_permission(&self, source: &SourceSpec) -> Option<CaptureError> {
+        let key = self.share_of(source)?;
         let state = lock(&self.0.shares.state);
         state.refused.get(&key)?.told.clone()
     }
@@ -373,20 +450,26 @@ impl Media {
     /// Opens this source at once, and lets the desktop ask the user for it. Only for a button that says so.
     /// Does nothing if the source is shared already. Whoever shows or records it has to open it in the
     /// next moments; that waits for the same answer.
-    pub fn ask(&self, id: &SourceId) {
-        if self.sharing(id) == Sharing::Ready || !self.permit(id) {
+    pub fn ask(&self, source: &SourceSpec) {
+        if self.sharing(source) == Sharing::Ready {
             return;
         }
-        let (this, id) = (self.clone(), id.clone());
+        let Some(spec) = self.capture_of(source) else {
+            return;
+        };
+        let Some(key) = key_of(&spec).filter(|key| self.permit(key)) else {
+            return;
+        };
+        let this = self.clone();
         let spawned = std::thread::Builder::new()
             .name("ask to share".into())
             .spawn(move || {
-                let opened = this.open_video(&id);
+                let opened = this.open_video_source(VideoSource::Capture(spec));
                 // It is still there if somebody else was opening the source already.
-                this.take_back(&id);
+                this.take_back(&key);
                 match opened {
                     Ok(stream) => this.hand_over(&stream),
-                    Err(error) => log::info!("{id} was asked for: {error}"),
+                    Err(error) => log::info!("{key} was asked for: {error}"),
                 }
             });
         if let Err(error) = spawned {
@@ -402,25 +485,22 @@ impl Media {
         }
     }
 
-    /// Asks for a source that nobody has yet, and says whether the user chose something. A refusal is
+    /// Asks for what [`Media::new_picker_id`] has made and nobody has yet, and says whether the user chose something. A refusal is
     /// forgotten with the source. Blocks until the answer.
     pub fn open_chosen(&self, id: &SourceId) -> Result<(), MediaError> {
-        self.permit(id);
+        self.permit(id.as_str());
         let opened = self.open_video(id).map(drop);
-        self.take_back(id);
+        self.take_back(id.as_str());
         if opened.is_err() {
             self.forget_refusal(id);
         }
         opened
     }
 
-    fn permit(&self, id: &SourceId) -> bool {
-        let Some(key) = self.share_of(id) else {
-            return false;
-        };
+    fn permit(&self, key: &str) -> bool {
         let is_new = {
             let mut state = lock(&self.0.shares.state);
-            !state.asking.contains(&key) && state.permits.insert(key)
+            !state.asking.contains(key) && state.permits.insert(key.to_owned())
         };
         if is_new {
             self.0.changes.publish(());
@@ -428,10 +508,9 @@ impl Media {
         is_new
     }
 
-    fn take_back(&self, id: &SourceId) {
-        if let Some(key) = self.share_of(id)
-            && lock(&self.0.shares.state).permits.remove(&key)
-        {
+    fn take_back(&self, key: &str) {
+        let had = lock(&self.0.shares.state).permits.remove(key);
+        if had {
             self.0.changes.publish(());
         }
     }
@@ -445,11 +524,10 @@ impl Media {
         }
     }
 
+    /// The same for the refusal of what the user picked for this id.
     pub(super) fn forget_refusal(&self, id: &SourceId) {
-        if let Some(key) = self.share_of(id) {
-            lock(&self.0.shares.state).permits.remove(&key);
-            self.forget_refusal_of(&key);
-        }
+        lock(&self.0.shares.state).permits.remove(id.as_str());
+        self.forget_refusal_of(id.as_str());
     }
 
     /// Whether the recorder did not get a source because the user has not chosen it, or does not share it.

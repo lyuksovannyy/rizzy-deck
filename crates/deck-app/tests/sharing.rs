@@ -3,12 +3,12 @@
 //!
 //! The desktop is a pretended one that counts its dialogs. Nothing here reaches the real one.
 
-use deck_capture::{CaptureError, NotShared, PickTarget};
+use deck_capture::{CaptureError, NotShared, PickTarget, SourceSpec as CaptureSpec};
 use deck_core::command::Invocation;
 use deck_core::media::SourceId;
 use deck_recorder::{
     FrameRate, IsoSource, RecorderHandle, RecorderMode, RecorderSettings, Scene, SceneCollection,
-    SceneItem, SourceSpec,
+    SceneItem, SourceError, SourceProvider as _, SourceSpec,
 };
 use gpui_kit::test::{TestEventExt as _, TestWindowExt as _};
 use gpui_kit::{
@@ -90,6 +90,16 @@ fn restart(app: Headless, folder: &Path) -> Headless {
     Headless::start(folder).unwrap()
 }
 
+/// Closes the window, and leaves the application running.
+fn close(test: Test, cx: &mut TestAppContext) -> Headless {
+    let Test { app, page, window } = test;
+    drop(page);
+    cx.update_window(window, |_, window, _| window.remove_window())
+        .unwrap();
+    cx.run_until_parked();
+    app
+}
+
 /// The notices about something that is not shared.
 fn notices(app: &Headless) -> Vec<Notice> {
     let notices = app.requests.try_iter().filter_map(|request| match request {
@@ -119,7 +129,7 @@ impl Test {
     }
 
     fn sharing(&self, id: &SourceId) -> Sharing {
-        self.app.services.media.sharing(id)
+        self.app.services.media.sharing(&screen(id))
     }
 
     fn act(&self, cx: &mut TestAppContext, f: impl FnOnce(&mut Window, &mut App)) {
@@ -349,16 +359,14 @@ fn a_no_is_final(answer: Answer, why: NotShared, cx: &mut TestAppContext) {
         .update(|camera: &mut CameraSettings| camera.start_on_launch = true)
         .unwrap();
     test.app.services.save_settings();
-    let Test { app, page, window } = test;
-    cx.update_window(window, |_, window, _| window.remove_window())
-        .unwrap();
-    drop(page);
-    cx.run_until_parked();
-    let app = restart(app, folder.path());
+    let app = restart(close(test, cx), folder.path());
     std::thread::sleep(Duration::from_millis(600));
     assert!(app.services.camera.is_on());
     assert_eq!(app.screens.asks(), 0);
-    assert_eq!(app.services.media.sharing(&id), Sharing::NotShared(why));
+    assert_eq!(
+        app.services.media.sharing(&screen(&id)),
+        Sharing::NotShared(why)
+    );
     assert!(!notices(&app).is_empty(), "it says what it leaves out");
     let test = Test::open(app, cx);
     test.mode(cx, RecorderMode::Split);
@@ -399,6 +407,201 @@ fn an_unanswered_question_is_a_no(cx: &mut TestAppContext) {
     a_no_is_final(Answer::Ignore, NotShared::Unanswered, cx);
 }
 
+/// Quitting is no answer either, and nobody is asked for the same at the next start.
+#[gpui_kit::test]
+fn a_question_that_is_open_at_the_end_is_not_asked_again(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let id = new_screen();
+    let app = with_old_choices(folder.path(), std::slice::from_ref(&id));
+    let app = restart(app, folder.path());
+    app.screens.answer(Answer::Wait);
+    let test = Test::open(app, cx);
+    test.mode(cx, RecorderMode::Split);
+    settle(cx, "the question", |_| test.asks() == 1);
+    assert_eq!(test.sharing(&id), Sharing::Ready, "nobody has refused it");
+    let settings = &test.app.services.settings;
+    settings
+        .update(|recorder: &mut RecorderSettings| recorder.replay_on_start = true)
+        .unwrap();
+    test.app.services.save_settings();
+    let file = test.app.services.paths.state_dir.join("fake-choices.json");
+    let kept = std::fs::read_to_string(file).unwrap();
+    assert!(!kept.contains(id.as_str()), "not after a crash either");
+    let app = restart(close(test, cx), folder.path());
+    std::thread::sleep(Duration::from_millis(600));
+    let unanswered = Sharing::NotShared(NotShared::Unanswered);
+    let test = Test::open(app, cx);
+    assert_eq!(test.sharing(&id), unanswered);
+    nobody_is_asked(&test, &id, cx);
+    assert_eq!(test.asks(), 0);
+}
+
+/// Nobody would know what a dialog is about that comes when the window is gone.
+#[gpui_kit::test]
+fn closing_the_window_takes_back_what_was_not_asked_yet(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let ids = [new_screen(), new_screen()];
+    let app = Headless::start(folder.path()).unwrap();
+    furnish(&app, &ids);
+    app.screens.answer(Answer::Wait);
+    let test = Test::open(app, cx);
+    test.click(cx, "record");
+    settle(cx, "the dialog", |_| test.asks() == 1);
+    let media = test.app.services.media.clone();
+    assert!(ids.iter().all(|id| media.is_asking(&screen(id))));
+    let app = close(test, cx);
+    app.screens.answer(Answer::Cancel);
+    settle(cx, "the no", |_| {
+        !ids.iter().any(|id| media.is_asking(&screen(id)))
+    });
+    std::thread::sleep(SHORT);
+    assert_eq!(app.screens.asks(), 1);
+}
+
+/// What only has a file of its own is in no scene, and has its button in the list of the files.
+#[gpui_kit::test]
+fn a_separate_file_has_the_button_too(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let id = new_screen();
+    let app = Headless::start(folder.path()).unwrap();
+    let recorder = app.services.recorder.handle().unwrap();
+    let mut setup = recorder.setup();
+    setup.mode = RecorderMode::Standard;
+    setup.sources = vec![IsoSource::video("Second screen", screen(&id))];
+    recorder.set_setup(setup);
+    app.services
+        .settings
+        .update(|settings: &mut RecorderSettings| settings.record_sources = true)
+        .unwrap();
+    app.services.media.open_chosen(&id).unwrap();
+    app.screens.spoil_choices();
+    app.screens.answer(Answer::Cancel);
+    let test = Test::open(app, cx);
+    test.command(cx, "recorder.toggle");
+    settle(cx, "the no", |_| {
+        test.sharing(&id) == Sharing::NotShared(NotShared::Declined)
+    });
+    test.idle(cx);
+    test.command(cx, "recorder.toggle");
+    test.idle(cx);
+    assert_eq!(test.asks(), 2);
+
+    test.page
+        .update(cx, |page, cx| page.open_tab(Tab::Output, cx));
+    let files = test.label(cx, "separate-files");
+    assert!(files.contains("Second screen (not shared)"), "{files}");
+    test.click(cx, "choose-files");
+    let row = format!("iso-{:?}", screen(&id));
+    assert!(test.label(cx, &row).ends_with(", not shared"));
+    test.app.screens.answer(Answer::Choose);
+    test.click_in(cx, &row, "ask-again");
+    settle(cx, "the choice", |_| test.sharing(&id) == Sharing::Ready);
+    test.rest(cx, SHORT);
+    assert_eq!(test.asks(), 3);
+    assert_eq!(recorder.setup().sources.len(), 1, "it is still ticked");
+    assert!(!test.label(cx, &row).contains("not shared"));
+}
+
+/// The scene knows a window by the id of an earlier run, and the refusal is about the one that is there now.
+#[gpui_kit::test]
+fn a_window_with_another_id_can_be_stopped_and_asked_for(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let app = Headless::start(folder.path()).unwrap();
+    let window = SourceSpec::Window {
+        id: "window:before".into(),
+        title: "Test Window".into(),
+    };
+    let recorder = app.services.recorder.handle().unwrap();
+    let mut scene = Scene::new("One");
+    let mut item = SceneItem::new(window.clone(), 0.0, 0.0, 960.0, 540.0);
+    item.name = "Chat".into();
+    let row = format!("item-{}", item.id);
+    scene.items.push(item);
+    recorder.set_scenes(SceneCollection::of(scene)).unwrap();
+    let test = Test::open(app, cx);
+    let media = test.app.services.media.clone();
+    settle(cx, "the window", |_| !test.app.screens.opened().is_empty());
+    let shown = test.app.screens.opened()[0].clone();
+    settle(cx, "its picture", |cx| {
+        let stage = test.page.read_with(cx, |page, _| page.stage().clone());
+        stage.read_with(cx, |stage, _| stage.frames() > 0)
+    });
+    test.app.screens.end(&shown, CaptureError::Stopped);
+    let stopped = Sharing::NotShared(NotShared::Stopped);
+    settle(cx, "the end", |_| media.sharing(&window) == stopped);
+    let opened = test.app.screens.opened().len();
+    test.rest(cx, LONG);
+    assert_eq!(test.app.screens.opened().len(), opened);
+    test.click_in(cx, &row, "ask-again");
+    settle(cx, "the window again", |_| {
+        media.sharing(&window) == Sharing::Ready && test.app.screens.opened().len() > opened
+    });
+}
+
+/// macOS lists nothing at all then, and the page still says why the screen is empty.
+#[test]
+fn a_screen_that_is_not_listed_can_lack_the_permission() {
+    let folder = tempfile::tempdir().unwrap();
+    let app = Headless::start(folder.path()).unwrap();
+    let media = &app.services.media;
+    let denied = CaptureError::PermissionDenied {
+        what: "the screen".into(),
+        hint: "allow it in System Settings > Privacy & Security > Screen Recording".into(),
+    };
+    app.screens.list(Vec::new(), vec![denied.clone()]);
+    app.screens.refuse(Some(denied.clone()));
+    media.refresh();
+    soon("the empty list", || media.screens_denied());
+    let display = screen(&"display-of-the-mac".into());
+    let opened = media.provider().open_video(&display).map(drop);
+    assert!(matches!(opened, Err(SourceError::Denied(_))));
+    let lacking = Sharing::NotShared(NotShared::NoPermission);
+    assert_eq!(media.sharing(&display), lacking);
+    assert_eq!(media.lacking_permission(&display), Some(denied));
+}
+
+/// X11 without a portal: there is nobody to ask, so nothing has to be chosen.
+#[test]
+fn where_nobody_can_ask_a_screen_is_there_at_once() {
+    let folder = tempfile::tempdir().unwrap();
+    let app = Headless::start(folder.path()).unwrap();
+    app.screens.mute();
+    let id = new_screen();
+    furnish(&app, std::slice::from_ref(&id));
+    let media = &app.services.media;
+    let commands = &app.services.commands;
+    media.refresh();
+    soon("the list", || media.sharing(&screen(&id)) == Sharing::Ready);
+    let _ = notices(&app);
+    commands.invoke(&Invocation::new("recorder.start")).unwrap();
+    let test = CaptureSpec::Display { id: "test".into() };
+    soon("the screen", || app.screens.opened().contains(&test));
+    let window = SourceSpec::Window {
+        id: Media::new_picker_id(PickTarget::Window),
+        title: String::new(),
+    };
+    assert_eq!(media.sharing(&window), Sharing::NotChosen);
+    commands.invoke(&Invocation::new("recorder.stop")).unwrap();
+    assert_eq!(app.screens.asks(), 0);
+    let told = notices(&app);
+    assert!(told.is_empty(), "{told:?}");
+}
+
+/// The file with the answers is damaged: it is kept, the user hears of it, and nobody is asked.
+#[test]
+fn a_damaged_file_of_choices_is_kept_and_told() {
+    let folder = tempfile::tempdir().unwrap();
+    let app = Headless::start(folder.path()).unwrap();
+    let file = app.services.paths.state_dir.join("capture-tokens.json");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, "{ nonsense").unwrap();
+    let app = restart(app, folder.path());
+    let problems = app.services.diagnostics.list();
+    let kept = problems.iter().find_map(|problem| problem.kept_file());
+    let text = std::fs::read_to_string(kept.unwrap()).unwrap();
+    assert_eq!(text, "{ nonsense");
+}
+
 #[gpui_kit::test]
 fn sharing_that_was_stopped_is_a_no(cx: &mut TestAppContext) {
     let folder = tempfile::tempdir().unwrap();
@@ -420,7 +623,7 @@ fn sharing_that_was_stopped_is_a_no(cx: &mut TestAppContext) {
     assert_eq!(test.asks(), 1, "only the first choice");
     let app = restart(test.app, folder.path());
     let stopped = Sharing::NotShared(NotShared::Stopped);
-    assert_eq!(app.services.media.sharing(&id), stopped);
+    assert_eq!(app.services.media.sharing(&screen(&id)), stopped);
 }
 
 /// Three old choices, and one cancel: that is no reason to ask for the other two.
@@ -507,7 +710,7 @@ fn a_dialog_is_waited_for_and_no_other_opens_beside_it(cx: &mut TestAppContext) 
     let (first, second) = (choose(0), choose(1));
     test.click(cx, &first);
     settle(cx, "the dialog", |_| test.asks() == 1);
-    assert!(test.app.services.media.is_asking(&ids[0]));
+    assert!(test.app.services.media.is_asking(&screen(&ids[0])));
     // Its button is of no use now, and that of the other one waits for its turn.
     test.click(cx, &first);
     test.click(cx, &second);
@@ -590,7 +793,7 @@ fn everybody_waits_for_the_same_answer() {
     let media = &app.services.media;
     let id = new_screen();
     app.screens.answer(Answer::Wait);
-    media.ask(&id);
+    media.ask(&screen(&id));
     let opening: Vec<_> = (0..4)
         .map(|_| {
             let (media, id) = (media.clone(), id.clone());
@@ -620,16 +823,16 @@ fn a_no_goes_with_its_source() {
     let id = new_screen();
     let declined = MediaError::NotShared(NotShared::Declined);
     assert_eq!(media.open_chosen(&id), Err(declined));
-    assert_eq!(media.sharing(&id), Sharing::NotChosen);
+    assert_eq!(media.sharing(&screen(&id)), Sharing::NotChosen);
     assert!(!kept().contains(id.as_str()));
 
-    media.ask(&id);
+    media.ask(&screen(&id));
     soon("the no", || {
-        media.sharing(&id) == Sharing::NotShared(NotShared::Declined)
+        media.sharing(&screen(&id)) == Sharing::NotShared(NotShared::Declined)
     });
     soon("the no on the disk", || kept().contains("declined"));
     media.forget_choice(&id).unwrap();
-    assert_eq!(media.sharing(&id), Sharing::NotChosen);
+    assert_eq!(media.sharing(&screen(&id)), Sharing::NotChosen);
     assert!(!kept().contains(id.as_str()));
 }
 
@@ -665,9 +868,10 @@ fn what_is_not_shared_can_be_asked_for_everywhere(cx: &mut TestAppContext) {
     app.screens.answer(Answer::Cancel);
     let media = app.services.media.clone();
     let refuse = |id: &SourceId| {
-        media.ask(id);
+        media.ask(&screen(id));
         soon("the no", || {
-            !media.is_asking(id) && media.sharing(id) == Sharing::NotShared(NotShared::Declined)
+            !media.is_asking(&screen(id))
+                && media.sharing(&screen(id)) == Sharing::NotShared(NotShared::Declined)
         });
     };
     ids.iter().for_each(refuse);
@@ -677,7 +881,9 @@ fn what_is_not_shared_can_be_asked_for_everywhere(cx: &mut TestAppContext) {
     let mut asked = |test: &Test, cx: &mut TestAppContext, id: &SourceId| {
         asks += 1;
         settle(cx, "the question", |_| test.asks() == asks);
-        settle(cx, "the no", |_| !test.app.services.media.is_asking(id));
+        settle(cx, "the no", |_| {
+            !test.app.services.media.is_asking(&screen(id))
+        });
         test.rest(cx, SHORT);
         assert_eq!(test.asks(), asks);
     };

@@ -4,12 +4,12 @@ use super::Opened;
 use crate::services::state::lock;
 use crate::services::{CameraBackend, CameraOutput, CameraSink, CaptureBackend, MacroSystem};
 use deck_capture::{
-    Capture, CaptureError, CaptureOptions, CaptureSource, CaptureStream, NotShared, Size,
-    SourceListing, SourceSpec, Stage, StreamEnder,
+    Capture, CaptureError, CaptureOptions, CaptureSource, CaptureStream, NotShared, PickTarget,
+    Size, SourceListing, SourceSpec, Stage, StreamEnder,
 };
 use deck_core::bus::Bus;
 use deck_core::flume::Receiver;
-use deck_core::fs::{load_json, save_json};
+use deck_core::fs::{FsError, SetAside, load_json, save_json};
 use deck_core::media::{SourceInfo, VideoFrame};
 use deck_core::paths::Paths;
 use deck_macros::{ActionError, Exit, RunningProgram};
@@ -77,6 +77,8 @@ struct Screens {
     answer: Answer,
     /// How often the user was asked with a dialog.
     asks: usize,
+    /// Whether there is no desktop that asks.
+    is_mute: bool,
     /// How many dialogs are open now, and were at most.
     dialogs: (usize, usize),
     requests: usize,
@@ -126,6 +128,7 @@ impl FakeScreens {
                 chosen: load_json(&choices).unwrap_or_default(),
                 answer: Answer::Choose,
                 asks: 0,
+                is_mute: false,
                 dialogs: (0, 0),
                 requests: 0,
             })),
@@ -146,6 +149,12 @@ impl FakeScreens {
     pub fn answer(&self, answer: Answer) {
         lock(&self.state).answer = answer;
         self.answered.notify_all();
+    }
+
+    /// Makes it a system without dialogs, as X11 without a portal: a picker for a screen shows the test
+    /// screen.
+    pub fn mute(&self) {
+        lock(&self.state).is_mute = true;
     }
 
     /// How often the user was asked with a dialog.
@@ -175,7 +184,19 @@ impl FakeScreens {
     /// The dialog of a picker, if it needs one. Returns when it is closed.
     fn pick(&self, key: &str) -> Result<(), CaptureError> {
         let mut state = lock(&self.state);
-        if state.chosen.get(key) == Some(&true) {
+        if state.is_mute {
+            return Ok(());
+        }
+        // Like the portal: a choice is used up before anybody is asked, whatever comes of it, and a new one is
+        // remembered after that.
+        let works = state.chosen.remove(key) == Some(true);
+        self.save(&state);
+        if works {
+            drop(state);
+            std::thread::sleep(Duration::from_millis(20));
+            let mut state = lock(&self.state);
+            state.chosen.insert(key.to_owned(), true);
+            self.save(&state);
             return Ok(());
         }
         state.asks += 1;
@@ -185,8 +206,6 @@ impl FakeScreens {
             state = (self.answered.wait(state)).unwrap_or_else(PoisonError::into_inner);
         }
         state.dialogs.0 -= 1;
-        // Like the portal, which takes a choice for used up whatever comes of it.
-        state.chosen.remove(key);
         let answer = match state.answer {
             Answer::Choose | Answer::Wait => {
                 state.chosen.insert(key.to_owned(), true);
@@ -318,6 +337,15 @@ impl CaptureBackend for FakeScreens {
 
     fn remembered(&self) -> Vec<String> {
         lock(&self.state).chosen.keys().cloned().collect()
+    }
+
+    fn without_question(&self, target: PickTarget) -> Option<SourceSpec> {
+        let is_mute = lock(&self.state).is_mute && target != PickTarget::Window;
+        is_mute.then(|| SourceSpec::Display { id: "test".into() })
+    }
+
+    fn set_damaged_choices_aside(&self) -> Result<Option<SetAside>, FsError> {
+        self.real.set_damaged_choices_aside()
     }
 
     fn not_shared(&self) -> BTreeMap<String, NotShared> {
