@@ -122,7 +122,7 @@ fn main() -> Outcome {
         "emoji-title-pushed",
         POPUP,
         "currency",
-        280.0,
+        238.0,
     )?;
     popup(&mut cx, &out, "emoji-search", POPUP, "heart", &["right"])?;
     popup(

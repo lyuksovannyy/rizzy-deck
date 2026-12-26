@@ -258,6 +258,13 @@ approve. Install one from its folder on the Extensions page.
 [extensions/examples/color-tools-tsx](extensions/examples/color-tools-tsx) is a complete example, and
 [extensions/types/deck-ui.d.ts](extensions/types/deck-ui.d.ts) has the types of the components.
 
+## Data of others
+
+The emoji picker has names, keywords and shortcodes from [Unicode](https://www.unicode.org) and its CLDR, and
+from [gemoji](https://github.com/github/gemoji), [emojibase](https://emojibase.dev),
+[emoji-data](https://github.com/iamcal/emoji-data) and [emojilib](https://github.com/muan/emojilib). Their
+licenses are in [crates/deck-emoji/data](crates/deck-emoji/data), and the packages install them with the program.
+
 ## Development
 
 The workspace is described in [CLAUDE.md](CLAUDE.md): what each crate does, and the rules for code. Each

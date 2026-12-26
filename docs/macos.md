@@ -59,7 +59,7 @@ application whose move to a mixer channel was refused before.
 | AI, HTTP and command line tools | Nothing | Tools installed with Homebrew or npm are found when started from the Finder |
 | Shortcuts with ordinary keys | Nothing (`RegisterEventHotKey`) | Press and release while another application has the focus |
 | Other shortcuts | Input Monitoring | A mouse button, a media key, a lone modifier |
-| Emoji picker | Accessibility to paste, else it copies | Control+Command+. over another application; Command-V arrives there and the clipboard is as before; no emoji is missing or in pieces |
+| Emoji picker | Accessibility to paste, else it copies | Control+Command+. over another application; Command-V arrives there and text on the clipboard is as before (an image or files on it are gone, and a notice says so); no emoji is missing or in pieces |
 | Macros | Accessibility | Typing text; a macro's own keys do not set off shortcuts |
 | Mixer, effects, voice changer | Microphone | Devices that come and go |
 | Applications on channels | macOS 14.6, System Audio Recording | One application moves and is silent on its old output; it comes back when the mixer stops; refuse the question, see the problem in the list, then allow it and the application moves |

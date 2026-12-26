@@ -9,6 +9,7 @@
 //! Each style converts the characters it has and keeps the rest.
 
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 use std::sync::LazyLock;
 use unicode_normalization::UnicodeNormalization as _;
 use unicode_normalization::char::is_combining_mark;
@@ -283,6 +284,22 @@ fn keycaps(text: &str) -> String {
         }
     }
     out
+}
+
+/// The parts of a text that are keycaps such as 1️⃣, with neighbors as one, by their bytes.
+pub fn keycap_ranges(text: &str) -> Vec<Range<usize>> {
+    let mut ranges: Vec<Range<usize>> = Vec::new();
+    for (start, grapheme) in text.grapheme_indices(true) {
+        if !grapheme.ends_with('\u{20e3}') {
+            continue;
+        }
+        let end = start + grapheme.len();
+        match ranges.last_mut() {
+            Some(last) if last.end == start => last.end = end,
+            _ => ranges.push(start..end),
+        }
+    }
+    ranges
 }
 
 fn backwards(text: &str, table: &Letters) -> String {
@@ -642,6 +659,16 @@ mod tests {
             let different: HashSet<_> = made.iter().collect();
             assert_eq!(different.len(), made.len(), "{made:?}");
         }
+    }
+
+    #[test]
+    fn keycaps_are_found_among_letters() {
+        let text = apply("keycap", "ab 12 c3");
+        let found: Vec<&str> = (keycap_ranges(&text).into_iter())
+            .map(|range| &text[range])
+            .collect();
+        assert_eq!(found, ["1️⃣2️⃣", "3️⃣"]);
+        assert!(keycap_ranges("ab").is_empty());
     }
 
     #[test]

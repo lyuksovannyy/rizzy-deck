@@ -73,5 +73,5 @@ One pass on Windows 10 and one on Windows 11, as unit tests cannot tell:
 8. The palette: icons of programs, starting a program, a file and a web page, and all of them in front.
 9. A macro that runs a script (`.cmd`), a document and a shortcut, without a console window.
 10. The emoji picker: Win+. opens ours and not the panel of Windows, or the page Emojis says that the keys are
-    taken. A picked emoji arrives in the app that was in front, and the clipboard is as before. Windows has no
-    flags, so those show as letters.
+    taken. A picked emoji arrives in the app that was in front, and text on the clipboard is as before; an
+    image or files that were on it are gone, and a notice says so. Windows has no flags, so those show as letters.

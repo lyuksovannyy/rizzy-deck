@@ -4,7 +4,8 @@ use deck_core::command::{CommandId, Invocation};
 use gpui_kit::base::Root;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{
-    AnyWindowHandle, App, AppContext as _, Entity, TestAppContext, VisualTestContext, Window,
+    AnyWindowHandle, App, AppContext as _, Entity, ScrollDelta, TestAppContext, VisualTestContext,
+    Window, point, px,
 };
 use rizzy_deck::emoji::EmojiPicker;
 use rizzy_deck::mod_key;
@@ -400,4 +401,115 @@ fn a_category_that_is_switched_off_is_gone(cx: &mut TestAppContext) {
     type_in(window, cx, "braille pattern dots-1");
     let sections = picker.read_with(cx, |picker, _| picker.sections());
     assert!(!sections.iter().any(|(title, _)| title == "Characters"));
+}
+
+#[gpui_kit::test]
+fn the_wheel_takes_the_selection_along(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let app = start(folder.path(), cx);
+    let (picker, window) = open(&app, cx);
+    press(window, cx, &["right", "right"]);
+    let before = chosen(&picker, cx);
+    act(window, cx, |window, cx| {
+        let down = ScrollDelta::Pixels(point(px(0.0), px(-600.0)));
+        window.scroll("emoji-grid", down, cx);
+    });
+    let after = chosen(&picker, cx);
+    assert_ne!(after, before);
+    // What Enter delivers is on the screen.
+    let entry = picker.read_with(cx, |picker, _| picker.selected_place());
+    act(window, cx, |window, _| {
+        let grid = window.find("emoji-grid").bounds();
+        let cell = window.find(("emoji", entry)).bounds();
+        assert!(cell.top() >= grid.top() && cell.bottom() <= grid.bottom());
+    });
+    press(window, cx, &["enter"]);
+    settle(cx, "closing", |cx| popup(cx).is_none());
+    assert_eq!(clipboard(cx), Some(after));
+}
+
+#[gpui_kit::test]
+fn the_pointer_selects_when_it_moves(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let app = start(folder.path(), cx);
+    let (picker, window) = open(&app, cx);
+    let first = chosen(&picker, cx);
+    // It may have been there when the window opened.
+    act(window, cx, |window, cx| window.hover(("emoji", 5usize), cx));
+    assert_eq!(chosen(&picker, cx), first);
+    act(window, cx, |window, cx| window.hover(("emoji", 6usize), cx));
+    let pointed = chosen(&picker, cx);
+    assert_ne!(pointed, first);
+    // The keys go on from there, and the pointer that rests does not take it back.
+    press(window, cx, &["right"]);
+    let next = chosen(&picker, cx);
+    assert_ne!(next, pointed);
+    act(window, cx, |window, cx| window.hover(("emoji", 6usize), cx));
+    assert_eq!(chosen(&picker, cx), next);
+}
+
+#[gpui_kit::test]
+fn there_is_always_room_to_type(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let app = start(folder.path(), cx);
+    let (_, window) = open(&app, cx);
+    type_in(window, cx, "hello world");
+    for _ in 0..12 {
+        press(window, cx, &["shift-enter", "down"]);
+    }
+    act(window, cx, |window, _| {
+        let chip = window.find("emoji-collected").bounds();
+        let input = window.find("emoji-input").bounds();
+        assert!(input.size.width >= px(160.0), "{input:?}");
+        assert!(chip.right() <= input.left(), "{chip:?} {input:?}");
+        assert!(input.right() <= window.viewport_size().width);
+    });
+}
+
+#[gpui_kit::test]
+fn a_search_has_no_current_category(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let app = start(folder.path(), cx);
+    let (picker, window) = open(&app, cx);
+    for query in ["~~~~??", "heart"] {
+        act(window, cx, |window, cx| {
+            picker.update(cx, |picker, cx| picker.set_query(query, window, cx));
+        });
+        let current = picker.read_with(cx, |picker, _| picker.current_category());
+        assert_eq!(current, None, "{query}");
+    }
+}
+
+#[gpui_kit::test]
+fn a_kaomoji_and_a_wide_space_find_themselves(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let app = start(folder.path(), cx);
+    let (picker, window) = open(&app, cx);
+    for text in ["¯\\_(ツ)_/¯", "\u{2003}"] {
+        act(window, cx, |window, cx| {
+            picker.update(cx, |picker, cx| picker.set_query(text, window, cx));
+        });
+        assert_eq!(chosen(&picker, cx), text);
+    }
+}
+
+#[gpui_kit::test]
+fn the_footer_says_how_to_collect_and_to_go_back(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let app = start(folder.path(), cx);
+    let (picker, window) = open(&app, cx);
+    act(window, cx, |window, cx| window.click("emoji-add", cx));
+    act(window, cx, |window, _| {
+        assert!(window.try_find("emoji-collected").is_some());
+    });
+    type_in(window, cx, "thumbsup");
+    act(window, cx, |window, cx| window.click("emoji-forms", cx));
+    act(window, cx, |window, cx| {
+        assert!(window.try_find("emoji-forms").is_none());
+        window.click("emoji-back", cx);
+    });
+    act(window, cx, |window, _| {
+        assert!(window.try_find("emoji-form-panel").is_none());
+    });
+    assert_eq!(chosen(&picker, cx), "😀👍");
 }

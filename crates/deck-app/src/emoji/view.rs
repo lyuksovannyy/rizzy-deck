@@ -16,7 +16,6 @@ use deck_emoji::{Catalog, Found, Kind, Usage, search, style};
 use gpui_kit::base::{
     ElementExt as _, TestSupportExt as _, VirtualListScrollHandle, v_virtual_list,
 };
-use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::tooltip::Tooltip;
@@ -383,6 +382,11 @@ impl EmojiPicker {
         let selected = self.is_selected_chosen().then(|| self.selected_item());
         let selected = selected.flatten().map(|item| item.text.as_ref());
         collected.chain(selected).collect()
+    }
+
+    /// The place of the selected entry in the list, which is part of the id of its cell.
+    pub fn selected_place(&self) -> usize {
+        self.selected
     }
 
     /// The category that the rail shows as the current one.
@@ -1307,16 +1311,17 @@ impl EmojiPicker {
             true => cx.tokens().text_secondary,
             false => cx.tokens().text_tertiary,
         };
-        let is_pictures = matches!(of, Of::Styled(style) if PICTURES.contains(&style.id));
+        let is_keycaps = matches!(of, Of::Styled(style) if style.id == KEYCAPS);
+        let emoji_font = glyphs::font_of(Kind::Emoji).filter(|_| is_keycaps);
+        let fonts = emoji_font.map(|font| {
+            let ranges = style::keycap_ranges(text).into_iter();
+            ranges.map(|range| (range, font.clone())).collect()
+        });
         let row = ListRow::new(("emoji", item), text.clone())
             .label(format!("{title}: {text}"))
             .selected(selected)
-            .trailing(
-                div()
-                    .font(font(cx.theme().font_family.clone()))
-                    .text_color(color)
-                    .child(title),
-            )
+            .title_fonts(fonts.unwrap_or_default())
+            .trailing(div().text_color(color).child(title))
             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                 this.click(item, event, window, cx);
             }));
@@ -1326,10 +1331,6 @@ impl EmojiPicker {
             .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, _, cx| {
                 this.point_at(item, event, cx);
             }))
-            .when_some(
-                glyphs::font_of(Kind::Emoji).filter(|_| is_pictures),
-                |this, font| this.font(font),
-            )
             .child(row)
             .into_any_element()
     }
@@ -1998,9 +1999,8 @@ const RECENT: &str = "recent";
 const FREQUENT: &str = "frequent";
 /// The section of the query in other letters.
 const STYLES: &str = "styles";
-/// The styles for which the emoji fonts have to be asked first. The letters of regional indicators
-/// are in no other font, but digits are, and those stay text there.
-const PICTURES: [&str; 1] = ["keycap"];
+/// The style whose pictures are in the emoji fonts only as sequences. Its letters are text.
+const KEYCAPS: &str = "keycap";
 
 const BACK: &str = "emoji-back";
 const VARIANTS: &str = "emoji-forms";
