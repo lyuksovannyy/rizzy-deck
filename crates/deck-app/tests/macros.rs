@@ -302,6 +302,43 @@ fn actions_are_added_and_filled_in_from_the_catalog(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn a_press_is_added_with_its_release_which_follows_its_key(cx: &mut TestAppContext) {
+    let stage = Stage::new(cx, vec![makro("one", "F13", Vec::new())]);
+    stage.open(cx, "one");
+    stage.click(cx, "press-add");
+    stage.input(cx, "press key");
+    stage.press(cx, "enter");
+    let draft = stage.draft(cx);
+    let [Action::KeyDown { key: down }, Action::KeyUp { key: up }] = draft.press.as_slice() else {
+        panic!("{:?}", draft.press);
+    };
+    assert_eq!(down, up);
+
+    // The press is the one that is open.
+    stage.click(cx, "capture-key");
+    for down in [true, false] {
+        stage.app.keys.raw(Trigger::Key(Key::F20), down);
+    }
+    settle(cx, "the key of both", |cx| {
+        let draft = stage.draft(cx);
+        let both = [
+            Action::KeyDown { key: Key::F20 },
+            Action::KeyUp { key: Key::F20 },
+        ];
+        draft.press == both
+    });
+
+    // A release that is added alone stays alone.
+    cx.executor().advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
+    stage.select(cx, 1);
+    stage.press(cx, "a");
+    stage.input(cx, "release key");
+    stage.press(cx, "enter");
+    assert_eq!(stage.draft(cx).press.len(), 3);
+}
+
+#[gpui_kit::test]
 fn a_command_and_its_arguments_are_chosen_from_the_registry(cx: &mut TestAppContext) {
     let action = Action::InvokeCommand(Invocation::new("gone.away"));
     let stage = Stage::new(cx, vec![makro("one", "F13", vec![action])]);
