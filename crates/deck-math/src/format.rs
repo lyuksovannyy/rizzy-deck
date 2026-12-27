@@ -1,5 +1,6 @@
 //! Numbers to text.
 
+use crate::currency::Currency;
 use crate::number::{Number, clean};
 use crate::units::{Quantity, Unit};
 use crate::value::Value;
@@ -22,10 +23,15 @@ impl Default for NumberFormat {
     }
 }
 
-const PLAIN: NumberFormat = NumberFormat {
-    group_separator: None,
-    decimal_separator: '.',
-};
+impl NumberFormat {
+    /// No grouping and a decimal point, which other programs can read.
+    pub const PLAIN: Self = Self {
+        group_separator: None,
+        decimal_separator: '.',
+    };
+}
+
+const PLAIN: NumberFormat = NumberFormat::PLAIN;
 
 /// More digits than this carry binary representation noise.
 const MAX_DIGITS: i32 = 15;
@@ -93,7 +99,7 @@ fn quantity(quantity: &Quantity, style: &Style, format: NumberFormat) -> (String
             format!("{number} {label}")
         }
     };
-    if let Some(decimals) = unit.as_currency().and_then(|currency| currency.decimals) {
+    if let Some(decimals) = unit.as_currency().and_then(Currency::decimals) {
         // A fraction of a cent keeps its significant digits.
         let smallest = 0.5 * 10_f64.powi(-(decimals as i32));
         if value == 0.0 || (value.abs() >= smallest && value.abs() < 1e15) {
@@ -111,6 +117,35 @@ fn quantity(quantity: &Quantity, style: &Style, format: NumberFormat) -> (String
         shown.unwrap_or_else(|| with_label(float(value, QUANTITY_DIGITS, format))),
         with_label(float(value, MAX_DIGITS, PLAIN)),
     )
+}
+
+/// An amount of a currency without its code. It is rounded to the digits of the currency, and one that is
+/// smaller than those can show keeps three digits that count: `0.0000321` dollars.
+pub(crate) fn money(amount: f64, currency: &Currency, format: NumberFormat) -> String {
+    let digits = currency.digits();
+    let amount = clean(amount);
+    let smallest = 0.5 * 10_f64.powi(-(digits as i32));
+    if amount != 0.0 && amount.abs() < smallest {
+        return rounded(amount, 3, format);
+    }
+    if amount.abs() >= 1e15 {
+        return float(amount, QUANTITY_DIGITS, format);
+    }
+    let text = fixed(amount, digits, format);
+    if currency.is_padded() || digits == 0 {
+        return text;
+    }
+    let text = text.trim_end_matches('0');
+    text.trim_end_matches(format.decimal_separator).to_owned()
+}
+
+/// `value` with so many digits that count at most, but all of its whole ones.
+pub(crate) fn rounded(value: f64, digits: i32, format: NumberFormat) -> String {
+    let (_, exponent) = significant(value, digits);
+    let digits = digits.max(exponent + 1).min(MAX_DIGITS);
+    // Reading the text back gives the nearest number to it, which is written with these digits again.
+    let text = format!("{value:.*e}", digits.max(1) as usize - 1);
+    float(text.parse().unwrap_or(value), MAX_DIGITS, format)
 }
 
 /// Spreads a quantity over units, largest first, all but the last in whole numbers.
@@ -344,6 +379,34 @@ mod tests {
             in_radix(i128::MIN, 16, format, false),
             format!("-0x8{}", "0".repeat(31))
         );
+    }
+
+    #[test]
+    fn amounts_of_money() {
+        for (code, amount, expected) in [
+            ("USD", 1234.5, "1,234.50"),
+            ("USD", 0.005, "0.01"),
+            ("USD", 0.000_032_054_7, "0.0000321"),
+            ("USD", 0.0, "0.00"),
+            ("JPY", 1619.72, "1,620"),
+            ("KWD", 3.1, "3.100"),
+            ("BTC", 0.000_200_323, "0.00020032"),
+            ("BTC", 0.5, "0.5"),
+            ("BTC", 20.0, "20"),
+            ("BTC", 0.000_000_001_234, "1.23e-9"),
+            ("USDT", 10.0, "10.00"),
+            ("SHIB", 3_119_669.4, "3,119,669"),
+            ("SHIB", 100.0, "100"),
+        ] {
+            let currency = Currency::find(code).unwrap();
+            let text = money(amount, currency, NumberFormat::default());
+            assert_eq!(text, expected, "{amount} {code}");
+        }
+        let rate = |value| rounded(value, 5, NumberFormat::default());
+        assert_eq!(rate(44.944_366), "44.944");
+        assert_eq!(rate(0.000_020_032_321), "0.000020032");
+        assert_eq!(rate(1_234_567.8), "1,234,568");
+        assert_eq!(rate(1.0), "1");
     }
 
     #[test]

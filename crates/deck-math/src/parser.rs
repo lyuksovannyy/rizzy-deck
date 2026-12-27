@@ -166,6 +166,16 @@ struct Parser<'a> {
 type Parsed<T = NodeId> = Result<T, MathError>;
 
 /// Words with a grammatical role, which therefore are never operands.
+/// Whether a lower-case word has a meaning of its own in a calculation.
+pub(crate) fn is_reserved(word: &str) -> bool {
+    is_keyword(word)
+        || constant(word).is_some()
+        || matches!(
+            word,
+            "ans" | "now" | "today" | "tomorrow" | "yesterday" | "x"
+        )
+}
+
 fn is_keyword(word: &str) -> bool {
     matches!(
         word,

@@ -66,6 +66,23 @@ pub(crate) fn lex(input: &str) -> Result<Vec<Token>, MathError> {
     Ok(lexer.tokens)
 }
 
+/// Reads the number at the start of the input, by the rules of [`split_decimal`], and returns it with the
+/// length of its text.
+pub(crate) fn leading_number(input: &str) -> Option<(f64, usize)> {
+    let mut lexer = Lexer {
+        input,
+        chars: input.char_indices().collect(),
+        pos: 0,
+        tokens: Vec::new(),
+        parens: Vec::new(),
+    };
+    let starts = lexer.digit_at(0) || (lexer.peek() == Some('.') && lexer.digit_at(1));
+    match starts.then(|| lexer.decimal())?.ok()? {
+        Tok::Num { value, .. } => Some((value.to_f64(), lexer.offset(lexer.pos))),
+        _ => None,
+    }
+}
+
 struct Lexer<'a> {
     input: &'a str,
     /// Byte offset and character.
