@@ -28,8 +28,9 @@ use std::sync::Arc;
 use std::time::Instant;
 
 /// The height that the mixes and the channels have together, in design pixels, below which the mixes
-/// scroll with the channels where they lie above them. In a higher one a whole channel fits below them.
-const LOW_BELOW: f32 = 360.0;
+/// scroll with the channels where they lie above them. In a higher one a whole channel fits below them, and
+/// a part of the next.
+const LOW_BELOW: f32 = 400.0;
 /// The space between the mixes and the channels, in design pixels, with a line on either side of it. Both
 /// may have a "Microphone", and these are next to each other.
 const GAP: f32 = 4.0;
