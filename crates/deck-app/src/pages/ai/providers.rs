@@ -9,7 +9,7 @@ use crate::pages::settings::SettingControl;
 use crate::services::{Services, sentence};
 use crate::shell::page_width;
 use crate::theme::{ActiveTokens as _, radius, text, u};
-use crate::ui::{ROW_INSET, SectionHeader, Segmented, confirm, icon};
+use crate::ui::{EntryMenu as _, ROW_INSET, SectionHeader, Segmented, confirm, does, icon};
 use deck_ai::{
     AiSettings, BackendConfig, ChatEvent, ChatHandle, ChatRequest, CommandConfig, HarnessConfig,
     OpenAiConfig, OutputFormat, ProviderConfig, ToolAccess, check_command_line, join_command_line,
@@ -17,7 +17,7 @@ use deck_ai::{
 };
 use gpui_kit::base::{ElementExt as _, TestSupportExt as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
-use gpui_kit::component::menu::DropdownMenu as _;
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::switch::Switch;
@@ -504,6 +504,22 @@ impl ProvidersView {
             .filter(|id| settings.default_provider.trim().is_empty() && *id != form.id)
             .map(str::to_owned);
         self.with_secrets(cx, move |secrets, id| secrets.set(id, &key));
+    }
+
+    /// Shows the field for another key in place of the one that is saved.
+    fn replace_key(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(form) = &mut self.form {
+            form.replacing = true;
+            form.key.update(cx, |key, cx| key.focus(window, cx));
+        }
+        cx.notify();
+    }
+
+    /// Opens the form of a provider, for what is shown there, unless it is open.
+    fn show_form(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.form.as_ref().is_none_or(|form| form.id != id) {
+            self.open(id, window, cx);
+        }
     }
 
     fn ask_to_remove_key(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -1011,6 +1027,7 @@ impl ProvidersView {
         let is_default = self.hub.read(cx).default_provider() == Some(provider.id());
         let quiet = matches!(self.group(provider), Group::NotInstalled | Group::Off);
         let form = open.then(|| self.form_rows(provider, cx));
+        let of = id.clone();
         let tokens = cx.tokens();
         div()
             .child(
@@ -1080,7 +1097,14 @@ impl ProvidersView {
                                 this.hub.update(cx, |hub, cx| hub.go(place, cx));
                             }
                         }
-                    })),
+                    }))
+                    // What it needs is not opened: the rows would move.
+                    .entry_menu_of(
+                        cx.weak_entity(),
+                        None,
+                        |_, _, _| {},
+                        move |this, menu, _, cx| provider_menu(menu, this, &of, cx),
+                    ),
             )
             .children(form)
             .into_any_element()
@@ -1202,10 +1226,7 @@ impl ProvidersView {
                     hub.read(cx)
                         .change_provider(&id, |config| config.enabled = on);
                 });
-            rows.push(
-                self.row("Show in provider lists", "", None, control, cx)
-                    .into_any_element(),
-            );
+            rows.push(self.row(OFFERED, "", None, control, cx).into_any_element());
         }
         rows.push(self.test_row(form, provider, cx));
         // A quiet line around each row, and nothing around all of them.
@@ -1351,21 +1372,14 @@ impl ProvidersView {
             div()
                 .flex()
                 .gap(u(8.0))
-                .child(labeled("replace-key", "Replace key").on_click(cx.listener(
-                    |this, _, window, cx| {
-                        if let Some(form) = &mut this.form {
-                            form.replacing = true;
-                            form.key.update(cx, |key, cx| key.focus(window, cx));
-                        }
-                        cx.notify();
-                    },
-                )))
                 .child(
-                    labeled("remove-key", "Remove key\u{2026}").on_click(cx.listener({
-                        let name = provider.title();
-                        move |this, _, window, cx| this.ask_to_remove_key(&name, window, cx)
-                    })),
+                    labeled("replace-key", REPLACE_KEY)
+                        .on_click(cx.listener(|this, _, window, cx| this.replace_key(window, cx))),
                 )
+                .child(labeled("remove-key", REMOVE_KEY).on_click(cx.listener({
+                    let name = provider.title();
+                    move |this, _, window, cx| this.ask_to_remove_key(&name, window, cx)
+                })))
         } else {
             let empty = form.key.read(cx).value().trim().is_empty();
             self.wide()
@@ -1424,9 +1438,6 @@ impl ProvidersView {
     fn test_row(&self, form: &Form, provider: &ProviderInfo, cx: &mut Context<Self>) -> AnyElement {
         let tokens = cx.tokens();
         let running = matches!(form.test, Some(Test::Running { .. }));
-        let custom = !ProviderConfig::presets()
-            .iter()
-            .any(|preset| preset.id == provider.id());
         let result = match &form.test {
             None => None,
             Some(Test::Running { .. }) => Some(
@@ -1497,30 +1508,107 @@ impl ProvidersView {
                             cx.notify();
                         }))
                     } else {
-                        labeled("test-provider", "Test connection")
+                        labeled("test-provider", TEST)
                             .tooltip("Asks one short question")
-                            .disabled(matches!(
-                                provider.state,
-                                State::Off
-                                    | State::Missing {
-                                        lack: Lack::Field,
-                                        ..
-                                    }
-                            ))
+                            .disabled(!can_test(provider))
                             .on_click(cx.listener(|this, _, _, cx| this.test(cx)))
                     })
-                    .when(custom, |this| {
-                        this.child(
-                            labeled("remove-provider", "Remove provider\u{2026}").on_click(
-                                cx.listener(move |this, _, window, cx| {
-                                    this.remove(&removed, window, cx);
-                                }),
-                            ),
-                        )
+                    .when(is_custom(provider), |this| {
+                        this.child(labeled("remove-provider", REMOVE).on_click(cx.listener(
+                            move |this, _, window, cx| {
+                                this.remove(&removed, window, cx);
+                            },
+                        )))
                     }),
             )
             .into_any_element()
     }
+}
+
+const OFFERED: &str = "Show in provider lists";
+const TEST: &str = "Test connection";
+const REPLACE_KEY: &str = "Replace key";
+const REMOVE_KEY: &str = "Remove key\u{2026}";
+const REMOVE: &str = "Remove provider\u{2026}";
+
+/// Whether the user added it, and can remove it.
+fn is_custom(provider: &ProviderInfo) -> bool {
+    let presets = ProviderConfig::presets();
+    !presets.iter().any(|preset| preset.id == provider.id())
+}
+
+/// Whether there is something to try.
+fn can_test(provider: &ProviderInfo) -> bool {
+    !matches!(
+        provider.state,
+        State::Off
+            | State::Missing {
+                lack: Lack::Field,
+                ..
+            }
+    )
+}
+
+/// What can be done with a provider, as in its form.
+fn provider_menu(menu: PopupMenu, view: &Entity<ProvidersView>, id: &str, cx: &App) -> PopupMenu {
+    let this = view.read(cx);
+    let Some(provider) = this.hub.read(cx).provider(id).cloned() else {
+        return menu;
+    };
+    let is_testing = (this.form.as_ref())
+        .is_some_and(|form| form.id == id && matches!(form.test, Some(Test::Running { .. })));
+    let menu = match &provider.config.backend {
+        BackendConfig::Unreadable(_) => menu,
+        _ => {
+            let (of, is_on) = (id.to_owned(), provider.config.enabled);
+            let item = PopupMenuItem::new(OFFERED).checked(is_on);
+            menu.item(does(view, item, move |this, _, cx| {
+                (this.hub.read(cx)).change_provider(&of, |config| config.enabled = !is_on);
+            }))
+        }
+    };
+    let of = id.to_owned();
+    let test = PopupMenuItem::new(TEST).disabled(is_testing || !can_test(&provider));
+    let menu = menu.item(does(view, test, move |this, window, cx| {
+        // The answer is shown in the form.
+        this.show_form(&of, window, cx);
+        this.test(cx);
+    }));
+    let takes_key = matches!(
+        provider.config.backend,
+        BackendConfig::Anthropic(_) | BackendConfig::OpenAi(_)
+    );
+    let is_replacing = (this.form.as_ref()).is_some_and(|form| form.id == id && form.replacing);
+    let menu = match takes_key && provider.has_key && !is_replacing {
+        true => {
+            let (replaced, removed, name) = (id.to_owned(), id.to_owned(), provider.title());
+            let replace = PopupMenuItem::new(REPLACE_KEY);
+            let remove = PopupMenuItem::new(REMOVE_KEY).danger();
+            menu.separator()
+                .item(does(view, replace, move |this, window, cx| {
+                    this.show_form(&replaced, window, cx);
+                    let view = cx.entity();
+                    // The menu that is closing would take the keyboard from the field.
+                    window.defer(cx, move |window, cx| {
+                        view.update(cx, |this, cx| this.replace_key(window, cx));
+                    });
+                }))
+                .item(does(view, remove, move |this, window, cx| {
+                    // What went wrong is shown there.
+                    this.show_form(&removed, window, cx);
+                    this.ask_to_remove_key(&name, window, cx);
+                }))
+        }
+        false => menu,
+    };
+    if !is_custom(&provider) {
+        return menu;
+    }
+    let remove = PopupMenuItem::new(REMOVE).danger();
+    menu.separator()
+        .item(does(view, remove, move |this, window, cx| {
+            this.remove(&provider, window, cx);
+        }))
 }
 
 fn access_name(access: ToolAccess) -> &'static str {

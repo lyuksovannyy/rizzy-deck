@@ -6,9 +6,10 @@ use crate::bridge;
 use crate::services::{Diagnostic, Routing, ServiceError, ServiceId, Services};
 use crate::theme::{ActiveTokens as _, radius, text, u};
 use crate::ui::{
-    EmptyState, ICON_GAP, ListRow, ROW_INSET, Removed, SectionHeader, UndoBar, confirm, icon,
+    EmptyState, EntryMenu as _, ICON_GAP, ListRow, ROW_INSET, Removed, SectionHeader, UndoBar,
+    confirm, does, icon,
 };
-use deck_audio::{DeviceSelection, MixId};
+use deck_audio::{ChannelId, DeviceSelection, MixId};
 use deck_routing::{
     Capabilities, DEFAULT_NAMESPACE, DeckDevice, DeviceRef, Direction, Graph, MatchField, Node,
     NodeId, RouteMode, RoutingConfig, RoutingRule, VirtualCable, detect_cables, is_routable,
@@ -274,6 +275,26 @@ fn title_of(rule: &RoutingRule) -> SharedString {
         "*" => "Every application".into(),
         pattern => pattern.to_owned().into(),
     }
+}
+
+/// What the choice of a device for one that cannot be made is called.
+const INSTALLED: &str = "Installed device";
+
+/// What the button at the end of the row of a device does.
+enum DeviceAct {
+    /// Removes the output with its channel, if that is known.
+    Remove(Option<ChannelId>),
+    /// Makes the output with this id.
+    Create(String),
+    /// Turns it on or off.
+    Switch(Switched),
+}
+
+/// A device that is there or not.
+#[derive(Clone, Copy)]
+enum Switched {
+    Stream,
+    Microphone,
 }
 
 impl Apps {
@@ -569,30 +590,24 @@ impl Apps {
 
     /// Fills a menu with devices.
     fn target_menu(
-        this: &WeakEntity<Self>,
+        this: &Entity<Self>,
         menu: PopupMenu,
         direction: Direction,
         current: Option<&DeviceRef>,
-        cx: &mut Context<PopupMenu>,
+        cx: &App,
         choose: impl Fn(&mut Self, DeviceRef, &mut Context<Self>) + Clone + 'static,
     ) -> PopupMenu {
-        let Some(view) = this.upgrade() else {
-            return menu;
-        };
-        let targets = view.read(cx).targets(direction, current);
+        let targets = this.read(cx).targets(direction, current);
         targets.into_iter().fold(
             menu.max_h(px(400.0)).scrollable(true),
             |menu, target| match target {
                 None => menu.separator(),
                 Some((name, device, checked)) => {
-                    let (this, choose) = (this.clone(), choose.clone());
-                    menu.item(PopupMenuItem::new(name).checked(checked).on_click(
-                        move |_, _, cx| {
-                            let device = device.clone();
-                            // Fails only while the window is being closed.
-                            let _ = this.update(cx, |this, cx| choose(this, device, cx));
-                        },
-                    ))
+                    let choose = choose.clone();
+                    let item = PopupMenuItem::new(name).checked(checked);
+                    menu.item(does(this, item, move |this, _, cx| {
+                        choose(this, device.clone(), cx);
+                    }))
                 }
             },
         )
@@ -605,7 +620,7 @@ impl Apps {
         }
     }
 
-    fn render_stream(&self, index: usize, app: &AppStreams, cx: &Context<Self>) -> ListRow {
+    fn render_stream(&self, index: usize, app: &AppStreams, cx: &Context<Self>) -> AnyElement {
         let capabilities = self.known.capabilities.as_ref();
         let (can_move, icon_name) = match app.direction {
             Direction::Playback => (capabilities.is_some_and(|c| c.move_playback), "volume-2"),
@@ -625,7 +640,7 @@ impl Apps {
         };
         let target = picker(
             "target",
-            label,
+            label.clone(),
             app.target.clone(),
             Some(self.picker_width()),
             match app.device {
@@ -636,18 +651,13 @@ impl Apps {
             cx,
         )
         .disabled(!can_move)
-        .dropdown_menu(move |menu, _, cx| {
-            let app = moved.clone();
-            Self::target_menu(
-                &this,
-                menu,
-                app.direction,
-                app.device.clone().as_ref(),
-                cx,
-                move |this, device, cx| this.send_to(&app, device, cx),
-            )
+        .dropdown_menu(move |menu, _, cx| match this.upgrade() {
+            Some(this) => Self::stream_targets(&this, menu, &moved, cx),
+            None => menu,
         });
-        ListRow::new(("app", index), app.name.clone())
+        let of = app.clone();
+        let (pin, choose) = (pin_label.clone(), label.clone());
+        let row = ListRow::new(("app", index), app.name.clone())
             .icon(icon_name)
             .subtitle(app.detail.clone())
             .role(Role::ListItem)
@@ -665,7 +675,49 @@ impl Apps {
                             })),
                     )
                     .child(target),
+            );
+        div()
+            .id(("app-entry", index))
+            .child(row)
+            .entry_menu_of(
+                cx.weak_entity(),
+                None,
+                |_, _, _| {},
+                move |this, menu, window, cx| {
+                    if !can_move {
+                        return menu;
+                    }
+                    let pinned = of.clone();
+                    let item = PopupMenuItem::new(pin.clone()).disabled(!can_pin);
+                    let item = does(this, item, move |this, _, cx| {
+                        this.set_pinned(&pinned, !pinned.pinned, cx);
+                    });
+                    let (this, moved) = (this.clone(), of.clone());
+                    menu.item(item)
+                        .submenu(choose.clone(), window, cx, move |menu, _, cx| {
+                            Self::stream_targets(&this, menu, &moved, cx)
+                        })
+                },
             )
+            .into_any_element()
+    }
+
+    /// Where an application can play, or what it can record.
+    fn stream_targets(
+        this: &Entity<Self>,
+        menu: PopupMenu,
+        app: &AppStreams,
+        cx: &App,
+    ) -> PopupMenu {
+        let moved = app.clone();
+        Self::target_menu(
+            this,
+            menu,
+            app.direction,
+            app.device.as_ref(),
+            cx,
+            move |this, device, cx| this.send_to(&moved, device, cx),
+        )
     }
 
     fn render_streams(&self, direction: Direction, cx: &Context<Self>) -> Vec<AnyElement> {
@@ -688,7 +740,7 @@ impl Apps {
         }
         rows.extend(
             apps.into_iter()
-                .map(|(index, app)| self.render_stream(index, app, cx).into_any_element()),
+                .map(|(index, app)| self.render_stream(index, app, cx)),
         );
         rows
     }
@@ -711,15 +763,14 @@ impl Apps {
         let tokens = cx.tokens();
         let this = cx.weak_entity();
         let current = rule.target.clone();
-        let direction = rule.direction;
         let title = title_of(rule);
-        let what = match (direction, rule.mode) {
+        let what = match (rule.direction, rule.mode) {
             (Direction::Playback, RouteMode::Move) => "always plays into",
             (Direction::Playback, RouteMode::Copy) => "also plays into",
             (Direction::Recording, RouteMode::Move) => "always records",
             (Direction::Recording, RouteMode::Copy) => "also records",
         };
-        let removed = rule.clone();
+        let (removed, of) = (rule.clone(), rule.clone());
         let target = picker(
             "target",
             format!("Device for {title}"),
@@ -732,33 +783,16 @@ impl Apps {
             1,
             cx,
         )
-        .dropdown_menu(move |menu, _, cx| {
-            Self::target_menu(
-                &this,
-                menu,
-                direction,
-                Some(&current),
-                cx,
-                move |this, device, cx| {
-                    this.configure("The rule was not changed", cx, |config| {
-                        if let Some(rule) = config.rules.get_mut(index) {
-                            rule.target = device;
-                        }
-                    });
-                },
-            )
+        .dropdown_menu(move |menu, _, cx| match this.upgrade() {
+            Some(this) => Self::rule_targets(&this, menu, index, cx),
+            None => menu,
         });
         let switch = Switch::new("enabled")
             .small()
             .checked(rule.enabled)
             .accessibility_label(format!("Use the rule for {title}"))
             .on_change(cx.listener(move |this, on: &bool, _, cx| {
-                let on = *on;
-                this.configure("The rule was not changed", cx, |config| {
-                    if let Some(rule) = config.rules.get_mut(index) {
-                        rule.enabled = on;
-                    }
-                });
+                this.set_rule_enabled(index, *on, cx);
             }));
         let remove = IconToggle::new("remove", "x", format!("Remove the rule for {title}"))
             .on_click(cx.listener(move |this, _, _, cx| {
@@ -811,7 +845,58 @@ impl Apps {
                         .child(edge),
                 ),
             })
+            .entry_menu_of(
+                cx.weak_entity(),
+                None,
+                |_, _, _| {},
+                move |this, menu, window, cx| {
+                    let (enabled, removed) = (of.enabled, of.clone());
+                    let view = this.clone();
+                    let used = PopupMenuItem::new("Use the rule").checked(enabled);
+                    menu.item(does(this, used, move |this, _, cx| {
+                        this.set_rule_enabled(index, !enabled, cx);
+                    }))
+                    .submenu("Device", window, cx, move |menu, _, cx| {
+                        Self::rule_targets(&view, menu, index, cx)
+                    })
+                    .separator()
+                    .item(does(
+                        this,
+                        PopupMenuItem::new("Remove the rule").danger(),
+                        move |this, _, cx| this.remove_rule(index, &removed, cx),
+                    ))
+                },
+            )
             .into_any_element()
+    }
+
+    /// The devices that a rule can be about.
+    fn rule_targets(this: &Entity<Self>, menu: PopupMenu, index: usize, cx: &App) -> PopupMenu {
+        let Some(rule) = this.read(cx).config.rules.get(index) else {
+            return menu;
+        };
+        Self::target_menu(
+            this,
+            menu,
+            rule.direction,
+            Some(&rule.target),
+            cx,
+            move |this, device, cx| {
+                this.configure("The rule was not changed", cx, |config| {
+                    if let Some(rule) = config.rules.get_mut(index) {
+                        rule.target = device;
+                    }
+                });
+            },
+        )
+    }
+
+    fn set_rule_enabled(&mut self, index: usize, on: bool, cx: &mut Context<Self>) {
+        self.configure("The rule was not changed", cx, |config| {
+            if let Some(rule) = config.rules.get_mut(index) {
+                rule.enabled = on;
+            }
+        });
     }
 
     fn render_rules(&self, cx: &Context<Self>) -> Vec<AnyElement> {
@@ -902,39 +987,38 @@ impl Apps {
             | DeckDevice::Route(_)
             | DeckDevice::RouteMicrophone(_) => "device-other".into(),
         };
-        let trailing =
-            match device {
-                DeckDevice::Channel(id) if wanted => self.remove_channel_button(id, &title, cx),
-                DeckDevice::Channel(id) => {
-                    let id = id.clone();
-                    text_button("create", None, "Create", cx)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.configure("The output was not created", cx, |config| {
-                                for channel in config.channels.iter_mut().filter(|c| c.id == id) {
-                                    channel.enabled = true;
-                                }
-                            });
-                        }))
-                        .into_any_element()
-                }
-                _ => {
-                    let is_stream = *device == DeckDevice::Stream;
-                    Switch::new("exists")
-                        .small()
-                        .checked(wanted)
-                        .accessibility_label(title.clone())
-                        .on_change(cx.listener(move |this, on: &bool, _, cx| {
-                            let on = *on;
-                            this.configure("The device was not changed", cx, |config| {
-                                match is_stream {
-                                    true => config.stream_device = on,
-                                    false => config.microphone_device = on,
-                                }
-                            });
-                        }))
-                        .into_any_element()
-                }
-            };
+        let act = self.act_of(device, wanted);
+        let trailing = match &act {
+            DeviceAct::Remove(channel) => {
+                let channel = *channel;
+                let text = SharedString::from(title.clone());
+                IconToggle::new("remove", "x", format!("Remove {title}"))
+                    .disabled(channel.is_none())
+                    .on_click(cx.listener(move |_, _, window, cx| {
+                        if let Some(channel) = channel {
+                            Self::ask_to_remove(channel, &text, window, cx);
+                        }
+                    }))
+                    .into_any_element()
+            }
+            DeviceAct::Create(id) => {
+                let id = id.clone();
+                text_button("create", None, "Create", cx)
+                    .on_click(cx.listener(move |this, _, _, cx| this.create_output(&id, cx)))
+                    .into_any_element()
+            }
+            DeviceAct::Switch(which) => {
+                let which = *which;
+                Switch::new("exists")
+                    .small()
+                    .checked(wanted)
+                    .accessibility_label(title.clone())
+                    .on_change(cx.listener(move |this, on: &bool, _, cx| {
+                        this.set_device(which, *on, cx);
+                    }))
+                    .into_any_element()
+            }
+        };
         let row_icon = match device {
             DeckDevice::Channel(_) => "speaker",
             DeckDevice::Stream => "radio",
@@ -944,7 +1028,9 @@ impl Apps {
             DeckDevice::Silence | DeckDevice::Route(_) | DeckDevice::RouteMicrophone(_) => "route",
         };
         let device_picker = (wanted && !can_create).then(|| self.device_picker(device, cx));
-        let row = ListRow::new(SharedString::from(name), title)
+        let (of, title) = (device.clone(), SharedString::from(title));
+        let entry = SharedString::from(format!("{name}-entry"));
+        let row = ListRow::new(SharedString::from(name), title.clone())
             .icon(row_icon)
             .icon_color(Some(dot))
             .subtitle(subtitle)
@@ -964,6 +1050,14 @@ impl Apps {
                     .children(device_picker)
                     .child(trailing),
             );
+        let row = div().id(entry).child(row).entry_menu_of(
+            cx.weak_entity(),
+            None,
+            |_, _, _| {},
+            move |this, menu, window, cx| {
+                Self::device_menu(this, menu, (&of, &title), wanted, window, cx)
+            },
+        );
         let Some(problem) = problem else {
             return row.into_any_element();
         };
@@ -999,96 +1093,172 @@ impl Apps {
 
     /// Chooses an installed device where the system cannot make one.
     fn device_picker(&self, device: &DeckDevice, cx: &Context<Self>) -> AnyElement {
-        let config = &self.config;
-        let current = match device {
-            DeckDevice::Channel(id) => {
-                let channel = config.channels.iter().find(|channel| channel.id == *id);
-                channel.and_then(|channel| channel.device.clone())
-            }
-            DeckDevice::Stream => config.stream_endpoint.clone(),
-            _ => config.microphone_sink.clone(),
-        };
-        let shown = current.clone().unwrap_or_else(|| "Automatic".into());
+        let shown = self.installed(device).unwrap_or_else(|| "Automatic".into());
         let this = cx.weak_entity();
         let device = device.clone();
         picker(
             "device",
-            "Installed device",
+            INSTALLED,
             shown,
             Some(self.picker_width()),
             cx.tokens().text,
             1,
             cx,
         )
-        .dropdown_menu(move |menu, _, cx| {
-            let Some(view) = this.upgrade() else {
-                return menu;
-            };
-            let graph = view.read(cx).known.graph.clone();
-            let cables = detect_cables(&graph);
-            let choose = |name: SharedString, choice: Option<String>| {
-                let (this, device) = (this.clone(), device.clone());
-                let source = choice
-                    .as_ref()
-                    .and_then(|name| other_side(&graph, &cables, name));
-                PopupMenuItem::new(name)
-                    .checked(choice == current)
-                    .on_click(move |_, _, cx| {
-                        let (choice, source) = (choice.clone(), source.clone());
-                        // Fails only while the window is being closed.
-                        let _ = this.update(cx, |this, cx| {
-                            this.configure("The device was not changed", cx, |config| {
-                                use_device(config, &device, choice, source);
-                            });
-                        });
-                    })
-            };
-            let menu = menu
-                .max_h(px(400.0))
-                .scrollable(true)
-                .item(choose("Automatic".into(), None))
-                .separator();
-            graph.devices(Direction::Playback).fold(menu, |menu, node| {
-                let name = node.label().to_owned();
-                menu.item(choose(name.clone().into(), Some(name)))
-            })
+        .dropdown_menu(move |menu, _, cx| match this.upgrade() {
+            Some(this) => Self::installed_menu(&this, menu, &device, cx),
+            None => menu,
         })
         .into_any_element()
     }
 
-    fn remove_channel_button(&self, id: &str, title: &str, cx: &Context<Self>) -> AnyElement {
-        let channel = self.services.audio.config().ok().and_then(|config| {
-            let mut channels = config.channels.into_iter();
-            channels
-                .find(|channel| self.services.audio.app_channel(channel.id).as_deref() == Some(id))
-        });
-        let this = cx.weak_entity();
-        let text = SharedString::from(title.to_owned());
-        IconToggle::new("remove", "x", format!("Remove {title}"))
-            .disabled(channel.is_none())
-            .on_click(move |_, window, cx| {
-                let Some(channel) = channel.as_ref().map(|channel| channel.id) else {
-                    return;
-                };
-                let this = this.clone();
-                confirm(
-                    format!("Remove {text}?"),
-                    "The output disappears for other applications, and its channel with its levels \
-                     and effects goes with it.",
-                    "Remove",
-                    window,
-                    cx,
-                    move |_, cx| {
-                        // Fails only while the window is being closed.
-                        let _ = this.update(cx, |this, cx| {
-                            let result = this.services.audio.remove_channel(channel);
-                            report("The output was not removed", result, &this.services);
-                            this.refresh(cx);
-                        });
-                    },
-                );
+    /// The installed device that was chosen for one of the deck's.
+    fn installed(&self, device: &DeckDevice) -> Option<String> {
+        let config = &self.config;
+        match device {
+            DeckDevice::Channel(id) => {
+                let channel = config.channels.iter().find(|channel| channel.id == *id);
+                channel.and_then(|channel| channel.device.clone())
+            }
+            DeckDevice::Stream => config.stream_endpoint.clone(),
+            _ => config.microphone_sink.clone(),
+        }
+    }
+
+    fn installed_menu(
+        this: &Entity<Self>,
+        menu: PopupMenu,
+        device: &DeckDevice,
+        cx: &App,
+    ) -> PopupMenu {
+        let view = this.read(cx);
+        let (graph, current) = (&view.known.graph, view.installed(device));
+        let cables = detect_cables(graph);
+        let choose = |name: SharedString, choice: Option<String>| {
+            let device = device.clone();
+            let source = choice
+                .as_ref()
+                .and_then(|name| other_side(graph, &cables, name));
+            let item = PopupMenuItem::new(name).checked(choice == current);
+            does(this, item, move |this, _, cx| {
+                let (choice, source) = (choice.clone(), source.clone());
+                this.configure("The device was not changed", cx, |config| {
+                    use_device(config, &device, choice, source);
+                });
             })
-            .into_any_element()
+        };
+        let menu = menu
+            .max_h(px(400.0))
+            .scrollable(true)
+            .item(choose("Automatic".into(), None))
+            .separator();
+        graph.devices(Direction::Playback).fold(menu, |menu, node| {
+            let name = node.label().to_owned();
+            menu.item(choose(name.clone().into(), Some(name)))
+        })
+    }
+
+    /// What can be done with a device of the deck, for its row and its menu.
+    fn act_of(&self, device: &DeckDevice, wanted: bool) -> DeviceAct {
+        match device {
+            DeckDevice::Channel(id) if wanted => {
+                let audio = &self.services.audio;
+                let channel = audio.config().ok().and_then(|config| {
+                    let mut channels = config.channels.into_iter();
+                    channels.find(|channel| audio.app_channel(channel.id).as_deref() == Some(id))
+                });
+                DeviceAct::Remove(channel.map(|channel| channel.id))
+            }
+            DeckDevice::Channel(id) => DeviceAct::Create(id.clone()),
+            DeckDevice::Stream => DeviceAct::Switch(Switched::Stream),
+            _ => DeviceAct::Switch(Switched::Microphone),
+        }
+    }
+
+    fn create_output(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.configure("The output was not created", cx, |config| {
+            for channel in config.channels.iter_mut().filter(|c| c.id == id) {
+                channel.enabled = true;
+            }
+        });
+    }
+
+    fn set_device(&mut self, which: Switched, on: bool, cx: &mut Context<Self>) {
+        self.configure("The device was not changed", cx, |config| match which {
+            Switched::Stream => config.stream_device = on,
+            Switched::Microphone => config.microphone_device = on,
+        });
+    }
+
+    fn ask_to_remove(channel: ChannelId, title: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let this = cx.weak_entity();
+        confirm(
+            format!("Remove {title}?"),
+            "The output disappears for other applications, and its channel with its levels and \
+             effects goes with it.",
+            "Remove",
+            window,
+            cx,
+            move |_, cx| {
+                // Fails only while the window is being closed.
+                let _ = this.update(cx, |this, cx| {
+                    let result = this.services.audio.remove_channel(channel);
+                    report("The output was not removed", result, &this.services);
+                    this.refresh(cx);
+                });
+            },
+        );
+    }
+
+    /// The menu of the row of a device.
+    fn device_menu(
+        this: &Entity<Self>,
+        menu: PopupMenu,
+        (device, title): (&DeckDevice, &SharedString),
+        wanted: bool,
+        window: &mut Window,
+        cx: &mut Context<PopupMenu>,
+    ) -> PopupMenu {
+        let view = this.read(cx);
+        let act = view.act_of(device, wanted);
+        let can_choose = wanted && !view.capabilities_create(device);
+        let menu = match can_choose {
+            true => {
+                let (this, device) = (this.clone(), device.clone());
+                menu.submenu(INSTALLED, window, cx, move |menu, _, cx| {
+                    Self::installed_menu(&this, menu, &device, cx)
+                })
+                .separator()
+            }
+            false => menu,
+        };
+        menu.item(match act {
+            DeviceAct::Remove(channel) => {
+                let title = title.clone();
+                let item = PopupMenuItem::new("Remove\u{2026}")
+                    .danger()
+                    .disabled(channel.is_none());
+                does(this, item, move |_, window, cx| {
+                    if let Some(channel) = channel {
+                        Self::ask_to_remove(channel, &title, window, cx);
+                    }
+                })
+            }
+            DeviceAct::Create(id) => {
+                does(this, PopupMenuItem::new("Create"), move |this, _, cx| {
+                    this.create_output(&id, cx)
+                })
+            }
+            DeviceAct::Switch(which) => {
+                let label = match wanted {
+                    true => "Turn off",
+                    false => "Turn on",
+                };
+                does(this, PopupMenuItem::new(label), move |this, _, cx| {
+                    this.set_device(which, !wanted, cx);
+                })
+            }
+        })
     }
 
     /// Says when nothing plays into the deck's microphone, and offers to change that.

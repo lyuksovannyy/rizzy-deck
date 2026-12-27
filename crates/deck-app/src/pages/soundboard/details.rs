@@ -11,7 +11,8 @@ use crate::services::{BindingId, Request, Services};
 use crate::shell::page_width;
 use crate::theme::{self, ActiveTokens as _, radius, text, u};
 use crate::ui::{
-    DISABLED, Segmented, ShortcutField, ShortcutFieldEvent, SteadyTooltip as _, icon, percent,
+    DISABLED, EntryMenu as _, MoreModifiers, Segmented, ShortcutField, ShortcutFieldEvent,
+    SteadyTooltip as _, does, icon, percent,
 };
 use deck_core::accent::Accent;
 use deck_core::color::Rgb;
@@ -23,7 +24,7 @@ use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::color_picker::{ColorPicker, ColorPickerEvent, ColorPickerState};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::menu::DropdownMenu as _;
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::popover::Popover;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::slider::{SliderEvent, SliderState};
@@ -213,19 +214,22 @@ impl SoundDetails {
             }
         })
         .detach();
-        let own = BindingId::Owned {
-            owner: "soundboard".into(),
-            id: format!("sound.{}", sound.id),
-        };
+        let own = binding_of(&sound.id);
         let shortcut = cx.new(|cx| {
             ShortcutField::new(sound.name.clone(), sound.shortcut, window, cx).belonging_to(own)
         });
         cx.subscribe(&shortcut, |this, _, event, cx| {
             if let ShortcutFieldEvent::Changed(shortcut) = event {
                 let shortcut = *shortcut;
+                let shortcuts = &Services::global(cx).shortcuts;
+                let more = shortcuts.starts_with_more_modifiers(shortcut);
                 this.sound.shortcut = shortcut;
+                this.sound.more_modifiers = more;
                 // The service registers it, for its owner to get the release as well.
-                this.save(move |sound| sound.shortcut = shortcut);
+                this.save(move |sound| {
+                    sound.shortcut = shortcut;
+                    sound.more_modifiers = more;
+                });
                 cx.notify();
             }
         })
@@ -343,6 +347,23 @@ impl SoundDetails {
             _ => self.sound.info.duration?,
         };
         Some(Cut::of(&self.sound, length))
+    }
+
+    /// The option of the shortcut to work with more modifiers held.
+    fn render_more_modifiers(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (own, sound) = (binding_of(&self.sound.id), &self.sound);
+        let more = if sound.mode == PlayMode::Hold {
+            MoreModifiers::of_held(&own, sound.shortcut, sound.more_modifiers, None, cx)
+        } else {
+            MoreModifiers::of(&own, sound.shortcut, sound.more_modifiers, cx)
+        };
+        let more = more?.on_change(cx.listener(|this, on: &bool, _, cx| {
+            let on = *on;
+            this.sound.more_modifiers = on;
+            this.save(move |sound| sound.more_modifiers = on);
+            cx.notify();
+        }));
+        Some(more.into_any_element())
     }
 
     /// Shows the sound as the library has it now.
@@ -937,8 +958,10 @@ impl SoundDetails {
             .when(!self.sound.tags.is_empty(), |this| {
                 this.child(div().flex().flex_wrap().gap(u(4.0)).children(
                     self.sound.tags.iter().map(|tag| {
-                        let removed = tag.clone();
+                        let (removed, of) = (tag.clone(), tag.clone());
                         div()
+                            .id(SharedString::from(format!("tag-entry-{tag}")))
+                            .test_support()
                             .h(u(24.0))
                             .max_w_full()
                             .pl(u(8.0))
@@ -956,6 +979,18 @@ impl SoundDetails {
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.remove_tag(&removed, cx);
                                     })),
+                            )
+                            .entry_menu_of(
+                                cx.weak_entity(),
+                                None,
+                                |_, _, _| {},
+                                move |this, menu, _, _| {
+                                    let tag = of.clone();
+                                    let item = PopupMenuItem::new("Remove").danger();
+                                    menu.item(does(this, item, move |this, _, cx| {
+                                        this.remove_tag(&tag, cx);
+                                    }))
+                                },
                             )
                     }),
                 ))
@@ -1012,6 +1047,14 @@ fn row(title: &'static str, control: impl IntoElement, cx: &App) -> Div {
                 .child(title),
         )
         .child(control)
+}
+
+/// What the shortcuts service calls the shortcut of a sound.
+fn binding_of(sound: &SoundId) -> BindingId {
+    BindingId::Owned {
+        owner: "soundboard".into(),
+        id: format!("sound.{sound}"),
+    }
 }
 
 /// A choice under its title, with a line that says what it means.
@@ -1213,6 +1256,9 @@ impl Render for SoundDetails {
                 Some(Part::Shortcut),
                 (row("Shortcut", self.shortcut.clone(), cx).items_start()).into_any_element(),
             );
+            if let Some(more) = self.render_more_modifiers(cx) {
+                add(None, more);
+            }
             if !settings.shortcuts {
                 let off = div()
                     .flex()

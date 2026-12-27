@@ -18,6 +18,10 @@ use rizzy_deck::services::{ClipboardSettings, Delivery, Request, ServiceError, S
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+#[path = "support/menu.rs"]
+mod menu;
+use menu::Menus;
+
 type Popup = (Entity<HistoryView>, AnyWindowHandle);
 
 fn start(cx: &mut TestAppContext) -> (tempfile::TempDir, Headless, Arc<Engine>) {
@@ -816,6 +820,32 @@ fn ignored_apps_are_edited_on_the_page(cx: &mut TestAppContext) {
     });
 }
 
+/// A right click anywhere in a row of the settings, not only on what is at its right.
+#[gpui_kit::test]
+fn a_right_click_opens_what_can_be_done_with_a_setting(cx: &mut TestAppContext) {
+    let (_folder, app, _engine) = start(cx);
+    let (page, window) = app.open_page::<ClipboardPage>(cx);
+    page.update(cx, |page, cx| page.open(View::Settings, cx));
+    cx.simulate_window_resize(window, size(px(1080.0), px(2400.0)));
+    let menus = Menus(window);
+    let settings = || app.services.settings.get::<ClipboardSettings>();
+    let before = settings().keep_images;
+    menus.check_none(cx, "clipboard-setting-keep_images");
+    app.services
+        .settings
+        .update::<ClipboardSettings>(|clipboard| clipboard.keep_images = !before)
+        .unwrap();
+    let reset = ["Reset to default"];
+    menus.check(cx, "clipboard-setting-keep_images", &reset);
+    menus.take(cx, "clipboard-setting-keep_images", reset[0]);
+    assert_eq!(settings().keep_images, before);
+
+    let of_shortcut = ["Change shortcut", "Remove shortcut"];
+    menus.check(cx, "clipboard-shortcut", &of_shortcut);
+    menus.take(cx, "clipboard-shortcut", of_shortcut[1]);
+    menus.check(cx, "clipboard-shortcut", &["Record shortcut"]);
+}
+
 /// What a screen reader is told about a row.
 fn label(cx: &mut TestAppContext, window: AnyWindowHandle, row: usize) -> String {
     act(cx, window, |window, _| {
@@ -1084,4 +1114,19 @@ fn a_damaged_file_is_deleted_only_when_the_user_says_so(cx: &mut TestAppContext)
         })
     });
     assert_eq!(history(&engine).1, ["new"]);
+}
+
+#[gpui_kit::test]
+fn the_keyboard_opens_the_actions_of_the_selected_entry(cx: &mut TestAppContext) {
+    let (_folder, app, _engine) = start(cx);
+    copy(&app, &["a", "b"]);
+    let (view, window) = open(&app, cx);
+    press(cx, window, &["down"]);
+    for key in ["shift-f10", "menu"] {
+        press(cx, window, &[key]);
+        assert!(has_menu(cx, window), "{key}");
+        assert_eq!(shown(cx, &view).1, "a");
+        press(cx, window, &["escape"]);
+        assert!(!has_menu(cx, window) && popup(cx).is_some(), "{key}");
+    }
 }

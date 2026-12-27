@@ -17,8 +17,8 @@ pub use welcome::{Welcome, WelcomeSettings, greet};
 use super::Page;
 use super::diagnostics::{from_failure, header, header_link, row};
 use crate::services::{
-    BindingHealth, BindingId, BindingInfo, Keybindings, Level, Notice, Request, ServiceError,
-    ServiceId, Services,
+    BindingHealth, BindingId, BindingInfo, Combinations, Keybindings, Level, Notice, Request,
+    ServiceError, ServiceId, Services,
 };
 use crate::shell::page_width;
 use crate::theme::{ActiveTokens as _, radius, text, u};
@@ -75,7 +75,7 @@ pub(crate) fn show_command(id: CommandId, cx: &mut App) {
 
 /// What was last heard of the shortcuts service, which may have to ask the system.
 struct Snapshot {
-    health: HashMap<BindingId, BindingHealth>,
+    health: HashMap<BindingId, (BindingHealth, Combinations)>,
     /// The bindings of features, in the order of the service.
     owned: Vec<BindingInfo>,
     status: Result<HotkeyStatus, ServiceError>,
@@ -242,7 +242,7 @@ impl ShortcutsPage {
                 .partition::<Vec<_>, _>(|info| matches!(info.id, BindingId::Command(_)));
             Snapshot {
                 health: (commands.into_iter())
-                    .map(|info| (info.id, info.health))
+                    .map(|info| (info.id, (info.health, info.combinations)))
                     .collect(),
                 owned,
                 status,
@@ -274,8 +274,8 @@ impl ShortcutsPage {
 
     fn note(&self, id: &CommandId, shortcut: Option<Shortcut>) -> Option<health::Note> {
         let snapshot = self.snapshot.as_ref()?;
-        let health = snapshot.health.get(&BindingId::Command(id.clone()))?;
-        health::note(health, shortcut?, snapshot.status.as_ref().ok())
+        let (health, more) = snapshot.health.get(&BindingId::Command(id.clone()))?;
+        health::note(health, shortcut?, more, snapshot.status.as_ref().ok())
     }
 
     /// The row of a command, made when it is first needed.
@@ -820,7 +820,7 @@ fn owned_row(
     window: &Window,
     cx: &App,
 ) -> impl IntoElement {
-    let note = health::note(&info.health, info.shortcut, system);
+    let note = health::note(&info.health, info.shortcut, &info.combinations, system);
     // Under the keys in the fields above.
     let keys = div()
         .pr(u(ShortcutField::INSET))

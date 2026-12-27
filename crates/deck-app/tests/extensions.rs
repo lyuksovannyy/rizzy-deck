@@ -4,6 +4,9 @@
 //! application of a process. So whatever waits for a page to run is in one test,
 //! [`pages_of_extensions_run_inside_the_page`]; the others look only at the application's part.
 
+#[path = "support/menu.rs"]
+mod menu;
+
 use deck_core::paths::Paths;
 use deck_core::serde_json::{Value, json};
 use deck_ext::{ExtensionHost, ExtensionState};
@@ -13,6 +16,7 @@ use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{
     AnyWindowHandle, App, AppContext as _, Entity, Focusable as _, TestAppContext, Window, px, size,
 };
+use menu::Menus;
 use rizzy_deck::pages::extensions::ExtensionsPage;
 use rizzy_deck::palette::PaletteView;
 use rizzy_deck::services::headless::{Headless, settle};
@@ -840,4 +844,57 @@ fn a_damaged_state_file_is_reported_on_the_page(cx: &mut TestAppContext) {
     });
     fixture.click(cx, "dismiss-damaged-0");
     assert!(!fixture.has(cx, "damaged-0"));
+}
+
+#[gpui_kit::test]
+fn a_right_click_opens_what_can_be_done_with_an_extension(cx: &mut TestAppContext) {
+    let f = Fixture::open(cx);
+    let menus = Menus(f.window);
+    let setting = json!([{ "key": "loud", "title": "Loud", "type": "toggle" }]);
+    let folder = f.extension("demo", json!({ "settings": setting }));
+    f.host().install(&folder, false).unwrap();
+    f.host().enable("demo").unwrap();
+    settle(cx, "the row", |cx| {
+        f.word(cx, "extension-demo").as_deref() == Some("On")
+    });
+    let of_demo = ["Turn off", "Reload", "Open folder", "Uninstall\u{2026}"];
+    menus.check(cx, "extension-demo", &of_demo);
+    assert!(f.is_on(cx, "extension-demo"), "it is selected");
+    menus.check_keys(cx, &of_demo);
+    // What comes with the program stays.
+    menus.right_click(cx, "extension-color-tools");
+    let of_builtin = menus.items(cx);
+    f.press(cx, "escape");
+    assert_eq!(of_builtin[..2], of_demo[..2]);
+    assert!(!of_builtin.contains(&"Uninstall\u{2026}".to_owned()));
+    menus.check_none(cx, "developer");
+
+    menus.take(cx, "extension-demo", "Turn off");
+    settle(cx, "turning it off", |cx| {
+        f.word(cx, "extension-demo").as_deref() == Some("Off")
+    });
+    menus.right_click(cx, "extension-demo");
+    assert_eq!(menus.items(cx)[0], "Turn on");
+    menus.choose(cx, "Turn on");
+    // It asks for permission, as the switch does.
+    settle(cx, "the review", |cx| f.has(cx, "accept"));
+    f.click(cx, "accept");
+    settle(cx, "turning it on", |cx| {
+        f.word(cx, "extension-demo").as_deref() == Some("On")
+    });
+
+    // A setting is reset, once there is something to reset.
+    menus.check_none(cx, "setting-ext.demo.loud");
+    f.click(cx, "ext.demo.loud");
+    settle(cx, "the change", |cx| f.has(cx, "reset-ext.demo.loud"));
+    menus.check_keys(cx, &["Reset to default"]);
+    menus.check(cx, "setting-ext.demo.loud", &["Reset to default"]);
+    menus.take(cx, "setting-ext.demo.loud", "Reset to default");
+    settle(cx, "the default", |cx| !f.has(cx, "reset-ext.demo.loud"));
+
+    menus.take(cx, "extension-demo", "Uninstall\u{2026}");
+    assert!(look(cx, f.window, |window, cx| window.has_active_dialog(cx)));
+    assert!(f.state("demo").is_some());
+    f.click(cx, "ok");
+    settle(cx, "the removal", |cx| !f.has(cx, "extension-demo"));
 }

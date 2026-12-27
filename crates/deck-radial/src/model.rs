@@ -409,6 +409,10 @@ pub struct RadialMenu {
     /// The global shortcut that opens it.
     #[serde(default, with = "deck_core::shortcut::optional")]
     pub shortcut: Option<Shortcut>,
+    /// Whether the shortcut also works while more of Ctrl, Shift and Alt are held; see
+    /// [`Shortcut::with_more_modifiers`]. Not written while it is off, as in files from before it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub more_modifiers: bool,
     /// How the shortcut works it.
     #[serde(default)]
     pub activation: Activation,
@@ -438,6 +442,7 @@ impl RadialMenu {
             id: MenuId::random(),
             name: name.into(),
             shortcut: None,
+            more_modifiers: false,
             activation: Activation::default(),
             initial_page: page.id.clone(),
             pages: vec![page],
@@ -510,6 +515,11 @@ mod tests {
         assert_eq!(menu.activation, Activation::Hold);
         assert_eq!(menu.appearance, Appearance::default());
         assert_eq!(menu.shortcut, None);
+        assert!(!menu.more_modifiers);
+        let mut stored = to_value(&menu).unwrap();
+        assert_eq!(stored.get("more_modifiers"), None);
+        stored["more_modifiers"] = json!(true);
+        assert!(from_value::<RadialMenu>(stored).unwrap().more_modifiers);
         let slots = &menu.pages[0].slots;
         assert_eq!((slots.len(), slots.first_empty()), (2, Some(0)));
         assert!(slots.get(1).unwrap().enabled);

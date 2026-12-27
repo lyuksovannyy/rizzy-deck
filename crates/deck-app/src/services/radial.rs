@@ -778,6 +778,7 @@ fn shortcuts_of(library: &RadialLibrary) -> Vec<OwnedShortcut> {
             Some(OwnedShortcut {
                 id: menu.id.to_string(),
                 shortcut: menu.shortcut?,
+                more_modifiers: menu.more_modifiers,
                 description: format!("Radial menu: {}", menu.name),
             })
         })

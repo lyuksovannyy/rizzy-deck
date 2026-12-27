@@ -7,17 +7,49 @@ use super::widgets::{Titled as _, hint, icon_button, line, reveal};
 use super::{RecorderPage, Tab, View};
 use crate::services::DiscordChannels;
 use crate::theme::{ActiveTokens as _, radius, text, u};
-use crate::ui::{ROW_INSET, icon};
+use crate::ui::{EntryMenu as _, ROW_INSET, does, icon};
 use deck_core::media::SourceId;
 use deck_recorder::AudioTrackSpec;
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::Button;
 use gpui_kit::component::checkbox::Checkbox;
+use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::collections::HashMap;
+
+const IN_PROGRAM: &str = "Include in the video";
+const SEPARATE: &str = "Also as a separate audio track";
+
+/// What can be done with a sound of the recording, as in its row.
+fn track_menu(menu: PopupMenu, page: &Entity<RecorderPage>, id: &SourceId, cx: &App) -> PopupMenu {
+    let mut tracks = page.read(cx).setup.audio.iter();
+    let Some(track) = tracks.find(|track| track.source_id == *id) else {
+        return menu;
+    };
+    let toggle = |label: &'static str, is_on: bool, set: fn(&mut AudioTrackSpec, bool)| {
+        let id = id.clone();
+        let item = PopupMenuItem::new(label).checked(is_on);
+        does(page, item, move |page, _, cx| {
+            page.edit_track(&id, |track| set(track, !is_on), cx);
+        })
+    };
+    let removed = id.clone();
+    menu.item(toggle(IN_PROGRAM, track.in_program, |track, on| {
+        track.in_program = on;
+    }))
+    .item(toggle(SEPARATE, track.record_separately, |track, on| {
+        track.record_separately = on;
+    }))
+    .separator()
+    .item(does(
+        page,
+        PopupMenuItem::new("Remove").danger(),
+        move |page, _, cx| page.remove_track(&removed, cx),
+    ))
+}
 
 /// The widgets of the panel that keep a state of their own.
 #[derive(Default)]
@@ -211,7 +243,8 @@ impl RecorderPage {
             .map(|(_, focus)| focus.clone());
         let scroll = self.panel_scroll();
         let is_new = added.is_some() && std::mem::take(&mut self.audio.must_show);
-        let (in_program, separate, remove) = (
+        let (in_program, separate, remove, of) = (
+            track.source_id.clone(),
             track.source_id.clone(),
             track.source_id.clone(),
             track.source_id.clone(),
@@ -242,11 +275,7 @@ impl RecorderPage {
                     .child(
                         icon_button("remove-track", "x", format!("Remove {name}"), cx).on_click(
                             cx.listener(move |this, _, _, cx| {
-                                let id = remove.clone();
-                                this.edit_setup(
-                                    |setup| setup.audio.retain(|track| track.source_id != id),
-                                    cx,
-                                );
+                                this.remove_track(&remove, cx);
                             }),
                         ),
                     ),
@@ -282,7 +311,7 @@ impl RecorderPage {
                     .child(
                         Checkbox::new("in-program")
                             .text_size(u(text::BODY))
-                            .label("Include in the video")
+                            .label(IN_PROGRAM)
                             .checked(track.in_program)
                             .on_change(cx.listener(move |this, on: &bool, _, cx| {
                                 this.edit_track(&in_program, |track| track.in_program = *on, cx);
@@ -291,7 +320,7 @@ impl RecorderPage {
                     .child(
                         Checkbox::new("separate")
                             .text_size(u(text::BODY))
-                            .label("Also as a separate audio track")
+                            .label(SEPARATE)
                             .checked(track.record_separately)
                             .on_change(cx.listener(move |this, on: &bool, _, cx| {
                                 this.edit_track(
@@ -309,7 +338,20 @@ impl RecorderPage {
                     track
                 }
             })
+            .entry_menu_of(
+                cx.weak_entity(),
+                None,
+                |_, _, _| {},
+                move |page, menu, _, cx| track_menu(menu, page, &of, cx),
+            )
             .into_any_element()
+    }
+
+    fn remove_track(&mut self, id: &SourceId, cx: &mut Context<Self>) {
+        self.edit_setup(
+            |setup| setup.audio.retain(|track| track.source_id != *id),
+            cx,
+        );
     }
 
     pub(super) fn add_track(&mut self, id: SourceId, name: String, cx: &mut Context<Self>) {

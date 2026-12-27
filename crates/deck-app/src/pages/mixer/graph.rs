@@ -3,10 +3,13 @@
 
 use super::values;
 use crate::theme::{ActiveTokens as _, text, u};
+use crate::ui::EntryMenu as _;
 use deck_dsp::{BandShape, EqBand, ParametricEqParams};
 use gpui_kit::base::TestSupportExt as _;
+use gpui_kit::component::menu::{PopupMenu, ShowContextMenu};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use std::rc::Rc;
 
 /// The frequencies at both ends.
 const HZ: (f32, f32) = (20.0, 20_000.0);
@@ -93,6 +96,8 @@ pub struct EqCurve {
     pub sample_rate: u32,
 }
 
+type BandMenu = Rc<dyn Fn(PopupMenu, &App) -> PopupMenu>;
+
 /// The view.
 pub struct Graph {
     /// Where the bins of the spectrum are, from 0 to 1.
@@ -105,6 +110,8 @@ pub struct Graph {
     /// The band that is dragged.
     held: Option<usize>,
     bounds: Bounds<Pixels>,
+    /// Adds what can be done with the chosen band to a menu.
+    band_menu: BandMenu,
     /// How often it was drawn, for tests and measurements.
     pub renders: usize,
 }
@@ -112,8 +119,8 @@ pub struct Graph {
 impl EventEmitter<GraphEvent> for Graph {}
 
 impl Graph {
-    /// An empty picture.
-    pub fn new() -> Self {
+    /// An empty picture. `band_menu` adds what can be done with the chosen band to a menu.
+    pub fn new(band_menu: impl Fn(PopupMenu, &App) -> PopupMenu + 'static) -> Self {
         Self {
             places: Vec::new(),
             levels: Vec::new(),
@@ -121,6 +128,7 @@ impl Graph {
             curve: Vec::new(),
             held: None,
             bounds: Bounds::default(),
+            band_menu: Rc::new(band_menu),
             renders: 0,
         }
     }
@@ -290,12 +298,19 @@ impl Graph {
             .on_key_down(cx.listener(move |this, event, _, cx| {
                 this.on_band_key(index, event, cx);
             }))
-    }
-}
-
-impl Default for Graph {
-    fn default() -> Self {
-        Self::new()
+            // Its menu is about the band that is chosen, also with the keyboard.
+            .capture_action(cx.listener(move |_, _: &ShowContextMenu, _, cx| {
+                cx.emit(GraphEvent::Select(index));
+            }))
+            .entry_menu_of(
+                cx.weak_entity(),
+                None,
+                move |_, _, cx| cx.emit(GraphEvent::Select(index)),
+                |this, menu, _, cx| {
+                    let add = this.read(cx).band_menu.clone();
+                    add(menu, cx)
+                },
+            )
     }
 }
 

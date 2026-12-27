@@ -9,13 +9,13 @@ use super::widgets::{Lead, Row, Titled as _, hint, reveal, toggle_button};
 use crate::builtin_keys;
 use crate::services::Media;
 use crate::theme::{ActiveTokens as _, u};
-use crate::ui::{ROW_INSET, SteadyTooltip as _, icon};
+use crate::ui::{EntryMenu as _, EntryMenus as _, ROW_INSET, SteadyTooltip as _, does, icon};
 use deck_capture::PickTarget;
 use deck_recorder::{IsoMedia, ItemId, SceneItem, SourceSpec};
 use deck_sunbird::protocol::{SourceType, parse_source_id};
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::button::Button;
-use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem};
+use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Disableable as _, Sizable as _};
 use gpui_kit::*;
@@ -105,6 +105,7 @@ impl RecorderPage {
                 .aria_label("Sources of this scene")
                 .test_support()
                 .track_focus(&self.items_focus)
+                .entry_menus(&self.current_item)
                 .w_full()
                 .flex()
                 .flex_col()
@@ -283,11 +284,9 @@ impl RecorderPage {
                 false => row.about = offer.state.into(),
             }
         }
-        let ask = offer.filter(|offer| !offer.is_waiting);
-        let ask = ask.map(|offer| offer.button);
         let dragged = DraggedItem(id.clone(), name);
-        let page = cx.weak_entity();
-        let on_click = id.clone();
+        let (on_click, on_right) = (id.clone(), id.clone());
+        let is_selected = self.selected.as_ref() == Some(&item.id);
         row.render(
             SharedString::from(format!("item-{id}")),
             Some(trailing.into_any_element()),
@@ -305,9 +304,17 @@ impl RecorderPage {
         .on_click(cx.listener(move |this, _, _, cx| {
             this.select(Some(on_click.clone()), cx);
         }))
-        .context_menu(move |menu, _, _| {
-            item_menu(menu, &page, &id, (index, count), (locked, visible), &ask)
-        })
+        .entry_menu_of(
+            cx.weak_entity(),
+            is_selected.then_some(&self.current_item),
+            move |this, window, cx| {
+                this.items_focus.focus(window, cx);
+                this.select(Some(on_right.clone()), cx);
+                // The row stays below the pointer.
+                this.reveal_item = false;
+            },
+            move |page, menu, _, cx| item_menu(menu, page, &id, cx),
+        )
         .into_any_element()
     }
 
@@ -508,23 +515,28 @@ pub fn ask_tip(reason: &str, button: &str, cx: &App) -> String {
     }
 }
 
-fn item_menu(
+/// What can be done with a source of the scene, in the list and on the canvas.
+pub(super) fn item_menu(
     menu: PopupMenu,
-    page: &WeakEntity<RecorderPage>,
+    page: &Entity<RecorderPage>,
     id: &ItemId,
-    (index, count): (usize, usize),
-    (locked, visible): (bool, bool),
-    ask: &Option<SharedString>,
+    cx: &App,
 ) -> PopupMenu {
-    let menu = match ask {
-        Some(title) => {
-            let (page, id) = (page.clone(), id.clone());
-            let ask = keyed_item(title.clone(), builtin_keys::SHARE_AGAIN.keys);
-            menu.item(ask.on_click(move |_, _, cx| {
-                // Fails when the window is closing.
-                let _ = page.update(cx, |page, cx| page.choose(&id, cx));
-            }))
-            .separator()
+    let this = page.read(cx);
+    let items = this.scene().map(|scene| &scene.items[..]);
+    let items = items.unwrap_or_default();
+    let Some(index) = items.iter().position(|item| item.id == *id) else {
+        return menu;
+    };
+    let (item, count) = (&items[index], items.len());
+    let (locked, visible) = (item.locked, item.visible);
+    let offer = this.offer_of(item).filter(|_| visible);
+    let menu = match offer.filter(|offer| !offer.is_waiting) {
+        Some(offer) => {
+            let id = id.clone();
+            let ask = keyed_item(offer.button, builtin_keys::SHARE_AGAIN.keys);
+            menu.item(does(page, ask, move |page, _, cx| page.choose(&id, cx)))
+                .separator()
         }
         None => menu,
     };
@@ -532,16 +544,13 @@ fn item_menu(
         |title: &'static str,
          key: &'static str,
          run: fn(&mut RecorderPage, &ItemId, usize, &mut Context<RecorderPage>)| {
-            let (page, id) = (page.clone(), id.clone());
+            let id = id.clone();
             let item = if key.is_empty() {
                 PopupMenuItem::new(title)
             } else {
                 keyed_item(title, key)
             };
-            item.on_click(move |_, _, cx| {
-                // Fails when the window is closing.
-                let _ = page.update(cx, |page, cx| run(page, &id, index, cx));
-            })
+            does(page, item, move |page, _, cx| run(page, &id, index, cx))
         };
     menu.item(item(
         "Duplicate",

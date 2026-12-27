@@ -8,13 +8,13 @@ use super::reduction::{has_reading, legend};
 use super::values;
 use super::widgets::{IconToggle, note, picker, text_button, value_button};
 use crate::theme::{ActiveTokens as _, radius, text, u};
-use crate::ui::{ROW_INSET, SectionHeader, Segmented, SteadyTooltip as _};
+use crate::ui::{EntryMenu as _, ROW_INSET, SectionHeader, Segmented, SteadyTooltip as _, does};
 use deck_dsp::effects::convolver::MAX_IMPULSE_SECONDS;
-use deck_dsp::{EffectConfig, ImpulseResponse, MAX_BANDS, NodeId, ParamKind, ParamSpec};
+use deck_dsp::{BandShape, EffectConfig, ImpulseResponse, MAX_BANDS, NodeId, ParamKind, ParamSpec};
 use deck_soundboard::SoundReader;
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::Sizable as _;
-use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem, ShowContextMenu};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::tooltip::Tooltip;
@@ -88,6 +88,16 @@ impl RenderOnce for Labeled {
                 .children(self.controls),
         }
     }
+}
+
+/// The shapes that the chosen band can have.
+fn shape_items(this: &Entity<EffectsView>, menu: PopupMenu, current: BandShape) -> PopupMenu {
+    shapes().fold(menu, |menu, (shape, name)| {
+        let item = PopupMenuItem::new(name).checked(shape == current);
+        menu.item(does(this, item, move |this, _, cx| {
+            this.edit_band(cx, |band| band.shape = shape);
+        }))
+    })
 }
 
 impl EffectsView {
@@ -278,6 +288,16 @@ impl EffectsView {
                 })
                 .on_click(cx.listener(move |this, _, _, cx| this.select_band(index, cx)))
                 .child((index + 1).to_string())
+                // Its menu is about the band that is chosen, also with the keyboard.
+                .capture_action(cx.listener(move |this, _: &ShowContextMenu, _, cx| {
+                    this.select_band(index, cx);
+                }))
+                .entry_menu_of(
+                    cx.weak_entity(),
+                    None,
+                    move |this, _, cx| this.select_band(index, cx),
+                    |this, menu, _, cx| Self::band_menu(this, menu, cx),
+                )
         });
         div()
             .flex()
@@ -311,17 +331,9 @@ impl EffectsView {
             1,
             cx,
         )
-        .dropdown_menu(move |menu, _, _| {
-            shapes().fold(menu, |menu, (shape, name)| {
-                let this = this.clone();
-                let item = PopupMenuItem::new(name).checked(shape == band.shape);
-                menu.item(item.on_click(move |_, _, cx| {
-                    // Fails only when the view was closed.
-                    let _ = this.update(cx, |this, cx| {
-                        this.edit_band(cx, |band| band.shape = shape);
-                    });
-                }))
-            })
+        .dropdown_menu(move |menu, _, _| match this.upgrade() {
+            Some(this) => shape_items(&this, menu, band.shape),
+            None => menu,
         });
         let number = |field, key, label: &'static str, value, unit, scale| Number {
             field,
@@ -386,6 +398,30 @@ impl EffectsView {
                 })
                 .child(self.render_number(width, cx)),
         )
+    }
+
+    /// What can be done with the band that is chosen, as beside its number.
+    pub(super) fn band_menu(this: &Entity<Self>, menu: PopupMenu, cx: &App) -> PopupMenu {
+        let view = this.read(cx);
+        let index = view.band;
+        let band = view.equalizer().and_then(|params| params.bands.get(index));
+        let Some(band) = band.copied() else {
+            return menu;
+        };
+        let label = match band.enabled {
+            true => "Switch off",
+            false => "Switch on",
+        };
+        let menu = menu
+            .item(does(this, PopupMenuItem::new(label), move |this, _, cx| {
+                this.edit_band(cx, |of| of.enabled = !band.enabled);
+            }))
+            .separator();
+        shape_items(this, menu, band.shape).separator().item(does(
+            this,
+            PopupMenuItem::new("Remove band").danger(),
+            move |this, _, cx| this.remove_band(index, cx),
+        ))
     }
 
     /// Lets the user choose a recording of a room or a speaker.

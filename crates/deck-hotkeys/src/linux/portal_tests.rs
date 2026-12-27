@@ -1,6 +1,7 @@
 use super::*;
 use crate::{BindingState, HotkeyEvent, HotkeySpec, HotkeyState, HotkeyStatus};
 use deck_core::injected::Out;
+use deck_core::shortcut::share_out;
 use std::io::{BufRead, BufReader};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -26,6 +27,7 @@ fn only_changes_of_the_app_are_registered_anew() {
         description: String::new(),
         granted: true,
         asked: None,
+        changing: Vec::new(),
     };
     let known = BTreeMap::from([
         ("same".into(), known("CTRL+F1")),
@@ -81,6 +83,7 @@ fn renamed_bindings_keep_the_id_that_the_desktop_knows() {
         description: String::new(),
         granted: true,
         asked: None,
+        changing: Vec::new(),
     };
     known.list.insert(old.into(), registered.clone());
     assert_eq!(id(&known, new), old);
@@ -202,15 +205,35 @@ struct Desktop {
     loses_keys: bool,
     /// Words the keys in the user's language.
     is_foreign: bool,
+    /// This key has a word of its own as well.
+    other_word: Option<&'static str>,
     /// How long the service takes to tell the keys of a shortcut.
     slow_answers: Duration,
+    /// How long it takes to change them.
+    slow_changes: Duration,
+    /// The service does not take a new default.
+    refuses_defaults: bool,
+    /// The keys that another program has.
+    taken: Vec<String>,
+    /// The new shortcuts whose keys another one had: the desktop asks about these in another way.
+    conflicts: Vec<String>,
 }
 
 impl Desktop {
+    /// Whether nothing has these keys.
+    fn is_free(&self, keys: &str) -> bool {
+        let mut used = self.list.values().flat_map(|keys| keys.split(", "));
+        !used.any(|used| used == keys) && !self.taken.iter().any(|taken| taken == keys)
+    }
+
     /// How the desktop calls these keys to the user.
     fn wording(&self, keys: &str) -> String {
         if self.is_foreign {
-            keys.replace("F13", "Werkzeuge")
+            let keys = keys.replace("F13", "Werkzeuge");
+            match self.other_word {
+                Some(key) => keys.replace(key, "Start 5"),
+                None => keys,
+            }
         } else {
             keys.to_owned()
         }
@@ -230,14 +253,44 @@ fn understood(trigger: &str) -> Shortcut {
     Shortcut::from_portal_accelerator(&trigger).unwrap()
 }
 
+/// The bits of Qt.
+const BITS: [(Modifiers, i32); 4] = [
+    (Modifiers::SHIFT, 0x0200_0000),
+    (Modifiers::CTRL, 0x0400_0000),
+    (Modifiers::ALT, 0x0800_0000),
+    (Modifiers::META, 0x1000_0000),
+];
+/// Where the numbers of the keys begin.
+const KEYS: i32 = 0x0100_0000;
+
 /// Numbers that stand for some keys, as those of Qt do.
 fn raw(keys: &str) -> Vec<(Vec<i32>,)> {
-    let code = |keys: &str| {
-        keys.bytes()
-            .fold(7, |code, byte| code * 31 % 65521 + i32::from(byte))
+    let code = |keys: &str| match keys.parse::<Shortcut>() {
+        Ok(shortcut) => {
+            let bits = BITS.iter();
+            let bits = bits.filter(|(one, _)| shortcut.modifiers.contains(*one));
+            let key = KEYS + i32::from(shortcut.key().unwrap().to_evdev());
+            bits.fold(key, |code, (_, bit)| code | bit)
+        }
+        // A modifier alone.
+        Err(_) => BITS[3].1,
     };
     let keys = keys.split(", ").filter(|keys| !keys.is_empty());
     keys.map(|keys| (vec![code(keys), 0, 0, 0],)).collect()
+}
+
+/// The keys that a number stands for.
+fn unraw(key: &(Vec<i32>,)) -> String {
+    let code = key.0[0];
+    let held = BITS.iter().filter(|(_, bit)| code & bit != 0);
+    let modifiers = held.fold(Modifiers::NONE, |all, (one, _)| all | *one);
+    let all = BITS.iter().fold(0, |all, (_, bit)| all | bit);
+    let key = u16::try_from((code & !all) - KEYS).unwrap();
+    Shortcut::new(modifiers, Key::from_evdev(key).unwrap()).to_string()
+}
+
+fn unraw_all(keys: &[(Vec<i32>,)]) -> String {
+    keys.iter().map(unraw).collect::<Vec<_>>().join(", ")
 }
 type Shared = Arc<Mutex<Desktop>>;
 
@@ -287,6 +340,43 @@ impl Kde {
             .unwrap_or_default()
     }
 
+    #[zbus(name = "globalShortcutAvailable")]
+    fn global_shortcut_available(&self, key: (Vec<i32>,), app: String) -> bool {
+        assert_eq!(app, APP);
+        self.0.lock().is_free(&unraw(&key))
+    }
+
+    /// Takes the keys that nothing else has, and tells the portal.
+    #[zbus(name = "setForeignShortcutKeys")]
+    async fn set_foreign_shortcut_keys(
+        &self,
+        id: Vec<String>,
+        keys: Vec<(Vec<i32>,)>,
+        #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
+    ) {
+        let delay = self.0.lock().slow_changes;
+        std::thread::sleep(delay);
+        let (session, list) = {
+            let mut desktop = self.0.lock();
+            assert!(desktop.list.contains_key(&id[1]), "{id:?}");
+            desktop.list.insert(id[1].clone(), String::new());
+            let keys = keys.iter().map(unraw).filter(|keys| desktop.is_free(keys));
+            let keys = keys.collect::<Vec<_>>().join(", ");
+            desktop.calls.push(format!("keys {}: {keys}", id[1]));
+            desktop.list.insert(id[1].clone(), keys);
+            (desktop.open.clone(), listed(&desktop))
+        };
+        if let Some(session) = session {
+            let session = OwnedObjectPath::try_from(session).unwrap();
+            let body = (session, list);
+            let to = None::<&str>;
+            let connection = emitter.connection();
+            (connection.emit_signal(to, PATH, SHORTCUTS, "ShortcutsChanged", &body))
+                .await
+                .unwrap();
+        }
+    }
+
     #[zbus(name = "setInactive")]
     fn set_inactive(&self, id: Vec<String>) {
         let delay = self.0.lock().delay;
@@ -302,8 +392,17 @@ impl Kde {
         id: Vec<String>,
         keys: Vec<(Vec<i32>,)>,
         flags: u32,
-    ) -> Vec<(Vec<i32>,)> {
+    ) -> zbus::fdo::Result<Vec<(Vec<i32>,)>> {
         let mut desktop = self.0.lock();
+        if flags == 8 {
+            if desktop.refuses_defaults {
+                return Err(zbus::fdo::Error::Failed("not now".into()));
+            }
+            let default = unraw_all(&keys);
+            desktop.calls.push(format!("default {}: {default}", id[1]));
+            desktop.defaults.insert(id[1].clone(), default);
+            return Ok(keys);
+        }
         let known = desktop
             .list
             .get(&id[1])
@@ -318,10 +417,10 @@ impl Kde {
             .calls
             .push(format!("on {} with {which} and {flags}", id[1]));
         if desktop.loses_keys {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         desktop.away.remove(&id[1]);
-        known
+        Ok(known)
     }
 }
 
@@ -424,6 +523,9 @@ impl GlobalShortcuts {
                     let trigger = about.remove("preferred_trigger").unwrap();
                     let trigger = String::try_from(trigger).unwrap();
                     let keys = understood(&trigger);
+                    if !desktop.is_free(&keys.to_string()) {
+                        desktop.conflicts.push(id.clone());
+                    }
                     let refused = desktop.refuses || desktop.hangs;
                     let keys = if refused {
                         String::new()
@@ -508,12 +610,18 @@ impl Bus {
 
     /// The app, from a start to its end.
     fn app(&self) -> App {
+        self.app_on(false)
+    }
+
+    /// The app on GNOME, if `has_groups`.
+    fn app_on(&self, has_groups: bool) -> App {
         let config = HotkeyConfig::new(APP, "Test").with_state_dir(self.dir.path());
         let clock = Arc::new(AtomicU32::new(50_000));
         let read = Arc::clone(&clock);
         let own = OwnInput::with_clock(move || read.load(Ordering::SeqCst));
         let hub = Arc::new(Hub::with_own_input(own));
-        let portal = Portal::on_bus(&hub, &config, Some(self.address.clone()));
+        let address = Some(self.address.clone());
+        let portal = Portal::on_bus(&hub, &config, address, has_groups);
         let orders = portal.orders.clone();
         hub.set_backends(vec![Box::new(portal)]);
         App {
@@ -644,6 +752,41 @@ impl App {
             .unwrap();
     }
 
+    /// Makes these all the bindings there are. The flag says which are to work with more modifiers.
+    fn bind_all(&self, wanted: &[(&str, &str, bool)]) {
+        let list: Vec<_> = (wanted.iter())
+            .map(|(_, shortcut, more)| (keys(shortcut), *more))
+            .collect();
+        let shares = share_out(&list);
+        let ids = wanted.iter().map(|(id, ..)| (*id).to_owned()).collect();
+        self.hub
+            .update(true, |router, _| {
+                router.retain(&ids);
+                for ((id, shortcut, _), also) in wanted.iter().zip(shares) {
+                    let spec = HotkeySpec::new(*id, keys(shortcut), "Test").with_also(also);
+                    router.insert(spec, vec![KIND]);
+                }
+            })
+            .unwrap();
+    }
+
+    /// Waits until a binding works with this many combinations, and returns the others.
+    fn has(&self, id: &str, count: usize) -> Vec<(String, String)> {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let status = self.settle();
+            let binding = status.binding(id).unwrap();
+            if binding.state == BindingState::Active && binding.keys.len() == count {
+                let missing = binding.missing.iter();
+                return missing
+                    .map(|(keys, why)| (keys.to_string(), why.clone()))
+                    .collect();
+            }
+            assert!(Instant::now() < deadline, "{binding:#?}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
     fn unbind(&self, id: &str) {
         assert!(
             self.hub
@@ -668,7 +811,7 @@ impl App {
         loop {
             let status = self.settle();
             let binding = status.binding(id).unwrap();
-            let effective = binding.effective.map(|keys| keys.to_string());
+            let effective = binding.keys.first().map(ToString::to_string);
             if binding.state == state && effective.as_deref() == keys {
                 return;
             }
@@ -760,6 +903,9 @@ fn a_renamed_binding_keeps_the_keys_of_the_user() {
         .unwrap();
     app.expect(new, BindingState::Active, Some("Meta+K"));
     assert!(bus.asked().is_empty());
+    // A desktop where the user assigns the keys in a file needs the name that it has.
+    assert_eq!(app.hub.desktop_id(new).as_deref(), Some(old));
+    assert_eq!(app.hub.desktop_id("command:a.b").unwrap(), "command:a.b");
     bus.press(old, true);
     app.hears(new, HotkeyState::Pressed);
 }
@@ -1000,8 +1146,15 @@ fn keys_in_words_of_another_language_are_known_by_what_was_asked_for() {
     });
     let own = app.hub.own_input();
     assert!(own.could_run(Key::F13) && !own.could_run(Key::A));
-    // Chosen by the user, nobody can say what they are, so every key may be it.
+    // The same key with a modifier is known by its number.
     bus.edit("a", "Ctrl+F13");
+    app.expect("a", BindingState::Active, Some("Ctrl+F13"));
+    assert!(!own.could_run(Key::A));
+    app.tap(Key::F13);
+    assert_eq!(bus.calls()[0], "off a");
+    // Another one that the user chose: nobody can say what it is, so every key may be it.
+    bus.desktop.lock().other_word = Some("F14");
+    bus.edit("a", "F14");
     wait_until("the change", || own.could_run(Key::A));
     app.tap(Key::F13);
     let through = ["off a", "F13 down", "on a with its keys and 2", "F13 up"];
@@ -1254,4 +1407,306 @@ fn says_which_binding_has_a_key_and_what_becomes_of_it() {
         ends_hold: true,
     };
     assert_eq!(app.hub.uses_of(keys("F12"))[0].effect, kept);
+}
+
+const ALL_OF_F13: &str = "F13, Ctrl+F13, Shift+F13, Alt+F13, Ctrl+Shift+F13, Ctrl+Alt+F13, \
+                          Alt+Shift+F13, Ctrl+Alt+Shift+F13";
+
+#[test]
+#[ignore = "starts a dbus-daemon"]
+fn one_entry_of_kde_gets_every_combination() {
+    let bus = Bus::start();
+    {
+        let app = bus.app();
+        app.bind_all(&[("a", "F13", true)]);
+        assert_eq!(app.has("a", 8), []);
+        let set = [
+            format!("keys a: {ALL_OF_F13}"),
+            format!("default a: {ALL_OF_F13}"),
+        ];
+        assert_eq!(bus.calls(), set, "the keys first");
+        assert_eq!(bus.asked(), ["a"], "one question, about one key");
+        // The portal reports by entry, whatever the combination was.
+        bus.press("a", true);
+        app.hears("a", HotkeyState::Pressed);
+        bus.press("a", true);
+        bus.press("a", false);
+        app.hears("a", HotkeyState::Released);
+    }
+    // A new start changes nothing, and asks nothing.
+    let app = bus.app();
+    app.bind_all(&[("a", "F13", true)]);
+    assert_eq!(app.has("a", 8), []);
+    assert!(bus.calls().is_empty() && bus.asked().is_empty());
+    // Off again.
+    app.bind_all(&[("a", "F13", false)]);
+    assert_eq!(app.has("a", 1), []);
+    assert_eq!(bus.calls(), ["keys a: F13", "default a: F13"]);
+    assert!(bus.asked().is_empty());
+}
+
+#[test]
+#[ignore = "starts a dbus-daemon"]
+fn all_combinations_are_known_in_a_foreign_language() {
+    let bus = Bus::start();
+    bus.desktop.lock().is_foreign = true;
+    let app = bus.app();
+    app.bind_all(&[("a", "F13", true)]);
+    assert_eq!(app.has("a", 8), []);
+    let own = app.hub.own_input();
+    assert!(own.could_run(Key::F13) && !own.could_run(Key::A));
+}
+
+/// The lift of a macro's own key takes the whole entry away and gives it back as it was.
+#[test]
+#[ignore = "starts a dbus-daemon"]
+fn a_lift_keeps_every_combination() {
+    let bus = Bus::start();
+    let app = bus.app();
+    app.bind_all(&[("a", "F13", true)]);
+    assert_eq!(app.has("a", 8), []);
+    bus.calls();
+    let is_whole = || {
+        let desktop = bus.desktop.lock();
+        desktop.list["a"] == ALL_OF_F13
+            && desktop.defaults["a"] == ALL_OF_F13
+            && desktop.away.is_empty()
+    };
+    // F13 alone. The user may hold Ctrl meanwhile: the entry is away with all of its keys.
+    app.tap_with(Key::F13, &|| {
+        assert!(bus.desktop.lock().away.contains("a"));
+    });
+    let through = ["off a", "F13 down", "on a with its keys and 2", "F13 up"];
+    assert_eq!(bus.calls(), through);
+    assert!(is_whole());
+
+    // Ctrl+F13, which is one of the keys now.
+    let own = app.hub.own_input();
+    own.press(Key::ControlLeft, &mut Deck(&app, Key::ControlLeft, &|| ()))
+        .unwrap();
+    app.tap(Key::F13);
+    own.release(Key::ControlLeft, &mut Deck(&app, Key::ControlLeft, &|| ()))
+        .unwrap();
+    let through = [
+        "ControlLeft down",
+        "off a",
+        "F13 down",
+        "on a with its keys and 2",
+        "F13 up",
+        "ControlLeft up",
+    ];
+    assert_eq!(bus.calls(), through);
+    assert!(is_whole() && app.is_quiet());
+    let uses = app.hub.uses_of(keys("Ctrl+F13"));
+    assert!(uses[0].is_exact && uses[0].effect == ON_KDE);
+
+    // The next press is the user's, and the entry is still whole after a new bind.
+    bus.press("a", true);
+    app.hears("a", HotkeyState::Pressed);
+    app.orders.send(Message::Rebind).unwrap();
+    app.hears("a", HotkeyState::Released);
+    assert_eq!(app.has("a", 8), []);
+    assert!(is_whole() && bus.asked() == ["a"]);
+}
+
+/// The service does not know the entry's keys any more: everything is bound again, with all of them.
+#[test]
+#[ignore = "starts a dbus-daemon"]
+fn a_lift_that_fails_brings_every_combination_back() {
+    let bus = Bus::start();
+    let app = bus.app();
+    app.bind_all(&[("a", "F13", true)]);
+    assert_eq!(app.has("a", 8), []);
+    let sessions = bus.desktop.lock().sessions;
+    bus.desktop.lock().loses_keys = true;
+    app.tap(Key::F13);
+    wait_until("the new session", || {
+        let desktop = bus.desktop.lock();
+        desktop.sessions > sessions && desktop.away.is_empty() && desktop.open.is_some()
+    });
+    assert_eq!(app.has("a", 8), []);
+    assert_eq!(bus.desktop.lock().list["a"], ALL_OF_F13);
+}
+
+#[test]
+#[ignore = "starts a dbus-daemon"]
+fn what_the_user_removed_in_the_settings_stays_away() {
+    let bus = Bus::start();
+    let gone = vec![(
+        "Ctrl+F13".to_owned(),
+        "removed in the desktop's settings".to_owned(),
+    )];
+    {
+        let app = bus.app();
+        app.bind_all(&[("a", "F13", true)]);
+        assert_eq!(app.has("a", 8), []);
+        bus.edit("a", &ALL_OF_F13.replace(" Ctrl+F13,", ""));
+        assert_eq!(app.has("a", 7), gone);
+        bus.calls();
+    }
+    let app = bus.app();
+    app.bind_all(&[("a", "F13", true)]);
+    assert_eq!(app.has("a", 7), gone);
+    assert!(bus.calls().is_empty());
+    // Off and on is a new wish.
+    app.bind_all(&[("a", "F13", false)]);
+    app.has("a", 1);
+    app.bind_all(&[("a", "F13", true)]);
+    assert_eq!(app.has("a", 8), []);
+    // Other keys altogether: they are left alone.
+    bus.edit("a", "Meta+K");
+    app.expect("a", BindingState::Active, Some("Meta+K"));
+    bus.calls();
+    app.orders.send(Message::Rebind).unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    app.expect("a", BindingState::Active, Some("Meta+K"));
+    assert!(bus.calls().is_empty() && app.has("a", 1).is_empty());
+}
+
+#[test]
+#[ignore = "starts a dbus-daemon"]
+fn a_combination_of_another_program_is_named_and_tried_again() {
+    let bus = Bus::start();
+    bus.desktop.lock().taken.push("Ctrl+F13".into());
+    let app = bus.app();
+    app.bind_all(&[("a", "F13", true)]);
+    let taken = [("Ctrl+F13".to_owned(), "another program has it".to_owned())];
+    assert_eq!(app.has("a", 7), taken);
+    bus.desktop.lock().taken.clear();
+    app.orders.send(Message::Rebind).unwrap();
+    assert_eq!(app.has("a", 8), []);
+}
+
+#[test]
+#[ignore = "starts a dbus-daemon"]
+fn a_new_shortcut_gets_a_combination_without_a_conflict() {
+    let bus = Bus::start();
+    let app = bus.app();
+    app.bind_all(&[("a", "F13", true)]);
+    assert_eq!(app.has("a", 8), []);
+    app.bind_all(&[("a", "F13", true), ("b", "Ctrl+F13", false)]);
+    assert_eq!(app.has("b", 1), []);
+    assert_eq!(app.has("a", 7), []);
+    assert!(bus.desktop.lock().conflicts.is_empty());
+    assert_eq!(bus.asked(), ["a", "b"]);
+    // And back.
+    app.bind_all(&[("a", "F13", true)]);
+    assert_eq!(app.has("a", 8), []);
+    // Between two that are both there.
+    app.bind_all(&[("a", "F13", true), ("b", "Ctrl+F13", true)]);
+    assert_eq!((app.has("a", 4), app.has("b", 4)), (vec![], vec![]));
+    app.bind_all(&[("a", "F13", true), ("b", "Ctrl+F13", false)]);
+    assert_eq!((app.has("b", 1), app.has("a", 7)), (vec![], vec![]));
+    assert!(bus.desktop.lock().conflicts.is_empty());
+}
+
+#[test]
+#[ignore = "starts a dbus-daemon"]
+fn the_own_keys_work_when_the_service_does_not_answer() {
+    let bus = Bus::start();
+    bus.desktop.lock().slow_changes = Duration::from_millis(2300);
+    let app = bus.app();
+    app.bind_all(&[("a", "F13", true)]);
+    app.expect("a", BindingState::Active, Some("F13"));
+    bus.press("a", true);
+    app.hears("a", HotkeyState::Pressed);
+    bus.press("a", false);
+    app.hears("a", HotkeyState::Released);
+    bus.desktop.lock().slow_changes = Duration::ZERO;
+    app.orders.send(Message::Rebind).unwrap();
+    assert_eq!(app.has("a", 8), []);
+}
+
+/// With only a further combination left there, that is the user's choice, and it is not taken away with
+/// the option.
+#[test]
+#[ignore = "starts a dbus-daemon"]
+fn a_combination_that_the_user_kept_alone_outlives_the_option() {
+    let bus = Bus::start();
+    let app = bus.app();
+    app.bind_all(&[("a", "F13", true)]);
+    assert_eq!(app.has("a", 8), []);
+    bus.edit("a", "Ctrl+F13");
+    app.expect("a", BindingState::Active, Some("Ctrl+F13"));
+    bus.calls();
+    app.bind_all(&[("a", "F13", false)]);
+    wait_until("the default", || bus.desktop.lock().defaults["a"] == "F13");
+    app.expect("a", BindingState::Active, Some("Ctrl+F13"));
+    assert_eq!(bus.calls(), ["default a: F13"]);
+}
+
+#[test]
+#[ignore = "starts a dbus-daemon"]
+fn what_the_deck_took_away_comes_back_after_an_interruption() {
+    let bus = Bus::start();
+    {
+        let app = bus.app();
+        app.bind_all(&[("a", "F13", true), ("b", "F14", true)]);
+        assert_eq!((app.has("a", 8), app.has("b", 8)), (vec![], vec![]));
+        bus.calls();
+        bus.desktop.lock().refuses_defaults = true;
+        // One that fails does not keep the other from its turn.
+        app.bind_all(&[("a", "F13", false), ("b", "F14", false)]);
+        assert_eq!((app.has("a", 1), app.has("b", 1)), (vec![], vec![]));
+        assert_eq!(bus.calls(), ["keys a: F13", "keys b: F14"]);
+        assert_eq!(bus.desktop.lock().defaults["a"], ALL_OF_F13);
+    }
+    // The next start knows whose doing it was.
+    bus.desktop.lock().refuses_defaults = false;
+    let app = bus.app();
+    app.bind_all(&[("a", "F13", true), ("b", "F14", false)]);
+    assert_eq!((app.has("a", 8), app.has("b", 1)), (vec![], vec![]));
+    assert_eq!(bus.desktop.lock().defaults["b"], "F14");
+}
+
+#[test]
+#[ignore = "starts a dbus-daemon"]
+fn a_change_that_failed_is_tried_again_without_a_new_session() {
+    let bus = Bus::start();
+    let app = bus.app();
+    app.bind_all(&[("a", "F13", true)]);
+    assert_eq!(app.has("a", 8), []);
+    bus.desktop.lock().refuses_defaults = true;
+    app.bind_all(&[("a", "F13", false)]);
+    assert_eq!(app.has("a", 1), []);
+    let sessions = bus.desktop.lock().sessions;
+    bus.desktop.lock().refuses_defaults = false;
+    wait_until("the default", || bus.desktop.lock().defaults["a"] == "F13");
+    assert_eq!(bus.desktop.lock().sessions, sessions);
+}
+
+/// GNOME has one key for each entry.
+#[test]
+#[ignore = "starts a dbus-daemon"]
+fn on_gnome_each_combination_is_a_shortcut_of_its_own() {
+    let bus = Bus::start();
+    bus.connection.release_name("org.kde.kglobalaccel").unwrap();
+    let app = bus.app_on(true);
+    app.bind_all(&[("a", "Ctrl+F13", true)]);
+    assert_eq!(app.has("a", 4), []);
+    assert_eq!(bus.asked(), ["a+a+shift+a+alt+a+alt+shift"]);
+    let list = |id: &str| bus.desktop.lock().list.get(id).cloned();
+    assert_eq!(list("a+alt+shift").as_deref(), Some("Ctrl+Alt+Shift+F13"));
+    // They are one shortcut: it is held until any of them says that the key is up.
+    bus.press("a", true);
+    app.hears("a", HotkeyState::Pressed);
+    bus.press("a+shift", true);
+    bus.press("a+shift", false);
+    app.hears("a", HotkeyState::Released);
+    bus.press("a", false);
+    assert!(app.is_quiet());
+    // The user did not allow one of them.
+    bus.edit("a+alt", "");
+    let missing = app.has("a", 3);
+    assert_eq!(missing[0].0, "Ctrl+Alt+F13");
+    // The deck's own press of a combination is dropped.
+    let pressed = u64::from(app.clock.load(Ordering::SeqCst));
+    app.tap(Key::F13);
+    bus.press_at("a+shift", true, pressed);
+    bus.press_at("a+shift", false, pressed + 5);
+    assert!(app.is_quiet());
+    // Without the option the others go.
+    app.bind_all(&[("a", "Ctrl+F13", false)]);
+    app.has("a", 1);
+    wait_until("the removal", || bus.desktop.lock().list.len() == 1);
 }

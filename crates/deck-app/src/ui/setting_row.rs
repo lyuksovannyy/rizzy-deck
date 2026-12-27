@@ -1,8 +1,9 @@
 //! Settings on the page of a feature: rows with lines between them, below a title.
 
-use super::{DISABLED, ROW_INSET, SectionHeader};
+use super::{DISABLED, EntryMenu as _, ROW_INSET, SectionHeader};
 use crate::theme::{ActiveTokens as _, u};
 use gpui_kit::base::TestSupportExt as _;
+use gpui_kit::component::menu::PopupMenu;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -16,7 +17,11 @@ pub struct SettingRow {
     is_wide: bool,
     is_tall: bool,
     is_disabled: bool,
+    menu: Option<Box<RowMenu>>,
 }
+
+/// Adds what can be done with the setting to a menu.
+type RowMenu = dyn Fn(PopupMenu, &App) -> PopupMenu;
 
 impl SettingRow {
     /// `about` may be empty.
@@ -33,7 +38,14 @@ impl SettingRow {
             is_wide: false,
             is_tall: false,
             is_disabled: false,
+            menu: None,
         }
+    }
+
+    /// What a right click anywhere in the row offers, which is what its control can do.
+    pub fn menu(mut self, menu: impl Fn(PopupMenu, &App) -> PopupMenu + 'static) -> Self {
+        self.menu = Some(Box::new(menu));
+        self
     }
 
     /// Why the value was refused.
@@ -64,7 +76,8 @@ impl SettingRow {
     pub fn render(self, control: impl IntoElement, cx: &App) -> AnyElement {
         let tokens = cx.tokens();
         let has_about = !self.about.is_empty();
-        div()
+        let menu = self.menu;
+        let row = div()
             .id(self.id)
             .test_support()
             .flex()
@@ -108,8 +121,13 @@ impl SettingRow {
                     .max_w_full()
                     .when(self.is_wide, |this| this.w_full())
                     .child(control),
-            )
-            .into_any_element()
+            );
+        match menu {
+            Some(menu) => row
+                .entry_menu(None, |_, _| {}, move |popup, _, cx| menu(popup, cx))
+                .into_any_element(),
+            None => row.into_any_element(),
+        }
     }
 }
 
