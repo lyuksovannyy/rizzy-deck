@@ -130,3 +130,7 @@ One pass on Windows 10 and one on Windows 11, as unit tests cannot tell:
     taken. A picked emoji arrives in the app that was in front, and what was on the clipboard is as before.
     Windows has no flags, so those show as letters.
 13. A macro that runs a script (`.cmd`), a document and a shortcut, without a console window.
+14. Fix Keyboard Layout with a US and a Russian layout: `ghbdtn vbh` selected in the Notepad becomes `привет мир`,
+    the layout switches and the clipboard is as before; the other way round; a dead key of a layout such as
+    US International; nothing is pressed in the Windows Terminal, a console window and mintty, with or without a
+    selection; a program that runs as administrator is told as such.

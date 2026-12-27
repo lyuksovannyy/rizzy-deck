@@ -42,11 +42,16 @@ Source: "{#Camera}"; DestDir: "{app}"; DestName: "rizzy_deck_camera_source.dll";
   MinVersion: 10.0.22000; \
   Check: {#CameraCheck}; \
   Flags: ignoreversion regserver noregerror restartreplace uninsrestartdelete
-; The names and aliases in the emoji picker are under these, which ask to come along.
+; The names and aliases in the emoji picker, and what recognizes texts typed in the wrong keyboard layout,
+; are under these, which ask to come along.
 Source: "..\..\crates\deck-emoji\data\LICENSE-UNICODE.txt"; DestDir: "{app}\licenses"; \
   DestName: "emoji-unicode.txt"; Flags: ignoreversion
 Source: "..\..\crates\deck-emoji\data\LICENSE-ALIASES.txt"; DestDir: "{app}\licenses"; \
   DestName: "emoji-aliases.txt"; Flags: ignoreversion
+Source: "..\..\crates\deck-layout\data\LICENSE-TATOEBA.txt"; DestDir: "{app}\licenses"; \
+  DestName: "layout-tatoeba.txt"; Flags: ignoreversion
+Source: "..\..\crates\deck-layout\data\LICENSE-XKB.txt"; DestDir: "{app}\licenses"; \
+  DestName: "layout-xkb.txt"; Flags: ignoreversion
 
 [Icons]
 Name: "{autoprograms}\Rizzy Deck"; Filename: "{app}\rizzy-deck.exe"

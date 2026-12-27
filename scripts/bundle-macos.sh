@@ -109,10 +109,13 @@ rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$PACKAGING/Info.plist" "$APP/Contents/Info.plist"
 cp "$PACKAGING/AppIcon.icns" "$APP/Contents/Resources/AppIcon.icns"
-# The names and aliases in the emoji picker are under these, which ask to come along.
+# The names and aliases in the emoji picker, and what recognizes texts typed in the wrong keyboard layout,
+# are under these, which ask to come along.
 mkdir -p "$APP/Contents/Resources/licenses"
 cp "$ROOT/crates/deck-emoji/data/LICENSE-UNICODE.txt" "$APP/Contents/Resources/licenses/emoji-unicode.txt"
 cp "$ROOT/crates/deck-emoji/data/LICENSE-ALIASES.txt" "$APP/Contents/Resources/licenses/emoji-aliases.txt"
+cp "$ROOT/crates/deck-layout/data/LICENSE-TATOEBA.txt" "$APP/Contents/Resources/licenses/layout-tatoeba.txt"
+cp "$ROOT/crates/deck-layout/data/LICENSE-XKB.txt" "$APP/Contents/Resources/licenses/layout-xkb.txt"
 cp "$BUILT/rizzy-deck" "$APP/Contents/MacOS/rizzy-deck"
 
 WORK="$(mktemp -d)"

@@ -85,6 +85,10 @@ Arch does not start on Debian 13 or Ubuntu 24.04. The script says so, and instal
   as secret is shown as dots and forgotten when the app quits, unless you want it saved or not kept at all.
   E-mail addresses, tokens, private keys and card numbers are hidden until you choose Show. Recording can be
   paused, limited, or kept in memory only.
+- **Fix Keyboard Layout**: select a text that was typed in the wrong keyboard layout, such as `ghbdtn vbh` for
+  `привет мир`, and press the shortcut you gave the command. The text is replaced and the layout switched. If it
+  is not clear what was meant, the palette asks. "Fix Keyboard Layout of a Text…" does the same for a text you
+  type or paste there. It knows English, Dutch, German, Russian and Ukrainian.
 - **Soundboard**: boards of sounds, played to your headphones, your microphone or both. Reads MP3, WAV, AIFF,
   FLAC, Ogg Vorbis, Opus, ALAC and AAC-LC. The page says who hears sounds, and repairs what keeps somebody
   from hearing them. Its volumes for you and for others come before its channel in the Mixer, where the
@@ -143,6 +147,7 @@ Arch does not start on Debian 13 or Ubuntu 24.04. The script says so, and instal
 | Clipboard history: recording and copying | Works on KDE (Wayland); X11 only under Xwayland [4] | Not run | Not run |
 | Clipboard history: actions on right click, hidden passwords and sensitive text | Partly: tested with a pretended clipboard and looked at in pictures without a window; not tried with a real password manager | Not run | Not run |
 | Clipboard history: pasting into the app in front | Works on KDE (Wayland), run once into Kate through the command, with Copy, Paste and Copy and paste; needs access to `/dev/uinput` | Not run | Not run, needs Accessibility |
+| Fix Keyboard Layout: the selected text, and a text in the palette [9] | Partly: works on KDE (Wayland) in a nested session, with Kate, Firefox and GTK windows (Wayland and Xwayland), where the command was started from code and not with a shortcut; needs access to `/dev/uinput`, without which the palette copies the text. Not run on GNOME, Sway, Hyprland and X.Org | Not run | Not run, needs Accessibility |
 | Mixer and soundboard | Works on PipeWire | Not run | Not run |
 | Being the system microphone: calls hear effects and sounds with nothing to choose [5] | Works on PipeWire, tested in a session of its own | Not run, needs a driver such as VB-CABLE | Not run, needs a driver such as BlackHole |
 | Muting the microphone mutes the voice, and calls still hear sounds [8] | Works on PipeWire, tested in a session of its own; not yet tried with the microphone key of a desktop or in a call | Not run; only with the mute of Rizzy Deck | Not run; only with the mute of Rizzy Deck |
@@ -192,6 +197,17 @@ Arch does not start on Debian 13 or Ubuntu 24.04. The script says so, and instal
    routes stay on when the microphone is muted" in the settings to silence everything with it. The mute button
    of a call, in Discord for example, works on what the call has received already, so it silences sounds, too.
    You stay muted when a microphone is plugged in again or another one takes its place.
+9. It presses the copy and the paste shortcut and brings your clipboard back afterwards. Other clipboard managers
+   may keep the wrong text all the same. It leaves password managers and the other apps on its list alone. Known
+   limits:
+   - A single line that was copied with its end counts as nothing selected, because many editors copy the whole
+     line then. On Linux it is fixed if it is really selected.
+   - In a terminal the copy shortcut can stop a program, so it is not pressed there. On Linux the palette opens
+     with the selected text and copies the result; on Windows and macOS a message says so. A terminal inside of an
+     editor cannot be told from the editor.
+   - GNOME lets no app switch the layout and no app read the selection in the background: use the palette there,
+     and switch by hand.
+   - No desktop tells yet whether a window is full screen, so put your games on the list "Apps to leave alone".
 
 The Windows code is written for Windows 10 2004 or later, the macOS code for macOS 14.2 or later.
 [docs/windows.md](docs/windows.md) and [docs/macos.md](docs/macos.md) say what each feature needs there and what
@@ -458,6 +474,11 @@ The emoji picker has names, keywords and shortcodes from [Unicode](https://www.u
 from [gemoji](https://github.com/github/gemoji), [emojibase](https://emojibase.dev),
 [emoji-data](https://github.com/iamcal/emoji-data) and [emojilib](https://github.com/muan/emojilib). Their
 licenses are in [crates/deck-emoji/data](crates/deck-emoji/data), and the packages install them with the program.
+
+Which language a text is in comes from the frequencies of words and letters in the sentences of
+[Tatoeba](https://tatoeba.org) (CC BY 2.0 FR), and the names and languages of keyboard layouts from
+[xkeyboard-config](https://www.freedesktop.org/wiki/Software/XKeyboardConfig/). Their licenses are in
+[crates/deck-layout/data](crates/deck-layout/data), and the packages install them, too.
 
 ## Development
 
