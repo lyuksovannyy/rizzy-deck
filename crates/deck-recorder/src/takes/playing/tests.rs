@@ -295,6 +295,35 @@ fn steps_go_back_further_than_pictures_are_kept() {
 }
 
 #[test]
+fn a_step_is_one_picture_whatever_the_rate() {
+    for (num, den, shown) in [(24_000, 1001, 1), (24, 1, 1), (15, 1, 2), (10, 1, 4)] {
+        let fps = FrameRate::new(num, den).unwrap();
+        let mut take = take(&[(1280, 720)], 0);
+        if let Some(picture) = &mut take.tiles[0].parts[0].picture {
+            picture.fps = Some(fps);
+        }
+        let media = FakeMedia::of(&take);
+        let rig = Rig::of(take, media);
+        rig.player.set_view(view(1));
+        rig.shows(0);
+        for n in 1..5 {
+            rig.player.step(1);
+            rig.shows(n);
+            assert_eq!(rig.position(), fps.time_of(n.into()));
+        }
+        rig.player.step(-2);
+        rig.shows(2);
+        // A film is not read twice as fast as it is, and slower videos are.
+        for asked in rig.media.asked() {
+            if let Asked::Pictures(ask) = asked {
+                assert_eq!(ask.rate.num() * den, num * shown * ask.rate.den());
+            }
+        }
+        rig.close();
+    }
+}
+
+#[test]
 fn steps_back_do_not_open_a_file_that_is_on_its_way() {
     let rig = Rig::new(1, 0);
     rig.shows(0);

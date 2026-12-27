@@ -63,6 +63,8 @@ const MAY_MISS: f64 = 0.1;
 const REST_OF_OUTPUT: Duration = Duration::from_secs(10);
 /// The widths in which videos are decoded, so that not every change of the window opens the files again.
 const WIDTHS: [u32; 6] = [320, 640, 960, 1280, 1920, 2560];
+/// With fewer pictures per second than this each is shown more than once. A little less than films have.
+const SLOWEST: f64 = 23.0;
 /// How many key pictures a video has at most, unless they would be closer than [`KEYS_APART`].
 const KEYS: u32 = 120;
 /// The recorder makes a key frame every two seconds.
@@ -417,19 +419,25 @@ impl Worker {
         self.edit.range(self.take.length)
     }
 
-    /// Pictures per second: the highest rate among the videos, from 24 to 60, and less if this computer is
-    /// too slow.
-    fn rate(&self) -> FrameRate {
+    /// Pictures per second of the videos: the highest rate among them, up to 60.
+    fn own_rate(&self) -> FrameRate {
         let parts = self.take.tiles.iter().flat_map(|tile| &tile.parts);
         let rates = parts.filter_map(|part| part.picture);
         let rates = rates.map(|picture| picture.fps.unwrap_or(FrameRate::FPS_60));
         let rate = rates.max_by(|a, b| a.as_f64().total_cmp(&b.as_f64()));
-        let mut rate = rate.unwrap_or(FrameRate::FPS_30);
-        if rate.as_f64() > 60.0 {
-            rate = FrameRate::FPS_60;
+        let rate = rate.unwrap_or(FrameRate::FPS_30);
+        match rate.as_f64() > 60.0 {
+            true => FrameRate::FPS_60,
+            false => rate,
         }
-        // More of the same picture, so that all of them are on for the same time.
-        while rate.as_f64() < 24.0 {
+    }
+
+    /// Pictures per second that are shown: [`Self::own_rate`], more if that is lower than that of films, and
+    /// less if this computer is too slow.
+    fn rate(&self) -> FrameRate {
+        let mut rate = self.own_rate();
+        // More of the same picture, so that all of them are on for the same time. Films have 23.976.
+        while rate.as_f64() < SLOWEST {
             rate = FrameRate::new(rate.num() * 2, rate.den()).unwrap_or(FrameRate::FPS_30);
         }
         for _ in 1..self.slowness {
@@ -557,13 +565,15 @@ impl Worker {
         self.dragging = None;
         self.pause();
         self.slowness = 0;
-        let rate = self.rate();
+        // Where each picture is shown more than once, all of it is one step.
+        let rate = self.own_rate();
         let now = rate.index_at(self.shown_time());
         let index = now.saturating_add_signed(pictures.into());
         let first = rate.index_at(self.range().start);
         let last = rate.index_at(self.last_picture());
         let at = rate.time_of(index.clamp(first, last.max(first)));
         // Where the kept pictures end, some more are read, for the next steps back.
+        let rate = self.rate();
         let from = match pictures < 0 {
             true => rate.time_of(rate.index_at(at).saturating_sub(PICTURES_BEHIND as u64 - 1)),
             false => at,
