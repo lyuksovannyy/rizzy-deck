@@ -264,7 +264,13 @@ fn a_cropped_video_keeps_its_pixels() {
 #[test]
 fn a_fade_goes_over_everything_in_both() {
     let own = CanvasSize::new(640, 360);
-    let picture = noise(own);
+    // Fields of 20 by 20, some of them in colors that no screen has.
+    let field = |x: u32, y: u32| (x / 20 * 53 + y / 20 * 97) % 200;
+    let luma = (0..360).flat_map(|y| (0..640).map(move |x| 16 + field(x, y) as u8));
+    let chroma =
+        (0..180).flat_map(|y| (0..640).map(move |x| 28 + field(x & !1, 2 * y + x % 2 * 80) as u8));
+    let data: Vec<u8> = luma.chain(chroma).collect();
+    let picture = VideoFrame::packed(640, 360, PixelFormat::Nv12, data, Duration::ZERO).unwrap();
     let mut edit = Edit {
         fade_in_ms: 2000,
         fade_out_ms: 1000,
@@ -277,9 +283,18 @@ fn a_fade_goes_over_everything_in_both() {
     };
     let mut drawer = VideoDrawer::new();
     let black = drawer.draw(&ask(Duration::ZERO), &picture).unwrap();
-    assert!(black.data().as_chunks::<4>().0.iter().all(|p| *p == [0, 0, 0, 255]));
+    assert!(
+        black
+            .data()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|p| *p == [0, 0, 0, 255])
+    );
     let out = drawer.draw_nv12(&ask(Duration::ZERO), &picture);
-    assert!(out[..640 * 360].iter().all(|v| *v == 16) && out[640 * 360..].iter().all(|v| *v == 128));
+    assert!(
+        out[..640 * 360].iter().all(|v| *v == 16) && out[640 * 360..].iter().all(|v| *v == 128)
+    );
     for at in [SECOND / 2, SECOND, 3 * SECOND, 9 * SECOND + SECOND / 2] {
         let shown = drawer.draw(&ask(at), &picture).unwrap();
         let saved = drawer.draw_nv12(&ask(at), &picture);
@@ -292,7 +307,10 @@ fn a_fade_goes_over_everything_in_both() {
     assert!(drawer.draw(&ask(next), &picture).is_some());
     assert!(drawer.draw(&ask(next + SECOND), &picture).is_none());
     let same = drawer.draw_nv12(&ask(next), &picture);
-    assert_eq!(drawer.draw_nv12(&ask(next + SECOND), &picture).as_ptr(), same.as_ptr());
+    assert_eq!(
+        drawer.draw_nv12(&ask(next + SECOND), &picture).as_ptr(),
+        same.as_ptr()
+    );
 }
 
 #[test]
@@ -310,10 +328,17 @@ fn a_look_changes_a_small_picture_as_a_large_one() {
     let field = |size: CanvasSize| {
         let CanvasSize { width, height } = size;
         let is_in = |x: u32, y: u32| x * 3 > width && y * 3 > height;
-        let luma = (0..height).flat_map(|y| (0..width).map(move |x| if is_in(x, y) { 170 } else { 60 }));
+        let luma =
+            (0..height).flat_map(|y| (0..width).map(move |x| if is_in(x, y) { 170 } else { 60 }));
         let mut data: Vec<u8> = luma.collect();
         for y in 0..height / 2 {
-            data.extend((0..width / 2).flat_map(|x| if is_in(2 * x, 2 * y) { [110, 150] } else { [128; 2] }));
+            data.extend((0..width / 2).flat_map(|x| {
+                if is_in(2 * x, 2 * y) {
+                    [110, 150]
+                } else {
+                    [128; 2]
+                }
+            }));
         }
         VideoFrame::packed(width, height, PixelFormat::Nv12, data, Duration::ZERO).unwrap()
     };

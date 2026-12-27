@@ -112,7 +112,10 @@ fn only_what_is_cut_is_encoded() {
             edit.change_track(sound, |track| track.sound.volume_db = 3.0);
         }
     };
-    assert_eq!(way(video(), 0..10_000, &louder("Game/0")), Way::EncodeSounds);
+    assert_eq!(
+        way(video(), 0..10_000, &louder("Game/0")),
+        Way::EncodeSounds
+    );
     assert_eq!(way(None, 0..10_000, &louder("Game/0")), Way::Encode);
     assert_eq!(way(video(), 0..9000, &louder("Game/0")), Way::Encode);
     assert_eq!(way(video(), 0..10_000, &louder("Game/1")), Way::Keep);
@@ -222,7 +225,10 @@ fn command_lines() {
                   [1:a:0]aresample=async=1:min_hard_comp=0.01:first_pts=0,\
                   asetnsamples=n=1024:p=0[a1] -map 0:V:0 -map 0:a:0 -map [a1]";
     assert!(args.starts_with(wanted), "{args}");
-    assert!(args.contains("-c:v copy -c:a aac -b:a 192k -c:a:0 copy"), "{args}");
+    assert!(
+        args.contains("-c:v copy -c:a aac -b:a 192k -c:a:0 copy"),
+        "{args}"
+    );
 
     let mut moved = ask("/x.mkv", video(), 2000..10_000);
     moved.file_start = 3 * SECOND;
@@ -827,7 +833,10 @@ fn every_change_of_the_picture_is_in_the_file_as_it_was_shown() {
         ("gray", track(|track| track.look.saturation = -1.0)),
         ("a little blurred", track(|track| track.look.blur = 0.03)),
         ("blurred", track(|track| track.look.blur = 0.5)),
-        ("cropped", track(|track| (track.crop.left, track.crop.bottom) = (0.1234, 0.31))),
+        (
+            "cropped",
+            track(|track| (track.crop.left, track.crop.bottom) = (0.1234, 0.31)),
+        ),
         ("fades", fades),
         ("all", all),
     ] {
@@ -859,14 +868,18 @@ fn every_change_of_the_picture_is_in_the_file_as_it_was_shown() {
             plain.change_track("Game", |track| track.look = Default::default());
             (plain.fade_in_ms, plain.fade_out_ms, plain.texts) = (0, 0, Vec::new());
             let (_, without) = difference(&preview(&media, &ask, &plain, old), &saved);
-            println!("{name} at {old}: {mean:.2} apart, {most} at most, {without:.2} from the recorded");
+            println!(
+                "{name} at {old}: {mean:.2} apart, {most} at most, {without:.2} from the recorded"
+            );
             assert!(mean < 1.3, "{name} at {old}: {mean}, {most} at most");
             let is_changed = match name {
                 "cropped" => false,
                 "fades" => old != 3000,
                 _ => true,
             };
-            assert_eq!(without > 2.0, is_changed, "{name} at {old}: {without}");
+            // Blurred by half a pixel it is nearly the same, but more so than what the encoder does.
+            let least = if name == "a little blurred" { 0.5 } else { 2.0 };
+            assert_eq!(without > least, is_changed, "{name} at {old}: {without}");
         }
     }
 }
@@ -877,7 +890,13 @@ const VOICE: &str = "aevalsrc=exprs='(0.02+0.23*lt(mod(t,4),2))*pow(sin(PI*3*t),
                      0.01*(random(0)-0.5)+0.03*sin(2*PI*50*t)':s=48000:d=6,\
                      aformat=channel_layouts=stereo";
 
-fn samples(media: &FfmpegMedia, file: &Path, stream: usize, at: Duration, frames: usize) -> Vec<f32> {
+fn samples(
+    media: &FfmpegMedia,
+    file: &Path,
+    stream: usize,
+    at: Duration,
+    frames: usize,
+) -> Vec<f32> {
     let sound = SoundInput {
         file: file.to_owned(),
         stream,
@@ -948,7 +967,11 @@ fn every_change_of_a_sound_is_in_the_file_as_it_was_heard() {
         ("softer", track(|sound| sound.volume_db = -9.0), Some(-9.0)),
         ("louder", track(|sound| sound.volume_db = 5.0), Some(5.0)),
         ("silent", track(|sound| sound.volume_db = -60.0), None),
-        ("without noise", track(|sound| sound.reduce_noise = true), None),
+        (
+            "without noise",
+            track(|sound| sound.reduce_noise = true),
+            None,
+        ),
         ("even", track(|sound| sound.even_volume = true), None),
         ("all", all, None),
     ] {
@@ -962,7 +985,10 @@ fn every_change_of_a_sound_is_in_the_file_as_it_was_heard() {
         let saved = samples(&media, &to, 0, Duration::ZERO, 48_000 * 4);
         if let Some(by) = by {
             let found = level(&saved) - level(&raw);
-            assert!((found - by).abs() < 0.1, "{name}: {found} dB instead of {by}");
+            assert!(
+                (found - by).abs() < 0.1,
+                "{name}: {found} dB instead of {by}"
+            );
         }
         for start in [0, 700, 2345] {
             let at = SECOND + start * MS;
@@ -971,9 +997,23 @@ fn every_change_of_a_sound_is_in_the_file_as_it_was_heard() {
             // The player begins softly, so that it does not click.
             let (heard, own) = (&heard[4800..], &own[4800..]);
             let apart: Vec<f32> = heard.iter().zip(own).map(|(a, b)| a - b).collect();
-            println!("{name} from {start}: {:.1} dB, {:.1} dB apart", level(own), level(&apart));
-            let limit = (level(own) - 30.0).max(-80.0);
-            assert!(level(&apart) < limit, "{name} from {start}: {}", level(&apart));
+            println!(
+                "{name} from {start}: {:.1} dB, {:.1} dB apart",
+                level(own),
+                level(&apart)
+            );
+            // What the network against noise remembers from before.
+            let least = if name == "without noise" || name == "all" {
+                25.0
+            } else {
+                60.0
+            };
+            let limit = (level(&saved) - least).max(-90.0);
+            assert!(
+                level(&apart) < limit,
+                "{name} from {start}: {}",
+                level(&apart)
+            );
         }
     }
 }
@@ -1038,7 +1078,9 @@ fn a_changed_sound_that_came_later_still_does() {
     let (from, late) = (dir.path().join("x.mkv"), dir.path().join("late.mkv"));
     colors(&media, &from, &[CLICKS]);
     let mut command = media.ffmpeg().command();
-    command.args(["-itsoffset", "5", "-copyts", "-i"]).arg(&from);
+    command
+        .args(["-itsoffset", "5", "-copyts", "-i"])
+        .arg(&from);
     command.args("-map 0 -c copy".split(' ')).arg(&late);
     assert!(command.status().unwrap().success());
     let probe = media.probe(&late, &Halt::default()).unwrap();
@@ -1051,7 +1093,11 @@ fn a_changed_sound_that_came_later_still_does() {
     for contrast in [0.0, 0.5] {
         let edit = Arc::make_mut(&mut ask.edit);
         edit.change_track("Game", |track| track.look.contrast = contrast);
-        let way = if contrast == 0.0 { Way::EncodeSounds } else { Way::Encode };
+        let way = if contrast == 0.0 {
+            Way::EncodeSounds
+        } else {
+            Way::Encode
+        };
         assert_eq!(ask.way(), way);
         write_whole(&media, &writer, &ask, &to, &mut |_| {});
         let found = clicks(&media, &to, 5 * SECOND);

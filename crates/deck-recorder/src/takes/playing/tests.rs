@@ -447,6 +447,46 @@ fn volumes_change_nothing_but_the_volume() {
 }
 
 #[test]
+fn effects_change_while_it_plays_and_open_nothing_again() {
+    let rig = Rig::new(1, 2);
+    rig.player.play();
+    rig.hear(SECOND);
+    let streams = || rig.asked(is_pictures) + rig.asked(is_sounds);
+    let asked = streams();
+    let last = |rig: &Rig| {
+        let heard = rig.sound.heard();
+        let frame = heard.len() / 2 - 1;
+        (heard[2 * frame], sample_at(frame as u64))
+    };
+    let mut edit = Edit::default();
+    edit.change_track("Sound", |track| track.sound.volume_db = -6.0);
+    edit.change_track("Sound 2", |track| track.is_left_out = true);
+    rig.player.set_edit(Arc::new(edit.clone()));
+    rig.hear(SECOND / 2);
+    let (found, whole) = last(&rig);
+    assert!((found - whole * gain(-6.0)).abs() < 1e-3, "{found} {whole}");
+    // Whatever is turned on and off, it goes from one to the other without a jump.
+    for (reduce_noise, even_volume) in [(true, false), (true, true), (false, true), (false, false)]
+    {
+        edit.change_track("Sound", |track| {
+            (track.sound.reduce_noise, track.sound.even_volume) = (reduce_noise, even_volume);
+        });
+        rig.player.set_edit(Arc::new(edit.clone()));
+        rig.hear(SECOND / 4);
+    }
+    let (found, whole) = last(&rig);
+    assert!((found - whole * gain(-6.0)).abs() < 1e-3, "{found} {whole}");
+    let heard = rig.sound.heard();
+    // The sound itself jumps once a second.
+    let steps = heard.windows(3).enumerate().skip(2 * 48_000);
+    let steps = steps.filter(|(n, _)| (500..47_500).contains(&(n / 2 % 48_000)));
+    let jump = steps.fold(0.0_f32, |most, (_, s)| most.max((s[0] - s[2]).abs()));
+    assert!(jump < 0.005, "{jump}");
+    assert_eq!(streams(), asked);
+    rig.close();
+}
+
+#[test]
 fn a_sound_is_turned_on_while_it_plays() {
     let rig = Rig::new(0, 2);
     let mut one = PlayView::default();

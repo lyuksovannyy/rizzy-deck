@@ -343,7 +343,11 @@ impl<'a> Feed<'a> {
                 made.extend_from_slice(&one[2 * early..]);
             }
             at += CHAIN_BLOCK as u64;
-            while sent < end && chains.iter().all(|(.., made)| made.len() >= 2 * CHAIN_BLOCK) {
+            while sent < end
+                && chains
+                    .iter()
+                    .all(|(.., made)| made.len() >= 2 * CHAIN_BLOCK)
+            {
                 let left = usize::try_from(end - sent).unwrap_or(usize::MAX);
                 let frames = left.min(CHAIN_BLOCK);
                 let mut data = Vec::with_capacity(2 * frames * size_of::<f32>() * count);

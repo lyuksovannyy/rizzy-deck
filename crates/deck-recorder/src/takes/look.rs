@@ -387,7 +387,14 @@ mod tests {
         let (luma, chroma) = (picture.plane_data(0).unwrap(), picture.plane_data(1));
         let first = [chroma.unwrap()[0], chroma.unwrap()[1]];
         assert!(luma[..32 * 16].iter().all(|value| *value == luma[0]));
-        assert!(chroma.unwrap().as_chunks::<2>().0.iter().all(|c| *c == first));
+        assert!(
+            chroma
+                .unwrap()
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .all(|c| *c == first)
+        );
         (luma[0], first)
     }
 
@@ -485,7 +492,10 @@ mod tests {
             let luma = picture.plane_data(0).unwrap().iter();
             let column: Vec<u8> = luma.skip(7).step_by(picture.stride()).copied().collect();
             let found = wide(&column[..400]);
-            assert!((found - wanted).abs() < 0.04 * wanted + 0.12, "{blur}: {found}");
+            assert!(
+                (found - wanted).abs() < 0.04 * wanted + 0.12,
+                "{blur}: {found}"
+            );
         }
     }
 
@@ -495,20 +505,34 @@ mod tests {
             blur: 0.7,
             ..Look::default()
         };
-        assert_eq!(only(&apply_look(&look, plain(97, [40, 200]))), (97, [40, 200]));
+        assert_eq!(
+            only(&apply_look(&look, plain(97, [40, 200]))),
+            (97, [40, 200])
+        );
         // Red at the left and blue at the right: each of both colors goes its own way.
-        let picture = made((320, 200), |_, _| 100, |x, _| if x < 80 { [90, 240] } else { [240, 110] });
+        let picture = made(
+            (320, 200),
+            |_, _| 100,
+            |x, _| if x < 80 { [90, 240] } else { [240, 110] },
+        );
         let blurred = apply_look(&look, picture);
         let row = &blurred.plane_data(1).unwrap()[50 * blurred.stride()..][..320];
         assert_eq!((&row[..2], &row[318..]), (&[90, 240][..], &[240, 110][..]));
         // The edge is between two places.
         let middle = [158, 159].map(|n| row[n].midpoint(row[n + 2]));
-        assert!(middle[0].abs_diff(165) < 2 && middle[1].abs_diff(175) < 2, "{middle:?}");
+        assert!(
+            middle[0].abs_diff(165) < 2 && middle[1].abs_diff(175) < 2,
+            "{middle:?}"
+        );
         // Also where the size is odd, and smaller than the blur is wide.
         for size in [(33, 17), (1, 1), (3, 5)] {
             let small = apply_look(&look, made(size, |_, _| 50, |_, _| [60, 70]));
             assert_eq!((small.width(), small.height()), size);
-            assert!(small.plane_data(0).unwrap()[..size.0 as usize].iter().all(|v| *v == 50));
+            assert!(
+                small.plane_data(0).unwrap()[..size.0 as usize]
+                    .iter()
+                    .all(|v| *v == 50)
+            );
         }
     }
 
@@ -521,7 +545,10 @@ mod tests {
         };
         let picture = plain(100, [128; 2]);
         let first = looks.apply(&look, &picture);
-        assert_eq!(looks.apply(&look, &picture).data().as_ptr(), first.data().as_ptr());
+        assert_eq!(
+            looks.apply(&look, &picture).data().as_ptr(),
+            first.data().as_ptr()
+        );
         let other = Look {
             brightness: 0.3,
             ..look

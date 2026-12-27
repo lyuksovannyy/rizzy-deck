@@ -2,10 +2,11 @@
 //!
 //! # The same in the player and in the file
 //!
-//! [`SoundChain`] is what both use. It has fixed settings, and nothing in it learns for longer than [`RUN_IN`]. So
-//! wherever somebody begins, he lets it hear the sound from that long before without listening, and from then on it
-//! does the same as if it had run from the start. The network that takes out noise works on blocks of 10 ms. These
-//! are always the same ones, counted from the start of the take ([`run_in_from`]).
+//! [`SoundChain`] is what both use. It has fixed settings, and nothing in it goes on learning. So wherever somebody
+//! begins, he lets it hear the sound from [`RUN_IN`] before without listening, and from then on it does the same as if
+//! it had run from the start. The network that takes out noise works on blocks of 10 ms. These are always the same
+//! ones, counted from the start of the take ([`run_in_from`]). That network never forgets all of what it has heard: two
+//! runs that began at different times differ by about 40 dB less than a voice, however long they run.
 //!
 //! What it does comes out later than it goes in ([`SoundChain::latency`]). Whoever uses it gives it the sound so much
 //! earlier, so that it stays with the pictures.
@@ -371,7 +372,10 @@ mod tests {
         let voice = whole(NOISE, 6, 0.0);
         let mut chain = SoundChain::new(NOISE);
         assert_eq!(chain.latency(), SoundChain::latency_of(NOISE));
-        assert_eq!(SoundChain::new(EVEN).latency(), SoundChain::latency_of(EVEN));
+        assert_eq!(
+            SoundChain::new(EVEN).latency(),
+            SoundChain::latency_of(EVEN)
+        );
         let mut noise: Vec<f32> = speech(0..6 * 48_000, 0.3);
         noise.iter_mut().zip(&raw).for_each(|(a, b)| *a -= b);
         let before = level(&noise[4 * 48_000..]);
@@ -397,10 +401,21 @@ mod tests {
         let part = |all: &[f32], second: usize| level(&all[second * 96_000..(second + 2) * 96_000]);
         let far = |all: &[f32]| part(all, 0) - part(all, 2);
         assert!(far(&raw) > 20.0, "{}", far(&raw));
-        assert!(far(&even) < 0.6 * far(&raw), "{} and {}", far(&raw), far(&even));
-        assert!(part(&even, 2) > part(&raw, 2) + 3.0, "soft parts are louder");
+        assert!(
+            far(&even) < 0.6 * far(&raw),
+            "{} and {}",
+            far(&raw),
+            far(&even)
+        );
+        assert!(
+            part(&even, 2) > part(&raw, 2) + 3.0,
+            "soft parts are louder"
+        );
         assert!(part(&even, 0) < part(&raw, 0), "loud ones are softer");
-        assert!(even.iter().all(|sample| sample.abs() <= Limiter::PEAK + 1e-5));
+        assert!(
+            even.iter()
+                .all(|sample| sample.abs() <= Limiter::PEAK + 1e-5)
+        );
     }
 
     /// Wherever a player goes, it sounds as in the file, which was made in one go.
@@ -413,14 +428,16 @@ mod tests {
         };
         for edit in [NOISE, EVEN, all] {
             let file = whole(edit, 12, 0.2);
+            let all = level(&file);
             for start in [96_000, 200_001, 333_333, 480_000] {
                 let player = heard_from(edit, start, 48_000, 0.2);
                 let file = &file[2 * start as usize..][..player.len()];
                 let apart: Vec<f32> = player.iter().zip(file).map(|(a, b)| a - b).collect();
-                let (sound, apart) = (level(file), level(&apart));
-                println!("{edit:?} from {start}: {sound:.1} dB, apart by {:.1} dB", apart - sound);
-                // Where next to nothing is left, nobody hears what is as soft as this.
-                assert!(apart < (sound - 30.0).max(-75.0), "{edit:?} from {start}: {sound}, {apart}");
+                let apart = level(&apart);
+                println!("{edit:?} from {start}: {all:.1} dB, {apart:.1} dB apart");
+                // The network never quite forgets, but nobody hears that below a voice.
+                let least = if edit.reduce_noise { 30.0 } else { 60.0 };
+                assert!(apart < all - least, "{edit:?} from {start}: {all}, {apart}");
             }
         }
     }

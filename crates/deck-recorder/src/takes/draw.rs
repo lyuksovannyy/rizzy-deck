@@ -13,13 +13,14 @@
 use super::edit::{Edit, EditedVideo, KeptPart, Look, TextLayer};
 use super::look::Looks;
 use crate::builtin::{draw_text, solid, text_margin};
-use crate::compositor::{BufferPool, Compositor, Purpose, bgra_to_nv12, parallel_bands};
+use crate::compositor::{BufferPool, Compositor, Purpose, bgra_to_nv12};
 use crate::scene::{
     CanvasSize, FitMode, ItemId, ItemSize, Position, Scene, SceneId, SceneItem, SourceSpec,
 };
 use bytes::Bytes;
 use deck_core::color::Rgb;
 use deck_core::media::{PixelFormat, SourceId, VideoFrame};
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt;
 use std::ops::Range;
@@ -156,13 +157,7 @@ impl VideoDrawer {
             return None;
         }
         let looked = self.looks.apply(&drawn.look, picture);
-        let result = if drawn.fade < 1.0 {
-            let mut scene = drawn.scene.clone();
-            scene.items.push(black(&scene, 1.0 - drawn.fade));
-            self.render(&scene, drawn.size, &looked, ask.at)
-        } else {
-            self.render(&drawn.scene, drawn.size, &looked, ask.at)
-        };
+        let result = self.render(&drawn, &looked, ask.at);
         self.last = Some((picture.clone(), drawn));
         Some(result)
     }
@@ -180,30 +175,25 @@ impl VideoDrawer {
         }
         let looked = self.looks.apply(&drawn.look, picture);
         let size = drawn.size;
-        let made = match cropped(&looked, ask.video, ask.edit, size, &self.pool) {
+        let below = cropped(&looked, ask.video, ask.edit, size, &self.pool);
+        let areas = drawn.areas();
+        let made = match below.filter(|_| drawn.fade >= 1.0) {
+            Some(below) if areas.is_empty() => below,
             Some(below) => {
-                let areas = drawn.areas();
-                let is_drawn = !areas.is_empty();
-                if is_drawn || drawn.fade < 1.0 {
-                    let mut out = self.pool.take();
-                    out.clear();
-                    out.extend_from_slice(&below);
-                    if is_drawn {
-                        // Twice through the colors of the screen would blur those of the whole picture a little.
-                        let result = self.render(&drawn.scene, size, &looked, ask.at);
-                        patch(&mut out, &result, size, areas, &self.pool);
-                    }
-                    fade_out(&mut out, size, drawn.fade);
-                    self.pool.share(out)
-                } else {
-                    below
-                }
+                let mut out = self.pool.take();
+                out.clear();
+                out.extend_from_slice(&below);
+                // Twice through the colors of the screen would blur those of the whole picture a little.
+                let result = self.render(&drawn, &looked, ask.at);
+                patch(&mut out, &result, size, areas, &self.pool);
+                self.pool.share(out)
             }
+            // While it fades nobody sees that. On the planes, colors that no screen has would fade in another way than
+            // in the player.
             None => {
-                let result = self.render(&drawn.scene, size, &looked, ask.at);
+                let result = self.render(&drawn, &looked, ask.at);
                 let mut out = self.pool.take();
                 bgra_to_nv12(Purpose::Watching, &result, &mut out);
-                fade_out(&mut out, size, drawn.fade);
                 self.pool.share(out)
             }
         };
@@ -222,20 +212,18 @@ impl VideoDrawer {
         }
     }
 
-    fn render(
-        &mut self,
-        scene: &Scene,
-        size: CanvasSize,
-        looked: &VideoFrame,
-        at: Duration,
-    ) -> VideoFrame {
+    fn render(&mut self, drawn: &Drawn, looked: &VideoFrame, at: Duration) -> VideoFrame {
+        let mut scene = Cow::Borrowed(&drawn.scene);
+        if drawn.fade < 1.0 {
+            let black = black(&scene, 1.0 - drawn.fade);
+            scene.to_mut().items.push(black);
+        }
         let (video, texts) = (video_source(), &mut self.texts);
-        self.compositor.render(scene, size, at, |source| {
-            match *source == video {
+        self.compositor
+            .render(&scene, drawn.size, at, |source| match *source == video {
                 true => Some(looked.clone()),
                 false => texts.get(source),
-            }
-        })
+            })
     }
 
     /// The video as it is at this time. Its canvas is [`EditedVideo::canvas`]. The ids of the items are the same
@@ -329,25 +317,6 @@ fn black(scene: &Scene, amount: f32) -> SceneItem {
         opacity: amount,
         ..SceneItem::new(source, 0.0, 0.0, width as f32, height as f32)
     }
-}
-
-/// What [`black`] does, on the planes of a picture in NV12.
-fn fade_out(data: &mut [u8], size: CanvasSize, fade: f32) {
-    if fade >= 1.0 {
-        return;
-    }
-    let table = |dark: f32| -> [u8; 256] {
-        std::array::from_fn(|value| (dark + (value as f32 - dark) * fade).round() as u8)
-    };
-    let (luma, chroma) = (table(16.0), table(128.0));
-    let (stride, height) = (size.width as usize, size.height as usize);
-    let split = stride * height;
-    parallel_bands(Purpose::Watching, data, stride, |first, band| {
-        let of_luma = split.saturating_sub(first * stride).min(band.len());
-        let (above, below) = band.split_at_mut(of_luma);
-        above.iter_mut().for_each(|v| *v = luma[usize::from(*v)]);
-        below.iter_mut().for_each(|v| *v = chroma[usize::from(*v)]);
-    });
 }
 
 /// What is left of a picture in NV12 after cropping, with every pixel as it was; `None` if it has to be scaled.

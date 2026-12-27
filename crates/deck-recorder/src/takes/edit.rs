@@ -156,6 +156,11 @@ impl Edit {
         }
     }
 
+    /// Whether a video or a sound is a part of what is saved. A sound `inside` the file of a video goes with that.
+    pub fn is_kept(&self, id: &str, inside: Option<&str>) -> bool {
+        !self.track(id).is_left_out && inside.is_none_or(|video| !self.track(video).is_left_out)
+    }
+
     /// Whether nothing is changed.
     pub fn is_empty(&self) -> bool {
         *self == Self::default()
@@ -572,6 +577,18 @@ mod tests {
         assert_eq!(serde_json::from_str::<Edit>(&text).unwrap(), edit);
         edit.change_track("Game", |track| track.sound.reduce_noise = false);
         assert!(edit.is_empty());
+    }
+
+    #[test]
+    fn a_sound_goes_with_its_video() {
+        let mut edit = Edit::default();
+        assert!(edit.is_kept("Game/0", Some("Game")));
+        edit.change_track("Game", |track| track.is_left_out = true);
+        assert!(!edit.is_kept("Game", None) && !edit.is_kept("Game/0", Some("Game")));
+        assert!(edit.is_kept("Music", None));
+        edit.change_track("Game", |track| track.is_left_out = false);
+        edit.change_track("Game/0", |track| track.is_left_out = true);
+        assert!(edit.is_kept("Game", None) && !edit.is_kept("Game/0", Some("Game")));
     }
 
     #[test]

@@ -1042,14 +1042,15 @@ impl Worker {
         let start = frame_at(self.position);
         let run_in = self.run_in(&wanted);
         let ahead = self.mixer.latency(&self.take, &self.edit, &wanted);
-        for feed in [&mut self.sound, &mut self.next_sound].into_iter().flatten() {
+        for feed in [&mut self.sound, &mut self.next_sound]
+            .into_iter()
+            .flatten()
+        {
             feed.ahead = ahead;
         }
         if let Some(sound) = &mut self.sound
             && !is_running
-            && (sound.sounds != wanted
-                || !sound.go_to(start)
-                || !sound.reaches_back(start, run_in))
+            && (sound.sounds != wanted || !sound.go_to(start) || !sound.reaches_back(start, run_in))
         {
             self.drop_sound();
         }
@@ -1347,7 +1348,10 @@ impl Mixer {
                 .entry(*index)
                 .or_insert_with(|| Voice::new(edited));
             let track = view.tracks.get(&sound.id).copied().unwrap_or_default();
-            let is_on = track.is_shown.unwrap_or(sound.is_on) && !track.is_muted;
+            // What is left out will not be heard later either.
+            let is_on = track.is_shown.unwrap_or(sound.is_on)
+                && !track.is_muted
+                && edit.is_kept(&sound.id, sound.in_tile.as_deref());
             let volume = if is_on { gain(track.volume_db) } else { 0.0 };
             voice.volume.set(volume);
             voice.read(edited, feed, place, &mut self.one, &mut self.spare);
