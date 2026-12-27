@@ -1,4 +1,4 @@
-//! Tests with a program that answers like Tesseract, and with the real one where it is installed.
+//! Tests with a program that answers like Tesseract, and with the real one, which run only when asked for.
 
 use super::*;
 use ab_glyph::{Font as _, FontRef, Glyph, PxScale, ScaleFont as _, point};
@@ -95,17 +95,11 @@ fn check_reading(tag: &str, lines: &[&str]) {
     }
 }
 
-/// Skipped where Tesseract or the language is not installed.
 #[test]
+#[ignore = "needs Tesseract with English or Afrikaans"]
 fn text_is_read_with_the_tesseract_that_is_installed() {
-    let ready = match Tesseract::new().status() {
-        Ok(status) => {
-            assert!(status.version.is_some());
-            status.ready
-        }
-        Err(OcrError::EngineMissing { .. }) => return eprintln!("skipped: no Tesseract"),
-        Err(error) => panic!("{error}"),
-    };
+    let status = Tesseract::new().status().unwrap();
+    assert!(status.version.is_some());
     let texts = [
         (
             "en",
@@ -121,11 +115,9 @@ fn text_is_read_with_the_tesseract_that_is_installed() {
     ];
     let mut readable = texts
         .iter()
-        .filter(|(tag, _)| ready.contains(&Tag::new(tag)));
-    match readable.next() {
-        Some((tag, lines)) => check_reading(tag, lines),
-        None => eprintln!("skipped: neither English nor Afrikaans is installed"),
-    }
+        .filter(|(tag, _)| status.ready.contains(&Tag::new(tag)));
+    let (tag, lines) = (readable.next()).expect("neither English nor Afrikaans is installed");
+    check_reading(tag, lines);
 }
 
 #[test]
