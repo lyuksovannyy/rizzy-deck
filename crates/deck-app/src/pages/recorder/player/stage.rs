@@ -636,7 +636,7 @@ impl RecordingPlayer {
         focus.clone().tab_index(0).tab_stop(is_stop)
     }
 
-    /// Opens the menu of the video that is selected, or that is the only one on the stage, while the player
+    /// Opens the menu of the text or the video that is selected, or of the only video on the stage, while the player
     /// itself has the keyboard. The menu of a video or a row with the keyboard goes first.
     pub(super) fn open_menu(
         &mut self,
@@ -644,6 +644,9 @@ impl RecordingPlayer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.are_keys_for_text(window, cx) && self.open_text_menu(window, cx) {
+            return;
+        }
         let (videos, places) = self.places(self.size);
         let only = match &places[..] {
             [place] => Some(videos[place.input]),

@@ -348,6 +348,8 @@ pub struct Timeline {
     sounds: Vec<Sound>,
     bars: Vec<Bar>,
     bar_menu: Option<BarMenu>,
+    /// Where the menu of the selected bar opens for a key. It never has the keyboard.
+    bar_mark: FocusHandle,
     span: Span,
     held: Option<Held>,
     /// Where the time was drawn last.
@@ -375,6 +377,7 @@ impl Timeline {
             sounds: Vec::new(),
             bars: Vec::new(),
             bar_menu: None,
+            bar_mark: cx.focus_handle(),
             span: Span::whole(Duration::ZERO),
             held: None,
             area: Rc::default(),
@@ -461,6 +464,11 @@ impl Timeline {
     /// What a right click on a bar offers.
     pub fn set_bar_menu(&mut self, menu: BarMenu) {
         self.bar_menu = Some(menu);
+    }
+
+    /// What opens the menu of the selected bar with `ShowContextMenu`, if that is in view.
+    pub fn bar_mark(&self) -> &FocusHandle {
+        &self.bar_mark
     }
 
     /// Whether one of its edges has the keyboard.
@@ -911,7 +919,7 @@ impl Timeline {
                     .children((from >= 0.0).then(|| end("bar-start", End::First).left_0()))
                     .children((to <= 1.0).then(|| end("bar-end", End::Last).right_0()))
                     .entry_menu(
-                        None,
+                        bar.is_selected.then_some(&self.bar_mark),
                         move |_, cx| {
                             // Fails when it is gone.
                             let _ = picked.update(cx, |_, cx| {

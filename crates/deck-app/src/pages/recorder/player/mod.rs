@@ -326,6 +326,8 @@ pub struct RecordingPlayer {
     volumes: HashMap<String, Entity<SliderState>>,
     tracks_scroll: ScrollHandle,
     standing: Standing,
+    /// That of the page, where the player stands in a row of it.
+    page_scroll: Option<ScrollHandle>,
     is_shown: bool,
     /// The recorder runs, and may hear what is played here.
     is_recording: bool,
@@ -429,6 +431,7 @@ impl RecordingPlayer {
             volumes: HashMap::new(),
             tracks_scroll: ScrollHandle::new(),
             standing: Standing::Beside,
+            page_scroll: None,
             is_shown: true,
             is_recording: false,
             focus: cx.focus_handle(),
@@ -796,7 +799,14 @@ impl RecordingPlayer {
         }
     }
 
-    pub fn set_standing(&mut self, standing: Standing, cx: &mut Context<Self>) {
+    /// `page` is what scrolls the player as a whole, if something does.
+    pub fn set_standing(
+        &mut self,
+        standing: Standing,
+        page: Option<&ScrollHandle>,
+        cx: &mut Context<Self>,
+    ) {
+        self.page_scroll = page.cloned();
         if self.standing != standing {
             self.standing = standing;
             cx.notify();
@@ -1064,7 +1074,7 @@ impl RecordingPlayer {
         }
         let now = match (&self.arranging, &self.editing) {
             (Some(_), _) => When::Arranging,
-            (None, Some(_)) if self.selected_text().is_some() => When::OnText,
+            (None, Some(_)) if self.are_keys_for_text(window, cx) => When::OnText,
             (None, Some(_)) => When::Editing,
             (None, None) => When::Watching,
         };
@@ -1083,6 +1093,16 @@ impl RecordingPlayer {
         if self.press(press, event.is_held, window, cx) {
             cx.stop_propagation();
         }
+    }
+
+    /// Whether a text is selected and keys are about it. While something else has the keyboard on the page with the
+    /// effects, nobody means a text there.
+    fn are_keys_for_text(&self, window: &Window, cx: &App) -> bool {
+        let on_edge = (self.editing.as_ref())
+            .is_some_and(|editing| editing.timeline.read(cx).has_keyboard(window));
+        let is_elsewhere = self.tab() == Some(effects::Tab::Effects)
+            && !(self.focus.is_focused(window) || on_edge);
+        self.selected_text().is_some() && !is_elsewhere
     }
 
     /// Does what a key stands for. False if there was nothing to do, and somebody else may want the key.
@@ -1417,6 +1437,9 @@ impl Render for RecordingPlayer {
             .on_action(cx.listener(Self::open_menu))
             .on_action(cx.listener(|this, _: &UndoEdit, _, cx| this.undo(false, cx)))
             .on_action(cx.listener(|this, _: &DuplicateText, window, cx| {
+                if !this.are_keys_for_text(window, cx) {
+                    return;
+                }
                 this.press(Press::Text(TextAct::Duplicate), false, window, cx);
             }))
             .w_full()

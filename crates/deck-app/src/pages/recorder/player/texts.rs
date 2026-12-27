@@ -20,6 +20,7 @@ use deck_recorder::takes::{
     EditedVideo, MIN_LENGTH, PictureInfo, SNAP_REACH, Seek, StageRect, TextBox, TextLayer,
 };
 use gpui_kit::base::TestSupportExt as _;
+use gpui_kit::component::menu::ShowContextMenu;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::ops::Range;
@@ -126,6 +127,12 @@ pub(super) struct Texts {
     /// The fonts of the system, once they are known.
     pub fonts: Option<Rc<[String]>>,
     pub list: FocusHandle,
+    /// The selected one in the list was moved to with a key, and may be out of view.
+    pub has_moved: bool,
+    /// Where the menu of the selected text opens on the stage. It never has the keyboard.
+    pub mark: FocusHandle,
+    /// Its menu is being opened with a key.
+    pub opens_menu: bool,
     _fonts: Task<()>,
 }
 
@@ -151,6 +158,9 @@ impl Texts {
             fields: None,
             fonts: None,
             list: cx.focus_handle().tab_index(0).tab_stop(true),
+            has_moved: false,
+            mark: cx.focus_handle(),
+            opens_menu: false,
             _fonts,
         }
     }
@@ -158,6 +168,13 @@ impl Texts {
     pub fn let_go(&mut self) {
         self.gesture = None;
         self.held_bar = None;
+    }
+
+    /// The fields may show what is no longer so.
+    pub fn outdate(&mut self) {
+        if let Some(fields) = &mut self.fields {
+            fields.outdate();
+        }
     }
 }
 
@@ -275,6 +292,14 @@ impl RecordingPlayer {
             None => count - 1,
         };
         self.go_to_text(to, cx);
+        self.reveal_text();
+    }
+
+    /// Lets the list scroll to the selected text.
+    fn reveal_text(&mut self) {
+        if let Some(texts) = self.texts_mut() {
+            texts.has_moved = true;
+        }
     }
 
     /// Changes a text, in a step that can be undone. Steps of the same `kind` that follow each other at once are one,
@@ -368,6 +393,7 @@ impl RecordingPlayer {
                     let mut edit = self.edit.clone();
                     edit.texts.swap(at, to);
                     self.change_edit(edit, "", cx);
+                    self.reveal_text();
                 }
             }
             TextAct::Duplicate => {
@@ -376,6 +402,7 @@ impl RecordingPlayer {
                 let by = if copy.y > 0.5 { -0.05 } else { 0.05 };
                 (copy.x, copy.y) = ((copy.x + 0.03).min(1.0), copy.y + by);
                 self.insert_text(copy, Some(at), cx);
+                self.reveal_text();
             }
             TextAct::Delete => {
                 let mut edit = self.edit.clone();
@@ -609,9 +636,10 @@ impl RecordingPlayer {
             start: text,
         };
         if !self.is_locked()
-            && let Some(texts) = self.texts_mut()
+            && let Some(editing) = &mut self.editing
         {
-            texts.gesture = Some(gesture);
+            editing.begin_drag();
+            editing.texts.gesture = Some(gesture);
         }
     }
 
@@ -670,10 +698,8 @@ impl RecordingPlayer {
         let Some(editing) = &mut self.editing else {
             return false;
         };
-        if let Some(gesture) = editing.texts.gesture.take() {
-            if gesture.has_moved
-                && let Some(before) = editing.history.give_up()
-            {
+        if editing.texts.gesture.take().is_some() {
+            if let Some(before) = editing.give_up_drag() {
                 self.edit = before;
                 self.edited(cx);
             }
@@ -684,6 +710,49 @@ impl RecordingPlayer {
             return false;
         }
         self.select_text(None, cx);
+        true
+    }
+
+    /// Whether the selected text has a box on the stage now.
+    fn is_text_on_stage(&self) -> bool {
+        let Some(text) = self.selected_text() else {
+            return false;
+        };
+        let tile = (self.tile_of(text)).filter(|tile| self.videos().contains(tile));
+        let tile = tile.filter(|tile| self.solo.is_none_or(|solo| solo == *tile));
+        let boxes = tile.and_then(|tile| self.boxes.get(&tile));
+        boxes.is_some_and(|boxes| boxes.iter().any(|own| own.id == text.id))
+    }
+
+    /// Opens the menu of the selected text where it is: on the stage, or at its bar if another time is shown. False if
+    /// none is selected.
+    pub(super) fn open_text_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.arranging.is_some() || self.selected_text().is_none() {
+            return false;
+        }
+        let is_on_stage = self.is_text_on_stage();
+        let Some(editing) = &mut self.editing else {
+            return false;
+        };
+        if std::mem::replace(&mut editing.texts.opens_menu, true) {
+            // It came back from there: nothing is drawn yet that could open it.
+            return false;
+        }
+        let mark = match is_on_stage {
+            true => editing.texts.mark.clone(),
+            false => editing.timeline.read(cx).bar_mark().clone(),
+        };
+        let player = cx.weak_entity();
+        // The menu asks the player what it offers.
+        window.defer(cx, move |window, cx| {
+            mark.dispatch_action(&ShowContextMenu, window, cx);
+            // Fails when the player is gone.
+            let _ = player.update(cx, |player, _| {
+                if let Some(texts) = player.texts_mut() {
+                    texts.opens_menu = false;
+                }
+            });
+        });
         true
     }
 
@@ -744,6 +813,7 @@ impl RecordingPlayer {
             false => (hidden, hidden),
         };
         let player = cx.weak_entity();
+        let mark = self.texts().filter(|_| is_selected);
         div()
             .id(("text-box", at))
             .role(Role::Button)
@@ -783,7 +853,7 @@ impl RecordingPlayer {
             )
             .entry_menu_of(
                 player.clone(),
-                None,
+                mark.map(|texts| &texts.mark),
                 |this, window, cx| {
                     // After the menu the keys are about the text.
                     this.focus.focus(window, cx);

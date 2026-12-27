@@ -396,10 +396,10 @@ impl RecordingPlayer {
                 .default_value(wanted)
         });
         let id = sound.id.clone();
-        cx.subscribe(&slider, move |this, _, event, cx| {
+        cx.subscribe_in(&slider, window, move |this, _, event, window, cx| {
             if this.is_editing() {
                 // There it is what is saved, and can be undone.
-                this.on_slider(Control::Volume, &id, event, cx);
+                this.on_slider(Control::Volume, &id, event, window, cx);
                 return;
             }
             let (SliderEvent::Change(value) | SliderEvent::Release(value)) = event;

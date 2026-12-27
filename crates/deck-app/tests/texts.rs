@@ -9,7 +9,7 @@ mod support;
 use deck_core::serde_json;
 use deck_recorder::TextAlign;
 use deck_recorder::takes::{EDITS_FILE, Edit, EditsFile, TextLayer};
-use gpui_kit::test::{TestEventExt as _, TestWindowExt as _};
+use gpui_kit::test::{TestEventExt as _, TestQueryExt as _, TestWindowExt as _};
 use gpui_kit::{
     Bounds, ElementId, Modifiers, MouseButton, Pixels, Point, TestAppContext, point, px, size,
 };
@@ -539,4 +539,205 @@ fn only_the_video_of_a_text_is_drawn_on(cx: &mut TestAppContext) {
         test.edits("one").versions[0].edit.as_ref().unwrap().texts,
         test.texts(cx)
     );
+}
+
+/// A new text stands in the middle, where it snaps: the first bit of a slow drag changes nothing.
+#[gpui_kit::test]
+fn a_drag_that_begins_slowly_is_one_step_too(cx: &mut TestAppContext) {
+    let test = open(cx);
+    test.add(cx, "Hello");
+    let start = test.texts(cx);
+    let slowly = |cx: &mut TestAppContext, is_let_go: bool| {
+        let from = test.boxed(cx, 0).center();
+        let left = Some(MouseButton::Left);
+        test.act(cx, |window, cx| {
+            window.pointer_move(from, None, cx);
+            window.pointer_down(from, MouseButton::Left, cx);
+        });
+        test.act(cx, |window, cx| {
+            window.pointer_move(from + point(px(4.0), px(0.0)), left, cx);
+        });
+        assert_eq!(test.texts(cx), start, "it has snapped");
+        test.act(cx, |window, cx| {
+            window.pointer_move(from + point(px(40.0), px(0.0)), left, cx);
+            window.pointer_move(from + point(px(60.0), px(0.0)), left, cx);
+        });
+        assert_ne!(test.texts(cx), start);
+        if is_let_go {
+            test.act(cx, |window, cx| {
+                window.pointer_up(from, MouseButton::Left, cx);
+            });
+        }
+    };
+    slowly(cx, true);
+    test.press(cx, &["ctrl-z"]);
+    assert_eq!(test.texts(cx), start);
+    slowly(cx, false);
+    test.press(cx, &["escape"]);
+    assert_eq!(test.texts(cx), start);
+    // One that never left its place gives up nothing.
+    let from = test.boxed(cx, 0).center();
+    test.pull(cx, from, (4.0, 0.0), Modifiers::default(), false);
+    test.press(cx, &["escape"]);
+    assert_eq!(test.texts(cx), start);
+}
+
+#[gpui_kit::test]
+fn undoing_lets_go_of_what_is_held(cx: &mut TestAppContext) {
+    let test = open(cx);
+    test.add(cx, "Hello");
+    let start = test.texts(cx);
+    let left = Some(MouseButton::Left);
+    let from = test.boxed(cx, 0).center();
+    test.pull(cx, from, (50.0, -50.0), Modifiers::alt(), false);
+    test.press(cx, &["ctrl-z"]);
+    assert_eq!(test.texts(cx), start);
+    test.act(cx, |window, cx| {
+        window.pointer_move(from + point(px(70.0), px(-70.0)), left, cx);
+    });
+    assert_eq!(test.texts(cx), start);
+    test.press(cx, &["escape"]);
+    assert_eq!(test.texts(cx), start, "no step from before is taken back");
+    test.act(cx, |window, cx| {
+        window.pointer_up(from, MouseButton::Left, cx);
+    });
+
+    // A bar goes on in a step of its own, and so does an end of the recording.
+    let bar = test.place_of(cx, ("timeline-bar", 0_usize)).unwrap();
+    test.pull(cx, bar.center(), (100.0, 0.0), Modifiers::alt(), false);
+    test.press(cx, &["ctrl-z"]);
+    assert_eq!(test.texts(cx), start);
+    test.act(cx, |window, cx| {
+        window.pointer_move(bar.center() + point(px(160.0), px(0.0)), left, cx);
+        window.pointer_up(bar.center(), MouseButton::Left, cx);
+    });
+    assert_ne!(test.texts(cx), start);
+    test.press(cx, &["ctrl-z"]);
+    assert_eq!(test.texts(cx), start);
+    let line = test.bounds(cx, "timeline");
+    let edge = point(line.right() - px(8.0), line.top() + px(40.0));
+    test.pull(cx, edge, (-100.0, 0.0), Modifiers::alt(), false);
+    let end = |cx: &TestAppContext| test.ask(cx, |player| player.edit().end_ms);
+    assert!(end(cx).is_some());
+    test.press(cx, &["ctrl-z"]);
+    assert!(end(cx).is_none());
+    test.act(cx, |window, cx| {
+        window.pointer_move(edge - point(px(200.0), px(0.0)), left, cx);
+        window.pointer_up(edge, MouseButton::Left, cx);
+    });
+    assert!(end(cx).is_some());
+    test.press(cx, &["ctrl-z"]);
+    assert!(end(cx).is_none());
+    assert_eq!(test.texts(cx), start);
+}
+
+#[gpui_kit::test]
+fn fields_that_are_typed_into_follow_undo(cx: &mut TestAppContext) {
+    let test = open(cx);
+    cx.simulate_window_resize(test.window, size(px(1720.0), px(1200.0)));
+    test.give_keys(cx);
+    test.press(cx, &["t"]);
+    test.type_in(cx, "Hello");
+    // The button leaves the keyboard where it is.
+    test.click(cx, "undo");
+    assert_eq!(test.words(cx), ["Text"]);
+    test.type_in(cx, "s");
+    let [words] = &test.words(cx)[..] else {
+        panic!("one text");
+    };
+    assert!(
+        words.contains("Text") && !words.contains("Hello"),
+        "{words}"
+    );
+    test.click(cx, "undo");
+    assert_eq!(test.words(cx), ["Text"]);
+    test.click(cx, "redo");
+    assert_eq!(test.words(cx), [words.as_str()]);
+
+    let letters = test.texts(cx)[0].height;
+    test.set_number(cx, "Size of the letters in pixels", "20");
+    test.click(cx, "undo");
+    assert_eq!(test.texts(cx)[0].height, letters);
+    // It holds the old size again, to which this is added.
+    test.press(cx, &["end"]);
+    test.type_in(cx, "0");
+    let height = test.texts(cx)[0].height;
+    assert!((height / letters - 10.0).abs() < 0.2, "{letters} {height}");
+}
+
+#[gpui_kit::test]
+fn the_menu_of_a_selected_text_opens_with_a_key(cx: &mut TestAppContext) {
+    let menus = |test: &Test| Menus(test.window);
+    let test = open(cx);
+    test.add(cx, "one");
+    test.boxed(cx, 0);
+    menus(&test).check_keys(cx, TOP_OF_ONE);
+    // The player keeps the keyboard, and the keys are still about the text.
+    test.press(cx, &["right"]);
+    assert!(test.texts(cx)[0].x > 0.5);
+    // With one video on the stage it does not get the menu instead.
+    test.press(cx, &["1"]);
+    test.boxed(cx, 0);
+    menus(&test).check_keys(cx, TOP_OF_ONE);
+    // At another time the text is not on the stage, and its bar has the menu.
+    test.press(cx, &["end"]);
+    settle(cx, "a picture without it", |cx| {
+        test.act(cx, |_, _| {});
+        test.place_of(cx, ("text-box", 0_usize)).is_none()
+    });
+    assert!(test.chosen(cx).is_some());
+    menus(&test).check_keys(cx, TOP_OF_ONE);
+}
+
+/// The field with the words, if all of it is in view.
+fn sees_words(test: &Test, cx: &mut TestAppContext) -> bool {
+    let mut is_seen = false;
+    // What scrolls gets there with the next picture of the window.
+    for _ in 0..3 {
+        test.act(cx, |window, _| {
+            let all = window.elements().into_iter();
+            let mut found = all.rev();
+            let words = found.find(|element| element.label() == Some("Text to show"));
+            is_seen = words.is_some_and(|words| words.visible());
+        });
+    }
+    is_seen
+}
+
+#[gpui_kit::test]
+fn what_has_the_keyboard_is_in_view(cx: &mut TestAppContext) {
+    let test = open(cx);
+    for (width, height) in [(1080.0, 720.0), (820.0, 520.0)] {
+        cx.simulate_window_resize(test.window, size(px(width), px(height)));
+        for _ in 0..4 {
+            test.give_keys(cx);
+            test.press(cx, &["t"]);
+            assert!(sees_words(&test, cx), "typing at {width}x{height}");
+            test.type_in(cx, "Hello");
+        }
+        test.press(cx, &["escape"]);
+        let is_seen = |cx: &mut TestAppContext, row: usize| {
+            let mut is_seen = false;
+            for _ in 0..3 {
+                test.act(cx, |window, _| {
+                    let row = window.try_find(("text", row));
+                    is_seen = row.is_some_and(|row| row.visible());
+                });
+            }
+            is_seen
+        };
+        // From the top one down to the first that was added, and up again.
+        let last = test.texts(cx).len() - 1;
+        test.click_on(cx, ("text", last));
+        for _ in 0..last {
+            test.press(cx, &["down"]);
+        }
+        assert!(is_seen(cx, 0), "the last row at {width}x{height}");
+        for _ in 0..last {
+            test.press(cx, &["up"]);
+        }
+        assert!(is_seen(cx, last), "the first row at {width}x{height}");
+        test.press(cx, &["enter"]);
+        assert!(sees_words(&test, cx), "typing again at {width}x{height}");
+    }
 }

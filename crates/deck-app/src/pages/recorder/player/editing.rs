@@ -38,6 +38,9 @@ pub(super) struct Editing {
     pub tab: Tab,
     /// The edge that is being moved. Meanwhile all of the recording can be seen.
     moved: Option<Edge>,
+    /// Whether what is held or dragged now has a step in the history. Not every drag does: one that snaps to where it
+    /// began has changed nothing yet.
+    has_step: bool,
     /// Ends reading the sounds.
     halt: Halt,
     _sounds: Option<Task<()>>,
@@ -54,8 +57,20 @@ impl Editing {
     /// The pointer or the keyboard is gone, and with it what they held.
     pub fn let_go(&mut self) {
         self.moved = None;
+        self.has_step = false;
         self.texts.let_go();
         self.effects.let_go();
+    }
+
+    /// A drag begins, which has no step yet.
+    pub fn begin_drag(&mut self) {
+        self.has_step = false;
+    }
+
+    /// The state before the drag that goes on, which is given up; `None` if it has changed nothing.
+    pub fn give_up_drag(&mut self) -> Option<Edit> {
+        let has_step = std::mem::take(&mut self.has_step);
+        has_step.then(|| self.history.give_up()).flatten()
     }
 }
 
@@ -188,6 +203,7 @@ impl RecordingPlayer {
             effects: Effects::new(cx),
             tab: Tab::default(),
             moved: None,
+            has_step: false,
             halt: Halt::default(),
             _sounds: None,
             _events,
@@ -436,12 +452,7 @@ impl RecordingPlayer {
                 .editing
                 .as_mut()
                 .is_some_and(|editing| editing.moved.replace(edge) == Some(edge));
-        if goes_on {
-            self.edit = edit;
-            self.edited(cx);
-        } else {
-            self.change_edit(edit, edge.title(), cx);
-        }
+        self.change_on(edit, (edge.title(), goes_on), cx);
         if is_held {
             self.is_seeking = true;
             // The end is where the first picture is that is cut off, and the one before is the last to be seen.
@@ -501,32 +512,40 @@ impl RecordingPlayer {
         self.change_edit(edit, "", cx);
     }
 
-    /// Changes the edit in a step that can be undone. `kind` is that of [`History::record`].
-    pub(super) fn change_edit(&mut self, edit: Edit, kind: &str, cx: &mut Context<Self>) {
+    /// Changes the edit in a step that can be undone. `kind` is that of [`History::record`]. False if there was nothing
+    /// to change, and so is no step.
+    pub(super) fn change_edit(&mut self, edit: Edit, kind: &str, cx: &mut Context<Self>) -> bool {
         if self.is_locked() {
-            return;
+            return false;
         }
         let Some(editing) = &mut self.editing else {
-            return;
+            return false;
         };
+        // If something is dragged meanwhile, that goes on with a step after this one.
+        editing.has_step = false;
         if edit == self.edit {
-            return;
+            return false;
         }
         let before = std::mem::replace(&mut self.edit, edit);
         editing.history.record(before, kind, Instant::now());
         self.edited(cx);
+        true
     }
 
-    /// The same, unless it goes on with a drag, which is no step of its own.
+    /// The same, unless it goes on with a drag that has a step. All of a drag is one.
     pub(super) fn change_on(
         &mut self,
         edit: Edit,
         (kind, goes_on): (&str, bool),
         cx: &mut Context<Self>,
     ) {
-        if !goes_on {
-            self.change_edit(edit, kind, cx);
-        } else if edit != self.edit && self.is_editing() && !self.is_locked() {
+        let has_step = (self.editing.as_ref()).is_some_and(|editing| editing.has_step);
+        if !(goes_on && has_step) {
+            let has_step = self.change_edit(edit, kind, cx);
+            if let Some(editing) = &mut self.editing {
+                editing.has_step = has_step;
+            }
+        } else if edit != self.edit && !self.is_locked() {
             self.edit = edit;
             self.edited(cx);
         }
@@ -539,8 +558,12 @@ impl RecordingPlayer {
         let Some(editing) = &mut self.editing else {
             return;
         };
-        // What a slider still holds begins a new step.
-        editing.effects.let_go();
+        // What is still held has no step any more: an edge, a bar or a slider begins a new one, and a text on the stage
+        // is dropped.
+        editing.let_go();
+        // The fields show what is there now, also the one that is being typed into.
+        editing.texts.outdate();
+        editing.effects.outdate();
         let other = match is_redo {
             true => editing.history.redo(&self.edit),
             false => editing.history.undo(&self.edit),

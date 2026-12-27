@@ -2,7 +2,9 @@
 
 use super::super::fields::{NumberField, row, show_color, swatch};
 use super::super::text::clock;
-use super::super::widgets::{Lead, PANEL_INSET, Row, Titled as _, hint as advice, toggle_button};
+use super::super::widgets::{
+    FocusRows, Lead, PANEL_INSET, Row, Titled as _, hint as advice, reveal, toggle_button,
+};
 use super::RecordingPlayer;
 use super::actions::Entry;
 use super::effects::Tab;
@@ -72,6 +74,8 @@ pub(super) struct Fields {
     color: Entity<ColorPickerState>,
     behind: Entity<ColorPickerState>,
     scroll: ScrollHandle,
+    /// Keeps what has the keyboard in view.
+    rows: FocusRows,
     /// Around all of them.
     focus: FocusHandle,
 }
@@ -172,8 +176,14 @@ impl Fields {
             color,
             behind,
             scroll: ScrollHandle::new(),
+            rows: FocusRows::default(),
             focus: cx.focus_handle(),
         }
+    }
+
+    /// They show something else now, whatever is typed into.
+    pub fn outdate(&mut self) {
+        self.shown = None;
     }
 
     /// Makes the widgets show a text.
@@ -380,7 +390,7 @@ impl RecordingPlayer {
             });
         }
         let shown = match &selected {
-            Some(text) => Some(self.render_fields(text, &fields, window, cx)),
+            Some(text) => Some(self.render_fields(text, &mut fields, wants_typing, window, cx)),
             None if self.edit.texts.is_empty() => None,
             // The list keeps its width when one is selected: a row must not move below the pointer.
             None => Some(advice("Select a text to change it.", cx)),
@@ -389,10 +399,18 @@ impl RecordingPlayer {
         if let Some(texts) = self.texts_mut() {
             texts.fields = Some(fields);
         }
-        let list = self.render_text_list(window, cx);
-        div()
-            .size_full()
-            .relative()
+        let has_moved = self
+            .texts_mut()
+            .is_some_and(|texts| std::mem::take(&mut texts.has_moved));
+        let list = self.render_text_list(has_moved.then_some(&scroll), window, cx);
+        let panel = div().size_full().relative();
+        let page = (self.page_scroll.as_ref()).filter(|_| wants_typing || has_moved);
+        let panel = match page {
+            // Where the player is a part of what scrolls, the panel itself may be out of view.
+            Some(page) => reveal(panel, page),
+            None => panel,
+        };
+        panel
             .child(
                 div()
                     .id("text-panel")
@@ -420,7 +438,13 @@ impl RecordingPlayer {
             .into_any_element()
     }
 
-    fn render_text_list(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+    /// `scroll` has to be moved to the selected one, if it is there.
+    fn render_text_list(
+        &self,
+        scroll: Option<&ScrollHandle>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let Some(focus) = self.editing.as_ref().map(|now| now.texts.list.clone()) else {
             return div().into_any_element();
         };
@@ -471,7 +495,8 @@ impl RecordingPlayer {
             let delete = div()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .child(delete);
-            row.render(("text", at), Some(delete.into_any_element()), cx)
+            let row = row
+                .render(("text", at), Some(delete.into_any_element()), cx)
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, event: &MouseDownEvent, window, cx| {
@@ -491,8 +516,11 @@ impl RecordingPlayer {
                     move |player, menu, _, cx| {
                         Self::entry_menu(&player.downgrade(), Entry::Text(at), menu, cx)
                     },
-                )
-                .into_any_element()
+                );
+            match scroll.filter(|_| is_selected) {
+                Some(scroll) => reveal(div().w_full().child(row), scroll).into_any_element(),
+                None => row.into_any_element(),
+            }
         });
         let rows: Vec<AnyElement> = rows.collect();
         div()
@@ -525,7 +553,8 @@ impl RecordingPlayer {
     fn render_fields(
         &self,
         shown: &TextLayer,
-        fields: &Fields,
+        fields: &mut Fields,
+        wants_typing: bool,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -679,6 +708,14 @@ impl RecordingPlayer {
             ),
         ];
         rows.extend(self.render_video_choice(shown, cx));
+        let scroll = fields.scroll.clone();
+        let mut rows = fields.rows.wrap(rows, &scroll, window, cx);
+        if wants_typing {
+            // The words come first.
+            let words = rows.remove(0);
+            let words = reveal(div().w_full().child(words), &scroll);
+            rows.insert(0, words.into_any_element());
+        }
         div()
             .id("text-fields")
             .role(Role::Group)

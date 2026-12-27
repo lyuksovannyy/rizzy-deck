@@ -158,6 +158,17 @@ impl Control {
     }
 }
 
+/// How a value is set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum By {
+    /// At once.
+    Click,
+    /// In steps that may follow each other quickly, and are one step back then.
+    Key,
+    /// By the pointer, until that lets go. All of it is one step back.
+    Drag,
+}
+
 /// The effects while a recording is edited.
 pub(super) struct Effects {
     pub target: Option<Target>,
@@ -182,6 +193,13 @@ impl Effects {
 
     pub fn let_go(&mut self) {
         self.held = None;
+    }
+
+    /// The fields may show what is no longer so.
+    pub fn outdate(&mut self) {
+        if let Some(fields) = &mut self.fields {
+            fields.outdate();
+        }
     }
 }
 
@@ -263,7 +281,8 @@ impl RecordingPlayer {
             effects.let_go();
             effects.target = Some(target);
         }
-        cx.notify();
+        // There is one selection, and the keys are about that.
+        self.select_text(None, cx);
     }
 
     /// Chooses the next one in the list, or the one before.
@@ -285,13 +304,13 @@ impl RecordingPlayer {
 
     // Changing them
 
-    /// Sets something to a value. While `is_held` that goes on, and all of it is one step back.
+    /// Sets something to a value.
     pub(super) fn set_control(
         &mut self,
         control: Control,
         id: &str,
         value: f32,
-        is_held: bool,
+        by: By,
         cx: &mut Context<Self>,
     ) {
         // Sliders count in steps, and that is what their values are.
@@ -300,15 +319,16 @@ impl RecordingPlayer {
         }
         let mut edit = self.edit.clone();
         control.set(&mut edit, id, value);
-        let held = is_held.then(|| (control, id.to_owned()));
+        let held = (by == By::Drag).then(|| (control, id.to_owned()));
         let before = self
             .effects_mut()
             .and_then(|effects| std::mem::replace(&mut effects.held, held.clone()));
-        let kind = match is_held {
-            true => format!("{} {id}", control.title()),
-            false => String::new(),
+        let kind = match by {
+            By::Key => format!("{} {id}", control.title()),
+            By::Click | By::Drag => String::new(),
         };
-        self.change_on(edit, (&kind, is_held && before == held), cx);
+        let goes_on = held.is_some() && before == held;
+        self.change_on(edit, (&kind, goes_on), cx);
     }
 
     pub(super) fn reset_control(&mut self, control: Control, id: &str, cx: &mut Context<Self>) {

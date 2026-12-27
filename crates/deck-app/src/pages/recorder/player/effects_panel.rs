@@ -8,7 +8,7 @@ use super::super::widgets::{
 };
 use super::RecordingPlayer;
 use super::actions::Entry;
-use super::effects::{Control, Target};
+use super::effects::{By, Control, Target};
 use crate::builtin_keys as all;
 use crate::theme::{ActiveTokens as _, text, u};
 use crate::ui::{DISABLED, EntryMenu as _, EntryMenus as _, FieldMenu as _, ROW_INSET, Switch};
@@ -98,14 +98,14 @@ impl EffectFields {
                 .step(step)
                 .default_value(value)
         });
-        cx.subscribe(&slider, move |player, _, event, cx| {
+        cx.subscribe_in(&slider, window, move |player, _, event, window, cx| {
             let Some(id) = player
                 .effect_target()
                 .map(|target| player.target_id(target))
             else {
                 return;
             };
-            player.on_slider(control, &id, event, cx);
+            player.on_slider(control, &id, event, window, cx);
         })
         .detach();
         self.sliders.insert(control, slider.clone());
@@ -125,6 +125,11 @@ impl EffectFields {
         }
     }
 
+    /// They show something else now, whatever is typed into.
+    pub fn outdate(&mut self) {
+        self.shown = None;
+    }
+
     pub fn is_typed_in(&self, window: &Window, cx: &App) -> bool {
         self.focus.contains_focused(window, cx)
     }
@@ -137,10 +142,17 @@ impl RecordingPlayer {
         control: Control,
         id: &str,
         event: &SliderEvent,
+        window: &Window,
         cx: &mut Context<Self>,
     ) {
         match event {
-            SliderEvent::Change(value) => self.set_control(control, id, value.start(), true, cx),
+            SliderEvent::Change(value) => {
+                let by = match window.last_input_was_keyboard() {
+                    true => By::Key,
+                    false => By::Drag,
+                };
+                self.set_control(control, id, value.start(), by, cx);
+            }
             SliderEvent::Release(_) => {
                 if let Some(effects) = self.effects_mut() {
                     effects.let_go();
@@ -492,7 +504,7 @@ impl RecordingPlayer {
             .accessibility_label(control.title())
             .on_click(cx.listener(move |this, is_on: &bool, _, cx| {
                 let value = if *is_on { 1.0 } else { 0.0 };
-                this.set_control(control, &own, value, false, cx);
+                this.set_control(control, &own, value, By::Click, cx);
             }));
         let about = div()
             .flex_1()

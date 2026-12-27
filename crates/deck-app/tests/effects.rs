@@ -262,17 +262,23 @@ fn what_is_left_out_is_not_saved(cx: &mut TestAppContext) {
     assert!(test.track(cx, "Left").is_left_out);
     test.give_keys(cx);
     let edits = test.is_saved(cx);
-    let asked = test.app.writer.asked();
-    let mut files: Vec<_> = (asked.iter())
-        .filter_map(|(ask, _)| ask.file.file_name()?.to_str())
-        .collect();
-    files.sort_unstable();
-    // What is copied as it is asks nobody.
-    assert!(
-        files
-            .iter()
-            .all(|file| !file.contains("Left") && !file.contains("Music"))
-    );
+    // Every file of the version, wherever it is in its folder.
+    let mut files = Vec::new();
+    let mut folders = vec![test.path("one").join(&edits.versions[0].folder)];
+    while let Some(folder) = folders.pop() {
+        for entry in std::fs::read_dir(folder).unwrap() {
+            let path = entry.unwrap().path();
+            match path.is_dir() {
+                true => folders.push(path),
+                false => files.push(path.display().to_string()),
+            }
+        }
+    }
+    let has = |name: &str| files.iter().any(|file| file.contains(name));
+    for kept in ["Wide", "Right", "Microphone"] {
+        assert!(has(kept), "{kept} is not in {files:?}");
+    }
+    assert!(!has("Left") && !has("Music"), "{files:?}");
     let edit = edits.versions[0].edit.as_ref().unwrap();
     assert!(edit.track("Left").is_left_out);
 
@@ -407,4 +413,72 @@ fn the_keys_bring_a_row_into_view_with_its_controls_beside_it(cx: &mut TestAppCo
     // The controls have not moved away.
     test.click(cx, "reducenoise");
     assert!(test.track(cx, "Music").sound.reduce_noise);
+}
+
+#[gpui_kit::test]
+fn quick_drags_are_steps_of_their_own_and_quick_keys_are_one(cx: &mut TestAppContext) {
+    let test = open(cx);
+    let brightness = |cx: &TestAppContext| test.track(cx, "Wide").look.brightness;
+    test.slide(cx, "Brightness", &[0.5, 0.75]);
+    let first = brightness(cx);
+    test.slide(cx, "Brightness", &[0.75, 0.9]);
+    assert!(brightness(cx) > first);
+    test.click(cx, "undo");
+    assert_eq!(brightness(cx), first);
+    test.click(cx, "undo");
+    assert_eq!(brightness(cx), 0.0);
+
+    // Two clicks beside the knob, and then the keys, which are a third step together.
+    test.slide(cx, "Contrast", &[0.7]);
+    let contrast = |cx: &TestAppContext| test.track(cx, "Wide").look.contrast;
+    let first = contrast(cx);
+    test.slide(cx, "Contrast", &[0.3]);
+    let second = contrast(cx);
+    test.press(cx, &["right", "right", "right"]);
+    assert!((contrast(cx) - second - 0.03).abs() < 1e-3);
+    for wanted in [second, first, 0.0] {
+        test.click(cx, "undo");
+        assert_eq!(contrast(cx), wanted);
+    }
+}
+
+/// A text that was selected before is not what the keys are about there.
+#[gpui_kit::test]
+fn the_keys_in_the_list_leave_texts_alone(cx: &mut TestAppContext) {
+    let test = open(cx);
+    test.give_keys(cx);
+    test.press(cx, &["t"]);
+    test.act(cx, |window, cx| window.input("Hello", cx));
+    test.press(cx, &["escape"]);
+    let selected =
+        |test: &Test, cx: &TestAppContext| test.ask(cx, |player| player.selected_text().is_some());
+    let texts = test.edit_of(cx).texts;
+    assert!(selected(&test, cx));
+    test.click_label(cx, "Effects");
+    // Tab goes there without choosing anything.
+    let keys = ["delete", "backspace", "enter", "ctrl-d", "alt-up"];
+    for _ in 0..40 {
+        test.press(cx, &["tab"]);
+        let mut is_there = false;
+        test.act(cx, |window, _| {
+            is_there = window.find("effects").focused() == Some(true);
+        });
+        if is_there {
+            test.press(cx, &keys);
+            assert_eq!(test.edit_of(cx).texts, texts);
+            assert!(test.has(cx, "effect-fields"), "it is still the same tab");
+        }
+    }
+    test.choose_row(cx, MICROPHONE);
+    assert!(!selected(&test, cx));
+    test.press(cx, &keys);
+    assert_eq!(test.edit_of(cx).texts, texts);
+    // The effects follow undo while a number is typed.
+    test.choose_row(cx, WIDE);
+    test.type_number(cx, "Percent cut off at the left", "25");
+    test.click(cx, "undo");
+    assert_eq!(test.track(cx, "Wide").crop.left, 0.0);
+    test.press(cx, &["end"]);
+    test.act(cx, |window, cx| window.input("5", cx));
+    assert!((test.track(cx, "Wide").crop.left - 0.05).abs() < 1e-4);
 }
