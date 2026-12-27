@@ -92,7 +92,7 @@ pub fn fixes(text: &str, layouts: &Layouts, presses_keys: bool) -> Fixes {
         };
     }
     let (heading, candidates, is_right) = match choose(text, &layouts.all, &layouts.context) {
-        Verdict::Convert(candidate) => ("", vec![candidate], false),
+        Verdict::Convert(candidates) => ("", candidates, false),
         Verdict::Unsure(candidates) => ("Which one did you mean?", candidates, false),
         Verdict::LooksRight(candidates) => ("This already looks right", candidates, true),
         Verdict::Nothing => ("", Vec::new(), false),
@@ -196,7 +196,7 @@ fn one_line(text: &str) -> String {
 mod tests {
     use super::*;
     use deck_layout::Language;
-    use deck_layout::testing::{input_method, nl, ru, us};
+    use deck_layout::testing::{de, input_method, nl, ru, us};
 
     fn layouts(all: Vec<Layout>) -> Layouts {
         let context = Context {
@@ -275,6 +275,17 @@ mod tests {
             note(items.last().unwrap()),
             format!("As typed \u{b7} {}", ru().name)
         );
+    }
+
+    #[test]
+    fn other_texts_follow_the_one_that_was_meant() {
+        // The last key gives a full stop on a US keyboard and a question mark on a German one.
+        let layouts = layouts(vec![us(), de(), ru()]);
+        let (heading, items) = rows("ghbdtn/", &layouts, true);
+        assert_eq!(heading, "");
+        assert_eq!(items[0].title, "привет.");
+        assert_eq!(items[1].title, "привет?");
+        assert_eq!(items.last().unwrap().title, "ghbdtn/");
     }
 
     #[test]

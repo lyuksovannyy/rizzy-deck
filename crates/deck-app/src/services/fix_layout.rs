@@ -268,7 +268,9 @@ impl Courier {
         }
         let (borrowed, text) = self.copy_selection(&*backend, &key)?;
         let candidate = match choose(&text, &known.all, &known.context) {
-            Verdict::Convert(candidate) => candidate,
+            Verdict::Convert(candidates) => {
+                candidates.into_iter().next().ok_or(Refusal::NothingToFix)?
+            }
             Verdict::Nothing => return Err(Refusal::NothingToFix),
             Verdict::Unsure(_) | Verdict::LooksRight(_) => {
                 // Before the palette opens.

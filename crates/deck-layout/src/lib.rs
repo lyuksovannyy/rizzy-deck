@@ -42,4 +42,4 @@ pub use cycle::Cycle;
 pub use language::Language;
 pub use languages::{XkbLayout, add_locales};
 pub use table::{Kind, Layout, LayoutId, Level, Out, Table};
-pub use typed::{TypedChoice, choose_typed};
+pub use typed::{TypedChoice, TypedKey, choose_typed};

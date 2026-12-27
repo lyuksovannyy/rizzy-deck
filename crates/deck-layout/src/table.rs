@@ -155,7 +155,8 @@ impl Table {
         Level::new(shift != (caps_lock && self.is_letter(key, alt_gr)), alt_gr)
     }
 
-    fn is_letter(&self, key: Key, alt_gr: bool) -> bool {
+    /// Whether Caps Lock acts on a key: its two characters are the same letter, small and capital.
+    pub(crate) fn is_letter(&self, key: Key, alt_gr: bool) -> bool {
         let char = |shift| self.get(key, Level::new(shift, alt_gr))?.as_char();
         let (Some(small), Some(capital)) = (char(false), char(true)) else {
             return false;

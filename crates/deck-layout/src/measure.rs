@@ -5,8 +5,7 @@
 use crate::choose::{Facts, LIMITS, Limits, Look, assess, same_letters};
 use crate::convert::{Keys, read};
 use crate::testing::*;
-use crate::{Context, Language, Layout, Level, add_locales, choose_typed};
-use deck_core::keys::Key;
+use crate::{Context, Language, Layout, TypedKey, add_locales, choose_typed};
 
 const HELD_OUT: [(&str, &str); 5] = [
     ("de", include_str!("../data/held-out/de.txt")),
@@ -169,26 +168,69 @@ fn samples(
     (mistyped, correct)
 }
 
+/// How many percent have to be converted to the right text, a little under what was measured.
+struct Least {
+    /// Of all languages together, for 1, 2 and 3 words.
+    all: [f32; 3],
+    /// Of each language on its own.
+    each: [f32; 3],
+}
+
+/// For the [`systems`]. The first two have English, Dutch and Russian, the third four languages, two of
+/// which share most of their letters.
+const LEAST: [Least; 3] = [
+    Least {
+        all: [92.0, 98.0, 98.5],
+        each: [87.0, 98.0, 98.0],
+    },
+    Least {
+        all: [90.5, 97.5, 97.5],
+        each: [86.0, 96.0, 97.0],
+    },
+    Least {
+        all: [86.0, 94.0, 94.5],
+        each: [79.0, 92.0, 93.0],
+    },
+];
+
+/// Checks this for a system, with so many words.
+fn check_phrases(system: &System, least: &Least, words: usize, active: bool) {
+    let (mut mistyped, mut correct) = (Vec::new(), Vec::new());
+    let check = |code: &str, mistyped: &[Sample], correct: &[Sample], least: f32, wrong: f32| {
+        let (rates, harmed) = (rates(mistyped, &LIMITS), rates(correct, &LIMITS));
+        let about = format!(
+            "{}, {code}, {words} words, active {active}: {:.1}% fixed, {:.2}% wrong, {:.1}% harmed",
+            system.name, rates.right, rates.wrong, harmed.wrong
+        );
+        assert!(rates.right >= least, "{about}");
+        assert!(rates.wrong <= wrong && harmed.wrong <= 0.1, "{about}");
+    };
+    for (code, _) in &system.typed {
+        let found = samples(system, code, words, 200, active);
+        // One text in 200 more or less is no news.
+        check(code, &found.0, &found.1, least.each[words - 1], 1.5);
+        mistyped.extend(found.0);
+        correct.extend(found.1);
+    }
+    check("all", &mistyped, &correct, least.all[words - 1], 0.5);
+}
+
 #[test]
 fn phrases_are_recognized() {
-    // The first two systems have English, Dutch and Russian, the third four languages, two of which
-    // share most of their letters.
-    for (system, fixed) in systems().iter().zip([97.0, 97.0, 93.0]) {
-        for words in 2..=3 {
-            let (mut mistyped, mut correct) = (Vec::new(), Vec::new());
-            for (code, _) in &system.typed {
-                let found = samples(system, code, words, 200, true);
-                mistyped.extend(found.0);
-                correct.extend(found.1);
-            }
-            let (rates, harmed) = (rates(&mistyped, &LIMITS), rates(&correct, &LIMITS));
-            let about = format!(
-                "{}, {words} words: {:.1}% fixed, {:.1}% wrong, {:.1}% harmed",
-                system.name, rates.right, rates.wrong, harmed.wrong
-            );
-            assert!(rates.right >= fixed, "{about}");
-            assert!(rates.wrong <= 0.5 && harmed.wrong <= 0.1, "{about}");
+    for (system, least) in systems().iter().zip(&LEAST) {
+        for words in 1..=3 {
+            check_phrases(system, least, words, true);
         }
+    }
+}
+
+/// Some desktops do not tell which layout is active.
+#[test]
+fn phrases_are_recognized_without_the_active_layout() {
+    // Only the third system has layouts that differ in little but this.
+    let (system, least) = (&systems()[2], &LEAST[2]);
+    for words in 1..=2 {
+        check_phrases(system, least, words, false);
     }
 }
 
@@ -287,11 +329,16 @@ fn print_strings_that_are_no_text() {
     }
 }
 
-fn keys(text: &str, layout: &Layout) -> Option<Vec<(Key, Level)>> {
+/// The keys of a text that needs no dead key.
+pub(crate) fn keys(text: &str, layout: &Layout) -> Option<Vec<TypedKey>> {
     let table = layout.table()?;
     let key = |c| {
         let mut all = table.iter().filter(|(.., out)| out.as_char() == Some(c));
-        all.next().map(|(key, level, _)| (key, level))
+        all.next().map(|(key, level, _)| TypedKey {
+            key,
+            level,
+            caps_lock: false,
+        })
     };
     text.chars().map(key).collect()
 }
@@ -349,11 +396,18 @@ fn typed_rates(system: &System, before: usize, after: usize, phrases: usize) -> 
 
 #[test]
 fn typed_keys_are_recognized() {
-    for (system, least) in systems().iter().zip([98.0, 97.0, 94.0]) {
+    // For one word and for two.
+    let least = [[99.0, 99.0], [94.0, 98.0], [86.0, 95.0]];
+    for (system, least) in systems().iter().zip(least) {
         for before in [0, 2] {
-            let (layout, start) = typed_rates(system, before, 2, 60);
-            let about = format!("{}, after {before}: {layout:.1}, {start:.1}%", system.name);
-            assert!(layout >= least && start >= 96.0, "{about}");
+            for (after, least) in [1, 2].into_iter().zip(least) {
+                let (layout, start) = typed_rates(system, before, after, 60);
+                let about = format!(
+                    "{}, {after} after {before}: {layout:.1}, {start:.1}%",
+                    system.name
+                );
+                assert!(layout >= least && start >= 97.0, "{about}");
+            }
         }
     }
 }

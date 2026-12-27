@@ -1,13 +1,24 @@
 use crate::choose::{
-    CHANGE, Facts, LIMITS, Side, as_it_is, converted_score, is_frequent, is_guarded, preferred,
-    same_letters, sides,
+    CHANGE, Facts, Fit, LIMITS, Side, as_it_is, converted_score, has_letters, is_frequent,
+    is_guarded, preferred, same_letters, sides,
 };
-use crate::convert::{Converted, Unit, read};
+use crate::convert::{Converted, Pressed, Unit, read};
 use crate::model::{Model, letters};
-use crate::{Context, Layout, LayoutId, Level, Look};
+use crate::{Context, Language, Layout, LayoutId, Level, Look, Table};
 use deck_core::keys::Key;
 use std::fmt;
 use zeroize::Zeroizing;
+
+/// A key that was recorded. It prints nothing, as it is a part of what the user typed.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct TypedKey {
+    /// The key.
+    pub key: Key,
+    /// What Shift and AltGr give, without Caps Lock.
+    pub level: Level,
+    /// Whether Caps Lock was on. It is on its own because it acts on other keys in another layout.
+    pub caps_lock: bool,
+}
 
 /// What to do with recorded keys.
 #[derive(Clone, Default, PartialEq, Eq)]
@@ -36,8 +47,9 @@ impl fmt::Debug for TypedChoice {
 const MAX_TARGETS: usize = 4;
 
 /// One way to read the keys: a layout, and one of its languages if there is a table for any.
-struct Reading {
+struct Reading<'a> {
     layout: usize,
+    language: Option<&'a Language>,
     first: bool,
     model: Option<&'static Model>,
     /// How likely each word is.
@@ -54,11 +66,8 @@ struct Reading {
 /// It takes the last word with the spaces after it, and the words before it as long as they were
 /// clearly typed in the wrong layout, too. If [`Context::active`] is not `source`, the user has
 /// switched already, and that layout is the first target.
-///
-/// The level is the one that gave the character, with Caps Lock applied: see
-/// [`Table::level`](crate::Table::level).
 pub fn choose_typed(
-    keys: &[(Key, Level)],
+    keys: &[TypedKey],
     source: &LayoutId,
     layouts: &[Layout],
     context: &Context,
@@ -67,7 +76,7 @@ pub fn choose_typed(
     let Some(from) = sides.iter().position(|side| side.layout.id == *source) else {
         return TypedChoice::default();
     };
-    let words = split(keys);
+    let words = split(keys, sides[from].table);
     if words.is_empty() {
         return TypedChoice::default();
     }
@@ -99,31 +108,38 @@ pub fn choose_typed(
         .enumerate()
         .filter(|(layout, _)| *layout != from)
     {
-        let mut reading = |first, model: Option<&'static Model>| {
+        let mut reading = |written: Option<usize>| {
+            let written = written.map(|at| &side.languages[at]);
+            let model = written.map(|it| it.model);
             let score = |word| model.map_or(f32::NEG_INFINITY, |it| converted_score(it, word));
             let scores: Vec<f32> = texts[layout].iter().map(score).collect();
-            let guarded = |at: usize| {
-                is_guarded(&texts[from][at].text) || is_guarded(&texts[layout][at].text)
+            let both = |at: usize| [&*texts[from][at].text, &*texts[layout][at].text];
+            let guarded = |at| both(at).into_iter().any(|word| is_guarded(word));
+            // An amount or a symbol goes with the words before it.
+            let gain = |at: usize| match both(at).into_iter().any(|word| has_letters(word)) {
+                true => scores[at] - kept[at],
+                false => 0.0,
             };
             let start = match model {
-                Some(_) => first_word(&scores, &kept, guarded),
+                Some(_) => first_word(words.len(), gain, guarded),
                 None => words.len() - 1,
             };
             let whole = kept[..start].iter().chain(&scores[start..]).sum();
             readings.push(Reading {
                 layout,
-                first,
+                language: written.map(|it| &it.language),
+                first: written.is_some_and(|it| it.first),
                 model,
                 scores,
                 start,
                 whole,
             });
         };
-        for written in &side.languages {
-            reading(written.first, Some(written.model));
+        for written in 0..side.languages.len() {
+            reading(Some(written));
         }
         if side.languages.is_empty() {
-            reading(false, None);
+            reading(None);
         }
     }
     let place = |id: &Option<LayoutId>| {
@@ -161,14 +177,29 @@ pub fn choose_typed(
         if targets.len() == MAX_TARGETS || seen.contains(&new) {
             continue;
         }
-        let same: Vec<(usize, f32)> = (0..sides.len())
+        let same: Vec<Fit> = (0..sides.len())
             .filter(|layout| *layout != from && text(*layout, start) == new)
             .map(|layout| {
-                let own = readings.iter().find(|it| it.layout == layout && it.first);
-                (layout, own.map_or(f32::NEG_INFINITY, score))
+                let mut fit = Fit {
+                    layout,
+                    language: None,
+                    score: f32::NEG_INFINITY,
+                    first: None,
+                    first_score: f32::NEG_INFINITY,
+                };
+                for reading in readings.iter().filter(|it| it.layout == layout) {
+                    let score = score(reading);
+                    if score > fit.score {
+                        (fit.language, fit.score) = (reading.language, score);
+                    }
+                    if reading.first {
+                        (fit.first, fit.first_score) = (reading.language, score);
+                    }
+                }
+                fit
             })
             .collect();
-        let chosen = active.filter(|active| same.iter().any(|it| it.0 == *active));
+        let chosen = active.filter(|active| same.iter().any(|it| it.layout == *active));
         targets.extend(chosen.or_else(|| preferred(&same, last_target)));
         seen.push(new);
     }
@@ -198,11 +229,11 @@ pub fn choose_typed(
 }
 
 /// The keys of each word, and at which key it starts.
-fn split(keys: &[(Key, Level)]) -> Vec<(usize, Zeroizing<Vec<Unit>>)> {
+fn split(keys: &[TypedKey], source: &Table) -> Vec<(usize, Zeroizing<Vec<Unit>>)> {
     let mut words: Vec<(usize, Zeroizing<Vec<Unit>>)> = Vec::new();
     let mut inside = false;
-    for (at, (key, level)) in keys.iter().enumerate() {
-        if *key == Key::Space {
+    for (at, typed) in keys.iter().enumerate() {
+        if typed.key == Key::Space {
             inside = false;
             continue;
         }
@@ -211,7 +242,12 @@ fn split(keys: &[(Key, Level)]) -> Vec<(usize, Zeroizing<Vec<Unit>>)> {
             inside = true;
         }
         if let Some((_, units)) = words.last_mut() {
-            units.push(Unit::Key(*key, *level));
+            let (shift, alt_gr) = (typed.level.shift(), typed.level.alt_gr());
+            units.push(Unit::Key(Pressed {
+                key: typed.key,
+                level: source.level(typed.key, shift, alt_gr, typed.caps_lock),
+                caps_lock: typed.caps_lock,
+            }));
         }
     }
     words
@@ -219,9 +255,15 @@ fn split(keys: &[(Key, Level)]) -> Vec<(usize, Zeroizing<Vec<Unit>>)> {
 
 /// How far back to go: the last word always, and the ones before it while that is clearly better. A
 /// short word that is not clear alone goes with a clear one before it.
-fn first_word(scores: &[f32], kept: &[f32], guarded: impl Fn(usize) -> bool) -> usize {
-    let mut start = scores.len() - 1;
-    if scores[start] - kept[start] <= -LIMITS.margin {
+///
+/// `gain_of` is by how much a word is likelier in the other layout.
+fn first_word(
+    words: usize,
+    gain_of: impl Fn(usize) -> f32,
+    guarded: impl Fn(usize) -> bool,
+) -> usize {
+    let mut start = words - 1;
+    if gain_of(start) <= -LIMITS.margin {
         // It looks right, so the words before it are no reason to type it again.
         return start;
     }
@@ -230,7 +272,7 @@ fn first_word(scores: &[f32], kept: &[f32], guarded: impl Fn(usize) -> bool) -> 
         if guarded(at) {
             break;
         }
-        gain += scores[at] - kept[at];
+        gain += gain_of(at);
         if gain <= -CHANGE {
             break;
         }
@@ -249,11 +291,8 @@ mod tests {
     use crate::{Verdict, choose};
 
     /// The keys of a text that needs no dead key.
-    fn keys(text: &str, layout: &Layout) -> Vec<(Key, Level)> {
-        let table = layout.table().unwrap();
-        let key = |c| table.iter().find(|(.., out)| out.as_char() == Some(c));
-        let keys = text.chars().map(|c| key(c).unwrap());
-        keys.map(|(key, level, _)| (key, level)).collect()
+    fn keys(text: &str, layout: &Layout) -> Vec<TypedKey> {
+        crate::measure::keys(text, layout).unwrap()
     }
 
     fn typed(text: &str, layout: &Layout, layouts: &[Layout], context: &Context) -> TypedChoice {
@@ -298,6 +337,57 @@ mod tests {
         ] {
             let choice = typed(text, &us(), &layouts, &Context::default());
             assert_eq!((choice.last, names(&choice)), (last, vec!["ru"]), "{text}");
+        }
+    }
+
+    #[test]
+    fn amounts_belong_to_the_words_before_them() {
+        let layouts = [us(), ru()];
+        for (text, last) in [
+            ("hello 50$ ghbdtn", 6),
+            ("hello 50$$ ghbdtn", 6),
+            ("hello vbh 50$ ghbdtn", 14),
+        ] {
+            let choice = typed(text, &us(), &layouts, &Context::default());
+            assert_eq!(choice.last, last, "{text}");
+        }
+    }
+
+    /// Russian has letters on keys that Caps Lock leaves alone in a US layout.
+    #[test]
+    fn caps_lock_acts_on_the_letters_of_each_layout() {
+        let layouts = [us(), ru(), ua()];
+        // `[jhjij` with Caps Lock is `ХОРОШО` in Russian and nothing in Ukrainian.
+        for (text, target) in [("[jhjij", "ru"), ("cj,frf", "ru"), ("'nj ljv", "ru")] {
+            let mut keys = keys(text, &us());
+            keys.iter_mut().for_each(|key| key.caps_lock = true);
+            let choice = choose_typed(&keys, &us().id, &layouts, &Context::default());
+            assert_eq!(names(&choice)[0], target, "{text}");
+            assert_eq!((choice.last, choice.look), (keys.len(), Look::Wrong));
+            let from = us();
+            let words = split(&keys, from.table().unwrap());
+            let to = ru();
+            for (_, units) in words {
+                let word = read(&units, from.table().unwrap(), to.table().unwrap());
+                assert!(!word.text.chars().any(char::is_lowercase), "{text}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_language_decides_between_equal_layouts() {
+        let mut both = us();
+        both.languages.extend(crate::Language::parse("nl"));
+        let layouts = [ru(), both, de()];
+        for last in [None, Some(us().id), Some(de().id)] {
+            let context = Context {
+                last_target: last,
+                ..Context::default()
+            };
+            for text in ["рфддщ цукудв!", "пщув"] {
+                let choice = typed(text, &ru(), &layouts, &context);
+                assert_eq!(names(&choice)[0], "us", "{text}");
+            }
         }
     }
 
@@ -411,7 +501,7 @@ mod tests {
                 panic!("{text}");
             };
             let choice = typed(text, &layout, &layouts, &context);
-            assert_eq!(choice.targets[0], selected.layout, "{text}");
+            assert_eq!(choice.targets[0], selected[0].layout, "{text}");
             assert_eq!(choice.last, text.chars().count(), "{text}");
         }
     }

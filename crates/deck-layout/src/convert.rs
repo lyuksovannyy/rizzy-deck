@@ -9,8 +9,28 @@ use zeroize::{DefaultIsZeroes, Zeroizing};
 /// One key of a text, or a character that no key gives.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Unit {
-    Key(Key, Level),
+    Key(Pressed),
     Raw(char),
+}
+
+/// A key that gave a character.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Pressed {
+    pub(crate) key: Key,
+    /// The level that gave the character, in the layout it was typed in.
+    pub(crate) level: Level,
+    /// Whether Caps Lock was on. It acts on the letters of a layout, and those are on other keys in
+    /// another one, so the level can be another one there.
+    pub(crate) caps_lock: bool,
+}
+
+impl Pressed {
+    /// The level that the same modifiers give in `to`.
+    fn level_in(self, from: &Table, to: &Table) -> Level {
+        let alt_gr = self.level.alt_gr();
+        let acts = |table: &Table| self.caps_lock && table.is_letter(self.key, alt_gr);
+        Level::new(self.level.shift() != (acts(from) != acts(to)), alt_gr)
+    }
 }
 
 impl Default for Unit {
@@ -121,14 +141,59 @@ impl Keys {
                 direct().or_else(dead)
             };
             match keys {
-                Some(keys) => {
-                    units.extend(keys.into_iter().flatten().map(|(k, l)| Unit::Key(k, l)))
-                }
+                Some(keys) => units.extend(keys.into_iter().flatten().map(|(key, level)| {
+                    Unit::Key(Pressed {
+                        key,
+                        level,
+                        caps_lock: false,
+                    })
+                })),
                 None => units.push(Unit::Raw(c)),
             }
         }
         units
     }
+}
+
+/// The same keys, typed with Caps Lock, where that makes a difference: a letter of one layout is on a key
+/// of the other one that Caps Lock leaves alone. `None` if there is no such key.
+///
+/// It is for capitals only: the words that have no small letter, or all of them if no word has one.
+pub(crate) fn with_caps_lock(
+    words: &[&str],
+    units: &[Zeroizing<Vec<Unit>>],
+    from: &Table,
+    to: &Table,
+) -> Option<Vec<Zeroizing<Vec<Unit>>>> {
+    let is_letter = |pressed: &Pressed| {
+        let alt_gr = pressed.level.alt_gr();
+        from.is_letter(pressed.key, alt_gr) || to.is_letter(pressed.key, alt_gr)
+    };
+    let has_small = |word: &&str| word.chars().any(char::is_lowercase);
+    // One letter alone can be a capital for other reasons.
+    let letters = |units: &[Unit]| {
+        let keys = units.iter().filter(|unit| match unit {
+            Unit::Key(pressed) => is_letter(pressed),
+            Unit::Raw(_) => false,
+        });
+        keys.count()
+    };
+    let all = !words.iter().any(has_small) && units.iter().map(|it| letters(it)).sum::<usize>() > 1;
+    let mut differs = false;
+    let units = words.iter().zip(units).map(|(word, units)| {
+        let mut units = units.clone();
+        if all || (!has_small(word) && letters(&units) > 1) {
+            for unit in units.iter_mut() {
+                if let Unit::Key(pressed) = unit {
+                    pressed.caps_lock = true;
+                    differs |= pressed.level_in(from, to) != pressed.level;
+                }
+            }
+        }
+        units
+    });
+    let units = units.collect();
+    differs.then_some(units)
 }
 
 /// What keys give in a layout.
@@ -150,7 +215,10 @@ pub(crate) fn read(units: &[Unit], from: &Table, to: &Table) -> Converted {
         };
         let c = match *unit {
             Unit::Raw(c) => keep(c),
-            Unit::Key(key, level) => match (to.get(key, level), from.get(key, level)) {
+            Unit::Key(pressed) => match (
+                to.get(pressed.key, pressed.level_in(from, to)),
+                from.get(pressed.key, pressed.level),
+            ) {
                 (Some(Out::Dead(mark)), _) => {
                     text.extend(dead.replace(*mark).map(accent));
                     continue;

@@ -1,4 +1,4 @@
-use crate::convert::{Converted, Keys, read};
+use crate::convert::{Converted, Keys, read, with_caps_lock};
 use crate::model::{self, Model, has_inner_symbol, letters};
 use crate::{Language, Layout, LayoutId, Table, data};
 use std::collections::{BTreeMap, BTreeSet};
@@ -53,8 +53,8 @@ impl fmt::Debug for Candidate {
 /// What to do with a text. All lists have the best candidate first.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Verdict {
-    /// It was typed in the wrong layout, and this is what was meant.
-    Convert(Candidate),
+    /// It was typed in the wrong layout, and the first one is what was meant. There is always one.
+    Convert(Vec<Candidate>),
     /// Ask the user.
     Unsure(Vec<Candidate>),
     /// It looks right as it is.
@@ -95,6 +95,9 @@ const FREQUENT: usize = 2_000;
 pub(crate) const CHANGE: f32 = 8.0;
 /// For a letter that has no counterpart in the other layout.
 const LETTER_LEFT: f32 = 8.0;
+/// By how much less a word without letters is converted if nothing else decides. More than the rounding
+/// of a long text, and less than any cost.
+const UNDECIDED: f32 = 0.05;
 /// The first language of a layout has to be so much likelier to decide between layouts.
 const LAYOUT_LEAD: f32 = 3.0;
 /// More are of no use to anybody.
@@ -305,7 +308,7 @@ impl Facts {
     }
 }
 
-fn has_letters(word: &str) -> bool {
+pub(crate) fn has_letters(word: &str) -> bool {
     word.chars().any(char::is_alphabetic)
 }
 
@@ -384,23 +387,38 @@ pub(crate) fn is_frequent(original: &str, sides: &[Side], word: &str, model: &Mo
         && !sides.iter().any(known)
 }
 
-/// Which of several layouts that give the same text: the one whose first language leads, or else the
-/// last one that was switched to, or else the first one in the order of the system.
-///
-/// `scores` has the layout and how likely the text is in its first language.
-pub(crate) fn preferred(scores: &[(usize, f32)], last_target: Option<usize>) -> Option<usize> {
-    let best = scores
+/// A layout that gives a text, and how likely the text is in its languages.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Fit<'a> {
+    pub(crate) layout: usize,
+    /// The likeliest of its languages. `None` without a table for any.
+    pub(crate) language: Option<&'a Language>,
+    pub(crate) score: f32,
+    /// Its first language, if that has a table.
+    pub(crate) first: Option<&'a Language>,
+    pub(crate) first_score: f32,
+}
+
+/// Which of several layouts that give the same text. Only those for the language of the text count,
+/// or for one that is about as likely. A layout that has this language besides its first one gives way
+/// to one whose first it is. Of the rest it is the one that was switched to last, or else the first one
+/// in the order of the system.
+pub(crate) fn preferred(fits: &[Fit], last_target: Option<usize>) -> Option<usize> {
+    let best = fits
         .iter()
-        .map(|it| it.1)
+        .map(|it| it.score)
         .fold(f32::NEG_INFINITY, f32::max);
-    let close = || {
-        scores
-            .iter()
-            .filter(|it| it.1 > best - LAYOUT_LEAD || it.1 == best)
+    let has_its_own = |fit: &Fit| {
+        fit.first_score <= fit.score - LAYOUT_LEAD
+            && fits
+                .iter()
+                .any(|it| it.first.is_some() && it.first == fit.language)
     };
-    let last = close().find(|it| Some(it.0) == last_target);
-    last.or_else(|| close().min_by_key(|it| it.0))
-        .map(|it| it.0)
+    let close = |it: &&Fit| it.score > best - LAYOUT_LEAD || it.score == best;
+    let left = || fits.iter().filter(close).filter(|it| !has_its_own(it));
+    let last = left().find(|it| Some(it.layout) == last_target);
+    last.or_else(|| left().min_by_key(|it| it.layout))
+        .map(|it| it.layout)
 }
 
 /// A text that keys give in one or several layouts.
@@ -446,10 +464,7 @@ pub fn choose(text: &str, layouts: &[Layout], context: &Context) -> Verdict {
     match look {
         Look::Right => Verdict::LooksRight(candidates),
         Look::Unclear => Verdict::Unsure(candidates),
-        Look::Wrong => candidates
-            .into_iter()
-            .next()
-            .map_or(Verdict::Nothing, Verdict::Convert),
+        Look::Wrong => Verdict::Convert(candidates),
     }
 }
 
@@ -479,9 +494,12 @@ pub(crate) fn assess(
             }
             for target in (0..sides.len()).filter(|target| *target != source) {
                 let (from, to) = (&sides[source], &sides[target]);
-                let read = units.iter().map(|units| read(units, from.table, to.table));
-                let read: Vec<_> = read.collect();
-                convert_words(text, &ranges, &read, (from, to, target), active, &mut found);
+                let capitals = with_caps_lock(&words, &units, from.table, to.table);
+                for units in [Some(&units), capitals.as_ref()].into_iter().flatten() {
+                    let read = units.iter().map(|units| read(units, from.table, to.table));
+                    let read: Vec<_> = read.collect();
+                    convert_words(text, &ranges, &read, (from, to, target), active, &mut found);
+                }
             }
         }
     }
@@ -501,17 +519,30 @@ pub(crate) fn assess(
     let place = |id: &LayoutId| sides.iter().position(|side| side.layout.id == *id);
     let last_target = context.last_target.as_ref().and_then(place);
     let candidate = |found: Found| {
-        let own: Vec<_> = found.layouts.iter().map(|it| (it.layout, it.own)).collect();
-        let layout = preferred(&own, last_target).unwrap_or_default();
+        let fits = found.layouts.iter().map(|it| {
+            let languages = &sides[it.layout].languages;
+            let first = languages.iter().find(|it| it.first);
+            Fit {
+                layout: it.layout,
+                language: it.language.map(|at| &languages[at].language),
+                score: it.score,
+                first: first.map(|it| &it.language),
+                first_score: it.own,
+            }
+        });
+        let fits: Vec<_> = fits.collect();
+        let layout = preferred(&fits, last_target).unwrap_or_default();
         let best = found.best();
+        let there = found.layouts.iter().find(|it| it.layout == layout);
         let also = found
             .layouts
             .iter()
             .map(|it| it.layout)
             .filter(|it| *it != layout);
-        let language = best
-            .language
-            .map(|at| &sides[best.layout].languages[at].language);
+        // As it is called there: of two languages that are as likely, the other one may be of another
+        // layout.
+        let language = there.and_then(|it| it.language);
+        let language = language.map(|at| &sides[layout].languages[at].language);
         Candidate {
             layout: sides[layout].layout.id.clone(),
             language: language.or(sides[layout].layout.languages.first()).cloned(),
@@ -563,20 +594,28 @@ fn convert_words(
             .iter()
             .map(|it| converted_score(written.model, it))
             .collect();
-        let kept = |at: usize| {
-            let known = from.languages.iter().filter(|it| it.model.knows(word(at)));
-            if !has_letters(word(at)) && !has_letters(&read[at].text) {
-                scores[at]
-            } else {
-                // What is not a word is not kept, whatever the rest looks like.
-                let known = known.map(|it| it.model.token(word(at)));
-                known.fold(f32::NEG_INFINITY, f32::max)
+        let has_none = |at: usize| !has_letters(word(at)) && !has_letters(&read[at].text);
+        let row = |at: usize| {
+            if has_none(at) {
+                // An amount or a symbol goes with the words around it, whatever it looks like. Between
+                // a word that is kept and one that is not, it is kept.
+                return vec![scores[at] - UNDECIDED, scores[at]];
             }
+            // What is not a word is not kept, whatever the rest looks like.
+            let known = from.languages.iter().filter(|it| it.model.knows(word(at)));
+            let known = known.map(|it| it.model.token(word(at)));
+            vec![scores[at], known.fold(f32::NEG_INFINITY, f32::max)]
         };
-        let rows: Vec<_> = (0..ranges.len())
-            .map(|at| vec![scores[at], kept(at)])
-            .collect();
-        let (mixed_score, path) = best_path(&rows);
+        let rows: Vec<_> = (0..ranges.len()).map(row).collect();
+        let (mut mixed_score, path) = best_path(&rows);
+        for at in (0..ranges.len()).filter(|at| has_none(*at)) {
+            // Now what it really costs.
+            let real = match path[at] {
+                0 => scores[at],
+                _ => written.model.token(word(at)),
+            };
+            mixed_score += real - rows[at][path[at]];
+        }
         let mixed: Vec<usize> = all.iter().copied().filter(|at| path[*at] == 0).collect();
         for (converted, score) in [(&all, scores.iter().sum()), (&mixed, mixed_score)] {
             let changed = || {
@@ -644,6 +683,7 @@ fn convert_words(
             });
             return;
         };
+        same.active |= active;
         match same
             .layouts
             .iter_mut()
@@ -708,7 +748,7 @@ mod tests {
 
     fn converted(text: &str, layouts: &[Layout]) -> Candidate {
         match choose(text, layouts, &Context::default()) {
-            Verdict::Convert(candidate) => candidate,
+            Verdict::Convert(candidates) => candidates.into_iter().next().unwrap(),
             _ => panic!("{text:?}: {:?}", assess(text, layouts, &Context::default())),
         }
     }
@@ -758,9 +798,96 @@ mod tests {
             ("руддщ", "hello"),
             ("Dct\n\tgjyznyj/ ", "Все\n\tпонятно. "),
             ("hello ghbdtn world", "hello привет world"),
+            // Amounts stay as the words that are kept.
+            ("hello 50$ ghbdtn", "hello 50$ привет"),
+            ("I paid 50$ ghbdtn lheu", "I paid 50$ привет друг"),
+            ("ghbdtn 50$ hello friend", "привет 50$ hello friend"),
+            ("ghbdtn 50$ lheu", "привет 50; друг"),
+            ("$ ghbdtn", "; привет"),
         ] {
             assert_eq!(converted(text, &us_ru()).text, expected);
         }
+    }
+
+    /// Some Russian letters are on keys that Caps Lock leaves alone in a US layout.
+    #[test]
+    fn caps_lock_acts_on_the_letters_of_each_layout() {
+        for (text, expected) in [
+            ("GHBDTN", "ПРИВЕТ"),
+            ("[JHJIJ", "ХОРОШО"),
+            (",ELTN", "БУДЕТ"),
+            ("'NJ LJV", "ЭТО ДОМ"),
+            ("CJ,FRF", "СОБАКА"),
+            ("GJ;FKEQCNF", "ПОЖАЛУЙСТА"),
+            ("ghbdtn CJ,FRF", "привет СОБАКА"),
+            // With Shift, the same letters are on other characters.
+            ("{JHJIJ", "ХОРОШО"),
+            ("CJ<FRF", "СОБАКА"),
+            // And back: these keys are no letters in the US layout.
+            ("РУДДЩБ ЦЩКДВ", "HELLO, WORLD"),
+            ("ВЩТЭЕ ЛТЩЦ", "DON'T KNOW"),
+            // A sentence and not Caps Lock.
+            ("{jhjij", "Хорошо"),
+            ("<eltn", "Будет"),
+        ] {
+            assert_eq!(converted(text, &us_ru()).text, expected, "{text}");
+        }
+        let ukrainian = converted("'LYFYYZ", &[us(), ua()]);
+        assert_eq!(ukrainian.text, "ЄДНАННЯ");
+    }
+
+    #[test]
+    fn a_layout_for_the_language_is_switched_to() {
+        for (layouts, last) in [
+            ([us_ru(), vec![de()]].concat(), None),
+            ([us_ru(), vec![de()]].concat(), Some(us().id)),
+            ([vec![de()], us_ru()].concat(), Some(de().id)),
+        ] {
+            let context = Context {
+                last_target: last,
+                ..Context::default()
+            };
+            for (text, expected) in [("рфддщ цукудв!", "hallo wereld!"), ("пщув", "goed")]
+            {
+                let Verdict::Convert(found) = choose(text, &layouts, &context) else {
+                    panic!("not converted");
+                };
+                let language = found[0].language.as_ref().unwrap().code();
+                assert_eq!(
+                    (&*found[0].text, found[0].layout.as_str(), language),
+                    (expected, "us", "nl")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_word_of_two_languages_goes_to_the_last_target() {
+        // `hallo` is Dutch and German.
+        let layouts = [us_ru(), vec![de()]].concat();
+        for (last, expected) in [(None, "us"), (Some(us().id), "us"), (Some(de().id), "de")] {
+            let context = Context {
+                last_target: last,
+                ..Context::default()
+            };
+            let Verdict::Convert(found) = choose("рфддщ", &layouts, &context) else {
+                panic!("not converted");
+            };
+            assert_eq!(found[0].layout.as_str(), expected);
+        }
+        // The layout for Dutch goes before one that is for English first.
+        let layouts = [us_ru(), vec![nl()]].concat();
+        assert_eq!(converted("рфддщ цукудв!", &layouts).layout, nl().id);
+    }
+
+    #[test]
+    fn the_other_texts_come_after_the_one_that_was_meant() {
+        let layouts = [us(), de(), ru()];
+        let Verdict::Convert(found) = choose("ghbdtn/", &layouts, &Context::default()) else {
+            panic!("not converted");
+        };
+        let texts: Vec<_> = found.iter().map(|it| &*it.text).collect();
+        assert_eq!(texts[..2], ["привет.", "привет?"]);
     }
 
     #[test]
@@ -817,19 +944,22 @@ mod tests {
             let Verdict::Convert(water) = choose("цфеук", &layouts, &context) else {
                 panic!("not converted");
             };
-            assert_eq!((water.text.as_str(), &water.layout), ("water", &last.id));
+            assert_eq!(
+                (water[0].text.as_str(), &water[0].layout),
+                ("water", &last.id)
+            );
             // Not when the language is clear.
             let Verdict::Convert(dutch) = choose("рфддщ цукудв!", &layouts, &context)
             else {
                 panic!("not converted");
             };
-            assert_eq!(dutch.layout, nl().id);
+            assert_eq!(dutch[0].layout, nl().id);
         }
         context.last_target = None;
         let Verdict::Convert(water) = choose("цфеук", &layouts, &context) else {
             panic!("not converted");
         };
-        assert_eq!(water.layout, us().id);
+        assert_eq!(water[0].layout, us().id);
     }
 
     #[test]
@@ -845,7 +975,22 @@ mod tests {
             let Verdict::Convert(found) = choose("ghbdtn/", &layouts, &context) else {
                 panic!("not converted");
             };
-            assert_eq!(found.text, expected);
+            assert_eq!(found[0].text, expected);
+        }
+        // Another layout gives the same text first.
+        for (layouts, active, typed, expected) in [
+            ([de(), us_intl(), us(), ru()], us(), "ghbdtn/", "привет."),
+            ([us(), de(), nl(), ru()], nl(), "ltkf&", "дела:"),
+        ] {
+            let context = Context {
+                active: Some(active.id),
+                ..Context::default()
+            };
+            let Verdict::Convert(found) = choose(typed, &layouts, &context) else {
+                panic!("not converted");
+            };
+            assert_eq!(found[0].text, expected);
+            assert!(found[1..].iter().all(|it| it.text != expected));
         }
     }
 
