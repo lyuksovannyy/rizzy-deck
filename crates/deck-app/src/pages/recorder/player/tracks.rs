@@ -319,7 +319,7 @@ impl RecordingPlayer {
         change: impl FnOnce(&mut TrackView),
     ) {
         self.view.change_track(id, change);
-        self.unsaved.0 = true;
+        self.unsaved.view = true;
         self.changed(cx);
     }
 

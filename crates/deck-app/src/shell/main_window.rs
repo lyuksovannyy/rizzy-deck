@@ -1,6 +1,6 @@
 //! The main window: title bar, sidebar and the open page.
 
-use super::{APP_ID, Shell, Slot};
+use super::{APP_ID, Shell, Slot, leaving};
 use crate::builtin_keys::{self, Where};
 use crate::pages::diagnostics::{DiagnosticsPage, Indicator};
 use crate::pages::shortcuts::{self, Welcome, WelcomeDone};
@@ -8,7 +8,7 @@ use crate::pages::{self, FOOTER_PAGES, OpenedPage, Page as _, PageEntry};
 use crate::services::{Request, Services};
 use crate::system::foreground;
 use crate::theme::{self, ActiveTokens as _, text, u};
-use crate::ui::{ICON_GAP, Keycaps, ListRow, ROW_INSET, icon};
+use crate::ui::{ICON_GAP, Keycaps, ListRow, ROW_INSET, Unsaved, icon};
 use gpui_kit::base::Root;
 use gpui_kit::component::button::Button;
 use gpui_kit::component::scroll::ScrollableElement as _;
@@ -173,6 +173,15 @@ impl MainWindow {
     /// The view of the page shown.
     pub fn current_view(&self) -> Option<AnyView> {
         self.views.get(self.page).map(|page| page.view.clone())
+    }
+
+    /// What is not saved on one of the pages, with that page.
+    pub(super) fn unsaved(&self, cx: &mut App) -> Option<(&'static str, Unsaved)> {
+        // The one that is seen goes first.
+        let shown = self.views.get_key_value(self.page);
+        let others = self.views.iter().filter(|(page, _)| **page != self.page);
+        let mut pages = shown.into_iter().chain(others);
+        pages.find_map(|(page, view)| Some((*page, (view.unsaved)(cx)?)))
     }
 
     /// Whether the welcome is in place of the page.
@@ -447,15 +456,22 @@ pub(super) fn hide(cx: &mut App) {
     }
 }
 
-/// Closes the main window the way its close button does.
+/// Closes the main window the way its close button does, once the user has said what becomes of changes that are
+/// not saved. Where that ends the application, what is still being saved is a question, too.
 pub(super) fn close(window: &mut Window, cx: &mut App) {
-    // Closing the window is one way to be done with the welcome.
-    if cx.global::<Shell>().greeted && shortcuts::welcome_is_due(cx) {
-        shortcuts::close_welcome(cx);
-    }
-    cx.global_mut::<Shell>().main = Slot::Closed;
-    remember_and_remove(window, cx);
-    super::main_window_closed(cx);
+    leaving::ask(window, cx, |left, window, cx| {
+        // Closing the window is one way to be done with the welcome.
+        if cx.global::<Shell>().greeted && shortcuts::welcome_is_due(cx) {
+            shortcuts::close_welcome(cx);
+        }
+        if super::closing_quits(cx) {
+            leaving::finish_saving(left, window, cx, super::end_now);
+        } else {
+            cx.global_mut::<Shell>().main = Slot::Closed;
+            remember_and_remove(window, cx);
+            super::main_window_closed(cx);
+        }
+    });
 }
 
 fn remember_and_remove(window: &mut Window, cx: &mut App) {

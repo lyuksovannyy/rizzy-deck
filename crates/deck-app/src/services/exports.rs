@@ -29,6 +29,13 @@ const KEPT: usize = 20;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ExportId(u64);
 
+impl ExportId {
+    /// Its number, to tell apart what is drawn for each.
+    pub fn number(self) -> u64 {
+        self.0
+    }
+}
+
 /// Saves something. It is called again if the user tries again. It blocks, calls the second argument a few times
 /// a second, and ends early when the first is set, with nothing changed.
 pub type ExportWork = Arc<

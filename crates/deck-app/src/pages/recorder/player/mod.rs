@@ -8,32 +8,44 @@
 //! - `transport` has the time, the volume and the layout.
 //! - `tracks` lists the videos and sounds.
 //! - `actions` has what can be done with one of them.
+//! - `editing` trims the recording, with a [timeline](super::timeline) in the place of the time.
+//! - `saving` makes versions and copies of it, and plays the versions.
 //! - [`keys`] has all keys.
 //!
 //! How a recording is watched is kept beside it, in its [`TakeView`]. The volume, and the layout for
 //! recordings without one of their own, are in the [`PlaybackSettings`].
 
 mod actions;
+mod editing;
 pub mod keys;
+mod saving;
 mod stage;
 mod tracks;
 mod transport;
 
-use self::keys::Press;
+pub use self::editing::Soon;
+pub(super) use self::editing::length_of;
+pub(super) use self::saving::progress_words;
+
+use self::editing::Editing;
+use self::keys::{Press, When};
+use self::saving::SaveAct;
 use self::stage::Arranging;
 use super::library::Session;
 use super::picture::to_picture;
 use super::text::count;
+use super::timeline::Edge;
 use super::widgets::{PANEL_INSET, Tone, line, slim_note};
 use crate::bridge;
 use crate::services::{Diagnostic, Loaded, PlaybackError, PlaybackSettings, ServiceId, Services};
 use crate::theme::{ActiveTokens as _, radius, u};
 use deck_core::flume;
 use deck_recorder::takes::{
-    Halt, LayoutMode, MAX_SOUNDS, Media, OpenedTake, PlayView, Player, PlayerEvent, PlayerState,
-    ProblemWith, Seek, Shown, StageSize, Take, TakeStore, TakeView, ranks,
+    Edit, EditsFile, Halt, LayoutMode, MAX_SOUNDS, Media, OpenedTake, PlayView, Player,
+    PlayerEvent, PlayerState, ProblemWith, Seek, Shown, StageSize, Take, TakeStore, TakeView,
+    ranks,
 };
-use deck_recorder::{CanvasSize, RecorderError};
+use deck_recorder::{CanvasSize, Manifest, RecorderError};
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::slider::{SliderEvent, SliderState};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -56,7 +68,17 @@ const PATIENCE: Duration = Duration::from_millis(300);
 pub enum PlayerRequest {
     /// Open this file, or folder, with another program.
     Open(PathBuf),
+    /// Its versions, what is played or edited, or how a save goes on have changed.
+    Changed,
 }
+
+/// Undoes the last change to the recording. The page has something else for these keys.
+#[derive(Clone, PartialEq, Default, Debug, gpui_kit::Action)]
+#[action(namespace = recording_player)]
+pub struct UndoEdit;
+
+/// The key context while a recording is edited.
+pub(super) const EDITOR: &str = "RecordingEditor";
 
 /// Why there is no player, for the user.
 #[derive(Debug, Clone, PartialEq)]
@@ -176,8 +198,21 @@ type Fresh = Arc<Mutex<BTreeMap<usize, Arc<RenderImage>>>>;
 /// A player that is open, and what it tells.
 struct Open {
     player: Player,
+    /// What it was told to play of the recording.
+    edit: Edit,
     _pictures: Task<()>,
     _events: Task<()>,
+}
+
+/// What is not written yet.
+#[derive(Debug, Clone, Copy, Default)]
+struct Dirty {
+    /// How the recording is watched.
+    view: bool,
+    settings: bool,
+    /// What is changed about it, and which version that is about.
+    draft: bool,
+    base: bool,
 }
 
 /// Looking into the files, which is given up when this goes.
@@ -223,12 +258,25 @@ pub struct RecordingPlayer {
     /// The videos and sounds that cannot be read, and why.
     unreadable: HashMap<String, String>,
     store: Option<TakeStore>,
+    /// Its folder cannot be written to.
+    is_read_only: bool,
     /// Why what is changed here is not kept.
     not_kept: Vec<String>,
     view: TakeView,
     settings: PlaybackSettings,
-    /// What has to be saved: the view of the recording, and the settings.
-    unsaved: (bool, bool),
+    unsaved: Dirty,
+    /// The version that is played; `None` for the recording. While that is edited, it is always itself.
+    watched: Option<u32>,
+    /// The recording itself, also while a version is played: every edit counts from it.
+    original: Option<Arc<Take>>,
+    edits: EditsFile,
+    /// What the user has changed; [`EditsFile::base`] says of what.
+    edit: Edit,
+    editing: Option<Editing>,
+    /// The changes that are being saved.
+    on_its_way: Option<Edit>,
+    /// What to do once the recording is read.
+    soon: Option<Soon>,
     open: Option<Open>,
     state: PlayerState,
     pictures: BTreeMap<usize, Arc<RenderImage>>,
@@ -274,6 +322,9 @@ pub struct RecordingPlayer {
     refused: flume::Sender<RecorderError>,
     _refused: Task<()>,
     _save: Option<Task<()>>,
+    /// Reads again what is beside the recording.
+    _look: Option<Task<()>>,
+    _exports: Task<()>,
     _quit: Subscription,
 }
 
@@ -296,7 +347,7 @@ impl RecordingPlayer {
             if (volume - this.settings.volume).abs() > 0.001 {
                 this.settings.volume = volume;
                 this.settings.is_muted = false;
-                this.unsaved.1 = true;
+                this.unsaved.settings = true;
                 this.changed(cx);
             }
         })
@@ -314,6 +365,12 @@ impl RecordingPlayer {
             this.services.playback.finish_views(None, QUIT_LIMIT);
             async {}
         });
+        let exports = services.exports.events();
+        let _exports = bridge::deliver(exports, cx, |this: &mut Self, exports, cx| {
+            for export in exports {
+                this.on_export(&export, cx);
+            }
+        });
         let mut this = Self {
             session,
             status: Status::Opening { is_slow: false },
@@ -321,10 +378,18 @@ impl RecordingPlayer {
             media: None,
             unreadable: HashMap::new(),
             store: None,
+            is_read_only: false,
             not_kept: Vec::new(),
             view: TakeView::default(),
             settings,
-            unsaved: (false, false),
+            unsaved: Dirty::default(),
+            watched: None,
+            original: None,
+            edits: EditsFile::default(),
+            edit: Edit::default(),
+            editing: None,
+            on_its_way: None,
+            soon: None,
             open: None,
             state: PlayerState::default(),
             pictures: BTreeMap::new(),
@@ -356,6 +421,8 @@ impl RecordingPlayer {
             refused,
             _refused,
             _save: None,
+            _look: None,
+            _exports,
             _quit,
             services,
         };
@@ -377,35 +444,80 @@ impl RecordingPlayer {
         self.focus.clone()
     }
 
+    /// Opens it again from the start, paused at this time.
+    fn reopen(&mut self, at: Duration, cx: &mut Context<Self>) {
+        self.loading = None;
+        self.open = None;
+        self.pictures.clear();
+        self.state = PlayerState::default();
+        self.position = at;
+        self.is_seeking = false;
+        self.solo = None;
+        self.arranging = None;
+        self.plays_soon = false;
+        self.status = Status::Opening { is_slow: false };
+        if self.is_shown {
+            self.load(cx);
+        }
+        cx.notify();
+    }
+
     fn load(&mut self, cx: &mut Context<Self>) {
         self.status = Status::Opening { is_slow: false };
         let playback = self.services.playback.clone();
         let session = self.session.clone();
+        let watched = self.watched;
         let halt = Halt::default();
         let (reading, ended) = flume::bounded::<()>(1);
         let stop = halt.clone();
         let task = cx.spawn(async move |this, cx| {
             // What is in it is known at once, also where it cannot be played.
-            let (folder, manifest) = (session.folder.clone(), session.manifest.clone());
             let is_foreign = session.is_foreign;
             let (before, looking) = (playback.clone(), reading.clone());
             let looked = cx.background_spawn(async move {
                 let _looking = looking;
+                let (folder, mut manifest) = (session.folder, session.manifest);
                 // It may have been watched a moment ago.
                 before.finish_views(Some(&folder), QUIT_LIMIT);
                 let opened = TakeStore::open(&folder, is_foreign);
-                (opened, Take::load(&folder, &manifest).ok())
+                if opened.was_completed
+                    && let Ok(new) = Manifest::load(&folder)
+                {
+                    manifest = new;
+                }
+                let original = Take::load(&folder, &manifest).ok();
+                let version = watched.and_then(|number| opened.edits.version(number));
+                let version = version.and_then(|version| {
+                    let found = opened.store.version(version);
+                    found.inspect_err(|error| log::warn!("{error}")).ok()
+                });
+                let is_version = version.is_some();
+                let (folder, manifest) = version.unwrap_or((folder, manifest));
+                let take = match is_version {
+                    true => Take::load(&folder, &manifest).ok(),
+                    false => original.clone(),
+                };
+                (opened, original, take, is_version, folder, manifest)
             });
-            let (opened, take) = looked.await;
+            let (opened, original, take, is_version, folder, manifest) = looked.await;
             // It fails when the player is gone, and so do the others.
             let _ = this.update(cx, |this, cx| {
                 this.take_over(opened);
+                this.original = original.map(Arc::new);
                 this.take = take.map(Arc::new);
+                if !is_version && this.watched.take().is_some() {
+                    let notify = &this.services.notify;
+                    notify.error(
+                        "The version cannot be played",
+                        "Its files were moved or deleted.",
+                    );
+                }
+                cx.emit(PlayerRequest::Changed);
                 cx.notify();
             });
             let loading = cx.background_spawn(async move {
                 let _reading = reading;
-                playback.load(&session.folder, &session.manifest, &stop)
+                playback.load(&folder, &manifest, &stop)
             });
             let slow = cx.spawn({
                 let this = this.clone();
@@ -432,15 +544,24 @@ impl RecordingPlayer {
 
     /// What is kept beside the recording.
     fn take_over(&mut self, opened: OpenedTake) {
-        let lost = "How a recording is watched is back to the defaults";
+        let lost = "How a recording is watched is back to the defaults, and changes that were not \
+                    saved are gone";
         for file in &opened.set_aside {
             let problem = Diagnostic::set_aside(ServiceId::Recorder, file, lost);
             self.services.diagnostics.report(problem);
         }
         self.not_kept = opened.problems;
         // Something was changed before this was read.
-        if !self.unsaved.0 {
+        if !self.unsaved.view {
             self.view = opened.view;
+        }
+        let base = self.edits.base;
+        self.edits = opened.edits;
+        if self.unsaved.base {
+            self.edits.base = base;
+        }
+        if !self.unsaved.draft {
+            self.edit = self.edits.draft.clone();
         }
         self.store = Some(opened.store);
     }
@@ -456,17 +577,24 @@ impl RecordingPlayer {
                 self.unreadable = unreadable
                     .map(|(id, error)| (id, super::text::sentence(&error.to_string())))
                     .collect();
-                self.take = Some(Arc::new(take));
+                let take = Arc::new(take);
+                if self.watched.is_none() {
+                    self.original = Some(take.clone());
+                }
+                self.take = Some(take);
                 self.media = Some(media);
                 self.status = Status::Ready;
                 self.open_player(cx);
+                self.fill_timeline(cx);
             }
             Err(error) => {
                 log::info!("{} is not played: {error}", self.session.folder.display());
                 self.plays_soon = false;
+                self.soon = None;
                 self.status = Status::Failed(Trouble::of(&error));
             }
         }
+        cx.emit(PlayerRequest::Changed);
         cx.notify();
     }
 
@@ -510,13 +638,10 @@ impl RecordingPlayer {
         };
         let events = player.events();
         self.state = player.state();
-        if !self.position.is_zero() {
-            // It goes on where it was when the page was left.
-            player.seek(self.position, Seek::Exact);
-        }
         self.told = None;
         self.open = Some(Open {
             player,
+            edit: Edit::default(),
             _pictures: bridge::deliver(woken, cx, move |this: &mut Self, _, cx| {
                 let mut fresh = fresh.lock().unwrap_or_else(PoisonError::into_inner);
                 this.pictures.append(&mut fresh);
@@ -532,6 +657,13 @@ impl RecordingPlayer {
                 }
             }),
         });
+        self.tell_edit();
+        if !self.position.is_zero()
+            && let Some(player) = self.player()
+        {
+            // It goes on where it was when the page was left.
+            player.seek(self.position, Seek::Exact);
+        }
         self.tell();
         if self.videos().is_empty() {
             self.play_if_asked(cx);
@@ -548,24 +680,34 @@ impl RecordingPlayer {
 
     fn on_event(&mut self, event: PlayerEvent, cx: &mut Context<Self>) {
         match event {
-            PlayerEvent::Position(position) => {
+            PlayerEvent::Position(_) => {
                 if !self.is_seeking {
-                    self.position = position;
+                    self.follow_position();
+                    self.sync_timeline(cx);
                     self.transport.update(cx, |_, cx| cx.notify());
                 }
             }
             PlayerEvent::State(state) => {
-                if !self.is_seeking {
-                    self.position = state.position;
-                }
                 self.state = state;
+                if !self.is_seeking {
+                    self.follow_position();
+                }
+                self.sync_timeline(cx);
                 if !self.state.problems.is_empty() {
                     // There may be no picture to wait for.
                     self.play_if_asked(cx);
                 }
                 cx.notify();
             }
-            PlayerEvent::KeyPictures(_) => {}
+            PlayerEvent::KeyPictures(_) => self.sync_timeline(cx),
+        }
+    }
+
+    /// Takes the position of the player, unless it is still from before the last time that was asked for. Keys that
+    /// go on from there may follow each other faster than it answers.
+    fn follow_position(&mut self) {
+        if let Some(position) = self.player().and_then(Player::settled_position) {
+            self.position = position;
         }
     }
 
@@ -589,6 +731,9 @@ impl RecordingPlayer {
             self.leave_full_screen(window);
             self.arranging = None;
             self.is_seeking = false;
+            if let Some(editing) = &mut self.editing {
+                editing.let_go();
+            }
             self.plays_soon = false;
             self.open = None;
             self.pictures.clear();
@@ -603,8 +748,9 @@ impl RecordingPlayer {
     /// The files are closed once [`Leaving::close`] returns, which may take a moment.
     pub fn give_up(&mut self, window: &mut Window) -> Leaving {
         self.leave_full_screen(window);
-        self.unsaved.0 = false;
+        (self.unsaved.view, self.unsaved.draft) = (false, false);
         self.store = None;
+        self.editing = None;
         self.pictures.clear();
         let loading = self.loading.take();
         Leaving {
@@ -707,6 +853,7 @@ impl RecordingPlayer {
         if let Some(player) = self.player() {
             player.seek(at, how);
             self.position = at;
+            self.sync_timeline(cx);
             self.transport.update(cx, |_, cx| cx.notify());
         }
     }
@@ -725,11 +872,36 @@ impl RecordingPlayer {
         marks.filter(|(at, _)| *at <= self.length()).collect()
     }
 
+    /// Does what was asked for before the recording was read, if that is over.
+    pub fn carry_out(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.store.is_none() || self.status != Status::Ready {
+            return;
+        }
+        match self.soon.take() {
+            Some(Soon::Edit(base)) => self.begin_editing(base, cx),
+            Some(Soon::SaveAs) => {
+                self.save_with(SaveAct::Elsewhere, window, cx);
+            }
+            None => {}
+        }
+    }
+
+    /// Does this as soon as the recording is read.
+    pub fn ask_for(&mut self, what: Soon, window: &mut Window, cx: &mut Context<Self>) {
+        if self.has_failed() {
+            return;
+        }
+        self.soon = Some(what);
+        self.carry_out(window, cx);
+    }
+
     fn skip_to_mark(&mut self, way: i32, cx: &mut Context<Self>) {
         /// One that was passed so shortly ago is skipped, so that going back twice goes back two.
         const JUST_PASSED: Duration = Duration::from_millis(1500);
-        let marks = self.marks();
-        let mut times = marks.iter().map(|(at, _)| *at);
+        let (marks, kept) = (self.marks(), self.kept());
+        let times = marks.iter().map(|(at, _)| *at);
+        // One that is cut off cannot be gone to.
+        let mut times = times.filter(|at| (kept.start..=kept.end).contains(at));
         let now = self.position;
         let to = if way > 0 {
             times.find(|at| *at > now)
@@ -760,6 +932,7 @@ impl RecordingPlayer {
     pub fn show_alone(&mut self, tile: Option<usize>, cx: &mut Context<Self>) {
         self.is_used = true;
         self.solo = tile.filter(|_| tile != self.solo);
+        self.sync_timeline(cx);
         cx.notify();
     }
 
@@ -783,15 +956,15 @@ impl RecordingPlayer {
         } else {
             self.view.layout = Some(mode);
             self.settings.layout = mode;
-            self.unsaved.1 = true;
+            self.unsaved.settings = true;
         }
-        self.unsaved.0 = true;
+        self.unsaved.view = true;
         self.changed(cx);
     }
 
     fn toggle_mute(&mut self, cx: &mut Context<Self>) {
         self.settings.is_muted = !self.settings.is_muted;
-        self.unsaved.1 = true;
+        self.unsaved.settings = true;
         self.changed(cx);
     }
 
@@ -825,11 +998,18 @@ impl RecordingPlayer {
     }
 
     fn on_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(press) = keys::pressed(&event.keystroke, self.arranging.is_some()) else {
+        let now = match (&self.arranging, &self.editing) {
+            (Some(_), _) => When::Arranging,
+            (None, Some(_)) => When::Editing,
+            (None, None) => When::Watching,
+        };
+        let Some(press) = keys::pressed(&event.keystroke, now) else {
             return;
         };
-        // On a button Space presses that button, and nothing else.
-        if press == Press::Play && !self.focus.is_focused(window) {
+        // On a button Space presses that button, and nothing else. An edge of the timeline is no button.
+        let on_edge = (self.editing.as_ref())
+            .is_some_and(|editing| editing.timeline.read(cx).has_keyboard(window));
+        if press == Press::Play && !self.focus.is_focused(window) && !on_edge {
             return;
         }
         if self.press(press, event.is_held, window, cx) {
@@ -851,7 +1031,14 @@ impl RecordingPlayer {
             // Nothing would show that it is on, and the next recording would be silent.
             Press::Mute if !self.has_controls() => return false,
             // These go back and forth, so they do it once. The key is still ours.
-            Press::Play | Press::Video(_) | Press::Mute | Press::FullScreen | Press::Back
+            Press::Play
+            | Press::Video(_)
+            | Press::Mute
+            | Press::FullScreen
+            | Press::Back
+            | Press::Edit
+            | Press::SaveVersion
+            | Press::SaveAs
                 if is_held => {}
             Press::Play => self.toggle_play(cx),
             Press::Skip(seconds) => {
@@ -868,8 +1055,8 @@ impl RecordingPlayer {
                     player.step(pictures);
                 }
             }
-            Press::Start => self.seek(Duration::ZERO, Seek::Exact, cx),
-            Press::End => self.seek(self.length(), Seek::Exact, cx),
+            Press::Start => self.seek(self.kept().start, Seek::Exact, cx),
+            Press::End => self.seek(self.kept().end, Seek::Exact, cx),
             Press::Mark(way) => self.skip_to_mark(way, cx),
             Press::Video(rank) => {
                 let Some(tile) = self.ranked(rank) else {
@@ -887,6 +1074,26 @@ impl RecordingPlayer {
             Press::Move(x, y) => return self.nudge((x, y), cx),
             Press::Resize(by) => return self.grow(by, cx),
             Press::Back => return self.step_back(window, cx),
+            Press::Edit if self.is_editing() => self.leave_editing(window, cx),
+            Press::Edit => {
+                if self.why_not_edit().is_some() {
+                    return false;
+                }
+                self.begin_editing(self.watched, cx);
+            }
+            Press::SetStart => self.trim_here(Edge::Start, cx),
+            Press::SetEnd => self.trim_here(Edge::End, cx),
+            Press::ClearTrim => self.clear_trim(cx),
+            Press::Undo => self.undo(false, cx),
+            Press::Redo => self.undo(true, cx),
+            Press::Zoom(is_closer) => {
+                if let Some(editing) = &self.editing {
+                    let timeline = editing.timeline.clone();
+                    timeline.update(cx, |timeline, cx| timeline.zoom(is_closer, cx));
+                }
+            }
+            Press::SaveVersion => return self.save_with(SaveAct::Version, window, cx),
+            Press::SaveAs => return self.save_with(SaveAct::Elsewhere, window, cx),
         }
         true
     }
@@ -898,6 +1105,8 @@ impl RecordingPlayer {
             self.leave_full_screen(window);
         } else if self.solo.is_some() {
             self.show_alone(None, cx);
+        } else if self.is_editing() {
+            self.leave_editing(window, cx);
         } else {
             return false;
         }
@@ -936,12 +1145,22 @@ impl RecordingPlayer {
 
     /// Saves what was changed. Before another recording is opened, which goes on with the same settings.
     pub fn save(&mut self) {
-        let (view, settings) = std::mem::take(&mut self.unsaved);
-        if let Some(store) = self.store.as_ref().filter(|_| view) {
-            // The disk may be slow, so that is not done here.
-            let refused = self.refused.clone();
-            let playback = &self.services.playback;
-            playback.keep_view(store.clone(), self.view.clone(), refused);
+        let Dirty {
+            view,
+            settings,
+            draft,
+            base,
+        } = std::mem::take(&mut self.unsaved);
+        // The disk may be slow, so that is not done here.
+        let playback = &self.services.playback;
+        let store = self.store.as_ref().filter(|_| !self.is_read_only);
+        if let Some(store) = store.filter(|_| view) {
+            playback.keep_view(store.clone(), self.view.clone(), self.refused.clone());
+        }
+        if let Some(store) = store.filter(|_| draft) {
+            let base = base.then_some(self.edits.base);
+            let (store, edit) = (store.clone(), self.edit.clone());
+            playback.keep_draft(store, edit, base, self.refused.clone());
         }
         if settings {
             let new = self.settings.clone();
@@ -957,12 +1176,12 @@ impl RecordingPlayer {
     fn not_saved(&mut self, error: &RecorderError, cx: &mut Context<Self>) {
         if !error.is_read_only() {
             let notify = &self.services.notify;
-            notify.error("The layout and volumes were not saved", error);
-        } else if self.store.take().is_some() {
+            notify.error("What you changed here was not kept", error);
+        } else if !std::mem::replace(&mut self.is_read_only, true) {
             // It would be the same with every change, so it is said once, where it is seen.
             log::info!("{error}");
-            let about = "Its folder cannot be written to. Your arrangement and volumes here are not \
-                         kept.";
+            let about = "Its folder cannot be written to. Your arrangement and volumes here, and what \
+                         you edit, are not kept.";
             self.not_kept.push(about.to_owned());
         }
         cx.notify();
@@ -1047,7 +1266,9 @@ impl Render for RecordingPlayer {
         }
         let tokens = cx.tokens().clone();
         let name = self.session.title(std::time::SystemTime::now());
-        let notes = self.render_notes(cx);
+        let mut notes = self.render_notes(cx);
+        notes.extend(self.render_saves(cx));
+        let edit_bar = self.render_edit_bar(cx);
         let bar = self.render_arrange_bar(cx);
         // One in the place of the other, so that the stage keeps its size and nothing jumps.
         let transport = self.has_controls().then(|| self.transport.clone());
@@ -1093,10 +1314,15 @@ impl Render for RecordingPlayer {
             .role(Role::Group)
             .aria_label(format!("Player of {name}"))
             .test_support()
-            .key_context("RecordingPlayer")
+            .key_context(match self.is_editing() {
+                // As in `EDITOR`.
+                true => "RecordingPlayer RecordingEditor",
+                false => "RecordingPlayer",
+            })
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::on_key))
             .on_action(cx.listener(Self::open_menu))
+            .on_action(cx.listener(|this, _: &UndoEdit, _, cx| this.undo(false, cx)))
             .w_full()
             .when(self.standing == Standing::Beside, |this| this.h_full())
             .flex()
@@ -1118,6 +1344,7 @@ impl Render for RecordingPlayer {
                         .children(notes),
                 )
             })
+            .children(edit_bar.map(|bar| div().flex_none().w_full().px(u(PANEL_INSET)).child(bar)))
             .child(screen)
             .when(tracks.is_none(), |this| this.pb(u(PANEL_INSET)))
             .when_some(tracks, |this, tracks| this.child(line(cx)).child(tracks))

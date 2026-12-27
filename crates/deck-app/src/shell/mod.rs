@@ -5,6 +5,7 @@
 
 mod clipboard_window;
 mod emoji_window;
+mod leaving;
 mod main_window;
 #[cfg(any(target_os = "macos", test))]
 mod menu;
@@ -25,7 +26,7 @@ use deck_core::flume::Receiver;
 use deck_core::renamed;
 use deck_core::settings::General;
 use gpui_kit::base::Root;
-use gpui_kit::{App, ClipboardItem, Global, WindowBounds, WindowHandle};
+use gpui_kit::{App, ClipboardItem, Global, Task, WindowBounds, WindowHandle};
 use std::time::Duration;
 
 /// Identifies the windows to the desktop, which finds the icon and the name of the application by
@@ -63,6 +64,8 @@ struct Shell {
     /// Where the main window was.
     bounds: Option<WindowBounds>,
     tray: Option<Tray>,
+    /// Waits for what is being saved, and then quits.
+    quits: Option<Task<()>>,
 }
 
 impl Global for Shell {}
@@ -86,6 +89,7 @@ pub fn install(requests: Receiver<Request>, cx: &mut App) {
         panel: None,
         bounds: None,
         tray: None,
+        quits: None,
     });
     bridge::deliver_to_app(requests, cx, |requests, cx| {
         for request in requests {
@@ -179,8 +183,9 @@ fn handle(request: Request, cx: &mut App) {
         }
         Request::Notify(notice) => notices::show(notice, cx),
         Request::Copy(text) => cx.write_to_clipboard(ClipboardItem::new_string(text)),
-        Request::Quit => quit(cx),
-        Request::Restart => end(cx, App::restart),
+        Request::Quit => leaving::quit(cx, end_now),
+        Request::End => end_now(cx),
+        Request::Restart => leaving::quit(cx, |cx| end(cx, App::restart)),
         Request::Remote(command, reply) => {
             let result = carry_out(command, cx);
             if reply.send(result).is_err() {
@@ -240,18 +245,21 @@ fn take_direct(cx: &mut App) -> bool {
     cx.has_global::<Shell>() && std::mem::take(&mut cx.global_mut::<Shell>().direct)
 }
 
-/// Ends the application, or keeps it running in the tray, after the main window was closed.
-fn main_window_closed(cx: &mut App) {
+/// Whether nothing would show that the application runs once the main window is closed, so that it ends as well.
+fn closing_quits(cx: &App) -> bool {
     let keep_running = Services::global(cx).settings.get::<General>().close_to_tray;
-    match tray_status(cx) {
-        Status::Shown if keep_running => {}
-        Status::Starting if keep_running => open_without_tray(cx),
-        // Without a tray icon there would be no way back.
-        _ => quit(cx),
+    // Without a tray icon there would be no way back.
+    !keep_running || !matches!(tray_status(cx), Status::Shown | Status::Starting)
+}
+
+/// Looks after an application whose main window was closed, and that goes on.
+fn main_window_closed(cx: &mut App) {
+    if tray_status(cx) == Status::Starting {
+        open_without_tray(cx);
     }
 }
 
-fn quit(cx: &mut App) {
+fn end_now(cx: &mut App) {
     end(cx, |cx| cx.quit());
 }
 

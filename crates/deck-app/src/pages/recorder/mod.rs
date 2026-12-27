@@ -26,7 +26,9 @@ mod stage;
 mod studio;
 mod text;
 mod thumbs;
+pub mod timeline;
 mod undo;
+mod versions;
 mod widgets;
 
 pub(crate) use text::avatar_hash;
@@ -44,10 +46,11 @@ use self::undo::Gone;
 use self::widgets::{FocusRows, Titled as _};
 use super::Page;
 use crate::services::{
-    CameraScene, Diagnostic, Media, MediaSource, Request, ServiceError, ServiceId, Services, Use,
+    CameraScene, Diagnostic, ExportState, Media, MediaSource, Request, ServiceError, ServiceId,
+    Services, Use,
 };
 use crate::theme::{ActiveTokens as _, text as size, u};
-use crate::ui::{EmptyState, PageScaffold, Removed, Unavailable};
+use crate::ui::{EmptyState, PageScaffold, Removed, Unavailable, Unsaved};
 use crate::{bridge, builtin_keys};
 use deck_core::APP_NAME;
 use deck_core::command::CommandId;
@@ -57,6 +60,7 @@ use deck_recorder::{
     Scene, SceneCollection, SceneId, SceneItem, SourceSpec, SourceStatus, StartOptions,
 };
 use deck_sunbird::protocol::{Call, Participant};
+use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::button::Button;
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::*;
@@ -147,6 +151,8 @@ pub struct RecorderPage {
     focus: FocusHandle,
     /// Gets the keyboard as soon as the page is drawn.
     next_focus: Option<FocusHandle>,
+    /// What on the page had the keyboard last. It gets it back from a dialog that closes.
+    last_focus: Option<FocusHandle>,
     scenes_focus: FocusHandle,
     /// Where the active scene and the selected source are in their lists, for their menus.
     current_scene: FocusHandle,
@@ -190,6 +196,8 @@ impl Page for RecorderPage {
             builtin_keys::SET_MARK.bind(SetMark, Some("Recorder"), cx),
             builtin_keys::DUPLICATE_SOURCE.bind(DuplicateItem, Some("Recorder"), cx),
             builtin_keys::UNDO_REMOVAL.bind(UndoRemoval, Some("Recorder"), cx),
+            // Deeper in the window, so it goes before the one above.
+            builtin_keys::UNDO_EDIT.bind(player::UndoEdit, Some(player::EDITOR), cx),
         ]);
     }
 
@@ -225,7 +233,10 @@ impl Page for RecorderPage {
             // Whoever gets it as planned gets it before this.
             cx.defer_in(window, move |this, window, cx| {
                 if this.is_shown && this.next_focus.is_none() && window.focused(cx) == lost {
-                    this.fallback_focus().focus(window, cx);
+                    let last = this.last_focus.take();
+                    let last = last.filter(|focus| focus.is_rendered(window));
+                    let focus = last.unwrap_or_else(|| this.fallback_focus());
+                    focus.focus(window, cx);
                 }
             });
         })
@@ -292,6 +303,23 @@ impl Page for RecorderPage {
         )
         .detach();
         bridge::deliver(
+            services.exports.events(),
+            cx,
+            |this: &mut Self, exports, cx| {
+                for export in exports {
+                    if matches!(export.state, ExportState::Saved(_) | ExportState::Cancelled) {
+                        // The service has told the user.
+                        this.services.exports.dismiss(export.id);
+                    }
+                    if export.state.is_over() {
+                        this.scan_recordings(cx);
+                    }
+                }
+                cx.notify();
+            },
+        )
+        .detach();
+        bridge::deliver(
             services.shortcuts.subscribe(),
             cx,
             |this: &mut Self, _, cx| this.follow_shortcuts(cx),
@@ -336,6 +364,7 @@ impl Page for RecorderPage {
             is_shown: false,
             focus: cx.focus_handle(),
             next_focus: None,
+            last_focus: None,
             scenes_focus: widgets::list_focus(cx),
             current_scene: cx.focus_handle(),
             current_item: cx.focus_handle(),
@@ -406,6 +435,11 @@ impl Page for RecorderPage {
 
     fn initial_focus(&self) -> Option<FocusHandle> {
         Some(self.focus.clone())
+    }
+
+    fn unsaved(&self, cx: &mut Context<Self>) -> Option<Unsaved> {
+        let player = self.recordings.player.clone()?;
+        player.update(cx, |player, cx| player.unsaved(cx))
     }
 }
 
@@ -1109,8 +1143,16 @@ impl Render for RecorderPage {
                 }
             }));
         self.follow_player(window, cx);
+        if self.focus.contains_focused(window, cx) {
+            self.last_focus = window.focused(cx);
+        }
         if let Some(focus) = self.next_focus.take() {
-            window.defer(cx, move |window, cx| focus.focus(window, cx));
+            // A question keeps the keyboard until it is answered.
+            if window.has_active_dialog(cx) {
+                self.last_focus = Some(focus);
+            } else {
+                window.defer(cx, move |window, cx| focus.focus(window, cx));
+            }
         }
         let content = match (&self.recorder, self.view) {
             (_, View::Recordings) => self.render_recordings(window, cx),

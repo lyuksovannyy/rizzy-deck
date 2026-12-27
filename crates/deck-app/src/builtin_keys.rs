@@ -44,6 +44,10 @@ pub enum Where {
     Player,
     /// There, while the videos of a custom layout are moved.
     Arranging,
+    /// There, while the recording is edited.
+    Editing,
+    /// On the start or the end of what is kept, in the timeline.
+    TimelineEdge,
     /// On the page Radial Menus.
     Radial,
     /// On the page AI, or in the answer that the palette shows.
@@ -71,7 +75,12 @@ impl Where {
             Self::Mixer => "Mixer",
             Self::Soundboard => "Soundboard",
             Self::Macros | Self::MacroList | Self::MacroActions => "Macros",
-            Self::Recorder | Self::Recordings | Self::Player | Self::Arranging => "Recorder",
+            Self::Recorder
+            | Self::Recordings
+            | Self::Player
+            | Self::Arranging
+            | Self::Editing
+            | Self::TimelineEdge => "Recorder",
             Self::Radial => "Radial Menus",
             Self::Ai => "AI",
             Self::Extensions => "Extensions",
@@ -258,6 +267,8 @@ builtin_keys! {
     GO_TO_PLAYER: Recordings, "Enter", "Go to the player";
     DELETE_RECORDING: Recordings, "Delete", "Delete";
     DELETE_RECORDING_TOO: Recordings, "Backspace", "Delete";
+    EDIT_CHOSEN: Recordings, "E", "Edit";
+    RENAME_VERSION: Recordings, "F2", "Rename";
 
     PLAY_RECORDING: Player, "Space", "Play or pause";
     SKIP_BACK: Player, "Left", "Back 5 s";
@@ -284,6 +295,8 @@ builtin_keys! {
     MUTE_PLAYER: Player, "M", "Mute";
     FULL_SCREEN: Player, "F", "Full screen";
     STEP_BACK: Player, "Escape", "One step back";
+    EDIT_RECORDING: Player, "E", "Edit";
+    SAVE_COPY: Player, "Mod+Shift+S", "Save as";
     MOVE_VIDEO_LEFT: Arranging, "Left", "Move";
     MOVE_VIDEO_RIGHT: Arranging, "Right", "Move";
     MOVE_VIDEO_UP: Arranging, "Up", "Move";
@@ -295,6 +308,22 @@ builtin_keys! {
     SHRINK_VIDEO: Arranging, "Minus", "Make smaller";
     ENLARGE_VIDEO: Arranging, "Equal", "Make larger";
     ENLARGE_VIDEO_TOO: Arranging, "Shift+Equal", "Make larger";
+    SET_START: Editing, "I", "Set the start here";
+    SET_END: Editing, "O", "Set the end here";
+    CLEAR_TRIM: Editing, "X", "Clear the trim";
+    SAVE_VERSION: Editing, "Mod+S", "Save as a version";
+    UNDO_EDIT: Editing, "Mod+Z", "Undo";
+    REDO_EDIT: Editing, "Mod+Shift+Z", "Redo";
+    REDO_EDIT_TOO: Editing, "Mod+Y", "Redo";
+    ZOOM_IN: Editing, "Equal", "Zoom in";
+    ZOOM_IN_TOO: Editing, "Shift+Equal", "Zoom in";
+    ZOOM_OUT: Editing, "Minus", "Zoom out";
+    EDGE_BACK: TimelineEdge, "Left", "Move by one picture";
+    EDGE_FORWARD: TimelineEdge, "Right", "Move by one picture";
+    EDGE_FAR_BACK: TimelineEdge, "Shift+Left", "Move by one second";
+    EDGE_FAR_FORWARD: TimelineEdge, "Shift+Right", "Move by one second";
+    EDGE_TO_START: TimelineEdge, "Home", "Move as far as it goes";
+    EDGE_TO_END: TimelineEdge, "End", "Move as far as it goes";
 
     MOVE_ITEM_LEFT: Radial, "Alt+Left", "Move";
     MOVE_ITEM_RIGHT: Radial, "Alt+Right", "Move";

@@ -97,7 +97,7 @@ impl RecordingPlayer {
             if gesture.has_moved {
                 (self.view.layout, self.view.custom) = gesture.before;
                 // What was dragged so far may have been saved already.
-                self.unsaved.0 = true;
+                self.unsaved.view = true;
                 self.changed(cx);
             }
         } else if arranging.selected.take().is_none() {
@@ -108,7 +108,7 @@ impl RecordingPlayer {
     /// Goes back to the custom layout of the settings, or to a spiral.
     fn reset_custom(&mut self, cx: &mut Context<Self>) {
         self.view.custom = None;
-        self.unsaved.0 = true;
+        self.unsaved.view = true;
         self.changed(cx);
     }
 
@@ -120,7 +120,7 @@ impl RecordingPlayer {
         let usual = CustomLayout::by_rank(&take, &videos, &places, self.size);
         self.settings.custom = Some(usual);
         self.settings.layout = LayoutMode::Custom;
-        self.unsaved.1 = true;
+        self.unsaved.settings = true;
         self.changed(cx);
         let notify = &self.services.notify;
         notify.success("Recordings without their own layout use this one", "");
@@ -145,7 +145,7 @@ impl RecordingPlayer {
         self.view.custom = Some(new);
         // It may have been the usual layout until now, which another one can take the place of.
         self.view.layout = Some(LayoutMode::Custom);
-        self.unsaved.0 = true;
+        self.unsaved.view = true;
         self.changed(cx);
     }
 

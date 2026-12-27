@@ -159,8 +159,10 @@ pub enum Request {
     Notify(Notice),
     /// Put a text on the clipboard.
     Copy(String),
-    /// End the process.
+    /// End the process, after asking about what is not saved.
     Quit,
+    /// End the process without a question: the session ends, and nobody may be there to answer.
+    End,
     /// End the process and start it again, for a service that can only start with it.
     Restart,
     /// Carry out a command of another process and tell it how it went.

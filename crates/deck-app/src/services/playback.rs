@@ -23,18 +23,20 @@ use deck_core::flume::Sender;
 use deck_core::paths::Paths;
 use deck_core::settings::{Section, SettingDescriptor, SettingsStore};
 use deck_recorder::takes::{
-    Arrangement, EditsFile, FfmpegMedia, FfmpegWriter, FileSettings, FileWriter, Halt, LayoutMode,
-    Media, OnPictures, Player, SaveJob, SaveNews, SaveProgress, SaveTo, SoundMaker, Take,
-    TakeStore, TakeView, VERSIONS_FOLDER, save,
+    Arrangement, Edit, EditsFile, FfmpegMedia, FfmpegWriter, FileSettings, FileWriter, Halt,
+    LayoutMode, Media, OnPictures, Player, SaveJob, SaveNews, SaveProgress, SaveTo, SoundMaker,
+    Take, TakeStore, TakeView, VERSIONS_FOLDER, save,
 };
 use deck_recorder::{EncoderCatalog, Ffmpeg, Manifest, RecorderError, RecorderSettings};
+use deck_soundboard::Waveform;
 use previews::Previews;
 use reading::Reading;
 use serde::{Deserialize, Serialize};
+use std::hash::{DefaultHasher, Hash, Hasher as _};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use views::Views;
+use views::{Kept, Views};
 
 /// Gives what reads the files. It may look for ffmpeg, which takes a moment, and is asked again for every
 /// recording, as the user may have installed it meanwhile.
@@ -136,6 +138,22 @@ struct Inner {
     previews: Previews,
     views: Views,
     reading: Reading,
+    /// Where the pictures of sounds are kept.
+    waveforms: PathBuf,
+}
+
+/// A name for something in the cache.
+fn hash_of(what: &impl Hash) -> String {
+    let mut hasher = DefaultHasher::new();
+    what.hash(&mut hasher);
+    format!("{:016x}", hasher.finish())
+}
+
+/// The name of the picture of a sound: another one once the file is another.
+fn waveform_name(file: &Path) -> Option<String> {
+    let data = file.metadata().ok()?;
+    let name = hash_of(&(file, data.len(), data.modified().ok()));
+    Some(format!("{name}.json"))
 }
 
 impl Playback {
@@ -154,6 +172,7 @@ impl Playback {
             previews: Previews::new(paths.cache_dir.join("recording-previews")),
             views: Views::new(notify),
             reading: Reading::default(),
+            waveforms: paths.cache_dir.join("recording-waveforms"),
         }))
     }
 
@@ -237,13 +256,48 @@ impl Playback {
 
     /// Deletes the pictures that are kept of a recording, after it was deleted. Not for the main thread.
     pub fn forget_preview(&self, folder: &Path) -> Result<(), RecorderError> {
+        let waveforms = self.waveforms_of(folder);
+        if let Err(error) = std::fs::remove_dir_all(&waveforms)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            log::warn!("{} is not deleted: {error}", waveforms.display());
+        }
         self.0.previews.forget(folder)
     }
 
     /// Writes how a recording is watched, soon and without blocking. Why that does not work goes to `refused`,
     /// or to the user if nobody is there any more.
     pub fn keep_view(&self, store: TakeStore, view: TakeView, refused: Sender<RecorderError>) {
-        self.0.views.keep(store, view, refused);
+        self.0.views.keep(store, Kept::View(view), refused);
+    }
+
+    /// The same for the changes the user is making, before they are saved as a version. [`Self::save`] waits for
+    /// it. Nothing is written if the recording was replaced since `store` was opened. `base` is the version that is
+    /// changed, or the recording, if that is another one than before.
+    pub fn keep_draft(
+        &self,
+        store: TakeStore,
+        draft: Edit,
+        base: Option<Option<u32>>,
+        refused: Sender<RecorderError>,
+    ) {
+        self.0.views.keep(store, Kept::Draft(draft, base), refused);
+    }
+
+    /// The picture of a sound of this recording, which is made once and kept in the cache. Reading an hour takes
+    /// some seconds, so it is not for the main thread. `None` if the file cannot be read, or once `halt` is set.
+    pub fn waveform(&self, folder: &Path, file: &Path, halt: &Halt) -> Option<Waveform> {
+        // Dropped last, when the file is closed.
+        let _reads = self.0.reading.begin(folder, halt)?;
+        let cache = self.waveforms_of(folder).join(waveform_name(file)?);
+        let goes_on = || !halt.is_set();
+        Waveform::load_or_compute_while(file, cache, &goes_on)
+            .inspect_err(|error| log::info!("no picture of {}: {error}", file.display()))
+            .ok()?
+    }
+
+    fn waveforms_of(&self, folder: &Path) -> PathBuf {
+        self.0.waveforms.join(hash_of(&folder))
     }
 
     /// Writes nothing more for this recording, which is about to be deleted. Not for the main thread.
@@ -291,6 +345,8 @@ impl Playback {
             Arc::new(move |halt: &Halt, progress: &mut dyn FnMut(SaveProgress)| {
                 let this = Self(this.upgrade().ok_or(RecorderError::Closed)?);
                 let folder = job.store.folder();
+                // A version becomes what is edited only if the draft on the disk is what it was made of.
+                this.finish_views(Some(folder), CLOSE_LIMIT);
                 if this.is_written(folder) {
                     return Err(PlaybackError::StillWritten);
                 }
@@ -362,6 +418,9 @@ pub struct PlaybackSettings {
     pub volume: f32,
     /// Whether the player is silent, with the volume kept.
     pub is_muted: bool,
+    /// The folder that something was last saved in with "Save as".
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub save_folder: Option<PathBuf>,
 }
 
 impl Default for PlaybackSettings {
@@ -371,6 +430,7 @@ impl Default for PlaybackSettings {
             custom: None,
             volume: 1.0,
             is_muted: false,
+            save_folder: None,
         }
     }
 }
@@ -420,6 +480,7 @@ mod tests {
             custom: Some(custom),
             volume: 0.5,
             is_muted: true,
+            save_folder: Some("/films".into()),
         };
         store.set(&changed).unwrap();
         assert_eq!(store.get::<PlaybackSettings>(), changed);
