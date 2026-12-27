@@ -2,6 +2,7 @@ use super::fake::{COIN_LORE, ECB, EXCHANGE_RATE_API, FRANKFURTER, NOW, TestClock
 use super::*;
 use deck_core::flume;
 use deck_math::convert_all;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 struct Stand {
@@ -9,6 +10,7 @@ struct Stand {
     world: Arc<World>,
     clock: Arc<TestClock>,
     folder: tempfile::TempDir,
+    is_allowed: Arc<AtomicBool>,
 }
 
 impl Stand {
@@ -16,19 +18,32 @@ impl Stand {
         let folder = tempfile::tempdir().unwrap();
         let (world, clock) = (Arc::new(World::default()), TestClock::new());
         let file = folder.path().join("cache/rates.json");
-        let rates = ExchangeRates::new(file, Some(world.clone()), clock.clone());
+        let is_allowed = Arc::new(AtomicBool::new(true));
+        let rates = Self::rates(file, &world, &clock, &is_allowed);
         Self {
             rates,
             world,
             clock,
             folder,
+            is_allowed,
         }
+    }
+
+    fn rates(
+        file: PathBuf,
+        world: &Arc<World>,
+        clock: &Arc<TestClock>,
+        is_allowed: &Arc<AtomicBool>,
+    ) -> ExchangeRates {
+        let is_allowed = is_allowed.clone();
+        let may_download = Arc::new(move || is_allowed.load(Ordering::SeqCst));
+        ExchangeRates::new(file, Some(world.clone()), clock.clone(), may_download)
     }
 
     /// The application started again.
     fn restarted(self) -> Self {
         let file = self.rates.file.clone();
-        let rates = ExchangeRates::new(file, Some(self.world.clone()), self.clock.clone());
+        let rates = Self::rates(file, &self.world, &self.clock, &self.is_allowed);
         Self { rates, ..self }
     }
 
@@ -333,6 +348,56 @@ fn offline_the_last_rates_are_used_with_their_age() {
     assert_eq!(note, "Rate of 27 Dec 2026, could not be updated");
     let note = stand.note("BTC", "USD");
     assert_eq!(note, "Price of 27 Dec 2026, 16:53, could not be updated");
+}
+
+#[test]
+fn old_rates_are_not_the_last_ones_while_newer_ones_are_on_their_way() {
+    let stand = Stand::new();
+    stand.refresh(true);
+    stand.clock.wait(7 * 24 * HOUR);
+    let stand = stand.restarted();
+    stand.world.hold(true);
+    let (done, finished) = flume::unbounded();
+    stand.rates.refresh(true, move || {
+        let _ = done.send(());
+    });
+    assert_eq!(stand.note("USD", "UAH"), "Rate of 27 Dec 2026, updating");
+    assert_eq!(
+        stand.note("BTC", "USD"),
+        "Price of 27 Dec 2026, 16:53, updating"
+    );
+    stand.world.hold(false);
+    while finished.recv_timeout(Duration::from_secs(20)).is_ok() {}
+    // The source was asked now, and these are what it has.
+    assert_eq!(
+        stand.note("USD", "UAH"),
+        "Rate of 27 Dec 2026, the last published"
+    );
+}
+
+#[test]
+fn who_forbids_it_meanwhile_stops_the_next_request() {
+    let stand = Stand::new();
+    stand.world.go_offline();
+    stand.world.hold(true);
+    let (done, finished) = flume::unbounded();
+    stand.rates.refresh(false, move || {
+        let _ = done.send(());
+    });
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while !stand.world.is_waiting() {
+        assert!(std::time::Instant::now() < deadline, "nobody is asked");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    stand.is_allowed.store(false, Ordering::SeqCst);
+    stand.world.hold(false);
+    while finished.recv_timeout(Duration::from_secs(20)).is_ok() {}
+    assert_eq!(stand.world.asked(), [Source::Frankfurter]);
+    assert!(!stand.rates.is_fetching());
+    // Allowed again, the others help out.
+    stand.is_allowed.store(true, Ordering::SeqCst);
+    let others = [Source::ExchangeRateApi, Source::Ecb];
+    assert_eq!(stand.refresh(false), others);
 }
 
 #[test]

@@ -5,7 +5,9 @@
 use super::keybindings::Bindings;
 use super::layouts::shortcut_setting;
 use super::money::{CurrencySettings, DOWNLOAD_RATES, MoneyProvider, open_settings};
-use super::rates::{ExchangeRates, FetchNow, RateCredit, RatesReport, Standing, credits_of};
+use super::rates::{
+    ExchangeRates, FetchNow, Permission, RateCredit, RatesReport, Standing, credits_of,
+};
 use super::state::lock;
 use super::{Extensions, sentence};
 use deck_core::command::CommandRegistry;
@@ -15,7 +17,7 @@ use deck_core::settings::{Section, SettingDescriptor, SettingKind, SettingsStore
 use deck_math::{
     AngleMode, Category, Clock, Conversion, Currency, Evaluation, Kind, MathError, MathErrorKind,
     MoneyInput, NumberFormat, Quote, RateProvider, Session, Value, amount_text, convert_all,
-    money_text, rate_text,
+    rate_text, typed_text,
 };
 use deck_palette::open::Opener;
 use deck_palette::providers::{
@@ -102,10 +104,16 @@ impl Section for CalculatorSettings {
                     ("plain", "1234.5"),
                 ]),
             )
-            .with_description("How results are shown. A copied result is always like 1234.5.")
+            .with_description("How results are shown, and how 1.000 and 1,000 are read in amounts of money. A copied result is always like 1234.5.")
             .with_keywords(["separator", "decimal", "thousands"]),
         ]
     }
+}
+
+/// Whether the settings allow to fetch rates at the moment.
+fn may_download(settings: &SettingsStore) -> Permission {
+    let settings = settings.clone();
+    Arc::new(move || settings.get::<CurrencySettings>().download_rates)
 }
 
 /// Where the calculator has its settings and rates from.
@@ -141,7 +149,7 @@ pub struct Money {
     /// What was read: the amount, and the currencies that it can be in, best first. The results are for the
     /// first one.
     pub input: MoneyInput,
-    /// The amount as it was understood, such as "10.30 USD".
+    /// The amount as it was understood, with all its digits, such as "10.30 USD".
     pub typed: String,
     /// One for each currency of the settings, in their order, without the one that was typed. Empty if there
     /// is no other one in the settings, or if there is a problem.
@@ -190,6 +198,12 @@ impl RateProvider for Asked {
 
 fn is_coin(code: &str) -> bool {
     Currency::find(code).is_some_and(Currency::is_crypto)
+}
+
+/// Whether the code of a currency is in a result, such as "20 USD/h".
+fn has_currency(result: &str) -> bool {
+    let mut words = result.split(|c: char| !c.is_alphanumeric());
+    words.any(|word| Currency::all().iter().any(|it| it.code() == word))
 }
 
 /// The calculator, which remembers its last answer ("ans") and variables ("x = 5") until the
@@ -311,7 +325,14 @@ impl Calculates for Calculator {
                 }
             }
         }
+        // "1.234 BTC" would be a thousand where the point groups.
+        let decimal = lock(&self.session).number_format().decimal_separator;
+        let typed = match decimal != '.' && has_currency(&result.copy_text) {
+            true => result.copy_text.replace('.', &decimal.to_string()),
+            false => String::new(),
+        };
         Some(CalcResult {
+            typed,
             display: result.formatted,
             copy: result.copy_text,
             expression: String::new(),
@@ -362,7 +383,7 @@ impl Calculator {
             };
             return Some(CalcProblem {
                 reason: "Exchange rates are off".into(),
-                detail: "Download them from Frankfurter and CoinLore".into(),
+                detail: "Download them from Frankfurter and CoinLore, or else ExchangeRate-API and the European Central Bank".into(),
                 fix: ItemAction::new("Turn On", turn_on),
             });
         }
@@ -420,20 +441,25 @@ impl Calculator {
         let source = self.source.as_ref()?;
         let settings = source.settings.get::<CalculatorSettings>();
         let targets = source.settings.get::<CurrencySettings>().targets();
-        let input = MoneyInput::parse(text, &targets)?;
+        let format = settings.number_format.format();
+        let input = MoneyInput::parse(text, &targets, format)?;
         self.follow_settings();
         // Such as "10 tr" with a variable "tr".
         if lock(&self.session).is_math_like(text) {
             return None;
         }
         let from = input.currency();
-        let format = settings.number_format.format();
-        self.refresh_rates(
-            targets
-                .iter()
-                .chain([&from])
-                .any(|currency| currency.is_crypto()),
-        );
+        if targets.iter().all(|to| *to == from) {
+            // There is nothing to fetch rates for, nor to say about them.
+            return Some(Money {
+                typed: typed_text(input.amount, from, format),
+                input,
+                results: Vec::new(),
+                problem: None,
+            });
+        }
+        let mut involved = targets.iter().chain([&from]);
+        self.refresh_rates(involved.any(|currency| currency.is_crypto()));
         let problem = self
             .rates_problem()
             .or_else(|| self.no_rate_for(from, source));
@@ -449,7 +475,7 @@ impl Calculator {
             }
         };
         Some(Money {
-            typed: money_text(input.amount, from, format),
+            typed: typed_text(input.amount, from, format),
             input,
             results,
             problem,
@@ -570,7 +596,8 @@ impl Finder {
     ) -> Self {
         let settings: SettingsStore = deps.settings.clone();
         let file = paths.cache_dir.join("palette/exchange-rates.json");
-        let rates = ExchangeRates::new(file, rates.fetch, rates.clock);
+        let may_download = may_download(&settings);
+        let rates = ExchangeRates::new(file, rates.fetch, rates.clock, may_download);
         let calculator = Calculator::with_settings(settings.clone(), rates);
         let settings_of_money = settings.clone();
         deps.start = start();
@@ -670,7 +697,9 @@ mod tests {
             settings.register::<CurrencySettings>();
             let world = Arc::new(world);
             let file = folder.path().join("rates.json");
-            let rates = ExchangeRates::new(file, Some(world.clone()), TestClock::new());
+            let may_download = may_download(&settings);
+            let rates =
+                ExchangeRates::new(file, Some(world.clone()), TestClock::new(), may_download);
             let calculator = Calculator::with_settings(settings.clone(), rates);
             let (changed, change) = deck_core::flume::unbounded();
             let show = Box::new(move || {
@@ -851,6 +880,52 @@ mod tests {
 
         for other in ["10", "10 us states", "10 usd to uah", "2 + 2", "10 min"] {
             assert_eq!(stand.calculator.money(other), None, "{other}");
+        }
+    }
+
+    #[test]
+    fn without_another_currency_nothing_is_fetched() {
+        let stand = Stand::new(World::default());
+        for list in [vec!["USD".to_owned()], Vec::new()] {
+            let list = deck_core::toml::Value::from(list);
+            stand.settings.set_value(CURRENCIES, list).unwrap();
+            for may_download in [false, true] {
+                (stand.settings.set_value(DOWNLOAD_RATES, may_download)).unwrap();
+                let money = stand.calculator.money("10 usd").unwrap();
+                assert_eq!((money.problem, money.results), (None, Vec::new()));
+            }
+        }
+        let rates = &stand.calculator.source.as_ref().unwrap().rates;
+        assert!(!rates.is_fetching());
+        assert_eq!(stand.world.asked(), []);
+    }
+
+    #[test]
+    fn an_amount_means_the_same_alone_and_in_a_conversion() {
+        let stand = Stand::new(World::default());
+        stand.fetch_for("1 EUR");
+        for (style, alone, typed) in [
+            ("comma_point", "1.25 USD", "1.00 EUR"),
+            ("point_comma", "1.250,00 USD", "1.000,00 EUR"),
+        ] {
+            (stand.settings.set_value("calculator.number_format", style)).unwrap();
+            assert_eq!(stand.money("1.000 eur")[0].0, alone);
+            let money = stand.calculator.money("1.000 eur").unwrap();
+            assert_eq!(money.typed, typed);
+            let explicit = stand.calculator.evaluate("1.000 eur to usd").unwrap();
+            assert_eq!(explicit.display, alone);
+        }
+        // Going on with a result, too.
+        let result = stand.calculator.evaluate("1,234 btc to btc").unwrap();
+        assert_eq!((&*result.copy, &*result.typed), ("1.234 BTC", "1,234 BTC"));
+        let again = stand
+            .calculator
+            .evaluate(&format!("{} to btc", result.typed));
+        assert_eq!(again.unwrap().copy, result.copy);
+        assert_eq!(stand.calculator.evaluate("1,5 km + 1 m").unwrap().typed, "");
+        // The heading has what was typed, not what it would be rounded to.
+        for (text, typed) in [("0,5 jpy", "0,5 JPY"), ("0,015 usd", "0,015 USD")] {
+            assert_eq!(stand.calculator.money(text).unwrap().typed, typed);
         }
     }
 

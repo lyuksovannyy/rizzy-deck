@@ -584,18 +584,29 @@ pub(super) struct ExchangeRates {
     clock: Arc<dyn Clock>,
     state: Arc<Mutex<State>>,
     changes: Bus<()>,
+    /// Whether the user allows to ask the sources.
+    may_download: Permission,
 }
 
+/// Asked before every request, because the answer can change while others are on their way.
+pub(super) type Permission = Arc<dyn Fn() -> bool + Send + Sync>;
+
 impl ExchangeRates {
-    /// Rates that are kept in `file` and come through `fetch`. Nothing is read or fetched before
-    /// [`Self::refresh`].
-    pub fn new(file: PathBuf, fetch: Option<Arc<dyn Fetch>>, clock: Arc<dyn Clock>) -> Self {
+    /// Rates that are kept in `file` and come through `fetch`, as long as `may_download` allows it. Nothing is
+    /// read or fetched before [`Self::refresh`].
+    pub fn new(
+        file: PathBuf,
+        fetch: Option<Arc<dyn Fetch>>,
+        clock: Arc<dyn Clock>,
+        may_download: Permission,
+    ) -> Self {
         Self {
             file,
             fetch,
             clock,
             state: Arc::default(),
             changes: Bus::new(),
+            may_download,
         }
     }
 
@@ -680,10 +691,13 @@ impl ExchangeRates {
         FetchNow::Started
     }
 
-    /// Asks the sources of a group one after the other until one has answered.
+    /// Asks the sources of a group one after the other until one has answered, or the user has forbidden it.
     fn load(&self, group: Group, wish: Wish) {
         // Each source once, whatever the clock does meanwhile.
         for _ in group.sources() {
+            if !(self.may_download)() {
+                break;
+            }
             let Some(source) = lock(&self.state).next(group, wish, self.now()) else {
                 break;
             };
@@ -831,16 +845,29 @@ impl ExchangeRates {
             }
             AsOf::Day(_) => format!("Rate of {moment}"),
         };
-        let has_failed = {
-            let state = lock(&self.state);
-            let mut failed = state.failures.keys();
-            failed.any(|source| quote.sources.contains(&source.id()))
-        };
+        let now = self.now();
+        let state = lock(&self.state);
+        let is_from = |source: &Source| quote.sources.contains(&source.id());
+        let is_updating = state.fetching.iter().any(|group| {
+            // The daily price of a coin gives way to a newer one.
+            group.sources().iter().any(is_from) || (*group == Group::Coins && has_coin)
+        });
+        // Rates of money that were not fetched lately may not be the last ones.
+        let money = Group::Money.sources();
+        let mut of_money = money.iter().filter(|source| is_from(source));
+        let is_current = of_money.all(|source| state.is_fresh(*source, MONEY_LASTS, now));
+        let has_failed = state
+            .failures
+            .keys()
+            .any(|source| is_from(source) || (!is_current && money.contains(source)));
+        drop(state);
         let is_old = matches!((as_of, today), (AsOf::Day(day), Some(today))
             if today.to_days() - day.to_days() >= 2);
-        if has_failed {
+        if is_updating {
+            note.push_str(", updating");
+        } else if has_failed {
             note.push_str(", could not be updated");
-        } else if is_old {
+        } else if is_old && is_current {
             note.push_str(", the last published");
         }
         note

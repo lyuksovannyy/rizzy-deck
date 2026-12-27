@@ -100,7 +100,9 @@ impl Stand {
         let view = self.view.clone();
         settle(cx, "showing them", |cx| {
             view.read_with(cx, |view, _| {
-                !view.rows().any(|row| row.title.starts_with("Getting"))
+                !view
+                    .rows()
+                    .any(|row| row.title.starts_with("Getting") || detail(row).contains("updating"))
             })
         });
     }
@@ -209,15 +211,15 @@ fn every_example_shows_the_amount_in_the_currencies_of_the_list(cx: &mut TestApp
         (
             "10 rub",
             &[
-                "\u{2248} 0.14 USD",
-                "\u{2248} 0.11 EUR",
+                "\u{2248} 0.139 USD",
+                "\u{2248} 0.111 EUR",
                 "\u{2248} 0.00000278 BTC",
             ],
         ),
         (
             "10 rup",
             &[
-                "\u{2248} 0.13 USD",
+                "\u{2248} 0.125 USD",
                 "\u{2248} 0.10 EUR",
                 "\u{2248} 0.0000025 BTC",
             ],
@@ -333,6 +335,16 @@ fn tab_completes_the_best_currency_and_a_row_any_other(cx: &mut TestAppContext) 
     // A name that is there in full also offers the longer ones.
     stand.type_text(cx, "10 dollar");
     assert_eq!(stand.completions(cx)[0], "AUD");
+    stand.press(cx, "tab");
+    assert_eq!(stand.typed(cx), "10 USD", "the one that is converted");
+    // The code of a coin is certain, and yet it may be the start of something else. Tab keeps it.
+    for (text, other) in [("10 pol", "PLN"), ("10 eth", "ETB")] {
+        stand.type_text(cx, text);
+        assert!(stand.selected(cx).starts_with("currency:to:"), "{text}");
+        assert!(stand.completions(cx).iter().any(|it| it == other), "{text}");
+        stand.press(cx, "tab");
+        assert_eq!(stand.typed(cx), text);
+    }
     // The list of the user comes first among equals.
     stand.type_text(cx, "10 us");
     assert_eq!(stand.completions(cx)[..2], ["USD", "USDT"]);
@@ -395,8 +407,8 @@ fn what_is_copied_is_what_the_action_says(cx: &mut TestAppContext) {
     let row = stand.row(cx, "currency:to:USD");
     let titles: Vec<_> = row.actions.iter().map(|it| it.title.to_string()).collect();
     let expected = [
-        "Copy 25,000.00",
-        "Copy Plain Number (25000.00)",
+        "Copy 25000.00",
+        "Copy as Shown (25,000.00)",
         "Copy with Code (25,000.00 USD)",
         "Copy Rate (1 BTC = 50,000 USD)",
         "Swap (0,5 USD to BTC)",
@@ -408,9 +420,9 @@ fn what_is_copied_is_what_the_action_says(cx: &mut TestAppContext) {
     assert_eq!(titles, expected);
     // Enter, the keys of the second action, and the panel.
     stand.press(cx, "enter");
-    stand.wait_for_clipboard(cx, "25,000.00");
-    stand.press(cx, mod_key!("enter"));
     stand.wait_for_clipboard(cx, "25000.00");
+    stand.press(cx, mod_key!("enter"));
+    stand.wait_for_clipboard(cx, "25,000.00");
     stand.choose(cx, "Copy with Code (25,000.00 USD)");
     stand.wait_for_clipboard(cx, "25,000.00 USD");
     stand.choose(cx, "Copy Rate (1 BTC = 50,000 USD)");
@@ -495,6 +507,14 @@ fn nothing_is_fetched_or_switched_on_by_accident(cx: &mut TestAppContext) {
     assert_eq!(stand.selected(cx), "currency:problem");
     let problem = stand.row(cx, "currency:problem");
     assert_eq!(problem.actions[0].title, "Turn On");
+    for source in [
+        "Frankfurter",
+        "CoinLore",
+        "ExchangeRate-API",
+        "European Central Bank",
+    ] {
+        assert!(detail(&problem).contains(source), "{source}");
+    }
     stand.press(cx, "enter");
     settle(cx, "switching the rates on", |cx| {
         stand.amounts(cx).len() == 2
@@ -527,7 +547,7 @@ fn missing_and_old_rates_are_said(cx: &mut TestAppContext) {
             .all(|it| !it.title.starts_with("Copy"))
     );
     let price = stand.row(cx, "currency:to:BTC");
-    assert_eq!(detail(&price), "1 USD = 0.00002 BTC \u{b7} Price of 16:53");
+    assert_eq!(detail(&price), "1 BTC = 50,000 USD \u{b7} Price of 16:53");
     stand.type_text(cx, "3 qnt");
     assert_eq!(stand.row(cx, "currency:problem").title, "No rate for QNT");
     assert!(stand.amounts(cx).is_empty());
@@ -551,7 +571,7 @@ fn without_a_network_at_first_there_is_a_reason(cx: &mut TestAppContext) {
     stand.type_text(cx, "10 usd");
     let problem = stand.row(cx, "currency:problem");
     assert_eq!(problem.title, "Exchange rates are not available");
-    assert_eq!(problem.subtitle, "No route to host.");
+    assert_eq!(detail(&problem), "No route to host.");
 }
 
 #[gpui_kit::test]

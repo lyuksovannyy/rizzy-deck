@@ -104,8 +104,9 @@ impl Section for CurrencySettings {
             new("download_rates", "Download exchange rates", SettingKind::Toggle)
                 .with_description(
                     "Without them nothing is converted. Whole tables are downloaded when you convert \
-                     money: exchange rates about twice a day, prices of crypto currencies at most every \
-                     15 minutes. What you type is not sent.",
+                     money: exchange rates about twice a day from Frankfurter, or if that fails from \
+                     ExchangeRate-API or the European Central Bank, and prices of crypto currencies at \
+                     most every 15 minutes from CoinLore. What you type is not sent.",
                 )
                 .with_keywords([
                     "currency",
@@ -203,7 +204,7 @@ impl Rows<'_> {
                 group.clone(),
                 problem.fix.clone(),
             )
-            .with_subtitle(&problem.detail)
+            .with_detail(&problem.detail)
             .with_icon(Icon::symbol("coins"));
             if problem.fix != open_settings() {
                 row = row.with_action(open_settings());
@@ -227,13 +228,14 @@ impl Rows<'_> {
             let row = self.result(result, group.clone());
             sink.push(self.finish(row, score));
         }
-        if !input.is_code {
+        // The code of a coin can be on the way to the name of money: "pol" to "polish zloty".
+        if !input.is_code || from.is_crypto() {
             // One that was typed by its name is there already. The others are for who meant them.
             let known = usize::from(input.is_exact);
             let others = input.currencies.iter().skip(known).take(MAX_COMPLETIONS);
             for (index, currency) in others.enumerate() {
                 let is_best = index == 0 && !input.is_exact;
-                sink.push(self.completion(currency, is_best).with_score(score - 1.0));
+                sink.push(self.completion(currency, is_best).with_score(LIKELY - 1.0));
             }
         }
     }
@@ -241,7 +243,8 @@ impl Rows<'_> {
     /// What all rows of the answer have in common.
     fn finish(&self, row: Item, score: f64) -> Item {
         let input = &self.money.input;
-        let best = (!input.is_exact).then(|| self.query.edited(&input.typed_in(input.currency())));
+        // Also for "10 dollar", or else Tab would take the first of the others.
+        let best = (!input.is_code).then(|| self.query.edited(&input.typed_in(input.currency())));
         row.completing(best).with_score(score).untracked()
     }
 
@@ -276,14 +279,15 @@ impl Rows<'_> {
             // The rate is a day's or a minute's, and no bank gives it.
             format!("\u{2248} {with_code}"),
             group,
-            copy(format!("Copy {}", amount.display), amount.display.clone()),
+            // As other programs read it, like every result of the calculator.
+            copy(format!("Copy {}", amount.plain), amount.plain.clone()),
         )
         .with_subtitle(to.title())
         .with_detail(detail.join(" \u{b7} "))
         .with_icon(icon_of(to));
         if amount.plain != amount.display {
-            let title = format!("Copy Plain Number ({})", amount.plain);
-            row = row.with_action(copy(title, amount.plain.clone()));
+            let title = format!("Copy as Shown ({})", amount.display);
+            row = row.with_action(copy(title, amount.display.clone()));
         }
         row = row
             .with_action(copy(format!("Copy with Code ({with_code})"), with_code))
@@ -321,6 +325,8 @@ impl Rows<'_> {
     }
 
     fn completion(&self, currency: &'static Currency, is_best: bool) -> Item {
+        // A code is complete, and Tab must not turn it into another one.
+        let is_open = !self.money.input.is_code;
         let typed = self.money.input.typed_in(currency);
         let query = self.query.edited(&typed);
         let complete = Action::SetQuery(query.clone());
@@ -337,7 +343,7 @@ impl Rows<'_> {
             "Open Currency Settings",
             settings_at(CURRENCIES),
         ))
-        .completing(query)
+        .completing(is_open.then_some(query))
         .untracked();
         if is_best && let Some(tab) = builtin_keys::COMPLETE_QUERY.shortcut() {
             row = row.with_accessory(Accessory::Shortcut(tab));

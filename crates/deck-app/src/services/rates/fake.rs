@@ -93,6 +93,12 @@ impl World {
         self.let_go.notify_all();
     }
 
+    /// Whether a request has come that was not counted yet.
+    #[cfg(test)]
+    pub(in crate::services) fn is_waiting(&self) -> bool {
+        !lock(&self.asked).is_empty()
+    }
+
     /// How many requests there were since the last call.
     pub fn count(&self) -> usize {
         self.asked().len()

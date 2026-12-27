@@ -135,6 +135,7 @@ use deck_core::paths::Paths;
 use deck_core::settings::{Section, SettingsStore};
 use deck_math::SystemClock;
 use deck_palette::PaletteDeps;
+use deck_palette::providers::HttpFetch;
 use finder::RatesFrom;
 use gpui_kit::{App, Global};
 use state::lock;
@@ -292,7 +293,9 @@ impl Services {
         Self::build(paths, settings, |settings, commands, paths| {
             let palette = PaletteDeps::system(settings, commands, paths);
             let rates = RatesFrom {
-                fetch: palette.fetch.clone(),
+                // Without a version, a system or anything of the user. The name is honest, so that who runs a
+                // free source can see what asks it.
+                fetch: Some(Arc::new(HttpFetch::with_user_agent("rizzy-deck"))),
                 clock: Arc::new(SystemClock),
             };
             (palette, rates)
