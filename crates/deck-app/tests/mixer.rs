@@ -684,6 +684,33 @@ fn a_removed_effect_of_the_voice_is_one_again(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn the_service_tells_which_rule_moved_an_application(cx: &mut TestAppContext) {
+    use deck_routing::{RoutingRule, RuleOwner};
+    let folder = tempfile::tempdir().unwrap();
+    let mixer = open(folder.path(), cx);
+    let routing = mixer.services().routing.clone();
+    let game = DeviceRef::Channel("game".into());
+    let rules = ["Discord", "PEAK"].map(|name| RoutingRule::playback(name, game.clone()));
+    let settings = &mixer.services().settings;
+    settings
+        .update(|config: &mut RoutingConfig| config.rules = rules.into())
+        .unwrap();
+    let news = routing.subscribe();
+    // As a game in Wine calls itself.
+    let game = mixer.sound.play_as("PEAK.exe", "wine64-preloader");
+    settle(cx, "the rule for the game", |_| {
+        routing.why() == [(game, RuleOwner::User(1))].into()
+    });
+    let is_told = || {
+        let mut news = news.try_iter();
+        news.any(|event| event == deck_routing::RouterEvent::WhyChanged)
+    };
+    settle(cx, "the news of it", |_| is_told());
+    mixer.sound.stop(game);
+    settle(cx, "the end of the game", |_| routing.why().is_empty());
+}
+
+#[gpui_kit::test]
 fn a_removed_rule_comes_back_to_its_place(cx: &mut TestAppContext) {
     use deck_routing::RoutingRule;
     let folder = tempfile::tempdir().unwrap();

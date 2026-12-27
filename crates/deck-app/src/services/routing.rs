@@ -23,8 +23,8 @@ use deck_core::platform::PlatformError;
 use deck_core::settings::{Section as _, SettingsStore};
 use deck_routing::{
     DEFAULT_NAMESPACE, DeckDevice, DeviceRef, Direction, Graph, GraphEvent, MicControl, MicRules,
-    MicrophoneMute, MicrophoneState, MixerPath, Node, Router, RouterEvent, RouterOptions,
-    RoutingBackend, RoutingConfig, RoutingError, SystemMicrophone, is_routable,
+    MicrophoneMute, MicrophoneState, MixerPath, Node, NodeId, Router, RouterEvent, RouterOptions,
+    RoutingBackend, RoutingConfig, RoutingError, RuleOwner, SystemMicrophone, is_routable,
 };
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -620,6 +620,13 @@ impl Routing {
         self.with_router(|router| router.resolve(device, direction))
             .ok()
             .flatten()
+    }
+
+    /// The rule that has put a stream where it is, for those that a rule is about: see
+    /// [`Router::why`]. Never waits, like [`Self::devices`]. [`RouterEvent::WhyChanged`] says when to ask
+    /// again.
+    pub fn why(&self) -> BTreeMap<NodeId, RuleOwner> {
+        self.with_router(Router::why).unwrap_or_default()
     }
 
     /// Does something with the system's default microphone.
