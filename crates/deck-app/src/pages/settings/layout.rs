@@ -2,10 +2,10 @@
 //! apps in a few words, and what this desktop does not tell.
 
 use crate::services::{
-    FIX, LayoutSettings, ServiceError, Services, sentence, unreadable_languages,
+    LayoutSettings, ServiceError, Services, sentence, shortcut_setting, unreadable_languages,
 };
 use deck_core::apps::is_password_manager;
-use deck_core::settings::{Section as _, SettingDescriptor, SettingKind};
+use deck_core::settings::{Section as _, SettingDescriptor};
 use gpui_kit::{App, SharedString};
 
 /// The shortcut of the command, which is kept with the other shortcuts and not in this section.
@@ -19,19 +19,7 @@ const SKIPPED: &str = "keyboard_layout.skipped_layouts";
 pub(super) fn with_shortcut(mut settings: Vec<SettingDescriptor>) -> Vec<SettingDescriptor> {
     let is_ours = |setting: &SettingDescriptor| setting.section == LayoutSettings::NAME;
     if let Some(first) = settings.iter().position(is_ours) {
-        let title = "Fix the selected text";
-        let kind = SettingKind::Shortcut;
-        let shortcut = SettingDescriptor::new(LayoutSettings::NAME, "shortcut", title, kind)
-            .with_description(
-                "Select a text that was typed in the wrong keyboard layout and press these keys. The \
-                 text is replaced and the layout switched. Pause is a good key for this.",
-            )
-            .with_keywords(settings[first].keywords.clone().into_iter().chain([
-                "shortcut".to_owned(),
-                "keys".to_owned(),
-                FIX.to_owned(),
-            ]));
-        settings.insert(first, shortcut);
+        settings.insert(first, shortcut_setting());
     }
     settings
 }
@@ -124,6 +112,7 @@ pub(super) fn summary(apps: &[String]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use deck_core::settings::SettingKind;
     // GPUI has a `test` of its own.
     use core::prelude::v1::test;
 

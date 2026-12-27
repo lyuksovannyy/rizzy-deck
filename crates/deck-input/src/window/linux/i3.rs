@@ -28,6 +28,9 @@ pub struct I3Watcher {
 /// The parts of a container that matter here.
 #[derive(Deserialize)]
 struct Node {
+    /// The number of the container, which it keeps.
+    #[serde(default)]
+    id: Option<u64>,
     #[serde(default)]
     focused: bool,
     #[serde(default)]
@@ -215,11 +218,12 @@ fn describe(node: &Node) -> Option<FocusedWindow> {
         .and_then(|p| p.class.clone());
     // i3 does not tell the process, but the X server does.
     let pid = node.pid.or_else(|| super::x11::window_pid(node.window?));
-    Some(with_process(
-        node.app_id.clone().or(class).unwrap_or_default(),
-        node.name.clone().unwrap_or_default(),
-        pid,
-    ))
+    let app_id = node.app_id.clone().or(class).unwrap_or_default();
+    let title = node.name.clone().unwrap_or_default();
+    Some(FocusedWindow {
+        id: node.id.map(|id| id.to_string()),
+        ..with_process(app_id, title, pid)
+    })
 }
 
 #[cfg(test)]
@@ -234,7 +238,7 @@ mod tests {
                     {{"type":"workspace","focused":false,"name":"1","nodes":[
                         {{"type":"con","focused":false,"name":"other","app_id":"foot","pid":1}}
                     ],"floating_nodes":[
-                        {{"type":"floating_con","focused":true,"name":"{title}","app_id":null,
+                        {{"type":"floating_con","id":94,"focused":true,"name":"{title}","app_id":null,
                           "pid":0,"window":7,"window_properties":{{"class":"Gimp"}},"nodes":[]}}
                     ]}}
                 ]}}
@@ -247,6 +251,7 @@ mod tests {
         let window = parse(tree("Layers").as_bytes()).unwrap().unwrap();
         assert_eq!(window.app_id, "Gimp");
         assert_eq!(window.title, "Layers");
+        assert_eq!(window.id.as_deref(), Some("94"));
         assert_eq!(window.pid, None);
     }
 

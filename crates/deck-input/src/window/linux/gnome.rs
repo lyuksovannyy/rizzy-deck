@@ -167,23 +167,27 @@ impl WindowWatcher for GnomeWatcher {
 type Properties = HashMap<String, OwnedValue>;
 
 fn introspected(windows: &HashMap<u64, Properties>) -> Option<FocusedWindow> {
-    let has_focus = |window: &&Properties| {
+    let has_focus = |window: &Properties| {
         window
             .get("has-focus")
             .and_then(|value| bool::try_from(value).ok())
             .unwrap_or(false)
     };
-    windows.values().find(has_focus).map(described)
+    let mut windows = windows.iter();
+    let (id, window) = windows.find(|(_, window)| has_focus(window))?;
+    Some(described(*id, window))
 }
 
 /// Every window, in the order in which they were opened.
 fn all_introspected(windows: &HashMap<u64, Properties>) -> Vec<FocusedWindow> {
     let mut ids: Vec<_> = windows.keys().collect();
     ids.sort_unstable();
-    ids.into_iter().map(|id| described(&windows[id])).collect()
+    ids.into_iter()
+        .map(|id| described(*id, &windows[id]))
+        .collect()
 }
 
-fn described(window: &Properties) -> FocusedWindow {
+fn described(id: u64, window: &Properties) -> FocusedWindow {
     let text = |key: &str| {
         window
             .get(key)
@@ -198,11 +202,14 @@ fn described(window: &Properties) -> FocusedWindow {
         .map(|id| id.trim_end_matches(".desktop").to_owned())
         .filter(|id| !id.is_empty() && !id.starts_with("window:"))
         .or_else(|| text("wm-class"));
-    with_process(
+    let (app_id, title) = (
         app_id.unwrap_or_default(),
         text("title").unwrap_or_default(),
-        pid,
-    )
+    );
+    FocusedWindow {
+        id: Some(id.to_string()),
+        ..with_process(app_id, title, pid)
+    }
 }
 
 /// A window as both extensions describe it.
@@ -222,11 +229,12 @@ struct ExtensionWindow {
 
 impl From<ExtensionWindow> for FocusedWindow {
     fn from(window: ExtensionWindow) -> Self {
-        with_process(
-            window.wm_class.unwrap_or_default(),
-            window.title.unwrap_or_default(),
-            window.pid,
-        )
+        let app_id = window.wm_class.unwrap_or_default();
+        FocusedWindow {
+            // 0 where the extension does not tell.
+            id: (window.id != 0).then(|| window.id.to_string()),
+            ..with_process(app_id, window.title.unwrap_or_default(), window.pid)
+        }
     }
 }
 
@@ -280,6 +288,7 @@ mod tests {
         let found = introspected(&windows).unwrap();
         assert_eq!(found.app_id, "org.gnome.TextEditor");
         assert_eq!(found.title, "Title");
+        assert_eq!(found.id.as_deref(), Some("2"));
         windows.insert(2, window("window:12", true));
         assert_eq!(introspected(&windows).unwrap().app_id, "Class");
         windows.remove(&2);
@@ -289,7 +298,8 @@ mod tests {
     #[test]
     fn extensions_are_read() {
         let window = focused_window(r#"{"title":"T","wm_class":"firefox","pid":0,"x":1}"#);
-        assert_eq!(window.unwrap().unwrap().app_id, "firefox");
+        let window = window.unwrap().unwrap();
+        assert_eq!((&*window.app_id, window.id), ("firefox", None));
         assert_eq!(focused_window("{}").unwrap(), None);
         let list =
             r#"[{"wm_class":"a","id":1,"focus":false},{"wm_class":"b","id":2,"focus":true}]"#;
@@ -297,6 +307,7 @@ mod tests {
         let all = all_window_calls(list).unwrap();
         let names: Vec<_> = all.iter().map(|window| &window.app_id[..]).collect();
         assert_eq!(names, ["a", "b"]);
+        assert_eq!(all[1].id.as_deref(), Some("2"));
         assert!(window_calls("[]").unwrap().is_none());
         assert!(window_calls("nonsense").is_err());
     }

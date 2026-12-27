@@ -464,6 +464,51 @@ fn the_settings_have_a_section_with_the_shortcut_and_the_apps(cx: &mut TestAppCo
     });
 }
 
+/// The lists of texts have a menu for each entry, like the list of the apps.
+#[gpui_kit::test]
+fn a_layout_to_leave_out_is_removed_with_a_right_click(cx: &mut TestAppContext) {
+    let (test, _editor) = start_with_editor(cx);
+    let settings = test.app.services.settings.clone();
+    let skipped = || settings.get::<LayoutSettings>().skipped_layouts;
+    let (page, window) = test.app.open_page::<SettingsPage>(cx);
+    act(cx, window, |window, cx| {
+        page.update(cx, |page, cx| {
+            page.show_section("keyboard_layout", window, cx)
+        });
+    });
+    settings
+        .update::<LayoutSettings>(|it| it.skipped_layouts = vec!["de".into(), "ua".into()])
+        .unwrap();
+    settle(cx, "the entries", |cx| {
+        let shown = in_row(cx, window, "skipped_layouts");
+        shown.iter().any(|text| text.contains("ua"))
+    });
+    act(cx, window, |window, cx| {
+        window.right_click(("item", 1usize), cx)
+    });
+    press(cx, window, "down");
+    press(cx, window, "enter");
+    settle(cx, "removing it", |_| skipped() == ["de"]);
+}
+
+/// The shortcut is no setting of the store, and the palette finds it all the same.
+#[gpui_kit::test]
+fn the_palette_finds_the_shortcut(cx: &mut TestAppContext) {
+    let (test, _editor) = start_with_editor(cx);
+    test.app.services.request(Request::ShowPalette);
+    let (view, window) = wait_for_palette(cx);
+    type_text(cx, window, "Fix the selected text");
+    settle(cx, "finding it", |cx| {
+        title(cx, &view) == "Fix the selected text"
+    });
+    press(cx, window, "enter");
+    let mut settings = None;
+    settle(cx, "opening the settings", |cx| {
+        settings = cx.windows().into_iter().find(|it| *it != window);
+        settings.is_some_and(|window| !in_row(cx, window, "shortcut").is_empty())
+    });
+}
+
 #[gpui_kit::test]
 fn the_search_of_the_settings_finds_them(cx: &mut TestAppContext) {
     let (test, _editor) = start_with_editor(cx);

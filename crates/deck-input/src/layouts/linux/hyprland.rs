@@ -1,4 +1,5 @@
-//! Hyprland: <https://wiki.hypr.land/IPC/>. Tested against a fake server only.
+//! Hyprland: <https://wiki.hypr.land/IPC/>. Not run on Hyprland yet: only the
+//! parsing, the choice of the keyboards and the commands are tested, not the sockets.
 //!
 //! Each keyboard has a layout of its own. The one that was used last is the "main" one. While that is our
 //! own virtual keyboard, the active layout is only known if all others agree.

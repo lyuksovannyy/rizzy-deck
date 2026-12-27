@@ -8,8 +8,8 @@ use crate::commands::TOGGLE_PALETTE;
 use crate::services::{BindingId, FIX, Services};
 use crate::theme::{self, ActiveTokens as _, text, u};
 use crate::ui::{
-    DISABLED, ListChanged, ListField, ListKind, Named as _, Segmented, ShortcutField,
-    ShortcutFieldEvent, icon, number, percent,
+    DISABLED, EntryMenu as _, ListChanged, ListField, ListKind, Named as _, Segmented,
+    ShortcutField, ShortcutFieldEvent, icon, menu_item, number, percent,
 };
 use deck_core::accent::Accent;
 use deck_core::settings::{Appearance, SettingDescriptor, SettingKind};
@@ -970,6 +970,7 @@ impl SettingControl {
             Kind::List(field) => {
                 let items = self.items(cx);
                 let tokens = cx.tokens();
+                let this = cx.weak_entity();
                 div()
                     .w(u(WIDTH))
                     .flex()
@@ -977,7 +978,10 @@ impl SettingControl {
                     .gap(u(2.0))
                     .children(items.iter().enumerate().map(|(index, item)| {
                         let text = SharedString::from(as_text(item));
+                        let (this, entry) = (this.clone(), item.clone());
                         div()
+                            .id(("item", index))
+                            .test_support()
                             .flex()
                             .items_center()
                             .gap(u(4.0))
@@ -998,6 +1002,26 @@ impl SettingControl {
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.remove_item(index, cx);
                                     })),
+                            )
+                            .entry_menu(
+                                None,
+                                |_, _| {},
+                                move |menu, _, _| {
+                                    let (this, entry) = (this.clone(), entry.clone());
+                                    let remove = menu_item("Remove", "x", "", false, true);
+                                    menu.item(remove.on_click(move |_, _, cx| {
+                                        // Fails when the page is gone.
+                                        let _ = this.update(cx, |this, cx| {
+                                            // Another change may have moved it meanwhile.
+                                            let items = this.items(cx);
+                                            if let Some(at) =
+                                                items.iter().position(|it| *it == entry)
+                                            {
+                                                this.remove_item(at, cx);
+                                            }
+                                        });
+                                    }))
+                                },
                             )
                     }))
                     .child(

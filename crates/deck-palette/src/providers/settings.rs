@@ -13,12 +13,22 @@ const MAX_OPTIONS: usize = 12;
 /// descriptor's id.
 pub struct SettingsProvider {
     store: SettingsStore,
+    more: Vec<SettingDescriptor>,
 }
 
 impl SettingsProvider {
     /// A provider that shows the settings of `store`.
     pub fn new(store: SettingsStore) -> Self {
-        Self { store }
+        let more = Vec::new();
+        Self { store, more }
+    }
+
+    /// Shows these as well: settings of the settings page that are not in the store, such as the
+    /// shortcut of a command. They open there.
+    #[must_use]
+    pub fn with_more(mut self, more: Vec<SettingDescriptor>) -> Self {
+        self.more = more;
+        self
     }
 
     fn row(&self, setting: &SettingDescriptor) -> Item {
@@ -71,7 +81,8 @@ impl Provider for SettingsProvider {
     fn query(&self, query: &Query, sink: &mut Sink) {
         // There are many, and nobody browses them here. Used ones still show up as recent, which
         // needs them all; the palette drops the others.
-        for setting in self.store.all_descriptors() {
+        let more = self.more.iter().cloned();
+        for setting in self.store.all_descriptors().into_iter().chain(more) {
             let id = format!("setting:{}", setting.id);
             let mut fields = vec![
                 Field::new(&setting.description, 0.6),

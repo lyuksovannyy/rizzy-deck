@@ -138,7 +138,10 @@ impl Server {
             .bytes(window, AtomEnum::WM_CLASS.into(), AtomEnum::STRING.into())
             .map(|value| class_name(&value))
             .unwrap_or_default();
-        with_process(class, self.title(window), self.pid(window))
+        FocusedWindow {
+            id: Some(window.to_string()),
+            ..with_process(class, self.title(window), self.pid(window))
+        }
     }
 
     fn select(&self, window: Window, mask: EventMask) -> Result<()> {

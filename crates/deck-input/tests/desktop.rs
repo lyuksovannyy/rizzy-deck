@@ -401,14 +401,45 @@ fn watcher_sees_windows_come_and_go() {
     assert!(
         window
             .executable
+            .as_ref()
             .unwrap()
             .to_string_lossy()
             .contains("python")
     );
+    // Starting it again opens a second window of the same process, with the same title.
+    let one = window.key();
+    let id = window.id.expect("this desktop tells the windows apart");
+    let mut again = Command::new("python3")
+        .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/field.py"))
+        .spawn()
+        .unwrap();
+    let second = loop {
+        let window = events.recv_timeout(Duration::from_secs(15)).unwrap();
+        println!("{window:?}");
+        match window {
+            Some(window) if window.id.as_ref() != Some(&id) => break window,
+            _ => {}
+        }
+    };
+    again.wait().unwrap();
+    assert_eq!(second.pid, Some(pid));
+    assert!(second.key() != one);
+    let second = second.id.unwrap();
+    // The tiny window manager of these tests keeps no list.
+    if std::env::var_os("DECK_TEST_WM").is_none() {
+        let listed = watcher.windows().unwrap().into_iter();
+        let listed: Vec<_> = listed.filter_map(|window| window.id).collect();
+        assert!(listed.contains(&id) && listed.contains(&second));
+    }
     drop(field);
-    let next = events.recv_timeout(Duration::from_secs(2)).unwrap();
-    println!("{next:?}");
-    assert!(next.is_none_or(|window| window.pid != Some(pid)));
+    let until = Instant::now() + Duration::from_secs(5);
+    loop {
+        let next = events.recv_deadline(until).unwrap();
+        println!("{next:?}");
+        if next.is_none_or(|window| window.pid != Some(pid)) {
+            break;
+        }
+    }
 }
 
 #[test]

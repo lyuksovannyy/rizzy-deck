@@ -9,10 +9,11 @@
 
 use super::deliver::{AFTER_PASTE, Courier, Job, LET_GO, MANAGER_PAUSE, PASTE_TIMEOUT, post};
 use super::layouts::Fixing;
-use super::{ClipboardSettings, LayoutSettings, Level, Notice, Request, Services, sentence};
+use super::state::lock;
+use super::{ClipboardSettings, Input, LayoutSettings, Level, Notice, Request, Services, sentence};
 use deck_clipboard::backend::{Backend, Current, PutId};
 use deck_clipboard::content::Content;
-use deck_clipboard::{ClipboardError, Skipped};
+use deck_clipboard::{ClipboardError, SkipNext, Skipped};
 use deck_core::apps::is_on;
 use deck_core::keys::{Key, Modifiers};
 use deck_core::platform::Platform;
@@ -22,13 +23,20 @@ use deck_layout::{Verdict, choose};
 use deck_palette::item::FixedText;
 use deck_palette::providers::layout::{Layouts as Known, MAX_CHARS};
 use gpui_kit::App;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// How long an application may take to copy after the copy shortcut. If nothing was copied by then,
 /// nothing is selected.
 const COPY_TIMEOUT: Duration = Duration::from_millis(500);
+/// How long after that a copy of a slow application is still taken for the one that was asked for.
+const LATE: Duration = Duration::from_secs(2);
 /// How long a copy is kept out of the history, if the fix takes so long.
-const UNRECORDED: Duration = Duration::from_secs(1);
+const UNRECORDED: Duration = COPY_TIMEOUT.saturating_add(LATE);
+/// How often to look for a late copy.
+const LOOK_LATE: Duration = Duration::from_millis(10);
+/// How long a key of ours that was just let go of may still count as held.
+const OURS_HELD: Duration = Duration::from_millis(100);
 /// How often to look whether something has happened.
 const LOOK: Duration = Duration::from_millis(5);
 /// How long the clipboard has to rest before it is read, as some applications fill it in steps.
@@ -65,8 +73,32 @@ pub(crate) enum Origin {
 /// A text that is selected in a window.
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct Selection {
-    window: WindowKey,
+    window: Target,
     text: String,
+}
+
+/// The window that a text is fixed in.
+#[derive(Clone, PartialEq, Eq)]
+struct Target {
+    key: WindowKey,
+    /// Its title, where the system does not tell the windows of an application apart.
+    title: Option<String>,
+}
+
+impl Target {
+    /// `None` if it is not known whose window it is.
+    fn of(window: &FocusedWindow) -> Option<Self> {
+        Some(Self {
+            key: window.key()?,
+            title: window.id.is_none().then(|| window.title.clone()),
+        })
+    }
+
+    /// Whether it has the keyboard.
+    fn is_focused(&self, input: &Input) -> bool {
+        let window = input.focused_window().ok().flatten();
+        window.as_ref().and_then(Self::of).as_ref() == Some(self)
+    }
 }
 
 impl From<String> for TextToFix {
@@ -115,6 +147,8 @@ enum Refusal {
     KeysHeld,
     /// Another window has the keyboard now.
     Moved,
+    /// Somebody has copied something meanwhile.
+    Copied,
     /// The clipboard could not be brought back.
     NotWhole,
     /// The application is on a list, or marked the text as a secret.
@@ -177,6 +211,7 @@ impl Refusal {
         match self {
             Self::KeysHeld => "Let go of all keys and press the shortcut again.",
             Self::Moved => "Another window has the keyboard now.",
+            Self::Copied => "Something else was copied just now. Press the shortcut again.",
             Self::NotWhole => {
                 "What is on the clipboard cannot be copied whole, and fixing the text would lose it."
             }
@@ -242,7 +277,49 @@ impl Drop for Borrowed<'_> {
     }
 }
 
+/// What an application may still copy because we asked for it, after nobody waits for it any more.
+pub(super) struct LateCopy {
+    backend: Arc<dyn Backend>,
+    old: Current,
+    /// The [count of copies](Backend::changes) before.
+    before: u64,
+    _unrecorded: SkipNext,
+}
+
 impl Courier {
+    /// Brings the old clipboard back if an application copies only now what it was asked for. Call it
+    /// after every fix. It waits for a moment, but not if `is_needed` says that there is something else
+    /// to do, and not once the user presses a modifier: what is copied after that is theirs.
+    pub(super) fn wait_for_late_copy(&self, is_needed: impl Fn() -> bool) {
+        let Some(late) = lock(&self.late).take() else {
+            return;
+        };
+        let until = Instant::now() + LATE;
+        // Our own keys can count for a moment longer.
+        let ours = Instant::now() + OURS_HELD;
+        let has_copied = || late.backend.changes() != late.before;
+        while !has_copied() {
+            let is_held =
+                matches!(self.input.held_modifiers(), Ok(Some(held)) if held != Modifiers::NONE);
+            if Instant::now() >= until || is_needed() || (is_held && Instant::now() > ours) {
+                return;
+            }
+            std::thread::sleep(LOOK_LATE);
+        }
+        log::debug!("an application copied late, so the old clipboard is put back");
+        let mut last = late.backend.changes();
+        let rest = Instant::now() + SAME_COPY;
+        loop {
+            std::thread::sleep(REST);
+            let now = late.backend.changes();
+            if now == last || Instant::now() >= rest {
+                break;
+            }
+            last = now;
+        }
+        self.bring_back(&*late.backend, &late.old);
+    }
+
     /// Fixes the selected text, or tells the user why not.
     pub(super) fn fix_selection(&self, fixing: Fixing) {
         if let Err(refusal) = self.try_to_fix() {
@@ -255,7 +332,7 @@ impl Courier {
     }
 
     fn try_to_fix(&self) -> Result<(), Refusal> {
-        let (window, key) = self.target()?;
+        let (window, target) = self.target()?;
         let known = self.layouts.read();
         let known = known.map_err(|error| Refusal::Failed(error.to_string()))?;
         if !known.has_choice() {
@@ -263,10 +340,10 @@ impl Courier {
         }
         let backend = self.clipboard.backend();
         let backend = backend.map_err(|error| Refusal::NoClipboard(error.to_string()))?;
-        if super::deliver::is_terminal(&window) {
+        if super::deliver::stops_programs(&window) {
             return self.fix_in_terminal(&*backend, &known);
         }
-        let (borrowed, text) = self.copy_selection(&*backend, &key)?;
+        let (borrowed, text) = self.copy_selection(&backend, &target)?;
         let candidate = match choose(&text, &known.all, &known.context) {
             Verdict::Convert(candidates) => {
                 candidates.into_iter().next().ok_or(Refusal::NothingToFix)?
@@ -276,14 +353,14 @@ impl Courier {
                 // Before the palette opens.
                 drop(borrowed);
                 let selection = Selection {
-                    window: key,
+                    window: target,
                     text: text.clone(),
                 };
                 self.ask(text, Origin::Selection(selection));
                 return Ok(());
             }
         };
-        self.paste_over(borrowed, candidate.text, &key)?;
+        self.paste_over(borrowed, &backend, candidate.text, &target)?;
         if self.settings.get::<LayoutSettings>().switch_after {
             self.switch_to(&candidate.layout);
         }
@@ -323,30 +400,30 @@ impl Courier {
     }
 
     fn try_to_replace(&self, selection: &Selection, fixed: &str) -> Result<(), Refusal> {
-        let (_, key) = self.target()?;
-        if key != selection.window {
+        let (_, target) = self.target()?;
+        if target != selection.window {
             return Err(Refusal::Moved);
         }
         let backend = self.clipboard.backend();
         let backend = backend.map_err(|error| Refusal::NoClipboard(error.to_string()))?;
-        let (borrowed, text) = self.copy_selection(&*backend, &key)?;
+        let (borrowed, text) = self.copy_selection(&backend, &target)?;
         if text != selection.text {
             return Err(Refusal::NothingSelected);
         }
-        self.paste_over(borrowed, fixed.to_owned(), &key)
+        self.paste_over(borrowed, &backend, fixed.to_owned(), &target)
     }
 
     /// The window that has the keyboard, once the user has let go of the shortcut and our own windows
     /// are gone, if texts may be fixed there.
-    fn target(&self) -> Result<(FocusedWindow, WindowKey), Refusal> {
+    fn target(&self) -> Result<(FocusedWindow, Target), Refusal> {
         self.wait_for_others().map_err(Refusal::Failed)?;
         // The release of a shortcut is reported when its main key goes up.
-        if !self.wait_for_modifiers(BLIND_PAUSE) {
+        if !wait_for_modifiers(&self.input, LET_GO, BLIND_PAUSE) {
             return Err(Refusal::KeysHeld);
         }
         let window = self.input.focused_window().ok().flatten();
-        let window = window.and_then(|window| Some((window.key()?, window)));
-        let (key, window) = window.ok_or(Refusal::UnknownWindow)?;
+        let window = window.and_then(|window| Some((Target::of(&window)?, window)));
+        let (target, window) = window.ok_or(Refusal::UnknownWindow)?;
         let settings: LayoutSettings = self.settings.get();
         if settings.skip_fullscreen && window.fullscreen == Some(true) {
             return Err(Refusal::FullScreen);
@@ -357,76 +434,102 @@ impl Courier {
         if is_on(&settings.ignored_apps, &names) || is_on(&ignored, &names) {
             return Err(Refusal::LeftAlone);
         }
-        Ok((window, key))
+        Ok((window, target))
     }
 
-    /// Waits until no modifier is held, which would make another shortcut of the ones that copy and
-    /// paste. False if the user does not let go. Where the system does not tell, this waits for `blind`.
-    fn wait_for_modifiers(&self, blind: Duration) -> bool {
-        let until = Instant::now() + LET_GO;
-        loop {
-            match self.input.held_modifiers() {
-                Ok(Some(Modifiers::NONE)) => return true,
-                Ok(Some(_)) if Instant::now() < until => std::thread::sleep(LOOK),
-                Ok(Some(_)) => return false,
-                told => {
-                    if let Err(error) = told {
-                        log::debug!("the held modifiers are not known: {error}");
-                    }
-                    std::thread::sleep(blind);
-                    return true;
-                }
-            }
-        }
-    }
-
-    fn is_in(&self, key: &WindowKey) -> bool {
-        let window = self.input.focused_window().ok().flatten();
-        window.and_then(|window| window.key()).as_ref() == Some(key)
-    }
-
-    /// Presses these keys, if the same window still has the keyboard.
-    fn press_in(&self, key: &WindowKey, keys: Shortcut) -> Result<(), Refusal> {
-        if !self.wait_for_modifiers(Duration::ZERO) {
+    /// Whether keys can be pressed there: no modifier is held, and it has the keyboard.
+    fn is_ready(&self, target: &Target) -> Result<(), Refusal> {
+        if !wait_for_modifiers(&self.input, LET_GO, Duration::ZERO) {
             return Err(Refusal::KeysHeld);
         }
-        if !self.is_in(key) {
-            return Err(Refusal::Moved);
+        match target.is_focused(&self.input) {
+            true => Ok(()),
+            false => Err(Refusal::Moved),
         }
-        let pressed = self.input.simulate(move |input| input.shortcut(keys));
-        pressed.map_err(|error| Refusal::Failed(error.to_string()))
+    }
+
+    /// Presses these keys, if the same window still has the keyboard and nothing is held that would make
+    /// another shortcut of them. `just_before` can refuse as well.
+    ///
+    /// A macro may be typing, and then the keys have to wait until it is done. So all this is looked at
+    /// where they are pressed, after the wait. Returns what `just_before` made, and how the pressing
+    /// went: the application may have got the keys even if that failed.
+    fn press_in<T: Send + 'static>(
+        &self,
+        target: &Target,
+        keys: Shortcut,
+        just_before: impl FnOnce() -> Result<T, Refusal> + Send + 'static,
+    ) -> Result<(T, Result<(), Refusal>), Refusal> {
+        let (input, target) = (self.input.clone(), target.clone());
+        let pressed = self.input.simulate(move |simulator| {
+            let holds = simulator.held_keys().iter().copied().collect::<Modifiers>();
+            if holds != Modifiers::NONE || !wait_for_modifiers(&input, OURS_HELD, Duration::ZERO) {
+                return Ok(Err(Refusal::KeysHeld));
+            }
+            if !target.is_focused(&input) {
+                return Ok(Err(Refusal::Moved));
+            }
+            Ok(just_before().map(|made| {
+                let pressed = simulator.shortcut(keys);
+                (
+                    made,
+                    pressed.map_err(|error| Refusal::Failed(error.to_string())),
+                )
+            }))
+        });
+        pressed.map_err(|error| Refusal::Failed(error.to_string()))?
     }
 
     /// Lets the application copy what is selected. The clipboard is borrowed from then on.
     fn copy_selection<'a>(
         &'a self,
-        backend: &'a dyn Backend,
-        key: &WindowKey,
+        backend: &'a Arc<dyn Backend>,
+        target: &Target,
     ) -> Result<(Borrowed<'a>, String), Refusal> {
         let failed = |error: &dyn std::fmt::Display| Refusal::Failed(error.to_string());
         // The first keys of a run can take a moment.
         self.input
             .simulate(|input| input.prepare(copy_keys()))
             .map_err(|error| failed(&error))?;
+        let engine = self.clipboard.engine().map_err(|error| failed(&error))?;
+        // This can take a while, in which the user may copy something. That is then the old content.
+        self.is_ready(target)?;
+        let before = backend.changes();
         let old = backend.current().ok().filter(Current::is_whole);
         let old = old.ok_or(Refusal::NotWhole)?;
-        let engine = self.clipboard.engine().map_err(|error| failed(&error))?;
 
-        let before = backend.changes();
-        let _unrecorded = engine.skip_next(UNRECORDED);
-        self.press_in(key, copy_keys())?;
+        let clipboard = backend.clone();
+        let (unrecorded, pressed) = self.press_in(target, copy_keys(), move || {
+            // Not `old` any more, and it must not be taken for the selection.
+            if clipboard.changes() != before {
+                return Err(Refusal::Copied);
+            }
+            Ok(engine.skip_next(UNRECORDED))
+        })?;
+        // From here on the application may copy at any time, however this ends.
         let until = Instant::now() + COPY_TIMEOUT;
-        while backend.changes() == before {
+        let mut refusal = pressed.err();
+        while refusal.is_none() && backend.changes() == before {
             // Never the old content: that is not what is selected.
             if Instant::now() >= until {
-                return Err(Refusal::NothingSelected);
+                refusal = Some(Refusal::NothingSelected);
             }
             std::thread::sleep(LOOK);
         }
+        if let Some(refusal) = refusal {
+            *lock(&self.late) = Some(LateCopy {
+                backend: backend.clone(),
+                old,
+                before,
+                _unrecorded: unrecorded,
+            });
+            return Err(refusal);
+        }
+        let _unrecorded = unrecorded;
         let at = Instant::now();
         let mut borrowed = Borrowed {
             courier: self,
-            backend,
+            backend: &**backend,
             old,
             holds: Holds::Copied(at, backend.changes()),
         };
@@ -463,15 +566,26 @@ impl Courier {
     fn paste_over(
         &self,
         mut borrowed: Borrowed<'_>,
+        backend: &Arc<dyn Backend>,
         text: String,
-        key: &WindowKey,
+        target: &Target,
     ) -> Result<(), Refusal> {
-        let backend = borrowed.backend;
+        let before = backend.changes();
         let put = backend.set(&Content::text(text), true);
-        borrowed.holds = Holds::Put(put.map_err(|error| Refusal::Failed(error.to_string()))?);
+        let put = put.map_err(|error| Refusal::Failed(error.to_string()))?;
+        borrowed.holds = Holds::Put(put);
         std::thread::sleep(MANAGER_PAUSE);
-        let since = Instant::now();
-        self.press_in(key, super::deliver::paste_keys(false))?;
+        self.is_ready(target)?;
+        let clipboard = backend.clone();
+        let keys = super::deliver::paste_keys(false);
+        let (since, pressed) = self.press_in(target, keys, move || {
+            // What was copied meanwhile would be pasted over the selection.
+            match clipboard.changes() == before || clipboard.has(put) {
+                true => Ok(Instant::now()),
+                false => Err(Refusal::Copied),
+            }
+        })?;
+        pressed?;
         if !backend.wait_until_read(since, PASTE_TIMEOUT) {
             return Err(Refusal::Failed("the app did not take the text".to_owned()));
         }
@@ -504,6 +618,26 @@ impl Courier {
     fn ask(&self, text: String, origin: Origin) {
         // Fails while quitting.
         let _ = (self.requests).send(Request::FixText(TextToFix { text, origin }));
+    }
+}
+
+/// Waits until no modifier is held, which would make another shortcut of the ones that copy and paste.
+/// False if that takes longer than `within`. Where the system does not tell, this waits for `blind`.
+fn wait_for_modifiers(input: &Input, within: Duration, blind: Duration) -> bool {
+    let until = Instant::now() + within;
+    loop {
+        match input.held_modifiers() {
+            Ok(Some(Modifiers::NONE)) => return true,
+            Ok(Some(_)) if Instant::now() < until => std::thread::sleep(LOOK),
+            Ok(Some(_)) => return false,
+            told => {
+                if let Err(error) = told {
+                    log::debug!("the held modifiers are not known: {error}");
+                }
+                std::thread::sleep(blind);
+                return true;
+            }
+        }
     }
 }
 

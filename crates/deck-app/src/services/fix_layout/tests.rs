@@ -5,6 +5,7 @@ use crate::services::{Backends, ServiceError, ServiceId};
 use deck_clipboard::content::{HTML, URIS};
 use deck_input::SimulatedEvent;
 use deck_layout::testing::{ru, us};
+use std::sync::Mutex;
 
 /// The application with somebody's editor in front.
 struct Test {
@@ -365,6 +366,268 @@ fn nothing_is_pasted_into_another_window() {
     test.is_untouched();
 }
 
+/// A window of the editor, with an id if the desktop tells one.
+fn window_of_kate(id: Option<&str>, title: &str) -> FocusedWindow {
+    FocusedWindow {
+        app_id: "org.kde.kate".into(),
+        title: title.into(),
+        pid: Some(1),
+        id: id.map(str::to_owned),
+        ..FocusedWindow::default()
+    }
+}
+
+#[test]
+fn windows_of_one_application_are_told_apart() {
+    for (one, other) in [
+        (
+            window_of_kate(Some("1"), "A"),
+            window_of_kate(Some("2"), "A"),
+        ),
+        // Without an id the title has to do.
+        (window_of_kate(None, "A"), window_of_kate(None, "B")),
+    ] {
+        let test = start();
+        let show = |window: &FocusedWindow| {
+            test.app.desktop.focus(Some(window.clone()));
+            test.until(|| {
+                test.app.services.input.focused_window().unwrap().as_ref() == Some(window)
+            });
+        };
+        show(&one);
+        test.editor.select("ghbdtn2");
+        let Origin::Selection(selection) = test.fix().1.unwrap().origin else {
+            panic!("it is selected");
+        };
+        test.editor.select("ghbdtn vbh");
+        let (desktop, next) = (test.app.desktop.clone(), other.clone());
+        (test.app.clipboard).read_late(move || desktop.focus(Some(next)));
+        assert_eq!(test.fix(), (Some("Nothing was changed".into()), None));
+        test.is_untouched();
+        // Nor what was chosen in the palette.
+        test.editor.select("ghbdtn2");
+        let fixed = FixedText {
+            text: "привет2".into(),
+            layout: None,
+        };
+        test.courier().replace(&selection, fixed);
+        assert_eq!(test.outcome().0.unwrap(), COPIED);
+        assert_eq!(test.editor.pasted(), [""; 0]);
+    }
+    // With an id a new title is no other window.
+    let target = |title| Target::of(&window_of_kate(Some("1"), title));
+    assert!(target("A") == target("B"));
+}
+
+/// Does this when the job looks for held modifiers for the so-manieth time: first until the shortcut is
+/// let go, then before it reads the clipboard, then where the copy keys are pressed, and the last two
+/// times once more for the paste keys.
+fn at_look(test: &Test, nth: usize, act: impl FnOnce() + Send + 'static) {
+    let state = Mutex::new((0, Some(act)));
+    let held = move || {
+        let mut state = lock(&state);
+        state.0 += 1;
+        let act = (state.0 == nth).then(|| state.1.take()).flatten();
+        drop(state);
+        if let Some(act) = act {
+            act();
+        }
+        Ok(Some(Modifiers::NONE))
+    };
+    (test.app.services.input).set_held_modifiers(Arc::new(held));
+}
+
+#[test]
+fn a_macro_that_types_meanwhile_does_not_change_what_is_pressed() {
+    let test = start();
+    let input = test.app.services.input.clone();
+    // Its key stays down after its job.
+    test.editor.select("ghbdtn vbh");
+    let hold = input.clone();
+    at_look(&test, 2, move || {
+        hold.send(|input| input.key_down(Key::ShiftLeft)).unwrap();
+    });
+    assert_eq!(test.fix(), (Some("Nothing was changed".into()), None));
+    assert_eq!(
+        test.app.typed.events(),
+        [SimulatedEvent::Key(Key::ShiftLeft, true)]
+    );
+    test.is_untouched();
+    input
+        .simulate(|input| input.key_up(Key::ShiftLeft))
+        .unwrap();
+
+    // While it runs, the user goes to another window: before the copy, and before the paste.
+    for (look, copies) in [(2, 0), (4, 1)] {
+        test.focus("org.kde.kate");
+        let (desktop, other) = (test.app.desktop.clone(), input.clone());
+        at_look(&test, look, move || {
+            let watcher = other.clone();
+            let slow = move |_: &mut dyn deck_input::InputSimulator| {
+                desktop.focus_app("firefox");
+                let until = Instant::now() + Duration::from_secs(10);
+                while watcher.focused_window().unwrap().unwrap().app_id != "firefox" {
+                    assert!(Instant::now() < until);
+                    std::thread::sleep(LOOK);
+                }
+                Ok(())
+            };
+            other.send(slow).unwrap();
+        });
+        let before = test.editor.copies();
+        assert_eq!(test.fix(), (Some("Nothing was changed".into()), None));
+        assert_eq!(test.editor.copies() - before, copies);
+        test.is_untouched();
+    }
+}
+
+impl Test {
+    fn history(&self) -> Vec<String> {
+        let engine = self.app.services.clipboard.engine().unwrap();
+        let entries = engine.snapshot().entries;
+        entries.iter().map(|entry| entry.text.clone()).collect()
+    }
+}
+
+#[test]
+fn what_the_user_copies_before_the_keys_is_theirs() {
+    let test = start();
+    test.editor.select("ghbdtn vbh");
+    let copy = |text: &'static str| {
+        let clipboard = test.app.clipboard.clone();
+        move || clipboard.copy(Content::text(text))
+    };
+    // While the job waits for the keys to be let go. Then this is what comes back.
+    at_look(&test, 2, copy("newer"));
+    assert_eq!(test.fix(), (None, None));
+    assert_eq!(test.editor.pasted(), ["привет мир"]);
+    assert_eq!(test.app.clipboard.paste(), Content::text("newer"));
+    assert_eq!(test.history(), ["newer", "mine"]);
+    // When the keys are about to be pressed.
+    test.editor.select("ghbdtn vbh");
+    let copies = test.editor.copies();
+    at_look(&test, 3, copy("newest"));
+    assert_eq!(test.fix(), (Some("Nothing was changed".into()), None));
+    assert_eq!(test.editor.copies(), copies);
+    assert_eq!(test.app.clipboard.paste(), Content::text("newest"));
+    assert_eq!(test.history(), ["newest", "newer", "mine"]);
+}
+
+/// Fixes the selection, and waits for the time after it in which an application may still copy.
+fn fix_and_wait(test: &Test) -> Option<String> {
+    let courier = test.courier();
+    courier.fix_selection(test.app.services.layouts.begin().unwrap());
+    courier.wait_for_late_copy(|| false);
+    test.outcome().0
+}
+
+#[test]
+fn a_copy_that_comes_late_is_taken_back() {
+    let test = start();
+    test.editor.select("ghbdtn vbh");
+    test.editor.copy_after(Duration::from_millis(1200));
+    assert_eq!(fix_and_wait(&test).unwrap(), "Nothing is selected");
+    assert_eq!(test.editor.copies(), 1);
+    test.is_untouched();
+    assert_eq!(test.app.clipboard.puts().len(), 1, "the old one again");
+
+    // The key went down, and then something failed.
+    test.editor.copy_after(Duration::from_millis(100));
+    (test.app.typed).fail_on(Some(SimulatedEvent::Key(Key::C, false)));
+    assert_eq!(fix_and_wait(&test).unwrap(), "Nothing was changed");
+    assert_eq!(test.editor.copies(), 2);
+    test.is_untouched();
+    assert_eq!(test.app.clipboard.puts().len(), 2);
+}
+
+#[test]
+fn what_the_user_copies_after_a_fix_stays() {
+    let test = start();
+    let courier = test.courier();
+    let fix = || {
+        courier.fix_selection(test.app.services.layouts.begin().unwrap());
+        assert_eq!(test.outcome().0.unwrap(), "Nothing is selected");
+    };
+    // They hold a modifier for it.
+    fix();
+    *lock(&test.app.held) = Some(Modifiers::CTRL);
+    courier.wait_for_late_copy(|| false);
+    test.app.clipboard.copy(Content::text("newer"));
+    assert_eq!(test.app.clipboard.paste(), Content::text("newer"));
+    assert_eq!(test.history(), ["newer", "mine"]);
+    // Something else is to be delivered.
+    *lock(&test.app.held) = Some(Modifiers::NONE);
+    fix();
+    courier.wait_for_late_copy(|| true);
+    test.app.clipboard.copy(Content::text("newest"));
+    assert_eq!(test.app.clipboard.paste(), Content::text("newest"));
+    assert_eq!(test.history(), ["newest", "newer", "mine"]);
+}
+
+#[test]
+fn a_lost_clipboard_is_not_called_pasted() {
+    let test = start();
+    test.app.clipboard.refuse(true);
+    test.editor.select("123");
+    let fixing = test.app.services.layouts.begin().unwrap();
+    test.courier().fix_selection(fixing);
+    let notices = test.app.requests.try_iter().filter_map(|it| match it {
+        Request::Notify(notice) => Some(notice),
+        _ => None,
+    });
+    let bodies: Vec<_> = notices.map(|notice| notice.body.to_string()).collect();
+    assert_eq!(bodies.len(), 2);
+    assert!(bodies[0].starts_with("What you had copied before could not be put back"));
+    assert!(
+        bodies.iter().all(|body| !body.contains("pasted")),
+        "{bodies:?}"
+    );
+}
+
+#[test]
+fn nothing_is_pressed_in_any_terminal() {
+    let test = start();
+    test.editor.select("ghbdtn vbh");
+    for app in [
+        "XTerm",
+        "URxvt",
+        "st-256color",
+        "org.enlightenment.Terminology",
+        "Tilda",
+        "com.apple.Terminal",
+        "com.googlecode.iterm2",
+        "CASCADIA_HOSTING_WINDOW_CLASS",
+        "ConsoleWindowClass",
+        "mintty",
+    ] {
+        test.focus(app);
+        assert!(test.fix().0.is_some(), "{app}");
+        assert_eq!(test.app.typed.events(), [], "{app}");
+    }
+    for process in [
+        "WindowsTerminal.exe",
+        "conhost.exe",
+        "cmd.exe",
+        "powershell.exe",
+        "pwsh.exe",
+    ] {
+        let window = FocusedWindow {
+            app_id: "a class".into(),
+            process: Some(process.into()),
+            ..FocusedWindow::default()
+        };
+        assert!(
+            crate::services::deliver::stops_programs(&window),
+            "{process}"
+        );
+    }
+    let editor = FocusedWindow {
+        app_id: "org.kde.kate".into(),
+        ..FocusedWindow::default()
+    };
+    assert!(!crate::services::deliver::stops_programs(&editor));
+}
+
 #[test]
 fn what_the_user_copies_meanwhile_stays() {
     let test = start();
@@ -489,6 +752,7 @@ fn every_refusal_says_something() {
         Refusal::OneLayout,
         Refusal::KeysHeld,
         Refusal::Moved,
+        Refusal::Copied,
         Refusal::NotWhole,
         Refusal::LeftAlone,
         Refusal::UnknownWindow,

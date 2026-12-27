@@ -83,6 +83,7 @@ struct State {
     is_secret: bool,
     pasted: Vec<String>,
     copies: usize,
+    copies_after: Duration,
     before_paste: Option<Box<dyn FnOnce() + Send>>,
 }
 
@@ -145,6 +146,11 @@ impl FakeEditor {
         lock(&self.state).is_secret = true;
     }
 
+    /// Copies only so long after the copy shortcut, like an application that is busy.
+    pub fn copy_after(&self, delay: Duration) {
+        lock(&self.state).copies_after = delay;
+    }
+
     /// Does this just before the next paste.
     pub fn before_paste(&self, act: impl FnOnce() + Send + 'static) {
         lock(&self.state).before_paste = Some(Box::new(act));
@@ -162,11 +168,13 @@ impl FakeEditor {
 }
 
 fn copy(state: &Mutex<State>, clipboard: &FakeClipboard) {
-    let (selected, is_secret) = {
+    let (selected, is_secret, delay) = {
         let mut state = lock(state);
         state.copies += 1;
-        (state.selected.clone(), state.is_secret)
+        let selected = state.selected.clone();
+        (selected, state.is_secret, state.copies_after)
     };
+    std::thread::sleep(delay);
     if let Some(content) = selected {
         let selection = deck_clipboard::backend::Selection::Clipboard;
         clipboard.copy_as(content, is_secret, None, selection);

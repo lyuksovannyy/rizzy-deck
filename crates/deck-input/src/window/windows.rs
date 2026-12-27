@@ -223,6 +223,7 @@ fn describe(window: HWND) -> Option<FocusedWindow> {
         pid: Some(pid),
         process: file_name(&executable),
         executable,
+        id: Some((window as usize).to_string()),
         ..FocusedWindow::default()
     })
 }

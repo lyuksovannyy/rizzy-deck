@@ -317,6 +317,7 @@ pub(super) fn palette(
         browsers: Catalog::fixed(Vec::new()),
         usage_file: None,
         start: Start::default(),
+        more_settings: Vec::new(),
     }
 }
 

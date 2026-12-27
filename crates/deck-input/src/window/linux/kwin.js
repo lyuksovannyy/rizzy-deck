@@ -10,7 +10,8 @@
             w ? "1" : "",
             w ? String(w.resourceClass || w.desktopFileName || w.resourceName || "") : "",
             w ? String(w.caption || "") : "",
-            w ? String(w.pid || 0) : "0");
+            w ? String(w.pid || 0) : "0",
+            w ? String(w.internalId || "") : "");
     }
 
     function activate(w) {

@@ -17,7 +17,9 @@ use deck_core::bus::{LossySender, lossy_channel};
 use deck_core::command::{CommandError, CommandRegistry};
 use deck_core::flume::Receiver;
 use deck_core::paths::Paths;
-use deck_core::settings::{Section as _, SettingsChange, SettingsError, SettingsStore};
+use deck_core::settings::{
+    Section as _, SettingDescriptor, SettingsChange, SettingsError, SettingsStore,
+};
 use parking_lot::{Mutex, RwLock};
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
@@ -53,6 +55,8 @@ pub struct PaletteDeps {
     pub usage_file: Option<PathBuf>,
     /// What to offer before anything is typed.
     pub start: Start,
+    /// Settings of the settings page that are not in the store.
+    pub more_settings: Vec<SettingDescriptor>,
 }
 
 impl PaletteDeps {
@@ -73,6 +77,7 @@ impl PaletteDeps {
             browsers: browsers::system_catalog(paths),
             usage_file: Some(paths.data_dir.join("palette/usage.json")),
             start: Start::default(),
+            more_settings: Vec::new(),
         }
     }
 
@@ -204,7 +209,8 @@ impl Palette {
         )));
         providers.push(Arc::new(ApplicationsProvider::new(deps.apps.clone())));
         providers.push(Arc::new(QuickLinksProvider::new(deps.browsers.clone())));
-        providers.push(Arc::new(SettingsProvider::new(deps.settings.clone())));
+        let settings = SettingsProvider::new(deps.settings.clone());
+        providers.push(Arc::new(settings.with_more(deps.more_settings)));
         providers.push(Arc::new(WebProvider::new(deps.browsers.clone())));
         providers.push(Arc::new(AiProvider));
 

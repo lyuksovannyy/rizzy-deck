@@ -48,7 +48,7 @@ pub struct FocusedWindow {
     /// The program file. Missing when the system does not let this process see it.
     pub executable: Option<PathBuf>,
     /// The system's own id of the window, which stays while it is open. `None` where the desktop
-    /// does not tell; no backend fills it in yet.
+    /// does not tell, and on macOS.
     pub id: Option<String>,
     /// Whether it covers the whole screen, like most games. `None` where the desktop does not tell;
     /// no backend fills it in yet.

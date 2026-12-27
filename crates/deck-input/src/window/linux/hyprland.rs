@@ -38,8 +38,10 @@ struct ActiveWindow {
 
 impl ActiveWindow {
     fn describe(self) -> Option<FocusedWindow> {
-        (!self.address.is_empty())
-            .then(|| with_process(self.class, self.title, u32::try_from(self.pid).ok()))
+        (!self.address.is_empty()).then(|| FocusedWindow {
+            id: Some(self.address),
+            ..with_process(self.class, self.title, u32::try_from(self.pid).ok())
+        })
     }
 }
 
@@ -182,6 +184,7 @@ mod tests {
         .unwrap();
         assert_eq!((window.app_id.as_str(), window.pid), ("kitty", None));
         assert_eq!(window.title, "a, b");
+        assert_eq!(window.id.as_deref(), Some("0x55"));
         assert_eq!(parse("{}").unwrap(), None);
         assert!(parse("unknown request").is_err());
     }

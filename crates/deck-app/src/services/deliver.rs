@@ -15,7 +15,7 @@
 //!
 //! Without permission to press keys the content is copied, and the user is told once.
 
-use super::fix_layout::{Selection, TAG};
+use super::fix_layout::{LateCopy, Selection, TAG};
 use super::input::{Focus, HAND_OVER, LOOK, LOOKS};
 use super::layouts::Fixing;
 use super::state::lock;
@@ -134,12 +134,13 @@ impl Post {
         std::thread::Builder::new()
             .name("deliver".to_owned())
             .spawn(move || {
-                for job in waiting {
+                for job in &waiting {
                     match job {
                         Job::Deliver(parcel) => carrier.carry(parcel),
                         Job::Fix(fixing) => carrier.fix_selection(fixing),
                         Job::Replace(selection, fixed) => carrier.replace(&selection, fixed),
                     }
+                    carrier.wait_for_late_copy(|| !waiting.is_empty());
                 }
             })?;
         Ok(Self { jobs, courier })
@@ -343,6 +344,8 @@ pub(super) struct Courier {
     shortcuts: Shortcuts,
     /// What the user was told about how it goes here, by the title. Once in a run is enough.
     told: Mutex<HashSet<&'static str>>,
+    /// A copy that did not come in time.
+    pub late: Mutex<Option<LateCopy>>,
 }
 
 impl Courier {
@@ -356,6 +359,7 @@ impl Courier {
             requests: services.requests(),
             shortcuts: services.shortcuts.clone(),
             told: Mutex::default(),
+            late: Mutex::default(),
         }
     }
 
@@ -543,9 +547,7 @@ impl Courier {
         if let Err(error) = backend.set(&old.content, old.sensitive) {
             log::warn!("the old clipboard was not put back: {error}");
             // Every time: the user counts on what was copied before.
-            let body = format!(
-                "It was pasted, but what you had copied before could not be put back: {error}."
-            );
+            let body = format!("What you had copied before could not be put back: {error}.");
             self.notify
                 .show(Notice::new(Level::Warning, LOST, body).with_tag(LOST));
         }
@@ -584,6 +586,56 @@ const TERMINALS: [&str; 29] = [
     "xfce4-terminal",
     "yakuake",
 ];
+
+/// More terminals, which paste in other ways or on other systems. The first ones of Windows are window
+/// classes.
+const MORE_TERMINALS: [&str; 40] = [
+    "ConsoleWindowClass",
+    "CASCADIA_HOSTING_WINDOW_CLASS",
+    "WindowsTerminal",
+    "OpenConsole",
+    "conhost",
+    "cmd",
+    "powershell",
+    "pwsh",
+    "wsl",
+    "mintty",
+    "putty",
+    "ConEmu",
+    "ConEmu64",
+    "ConEmuC64",
+    "MobaXterm",
+    "com.apple.Terminal",
+    "com.googlecode.iterm2",
+    "iTerm2",
+    "dev.warp.Warp-Stable",
+    "warp",
+    "hyper",
+    "tabby",
+    "waveterm",
+    "terminal",
+    "xterm",
+    "uxterm",
+    "urxvt",
+    "urxvtd",
+    "rxvt",
+    "mlterm",
+    "eterm",
+    "aterm",
+    "st",
+    "st-256color",
+    "terminology",
+    "tilda",
+    "sakura",
+    "termite",
+    "roxterm",
+    "pantheon-terminal",
+];
+
+/// Whether the copy shortcut could stop a program there, if nothing is selected.
+pub(super) fn stops_programs(window: &FocusedWindow) -> bool {
+    is_terminal(window) || MORE_TERMINALS.iter().any(|name| window.is_app(name))
+}
 
 /// By its name or the last part of its id.
 pub(super) fn is_terminal(window: &FocusedWindow) -> bool {

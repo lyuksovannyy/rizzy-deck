@@ -4,7 +4,7 @@
 //! |---|---|---|---|---|---|
 //! | KDE | keymap, checked with KWin's list | KWin | signals | KWin | run in a nested Plasma 6 |
 //! | Sway | keymap, checked with its IPC | IPC, if all keyboards agree | events | IPC | tested against a fake server |
-//! | Hyprland | keymap, checked with its IPC | IPC | events | IPC | tested against a fake server |
+//! | Hyprland | keymap, checked with its IPC | IPC | events | IPC | not run on Hyprland yet; the parsing and the commands are tested |
 //! | X11 | the names of XKB | XKB | events | XKB | run on a separate Xwayland server, not on X.Org yet |
 //! | GNOME | gsettings | gsettings | gsettings | none | not run on GNOME yet |
 //! | Other Wayland desktops | keymap | only if there is one layout | none | none | |
