@@ -35,7 +35,7 @@ use parking_lot::Mutex;
 use std::collections::BTreeMap;
 use std::ops::Range;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -91,6 +91,8 @@ pub(super) enum Command {
 #[derive(Default)]
 pub(super) struct Shared {
     pub state: Mutex<PlayerState>,
+    /// How many times it was sent somewhere.
+    pub moves: AtomicU64,
     pub events: Bus<PlayerEvent>,
     pub keys: Mutex<BTreeMap<usize, Arc<KeyPictures>>>,
 }
@@ -256,7 +258,9 @@ pub(super) struct Worker {
     is_loading: bool,
     problems: Vec<PlayerProblem>,
     told: Instant,
-    told_position: Duration,
+    told_position: (Duration, u64),
+    /// How many times it has gone where it was sent, counting those that were passed over.
+    moves: u64,
 
     /// Makes key pictures.
     keys: Option<Job>,
@@ -310,7 +314,8 @@ impl Worker {
             is_loading: false,
             problems: Vec::new(),
             told: now,
-            told_position: Duration::ZERO,
+            told_position: (Duration::ZERO, 0),
+            moves: 0,
             keys: None,
             has_keys: Vec::new(),
             ending: Vec::new(),
@@ -345,6 +350,7 @@ impl Worker {
         for command in commands {
             match command {
                 Command::Seek(at, how) => {
+                    self.moves += 1;
                     seek = Some((at, how));
                     continue;
                 }
@@ -363,7 +369,10 @@ impl Worker {
                 Command::View(view) => self.set_view(view),
                 Command::Play => self.play(),
                 Command::Pause => self.pause(),
-                Command::Step(pictures) => self.step(pictures),
+                Command::Step(pictures) => {
+                    self.moves += 1;
+                    self.step(pictures);
+                }
                 Command::Keys(tile, keys, is_first) => self.take_keys(tile, keys, is_first),
                 Command::Seek(..) | Command::Wake | Command::Close => {}
             }
@@ -1076,10 +1085,12 @@ impl Worker {
             is_loading: self.is_loading,
             reduced_fps: (self.slowness > 1).then(|| self.rate().as_f64().round() as u32),
             problems: self.problems.clone(),
+            moves: self.moves,
         };
         let mut shared = self.shared.state.lock();
         let at_old_position = PlayerState {
             position: shared.position,
+            moves: shared.moves,
             ..state.clone()
         };
         let has_changed = *shared != at_old_position;
@@ -1089,9 +1100,9 @@ impl Worker {
             self.shared.events.publish(PlayerEvent::State(state));
         }
         let is_due = self.clock.is_none() || now.saturating_duration_since(self.told) >= TELL;
-        if self.position != self.told_position && is_due {
+        if (self.position, self.moves) != self.told_position && is_due {
             self.told = now;
-            self.told_position = self.position;
+            self.told_position = (self.position, self.moves);
             let position = PlayerEvent::Position(self.position);
             self.shared.events.publish(position);
         }

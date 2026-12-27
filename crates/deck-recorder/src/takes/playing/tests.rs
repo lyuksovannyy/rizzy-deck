@@ -125,6 +125,31 @@ fn is_sounds(asked: &Asked) -> bool {
     matches!(asked, Asked::Sounds(_))
 }
 
+/// The interface adds to where it is with every key, so it must not hear of a place that was left already.
+#[test]
+fn a_position_from_before_the_last_move_is_not_told() {
+    let rig = Rig::new(1, 0);
+    rig.shows(0);
+    for second in 1..=200 {
+        let at = SECOND * (second % 4 + 1);
+        rig.player.seek(at, Seek::Exact);
+        until("the answer", || {
+            let settled = rig.player.settled_position();
+            assert!(settled.is_none_or(|settled| settled == at), "{settled:?}");
+            settled.is_some()
+        });
+    }
+    // Every move is answered with an event, even one that leads nowhere.
+    let events = rig.player.events();
+    rig.player.seek(rig.position(), Seek::Exact);
+    let answer = events.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(answer, PlayerEvent::Position(rig.position()));
+    rig.player.step(1);
+    until("the step", || rig.player.settled_position().is_some());
+    assert!(rig.position() > SECOND);
+    rig.close();
+}
+
 #[test]
 fn it_opens_paused_with_its_first_picture() {
     let rig = Rig::new(3, 2);
