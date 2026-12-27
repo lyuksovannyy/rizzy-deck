@@ -109,7 +109,6 @@ struct Shared {
 pub struct Typing(Arc<Shared>);
 
 impl Typing {
-    #[allow(clippy::too_many_arguments, reason = "called once")]
     pub(super) fn new(
         reader: ReaderSlot,
         settings: &SettingsStore,

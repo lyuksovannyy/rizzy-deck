@@ -136,6 +136,8 @@ pub struct Input {
     /// Whether the watcher has said which window has the focus.
     is_reported: Arc<AtomicBool>,
     focus_changes: Bus<Option<FocusedWindow>>,
+    /// Set once the watcher has no more news. It can still list the windows.
+    went_silent: Arc<Mutex<Option<ServiceError>>>,
     copier: Arc<Mutex<Option<Copier>>>,
     held: Arc<Mutex<Option<HeldModifiers>>>,
     settings: SettingsStore,
@@ -173,6 +175,7 @@ impl Input {
             recent: Arc::default(),
             is_reported: Arc::default(),
             focus_changes: Bus::new(),
+            went_silent: Arc::default(),
             copier: Arc::default(),
             held: Arc::default(),
             settings: settings.clone(),
@@ -406,7 +409,7 @@ impl Input {
         let error = ServiceError::unavailable(ServiceId::Windows, problem)
             .with_fix("Start Rizzy Deck again");
         self.diagnostics.report_failure(&error);
-        self.watcher.failed(error);
+        *lock(&self.went_silent) = Some(error);
         *lock(&self.focused) = None;
         self.focus_changes.publish(None);
     }
@@ -478,7 +481,7 @@ impl Input {
 
     /// The window that has the focus; `None` if none has it. Cheap.
     pub fn focused_window(&self) -> Result<Option<FocusedWindow>, ServiceError> {
-        self.watcher.get()?;
+        self.watcher_status()?;
         Ok(lock(&self.focused).clone())
     }
 
@@ -505,7 +508,8 @@ impl Input {
 
     /// Whether [`Self::focused_window`] works here, and if not, why.
     pub fn watcher_status(&self) -> Result<(), ServiceError> {
-        self.watcher.get().map(|_| ())
+        self.watcher.get()?;
+        lock(&self.went_silent).clone().map_or(Ok(()), Err)
     }
 
     /// Whether this desktop leaves it to a guess if a window is full screen. Cheap.
