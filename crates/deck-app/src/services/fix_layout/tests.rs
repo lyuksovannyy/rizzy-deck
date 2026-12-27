@@ -2,7 +2,6 @@ use super::*;
 use crate::services::headless::{FakeEditor, Headless};
 use crate::services::state::lock;
 use crate::services::{Backends, ServiceError, ServiceId};
-use deck_clipboard::backend::Selection as Which;
 use deck_clipboard::content::{HTML, URIS};
 use deck_input::SimulatedEvent;
 use deck_layout::testing::{ru, us};
@@ -188,10 +187,18 @@ fn what_is_no_text_counts_as_nothing() {
         assert_eq!(test.fix(), (Some("Nothing is selected".into()), None));
         test.is_untouched();
     }
+    // On Linux it can be told that a line is selected.
+    if test.app.services.clipboard.backend().unwrap().has_primary() {
+        test.app.clipboard.select(Some("ghbdtn vbh\n"));
+        test.editor.select("ghbdtn vbh\n");
+        assert_eq!(test.fix(), (None, None));
+        assert_eq!(test.editor.pasted(), ["привет мир\n"]);
+    }
+    let pasted = test.editor.pasted().len();
     // Several lines are a selection.
     test.editor.select("ghbdtn\nvbh\n");
     assert_eq!(test.fix(), (None, None));
-    assert_eq!(test.editor.pasted(), ["привет\nмир\n"]);
+    assert_eq!(test.editor.pasted()[pasted..], ["привет\nмир\n"]);
 }
 
 #[test]
@@ -447,7 +454,8 @@ fn in_a_terminal_the_selection_is_read_and_nothing_is_pressed() {
     test.app.clipboard.select(Some("123"));
     assert_eq!(test.fix(), (Some("Nothing to fix".into()), None));
     let secret = Content::text("ghbdtn");
-    (test.app.clipboard).copy_as(secret, true, None, Which::Primary);
+    let primary = deck_clipboard::backend::Selection::Primary;
+    (test.app.clipboard).copy_as(secret, true, None, primary);
     assert_eq!(test.fix(), (Some("Nothing was changed".into()), None));
     let long = "g".repeat(MAX_CHARS + 1);
     test.app.clipboard.select(Some(&long));
@@ -476,6 +484,7 @@ fn no_debug_output_has_the_text() {
 fn every_refusal_says_something() {
     let all = [
         Refusal::NothingSelected,
+        Refusal::WholeLine,
         Refusal::NothingToFix,
         Refusal::OneLayout,
         Refusal::KeysHeld,

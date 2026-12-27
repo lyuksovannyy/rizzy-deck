@@ -270,8 +270,9 @@ impl ListField {
                 });
             }
         };
-        let flip = (self.kind == ListKind::MicRules).then(|| match rule_words(entry) {
-            (icon, _, words) => menu_item(words, icon, "", false, true).on_click(act(Self::flip)),
+        let flip = (self.kind == ListKind::MicRules).then(|| {
+            let (icon, _, words) = rule_words(entry);
+            menu_item(words, icon, "", false, true).on_click(act(Self::flip))
         });
         let remove = menu_item("Remove", "x", "", false, true).on_click(act(Self::remove));
         flip.into_iter().chain([remove]).fold(menu, PopupMenu::item)

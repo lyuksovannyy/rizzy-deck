@@ -108,6 +108,8 @@ pub(crate) fn replace_selection(selection: Selection, fixed: FixedText, cx: &mut
 #[derive(Debug, PartialEq, Eq)]
 enum Refusal {
     NothingSelected,
+    /// One line with its end was copied, which many editors do where nothing is selected.
+    WholeLine,
     NothingToFix,
     OneLayout,
     KeysHeld,
@@ -140,6 +142,13 @@ impl Refusal {
                 "Nothing is selected",
                 "Select the text that was typed in the wrong layout, then press the shortcut \
                  again."
+                    .to_owned(),
+            ),
+            Self::WholeLine => (
+                Level::Info,
+                "Nothing is selected",
+                "Select the text that was typed in the wrong layout, without the end of the line, \
+                 then press the shortcut again."
                     .to_owned(),
             ),
             Self::NothingToFix => (
@@ -191,6 +200,7 @@ impl Refusal {
             }
             Self::Failed(why) => return sentence(why),
             Self::NothingSelected
+            | Self::WholeLine
             | Self::NothingToFix
             | Self::OneLayout
             | Self::FullScreen
@@ -435,8 +445,13 @@ impl Courier {
         let text = (copied.content.files().is_none())
             .then(|| copied.content.plain_text())
             .flatten()
-            .filter(|text| !text.is_empty() && !is_whole_line(text))
+            .filter(|text| !text.is_empty())
             .ok_or(Refusal::NothingSelected)?;
+        // On Linux a line that is really selected is in the other clipboard as well.
+        let is_selected = || matches!(backend.primary_text(), Ok(Some(other)) if other == text);
+        if is_whole_line(&text) && !is_selected() {
+            return Err(Refusal::WholeLine);
+        }
         check_length(&text)?;
         Ok((borrowed, text))
     }
