@@ -232,6 +232,13 @@ impl Edit {
     }
 }
 
+/// The time at which a picture begins within the millisecond after this one, or else the same time. Edits count in
+/// milliseconds, and pictures rarely begin with one.
+pub(super) fn picture_within(at: Duration, rate: FrameRate) -> Duration {
+    let last = at + Duration::from_millis(1) - Duration::from_nanos(1);
+    rate.time_of(rate.index_at(last)).max(at)
+}
+
 fn millis(time: Duration) -> u64 {
     u64::try_from(time.as_millis()).unwrap_or(u64::MAX)
 }
@@ -343,6 +350,21 @@ mod tests {
         edit.set_start(SECOND, SECOND / 20);
         edit.set_end(SECOND / 40, SECOND / 20);
         assert!(edit.is_empty());
+    }
+
+    #[test]
+    fn a_picture_begins_within_its_millisecond() {
+        let film = FrameRate::new(24_000, 1001).unwrap();
+        for rate in [FrameRate::FPS_60, FrameRate::FPS_30, film] {
+            for index in 0..5000 {
+                let at = rate.time_of(index);
+                let kept = Duration::from_millis(millis(at));
+                assert_eq!(picture_within(kept, rate), at, "{index} of {rate}");
+            }
+        }
+        // None does here.
+        let at = Duration::from_millis(1010);
+        assert_eq!(picture_within(at, FrameRate::FPS_60), at);
     }
 
     #[test]

@@ -615,6 +615,23 @@ fn a_slow_computer_gets_fewer_pictures_and_says_so() {
 }
 
 #[test]
+fn a_trim_begins_with_the_picture_that_was_chosen() {
+    let rig = Rig::new(1, 0);
+    rig.player.set_view(view(1));
+    for number in [61_u16, 62, 64] {
+        // Those begin at 1016.7, 1033.3 and 1066.7 ms.
+        let at = FrameRate::FPS_60.time_of(number.into());
+        let mut edit = Edit::default();
+        edit.set_start(at, rig.take.length);
+        rig.player.set_edit(Arc::new(edit));
+        rig.player.seek(Duration::ZERO, Seek::Exact);
+        rig.is_at(at);
+        rig.shows(number);
+    }
+    rig.close();
+}
+
+#[test]
 fn an_edit_trims_crops_and_fades() {
     let rig = Rig::new(1, 1);
     let mut edit = Edit {

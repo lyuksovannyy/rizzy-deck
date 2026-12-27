@@ -5,6 +5,7 @@ use super::media::{Halt, Media, PictureInfo, Probe};
 use super::view::TakeView;
 use crate::error::RecorderError;
 use crate::manifest::{Manifest, ManifestTrack, Mark, TrackKind, TrackSource};
+use crate::pacing::FrameRate;
 use parking_lot::Mutex;
 use std::collections::BTreeMap;
 use std::iter::once;
@@ -533,6 +534,19 @@ impl Take {
         for sound in on.skip(MAX_SOUNDS) {
             sound.is_on = false;
         }
+    }
+
+    /// Pictures per second: the highest rate among the videos, up to 60. A [`Player`](super::Player) goes by it,
+    /// and a trim should. `None` without a video.
+    pub fn picture_rate(&self) -> Option<FrameRate> {
+        let parts = self.tiles.iter().flat_map(|tile| &tile.parts);
+        let rates = parts.filter_map(|part| part.picture);
+        let rates = rates.map(|picture| picture.fps.unwrap_or(FrameRate::FPS_60));
+        let rate = rates.max_by(|a, b| a.as_f64().total_cmp(&b.as_f64()))?;
+        Some(match rate.as_f64() > 60.0 {
+            true => FrameRate::FPS_60,
+            false => rate,
+        })
     }
 
     /// The video with this id.

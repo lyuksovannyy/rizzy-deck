@@ -12,7 +12,7 @@
 //!
 //! When nothing plays and every picture is there, the thread waits for a command.
 
-use super::edit::{Edit, Look, gain, scene};
+use super::edit::{Edit, Look, gain, picture_within, scene};
 use super::feeds::{PICTURES_BEHIND, PictureFeed, PictureSetup, SoundFeed, Wake};
 use super::look::apply_look;
 use super::media::{Halt, Media};
@@ -415,21 +415,19 @@ impl Worker {
 
     // Times
 
+    /// What is played. An edit counts in milliseconds, so a picture that begins within the one of the start is the
+    /// first, as it is in the saved file.
     fn range(&self) -> Range<Duration> {
-        self.edit.range(self.take.length)
+        let Range { start, end } = self.edit.range(self.take.length);
+        match self.take.picture_rate() {
+            Some(rate) => picture_within(start, rate).min(end)..end,
+            None => start..end,
+        }
     }
 
-    /// Pictures per second of the videos: the highest rate among them, up to 60.
+    /// Pictures per second of the videos.
     fn own_rate(&self) -> FrameRate {
-        let parts = self.take.tiles.iter().flat_map(|tile| &tile.parts);
-        let rates = parts.filter_map(|part| part.picture);
-        let rates = rates.map(|picture| picture.fps.unwrap_or(FrameRate::FPS_60));
-        let rate = rates.max_by(|a, b| a.as_f64().total_cmp(&b.as_f64()));
-        let rate = rate.unwrap_or(FrameRate::FPS_30);
-        match rate.as_f64() > 60.0 {
-            true => FrameRate::FPS_60,
-            false => rate,
-        }
+        self.take.picture_rate().unwrap_or(FrameRate::FPS_30)
     }
 
     /// Pictures per second that are shown: [`Self::own_rate`], more if that is lower than that of films, and
