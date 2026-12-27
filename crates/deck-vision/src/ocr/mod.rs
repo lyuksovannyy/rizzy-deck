@@ -25,6 +25,7 @@ use crate::language::Tag;
 use crate::picture::Picture;
 use deck_core::platform::PlatformError;
 use std::fmt;
+use std::ops::Range;
 
 /// Something that reads text. Calls block; make them from a worker thread.
 pub trait TextReader: Send + Sync {
@@ -139,7 +140,18 @@ impl TextResult {
     /// The whole text. With `keep_lines` it has the line breaks of the picture and an empty line
     /// between paragraphs. Without, each paragraph is one line.
     pub fn text(&self, keep_lines: bool) -> String {
-        layout::text(&self.lines, keep_lines)
+        layout::write(&self.lines, keep_lines, |_, _| {})
+    }
+
+    /// Where the [doubtful](Word::is_doubtful) words are in [`Self::text`], in bytes.
+    pub fn doubtful(&self, keep_lines: bool) -> Vec<Range<usize>> {
+        let mut doubtful = Vec::new();
+        layout::write(&self.lines, keep_lines, |place, word| {
+            if word.is_doubtful() {
+                doubtful.push(place);
+            }
+        });
+        doubtful
     }
 
     /// Whether nothing was found.

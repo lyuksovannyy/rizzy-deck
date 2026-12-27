@@ -2,6 +2,7 @@
 
 use crate::Area;
 use std::fmt;
+use std::ops::Range;
 
 /// A word that was read.
 #[derive(Clone, PartialEq)]
@@ -12,6 +13,13 @@ pub struct Word {
     pub area: Area,
     /// How sure the engine is, from 0 to 100. Below 60 it is often wrong. `None` if it does not say.
     pub confidence: Option<f32>,
+}
+
+impl Word {
+    /// Whether it is likely enough to be wrong that a person should look at it.
+    pub fn is_doubtful(&self) -> bool {
+        self.confidence.is_some_and(|confidence| confidence < 60.0)
+    }
 }
 
 /// A line of words that were read.
@@ -52,31 +60,40 @@ impl Line {
     }
 }
 
-pub(super) fn text(lines: &[Line], keep_lines: bool) -> String {
+/// The whole text. `found` hears of each word and where in the text it is, in bytes.
+pub(super) fn write(
+    lines: &[Line],
+    keep_lines: bool,
+    mut found: impl FnMut(Range<usize>, &Word),
+) -> String {
     let mut text = String::new();
     for line in lines {
-        let line_text = line.text();
-        if text.is_empty() {
-            text = line_text;
-        } else if keep_lines {
-            text.push_str(if line.starts_paragraph { "\n\n" } else { "\n" });
-            text.push_str(&line_text);
-        } else if line.starts_paragraph {
-            text.push('\n');
-            text.push_str(&line_text);
-        } else {
-            append(&mut text, &line_text);
+        for (index, word) in line.words.iter().enumerate() {
+            let is_start = index == 0 && !text.is_empty();
+            match (is_start, keep_lines, line.starts_paragraph) {
+                (true, true, true) => text.push_str("\n\n"),
+                (true, true, false) | (true, false, true) => text.push('\n'),
+                _ => space(&mut text, &word.text),
+            }
+            let start = text.len();
+            text.push_str(&word.text);
+            found(start..text.len(), word);
         }
     }
     text
 }
 
 fn append(text: &mut String, next: &str) {
+    space(text, next);
+    text.push_str(next);
+}
+
+/// A space before the next word, where there has to be one.
+fn space(text: &mut String, next: &str) {
     let is_dense = text.ends_with(is_dense) && next.starts_with(is_dense);
     if !text.is_empty() && !is_dense {
         text.push(' ');
     }
-    text.push_str(next);
 }
 
 /// Chinese characters, kana, and the punctuation and wide letters used with them. Not Korean, which
@@ -105,6 +122,27 @@ mod tests {
         Line {
             words: words.collect(),
             starts_paragraph,
+        }
+    }
+
+    fn text(lines: &[Line], keep_lines: bool) -> String {
+        write(lines, keep_lines, |_, _| {})
+    }
+
+    #[test]
+    fn doubtful_words_are_found_in_the_text() {
+        let mut lines = [line("one tw\u{f6}", true), line("three", false)];
+        lines[0].words[1].confidence = Some(59.0);
+        lines[1].words[0].confidence = Some(60.0);
+        for keep_lines in [true, false] {
+            let mut doubtful = Vec::new();
+            let text = write(&lines, keep_lines, |place, word| {
+                if word.is_doubtful() {
+                    doubtful.push(place);
+                }
+            });
+            assert_eq!(doubtful.len(), 1);
+            assert_eq!(&text[doubtful[0].clone()], "tw\u{f6}");
         }
     }
 
