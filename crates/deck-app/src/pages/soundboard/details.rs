@@ -11,7 +11,8 @@ use crate::services::{BindingId, Request, Services};
 use crate::shell::page_width;
 use crate::theme::{self, ActiveTokens as _, radius, text, u};
 use crate::ui::{
-    DISABLED, Segmented, ShortcutField, ShortcutFieldEvent, SteadyTooltip as _, icon, percent,
+    DISABLED, MoreModifiers, Segmented, ShortcutField, ShortcutFieldEvent, SteadyTooltip as _,
+    icon, percent,
 };
 use deck_core::accent::Accent;
 use deck_core::color::Rgb;
@@ -213,19 +214,22 @@ impl SoundDetails {
             }
         })
         .detach();
-        let own = BindingId::Owned {
-            owner: "soundboard".into(),
-            id: format!("sound.{}", sound.id),
-        };
+        let own = binding_of(&sound.id);
         let shortcut = cx.new(|cx| {
             ShortcutField::new(sound.name.clone(), sound.shortcut, window, cx).belonging_to(own)
         });
         cx.subscribe(&shortcut, |this, _, event, cx| {
             if let ShortcutFieldEvent::Changed(shortcut) = event {
                 let shortcut = *shortcut;
+                let shortcuts = &Services::global(cx).shortcuts;
+                let more = shortcuts.starts_with_more_modifiers(shortcut);
                 this.sound.shortcut = shortcut;
+                this.sound.more_modifiers = more;
                 // The service registers it, for its owner to get the release as well.
-                this.save(move |sound| sound.shortcut = shortcut);
+                this.save(move |sound| {
+                    sound.shortcut = shortcut;
+                    sound.more_modifiers = more;
+                });
                 cx.notify();
             }
         })
@@ -343,6 +347,23 @@ impl SoundDetails {
             _ => self.sound.info.duration?,
         };
         Some(Cut::of(&self.sound, length))
+    }
+
+    /// The option of the shortcut to work with more modifiers held.
+    fn render_more_modifiers(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (own, sound) = (binding_of(&self.sound.id), &self.sound);
+        let more = if sound.mode == PlayMode::Hold {
+            MoreModifiers::of_held(&own, sound.shortcut, sound.more_modifiers, None, cx)
+        } else {
+            MoreModifiers::of(&own, sound.shortcut, sound.more_modifiers, cx)
+        };
+        let more = more?.on_change(cx.listener(|this, on: &bool, _, cx| {
+            let on = *on;
+            this.sound.more_modifiers = on;
+            this.save(move |sound| sound.more_modifiers = on);
+            cx.notify();
+        }));
+        Some(more.into_any_element())
     }
 
     /// Shows the sound as the library has it now.
@@ -1014,6 +1035,14 @@ fn row(title: &'static str, control: impl IntoElement, cx: &App) -> Div {
         .child(control)
 }
 
+/// What the shortcuts service calls the shortcut of a sound.
+fn binding_of(sound: &SoundId) -> BindingId {
+    BindingId::Owned {
+        owner: "soundboard".into(),
+        id: format!("sound.{sound}"),
+    }
+}
+
 /// A choice under its title, with a line that says what it means.
 fn choice(title: &'static str, control: impl IntoElement, note: &'static str, cx: &App) -> Div {
     let tokens = cx.tokens();
@@ -1213,6 +1242,9 @@ impl Render for SoundDetails {
                 Some(Part::Shortcut),
                 (row("Shortcut", self.shortcut.clone(), cx).items_start()).into_any_element(),
             );
+            if let Some(more) = self.render_more_modifiers(cx) {
+                add(None, more);
+            }
             if !settings.shortcuts {
                 let off = div()
                     .flex()

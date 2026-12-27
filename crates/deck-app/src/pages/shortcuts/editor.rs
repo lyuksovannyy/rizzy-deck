@@ -8,7 +8,8 @@ use crate::pages::{self, PageEntry};
 use crate::services::{BindError, BindingId, OnConflict, Request, Services};
 use crate::theme::{ActiveTokens as _, radius, text, u};
 use crate::ui::{
-    ListRow, ROW_INSET, ShortcutField, ShortcutFieldEvent, SteadyTooltip as _, icon, replaced_note,
+    ListRow, MoreModifiers, ROW_INSET, ShortcutField, ShortcutFieldEvent, SteadyTooltip as _, icon,
+    replaced_note,
 };
 use deck_core::command::CommandId;
 use deck_core::platform::Platform;
@@ -73,6 +74,9 @@ pub(super) struct Editor {
     /// Whether the user chose the shortcut, so that there is something to reset.
     chosen: bool,
     conflict: Option<Conflict>,
+    /// Whether the row shows the option below the shortcut. The user opens it, or a new shortcut does: a row
+    /// that grew with the keyboard would move the others away under the pointer.
+    is_open: bool,
     error: Option<SharedString>,
     /// Around the field and all buttons of the row.
     scope: FocusHandle,
@@ -133,6 +137,7 @@ impl Editor {
             note: None,
             chosen: false,
             conflict: None,
+            is_open: false,
             error: None,
             scope,
             window: window.window_handle(),
@@ -232,6 +237,10 @@ impl Editor {
         cx: &mut Context<Self>,
     ) {
         let result = (Services::global(cx).shortcuts).bind(&self.command, shortcut, on_conflict);
+        if result.is_ok() {
+            self.is_open = true;
+            cx.emit(EditorEvent::Grown);
+        }
         self.finish(result, Wish::Bind, window, cx);
     }
 
@@ -308,6 +317,20 @@ impl Editor {
             Wish::Bind => self.bind(Some(conflict.shortcut), OnConflict::Replace, window, cx),
             Wish::Reset => self.reset(OnConflict::Replace, window, cx),
         }
+    }
+
+    /// The option to work with more modifiers held, if there is one for this shortcut.
+    fn more_modifiers(&self, cx: &mut Context<Self>) -> Option<MoreModifiers> {
+        let own = BindingId::Command(self.command.clone());
+        let is_on = (Services::global(cx).shortcuts).has_more_modifiers(&self.command);
+        let shortcut = self.field.read(cx).value();
+        let more = MoreModifiers::of(&own, shortcut, is_on, cx)?;
+        Some(more.on_change(cx.listener(|this, on: &bool, _, cx| {
+            let shortcuts = &Services::global(cx).shortcuts;
+            let result = shortcuts.set_more_modifiers(&this.command, *on);
+            this.error = (result.err()).map(|error| format!("Not changed: {error}.").into());
+            cx.notify();
+        })))
     }
 
     fn cancel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -418,9 +441,9 @@ pub(super) fn question(
 
 /// The width of the longest status that has a place of its own, in design pixels.
 const STATUS: f32 = 88.0;
-/// The room for the controls at the right end, in design pixels: a field with four keys and the two
+/// The room for the controls at the right end, in design pixels: a field with four keys and the three
 /// buttons beside it. With it, the statuses of all rows start on the same line.
-const CONTROLS: f32 = 208.0;
+const CONTROLS: f32 = 240.0;
 /// What the text of a row needs on a narrow page before the controls go below it, in design pixels.
 const LEAST_TEXT: f32 = 160.0;
 /// The same for a row with sentences.
@@ -602,10 +625,33 @@ impl Render for Editor {
         let replaced = (!is_asking && !is_recording)
             .then(|| builtin_keys::replaced_by(&BindingId::Command(self.command.clone()), cx))
             .flatten();
+        let more = (!is_asking && !is_recording)
+            .then(|| self.more_modifiers(cx))
+            .flatten();
+        let is_open = self.is_open;
+        let (open, sign) = match is_open {
+            true => ("Hide the option", "chevron-up"),
+            false => ("More modifiers", "chevron-down"),
+        };
         let controls = div()
             .flex()
             .items_center()
             .gap(u(4.0))
+            .when(more.is_some(), |this| {
+                this.child(
+                    Button::new("options")
+                        .ghost()
+                        .small()
+                        .icon(icon(sign, 14.0, color))
+                        .tooltip(open)
+                        .accessibility_label(format!("{open} for {}", self.title))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.is_open = !this.is_open;
+                            cx.emit(EditorEvent::Grown);
+                            cx.notify();
+                        })),
+                )
+            })
             .when(self.chosen && !is_asking && !is_recording, |this| {
                 this.child(
                     Button::new("reset")
@@ -623,6 +669,13 @@ impl Render for Editor {
                 )
             })
             .child(self.field.clone());
+        let more = more.filter(|_| self.is_open).map(|more| {
+            div()
+                .px(u(ROW_INSET))
+                .pb(u(8.0))
+                .text_size(u(text::BODY))
+                .child(more)
+        });
         let line = line(
             self.title.clone(),
             self.description.clone(),
@@ -652,6 +705,7 @@ impl Render for Editor {
                     }
                 })
                 .child(line)
+                .children(more)
                 .children(conflict),
         )
     }

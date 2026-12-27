@@ -208,6 +208,10 @@ pub struct Sound {
     /// Its global shortcut.
     #[serde(default, with = "deck_core::shortcut::optional")]
     pub shortcut: Option<Shortcut>,
+    /// Whether the shortcut also works while more of Ctrl, Shift and Alt are held; see
+    /// [`Shortcut::with_more_modifiers`]. Not written while it is off, as in files from before it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub more_modifiers: bool,
     /// What a press does.
     #[serde(default)]
     pub mode: PlayMode,
@@ -240,6 +244,7 @@ impl Sound {
             color: None,
             icon: None,
             shortcut: None,
+            more_modifiers: false,
             mode: PlayMode::default(),
             targets: Targets::default(),
             tags: Vec::new(),
@@ -385,11 +390,17 @@ mod tests {
         let json = serde_json::to_value(&sound).unwrap();
         assert_eq!(json["trim_start"], 1.5);
         assert_eq!(json["shortcut"], "Ctrl+F1");
+        assert_eq!(json.get("more_modifiers"), None, "as in old files");
         assert_eq!(serde_json::from_value::<Sound>(json).unwrap(), sound);
 
         let minimal = r#"{"id":"x","name":"n","file":{"type":"linked","path":"/a.wav"}}"#;
         let minimal: Sound = serde_json::from_str(minimal).unwrap();
         assert_eq!((minimal.volume, minimal.targets), (1.0, Targets::Both));
+        assert!(!minimal.more_modifiers);
+        sound.more_modifiers = true;
+        let json = serde_json::to_value(&sound).unwrap();
+        assert_eq!(json["more_modifiers"], true);
+        assert_eq!(serde_json::from_value::<Sound>(json).unwrap(), sound);
         let negative = r#"{"id":"x","name":"n","trim_start":-1,
             "file":{"type":"linked","path":"/a.wav"}}"#;
         assert!(serde_json::from_str::<Sound>(negative).is_err());

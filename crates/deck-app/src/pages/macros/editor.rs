@@ -13,8 +13,8 @@ use crate::builtin_keys::{self, BuiltinKey, Where};
 use crate::services::{BindingHealth, BindingId, Services, Shortcuts, Trial, sentence};
 use crate::theme::{ActiveTokens as _, radius, text, u};
 use crate::ui::{
-    ActionTooltip as _, DISABLED, Keycaps, ROW_INSET, SectionHeader, Segmented, ShortcutField,
-    ShortcutFieldEvent, SteadyTooltip as _, Switch, icon,
+    ActionTooltip as _, DISABLED, Keycaps, MoreModifiers, ROW_INSET, SectionHeader, Segmented,
+    ShortcutField, ShortcutFieldEvent, SteadyTooltip as _, Switch, icon,
 };
 use deck_core::shortcut::Shortcut;
 use deck_hotkeys::BindingState;
@@ -212,7 +212,12 @@ impl MacroEditor {
         cx.subscribe(&shortcut, |this, _, event, cx| {
             if let ShortcutFieldEvent::Changed(shortcut) = event {
                 this.health = None;
-                this.change("", cx, |makro| makro.trigger.shortcut = *shortcut);
+                let shortcuts = &Services::global(cx).shortcuts;
+                let more = shortcuts.starts_with_more_modifiers(*shortcut);
+                this.change("", cx, |makro| {
+                    makro.trigger.shortcut = *shortcut;
+                    makro.trigger.more_modifiers = more;
+                });
             }
         })
         .detach();
@@ -1354,26 +1359,25 @@ impl MacroEditor {
             }
             TriggerMode::Toggle => "A press starts a loop, the next press ends it.",
         };
-        let mut rows = vec![
-            row(
-                "Shortcut",
-                self.shortcut_note(cx),
-                self.shortcut.clone(),
-                cx,
-            ),
-            row(
-                "Runs",
-                Some((explained.into(), false)),
-                Segmented::new("mode", "Runs", modes, Some(selected)).on_change(set_mode(
-                    |index| match index {
-                        0 => TriggerMode::default(),
-                        1 => TriggerMode::Hold { repeat: false },
-                        _ => TriggerMode::Toggle,
-                    },
-                )),
-                cx,
-            ),
-        ];
+        let mut rows = vec![row(
+            "Shortcut",
+            self.shortcut_note(cx),
+            self.shortcut.clone(),
+            cx,
+        )];
+        rows.extend(self.render_more_modifiers(cx));
+        rows.push(row(
+            "Runs",
+            Some((explained.into(), false)),
+            Segmented::new("mode", "Runs", modes, Some(selected)).on_change(set_mode(|index| {
+                match index {
+                    0 => TriggerMode::default(),
+                    1 => TriggerMode::Hold { repeat: false },
+                    _ => TriggerMode::Toggle,
+                }
+            })),
+            cx,
+        ));
         match mode {
             TriggerMode::Once { while_running } => {
                 let options = vec!["Ignored".into(), "Restarts it".into(), "Stops it".into()];
@@ -1432,6 +1436,24 @@ impl MacroEditor {
             lines.push(row);
         }
         lines
+    }
+
+    /// The option of the shortcut to work with more modifiers held.
+    fn render_more_modifiers(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let trigger = self.draft.trigger;
+        let (own, is_on) = (binding_of(&self.draft.id), trigger.more_modifiers);
+        let more = if matches!(trigger.mode, TriggerMode::Hold { .. }) {
+            let passes_keys = Some(trigger.pass_through);
+            MoreModifiers::of_held(&own, trigger.shortcut, is_on, passes_keys, cx)
+        } else {
+            MoreModifiers::of(&own, trigger.shortcut, is_on, cx)
+        };
+        let more = more?.on_change(cx.listener(|this, on: &bool, _, cx| {
+            let on = *on;
+            this.change("", cx, |makro| makro.trigger.more_modifiers = on);
+        }));
+        let row = div().flex_none().px(u(ROW_INSET)).py(u(12.0)).child(more);
+        Some(row.into_any_element())
     }
 
     /// What to say about the shortcut, and whether it is a problem.
@@ -2183,13 +2205,16 @@ fn shortcuts_on(keys: Shortcut, draft: &Macro, shortcuts: &Shortcuts) -> Vec<Sho
     let Some(asked) = draft.trigger.shortcut.filter(|_| draft.enabled) else {
         return found;
     };
+    let is_further = |keys: Shortcut| {
+        draft.trigger.more_modifiers && asked.with_more_modifiers().contains(&keys)
+    };
     // The keys of a change are not known to the system yet. After that, only those count that it has,
     // which can be others, or none.
     let own = if shortcuts.is_unanswered(&own, asked) {
         let effect = shortcuts.own_keys();
         effect
             .filter(|_| asked.trigger == keys.trigger)
-            .map(|effect| (effect, asked == keys))
+            .map(|effect| (effect, asked == keys || is_further(keys)))
     } else {
         ours.first().map(|own| (own.effect, own.is_exact))
     };

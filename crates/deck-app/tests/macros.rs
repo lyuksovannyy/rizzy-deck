@@ -3,7 +3,7 @@
 use deck_core::command::{Command, Invocation};
 use deck_core::keys::{Key, Modifiers, MouseButton};
 use deck_core::shortcut::{Shortcut, Trigger};
-use deck_hotkeys::{BackendKind, BackendStatus};
+use deck_hotkeys::{BackendKind, BackendStatus, MoreModifiers};
 use deck_input::{
     Backend, FocusedWindow, Point, Recorder, Rect, SimulatedEvent, Simulator, WindowEvents,
     WindowWatcher,
@@ -1597,4 +1597,86 @@ fn a_right_click_in_a_narrow_window_stays_in_the_list(cx: &mut TestAppContext) {
     assert!(stage.shows(cx, "macro-name"));
     let editor = stage.editor(cx);
     assert!(editor.read_with(cx, |editor, _| editor.is_testing()));
+}
+
+/// How many further combinations the desktop was asked for, with the macro of the page.
+fn further(stage: &Stage) -> Option<usize> {
+    let bound = stage.app.keys.bound();
+    let mut own = bound.iter().filter(|spec| spec.id.starts_with("macros:"));
+    own.next().map(|spec| spec.also.len())
+}
+
+#[gpui_kit::test]
+fn a_recorded_f13_works_with_more_modifiers_from_the_start(cx: &mut TestAppContext) {
+    let stage = Stage::new(cx, vec![makro("one", "Ctrl+Alt+G", Vec::new())]);
+    stage.open(cx, "one");
+    stage.click(cx, "trigger-summary");
+    assert!(!stage.shows(cx, "more-modifiers"), "not for a letter");
+    let record = |cx: &mut TestAppContext, keys: &str| {
+        stage.click(cx, "record");
+        let keys: Shortcut = keys.parse().unwrap();
+        settle(cx, "the recording", |_| {
+            stage.app.keys.finish_capture(Ok(keys))
+        });
+        settle(cx, "the draft", |cx| {
+            stage.draft(cx).trigger.shortcut == Some(keys)
+        });
+    };
+    record(cx, "F13");
+    assert!(stage.shows(cx, "more-modifiers"));
+    assert!(stage.draft(cx).trigger.more_modifiers);
+    settle(cx, "all combinations", |_| further(&stage) == Some(7));
+    // The user decides otherwise, and the same keys leave it at that.
+    stage.click(cx, "more-modifiers");
+    assert!(!stage.draft(cx).trigger.more_modifiers);
+    settle(cx, "the keys alone", |_| further(&stage) == Some(0));
+    stage.click(cx, "record");
+    settle(cx, "the recording", |_| {
+        stage.app.keys.finish_capture(Ok("F13".parse().unwrap()))
+    });
+    assert!(!stage.draft(cx).trigger.more_modifiers);
+    // Many programs need these, so they start without.
+    record(cx, "Ctrl+F5");
+    assert!(stage.shows(cx, "more-modifiers"));
+    assert!(!stage.draft(cx).trigger.more_modifiers);
+}
+
+#[gpui_kit::test]
+fn an_old_macro_stays_as_it_was(cx: &mut TestAppContext) {
+    let stage = Stage::new(cx, vec![makro("one", "F13", Vec::new())]);
+    settle(cx, "the shortcut", |_| further(&stage) == Some(0));
+    let draft = library(&stage.app);
+    assert!(!draft[0].trigger.more_modifiers);
+}
+
+#[gpui_kit::test]
+fn a_desktop_that_asks_about_each_combination_is_not_asked_unasked(cx: &mut TestAppContext) {
+    let stage = Stage::new(cx, vec![makro("one", "Ctrl+Alt+G", Vec::new())]);
+    stage.app.keys.set_more_modifiers(MoreModifiers::Listed);
+    stage.open(cx, "one");
+    stage.click(cx, "trigger-summary");
+    stage.click(cx, "record");
+    settle(cx, "the recording", |_| {
+        stage.app.keys.finish_capture(Ok("F13".parse().unwrap()))
+    });
+    settle(cx, "the draft", |cx| {
+        stage.draft(cx).trigger.shortcut == "F13".parse().ok()
+    });
+    assert!(!stage.draft(cx).trigger.more_modifiers);
+    let about = |cx: &mut TestAppContext| {
+        let mut text = String::new();
+        stage.act(cx, |window, _| {
+            let found = window.try_find("more-modifiers-about");
+            text = found.map_or(String::new(), |it| it.label().unwrap_or_default().into());
+        });
+        text
+    };
+    assert!(about(cx).contains("GNOME lists and asks"), "{}", about(cx));
+    // Where only the user can do it, there is a line to copy.
+    stage.app.keys.set_more_modifiers(MoreModifiers::ByHand);
+    assert!(!stage.shows(cx, "more-modifiers"));
+    assert!(stage.shows(cx, "more-modifiers-by-hand"));
+    stage.app.keys.set_more_modifiers(MoreModifiers::No);
+    assert!(!stage.shows(cx, "more-modifiers"));
+    assert!(!stage.shows(cx, "more-modifiers-by-hand"));
 }

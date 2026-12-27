@@ -625,7 +625,16 @@ fn a_shortcut_that_is_recorded_holds_a_sound(cx: &mut TestAppContext) {
         pad.library(|library| library.current_board().sounds[0].shortcut.is_some())
     });
     let id = format!("soundboard:sound.{}", test.id("Drums"));
-    assert!(keys.wait_for(|bound| bound.iter().any(|spec| spec.id == id)));
+    // A lone F13 works with more modifiers held from the start.
+    let has = |count: usize| {
+        keys.wait_for(|bound| {
+            bound
+                .iter()
+                .any(|spec| spec.id == id && spec.also.len() == count)
+        })
+    };
+    assert!(has(7));
+    assert!(test.shows("more-modifiers"));
     keys.press(&id);
     test.wait("playing", |pad| pad.player().voices().len() == 1);
     keys.release(&id);

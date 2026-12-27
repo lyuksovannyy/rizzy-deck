@@ -12,7 +12,9 @@ use rizzy_deck::pages;
 use rizzy_deck::pages::diagnostics::{DiagnosticsPage, open_diagnostics};
 use rizzy_deck::pages::shortcuts::{ShortcutsPage, WelcomeSettings, greet};
 use rizzy_deck::services::headless::{Headless, settle};
-use rizzy_deck::services::{Backends, Diagnostic, Request, ServiceError, ServiceId, ShortcutOwner};
+use rizzy_deck::services::{
+    Backends, BindingId, Diagnostic, Request, ServiceError, ServiceId, ShortcutOwner,
+};
 use rizzy_deck::shell::MainWindow;
 use std::path::Path;
 use std::sync::Arc;
@@ -600,6 +602,8 @@ fn tab_stops_at_every_field(cx: &mut TestAppContext) {
     press(cx, window, "tab");
     assert!(is_focused(cx, window, "command-aaa.three", "record"));
     press(cx, window, "tab");
+    assert!(is_focused(cx, window, "command-aaa.two", "options"));
+    press(cx, window, "tab");
     assert!(is_focused(cx, window, "command-aaa.two", "clear"));
     press(cx, window, "tab");
     assert!(is_focused(cx, window, "command-aaa.two", "record"));
@@ -970,4 +974,78 @@ fn settings_of_the_version_that_read_the_input_devices_still_load(cx: &mut TestA
     for kept in ["blue", "Mouse4", "Ctrl+F7", "Ctrl+F8", "evdev"] {
         assert!(stored.contains(kept), "{kept} is gone: {stored}");
     }
+}
+
+#[gpui_kit::test]
+fn a_command_can_work_with_more_modifiers(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let (app, _owner, _page, window) = open(cx, folder.path());
+    let row = "command-aaa.three";
+    let shortcuts = app.services.shortcuts.clone();
+    let also = |id: &str| {
+        let bound = app.keys.bound();
+        bound
+            .iter()
+            .find(|spec| spec.id == id)
+            .map(|spec| spec.also.len())
+    };
+    assert!(find(cx, window, row, Some("more-modifiers")).is_none());
+    record(cx, &app, window, row, "F14");
+    settle(cx, "all combinations", |_| {
+        also("command:aaa.three") == Some(7)
+    });
+    // The row offers the option at once, for what was just recorded.
+    settle(cx, "the option", |cx| {
+        find(cx, window, row, Some("more-modifiers")).is_some()
+    });
+    settle(cx, "the status", |cx| {
+        label(cx, window, row, "note").contains(" held.")
+    });
+    // Another one with these very keys goes first, and that is no conflict.
+    record(cx, &app, window, "command-aaa.two", "Ctrl+F14");
+    settle(cx, "the share", |_| also("command:aaa.three") == Some(6));
+    assert_eq!(also("command:aaa.two"), Some(0));
+    settle(cx, "the status", |cx| {
+        label(cx, window, row, "note").contains("Second")
+    });
+    // One that the system does not give is named.
+    app.keys.refuse(keys("Shift+F14"));
+    app.keys.report(|_| {});
+    settle(cx, "the status", |cx| {
+        label(cx, window, row, "note").contains("Works, but not as")
+    });
+    let id = "aaa.three".into();
+    assert!(shortcuts.has_more_modifiers(&id));
+    // It can be put away, and that changes nothing.
+    click(cx, window, row, "options");
+    assert!(find(cx, window, row, Some("more-modifiers")).is_none());
+    click(cx, window, row, "options");
+    click(cx, window, row, "more-modifiers");
+    assert!(!shortcuts.has_more_modifiers(&id));
+    settle(cx, "the keys alone", |_| {
+        also("command:aaa.three") == Some(0)
+    });
+    // It goes with the keys.
+    shortcuts.set_more_modifiers(&id, true).unwrap();
+    let refuse = rizzy_deck::services::OnConflict::Refuse;
+    shortcuts.bind(&id, None, refuse).unwrap();
+    assert!(!shortcuts.has_more_modifiers(&id));
+}
+
+#[gpui_kit::test]
+fn the_line_for_hyprland_has_the_name_that_the_desktop_knows(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let (app, _owner, _page, _window) = open(cx, folder.path());
+    let id = BindingId::Owned {
+        owner: "soundboard".into(),
+        id: "sound.1".into(),
+    };
+    let line = || {
+        let line = app.services.shortcuts.hyprland_bind(&id, keys("F13"));
+        line.unwrap()
+    };
+    assert!(line().contains(":soundboard:sound.1\")"), "{}", line());
+    // Registered before the soundboard had its name.
+    app.keys.rename("soundboard:sound.1", "soundpad:sound.1");
+    assert!(line().contains(":soundpad:sound.1\")"), "{}", line());
 }

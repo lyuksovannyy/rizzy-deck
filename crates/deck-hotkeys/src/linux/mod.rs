@@ -11,7 +11,7 @@ mod worker;
 mod x11;
 
 use crate::hub::{Backend, Hub};
-use crate::{BackendKind, HotkeyConfig};
+use crate::{BackendKind, HotkeyConfig, MoreModifiers};
 use std::sync::Arc;
 
 pub(crate) fn backends(hub: &Arc<Hub>, config: &HotkeyConfig) -> Vec<Box<dyn Backend>> {
@@ -53,6 +53,27 @@ pub(crate) fn only_the_desktop() -> bool {
     default_backend() == BackendKind::Portal
 }
 
+pub(crate) fn more_modifiers() -> MoreModifiers {
+    more_modifiers_for(|name| std::env::var(name).ok().filter(|value| !value.is_empty()))
+}
+
+fn more_modifiers_for(get: impl Fn(&str) -> Option<String>) -> MoreModifiers {
+    if backend_for(&get) == BackendKind::X11 {
+        return MoreModifiers::Quiet;
+    }
+    let desktops = get("XDG_CURRENT_DESKTOP").unwrap_or_default();
+    let is = |name: &str| desktops.split(':').any(|it| it.eq_ignore_ascii_case(name));
+    if is("KDE") {
+        MoreModifiers::Quiet
+    } else if is("GNOME") {
+        MoreModifiers::Listed
+    } else if is("Hyprland") || get("HYPRLAND_INSTANCE_SIGNATURE").is_some() {
+        MoreModifiers::ByHand
+    } else {
+        MoreModifiers::No
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -75,6 +96,27 @@ mod tests {
                 found.map(|(_, value)| (*value).to_owned())
             };
             assert_eq!(backend_for(get), expected, "{variables:?}");
+        }
+    }
+
+    #[test]
+    fn the_desktop_decides_how_more_modifiers_work() {
+        use MoreModifiers::{ByHand, Listed, No, Quiet};
+        let wayland = ("WAYLAND_DISPLAY", "wayland-0");
+        let desktop = |name| ("XDG_CURRENT_DESKTOP", name);
+        for (variables, expected) in [
+            (&[wayland, desktop("KDE")][..], Quiet),
+            (&[wayland, desktop("ubuntu:GNOME")], Listed),
+            (&[wayland, desktop("Hyprland")], ByHand),
+            (&[wayland, ("HYPRLAND_INSTANCE_SIGNATURE", "a")], ByHand),
+            (&[wayland, desktop("sway")], No),
+            (&[("DISPLAY", ":0"), desktop("GNOME")], Quiet),
+        ] {
+            let get = |name: &str| {
+                let found = variables.iter().find(|(known, _)| *known == name);
+                found.map(|(_, value)| (*value).to_owned())
+            };
+            assert_eq!(more_modifiers_for(get), expected, "{variables:?}");
         }
     }
 }

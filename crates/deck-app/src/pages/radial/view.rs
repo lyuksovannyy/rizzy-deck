@@ -11,9 +11,9 @@ use crate::services::{Request, ServiceError, ServiceId, Services, sentence};
 use crate::shell::page_width;
 use crate::theme::{ActiveTokens as _, color, radius, text, u};
 use crate::ui::{
-    DISABLED, EmptyState, Keycaps, ListRow, Named as _, PageScaffold, RevealOnTab as _,
-    SearchField, SectionHeader, Segmented, SteadyTooltip as _, Swatches, Switch, Unavailable,
-    UndoBar, Weight, color_button, confirm, icon, page_action, percent,
+    DISABLED, EmptyState, Keycaps, ListRow, MoreModifiers, Named as _, PageScaffold,
+    RevealOnTab as _, SearchField, SectionHeader, Segmented, SteadyTooltip as _, Swatches, Switch,
+    Unavailable, UndoBar, Weight, color_button, confirm, icon, page_action, percent,
 };
 use deck_core::accent::Accent;
 use deck_core::platform::Platform;
@@ -1462,6 +1462,26 @@ impl RadialPage {
         }
     }
 
+    /// The option of a menu's shortcut to work with more modifiers held.
+    fn render_more_modifiers(
+        &self,
+        menu: &RadialMenu,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement + use<>> {
+        let own = super::binding_of(&menu.id);
+        let more = match menu.activation {
+            Activation::Hold => {
+                MoreModifiers::of_held(&own, menu.shortcut, menu.more_modifiers, None, cx)
+            }
+            Activation::Tap => MoreModifiers::of(&own, menu.shortcut, menu.more_modifiers, cx),
+        };
+        let more = more?.on_change(cx.listener(|this, on: &bool, _, cx| {
+            let on = *on;
+            this.edit_menu(|menu| menu.more_modifiers = on, cx);
+        }));
+        Some(div().text_size(u(text::BODY)).child(more))
+    }
+
     /// Everything about a menu that is not on the ring.
     fn settings_of(&self, menu: &RadialMenu, cx: &mut Context<Self>) -> Div {
         let tokens = cx.tokens().clone();
@@ -1521,6 +1541,7 @@ impl RadialPage {
                 None,
                 cx,
             ))
+            .children(self.render_more_modifiers(menu, cx))
             .child(row("Activation", activation, Some(how.into()), cx))
             // There is nothing to choose between with one page.
             .when(menu.pages.len() > 1, |this| {

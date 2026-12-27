@@ -96,8 +96,8 @@ pub use routes::{RouteError, RouteHealth, RouteInfo, RouteMeters, Routes};
 pub use routing::{PlayingApp, Routing, RoutingServiceError};
 pub use shortcuts::{
     BindError, BindingFailure, BindingHealth, BindingId, BindingInfo, Capture, CaptureError,
-    CaptureUpdate, GlobalKeys, KeyUse, OnConflict, OwnedShortcut, ShortcutEvent, ShortcutOwner,
-    Shortcuts,
+    CaptureUpdate, Combinations, GlobalKeys, KeyUse, OnConflict, OwnedShortcut, ShortcutEvent,
+    ShortcutOwner, Shortcuts,
 };
 pub use soundboard::Soundboard;
 pub use state::{ServiceError, ServiceId};

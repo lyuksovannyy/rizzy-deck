@@ -2,10 +2,14 @@
 //!
 //! Carbon wants to be called on the main thread, so the work is handed to the main dispatch queue.
 //! Until the app's event loop runs, bindings stay in the starting state.
+//!
+//! Each further combination of a shortcut ([`Binding::also`]) is a hotkey of its own with the same token.
+//! All of them are one binding, which is held until one that was pressed is released. Not run on this OS
+//! yet: whether Carbon reports the release after a modifier has changed is to be tried.
 
 use super::ffi;
 use crate::hub::{Backend, Hub};
-use crate::router::{BackendState, Binding};
+use crate::router::{BackendState, Binding, active_without};
 use crate::types::{BackendStatus, is_observed_only};
 use crate::{BackendKind, HotkeyError};
 use deck_core::injected::{Gate, InForce, KeyEffect, Keys, Lift, Lifted, Source};
@@ -13,6 +17,7 @@ use deck_core::keys::{Key, Modifiers};
 use deck_core::platform::PlatformError;
 use deck_core::shortcut::Shortcut;
 use parking_lot::Mutex;
+use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::ptr::null_mut;
 use std::sync::Arc;
@@ -28,8 +33,6 @@ struct Registered {
     token: u64,
     id: u32,
     shortcut: Shortcut,
-    /// The user holds it, so its release counts.
-    down: bool,
     hotkey: ffi::EventHotKeyRef,
 }
 
@@ -37,8 +40,37 @@ struct Registered {
 struct Carbon {
     handler: Option<ffi::EventHandlerRef>,
     hotkeys: Vec<Registered>,
+    held: Held,
     next_id: u32,
     closed: bool,
+}
+
+/// The bindings that the user holds, by token, with the ids of the hotkeys that were pressed. The key can be
+/// reported as another combination when a modifier changes, and the release may come for either.
+#[derive(Debug, Default)]
+struct Held(BTreeMap<u64, Vec<u32>>);
+
+impl Held {
+    /// Whether a press or release of the hotkey `id` is one of the binding.
+    fn change(&mut self, token: u64, id: u32, down: bool) -> bool {
+        let Some(ids) = self.0.get_mut(&token) else {
+            if down {
+                self.0.insert(token, vec![id]);
+            }
+            return down;
+        };
+        if down {
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+            return false;
+        }
+        let was_pressed = ids.contains(&id);
+        if was_pressed {
+            self.0.remove(&token);
+        }
+        was_pressed
+    }
 }
 
 // SAFETY: the references are only used on the main thread; elsewhere they are plain numbers.
@@ -181,28 +213,27 @@ impl Shared {
                 }
                 keep
             });
+            (carbon.held.0).retain(|token, _| bindings.iter().any(|it| it.token == *token));
             for binding in bindings {
                 if carbon.hotkeys.iter().any(|it| it.token == binding.token) {
                     continue;
                 }
-                let result = installed.clone().and_then(|()| {
-                    carbon.next_id = carbon.next_id.wrapping_add(1);
-                    register(binding, carbon.next_id)
-                });
-                let state = match result {
-                    Ok(hotkey) => {
-                        carbon.hotkeys.push(hotkey);
-                        BackendState::Active(None)
-                    }
-                    Err(why) => BackendState::Failed(why),
+                let state = match &installed {
+                    Ok(()) => register_all(&mut carbon, binding),
+                    Err(why) => BackendState::Failed(why.clone()),
                 };
                 reports.push((binding.token, state));
             }
-            let in_force = carbon.hotkeys.iter().map(|hotkey| InForce {
-                token: hotkey.token,
-                keys: Keys::Known(vec![hotkey.shortcut]),
-            });
-            (self.hub.own_input()).set_in_force(Source::MacHotkey, in_force.collect());
+            let mut keys: BTreeMap<u64, Vec<Shortcut>> = BTreeMap::new();
+            for hotkey in &carbon.hotkeys {
+                keys.entry(hotkey.token).or_default().push(hotkey.shortcut);
+            }
+            let known = |(token, keys)| InForce {
+                token,
+                keys: Keys::Known(keys),
+            };
+            let in_force = keys.into_iter().map(known).collect();
+            (self.hub.own_input()).set_in_force(Source::MacHotkey, in_force);
         }
         for (token, state) in reports {
             self.hub.report(KIND, token, state);
@@ -265,14 +296,33 @@ impl Shared {
     /// without a press.
     fn token_of(&self, id: u32, down: bool) -> Option<u64> {
         let mut carbon = self.carbon.lock();
-        let hotkey = carbon.hotkeys.iter_mut().find(|hotkey| hotkey.id == id)?;
-        let was_down = std::mem::replace(&mut hotkey.down, down);
-        (down || was_down).then_some(hotkey.token)
+        let hotkey = carbon.hotkeys.iter().find(|hotkey| hotkey.id == id)?;
+        let token = hotkey.token;
+        carbon.held.change(token, id, down).then_some(token)
     }
 }
 
-fn register(binding: &Binding, id: u32) -> Result<Registered, String> {
-    let key = binding.shortcut.key().and_then(|key| key.to_macos());
+/// Registers a binding with all its combinations.
+fn register_all(carbon: &mut Carbon, binding: &Binding) -> BackendState {
+    let mut missing = Vec::new();
+    for keys in binding.all_keys() {
+        carbon.next_id = carbon.next_id.wrapping_add(1);
+        match register(binding.token, keys, carbon.next_id) {
+            Ok(hotkey) => carbon.hotkeys.push(hotkey),
+            // Without its own keys, the event tap gets it.
+            Err(why) if keys == binding.shortcut => return BackendState::Failed(why),
+            Err(why) => {
+                log::info!("no {keys} from macOS: {why}");
+                missing.push((keys, "macOS did not allow it".to_owned()));
+            }
+        }
+    }
+    active_without(binding, missing)
+}
+
+/// `shortcut` is one of the combinations of the binding with this token.
+fn register(token: u64, shortcut: Shortcut, id: u32) -> Result<Registered, String> {
+    let key = shortcut.key().and_then(|key| key.to_macos());
     let key = key.ok_or("macOS has no code for this key.")?;
     let modifiers = [
         (Modifiers::CTRL, ffi::controlKey),
@@ -281,7 +331,7 @@ fn register(binding: &Binding, id: u32) -> Result<Registered, String> {
         (Modifiers::META, ffi::cmdKey),
     ];
     let modifiers = (modifiers.iter())
-        .filter(|(one, _)| binding.shortcut.modifiers.contains(*one))
+        .filter(|(one, _)| shortcut.modifiers.contains(*one))
         .fold(0, |all, (_, bit)| all | bit);
     let mut hotkey = null_mut();
     let name = ffi::EventHotKeyID {
@@ -295,10 +345,9 @@ fn register(binding: &Binding, id: u32) -> Result<Registered, String> {
     };
     match status {
         ffi::noErr => Ok(Registered {
-            token: binding.token,
+            token,
             id,
-            shortcut: binding.shortcut,
-            down: false,
+            shortcut,
             hotkey,
         }),
         ffi::eventHotKeyExistsErr => Err("This shortcut is already taken.".to_owned()),
@@ -335,4 +384,23 @@ unsafe extern "C" fn on_event(
         shared.hub.input(KIND, token, down, Instant::now());
     }
     ffi::noErr
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn all_combinations_share_one_hold() {
+        let mut held = Held::default();
+        assert!(held.change(1, 10, true));
+        assert!(!held.change(1, 10, true), "it is down already");
+        assert!(!held.change(1, 11, false), "it was not pressed");
+        // Ctrl goes down while the key is held.
+        assert!(!held.change(1, 11, true));
+        assert!(held.change(1, 11, false));
+        assert!(!held.change(1, 10, false), "over already");
+        assert!(held.change(1, 10, true) && held.change(2, 20, true));
+        assert!(held.change(1, 10, false) && held.change(2, 20, false));
+    }
 }
