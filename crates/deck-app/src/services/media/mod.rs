@@ -36,7 +36,7 @@ use super::state::{ServiceError, ServiceId, Slot, lock};
 use super::{Audio, AudioServiceError, DESKTOP, Factory, Lifecycle, STOP_LIMIT};
 use deck_capture::{
     Capture, CaptureError, CaptureOptions, CaptureStream, FrameRate, NotShared, PickTarget,
-    SourceListing, SourceSpec as CaptureSpec,
+    SourceListing, SourceSpec as CaptureSpec, Still, StillRequest,
 };
 use deck_core::bus::Bus;
 use deck_core::flume::Receiver;
@@ -169,6 +169,12 @@ pub enum MediaError {
 }
 
 impl MediaError {
+    /// Whether the user, or the desktop for them, closed a question without an answer. Not that access is
+    /// denied, which they may want to change.
+    pub fn is_declined(&self) -> bool {
+        matches!(self, Self::Capture(error) if error.refusal().is_some_and(|why| why != NotShared::NoPermission))
+    }
+
     /// Whether trying again could help without anybody doing something.
     pub fn may_pass(&self) -> bool {
         match self {
@@ -232,6 +238,8 @@ pub trait CaptureBackend: Send + Sync {
         spec: &CaptureSpec,
         options: &CaptureOptions,
     ) -> Result<CaptureStream, CaptureError>;
+    /// [`Capture::still`]
+    fn still(&self, request: &StillRequest, timeout: Duration) -> Result<Still, CaptureError>;
     /// [`Capture::forget`]
     fn forget(&self, key: &str) -> Result<(), CaptureError>;
     /// [`Capture::remembers`]
@@ -263,6 +271,10 @@ impl CaptureBackend for Capture {
         options: &CaptureOptions,
     ) -> Result<CaptureStream, CaptureError> {
         self.open(spec, options)
+    }
+
+    fn still(&self, request: &StillRequest, timeout: Duration) -> Result<Still, CaptureError> {
+        self.still(request, timeout)
     }
 
     fn forget(&self, key: &str) -> Result<(), CaptureError> {
@@ -600,6 +612,20 @@ impl Media {
     pub(super) fn set_desktop(&self, desktop: &str) {
         let keeps_rate = keeps_rate(desktop);
         self.0.keeps_rate.store(keeps_rate, Ordering::Release);
+    }
+
+    /// Whether [`StillRequest::hide_own_windows`] works on this desktop, which only KDE's does.
+    pub fn can_hide_own_windows(&self) -> bool {
+        self.0.keeps_rate.load(Ordering::Acquire)
+    }
+
+    /// A picture of the screen that the user is at, to read something in it. Blocks, as the desktop may ask
+    /// the user. What they answer is about this one picture and nothing that is shared.
+    ///
+    /// Tell them if there is a [file left behind](Still::left_behind). [`crate::shell::pick`] does all of
+    /// that, and lets them select a part of it.
+    pub fn still(&self, request: &StillRequest, timeout: Duration) -> Result<Still, MediaError> {
+        Ok(self.0.capture.get()?.still(request, timeout)?)
     }
 
     /// Whether this id asks the user with a dialog when it is opened for the first time.

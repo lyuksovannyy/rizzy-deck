@@ -51,6 +51,7 @@
 //! | Opening addresses, files and programs, also from macros | [`Headless::opened`] |
 //! | The installed programs | None, or those of [`Headless::install_apps`] |
 //! | Screens, windows and cameras | [`FakeScreens`]: one of each, with a test pattern |
+//! | A picture of the screen, to select an area in | [`FakeScreens::put_still`], of 640x360 pixels at first |
 //! | The virtual camera | [`FakeCamera`] |
 //! | The mouse of radial menus, and where it is | [`FakeRadial`] |
 //! | Audio devices | None: the mixer runs without any |

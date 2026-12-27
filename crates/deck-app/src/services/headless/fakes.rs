@@ -5,12 +5,12 @@ use crate::services::state::lock;
 use crate::services::{CameraBackend, CameraOutput, CameraSink, CaptureBackend, MacroSystem};
 use deck_capture::{
     Capture, CaptureError, CaptureOptions, CaptureSource, CaptureStream, NotShared, PickTarget,
-    Size, SourceListing, SourceSpec, Stage, StreamEnder,
+    ScreenPlace, Size, SourceListing, SourceSpec, Stage, Still, StillRequest, StreamEnder,
 };
 use deck_core::bus::Bus;
 use deck_core::flume::Receiver;
 use deck_core::fs::{FsError, SetAside, load_json, save_json};
-use deck_core::media::{SourceInfo, VideoFrame};
+use deck_core::media::{PixelFormat, SourceInfo, VideoFrame};
 use deck_core::paths::Paths;
 use deck_macros::{ActionError, Exit, RunningProgram};
 use deck_routing::{
@@ -82,6 +82,32 @@ struct Screens {
     /// How many dialogs are open now, and were at most.
     dialogs: (usize, usize),
     requests: usize,
+    /// What a picture of the screen is, or why there is none.
+    still: Result<Still, CaptureError>,
+    /// Whether whoever wants one has to wait.
+    holds_still: bool,
+    /// What was asked for with each.
+    stills: Vec<StillRequest>,
+}
+
+/// A picture of the test screen. Blue counts the columns, green the rows, and both begin again at 256.
+fn test_screen() -> Result<Still, CaptureError> {
+    let (width, height) = (640_u32, 360_u32);
+    let pixels =
+        (0..height).flat_map(|y| (0..width).flat_map(move |x| [x as u8, y as u8, 90, 255]));
+    let format = PixelFormat::Bgra8;
+    let frame = VideoFrame::packed(
+        width,
+        height,
+        format,
+        pixels.collect::<Vec<_>>(),
+        Duration::ZERO,
+    )?;
+    let screen = ScreenPlace {
+        name: "test".into(),
+        corner: None,
+    };
+    Ok(Still::of_screen(frame, Some(screen)))
 }
 
 /// What the user does with the dialog of a picker.
@@ -131,6 +157,9 @@ impl FakeScreens {
                 is_mute: false,
                 dialogs: (0, 0),
                 requests: 0,
+                still: test_screen(),
+                holds_still: false,
+                stills: Vec::new(),
             })),
             choices,
             real: Capture::new(paths),
@@ -155,6 +184,24 @@ impl FakeScreens {
     /// screen.
     pub fn mute(&self) {
         lock(&self.state).is_mute = true;
+    }
+
+    /// What a picture of the screen is from now on, or why there is none. At first it is one of 640x360
+    /// pixels, in which blue counts the columns and green the rows.
+    pub fn put_still(&self, still: Result<Still, CaptureError>) {
+        lock(&self.state).still = still;
+    }
+
+    /// Lets whoever wants a picture of the screen wait, as for a question of the desktop, until this is
+    /// called with false.
+    pub fn hold_still(&self, holds: bool) {
+        lock(&self.state).holds_still = holds;
+        self.answered.notify_all();
+    }
+
+    /// What was asked for with each picture of the screen so far.
+    pub fn stills(&self) -> Vec<StillRequest> {
+        lock(&self.state).stills.clone()
     }
 
     /// How often the user was asked with a dialog.
@@ -321,6 +368,15 @@ impl CaptureBackend for FakeScreens {
         let ender = (spec.clone(), stream.ender());
         lock(&self.state).enders.push(ender);
         Ok(stream)
+    }
+
+    fn still(&self, request: &StillRequest, _: Duration) -> Result<Still, CaptureError> {
+        let mut state = lock(&self.state);
+        state.stills.push(*request);
+        while state.holds_still {
+            state = (self.answered.wait(state)).unwrap_or_else(PoisonError::into_inner);
+        }
+        state.still.clone()
     }
 
     fn forget(&self, key: &str) -> Result<(), CaptureError> {
