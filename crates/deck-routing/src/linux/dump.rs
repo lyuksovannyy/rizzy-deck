@@ -289,9 +289,12 @@ impl Objects {
         let either = |key| props.text(key).or_else(|| client.text(key));
         let is_stream = node.stream_direction().is_some();
         if is_stream {
-            // Until the client is known, nobody can tell whether it is in a sandbox.
+            // Until the client is known, nobody can tell whether it is in a sandbox. What says that it
+            // belongs to this program is believed all the same: no rule may touch that for a moment, or
+            // the mixer would play into one of its own channels.
             let is_known = props.number("client.id").is_none() || !client.0.is_empty();
-            let process_id = is_known.then(|| process_id(props, client)).flatten();
+            let own = u64::from(std::process::id());
+            let process_id = process_id(props, client).filter(|pid| is_known || *pid == own);
             let app_id = client.sandboxed_app().or_else(|| either("application.id"));
             node.app = AppInfo {
                 name: either("application.name").unwrap_or_default(),
@@ -566,6 +569,34 @@ mod tests {
         ));
         assert!(applied.graph);
         assert_eq!(process(&objects), Some(4711));
+    }
+
+    #[test]
+    fn a_stream_of_the_deck_is_left_alone_before_its_client_is_known() {
+        use crate::rules::{ActiveRule, DeviceRef, RoutingRule, RuleOwner, decide};
+        use serde_json::json;
+        let own = std::process::id();
+        let everything = RoutingRule::playback("*", DeviceRef::Channel("game".into()));
+        let rules = [everything.clone(), everything.copying()].map(|rule| ActiveRule {
+            owner: Some(RuleOwner::User(0)),
+            rule,
+        });
+        let planned = |process: u32| {
+            let mut objects = Objects::default();
+            objects.apply(&[json!({
+                "id": 6, "type": "PipeWire:Interface:Node", "info": { "props": {
+                    "media.class": "Stream/Output/Audio", "client.id": 5,
+                    "application.process.id": process,
+                }},
+            })]);
+            let graph = objects.graph();
+            let decision = decide(&graph, &Default::default(), &rules, own, |_, _| {
+                Some(NodeId(9))
+            });
+            decision.planned.len()
+        };
+        assert_eq!(planned(own), 0);
+        assert_eq!(planned(own + 1), 2, "any other is routed");
     }
 
     #[test]
