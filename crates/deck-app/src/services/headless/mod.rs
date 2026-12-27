@@ -13,8 +13,8 @@
 //!
 //! # Testing a page
 //!
-//! The helpers for windows need the feature `test-support`, which the tests of this crate have on
-//! by its own dev-dependency on itself. Tests are written with [`gpui_kit::test`]:
+//! All of this needs the feature `test-support`, which the tests of this crate have on by its own
+//! dev-dependency on itself. Tests are written with [`gpui_kit::test`]:
 //!
 //! ```ignore
 //! use rizzy_deck::pages::mixer::MixerPage;
@@ -45,7 +45,7 @@
 //! | The clipboard, for its history and for pasting | [`Headless::clipboard`] |
 //! | The keyboard layouts | [`Headless::layouts`], none until a test sets them up |
 //! | The modifiers that the user holds | [`Headless::held`], none |
-//! | The keyboard that is read to fix what was just typed | `Headless::keyboard`, with its own clock, lock screen and password fields. Off without `test-support` |
+//! | The keyboard that is read to fix what was just typed | `Headless::keyboard`, with its own clock, lock screen and password fields |
 //! | The focused window | Off, or [`Headless::desktop`] |
 //! | An application that copies and pastes | [`FakeEditor`] |
 //! | Opening addresses, files and programs, also from macros | [`Headless::opened`] |
@@ -68,15 +68,14 @@
 mod editor;
 mod fakes;
 mod radial;
-#[cfg(any(test, feature = "test-support"))]
 mod window;
 
 pub use editor::{FakeDesktop, FakeEditor};
 pub use fakes::{Answer, FakeCamera, FakeScreens, FakeSound};
 pub use radial::FakeRadial;
-#[cfg(any(test, feature = "test-support"))]
 pub use window::settle;
 
+use super::nothing::palette;
 use super::state::lock;
 use super::{
     Backends, ExperimentalSettings, GlobalKeys, PlaybackSystem, PluginKit, ReaderMaker, Request,
@@ -84,7 +83,6 @@ use super::{
 };
 use deck_clipboard::backend::fake::Fake as FakeClipboard;
 use deck_core::bus::Bus;
-use deck_core::command::CommandRegistry;
 use deck_core::flume::{self, Receiver, Sender};
 use deck_core::keys::Modifiers;
 use deck_core::paths::{Paths, PathsError};
@@ -97,10 +95,10 @@ use deck_hotkeys::{
 };
 use deck_input::Simulator;
 use deck_input::layouts::FakeLayouts;
+use deck_palette::PaletteDeps;
 use deck_palette::apps::App;
 use deck_palette::cache::Catalog;
 use deck_palette::open::{CommandLine, OpenError, Opener};
-use deck_palette::{PaletteDeps, Start};
 use deck_recorder::RecorderSettings;
 use deck_recorder::takes::{self, fake::FakeMedia};
 use std::collections::BTreeSet;
@@ -148,7 +146,6 @@ pub struct Headless {
     /// The modifiers that the user holds; `None` for a system that does not tell.
     pub held: Arc<Mutex<Option<Modifiers>>>,
     /// The keyboard that the user types on, for fixing what was just typed.
-    #[cfg(any(test, feature = "test-support"))]
     pub keyboard: deck_typing::FakeSource,
     /// The focused window, for [`Backends::windows`], which is off otherwise.
     pub desktop: FakeDesktop,
@@ -210,7 +207,6 @@ impl Headless {
             clipboard: FakeClipboard::new(),
             layouts: FakeLayouts::new(Vec::new()),
             held: Arc::new(Mutex::new(Some(Modifiers::NONE))),
-            #[cfg(any(test, feature = "test-support"))]
             keyboard: deck_typing::FakeSource::new(),
             desktop: FakeDesktop::default(),
             screens,
@@ -292,17 +288,11 @@ impl Headless {
     }
 
     /// Never the real one: a test does not read the keyboard of whoever runs it.
-    #[cfg(any(test, feature = "test-support"))]
     fn reader(&self) -> Option<ReaderMaker> {
         let keyboard = self.keyboard.clone();
-        Some(Arc::new(move |layouts, own| {
-            deck_typing::Typing::with_fake(keyboard.clone(), Some(layouts), own)
+        Some(Arc::new(move |layouts, own, shortcuts| {
+            deck_typing::Typing::with_fake(keyboard.clone(), Some(layouts), own, shortcuts)
         }))
-    }
-
-    #[cfg(not(any(test, feature = "test-support")))]
-    fn reader(&self) -> Option<ReaderMaker> {
-        None
     }
 
     /// Starts these back ends and waits for them.
@@ -319,27 +309,6 @@ impl Headless {
 impl Drop for Headless {
     fn drop(&mut self) {
         self.services.shutdown();
-    }
-}
-
-/// What the palette searches without a system: commands and settings, no programs and no network.
-pub(super) fn palette(
-    settings: SettingsStore,
-    commands: CommandRegistry,
-    _: &Paths,
-) -> PaletteDeps {
-    PaletteDeps {
-        settings,
-        commands,
-        shortcut_of: None,
-        calculator: None,
-        fetch: None,
-        opener: Arc::new(Opened::default()),
-        apps: Catalog::fixed(Vec::new()),
-        browsers: Catalog::fixed(Vec::new()),
-        usage_file: None,
-        start: Start::default(),
-        more_settings: Vec::new(),
     }
 }
 

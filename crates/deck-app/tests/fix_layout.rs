@@ -76,6 +76,11 @@ fn act(cx: &mut TestAppContext, window: AnyWindowHandle, f: impl FnOnce(&mut Win
     cx.run_until_parked();
 }
 
+/// The desktop gives the window the keyboard, which takes it a moment after the window is there.
+fn get_keyboard(cx: &mut TestAppContext, window: AnyWindowHandle) {
+    act(cx, window, |window, _| window.activate_window());
+}
+
 fn press(cx: &mut TestAppContext, window: AnyWindowHandle, key: &'static str) {
     act(cx, window, |window, cx| window.press(key, cx));
 }
@@ -657,6 +662,7 @@ fn the_palette_fixes_what_was_typed_below_it(cx: &mut TestAppContext) {
     tap(&test, &[Key::MetaLeft, Key::Space]);
     test.app.services.request(Request::ShowPalette);
     let (view, window) = wait_for_palette(cx);
+    get_keyboard(cx, window);
     typing.settle();
     let Status::Paused(pause) = typing.status() else {
         panic!("{:?}", typing.status());
@@ -681,6 +687,7 @@ fn a_palette_that_only_closes_makes_the_reader_forget(cx: &mut TestAppContext) {
     type_greeting(&test);
     test.app.services.request(Request::ShowPalette);
     let (_, window) = wait_for_palette(cx);
+    get_keyboard(cx, window);
     // Another one takes its place, and the reader stays paused all the time.
     test.app
         .services
@@ -688,6 +695,8 @@ fn a_palette_that_only_closes_makes_the_reader_forget(cx: &mut TestAppContext) {
     settle(cx, "the emojis", |cx| {
         palette(cx).is_none() && cx.windows().iter().any(|it| *it != window)
     });
+    let emojis = cx.windows().into_iter().find(|it| *it != window).unwrap();
+    get_keyboard(cx, emojis);
     cx.executor().advance_clock(Duration::from_secs(1));
     cx.run_until_parked();
     typing.settle();
@@ -695,7 +704,7 @@ fn a_palette_that_only_closes_makes_the_reader_forget(cx: &mut TestAppContext) {
     test.app.services.request(Request::HideAll);
     wait(cx, "giving the keyboard back", |_| {
         typing.settle();
-        test.app.keyboard.is_read()
+        typing.status() == Status::Reading
     });
     invoke(&test, FIX);
     settle(cx, "looking for a selection", |_| editor.copies() == 1);
@@ -729,7 +738,7 @@ fn a_radial_menu_fixes_what_was_typed_below_it(cx: &mut TestAppContext) {
     test.app.keys.press(&binding);
     settle(cx, "the menu", |_| {
         services.typing.settle();
-        !test.app.keyboard.is_read()
+        matches!(services.typing.status(), Status::Paused(_))
     });
     hand.send(PointerEvent::Moved(Point::new(0.0, 90.0)));
     settle(cx, "aiming", |_| {
@@ -740,6 +749,63 @@ fn a_radial_menu_fixes_what_was_typed_below_it(cx: &mut TestAppContext) {
     test.app.keys.release(&binding);
     wait(cx, "the fix", |_| test.app.typed.events() == retyped());
     assert_eq!(test.app.layouts.switches(), [1]);
+}
+
+/// What reaches the application below while the palette opens must not be deleted.
+#[gpui_kit::test]
+fn a_letter_that_comes_before_the_palette_leaves_the_text_alone(cx: &mut TestAppContext) {
+    let (test, editor) = start_reading(cx);
+    let typing = test.app.services.typing.clone();
+    type_greeting(&test);
+    let popup = typing.popup();
+    typing.settle();
+    assert!(test.app.keyboard.is_read(), "it only watches");
+    test.app.keyboard.tap(Key::X);
+    typing.settle();
+    popup.has_keyboard();
+    typing.settle();
+    assert!(!test.app.keyboard.is_read());
+    popup.gives_back();
+    invoke(&test, FIX);
+    cx.run_until_parked();
+    drop(popup);
+    settle(cx, "looking for a selection", |_| editor.copies() == 1);
+    assert!(!pressed(&test, Key::Backspace));
+}
+
+/// The first window can be there before the reader is.
+#[gpui_kit::test]
+fn a_window_from_before_the_reader_pauses_it(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let mut app = Headless::prepare(folder.path()).unwrap();
+    app.layouts.set_up(vec![us(), ru()]);
+    let typing = app.services.typing.clone();
+    let main = typing.main_window();
+    let closed = typing.main_window();
+    drop(closed);
+    let desktop = FakeDesktop::default();
+    desktop.focus_app("org.kde.kate");
+    let backends = Backends {
+        windows: Some(desktop.opener()),
+        ..app.backends()
+    };
+    app.run(backends).unwrap();
+    app.install(cx);
+    let test = Test {
+        app,
+        _folder: folder,
+    };
+    switch_typing(&test, cx, true);
+    settle(cx, "the pause", |_| {
+        typing.settle();
+        matches!(typing.status(), Status::Paused(pause) if pause.text().contains("in front"))
+    });
+    assert!(!test.app.keyboard.is_read());
+    drop(main);
+    settle(cx, "reading", |_| {
+        typing.settle();
+        typing.status() == Status::Reading
+    });
 }
 
 /// Opens the settings at the section.

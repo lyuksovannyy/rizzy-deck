@@ -27,7 +27,7 @@ use std::time::Duration;
 const DESKTOP_ID: &str = "app.rizzydeck.RizzyDeck";
 
 /// Which back ends [`Services::start`] starts, and how it opens them. What is `None` or false stays
-/// off. Tests take [`Backends::none`] or [`Headless::backends`](super::headless::Headless::backends) and change fields.
+/// off. Tests take [`Backends::none`] or `Headless::backends` and change fields.
 pub struct Backends {
     /// Virtual audio devices.
     pub routing: Option<Factory<Arc<dyn RoutingBackend>>>,
@@ -181,8 +181,8 @@ impl Backends {
                 (backend.map(Arc::from)).map_err(|error| input_error(ServiceId::Input, &error))
             })),
             held_modifiers: Some(Arc::new(deck_input::layouts::held_modifiers)),
-            typing: Some(Arc::new(|layouts, own| {
-                deck_typing::Typing::new(Some(layouts), own)
+            typing: Some(Arc::new(|layouts, own, shortcuts| {
+                deck_typing::Typing::new(Some(layouts), own, shortcuts)
             })),
             macros: Some(Arc::new(ThisComputer)),
             radial: Some(RadialSystem::system()),

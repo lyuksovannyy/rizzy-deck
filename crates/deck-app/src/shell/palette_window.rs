@@ -231,6 +231,17 @@ pub(super) fn hide_popup(popup: Popup, cx: &mut App) {
     give_back(popup, cx);
 }
 
+/// Says whether what is typed from now on is typed in the popup.
+fn keyboard_changed(popup: Popup, has_keyboard: bool, cx: &App) {
+    let unread = &cx.global::<Shell>().unread;
+    if let Some((_, window)) = unread.iter().find(|(name, _)| *name == popup.name) {
+        match has_keyboard {
+            true => window.has_keyboard(),
+            false => window.lost_keyboard(),
+        }
+    }
+}
+
 fn give_back(popup: Popup, cx: &mut App) {
     let unread = &mut cx.global_mut::<Shell>().unread;
     if let Some(at) = unread.iter().position(|(name, _)| *name == popup.name) {
@@ -319,8 +330,12 @@ fn open(popup: Popup, kind: WindowKind, cx: &mut App) -> Task<Result<WindowHandl
             if is_layer {
                 theme::Frame::set_layer(root, cx);
             }
+            if window.is_window_active() {
+                keyboard_changed(popup, true, cx);
+            }
             // The first change is the window getting the focus.
             cx.observe_window_activation(window, move |_, window, cx| {
+                keyboard_changed(popup, window.is_window_active(), cx);
                 if !window.is_window_active() {
                     log::debug!("{} lost the focus", popup.name);
                     cx.defer(move |cx| hide_popup(popup, cx));

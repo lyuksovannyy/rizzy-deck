@@ -424,9 +424,9 @@ impl Courier {
         let known = self.layouts.read();
         let known = known.map_err(|error| Refusal::Failed(error.to_string()))?;
         let fix = fix.with_context(known.context);
-        let (input, layouts, key) = (self.input.clone(), self.layouts.clone(), key.clone());
+        let (input, key) = (self.input.clone(), key.clone());
         let outcome = self.input.simulate_fix(move |simulator| {
-            fix.run(simulator, &layouts, &mut || {
+            fix.run(simulator, &mut || {
                 let window = input.focused_window().ok().flatten();
                 window.and_then(|it| it.key()).as_ref() == Some(&key)
             })
@@ -449,7 +449,8 @@ impl Courier {
             Outcome::Partly(why) => Refusal::Partly(match why {
                 Partly::OtherWindow => "Another window took the keyboard.".to_owned(),
                 Partly::KeyHeld => "Another key was held.".to_owned(),
-                Partly::Moved => "You clicked or moved the cursor.".to_owned(),
+                Partly::Moved => "You clicked, moved the cursor or used a shortcut.".to_owned(),
+                Partly::LayoutSwitched => "The keyboard layout was switched.".to_owned(),
                 Partly::KeysRefused(error) => format!("The keys could not be pressed: {error}."),
             }),
         })

@@ -596,6 +596,7 @@ impl Media {
 
     /// Takes the desktop to be this one, whatever the program runs on: a value of
     /// `XDG_CURRENT_DESKTOP`.
+    #[cfg(any(test, feature = "test-support"))]
     pub(super) fn set_desktop(&self, desktop: &str) {
         let keeps_rate = keeps_rate(desktop);
         self.0.keeps_rate.store(keeps_rate, Ordering::Release);

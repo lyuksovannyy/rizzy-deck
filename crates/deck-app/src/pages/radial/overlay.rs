@@ -67,16 +67,16 @@ pub(super) fn install(cx: &mut App) {
 fn follow(news: RadialNews, cx: &mut App) {
     match news {
         RadialNews::Opened(menu) => {
-            let unread = Services::global(cx).typing.popup();
+            let unread = Services::global(cx).typing.overlay();
             // The one of a menu that was open until now goes after it.
             let _last = cx.global_mut::<Overlay>().1.replace(unread);
             open(*menu, cx);
         }
         RadialNews::Closed(_) => {
-            close(cx);
             if let Some(unread) = cx.global_mut::<Overlay>().1.take() {
                 crate::shell::give_back(unread, cx);
             }
+            close(cx);
         }
         change => match &mut cx.global_mut::<Overlay>().0 {
             Slot::Closed => {}

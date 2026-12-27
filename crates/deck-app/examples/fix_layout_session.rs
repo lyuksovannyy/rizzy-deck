@@ -397,10 +397,12 @@ mod session {
             ];
             self.type_as_user(&name);
             std::thread::sleep(SETTLE);
-            self.type_as_user(&[Enter]);
+            // The palette closes on this, so the keyboard that is read never has it.
+            self.press_as_user(Enter);
             self.until("the palette closes", || self.open_windows() == 0);
-            self.is_there("привет мир");
+            // First this: looking at the text presses keys in Kate, which would end a fix that still waits.
             self.until("the layout", || self.layouts.active().unwrap() == Some(1));
+            self.is_there("привет мир");
 
             println!("== another window in front ends the reading, and the text is forgotten");
             self.empty(0);
@@ -437,16 +439,21 @@ mod session {
             std::thread::sleep(Duration::from_millis(150));
         }
 
+        /// Presses a key without the deck knowing of it.
+        fn press_as_user(&self, key: Key) {
+            let stroke = Stroke {
+                key,
+                shift: false,
+                alt_gr: false,
+            };
+            let pressed = self.user.lock().unwrap().strokes(&[stroke], &mut || true);
+            assert!(matches!(pressed.end, StrokesEnd::Done));
+        }
+
         /// Types in the editor and on the keyboard that is read.
         fn type_as_user(&self, keys: &[Key]) {
             for key in keys {
-                let stroke = Stroke {
-                    key: *key,
-                    shift: false,
-                    alt_gr: false,
-                };
-                let pressed = self.user.lock().unwrap().strokes(&[stroke], &mut || true);
-                assert!(matches!(pressed.end, StrokesEnd::Done));
+                self.press_as_user(*key);
                 self.keyboard.tap(*key);
                 self.services.typing.settle();
                 self.keyboard.advance(Duration::from_millis(100));

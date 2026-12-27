@@ -28,7 +28,7 @@ use deck_typing::{
     Window,
 };
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 /// How often to look how the reader is doing, for Diagnostics.
@@ -41,7 +41,8 @@ const JUST_PRESSED: Duration = Duration::from_secs(1);
 const SETUP: &str = "setup:";
 
 /// Makes the reader. It opens nothing before it is switched on.
-pub type ReaderMaker = Arc<dyn Fn(Arc<dyn LayoutBackend>, OwnInput) -> Reader + Send + Sync>;
+pub type ReaderMaker =
+    Arc<dyn Fn(Arc<dyn LayoutBackend>, OwnInput, deck_typing::Shortcuts) -> Reader + Send + Sync>;
 
 /// The place of the reader, which is empty before the start and after the end.
 #[derive(Clone, Default)]
@@ -87,8 +88,14 @@ struct Popups {
     below: Option<WindowKey>,
 }
 
+/// What keeps the reader still for a window of ours. Empty while there is no reader.
+type Pausing = Arc<Mutex<Option<deck_typing::OwnWindow>>>;
+
 struct Shared {
     reader: ReaderSlot,
+    /// The windows that were opened before there was a reader. It is held while the reader comes, so that
+    /// no window is missed.
+    early: Mutex<Vec<Weak<Mutex<Option<deck_typing::OwnWindow>>>>>,
     settings: SettingsStore,
     input: Input,
     layouts: Layouts,
@@ -120,6 +127,7 @@ impl Typing {
     ) -> Self {
         Self(Arc::new(Shared {
             reader,
+            early: Mutex::default(),
             settings: settings.clone(),
             input: input.clone(),
             layouts: layouts.clone(),
@@ -134,15 +142,26 @@ impl Typing {
     }
 
     /// Makes the reader and follows the settings and the focused window from now on.
-    pub(super) fn start(&self, make: &ReaderMaker, lifecycle: &Lifecycle) {
+    pub(super) fn start(&self, make: &ReaderMaker, shortcuts: &Shortcuts, lifecycle: &Lifecycle) {
         let shared = &self.0;
         // First the changes, so that none is missed.
         let focus = shared.input.subscribe_focus();
         let changes = shared.settings.subscribe();
         let states = shared.states.subscribe();
         // The backend of the fixes, opened when the reader needs it.
-        let reader = make(Arc::new(shared.layouts.clone()), shared.own.clone());
-        *lock(&shared.reader.0) = Some(reader);
+        let layouts = Arc::new(shared.layouts.clone());
+        let shortcuts = shortcuts.clone();
+        let all_keys = Arc::new(move || shortcuts.all_keys());
+        let reader = make(layouts, shared.own.clone(), all_keys);
+        {
+            let mut early = lock(&shared.early);
+            for window in early.drain(..).filter_map(|window| window.upgrade()) {
+                let paused = reader.own_window();
+                paused.has_keyboard();
+                *lock(&window) = Some(paused);
+            }
+            *lock(&shared.reader.0) = Some(reader);
+        }
         let (quit, ended) = flume::bounded::<()>(0);
         let this = self.clone();
         let worker = std::thread::Builder::new()
@@ -312,10 +331,21 @@ impl Typing {
         lock(&self.0.left_over).clone()
     }
 
-    /// Pauses the reader for a window that opens above the application the user is in, such as the
-    /// palette. Take it when the window is asked for, and drop it when the focus is back. Until then
+    /// Pauses the reader for a window that opens above the application the user is in and takes the
+    /// keyboard, such as the palette. Take it when the window is asked for, tell it when the window
+    /// [has the keyboard](OwnWindow::has_keyboard) and when it is
+    /// [about to close](OwnWindow::gives_back), and drop it when the focus is back. Until then
     /// [`Self::begin`] is about the window below.
     pub fn popup(&self) -> OwnWindow {
+        self.above(Reader::own_window)
+    }
+
+    /// The same for a window that never gets the keyboard, such as a radial menu.
+    pub fn overlay(&self) -> OwnWindow {
+        self.above(Reader::window_above)
+    }
+
+    fn above(&self, pause: fn(&Reader) -> deck_typing::OwnWindow) -> OwnWindow {
         let window = self.0.input.focused_window().ok().flatten();
         {
             let mut popups = lock(&self.0.popups);
@@ -326,17 +356,30 @@ impl Typing {
         }
         OwnWindow {
             is_popup_of: Some(self.0.clone()),
-            _paused: self.0.reader.get().map(|reader| reader.own_window()),
+            paused: self.pause(pause),
         }
+    }
+
+    fn pause(&self, pause: fn(&Reader) -> deck_typing::OwnWindow) -> Pausing {
+        let mut early = lock(&self.0.early);
+        let reader = self.0.reader.get();
+        let paused = Arc::new(Mutex::new(reader.as_ref().map(pause)));
+        if reader.is_none() {
+            early.retain(|window| window.strong_count() > 0);
+            early.push(Arc::downgrade(&paused));
+        }
+        paused
     }
 
     /// Pauses the reader while the main window has the keyboard. A fix that is asked for there is about
     /// no other window.
     pub fn main_window(&self) -> OwnWindow {
-        OwnWindow {
+        let window = OwnWindow {
             is_popup_of: None,
-            _paused: self.0.reader.get().map(|reader| reader.own_window()),
-        }
+            paused: self.pause(Reader::own_window),
+        };
+        window.has_keyboard();
+        window
     }
 
     /// Pauses the reader while a shortcut or a macro is recorded, until the result is dropped.
@@ -382,7 +425,6 @@ impl Typing {
         };
         let mut request = Request::new(window.clone(), from);
         request.trigger = shortcuts.just_pressed(JUST_PRESSED);
-        request.shortcuts = shortcuts.all_keys();
         match reader.begin(request) {
             Ok(fix) => Typed::Fix {
                 fix: Box::new(fix),
@@ -401,7 +443,32 @@ impl Typing {
 #[must_use = "it only pauses until it is dropped"]
 pub struct OwnWindow {
     is_popup_of: Option<Arc<Shared>>,
-    _paused: Option<deck_typing::OwnWindow>,
+    paused: Pausing,
+}
+
+impl OwnWindow {
+    /// The window has the keyboard now, so what is typed is no longer for the application below. Takes 50 ms
+    /// at most.
+    pub fn has_keyboard(&self) {
+        if let Some(paused) = &*lock(&self.paused) {
+            paused.has_keyboard();
+        }
+    }
+
+    /// Another window has taken the keyboard, so this one closes.
+    pub fn lost_keyboard(&self) {
+        if let Some(paused) = &*lock(&self.paused) {
+            paused.lost_keyboard();
+        }
+    }
+
+    /// The window is about to close. Call it before it goes: what is typed after that may be for the
+    /// application below. Takes 50 ms at most.
+    pub fn gives_back(&self) {
+        if let Some(paused) = &*lock(&self.paused) {
+            paused.gives_back();
+        }
+    }
 }
 
 impl std::fmt::Debug for OwnWindow {

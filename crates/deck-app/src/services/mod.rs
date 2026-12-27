@@ -19,7 +19,7 @@
 //! 7. [`Shortcuts`], last, because the desktop is told of all of them at once.
 //!
 //! A back end that cannot start adds a [`Diagnostic`] to [`Services::diagnostics`] and nothing else
-//! stops. [`headless`] has back ends for tests, which touch no device.
+//! stops. The module `headless` has back ends for tests, which touch no device.
 
 mod ai;
 mod audio;
@@ -33,6 +33,7 @@ mod experimental;
 mod extensions;
 mod finder;
 mod fix_layout;
+#[cfg(any(test, feature = "test-support"))]
 pub mod headless;
 pub(crate) mod input;
 mod keybindings;
@@ -40,6 +41,7 @@ mod layouts;
 mod lifecycle;
 mod macros;
 mod media;
+mod nothing;
 mod notify;
 mod overview;
 mod playback;
@@ -254,9 +256,10 @@ impl Global for Services {}
 impl Services {
     /// Services over `settings` with every back end off, and the requests to carry out
     /// ([`crate::shell::install`]). The palette finds no programs and starts none. This is what
-    /// tests of the user interface use, with [`Self::start`] for the back ends they need.
+    /// tests of the user interface use, with [`Self::start`] for the back ends they need, and the window
+    /// that says why the application cannot start.
     pub fn new(paths: Paths, settings: SettingsStore) -> (Self, Receiver<Request>) {
-        Self::build(paths, settings, headless::palette)
+        Self::build(paths, settings, nothing::palette)
     }
 
     /// Services for a real run. [`Self::start`] starts them.
@@ -535,7 +538,7 @@ impl Services {
         }
         if let Some(make) = typing {
             self.step(ServiceId::Typing, move |all| {
-                all.typing.start(&make, &all.lifecycle);
+                all.typing.start(&make, &all.shortcuts, &all.lifecycle);
             });
         }
         if let Some(system) = macros {

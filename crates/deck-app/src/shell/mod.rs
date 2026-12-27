@@ -203,6 +203,8 @@ fn handle(request: Request, cx: &mut App) {
 /// Lets what is typed be read again once a window of ours has given the keyboard back. A command that was
 /// run in it comes first.
 pub(crate) fn give_back(window: OwnWindow, cx: &mut App) {
+    // The window goes only after this.
+    window.gives_back();
     cx.spawn(async move |cx| {
         cx.background_executor().timer(HAND_OVER).await;
         for _ in 0..LOOKS {
