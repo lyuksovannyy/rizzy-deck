@@ -144,6 +144,12 @@ impl Setup {
         Self::System(format!("The system refused: {error}."))
     }
 
+    /// Why keys cannot be pressed.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(crate) fn cannot_press(error: &deck_input::InputError) -> Self {
+        Self::CannotPress(format!("{error}."))
+    }
+
     /// The problem, as a sentence.
     pub fn heading(&self) -> &'static str {
         match self {

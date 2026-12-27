@@ -235,10 +235,8 @@ impl Buses {
         let path = session_path(&system)?;
         // Only from those who have the names, as anybody can send signals.
         let from = |sender, interface| -> zbus::Result<_> {
-            Ok(MatchRule::builder()
-                .msg_type(Type::Signal)
-                .sender(sender)?
-                .interface(interface)?)
+            let rule = MatchRule::builder().msg_type(Type::Signal);
+            rule.sender(sender)?.interface(interface)
         };
         subscribe(
             &session,

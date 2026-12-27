@@ -56,6 +56,12 @@ pub(crate) struct Code(u16);
 impl Code {
     pub(crate) const NONE: Self = Self(0);
 
+    /// Of a key that [`Key`] may not have.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(crate) const fn raw(code: u16) -> Self {
+        Self(code)
+    }
+
     pub(crate) fn key(self) -> Option<Key> {
         Key::from_evdev(self.0)
     }

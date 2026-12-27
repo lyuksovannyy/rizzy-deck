@@ -44,8 +44,6 @@
     allow(clippy::disallowed_macros, reason = "tests type made-up words")
 )]
 #![warn(missing_docs)]
-// Until there is a source for a real keyboard.
-#![cfg_attr(not(test), allow(dead_code))]
 
 mod buffer;
 mod clock;

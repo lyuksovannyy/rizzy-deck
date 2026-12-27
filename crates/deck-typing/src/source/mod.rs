@@ -8,6 +8,8 @@
 
 #[cfg(any(test, feature = "testing"))]
 mod fake;
+#[cfg(target_os = "linux")]
+mod linux;
 #[cfg(any(target_os = "macos", test))]
 mod macos_events;
 #[cfg(any(windows, test))]
@@ -100,6 +102,7 @@ pub(crate) enum Input {
     Lost,
 }
 
+#[cfg(any(test, target_os = "macos", windows))]
 impl Input {
     pub(crate) fn key(key: Key, down: bool) -> Self {
         Self::Key {
@@ -113,11 +116,19 @@ impl Input {
 
 /// The source of this system. Opens nothing.
 pub(crate) fn open() -> Box<dyn KeySource> {
-    if !input_devices_allowed() {
+    if !input_devices_allowed() || !may_read_here() {
         return Box::new(Missing(Setup::Forbidden));
     }
-    // Added with the reader of each system.
+    #[cfg(target_os = "linux")]
+    return Box::new(linux::Evdev::default());
+    #[cfg(not(target_os = "linux"))]
     Box::new(Missing(Setup::Unsupported))
+}
+
+/// No test reads the keyboard of whoever runs it, unless they ask for it with this variable. For
+/// everybody else than a test it is always fine.
+fn may_read_here() -> bool {
+    !cfg!(test) || std::env::var_os("RIZZY_DECK_READ_MY_KEYS").is_some_and(|value| value == "1")
 }
 
 /// In place of a source that must not or cannot be used.
