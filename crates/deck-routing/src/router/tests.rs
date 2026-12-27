@@ -581,7 +581,9 @@ fn a_device_that_vanishes_is_created_again() {
     let router = start(&fake, RoutingConfig::default());
     let id = router.devices()[&DeckDevice::Stream].node;
     fake.change(|g| remove_node(g, id));
-    eventually(|| router.devices()[&DeckDevice::Stream].node != id);
+    // For a moment there is none.
+    let now = || Some(router.devices().get(&DeckDevice::Stream)?.node);
+    eventually(|| now().is_some_and(|node| node != id));
 }
 
 #[test]
