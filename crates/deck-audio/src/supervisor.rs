@@ -16,7 +16,7 @@ use crate::priority::{Promoter, Promotion};
 use crate::ring::{Pace, RingSpec, RingStats, ring};
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 /// First wait after a failure; doubles up to [`MAX_RETRY`].
@@ -50,6 +50,8 @@ struct Running {
     since: Instant,
     callbacks: u64,
     progress: Instant,
+    /// What to tell once the system has opened the stream; `None` when that is done.
+    opening: Option<StreamState>,
     /// Whether nothing was expected of it in the last round.
     rested: bool,
     /// When the thread is raised in priority; `None` once that is settled.
@@ -87,10 +89,18 @@ pub(crate) struct Supervisor {
     clips: HashMap<MeterPoint, Clips>,
     late_blocks: u64,
     promoter: Promoter,
+    /// The engine is about to end.
+    stop: Arc<AtomicBool>,
 }
 
 impl Supervisor {
-    pub fn new(backend: Box<dyn Backend>, shared: Arc<Shared>, config: EngineConfig) -> Self {
+    /// Once `stop` is set, no other stream is opened.
+    pub fn new(
+        backend: Box<dyn Backend>,
+        shared: Arc<Shared>,
+        config: EngineConfig,
+        stop: Arc<AtomicBool>,
+    ) -> Self {
         Self {
             backend,
             shared,
@@ -101,6 +111,7 @@ impl Supervisor {
             clips: HashMap::new(),
             late_blocks: 0,
             promoter: Promoter::default(),
+            stop,
         }
     }
 
@@ -189,6 +200,10 @@ impl Supervisor {
         let devices = self.shared.devices.lock().clone();
         let mut missing = false;
         for (wanted, needed) in wanted {
+            // Opening one may take seconds, and the user may be waiting for the end.
+            if self.stop.load(Ordering::Acquire) {
+                return false;
+            }
             let endpoint = wanted.endpoint;
             let mut slot = self.slots.remove(&endpoint).unwrap_or_else(|| Slot {
                 wanted,
@@ -218,11 +233,17 @@ impl Supervisor {
         let target = devices.resolve(direction, &slot.wanted.selection);
 
         if let Some(running) = &mut slot.running {
+            if !running.health.is_opening()
+                && let Some(state) = running.opening.take()
+            {
+                running.since = now;
+                self.announce(endpoint, state);
+            }
             let callbacks = running.health.callbacks();
             // Nothing comes from a device that rests, but from one that delivers something must.
             let pauses = (running.may_pause || running.health.may_pause())
                 && !(direction == Direction::Input && self.backend.is_delivering(&running.device));
-            let rests = pauses || running.stats.is_asleep();
+            let rests = pauses || running.stats.is_asleep() || running.opening.is_some();
             // The round before may have been a while ago, and only the time from now on counts.
             if std::mem::replace(&mut running.rested, rests)
                 || rests
@@ -237,7 +258,7 @@ impl Supervisor {
                     Promotion::Later => Some(now + PROMOTE_AGAIN),
                 };
             }
-            if now.duration_since(running.since) > STABLE {
+            if running.opening.is_none() && now.duration_since(running.since) > STABLE {
                 slot.backoff = RETRY;
                 slot.reported = None;
             }
@@ -258,6 +279,7 @@ impl Supervisor {
             }
             let device = running.device.clone();
             let may_pause = running.may_pause || running.health.may_pause();
+            let refusal = running.health.refusal().map(str::to_owned);
             slot.running = None;
             self.shared.disconnect(&slot.wanted);
             if !present || fault == Some(StreamFault::DeviceLost) {
@@ -283,12 +305,14 @@ impl Supervisor {
                 if stalled && !may_pause {
                     slot.buffer = (slot.buffer + 1) % BUFFER_STEPS.len();
                 }
-                let reason = if stalled {
-                    "the device stopped delivering or taking audio"
-                } else {
-                    "the audio system ended the stream"
-                };
-                self.fail(slot, reason.into());
+                let reason = refusal.unwrap_or_else(|| {
+                    if stalled {
+                        "the device stopped delivering or taking audio".into()
+                    } else {
+                        "the audio system ended the stream".into()
+                    }
+                });
+                self.fail(slot, reason);
             }
         }
 
@@ -319,17 +343,12 @@ impl Supervisor {
         }
         match self.open(&slot.wanted, target, slot.buffer, now) {
             Ok(None) => {}
-            Ok(Some((running, state))) => {
-                let StreamState::Running { device, format, .. } = &state else {
-                    return;
-                };
-                log::info!("audio device {device} is open for {endpoint:?} at {format:?}");
-                self.shared.events.publish(AudioEvent::StreamStarted {
-                    endpoint,
-                    device: device.clone(),
-                    format: *format,
-                });
-                self.shared.set_state(endpoint, state);
+            Ok(Some(mut running)) => {
+                if !running.health.is_opening()
+                    && let Some(state) = running.opening.take()
+                {
+                    self.announce(endpoint, state);
+                }
                 slot.running = Some(running);
             }
             // An answer may come at any moment, and the user is looking at the question already.
@@ -339,10 +358,12 @@ impl Supervisor {
                     .set_state(endpoint, StreamState::Waiting(error.to_string()));
             }
             Err(error) => {
-                if matches!(
-                    error,
-                    AudioError::Timeout(_) | AudioError::UnsupportedFormat(_)
-                ) {
+                // A server that takes its time with a stream that may pause is no sign of a buffer that
+                // does not suit the device.
+                let pauses = target.is_loopback || self.backend.may_pause(target);
+                if matches!(error, AudioError::UnsupportedFormat(_))
+                    || matches!(error, AudioError::Timeout(_)) && !pauses
+                {
                     slot.buffer = (slot.buffer + 1) % BUFFER_STEPS.len();
                 }
                 // Opening may have taken seconds.
@@ -351,6 +372,19 @@ impl Supervisor {
                 self.fail(slot, error.to_string());
             }
         }
+    }
+
+    /// Tells that a stream is open.
+    fn announce(&self, endpoint: Endpoint, state: StreamState) {
+        if let StreamState::Running { device, format, .. } = &state {
+            log::info!("audio device {device} is open for {endpoint:?} at {format:?}");
+            self.shared.events.publish(AudioEvent::StreamStarted {
+                endpoint,
+                device: device.clone(),
+                format: *format,
+            });
+        }
+        self.shared.set_state(endpoint, state);
     }
 
     fn fail(&self, slot: &mut Slot, reason: String) {
@@ -373,7 +407,7 @@ impl Supervisor {
         device: &DeviceInfo,
         buffer: usize,
         now: Instant,
-    ) -> Result<Option<(Running, StreamState)>, AudioError> {
+    ) -> Result<Option<Running>, AudioError> {
         let direction = wanted.endpoint.direction();
         let format = self.backend.format(&device.id, direction)?;
         let engine = self.shared.format;
@@ -414,8 +448,14 @@ impl Supervisor {
         }
         // Opening may have taken a while, which must not count as a stall.
         let started = now.max(Instant::now());
-        let running = Running {
+        let state = StreamState::Running {
             device: device.id.clone(),
+            name: device.name.clone(),
+            format,
+        };
+        Ok(Some(Running {
+            device: device.id.clone(),
+            opening: Some(state),
             may_pause: self.backend.may_pause(device),
             _stream: stream,
             callbacks: health.callbacks(),
@@ -426,13 +466,7 @@ impl Supervisor {
             rested: false,
             promote_at: Some(started),
             seen_xruns: 0,
-        };
-        let state = StreamState::Running {
-            device: device.id.clone(),
-            name: device.name.clone(),
-            format,
-        };
-        Ok(Some((running, state)))
+        }))
     }
 
     /// Turns counters into events.
@@ -498,6 +532,8 @@ mod tests {
         requests: Vec<(DeviceId, Option<u32>)>,
         failure: Option<fn() -> AudioError>,
         may_pause: bool,
+        /// Whether inputs are still to be opened when the backend returns.
+        answers_late: bool,
         /// Whether inputs are known to deliver.
         delivers: bool,
         /// How many of the next listings fail.
@@ -587,7 +623,12 @@ mod tests {
             sink: CaptureSink,
         ) -> Result<OpenStream, AudioError> {
             self.begin(id, request)?;
-            self.0.lock().sinks.insert(id.clone(), sink);
+            let mut world = self.0.lock();
+            if world.answers_late {
+                sink.health().set_opening();
+            }
+            world.sinks.insert(id.clone(), sink);
+            drop(world);
             Ok(OpenStream::new(Guard(self.clone(), id.clone())))
         }
 
@@ -614,6 +655,7 @@ mod tests {
         handle: MixerHandle,
         events: flume::Receiver<AudioEvent>,
         now: Instant,
+        stop: Arc<AtomicBool>,
     }
 
     impl Rig {
@@ -621,12 +663,15 @@ mod tests {
             let mixer = OfflineMixer::new(EngineConfig::default()).unwrap();
             let handle = mixer.handle();
             let world = Fake::default();
+            let stop = Arc::<AtomicBool>::default();
             Self {
                 supervisor: Supervisor::new(
                     Box::new(world.clone()),
                     handle.shared().clone(),
                     EngineConfig::default(),
+                    stop.clone(),
                 ),
+                stop,
                 events: handle.subscribe(),
                 world,
                 mixer,
@@ -932,6 +977,81 @@ mod tests {
         rig.after(100.0);
         rig.after(100.0);
         assert_eq!(rig.world.0.lock().requests.len(), 2);
+    }
+
+    /// The sound server answers when it likes, as PipeWire does before the session manager runs.
+    #[test]
+    fn a_stream_counts_as_open_once_the_system_says_so() {
+        let mut rig = Rig::new();
+        rig.world.plug("channel", Direction::Input, true);
+        rig.world.0.lock().answers_late = true;
+        // It runs because this one wakes it, which is no reason to expect audio.
+        rig.world.0.lock().delivers = true;
+        let endpoint = Endpoint::Channel(rig.mic(DeviceSelection::Default));
+        let health = |rig: &Rig| {
+            let world = rig.world.0.lock();
+            world.sinks[&id("channel")].health().clone()
+        };
+        let started = |e: &AudioEvent| matches!(e, AudioEvent::StreamStarted { .. });
+        rig.after(0.0);
+        health(&rig).set_pausing();
+        rig.after(4.0);
+        assert_eq!(rig.world.0.lock().requests.len(), 1);
+        assert_eq!(rig.handle.stream_status(endpoint).state, StreamState::Idle);
+        assert!(!rig.events().iter().any(started));
+
+        // It gives up, more than once, with growing pauses and one report.
+        for _ in 0..4 {
+            health(&rig).refuse(&AudioError::Timeout("testing"));
+            rig.after(0.1);
+            let StreamState::Waiting(reason) = rig.handle.stream_status(endpoint).state else {
+                panic!("it is not open");
+            };
+            assert!(reason.contains("testing"), "{reason}");
+            assert!(!rig.world.is_open("channel"));
+            rig.after(5.0);
+            rig.after(5.0);
+        }
+        let requests = rig.world.0.lock().requests.clone();
+        assert!(requests.len() > 2);
+        assert!(requests.iter().all(|(_, buffer)| *buffer == Some(441)));
+        let events = rig.events();
+        let failed = |e: &&AudioEvent| matches!(e, AudioEvent::StreamFailed { .. });
+        assert_eq!(events.iter().filter(failed).count(), 1);
+        assert!(!events.iter().any(started));
+
+        health(&rig).set_open();
+        rig.after(0.1);
+        let state = rig.handle.stream_status(endpoint).state;
+        assert!(matches!(state, StreamState::Running { .. }), "{state:?}");
+        assert!(rig.events().iter().any(started));
+    }
+
+    #[test]
+    fn a_timeout_changes_the_buffer_only_of_a_device_that_always_delivers() {
+        for (is_loopback, second) in [(true, 441), (false, 4 * 441)] {
+            let mut rig = Rig::new();
+            rig.world.plug("channel", Direction::Input, true);
+            rig.world.0.lock().devices.0[0].is_loopback = is_loopback;
+            rig.world.0.lock().failure = Some(|| AudioError::Timeout("testing"));
+            rig.mic(DeviceSelection::Id(id("channel")));
+            rig.after(0.0);
+            rig.world.0.lock().failure = None;
+            rig.after(1.0);
+            let requests = rig.world.0.lock().requests.clone();
+            let buffers: Vec<_> = requests.iter().map(|(_, buffer)| *buffer).collect();
+            assert_eq!(buffers, [Some(441), Some(second)], "{is_loopback}");
+        }
+    }
+
+    #[test]
+    fn an_engine_that_ends_opens_nothing_more() {
+        let mut rig = Rig::new();
+        rig.world.plug("usb", Direction::Input, true);
+        rig.mic(DeviceSelection::Default);
+        rig.stop.store(true, Ordering::Release);
+        rig.after(0.0);
+        assert!(rig.world.0.lock().requests.is_empty());
     }
 
     #[test]

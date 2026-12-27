@@ -1,11 +1,12 @@
 //! One audio stream: a connection and a thread of its own.
 //!
 //! The thread is the only one that touches the ring, the socket and the buffers, so nothing in its
-//! loop is behind a lock, and all memory is taken before the loop starts.
+//! loop is behind a lock, and all memory is taken before audio flows.
 
-use super::connection::{CONTROL, TAG_ERROR, TAG_REPLY, peek};
+use super::connection::{CONTROL, TAG_ERROR, TAG_REPLY, TIMEOUT, peek, read_answer};
 use super::sys::{self, Event};
 use crate::device::{CaptureSink, PlaybackFeed, StreamFault, StreamHealth};
+use crate::error::AudioError;
 use crate::ring::is_silent;
 use deck_core::media::{AudioFormat, MediaClock};
 use pulseaudio::protocol::{
@@ -35,12 +36,32 @@ const IDLE_INTERVAL: Duration = Duration::from_secs(10);
 /// What the server said about a new stream.
 #[derive(Debug, Clone, Copy)]
 pub struct Stream {
-    /// The number of its channel in the protocol.
+    /// The number of its channel in the protocol; [`CONTROL`] while that is not known yet.
     pub channel: u32,
     pub format: AudioFormat,
     pub version: u16,
     /// Bytes the server wants at once.
     pub requested: u32,
+}
+
+/// A recording that the server was asked for and has not answered yet.
+pub struct Opening {
+    /// The number of the request.
+    seq: u32,
+    /// Keeps the device awake until the answer is there, by being connected.
+    _waker: Option<UnixStream>,
+    /// When to give up.
+    until: Instant,
+}
+
+impl Opening {
+    pub fn new(seq: u32, waker: Option<UnixStream>) -> Self {
+        Self {
+            seq,
+            _waker: waker,
+            until: Instant::now() + TIMEOUT,
+        }
+    }
 }
 
 /// Ends the thread of a stream when it is dropped, and with it the connection.
@@ -81,11 +102,18 @@ pub fn play(socket: UnixStream, stream: Stream, feed: PlaybackFeed) -> io::Resul
     start("audio-output", event, health, player)
 }
 
-/// Starts the thread of a recording stream.
-pub fn record(socket: UnixStream, stream: Stream, sink: CaptureSink) -> io::Result<StreamGuard> {
+/// Starts the thread of a recording stream, which waits for the server to open it if that is still to
+/// come.
+pub fn record(
+    socket: UnixStream,
+    stream: Stream,
+    opening: Option<Opening>,
+    sink: CaptureSink,
+) -> io::Result<StreamGuard> {
     let health = sink.health().clone();
     let recorder = Recorder {
         link: Link::new(socket, stream)?,
+        opening,
         delay: Delay::default(),
         sink,
     };
@@ -291,6 +319,10 @@ struct Delay {
 impl Delay {
     /// How long until the next question; zero means now.
     fn due(&self, now: Instant) -> Duration {
+        // The first audio since the start, or since the last question while nothing was known.
+        if self.moved && !self.tells && self.known.is_none() {
+            return Duration::ZERO;
+        }
         let interval = match self.moved {
             true => DELAY_INTERVAL,
             false => IDLE_INTERVAL,
@@ -475,8 +507,28 @@ impl Worker for Player {
 
 struct Recorder {
     link: Link,
+    opening: Option<Opening>,
     sink: CaptureSink,
     delay: Delay,
+}
+
+impl Recorder {
+    /// The server has answered the request for the stream. No audio has come yet, so this may allocate.
+    fn opened(&mut self, tag: u32, at: Message) -> Result<(), StreamFault> {
+        let message = &self.link.input[at.start - protocol::DESCRIPTOR_SIZE..at.end];
+        let answer = read_answer(tag, message, self.link.stream.version);
+        let reply: protocol::CreateRecordStreamReply =
+            answer.map_err(|error| self.refused(&error))?;
+        self.link.stream.channel = reply.channel;
+        self.opening = None;
+        self.sink.health().set_open();
+        Ok(())
+    }
+
+    fn refused(&self, reason: &AudioError) -> StreamFault {
+        self.sink.health().refuse(reason);
+        StreamFault::Error
+    }
 }
 
 impl Worker for Recorder {
@@ -485,6 +537,13 @@ impl Worker for Recorder {
     }
 
     fn work(&mut self) -> Result<Duration, StreamFault> {
+        if let Some(opening) = &self.opening {
+            let left = opening.until.saturating_duration_since(Instant::now());
+            return match left.is_zero() {
+                true => Err(self.refused(&AudioError::Timeout("waiting for the sound server"))),
+                false => Ok(left),
+            };
+        }
         self.delay.tend(&mut self.link, Instant::now(), false)
     }
 
@@ -507,6 +566,12 @@ impl Worker for Recorder {
         }
         if at.channel != CONTROL {
             return Ok(());
+        }
+        if let Some(opening) = &self.opening
+            && let Some((tag, seq)) = peek(body)
+            && seq == opening.seq
+        {
+            return self.opened(tag, at);
         }
         if self.delay.is_answer(body)? {
             let message = &self.link.input[at.start - protocol::DESCRIPTOR_SIZE..at.end];
@@ -553,7 +618,7 @@ mod tests {
     const FORMAT: AudioFormat = AudioFormat::STEREO_48K;
 
     /// A recording, and the end of its connection that the server has.
-    fn recording() -> (StreamGuard, Arc<StreamHealth>, UnixStream) {
+    fn recording(opening: Option<Opening>) -> (StreamGuard, Arc<StreamHealth>, UnixStream) {
         let (socket, server) = UnixStream::pair().unwrap();
         server
             .set_read_timeout(Some(Duration::from_secs(5)))
@@ -570,12 +635,19 @@ mod tests {
         let sink = CaptureSink::new(writer);
         let health = sink.health().clone();
         let stream = Stream {
-            channel: 0,
+            channel: if opening.is_some() { CONTROL } else { 0 },
             format: FORMAT,
             version: protocol::MAX_VERSION,
             requested: 0,
         };
-        (record(socket, stream, sink).unwrap(), health, server)
+        if opening.is_some() {
+            health.set_opening();
+        }
+        (
+            record(socket, stream, opening, sink).unwrap(),
+            health,
+            server,
+        )
     }
 
     /// The question of an idle recording, and its number.
@@ -592,7 +664,7 @@ mod tests {
 
     #[test]
     fn a_recording_that_the_server_has_dropped_says_so_though_nothing_plays() {
-        let (_guard, health, mut server) = recording();
+        let (_guard, health, mut server) = recording(None);
         let seq = question(&mut server);
         assert_eq!(health.fault(), None);
         let refusal = Command::Error(protocol::PulseError::NoEntity);
@@ -607,7 +679,7 @@ mod tests {
 
     #[test]
     fn a_server_that_is_slow_to_answer_has_not_dropped_it() {
-        let (_guard, health, mut server) = recording();
+        let (_guard, health, mut server) = recording(None);
         let seq = question(&mut server);
         // The refusal of something else.
         let refusal = Command::Error(protocol::PulseError::NoEntity);
@@ -626,7 +698,102 @@ mod tests {
         delay.asked = Some((1, start));
         let later = start + Duration::from_secs(1);
         assert_eq!(delay.due(later), IDLE_INTERVAL - Duration::from_secs(1));
+        // The answer to that told nothing, so the first audio is a reason to ask at once, and once only.
         delay.moved = true;
+        assert_eq!(delay.due(start), Duration::ZERO);
+        delay.asked = Some((2, start));
+        (delay.tells, delay.moved) = (true, false);
+        assert_eq!(delay.due(start), IDLE_INTERVAL);
+        delay.moved = true;
+        let soon = start + Duration::from_millis(100);
+        assert_eq!(delay.due(soon), DELAY_INTERVAL - Duration::from_millis(100));
         assert_eq!(delay.due(later), Duration::ZERO);
+        // Audio after a pause, with a delay that is known.
+        delay.known = Some((Duration::from_millis(5), start));
+        delay.tells = false;
+        assert_eq!(delay.due(soon), DELAY_INTERVAL - Duration::from_millis(100));
+    }
+
+    #[track_caller]
+    fn wait_for(done: impl Fn() -> bool) {
+        let start = Instant::now();
+        while !done() {
+            assert!(start.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    /// A recording that is being opened, with the server's end of what keeps the device awake.
+    fn opening(patience: Duration) -> (Opening, UnixStream) {
+        let (waker, server) = UnixStream::pair().unwrap();
+        server.set_nonblocking(true).unwrap();
+        let until = Instant::now() + patience;
+        let opening = Opening {
+            until,
+            ..Opening::new(7, Some(waker))
+        };
+        (opening, server)
+    }
+
+    fn is_closed(mut socket: &UnixStream) -> bool {
+        matches!(socket.read(&mut [0; 1]), Ok(0))
+    }
+
+    #[test]
+    fn a_recording_is_open_once_the_server_says_so() {
+        let (opening, waker) = opening(Duration::from_secs(60));
+        let (_guard, health, mut server) = recording(Some(opening));
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(health.is_opening() && !is_closed(&waker));
+        let reply = protocol::CreateRecordStreamReply {
+            channel: 3,
+            ..Default::default()
+        };
+        protocol::write_reply_message(&mut server, 7, &reply, protocol::MAX_VERSION).unwrap();
+        wait_for(|| !health.is_opening());
+        wait_for(|| is_closed(&waker));
+        question(&mut server);
+        let samples = [0; 480 * 2 * SAMPLE];
+        let head = Descriptor {
+            length: samples.len() as u32,
+            channel: 3,
+            offset: 0,
+            flags: DescriptorFlags::empty(),
+        };
+        protocol::write_descriptor(&mut server, &head).unwrap();
+        server.write_all(&samples).unwrap();
+        wait_for(|| health.callbacks() == 1);
+        // The delay is asked for with the first audio, not half a second later.
+        let start = Instant::now();
+        question(&mut server);
+        assert!(start.elapsed() < DELAY_INTERVAL / 2);
+        assert_eq!(health.fault(), None);
+    }
+
+    #[test]
+    fn a_recording_that_the_server_does_not_open_says_why() {
+        let (unanswered, waker) = opening(Duration::from_millis(50));
+        let (_guard, health, _server) = recording(Some(unanswered));
+        wait_for(|| health.fault().is_some());
+        assert!(health.is_opening());
+        let reason = health.refusal().unwrap().to_owned();
+        assert!(reason.contains("waiting for the sound server"), "{reason}");
+        wait_for(|| is_closed(&waker));
+
+        let (refused, _waker) = opening(Duration::from_secs(60));
+        let (_guard, health, mut server) = recording(Some(refused));
+        let refusal = Command::Error(protocol::PulseError::AccessDenied);
+        protocol::write_command_message(&mut server, 7, &refusal, protocol::MAX_VERSION).unwrap();
+        wait_for(|| health.fault().is_some());
+        assert!(health.refusal().unwrap().contains("refused this program"));
+    }
+
+    #[test]
+    fn a_recording_that_is_being_opened_can_be_dropped_at_once() {
+        let (opening, _waker) = opening(Duration::from_secs(60));
+        let (guard, _health, _server) = recording(Some(opening));
+        let start = Instant::now();
+        drop(guard);
+        assert!(start.elapsed() < Duration::from_secs(1));
     }
 }

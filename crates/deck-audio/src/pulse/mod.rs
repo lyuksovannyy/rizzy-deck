@@ -10,7 +10,9 @@
 //!   device awake. While no application plays into it, nothing arrives and nothing has to be done.
 //!   PipeWire answers the request for a stream only when it runs for the first time, and drops the
 //!   stream without a word when that takes longer than 35 seconds. So the device is woken for a moment
-//!   while a passive recording is opened, and no stream counts as open before the server said so.
+//!   while a passive recording is opened, and no stream counts as open before the server said so. The
+//!   thread of the recording waits for that, so that a server that links nothing yet holds up neither
+//!   the other streams nor the end of the mixer.
 //! - An output that had nothing but silence for ten seconds is paused, and the next sound starts it.
 //!
 //! Run on PipeWire.
@@ -243,24 +245,33 @@ impl Backend for PulseBackend {
         });
         let mut connection = Connection::open()?;
         let creation = connection.send(&Command::CreateRecordStream(params))?;
-        let _awake = match waker {
-            Some(params) => {
-                let mut waker = Connection::open()?;
-                waker.send(&Command::CreateRecordStream(params))?;
-                Some(waker)
-            }
-            None => None,
+        let version = connection.version;
+        let (channel, opening) = if passive {
+            let waker = match waker {
+                Some(params) => {
+                    let mut waker = Connection::open()?;
+                    waker.send(&Command::CreateRecordStream(params))?;
+                    Some(waker)
+                }
+                None => None,
+            };
+            sink.health().set_opening();
+            let opening = stream::Opening::new(creation, waker.map(|waker| waker.socket));
+            (connection::CONTROL, Some(opening))
+        } else {
+            let reply: protocol::CreateRecordStreamReply = connection.answer(creation)?;
+            (reply.channel, None)
         };
-        let reply: protocol::CreateRecordStreamReply = connection.answer(creation)?;
         let stream = stream::Stream {
-            channel: reply.channel,
+            channel,
             format,
-            version: connection.version,
+            version,
             requested: 0,
         };
         Ok(OpenStream::new(stream::record(
             connection.socket,
             stream,
+            opening,
             sink,
         )?))
     }

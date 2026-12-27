@@ -159,7 +159,7 @@ impl AudioEngine {
 
         let (stop, shared) = (engine.stop.clone(), handle.shared().clone());
         engine.spawn("audio-devices", move || {
-            let supervisor = Supervisor::new(backend, shared.clone(), config);
+            let supervisor = Supervisor::new(backend, shared.clone(), config, stop.clone());
             run_devices(supervisor, &shared, &mix_thread, &wake, &stop);
         })?;
         Ok(engine)
@@ -467,9 +467,10 @@ mod tests {
             drop(mixer);
             let shared = handle.shared().clone();
             let config = EngineConfig::default();
-            let supervisor = Supervisor::new(Box::new(NullBackend), shared.clone(), config);
+            let stop = Arc::new(AtomicBool::new(stopping));
+            let supervisor =
+                Supervisor::new(Box::new(NullBackend), shared.clone(), config, stop.clone());
             let (_wake, wake) = flume::bounded(1);
-            let stop = AtomicBool::new(stopping);
             run_devices(supervisor, &shared, &AtomicI64::new(0), &wake, &stop);
             let events: Vec<_> = events.drain().collect();
             let expected: &[_] = if stopping {

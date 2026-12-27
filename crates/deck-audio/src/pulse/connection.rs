@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 /// How long the server may take for an answer.
-const TIMEOUT: Duration = Duration::from_secs(3);
+pub const TIMEOUT: Duration = Duration::from_secs(3);
 /// The channel of messages that are not audio.
 pub const CONTROL: u32 = u32::MAX;
 /// The length of a cookie.
@@ -90,17 +90,7 @@ impl Connection {
             if answers != seq {
                 continue;
             }
-            if tag == TAG_ERROR {
-                let body = &mut Cursor::new(&message[..]);
-                return Err(match protocol::read_command_message(body, self.version) {
-                    Ok((_, Command::Error(error))) => convert_pulse(error),
-                    Ok(_) => AudioError::Backend("an answer without a meaning".into()),
-                    Err(error) => convert_error(error),
-                });
-            }
-            return protocol::read_reply_message(&mut Cursor::new(&message[..]), self.version)
-                .map(|(_, reply)| reply)
-                .map_err(convert_error);
+            return read_answer(tag, &message, self.version);
         }
     }
 
@@ -118,6 +108,24 @@ impl Connection {
             .map_err(broken)?;
         Ok(message)
     }
+}
+
+/// Reads the answer to a command from a whole message, of which [`peek`] told the tag.
+pub fn read_answer<T: CommandReply>(
+    tag: u32,
+    message: &[u8],
+    version: u16,
+) -> Result<T, AudioError> {
+    let body = &mut Cursor::new(message);
+    if tag == TAG_ERROR {
+        return Err(match protocol::read_command_message(body, version) {
+            Ok((_, Command::Error(error))) => convert_pulse(error),
+            Ok(_) => AudioError::Backend("an answer without a meaning".into()),
+            Err(error) => convert_error(error),
+        });
+    }
+    let reply = protocol::read_reply_message(body, version);
+    reply.map(|(_, reply)| reply).map_err(convert_error)
 }
 
 pub const TAG_ERROR: u32 = protocol::CommandTag::Error as u32;
