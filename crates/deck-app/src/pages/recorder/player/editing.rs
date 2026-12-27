@@ -118,9 +118,32 @@ impl RecordingPlayer {
 
     // In and out
 
-    /// Edits a version, or the recording, as soon as it is read. What was changed before and is for something else
-    /// is gone, so ask first.
-    pub fn begin_editing(&mut self, base: Option<u32>, cx: &mut Context<Self>) {
+    /// Edits a version, or the recording, as soon as it is read. If changes from another time are left that are for
+    /// something else, it asks first what becomes of them: there is one draft for all.
+    pub(super) fn ask_to_edit(
+        &mut self,
+        base: Option<u32>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let would_lose = !self.is_editing() && self.edits.base != base && self.is_unsaved();
+        if self.store.is_none() || !would_lose {
+            self.begin_editing(base, cx);
+            return;
+        }
+        let player = cx.weak_entity();
+        let question = self.question(cx);
+        question.ask(window, cx, move |_: Left, window, cx| {
+            // Fails when the player is gone.
+            let _ = player.update(cx, |player, cx| {
+                player.begin_editing(base, cx);
+                player.focus.focus(window, cx);
+            });
+        });
+    }
+
+    /// The same without a question. What was changed before and is for something else is gone.
+    pub(super) fn begin_editing(&mut self, base: Option<u32>, cx: &mut Context<Self>) {
         self.is_used = true;
         if self.store.is_none() {
             self.soon = Some(Soon::Edit(base));
@@ -155,6 +178,7 @@ impl RecordingPlayer {
             _sounds: None,
             _events,
         });
+        self.follow_lock(cx);
         if self.watched.take().is_some() {
             // What was seen of the version is at another time of the recording.
             let start = self.edit.range(Duration::MAX).start;
@@ -201,9 +225,11 @@ impl RecordingPlayer {
 
     /// What would be lost if the player went now.
     pub fn unsaved(&self, cx: &mut Context<Self>) -> Option<Unsaved> {
-        if !self.is_editing() || !self.is_unsaved() {
-            return None;
-        }
+        (self.is_editing() && self.is_unsaved()).then(|| self.question(cx))
+    }
+
+    /// What becomes of the changes.
+    fn question(&self, cx: &mut Context<Self>) -> Unsaved {
         let title = self.session.title(SystemTime::now());
         let what = match self.edits.base {
             Some(base) => format!("{} of \u{201c}{title}\u{201d}", self.title_of(base)),
@@ -219,8 +245,8 @@ impl RecordingPlayer {
         };
         let player = cx.weak_entity();
         let discarded = player.clone();
-        let can_save = self.version_offer().why_not.is_none();
-        Some(Unsaved {
+        let can_save = self.why_not_kept().or(self.why_not_now()).is_none();
+        Unsaved {
             text: text.into(),
             save: can_save.then(|| {
                 let title = SharedString::from(self.version_offer().title);
@@ -233,7 +259,23 @@ impl RecordingPlayer {
             discard: std::rc::Rc::new(move |_, cx| {
                 let _ = discarded.update(cx, |player, cx| player.discard(cx));
             }),
-        })
+        }
+    }
+
+    /// Whether nothing can be changed now: the files that every change counts from are being overwritten, and what
+    /// is changed meanwhile would be for files that are gone.
+    pub(super) fn is_locked(&self) -> bool {
+        self.is_locked || self.services.exports.is_overwriting(&self.session.folder)
+    }
+
+    /// Locks or unlocks the timeline.
+    pub(super) fn follow_lock(&mut self, cx: &mut Context<Self>) {
+        self.is_locked = self.is_locked();
+        let is_locked = self.is_locked;
+        if let Some(editing) = &self.editing {
+            let timeline = editing.timeline.clone();
+            timeline.update(cx, |timeline, cx| timeline.set_fixed(is_locked, cx));
+        }
     }
 
     /// Gives up what no version has.
@@ -346,6 +388,9 @@ impl RecordingPlayer {
 
     /// Moves an end of what is kept.
     fn trim(&mut self, edge: Edge, at: Duration, is_held: bool, cx: &mut Context<Self>) {
+        if self.is_locked() {
+            return;
+        }
         let length = self.length();
         let mut edit = self.edit.clone();
         match edge {
@@ -425,6 +470,9 @@ impl RecordingPlayer {
 
     /// Changes the edit in a step that can be undone. `kind` is that of [`History::record`].
     fn change_edit(&mut self, edit: Edit, kind: &str, cx: &mut Context<Self>) {
+        if self.is_locked() {
+            return;
+        }
         let Some(editing) = &mut self.editing else {
             return;
         };
@@ -437,6 +485,9 @@ impl RecordingPlayer {
     }
 
     pub(super) fn undo(&mut self, is_redo: bool, cx: &mut Context<Self>) {
+        if self.is_locked() {
+            return;
+        }
         let Some(editing) = &mut self.editing else {
             return;
         };
@@ -488,7 +539,10 @@ impl RecordingPlayer {
             Some(base) => format!("Editing {}", self.title_of(base)),
             None => "Editing the original".to_owned(),
         };
-        let state = if self.is_unsaved() {
+        let is_locked = self.is_locked();
+        let state = if is_locked {
+            "Being saved. It cannot be changed until then"
+        } else if self.is_unsaved() {
             "Not saved yet"
         } else if self.is_saving() {
             "Being saved"
@@ -508,14 +562,14 @@ impl RecordingPlayer {
             "undo-2",
             "Undo",
             Press::Undo,
-            editing.history.can_undo(),
+            editing.history.can_undo() && !is_locked,
         );
         let redo = step(
             "redo",
             "redo-2",
             "Redo",
             Press::Redo,
-            editing.history.can_redo(),
+            editing.history.can_redo() && !is_locked,
         );
         let bar = div()
             .id("edit-bar")
@@ -574,7 +628,8 @@ impl RecordingPlayer {
         let editing = self.editing.as_ref()?;
         let tokens = cx.tokens();
         let kept = self.edit.range(self.length());
-        let is_trimmed = self.edit.is_trimmed(self.length());
+        let is_locked = self.is_locked();
+        let is_trimmed = self.edit.is_trimmed(self.length()) && !is_locked;
         let facts = format!(
             "Start {}  \u{b7}  End {}  \u{b7}  Length {}",
             precise(kept.start),
@@ -620,8 +675,8 @@ impl RecordingPlayer {
             .flex_wrap()
             .items_center()
             .gap_x(u(4.0))
-            .child(start.on_click(act(Press::SetStart)))
-            .child(end.on_click(act(Press::SetEnd)))
+            .child(start.disabled(is_locked).on_click(act(Press::SetStart)))
+            .child(end.disabled(is_locked).on_click(act(Press::SetEnd)))
             .child(clear.disabled(!is_trimmed).on_click(act(Press::ClearTrim)))
             .child(
                 div()

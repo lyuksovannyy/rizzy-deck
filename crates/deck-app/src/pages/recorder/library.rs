@@ -68,16 +68,6 @@ impl Session {
             && self.files == other.files
     }
 
-    /// What it takes on the disk with all its versions.
-    pub fn all_bytes(&self) -> u64 {
-        self.bytes
-            + self
-                .versions
-                .iter()
-                .map(|version| version.bytes)
-                .sum::<u64>()
-    }
-
     /// The call it recorded, if it was one with a name.
     pub fn place(&self) -> Option<String> {
         let call = &self.manifest.call;

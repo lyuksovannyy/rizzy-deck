@@ -4,6 +4,8 @@
 use super::RecorderPage;
 use super::library::Session;
 use super::player::{Soon, length_of, progress_words};
+use super::recordings::Row;
+use super::studio::is_stacked;
 use super::text::{bytes, moment};
 use super::widgets::{list_focus, reveal};
 use crate::builtin_keys::{self, BuiltinKey};
@@ -135,22 +137,36 @@ impl RecorderPage {
             return;
         };
         let to = folder.clone();
-        self.go_to(Some(folder), version, window, cx, move |this, _, cx| {
-            let focus = this.row_focus(&to, version, cx);
-            this.focus_on(&focus, cx);
-            this.recordings.must_reveal = true;
-        });
+        self.go_to(
+            Some(folder),
+            version,
+            window,
+            cx,
+            move |this, window, cx| {
+                // In a list where the rows open, the original is one of the versions, if there are some.
+                let found = this.recordings.found.clone();
+                let session = found.and_then(|found| {
+                    let mut all = found.list.iter();
+                    all.find(|session| session.folder == to).cloned()
+                });
+                let has_original = is_stacked(window)
+                    && session.is_some_and(|session| !this.versions_of(&session, cx).is_empty());
+                let row = match version {
+                    Some(number) => Row::Version(number),
+                    None if has_original => Row::Original,
+                    None => Row::Recording,
+                };
+                let focus = this.row_focus(&to, row, cx);
+                this.focus_on(&focus, cx);
+                this.recordings.must_reveal = true;
+            },
+        );
     }
 
     /// The keyboard of a row.
-    pub(super) fn row_focus(
-        &mut self,
-        folder: &Path,
-        version: Option<u32>,
-        cx: &App,
-    ) -> FocusHandle {
+    pub(super) fn row_focus(&mut self, folder: &Path, row: Row, cx: &App) -> FocusHandle {
         let rows = &mut self.recordings.rows;
-        let focus = rows.entry((folder.to_owned(), version));
+        let focus = rows.entry((folder.to_owned(), row));
         focus.or_insert_with(|| list_focus(cx)).clone()
     }
 
@@ -310,7 +326,7 @@ impl RecorderPage {
                         player.delete_version(number, cx);
                     });
                     // The row that had the keyboard goes.
-                    let focus = page.row_focus(&folder, None, cx);
+                    let focus = page.row_focus(&folder, Row::Recording, cx);
                     page.focus_on(&focus, cx);
                 });
             },
@@ -420,7 +436,11 @@ impl RecorderPage {
             ),
         };
         let facts = [length_of(duration), bytes(size), moment(made, now)].join("  \u{b7}  ");
-        let focus = self.row_focus(&session.folder, number, cx);
+        let focus = self.row_focus(
+            &session.folder,
+            number.map_or(Row::Original, Row::Version),
+            cx,
+        );
         let is_editing = is_shown
             && (self.player_of(&session.folder, cx)).is_some_and(|player| player.is_editing());
         let tokens = cx.tokens();
@@ -521,6 +541,7 @@ pub(super) fn version_menu(
     let player = player.filter(|player| player.version() == Some(number));
     let is_playing = player.is_some_and(|player| player.is_playing());
     let is_saving = this.services.exports.is_saving(&session.folder);
+    let can_copy = this.can_copy(&session.folder, Some(number), cx);
     // Keys work on the row of what is shown, and not on the button.
     let key = |key: &'static BuiltinKey| key.shown(cx).filter(|_| is_row);
     let menu = match is_row {
@@ -551,13 +572,16 @@ pub(super) fn version_menu(
             page.ask_to_rename(session, version.number, window, cx);
         },
     ))
-    .item(item(
-        PopupMenuItem::new("Save as\u{2026}"),
-        |page, session, version, window, cx| {
-            let (folder, number) = (&session.folder, Some(version.number));
-            page.ask_player(folder, number, Soon::SaveAs, window, cx);
-        },
-    ))
+    .item(
+        item(
+            PopupMenuItem::new("Save as\u{2026}"),
+            |page, session, version, window, cx| {
+                let (folder, number) = (&session.folder, Some(version.number));
+                page.ask_player(folder, number, Soon::SaveAs, window, cx);
+            },
+        )
+        .disabled(!can_copy),
+    )
     .item(item(
         PopupMenuItem::new("Show in folder"),
         |page, session, version, _, cx| page.reveal_version(session, version, cx),

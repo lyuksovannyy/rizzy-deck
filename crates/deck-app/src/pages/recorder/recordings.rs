@@ -42,8 +42,8 @@ pub struct Recordings {
     /// Whether the files of what it plays were still written when it was opened.
     was_busy: bool,
     pub(super) previews: MovingPreviews,
-    /// The keyboard of each row: of the recordings, and of the versions of the open one.
-    pub(super) rows: HashMap<(PathBuf, Option<u32>), FocusHandle>,
+    /// The keyboard of each row.
+    pub(super) rows: HashMap<(PathBuf, Row), FocusHandle>,
     /// The chosen row has to come into view.
     pub(super) must_reveal: bool,
     is_scanning: bool,
@@ -52,6 +52,17 @@ pub struct Recordings {
     /// The folders that are being deleted, which a look at the disk may still find.
     deleting: Vec<PathBuf>,
     pub(super) scroll: ScrollHandle,
+}
+
+/// A row that belongs to a recording.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) enum Row {
+    /// Its own.
+    Recording,
+    /// That of the original among its versions, where its own row is for closing it.
+    Original,
+    /// That of the version with this number.
+    Version(u32),
 }
 
 /// What an edited recording has above and below its videos: the bar for saving, the timeline and the buttons. In
@@ -625,7 +636,7 @@ impl RecorderPage {
         let versions = self.versions_of(session, cx);
         // One of its versions is shown, and has a row of its own.
         let is_shown = is_open && (!is_row || self.shown_version(session, cx).is_none());
-        let focus = self.row_focus(&session.folder, None, cx);
+        let focus = self.row_focus(&session.folder, Row::Recording, cx);
         let tokens = cx.tokens().clone();
         let title = SharedString::from(session.title(now));
         let lines: Vec<String> = match look {
@@ -771,6 +782,7 @@ impl RecorderPage {
             false => header.into_any_element(),
         };
         let is_busy = self.is_busy(&session.folder);
+        let can_copy = self.can_copy(&session.folder, None, cx);
         let row = div()
             .id(SharedString::from(format!(
                 "recording-{}",
@@ -796,7 +808,13 @@ impl RecorderPage {
                     has_failed,
                     plays_with_key: is_row,
                 };
-                actions_menu(menu, &menu_page, &menu_session, is_busy, Some(row))
+                actions_menu(
+                    menu,
+                    &menu_page,
+                    &menu_session,
+                    (is_busy, can_copy),
+                    Some(row),
+                )
             });
         match is_open && !is_row {
             // Its own menu ends with the row: what is below has others.
@@ -950,17 +968,27 @@ impl RecorderPage {
         actions.push(button.into_any_element());
         let (page, listed) = (cx.weak_entity(), session.clone());
         let is_busy = self.is_busy(&session.folder);
+        let can_copy = self.can_copy(&session.folder, number, cx);
         let more = icon_button("recording-menu", "ellipsis", "More", cx).dropdown_menu_with_anchor(
             Anchor::TopRight,
             move |menu, _, cx| match (&version, page.upgrade()) {
                 (Some(version), Some(page)) => {
                     version_menu(menu, &page, &listed, version, false, cx)
                 }
-                _ => actions_menu(menu, &page, &listed, is_busy, None),
+                _ => actions_menu(menu, &page, &listed, (is_busy, can_copy), None),
             },
         );
         actions.push(more.into_any_element());
         actions
+    }
+
+    /// Whether a copy of a recording or a version can be made now: as the player says, if it has it.
+    pub(super) fn can_copy(&self, folder: &Path, version: Option<u32>, cx: &App) -> bool {
+        let player = self.player_of(folder, cx);
+        let player = player.filter(|player| player.version() == version);
+        !self.is_busy(folder)
+            && !self.services.exports.is_saving(folder)
+            && player.is_none_or(|player| player.why_not_copy().is_none())
     }
 
     /// The player, if it has this recording.
@@ -1019,12 +1047,13 @@ struct RowMenu {
     plays_with_key: bool,
 }
 
-/// The menu of a recording, for the button and for the row.
+/// The menu of a recording, for the button and for the row. `is_busy` while its files are written, and `can_copy` as
+/// [`RecorderPage::can_copy`] says.
 fn actions_menu(
     menu: PopupMenu,
     page: &WeakEntity<RecorderPage>,
     session: &Session,
-    is_busy: bool,
+    (is_busy, can_copy): (bool, bool),
     row: Option<RowMenu>,
 ) -> PopupMenu {
     type Run = fn(&mut RecorderPage, &Session, &mut Window, &mut Context<RecorderPage>);
@@ -1064,7 +1093,7 @@ fn actions_menu(
             page.ask_player(&session.folder, None, Soon::SaveAs, window, cx);
         },
     );
-    menu.item(copy.disabled(is_busy))
+    menu.item(copy.disabled(!can_copy))
         .item(item(
             PopupMenuItem::new("Show in folder"),
             |page, session, _, cx| page.reveal(session, cx),
@@ -1099,7 +1128,9 @@ pub(super) fn original_menu(
         plays_with_key: true,
     };
     let is_busy = this.is_busy(&session.folder);
-    actions_menu(menu, &page.downgrade(), session, is_busy, Some(row))
+    let can_copy = this.can_copy(&session.folder, None, cx);
+    let state = (is_busy, can_copy);
+    actions_menu(menu, &page.downgrade(), session, state, Some(row))
 }
 
 /// Whose a recording is that is not our own.

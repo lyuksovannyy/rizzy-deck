@@ -273,6 +273,8 @@ pub struct RecordingPlayer {
     /// What the user has changed; [`EditsFile::base`] says of what.
     edit: Edit,
     editing: Option<Editing>,
+    /// The recording is being overwritten, or was and has not been read again.
+    is_locked: bool,
     /// The changes that are being saved.
     on_its_way: Option<Edit>,
     /// What to do once the recording is read.
@@ -388,6 +390,7 @@ impl RecordingPlayer {
             edits: EditsFile::default(),
             edit: Edit::default(),
             editing: None,
+            is_locked: false,
             on_its_way: None,
             soon: None,
             open: None,
@@ -590,8 +593,10 @@ impl RecordingPlayer {
             Err(error) => {
                 log::info!("{} is not played: {error}", self.session.folder.display());
                 self.plays_soon = false;
-                self.soon = None;
                 self.status = Status::Failed(Trouble::of(&error));
+                if self.soon.take() == Some(Soon::SaveAs) {
+                    self.refuse_copy();
+                }
             }
         }
         cx.emit(PlayerRequest::Changed);
@@ -878,9 +883,11 @@ impl RecordingPlayer {
             return;
         }
         match self.soon.take() {
-            Some(Soon::Edit(base)) => self.begin_editing(base, cx),
+            Some(Soon::Edit(base)) => self.ask_to_edit(base, window, cx),
             Some(Soon::SaveAs) => {
-                self.save_with(SaveAct::Elsewhere, window, cx);
+                if !self.save_with(SaveAct::Elsewhere, window, cx) {
+                    self.refuse_copy();
+                }
             }
             None => {}
         }
@@ -889,6 +896,9 @@ impl RecordingPlayer {
     /// Does this as soon as the recording is read.
     pub fn ask_for(&mut self, what: Soon, window: &mut Window, cx: &mut Context<Self>) {
         if self.has_failed() {
+            if what == Soon::SaveAs {
+                self.refuse_copy();
+            }
             return;
         }
         self.soon = Some(what);
@@ -1079,7 +1089,7 @@ impl RecordingPlayer {
                 if self.why_not_edit().is_some() {
                     return false;
                 }
-                self.begin_editing(self.watched, cx);
+                self.ask_to_edit(self.watched, window, cx);
             }
             Press::SetStart => self.trim_here(Edge::Start, cx),
             Press::SetEnd => self.trim_here(Edge::End, cx),

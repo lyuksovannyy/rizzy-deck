@@ -6,7 +6,7 @@
 use super::text::clock;
 use crate::builtin_keys::{self as all, BuiltinKey};
 use crate::theme::{ActiveTokens as _, radius, text, to_px, u};
-use crate::ui::SteadyTooltip as _;
+use crate::ui::{DISABLED, SteadyTooltip as _};
 use deck_recorder::FrameRate;
 use deck_recorder::takes::{KeyPictures, MIN_LENGTH};
 use deck_soundboard::Waveform;
@@ -261,6 +261,8 @@ pub struct Timeline {
     edges: [FocusHandle; 2],
     /// Until the keys that moved an edge rest.
     resting: Option<Task<()>>,
+    /// The edges stay where they are for now.
+    is_fixed: bool,
 }
 
 impl EventEmitter<TimelineEvent> for Timeline {}
@@ -281,7 +283,20 @@ impl Timeline {
             drawn: HashMap::new(),
             edges: [(); 2].map(|()| cx.focus_handle().tab_index(0).tab_stop(true)),
             resting: None,
+            is_fixed: false,
         }
+    }
+
+    /// Keeps the edges where they are, or lets them move again.
+    pub fn set_fixed(&mut self, is_fixed: bool, cx: &mut Context<Self>) {
+        if self.is_fixed == is_fixed {
+            return;
+        }
+        self.is_fixed = is_fixed;
+        if is_fixed && matches!(&self.held, Some(held) if held.grab != Grab::Time) {
+            self.let_go(cx);
+        }
+        cx.notify();
     }
 
     pub fn set_times(&mut self, times: Times, cx: &mut Context<Self>) {
@@ -387,11 +402,17 @@ impl Timeline {
     }
 
     fn trim(&self, edge: Edge, at: Duration, is_held: bool, cx: &mut Context<Self>) {
+        if self.is_fixed {
+            return;
+        }
         let at = self.limited(edge, at);
         cx.emit(TimelineEvent::Trim { edge, at, is_held });
     }
 
     fn take(&mut self, grab: Grab, x: Pixels, cx: &mut Context<Self>) {
+        if self.is_fixed && grab != Grab::Time {
+            return;
+        }
         self.resting = None;
         let area = self.area.get();
         let middle = match grab {
@@ -526,15 +547,26 @@ impl Timeline {
         cells
     }
 
-    fn render_edge(&self, edge: Edge, cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn render_edge(
+        &self,
+        edge: Edge,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
         let tokens = cx.tokens();
         let at = self.edge(edge);
         let share = self.span.share(at);
         let is_held = (self.held.as_ref()).is_some_and(|held| held.grab == Grab::Edge(edge));
-        // One that has the keyboard or the pointer stays, or it would lose them.
-        if !(-0.001..=1.001).contains(&share) && !is_held {
+        // One that has the keyboard or the pointer stays, or it would lose them, and with them all keys of the
+        // player. Nobody sees it, and it takes no clicks.
+        let is_seen = is_held || (-0.001..=1.001).contains(&share);
+        if !is_seen && !self.focus_of(edge).is_focused(window) {
             return None;
         }
+        let (share, grip) = match is_seen {
+            true => (share, GRIP),
+            false => (share.clamp(0.0, 1.0), 0.0),
+        };
         let (accent, hovered, ring) = (tokens.accent, tokens.accent_hover, tokens.text);
         let timeline = cx.weak_entity();
         let act = |change: fn(f64, Option<&ActionData>) -> f64| {
@@ -575,8 +607,10 @@ impl Timeline {
             .group(edge.id())
             .absolute()
             .left(relative(share))
-            .ml(u(-GRIP / 2.0))
-            .w(u(GRIP))
+            .ml(u(-grip / 2.0))
+            .w(u(grip))
+            .when(!is_seen, |this| this.opacity(0.0))
+            .when(is_seen && self.is_fixed, |this| this.opacity(DISABLED))
             .top(u(RULER))
             .bottom_0()
             .flex()
@@ -587,7 +621,10 @@ impl Timeline {
             .border_color(ring.opacity(0.0))
             .when(is_held, |this| this.border_color(accent.opacity(0.5)))
             .focus_visible(|style| style.border_color(ring))
-            .cursor(CursorStyle::ResizeLeftRight)
+            .cursor(match self.is_fixed {
+                true => CursorStyle::Arrow,
+                false => CursorStyle::ResizeLeftRight,
+            })
             .steady_tooltip(move |window, cx| Tooltip::new(title.clone()).build(window, cx))
             .on_mouse_down(
                 MouseButton::Left,
@@ -883,7 +920,7 @@ impl Render for Timeline {
                     .children(self.render_now(cx))
                     .children(
                         Edge::ALL
-                            .map(|edge| self.render_edge(edge, cx))
+                            .map(|edge| self.render_edge(edge, window, cx))
                             .into_iter()
                             .flatten(),
                     ),

@@ -9,7 +9,9 @@ use crate::builtin_keys::BuiltinKey;
 use crate::services::{Export, ExportState};
 use crate::theme::{ActiveTokens as _, radius, text, u};
 use crate::ui::{confirm, icon, keyed_item, percent};
-use deck_recorder::takes::{Edit, OpenedTake, SaveJob, SaveProgress, SaveTo, TakeStore, Version};
+use deck_recorder::takes::{
+    Edit, EditsFile, OpenedTake, SaveJob, SaveProgress, SaveTo, TakeStore, Version,
+};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
@@ -20,6 +22,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
+/// Why nothing can be saved while something is.
+const IS_SAVING: &str = "Wait until the last save is finished";
 /// How long drafts may take to be written before the recording is read again.
 const LIMIT: Duration = Duration::from_secs(10);
 
@@ -75,24 +79,45 @@ impl RecordingPlayer {
         self.services.exports.is_saving(&self.session.folder)
     }
 
-    /// What stands in the way of saving anything.
-    fn why_not_now(&self) -> Option<&'static str> {
-        if self.original.is_none() || self.store.is_none() || self.status != Status::Ready {
-            Some("The recording is not open yet")
-        } else if self.is_saving() {
-            Some("Wait until the last save is finished")
+    /// Why no copy can be made, also not once the recording is read.
+    pub fn why_not_copy(&self) -> Option<&'static str> {
+        if self.has_failed() {
+            Some("It cannot be played")
         } else {
-            None
+            self.is_saving().then_some(IS_SAVING)
+        }
+    }
+
+    /// Says why the copy that was asked for is not made.
+    pub(super) fn refuse_copy(&self) {
+        let why = self.copy_offer().why_not.unwrap_or("Try again");
+        let notify = &self.services.notify;
+        notify.error("The copy was not saved", format!("{why}."));
+    }
+
+    /// What stands in the way of saving anything.
+    pub(super) fn why_not_now(&self) -> Option<&'static str> {
+        let is_read = self.original.is_some() && self.store.is_some();
+        self.why_not_copy().or_else(|| {
+            let is_open = is_read && self.status == Status::Ready;
+            (!is_open).then_some("The recording is not open yet")
+        })
+    }
+
+    /// Why nothing can be saved with this recording at all.
+    pub(super) fn why_not_kept(&self) -> Option<&'static str> {
+        let keeps = (self.store.as_ref()).is_none_or(TakeStore::keeps_edits);
+        if self.session.is_foreign {
+            Some("This recording belongs to the call recorder")
+        } else {
+            (!keeps).then_some("Nothing can be saved with this recording")
         }
     }
 
     /// The same for what is saved with the recording.
     fn why_not_here(&self) -> Option<&'static str> {
-        let keeps = (self.store.as_ref()).is_none_or(TakeStore::keeps_edits);
-        if self.session.is_foreign {
-            Some("This recording belongs to the call recorder")
-        } else if !keeps {
-            Some("Nothing can be saved with this recording")
+        if let Some(why_not) = self.why_not_kept() {
+            Some(why_not)
         } else if !self.is_editing() || self.edit == self.saved_edit() {
             Some("Nothing is changed")
         } else {
@@ -160,7 +185,7 @@ impl RecordingPlayer {
 
     pub(super) fn save_version(&mut self, cx: &mut Context<Self>) {
         let title = format!("v{} of {}", self.edits.next_version, self.name());
-        self.start_saving(title, SaveTo::NewVersion, cx);
+        self.start_saving(title, SaveTo::NewVersion, true, cx);
     }
 
     /// The name of the recording.
@@ -211,7 +236,7 @@ impl RecordingPlayer {
                     Some(base) => format!("{} of {}", player.title_of(base), player.name()),
                     None => player.name(),
                 };
-                player.start_saving(name, SaveTo::InPlace { version: base }, cx);
+                player.start_saving(name, SaveTo::InPlace { version: base }, true, cx);
             });
         });
     }
@@ -276,36 +301,47 @@ impl RecordingPlayer {
         self.settings.save_folder = Some(folder.clone());
         self.unsaved.settings = true;
         let title = format!("\u{201c}{name}\u{201d}");
-        self.start_saving(title, SaveTo::Elsewhere { folder, name }, cx);
+        let to = SaveTo::Elsewhere { folder, name };
+        self.start_saving(title, to, self.is_editing(), cx);
     }
 
-    fn start_saving(&mut self, title: String, to: SaveTo, cx: &mut Context<Self>) {
+    /// Saves the changes, or what is watched as it is.
+    fn start_saving(
+        &mut self,
+        title: String,
+        to: SaveTo,
+        has_changes: bool,
+        cx: &mut Context<Self>,
+    ) {
         // An edit counts from the recording. A version that is only watched is copied from its own files, without
         // encoding them again.
-        let (take, edit) = match (self.is_editing(), self.watched) {
+        let (take, edit) = match (has_changes, self.watched) {
             (true, _) => (self.original.clone(), self.edit.clone()),
             (false, Some(_)) => (self.take.clone(), Edit::default()),
             (false, None) => (self.original.clone(), Edit::default()),
         };
+        let copied = self.watched.filter(|_| !has_changes);
+        let copied = copied.and_then(|number| self.edits.version(number).cloned());
         let (Some(store), Some(take)) = (self.store.clone(), take) else {
             return;
         };
         self.is_used = true;
         // The save waits for the draft, which is compared with what was saved.
-        self.unsaved.draft |= self.is_editing();
+        self.unsaved.draft |= has_changes;
         self.save();
-        if self.is_editing() && !matches!(to, SaveTo::Elsewhere { .. }) {
+        if has_changes && !matches!(to, SaveTo::Elsewhere { .. }) {
             self.on_its_way = Some(edit.clone());
         }
         let edit = Arc::new(edit);
         let job = SaveJob {
             store,
             take,
-            copied: None,
+            copied,
             edit,
             to,
         };
         self.services.playback.save(title, job);
+        self.follow_lock(cx);
         cx.emit(PlayerRequest::Changed);
         cx.notify();
     }
@@ -317,6 +353,8 @@ impl RecordingPlayer {
         }
         if export.state.is_over() {
             self.look_again(cx);
+        } else {
+            self.follow_lock(cx);
         }
         cx.notify();
     }
@@ -353,7 +391,13 @@ impl RecordingPlayer {
             Some(open) => open.player.ended().is_disconnected(),
             None => self.is_shown && self.status != Status::Ready,
         };
+        let (base, was_saved) = (self.edits.base, self.edit == self.saved_edit());
         self.edits = opened.edits;
+        let is_gone = |edits: &EditsFile, number| edits.version(number).is_none();
+        if self.unsaved.base && !is_replaced {
+            // It was chosen after that was written.
+            self.edits.base = base.filter(|base| !is_gone(&self.edits, *base));
+        }
         self.store = Some(opened.store);
         if !self.is_saving() {
             self.on_its_way = None;
@@ -366,10 +410,20 @@ impl RecordingPlayer {
             self.editing = None;
             self.watched = None;
             self.edit = self.edits.draft.clone();
-            self.unsaved.draft = false;
+            (self.unsaved.draft, self.unsaved.base) = (false, false);
+        } else if was_saved && base.is_some_and(|base| is_gone(&self.edits, base)) {
+            // The version was deleted, and nobody has changed anything about it since. So its changes are not some
+            // for the recording.
+            self.editing = None;
+            self.edit = Edit::default();
+            self.unsaved.draft = true;
+            self.tell_edit();
+            self.changed(cx);
         }
-        let is_gone = |number| self.edits.version(number).is_none();
-        if self.watched.is_some_and(is_gone) {
+        self.is_locked = false;
+        self.follow_lock(cx);
+        let watched = self.watched;
+        if watched.is_some_and(|number| is_gone(&self.edits, number)) {
             self.watched = None;
             self.reopen(Duration::ZERO, cx);
         } else if is_replaced || was_closed {
@@ -579,9 +633,19 @@ impl RecordingPlayer {
         };
         let (tone, fix) = match &export.state {
             ExportState::Failed(error) => {
-                actions.push(
-                    button("try-again", "Try again").on_click(act(|all, id| all.try_again(id))),
-                );
+                let again = button("try-again", "Try again");
+                if !export.is_in_place {
+                    actions.push(again.on_click(act(|all, id| all.try_again(id))));
+                } else if self.is_editing() && self.edits.base.is_none() {
+                    // Something may have been changed since then, which would be lost. So it is asked about again, and
+                    // what is saved is what is seen.
+                    actions.push(again.on_click(cx.listener(move |this, _, window, cx| {
+                        this.services.exports.dismiss(id);
+                        this.focus.focus(window, cx);
+                        this.save_with(SaveAct::InPlace, window, cx);
+                        cx.notify();
+                    })));
+                }
                 actions.push(
                     button("dismiss-save", "Dismiss").on_click(act(|all, id| all.dismiss(id))),
                 );
