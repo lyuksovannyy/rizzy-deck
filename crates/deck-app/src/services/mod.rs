@@ -83,7 +83,7 @@ pub use experimental::ExperimentalSettings;
 pub use exports::{Export, ExportId, ExportState, ExportWork, Exports};
 pub use extensions::Extensions;
 pub(crate) use extensions::{Chosen, ROW_PREFIX};
-pub use finder::{Calculator, CalculatorSettings, Finder};
+pub use finder::{Calculator, CalculatorSettings, Finder, Money, MoneyAmount, MoneyResult};
 pub use fix_layout::TextToFix;
 pub(crate) use fix_layout::{Origin, fix_layout, replace_selection};
 pub use input::{Copier, HeldModifiers, Input, InputServiceError, InputSettings};
@@ -105,6 +105,7 @@ pub use playback::{
     PreviewTask, SilentOutput, WriterMaker,
 };
 pub use radial::Radial;
+pub use rates::{RateCredit, rate_credits};
 pub use recorder::{Recorder, Use, ffmpeg_command, is_matched, pictures_of, split_source};
 pub use routes::{RouteError, RouteHealth, RouteInfo, RouteMeters, Routes};
 pub use routing::{PlayingApp, Routing, RoutingServiceError};

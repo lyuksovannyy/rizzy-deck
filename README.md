@@ -637,6 +637,14 @@ from [gemoji](https://github.com/github/gemoji), [emojibase](https://emojibase.d
 [emoji-data](https://github.com/iamcal/emoji-data) and [emojilib](https://github.com/muan/emojilib). Their
 licenses are in [crates/deck-emoji/data](crates/deck-emoji/data), and the packages install them with the program.
 
+The calculator converts money with rates that it downloads when a conversion needs them, once you have switched
+that on in its settings. It asks for whole tables, so what you convert stays on your computer.
+
+- Exchange rates: [Frankfurter (frankfurter.dev)](https://frankfurter.dev).
+- When that fails, [Rates By Exchange Rate API](https://www.exchangerate-api.com), or else the reference rates of
+  the [European Central Bank](https://www.ecb.europa.eu/stats/policy_and_exchange_rates/euro_reference_exchange_rates/html/index.en.html).
+- Prices of crypto currencies: Data provided by [CoinLore](https://www.coinlore.com/).
+
 Which language a text is in comes from the frequencies of words and letters in the sentences of
 [Tatoeba](https://tatoeba.org) (CC BY 2.0 FR), and the names and languages of keyboard layouts from
 [xkeyboard-config](https://www.freedesktop.org/wiki/Software/XKeyboardConfig/). Their licenses are in
