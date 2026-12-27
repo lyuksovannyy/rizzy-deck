@@ -42,6 +42,7 @@ mod layouts;
 mod lifecycle;
 mod macros;
 mod media;
+mod money;
 mod nothing;
 mod notify;
 mod overview;
@@ -98,6 +99,8 @@ pub use media::{
     PluginError, PluginKit, PluginLibrary, PluginState, Sharing, Stream, Subscription, VideoSource,
     person, sources_of,
 };
+pub use money::CurrencySettings;
+pub(crate) use money::{CURRENCIES, DOWNLOAD_RATES};
 pub use notify::{Level, Notice, Notifier};
 pub use overview::{Condition, ServiceReport};
 pub use playback::{
@@ -105,7 +108,7 @@ pub use playback::{
     PreviewTask, SilentOutput, WriterMaker,
 };
 pub use radial::Radial;
-pub use rates::{RateCredit, rate_credits};
+pub use rates::{FetchNow, RateCredit, RatesReport, SourceReport, rate_credits};
 pub use recorder::{Recorder, Use, ffmpeg_command, is_matched, pictures_of, split_source};
 pub use routes::{RouteError, RouteHealth, RouteInfo, RouteMeters, Routes};
 pub use routing::{PlayingApp, Routing, RoutingServiceError};
@@ -130,7 +133,9 @@ use deck_core::flume::{self, Receiver, Sender};
 use deck_core::injected::OwnInput;
 use deck_core::paths::Paths;
 use deck_core::settings::{Section, SettingsStore};
+use deck_math::SystemClock;
 use deck_palette::PaletteDeps;
+use finder::RatesFrom;
 use gpui_kit::{App, Global};
 use state::lock;
 use std::sync::{Arc, Mutex};
@@ -273,18 +278,31 @@ impl Services {
     /// tests of the user interface use, with [`Self::start`] for the back ends they need, and the window
     /// that says why the application cannot start.
     pub fn new(paths: Paths, settings: SettingsStore) -> (Self, Receiver<Request>) {
-        Self::build(paths, settings, nothing::palette)
+        Self::build(paths, settings, |settings, commands, paths| {
+            let rates = RatesFrom {
+                fetch: None,
+                clock: Arc::new(SystemClock),
+            };
+            (nothing::palette(settings, commands, paths), rates)
+        })
     }
 
     /// Services for a real run. [`Self::start`] starts them.
     pub fn for_system(paths: Paths, settings: SettingsStore) -> (Self, Receiver<Request>) {
-        Self::build(paths, settings, PaletteDeps::system)
+        Self::build(paths, settings, |settings, commands, paths| {
+            let palette = PaletteDeps::system(settings, commands, paths);
+            let rates = RatesFrom {
+                fetch: palette.fetch.clone(),
+                clock: Arc::new(SystemClock),
+            };
+            (palette, rates)
+        })
     }
 
     fn build(
         paths: Paths,
         settings: SettingsStore,
-        palette: impl FnOnce(SettingsStore, CommandRegistry, &Paths) -> PaletteDeps,
+        palette: impl FnOnce(SettingsStore, CommandRegistry, &Paths) -> (PaletteDeps, RatesFrom),
     ) -> (Self, Receiver<Request>) {
         let (requests, receiver) = flume::unbounded();
         let commands = CommandRegistry::new();
@@ -315,11 +333,8 @@ impl Services {
         let recorder = Recorder::new(&settings, &diagnostics, &states);
         let extensions = Extensions::new(&diagnostics, requests.clone(), &states);
         // Registers the section "palette", with the engines and browsers there are.
-        let finder = Finder::new(
-            palette(settings.clone(), commands.clone(), &paths),
-            &extensions,
-            &paths,
-        );
+        let (palette, rates) = palette(settings.clone(), commands.clone(), &paths);
+        let finder = Finder::new(palette, rates, &extensions, &paths);
         let media = Media::new(&settings, &diagnostics, &audio, &states);
         let notify = Notifier::new(requests.clone());
         let reader = typing::ReaderSlot::default();
@@ -736,6 +751,7 @@ fn register_sections(settings: &SettingsStore, defaults: &SettingsStore) {
     for store in [settings, defaults] {
         store.register::<Keybindings>();
         store.register::<CalculatorSettings>();
+        store.register::<CurrencySettings>();
         store.register::<AudioSettings>();
         store.register::<deck_routing::RoutingConfig>();
         store.register::<deck_soundboard::SoundboardSettings>();

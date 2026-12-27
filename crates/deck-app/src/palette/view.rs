@@ -37,6 +37,8 @@ actions!(
         PageDown,
         /// Moves the selection a page up.
         PageUp,
+        /// Takes the best completion of what is typed, or selects the row below.
+        Complete,
         /// Carries out the first action of the selected row, or the selected action.
         Confirm,
         /// Opens or closes the list of actions.
@@ -73,7 +75,6 @@ pub(super) fn bind_keys(cx: &mut App) {
         bindings.extend([
             KeyBinding::new("down", SelectNext, context),
             KeyBinding::new("ctrl-n", SelectNext, context),
-            KeyBinding::new("tab", SelectNext, context),
             KeyBinding::new("up", SelectPrevious, context),
             KeyBinding::new("ctrl-p", SelectPrevious, context),
             KeyBinding::new("shift-tab", SelectPrevious, context),
@@ -84,6 +85,10 @@ pub(super) fn bind_keys(cx: &mut App) {
             KeyBinding::new("escape", Back, context),
         ]);
     }
+    for context in [field.as_str(), LIST_CONTEXT] {
+        bindings.push(builtin_keys::COMPLETE_QUERY.bind(Complete, Some(context), cx));
+    }
+    bindings.push(KeyBinding::new("tab", SelectNext, Some(ACTIONS_CONTEXT)));
     bindings.push(KeyBinding::new("escape", Back, Some(CONTEXT)));
     cx.bind_keys(bindings);
 }
@@ -317,6 +322,19 @@ impl PaletteView {
         }
     }
 
+    /// All rows, from the top.
+    pub fn rows(&self) -> impl Iterator<Item = &Row> {
+        self.results
+            .sections
+            .iter()
+            .flat_map(|section| &section.rows)
+    }
+
+    /// What is in the field.
+    pub fn query(&self, cx: &App) -> SharedString {
+        self.input.read(cx).value()
+    }
+
     /// Searches for what is in the field.
     fn refresh(&mut self, cx: &mut Context<Self>) {
         let search = self.search.fetch_add(1, Ordering::Relaxed) + 1;
@@ -396,6 +414,20 @@ impl PaletteView {
             self.select(moved(self.selected, self.rows.len()));
         }
         cx.notify();
+    }
+
+    /// Puts the completion of the selected row into the field. Before the user has selected one, that is the
+    /// best completion there is. Without any, this selects the row below.
+    fn complete(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let selected = self.selected_row().and_then(|row| row.completion.clone());
+        let completion = match self.chosen {
+            true => selected,
+            false => selected.or_else(|| self.rows().find_map(|row| row.completion.clone())),
+        };
+        match completion {
+            Some(query) => self.conclude(Outcome::SetQuery(query), window, cx),
+            None => self.move_by(1, cx),
+        }
     }
 
     fn confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -548,6 +580,7 @@ impl PaletteView {
             Line::Header(_) => SectionHeader::HEIGHT + LIST_PADDING,
             Line::Row { section, row } => match self.results.sections[section].rows[row].kind {
                 RowKind::Item => ListRow::HEIGHT,
+                RowKind::Detailed(_) => ListRow::TWO_LINES,
                 RowKind::Calculation { .. } => CALCULATION_HEIGHT,
             },
         }
@@ -592,7 +625,7 @@ impl PaletteView {
             this.perform(0, window, cx);
         });
         let element = match &row.kind {
-            RowKind::Item => {
+            RowKind::Item | RowKind::Detailed(_) => {
                 let (name, color) = match &row.icon {
                     RowIcon::Named(name) => (Some(name.clone()), None),
                     RowIcon::Tinted(name, color) => (Some(name.clone()), Some(*color)),
@@ -605,6 +638,9 @@ impl PaletteView {
                     .position(place, self.rows.len())
                     .icon_color(color)
                     .on_click(on_click);
+                if let RowKind::Detailed(detail) = &row.kind {
+                    element = element.detail(detail.clone());
+                }
                 if let Some(name) = name {
                     element = element.icon(name);
                 }
@@ -1062,6 +1098,7 @@ impl Render for PaletteView {
             .on_action(cx.listener(|this, _: &SelectPrevious, _, cx| this.move_by(-1, cx)))
             .on_action(cx.listener(|this, _: &PageDown, _, cx| this.move_by(PAGE as isize, cx)))
             .on_action(cx.listener(|this, _: &PageUp, _, cx| this.move_by(-(PAGE as isize), cx)))
+            .on_action(cx.listener(|this, _: &Complete, window, cx| this.complete(window, cx)))
             .on_action(cx.listener(|this, _: &Confirm, window, cx| this.confirm(window, cx)))
             .on_action(cx.listener(|this, _: &ToggleActions, window, cx| {
                 this.toggle_actions(window, cx);

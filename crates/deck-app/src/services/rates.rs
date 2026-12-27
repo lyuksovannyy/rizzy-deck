@@ -10,13 +10,17 @@
 //!
 //! None needs a key or an account. A request always asks for the whole table, so it says nothing about what
 //! is converted, and nothing of it is logged. After a failure a source is left alone for a while, longer each
-//! time, and for at least [`REFUSED`] if it says that it was asked too often.
+//! time, and for at least [`REFUSED`] if it says that it was asked too often. Who asks for new rates in the
+//! settings ([`ExchangeRates::fetch_now`]) does not wait for the pauses of the application, but for those that
+//! the sources ask for.
 //!
 //! Everything is kept as units per US dollar. The money comes from one table, so that the rates fit each
 //! other; only what it lacks is taken from another one.
 
-use super::spawn;
 use super::state::lock;
+use super::{sentence, spawn};
+use deck_core::bus::Bus;
+use deck_core::flume::Receiver;
 use deck_core::fs;
 use deck_core::serde_json::{self, Value};
 use deck_math::{AsOf, Clock, Currency, Date, Quote, RateProvider};
@@ -37,6 +41,8 @@ const LONGEST_PAUSE: u64 = 60 * 60;
 /// The least pause after "too many requests". ExchangeRate-API lifts its limit after 20 minutes.
 const REFUSED: u64 = 20 * 60;
 const TOO_MANY_REQUESTS: u16 = 429;
+/// How soon after a failure the user may ask the same source again.
+const RETRY: u64 = 10;
 
 /// The lev, which the euro replaced on 1 January 2026, per euro, for good.
 const LEVS_PER_EURO: f64 = 1.95583;
@@ -110,6 +116,25 @@ impl Source {
         }
     }
 
+    /// What it has, for the settings.
+    const fn about(self) -> &'static str {
+        match self {
+            Self::Frankfurter => "Money, and daily prices of some crypto currencies",
+            Self::ExchangeRateApi => "Money, only when Frankfurter fails",
+            Self::Ecb => "Some 30 currencies, only when both fail",
+            Self::CoinLore => "Prices of crypto currencies",
+        }
+    }
+
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Frankfurter => "Frankfurter",
+            Self::ExchangeRateApi => "ExchangeRate-API",
+            Self::Ecb => "European Central Bank",
+            Self::CoinLore => "CoinLore",
+        }
+    }
+
     /// The pause after the first failure.
     const fn pause(self) -> u64 {
         match self {
@@ -146,6 +171,39 @@ pub struct RateCredit {
 /// All sources that may be asked, for the settings and an "about" page.
 pub fn rate_credits() -> Vec<RateCredit> {
     Source::ALL.map(Source::credit).to_vec()
+}
+
+/// How it stands with the sources, for the settings.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RatesReport {
+    /// Whether an answer is on its way.
+    pub is_fetching: bool,
+    /// All sources, in the order in which they are asked.
+    pub sources: Vec<SourceReport>,
+}
+
+/// One of them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceReport {
+    /// Its name.
+    pub name: &'static str,
+    /// What it has.
+    pub about: &'static str,
+    /// The credit it wants to see, and its website.
+    pub credit: RateCredit,
+    /// How old its rates are and when they were fetched, or that there are none.
+    pub state: String,
+    /// Why there are no newer ones, if that is so.
+    pub problem: Option<String>,
+}
+
+/// What came of [`ExchangeRates::fetch_now`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FetchNow {
+    /// New rates are on their way.
+    Started,
+    /// Those there are came a moment ago, or a source must not be asked again so soon.
+    NotNeeded,
 }
 
 /// The credits of the sources that a [`Quote`] names.
@@ -359,8 +417,22 @@ impl RateProvider for Book {
 struct Failure {
     /// How often in a row.
     count: u32,
-    /// Until when, in seconds since 1970.
+    /// When it failed, in seconds since 1970.
+    at: u64,
+    /// Until when.
     until: u64,
+    /// Whether it said that it was asked too often.
+    is_refused: bool,
+    error: String,
+}
+
+/// Who wants rates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Wish {
+    /// A conversion, which is content with rates that are not old.
+    Conversion,
+    /// The user, who asked for new ones.
+    User,
 }
 
 #[derive(Default)]
@@ -383,18 +455,31 @@ impl State {
         (self.kept.tables.get(&source)).is_some_and(|table| now.abs_diff(table.fetched) <= lasts)
     }
 
-    fn is_left_alone(&self, source: Source, now: u64) -> bool {
-        (self.failures.get(&source))
-            .is_some_and(|failure| now < failure.until && failure.until - now <= LONGEST_PAUSE)
+    fn is_left_alone(&self, source: Source, wish: Wish, now: u64) -> bool {
+        let Some(failure) = self.failures.get(&source) else {
+            return false;
+        };
+        let is_paused = now < failure.until && failure.until - now <= LONGEST_PAUSE;
+        // Its own pauses are the application's idea, except for those that a source asks for.
+        let is_own = !failure.is_refused && source.pause() == PAUSE;
+        match wish {
+            Wish::User if is_own => now.abs_diff(failure.at) < RETRY,
+            _ => is_paused,
+        }
     }
 
     /// The source to ask next for a group, if any has to and may be asked. Asked again after a failure, it
     /// gives the next one.
-    fn next(&self, group: Group, now: u64) -> Option<Source> {
+    fn next(&self, group: Group, wish: Wish, now: u64) -> Option<Source> {
         let sources = group.sources().iter().copied();
-        let mut open = sources.filter(|source| !self.is_left_alone(*source, now));
-        open.next()
-            .filter(|source| !self.is_fresh(*source, group.lasts(), now))
+        let mut open = sources.filter(|source| !self.is_left_alone(*source, wish, now));
+        open.next().filter(|source| {
+            let lasts = match wish {
+                Wish::Conversion => group.lasts(),
+                Wish::User => source.pause(),
+            };
+            !self.is_fresh(*source, lasts, now)
+        })
     }
 
     fn read_file(&mut self, file: &PathBuf) {
@@ -405,7 +490,10 @@ impl State {
                 for (source, until) in &self.kept.refused {
                     let failure = Failure {
                         count: 1,
+                        at: 0,
                         until: *until,
+                        is_refused: true,
+                        error: FetchError::Status(TOO_MANY_REQUESTS).to_string(),
                     };
                     self.failures.insert(*source, failure);
                 }
@@ -443,8 +531,14 @@ impl State {
                 let doubled = source.pause().saturating_mul(1 << (count - 1).min(16));
                 let least = if is_refused { REFUSED } else { 0 };
                 let until = now + doubled.min(LONGEST_PAUSE).max(least);
-                self.error = Some(error);
-                let failure = Failure { count, until };
+                self.error = Some(error.clone());
+                let failure = Failure {
+                    count,
+                    at: now,
+                    until,
+                    is_refused,
+                    error,
+                };
                 self.failures.insert(source, failure);
                 if is_refused {
                     self.kept.refused.insert(source, until);
@@ -489,6 +583,7 @@ pub(super) struct ExchangeRates {
     fetch: Option<Arc<dyn Fetch>>,
     clock: Arc<dyn Clock>,
     state: Arc<Mutex<State>>,
+    changes: Bus<()>,
 }
 
 impl ExchangeRates {
@@ -500,7 +595,13 @@ impl ExchangeRates {
             fetch,
             clock,
             state: Arc::default(),
+            changes: Bus::new(),
         }
+    }
+
+    /// Tells each time that rates are asked for, have come, or will not.
+    pub fn subscribe(&self) -> Receiver<()> {
+        self.changes.subscribe()
     }
 
     /// The rates there are, and a number that changes with them.
@@ -527,24 +628,48 @@ impl ExchangeRates {
     /// of money, and with `coins` the prices of crypto currencies. Returns at once; `changed` is called each
     /// time that some have come, or will not.
     pub fn refresh(&self, coins: bool, changed: impl Fn() + Send + Sync + 'static) {
+        let groups: &[Group] = match coins {
+            true => &[Group::Money, Group::Coins],
+            false => &[Group::Money],
+        };
+        self.fetch_due(groups, Wish::Conversion, changed);
+    }
+
+    /// The same because the user asked for it: everything that is older than a minute, or than an hour from a
+    /// source that wants to be asked no more than that.
+    pub fn fetch_now(&self, changed: impl Fn() + Send + Sync + 'static) -> FetchNow {
+        self.fetch_due(&[Group::Money, Group::Coins], Wish::User, changed)
+    }
+
+    fn fetch_due(
+        &self,
+        groups: &[Group],
+        wish: Wish,
+        changed: impl Fn() + Send + Sync + 'static,
+    ) -> FetchNow {
         let changed = Arc::new(changed);
         let now = self.now();
         let mut state = lock(&self.state);
         if !state.is_open {
             state.read_file(&self.file);
         }
-        let groups = [Group::Money, Group::Coins].into_iter();
-        let due: Vec<Group> = groups
-            .filter(|group| *group == Group::Money || coins)
-            .filter(|group| !state.fetching.contains(group) && state.next(*group, now).is_some())
+        let due: Vec<Group> = (groups.iter().copied())
+            .filter(|group| {
+                !state.fetching.contains(group) && state.next(*group, wish, now).is_some()
+            })
             .collect();
         state.fetching.extend(&due);
         drop(state);
+        if due.is_empty() {
+            return FetchNow::NotNeeded;
+        }
+        self.changes.publish(());
         for group in due {
             let (this, changed) = (self.clone(), changed.clone());
             let spawned = spawn("exchange rates", move || {
-                this.load(group);
+                this.load(group, wish);
                 changed();
+                this.changes.publish(());
             });
             if let Err(error) = spawned {
                 let mut state = lock(&self.state);
@@ -552,13 +677,14 @@ impl ExchangeRates {
                 state.error = Some(error.to_string());
             }
         }
+        FetchNow::Started
     }
 
     /// Asks the sources of a group one after the other until one has answered.
-    fn load(&self, group: Group) {
+    fn load(&self, group: Group, wish: Wish) {
         // Each source once, whatever the clock does meanwhile.
         for _ in group.sources() {
-            let Some(source) = lock(&self.state).next(group, self.now()) else {
+            let Some(source) = lock(&self.state).next(group, wish, self.now()) else {
                 break;
             };
             let answer = self.ask(source);
@@ -586,16 +712,81 @@ impl ExchangeRates {
         u64::try_from(self.clock.unix_time()).unwrap_or(0)
     }
 
-    /// How old a rate is, for the user: "Rate of 24 Dec", "Price of 15:49". `has_coin` says whether it is one
-    /// of a crypto currency. Empty if there is nothing to say.
-    pub fn note(&self, quote: &Quote, has_coin: bool) -> String {
+    /// Why there is no rate for a currency, though there are others.
+    pub fn why_missing(&self, currency: &Currency) -> String {
+        let group = match currency.is_crypto() {
+            true => Group::Coins,
+            false => Group::Money,
+        };
+        let state = lock(&self.state);
+        let first = group.sources().first();
+        match first.and_then(|source| state.failures.get(source)) {
+            Some(failure) => format!(
+                "The rates could not be updated. {}",
+                sentence(&failure.error)
+            ),
+            None => "None of the sources publishes it now".to_owned(),
+        }
+    }
+
+    /// How it stands with each source.
+    pub fn report(&self) -> RatesReport {
+        let mut state = lock(&self.state);
+        if !state.is_open {
+            state.read_file(&self.file);
+        }
+        let now = self.now();
+        let report = |source: Source| {
+            let table = state.kept.tables.get(&source);
+            let newest =
+                table.and_then(|table| table.per_dollar.values().map(|rate| rate.as_of).max());
+            let fetched = table.and_then(|table| {
+                let fetched = i64::try_from(table.fetched).ok()?;
+                self.moment(AsOf::Time(fetched))
+            });
+            let is_fallback = matches!(source, Source::ExchangeRateApi | Source::Ecb);
+            let state_text = match (newest.and_then(|as_of| self.moment(as_of)), fetched) {
+                (Some(as_of), Some(fetched)) => {
+                    let what = match source {
+                        Source::CoinLore => "Prices",
+                        _ => "Rates",
+                    };
+                    format!("{what} of {as_of}, fetched {fetched}")
+                }
+                _ if is_fallback => "Not needed so far".to_owned(),
+                _ => "Not fetched yet".to_owned(),
+            };
+            let problem = state.failures.get(&source).map(|failure| {
+                let until = i64::try_from(failure.until).ok();
+                let until = until.and_then(|until| self.moment(AsOf::Time(until)));
+                match until {
+                    Some(until) if failure.is_refused && now < failure.until => {
+                        format!("It was asked too often. Not asked again before {until}.")
+                    }
+                    _ => format!("Not updated. {}", sentence(&failure.error)),
+                }
+            });
+            SourceReport {
+                name: source.name(),
+                about: source.about(),
+                credit: source.credit(),
+                state: state_text,
+                problem,
+            }
+        };
+        RatesReport {
+            is_fetching: !state.fetching.is_empty(),
+            sources: Source::ALL.map(report).to_vec(),
+        }
+    }
+
+    /// A day or a time for the user: "24 Dec", "15:49", "24 Dec, 15:49", with the year if it is not this one.
+    /// `None` if the system does not know the local time.
+    fn moment(&self, as_of: AsOf) -> Option<String> {
         const MONTHS: [&str; 12] = [
             "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
         ];
-        let Some(as_of) = quote.as_of else {
-            return String::new();
-        };
-        let today = self.clock.local(self.clock.unix_time()).map(|now| now.date);
+        let today = self.today();
         let day_text = |day: Date| {
             let month = MONTHS[usize::from(day.month() - 1) % 12];
             match today {
@@ -603,22 +794,41 @@ impl ExchangeRates {
                 _ => format!("{} {month} {}", day.day(), day.year()),
             }
         };
-        let mut note = match as_of {
-            AsOf::Time(seconds) => match self.clock.local(seconds) {
-                Some(local) => {
-                    let (hour, minute, _) = local.time();
-                    let time = format!("{hour:02}:{minute:02}");
-                    match Some(local.date) == today {
-                        true => format!("Price of {time}"),
-                        false => format!("Price of {}, {time}", day_text(local.date)),
-                    }
+        Some(match as_of {
+            AsOf::Day(day) => day_text(day),
+            AsOf::Time(seconds) => {
+                let local = self.clock.local(seconds)?;
+                let (hour, minute, _) = local.time();
+                let time = format!("{hour:02}:{minute:02}");
+                match Some(local.date) == today {
+                    true => time,
+                    false => format!("{}, {time}", day_text(local.date)),
                 }
-                None => return String::new(),
-            },
-            AsOf::Day(day) if has_coin && !quote.sources.contains(&Source::CoinLore.id()) => {
-                format!("Daily price of {}", day_text(day))
             }
-            AsOf::Day(day) => format!("Rate of {}", day_text(day)),
+        })
+    }
+
+    fn today(&self) -> Option<Date> {
+        let now = self.clock.local(self.clock.unix_time());
+        now.map(|now| now.date)
+    }
+
+    /// How old a rate is, for the user: "Rate of 24 Dec", "Price of 15:49". `has_coin` says whether it is one
+    /// of a crypto currency. Empty if there is nothing to say.
+    pub fn note(&self, quote: &Quote, has_coin: bool) -> String {
+        let Some(as_of) = quote.as_of else {
+            return String::new();
+        };
+        let Some(moment) = self.moment(as_of) else {
+            return String::new();
+        };
+        let today = self.today();
+        let mut note = match as_of {
+            AsOf::Time(_) => format!("Price of {moment}"),
+            AsOf::Day(_) if has_coin && !quote.sources.contains(&Source::CoinLore.id()) => {
+                format!("Daily price of {moment}")
+            }
+            AsOf::Day(_) => format!("Rate of {moment}"),
         };
         let has_failed = {
             let state = lock(&self.state);
@@ -828,5 +1038,7 @@ fn read_ecb(text: &str, fetched: u64) -> Option<Table> {
     from_base("EUR", rates, fetched)
 }
 
+#[cfg(any(test, feature = "test-support"))]
+pub(super) mod fake;
 #[cfg(test)]
-pub(super) mod tests;
+mod tests;

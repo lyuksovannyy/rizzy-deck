@@ -4,58 +4,35 @@
 
 use super::keybindings::Bindings;
 use super::layouts::shortcut_setting;
-use super::rates::{ExchangeRates, RateCredit, Standing, credits_of};
+use super::money::{CurrencySettings, DOWNLOAD_RATES, MoneyProvider, open_settings};
+use super::rates::{ExchangeRates, FetchNow, RateCredit, RatesReport, Standing, credits_of};
 use super::state::lock;
 use super::{Extensions, sentence};
 use deck_core::command::CommandRegistry;
+use deck_core::flume::Receiver;
 use deck_core::paths::Paths;
 use deck_core::settings::{Section, SettingDescriptor, SettingKind, SettingsStore};
 use deck_math::{
-    AngleMode, Category, Conversion, Currency, Evaluation, Kind, MathError, MathErrorKind,
-    MoneyInput, NumberFormat, Quote, RateProvider, Session, SystemClock, Value, convert_all,
+    AngleMode, Category, Clock, Conversion, Currency, Evaluation, Kind, MathError, MathErrorKind,
+    MoneyInput, NumberFormat, Quote, RateProvider, Session, Value, amount_text, convert_all,
     money_text, rate_text,
 };
 use deck_palette::open::Opener;
 use deck_palette::providers::{
-    CALCULATION_EXAMPLE, CalcProblem, CalcResult, Calculator as Calculates,
+    CALCULATION_EXAMPLE, CalcProblem, CalcResult, Calculator as Calculates, Fetch,
 };
-use deck_palette::{Action, ItemAction, Palette, PaletteDeps, Start, View};
+use deck_palette::{Action, ItemAction, Palette, PaletteDeps, Start};
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, Mutex, OnceLock};
 
 /// Settings section "calculator".
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CalculatorSettings {
     /// What plain numbers are in trigonometry.
     pub angles: Angles,
     /// The separators of a result.
     pub number_format: NumberStyle,
-    /// The currencies that an amount of money is converted into, in the order they are shown: codes, signs
-    /// or names, see [`Self::targets`].
-    pub currencies: Vec<String>,
-    /// Whether exchange rates may be fetched, which asks the servers that the setting names. It is not
-    /// called `exchange_rates`, as it was when it stood for the European Central Bank alone: who agreed to
-    /// that is asked again.
-    pub download_rates: bool,
-}
-
-impl CalculatorSettings {
-    /// The currencies of [`Self::currencies`], each once. What is no currency is left out; to check what a
-    /// user enters, ask [`Currency::find`].
-    pub fn targets(&self) -> Vec<&'static Currency> {
-        let mut targets = Vec::new();
-        for currency in self
-            .currencies
-            .iter()
-            .filter_map(|text| Currency::find(text))
-        {
-            if !targets.contains(&currency) {
-                targets.push(currency);
-            }
-        }
-        targets
-    }
 }
 
 /// See [`CalculatorSettings::angles`].
@@ -100,21 +77,6 @@ impl NumberStyle {
     }
 }
 
-impl Default for CalculatorSettings {
-    fn default() -> Self {
-        Self {
-            angles: Angles::default(),
-            number_format: NumberStyle::default(),
-            currencies: ["USD", "EUR", "BTC"].map(str::to_owned).to_vec(),
-            // Nothing is fetched unless the user agrees.
-            download_rates: false,
-        }
-    }
-}
-
-/// The id of [`CalculatorSettings::download_rates`].
-const DOWNLOAD_RATES: &str = "calculator.download_rates";
-
 impl Section for CalculatorSettings {
     const NAME: &'static str = "calculator";
 
@@ -142,21 +104,6 @@ impl Section for CalculatorSettings {
             )
             .with_description("How results are shown. A copied result is always like 1234.5.")
             .with_keywords(["separator", "decimal", "thousands"]),
-            new("currencies", "Convert money into", SettingKind::List)
-                .with_description(
-                    "What an amount such as \"10 USD\" is converted into, in this order. Codes or \
-                     names, such as EUR, UAH or USDT.",
-                )
-                .with_keywords(["currency", "currencies", "money", "crypto", "bitcoin"]),
-            new("download_rates", "Exchange rates", SettingKind::Toggle)
-                .with_description(
-                    "To convert money, download exchange rates from Frankfurter (frankfurter.dev), \
-                     or if that fails from ExchangeRate-API (exchangerate-api.com) or the European \
-                     Central Bank (ecb.europa.eu), about twice a day. Prices of crypto currencies \
-                     come from CoinLore (coinlore.com), at most every 15 minutes. All of this only \
-                     when you convert money. What you type is not sent.",
-                )
-                .with_keywords(["currency", "money", "dollar", "euro", "network", "privacy"]),
         ]
     }
 }
@@ -166,9 +113,26 @@ struct Source {
     settings: SettingsStore,
     rates: ExchangeRates,
     /// What the session was set up with last, and which rates.
-    applied: Mutex<Option<(CalculatorSettings, u64)>>,
+    applied: Mutex<Option<(CalculatorSettings, bool, u64)>>,
     /// Shows the results again, once there is a palette.
     show_again: OnceLock<Box<dyn Fn() + Send + Sync>>,
+}
+
+impl Source {
+    fn may_download(&self) -> bool {
+        self.settings.get::<CurrencySettings>().download_rates
+    }
+
+    /// Shows the results again, for when new rates have come.
+    fn shows_again(self: &Arc<Self>) -> impl Fn() + Send + Sync + 'static {
+        let weak = Arc::downgrade(self);
+        move || {
+            let source = weak.upgrade();
+            if let Some(show) = source.as_ref().and_then(|source| source.show_again.get()) {
+                show();
+            }
+        }
+    }
 }
 
 /// An amount of money and what it comes to in the user's currencies.
@@ -182,7 +146,8 @@ pub struct Money {
     /// One for each currency of the settings, in their order, without the one that was typed. Empty if there
     /// is no other one in the settings, or if there is a problem.
     pub results: Vec<MoneyResult>,
-    /// Why nothing can be converted, and what helps: the rates are off, on their way, or not to be had.
+    /// Why nothing can be converted, and what helps: the rates are off, on their way, or not to be had, or
+    /// there is none for the currency that was typed.
     pub problem: Option<CalcProblem>,
 }
 
@@ -193,8 +158,10 @@ pub struct MoneyResult {
     pub to: &'static Currency,
     /// The amount, or `None` if there is no rate; `note` then says so.
     pub amount: Option<MoneyAmount>,
-    /// How old the rate is, such as "Rate of 24 Dec" or "Price of 15:49", or "No rate for QNT".
+    /// How old the rate is, such as "Rate of 24 Dec" or "Price of 15:49", or why there is none.
     pub note: String,
+    /// Whether the rate is on its way.
+    pub is_fetching: bool,
     /// Whose rates these are. Those that are [required](RateCredit::is_required) have to be shown with it.
     pub credits: Vec<RateCredit>,
 }
@@ -202,10 +169,10 @@ pub struct MoneyResult {
 /// The texts of a [`MoneyResult`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MoneyAmount {
-    /// For the user, such as "1,234.50 UAH".
+    /// For the user, such as "1,234.50".
     pub display: String,
-    /// For the clipboard, such as "1234.50 UAH".
-    pub copy: String,
+    /// The bare number, which other programs can read, such as "1234.50".
+    pub plain: String,
     /// The rate, such as "1 USD = 44.944 UAH".
     pub rate: String,
 }
@@ -264,12 +231,13 @@ impl Calculator {
             return;
         };
         let (book, revision) = source.rates.book();
-        let wanted = (source.settings.get::<CalculatorSettings>(), revision);
+        let settings = source.settings.get::<CalculatorSettings>();
+        let wanted = (settings, source.may_download(), revision);
         let mut applied = lock(&source.applied);
         if applied.as_ref() == Some(&wanted) {
             return;
         }
-        let rates = (wanted.0.download_rates && source.rates.standing() == Standing::Ready)
+        let rates = (wanted.1 && source.rates.standing() == Standing::Ready)
             .then_some(book as Arc<dyn RateProvider>);
         let mut session = lock(&self.session);
         session.set_angle_mode(match wanted.0.angles {
@@ -297,16 +265,10 @@ impl Calculator {
         let Some(source) = &self.source else {
             return;
         };
-        if !source.settings.get::<CalculatorSettings>().download_rates {
+        if !source.may_download() {
             return;
         }
-        let weak = Arc::downgrade(source);
-        source.rates.refresh(coins, move || {
-            let source = weak.upgrade();
-            if let Some(show) = source.as_ref().and_then(|source| source.show_again.get()) {
-                show();
-            }
-        });
+        source.rates.refresh(coins, source.shows_again());
         // They may have come from the file.
         self.follow_settings();
     }
@@ -379,16 +341,11 @@ impl Calculates for Calculator {
     }
 }
 
-fn open_settings() -> ItemAction {
-    let view = View::Settings {
-        focus: Some(DOWNLOAD_RATES.into()),
-    };
-    ItemAction::new("Open in Settings", Action::PushView(view))
-}
+const GETTING: &str = "Getting exchange rates\u{2026}";
 
 fn getting_rates() -> CalcProblem {
     CalcProblem {
-        reason: "Getting exchange rates\u{2026}".into(),
+        reason: GETTING.into(),
         detail: String::new(),
         fix: open_settings(),
     }
@@ -398,7 +355,7 @@ impl Calculator {
     /// Why nothing at all can be converted.
     fn rates_problem(&self) -> Option<CalcProblem> {
         let source = self.source.as_ref()?;
-        if !source.settings.get::<CalculatorSettings>().download_rates {
+        if !source.may_download() {
             let turn_on = Action::SetSetting {
                 id: DOWNLOAD_RATES.into(),
                 value: true.into(),
@@ -462,7 +419,7 @@ impl Calculator {
     pub fn money(&self, text: &str) -> Option<Money> {
         let source = self.source.as_ref()?;
         let settings = source.settings.get::<CalculatorSettings>();
-        let targets = settings.targets();
+        let targets = source.settings.get::<CurrencySettings>().targets();
         let input = MoneyInput::parse(text, &targets)?;
         self.follow_settings();
         // Such as "10 tr" with a variable "tr".
@@ -477,7 +434,9 @@ impl Calculator {
                 .chain([&from])
                 .any(|currency| currency.is_crypto()),
         );
-        let problem = self.rates_problem();
+        let problem = self
+            .rates_problem()
+            .or_else(|| self.no_rate_for(from, source));
         let results = match &problem {
             Some(_) => Vec::new(),
             None => {
@@ -485,7 +444,7 @@ impl Calculator {
                 let found = convert_all(input.amount, from, &targets, &*book);
                 let results = found.into_iter();
                 results
-                    .map(|found| self.money_result(from, found, book.has(from), format))
+                    .map(|found| money_result(&source.rates, from, found, format))
                     .collect()
             }
         };
@@ -497,39 +456,71 @@ impl Calculator {
         })
     }
 
-    fn money_result(
-        &self,
-        from: &'static Currency,
-        Conversion { to, converted }: Conversion,
-        has_from: bool,
-        format: NumberFormat,
-    ) -> MoneyResult {
-        let rates = self.source.as_ref().map(|source| &source.rates);
-        let Some(converted) = converted else {
-            let missing = if has_from { to } else { from };
-            let note = match rates.is_some_and(ExchangeRates::is_fetching) {
-                true => "Getting exchange rates\u{2026}".to_owned(),
-                false => format!("No rate for {}", missing.code()),
-            };
-            return MoneyResult {
-                to,
-                amount: None,
-                note,
-                credits: Vec::new(),
-            };
-        };
-        let quote = converted.quote;
-        let has_coin = from.is_crypto() || to.is_crypto();
-        MoneyResult {
-            to,
-            amount: Some(MoneyAmount {
-                display: money_text(converted.amount, to, format),
-                copy: money_text(converted.amount, to, NumberFormat::PLAIN),
-                rate: rate_text(from, to, quote.rate, format),
-            }),
-            note: rates.map_or_else(String::new, |rates| rates.note(&quote, has_coin)),
-            credits: credits_of(&quote.sources),
+    /// Why an amount of this currency cannot be converted into any other, though there are rates.
+    fn no_rate_for(&self, from: &'static Currency, source: &Source) -> Option<CalcProblem> {
+        if source.rates.book().0.has(from) {
+            return None;
         }
+        Some(match source.rates.is_fetching() {
+            true => getting_rates(),
+            false => CalcProblem {
+                reason: format!("No rate for {}", from.code()),
+                detail: source.rates.why_missing(from),
+                fix: open_settings(),
+            },
+        })
+    }
+
+    /// How it stands with the sources of rates, for the settings.
+    pub fn rates_report(&self) -> Option<RatesReport> {
+        self.source.as_ref().map(|source| source.rates.report())
+    }
+
+    /// Tells each time that the report has changed.
+    pub fn rate_changes(&self) -> Option<Receiver<()>> {
+        self.source.as_ref().map(|source| source.rates.subscribe())
+    }
+
+    /// Asks for new rates because the user wants them, if the settings allow it and they are not new already.
+    pub fn fetch_rates_now(&self) -> FetchNow {
+        match &self.source {
+            Some(source) if source.may_download() => source.rates.fetch_now(source.shows_again()),
+            _ => FetchNow::NotNeeded,
+        }
+    }
+}
+
+fn money_result(
+    rates: &ExchangeRates,
+    from: &'static Currency,
+    Conversion { to, converted }: Conversion,
+    format: NumberFormat,
+) -> MoneyResult {
+    let Some(converted) = converted else {
+        let is_fetching = rates.is_fetching();
+        return MoneyResult {
+            to,
+            amount: None,
+            note: match is_fetching {
+                true => GETTING.to_owned(),
+                false => rates.why_missing(to),
+            },
+            is_fetching,
+            credits: Vec::new(),
+        };
+    };
+    let quote = converted.quote;
+    let has_coin = from.is_crypto() || to.is_crypto();
+    MoneyResult {
+        to,
+        amount: Some(MoneyAmount {
+            display: amount_text(converted.amount, to, format),
+            plain: amount_text(converted.amount, to, NumberFormat::PLAIN),
+            rate: rate_text(from, to, quote.rate, format),
+        }),
+        note: rates.note(&quote, has_coin),
+        is_fetching: false,
+        credits: credits_of(&quote.sources),
     }
 }
 
@@ -556,6 +547,12 @@ fn start() -> Start {
     }
 }
 
+/// What the exchange rates come through, and how old they are by.
+pub(super) struct RatesFrom {
+    pub fetch: Option<Arc<dyn Fetch>>,
+    pub clock: Arc<dyn Clock>,
+}
+
 /// The search engine and its calculator. Clones share them; any thread may use it.
 #[derive(Clone)]
 pub struct Finder {
@@ -565,11 +562,17 @@ pub struct Finder {
 }
 
 impl Finder {
-    pub(super) fn new(mut deps: PaletteDeps, extensions: &Extensions, paths: &Paths) -> Self {
+    pub(super) fn new(
+        mut deps: PaletteDeps,
+        rates: RatesFrom,
+        extensions: &Extensions,
+        paths: &Paths,
+    ) -> Self {
         let settings: SettingsStore = deps.settings.clone();
-        let rates = paths.cache_dir.join("palette/exchange-rates.json");
-        let rates = ExchangeRates::new(rates, deps.fetch.clone(), Arc::new(SystemClock));
+        let file = paths.cache_dir.join("palette/exchange-rates.json");
+        let rates = ExchangeRates::new(file, rates.fetch, rates.clock);
         let calculator = Calculator::with_settings(settings.clone(), rates);
+        let settings_of_money = settings.clone();
         deps.start = start();
         deps.more_settings = vec![shortcut_setting()];
         let commands: CommandRegistry = deps.commands.clone();
@@ -581,6 +584,10 @@ impl Finder {
                 Bindings::load(&settings).of(&command)
             }));
         let engine = Palette::new(deps);
+        engine.add_provider(Arc::new(MoneyProvider::new(
+            calculator.clone(),
+            settings_of_money,
+        )));
         engine.add_stream_provider(extensions.palette_rows());
         if let Some(source) = &calculator.source {
             // It was made a moment ago, so nobody has set it.
@@ -611,8 +618,9 @@ impl Finder {
 
 #[cfg(test)]
 mod tests {
-    use super::super::rates::tests::{TestClock, World};
+    use super::super::rates::fake::{FIRST, TestClock, World};
     use super::*;
+    use crate::services::money::CURRENCIES;
 
     #[test]
     fn the_calculator_remembers_what_was_taken() {
@@ -659,6 +667,7 @@ mod tests {
             let folder = tempfile::tempdir().unwrap();
             let settings = SettingsStore::in_memory();
             settings.register::<CalculatorSettings>();
+            settings.register::<CurrencySettings>();
             let world = Arc::new(world);
             let file = folder.path().join("rates.json");
             let rates = ExchangeRates::new(file, Some(world.clone()), TestClock::new());
@@ -694,8 +703,11 @@ mod tests {
             let money = self.calculator.money(text).unwrap();
             assert_eq!(money.problem, None, "{text}");
             let results = money.results.into_iter();
-            let amount = |amount: Option<MoneyAmount>| amount.map_or(String::new(), |a| a.display);
-            results.map(|r| (amount(r.amount), r.note)).collect()
+            let amount = |result: &MoneyResult| match &result.amount {
+                Some(amount) => format!("{} {}", amount.display, result.to.code()),
+                None => String::new(),
+            };
+            results.map(|r| (amount(&r), r.note)).collect()
         }
     }
 
@@ -764,10 +776,11 @@ mod tests {
 
     #[test]
     fn who_agreed_to_the_central_bank_is_asked_again() {
+        // In the section of the calculator, where the switch was.
         let settings: CalculatorSettings =
             deck_core::toml::from_str("angles = \"degrees\"\nexchange_rates = true").unwrap();
-        assert!(!settings.download_rates);
         assert_eq!(settings.angles, Angles::Degrees);
+        assert!(!CurrencySettings::default().download_rates);
     }
 
     #[test]
@@ -796,10 +809,7 @@ mod tests {
             "EURO", "USD", "RUB", "ETH", "usdt", "eur", "nonsense", "QNT",
         ];
         let list = deck_core::toml::Value::from(list.map(str::to_owned).to_vec());
-        stand
-            .settings
-            .set_value("calculator.currencies", list)
-            .unwrap();
+        stand.settings.set_value(CURRENCIES, list).unwrap();
         let amounts: Vec<_> = stand.money("0,5 btc").into_iter().map(|(a, _)| a).collect();
         assert_eq!(
             amounts,
@@ -812,8 +822,16 @@ mod tests {
                 ""
             ]
         );
-        assert_eq!(stand.money("1 usd").last().unwrap().1, "No rate for QNT");
-        assert_eq!(stand.money("1 qnt")[0].1, "No rate for QNT");
+        let why = "None of the sources publishes it now";
+        assert_eq!(stand.money("1 usd").last().unwrap().1, why);
+        // Without a rate for what was typed there is one thing to say, not one for each currency.
+        let money = stand.calculator.money("1 qnt").unwrap();
+        let problem = money.problem.unwrap();
+        assert_eq!(
+            (&*problem.reason, &*problem.detail),
+            ("No rate for QNT", why)
+        );
+        assert_eq!(money.results, []);
 
         let money = stand.calculator.money("1000,5 us").unwrap();
         assert_eq!(
@@ -826,8 +844,8 @@ mod tests {
             "what else it can be"
         );
         let rubles = money.results[1].amount.as_ref().unwrap();
-        assert_eq!(rubles.display, "72,036.00 RUB");
-        assert_eq!(rubles.copy, "72036.00 RUB");
+        assert_eq!(rubles.display, "72,036.00");
+        assert_eq!(rubles.plain, "72036.00");
         assert_eq!(rubles.rate, "1 USD = 72 RUB");
         assert_eq!(money.results[1].credits.len(), 1);
 
@@ -849,7 +867,7 @@ mod tests {
     #[test]
     fn the_credit_that_a_source_wants_is_on_the_result() {
         let world = World::default();
-        world.fail(super::super::rates::tests::FIRST);
+        world.fail(FIRST);
         let stand = Stand::new(world);
         stand.fetch_for("10 usd to uah");
         let result = stand.calculator.evaluate("10 usd to uah").unwrap();

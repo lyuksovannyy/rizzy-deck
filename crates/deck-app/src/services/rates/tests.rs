@@ -1,102 +1,8 @@
-//! The fixtures have the shape that the sources answered with on 27 December 2026, with made-up numbers.
-
+use super::fake::{COIN_LORE, ECB, EXCHANGE_RATE_API, FRANKFURTER, NOW, TestClock, World};
 use super::*;
 use deck_core::flume;
-use deck_math::{DateTime, convert_all};
-use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+use deck_math::convert_all;
 use std::time::Duration;
-
-const FRANKFURTER: &str = include_str!("fixtures/frankfurter.json");
-const EXCHANGE_RATE_API: &str = include_str!("fixtures/exchangerate-api.json");
-const COIN_LORE: &str = include_str!("fixtures/coinlore.json");
-const ECB: &str = include_str!("fixtures/ecb.xml");
-
-/// 27 December 2026, 16:00 UTC.
-const NOW: i64 = 1_798_387_200;
-
-/// The source that is asked first.
-pub const FIRST: Source = Source::Frankfurter;
-
-/// A clock that tests move, in a zone an hour ahead of UTC.
-pub struct TestClock(AtomicI64);
-
-impl TestClock {
-    pub fn new() -> Arc<Self> {
-        Arc::new(Self(AtomicI64::new(NOW)))
-    }
-
-    pub fn wait(&self, seconds: u64) {
-        self.0.fetch_add(seconds as i64, Ordering::SeqCst);
-    }
-}
-
-impl Clock for TestClock {
-    fn unix_time(&self) -> i64 {
-        self.0.load(Ordering::SeqCst)
-    }
-
-    fn local(&self, unix_time: i64) -> Option<DateTime> {
-        DateTime::from_seconds(unix_time + 3600)
-    }
-}
-
-/// Answers like the sources do, except those that are down, and counts.
-#[derive(Default)]
-pub struct World {
-    down: Mutex<HashMap<Source, FetchError>>,
-    asked: Mutex<Vec<Source>>,
-    others: AtomicUsize,
-}
-
-impl World {
-    pub fn offline() -> Self {
-        let world = Self::default();
-        for source in Source::ALL {
-            world.fail(source);
-        }
-        world
-    }
-
-    pub fn fail(&self, source: Source) {
-        self.fail_with(source, FetchError::Request("no route to host".into()));
-    }
-
-    fn fail_with(&self, source: Source, error: FetchError) {
-        lock(&self.down).insert(source, error);
-    }
-
-    fn mend(&self) {
-        lock(&self.down).clear();
-    }
-
-    /// The sources that were asked since the last call, in an order that does not depend on threads.
-    pub fn asked(&self) -> Vec<Source> {
-        assert_eq!(self.others.load(Ordering::SeqCst), 0, "another address");
-        let mut asked = std::mem::take(&mut *lock(&self.asked));
-        asked.sort();
-        asked
-    }
-}
-
-impl Fetch for World {
-    fn get(&self, url: &str) -> Result<String, FetchError> {
-        let Some(source) = Source::ALL.into_iter().find(|s| s.address() == url) else {
-            self.others.fetch_add(1, Ordering::SeqCst);
-            return Err(FetchError::Request("no such address".into()));
-        };
-        lock(&self.asked).push(source);
-        if let Some(error) = lock(&self.down).get(&source) {
-            return Err(error.clone());
-        }
-        Ok(match source {
-            Source::Frankfurter => FRANKFURTER,
-            Source::ExchangeRateApi => EXCHANGE_RATE_API,
-            Source::Ecb => ECB,
-            Source::CoinLore => COIN_LORE,
-        }
-        .into())
-    }
-}
 
 struct Stand {
     rates: ExchangeRates,
@@ -289,6 +195,128 @@ fn a_failure_is_told_and_not_repeated_at_once() {
     }
 }
 
+/// What the button in the settings does. Returns who was asked, or `None` if nobody had to be.
+fn fetch_now(stand: &Stand) -> Option<Vec<Source>> {
+    let (done, finished) = flume::unbounded();
+    let started = stand.rates.fetch_now(move || {
+        let _ = done.send(());
+    });
+    while finished.recv_timeout(Duration::from_secs(20)).is_ok() {}
+    let asked = stand.world.asked();
+    assert_eq!(asked.is_empty(), started == FetchNow::NotNeeded);
+    (!asked.is_empty()).then_some(asked)
+}
+
+#[test]
+fn the_user_may_ask_for_new_rates_but_not_without_end() {
+    let stand = Stand::new();
+    let both = Some(vec![Source::Frankfurter, Source::CoinLore]);
+    assert_eq!(fetch_now(&stand), both);
+    assert_eq!(fetch_now(&stand), None, "they came a moment ago");
+    stand.clock.wait(61);
+    assert_eq!(fetch_now(&stand), both, "although they are not old");
+
+    // After a failure the pause of the application does not count, but one of a source does.
+    stand.world.go_offline();
+    stand.clock.wait(61);
+    assert_eq!(fetch_now(&stand), Some(Source::ALL.to_vec()));
+    assert_eq!(fetch_now(&stand), None);
+    stand.clock.wait(11);
+    let again = Some(vec![Source::Frankfurter, Source::Ecb, Source::CoinLore]);
+    assert_eq!(
+        fetch_now(&stand),
+        again,
+        "ExchangeRate-API not twice an hour"
+    );
+    stand.world.mend();
+    let refused = FetchError::Status(TOO_MANY_REQUESTS);
+    stand.world.fail_with(Source::CoinLore, refused);
+    stand.clock.wait(11);
+    assert_eq!(fetch_now(&stand), both);
+    stand.clock.wait(10 * 60);
+    assert_eq!(fetch_now(&stand), Some(vec![Source::Frankfurter]));
+}
+
+#[test]
+fn the_rates_of_the_next_source_are_not_fetched_twice_an_hour() {
+    let stand = Stand::new();
+    stand.world.lose_the_first();
+    let first_two = Some(vec![Source::Frankfurter, Source::ExchangeRateApi]);
+    let with_coins = Some(vec![
+        Source::Frankfurter,
+        Source::ExchangeRateApi,
+        Source::CoinLore,
+    ]);
+    assert_eq!(fetch_now(&stand), with_coins);
+    stand.clock.wait(30 * 60);
+    let without = Some(vec![Source::Frankfurter, Source::CoinLore]);
+    assert_eq!(fetch_now(&stand), without);
+    stand.clock.wait(31 * 60);
+    stand.refresh(true);
+    stand.clock.wait(30);
+    assert_eq!(fetch_now(&stand), first_two);
+}
+
+#[test]
+fn the_settings_say_how_it_stands() {
+    let stand = Stand::new();
+    let state = |stand: &Stand| {
+        let sources = stand.rates.report().sources.into_iter();
+        sources
+            .map(|source| (source.state, source.problem))
+            .collect::<Vec<_>>()
+    };
+    let nothing = |text: &str| (text.to_owned(), None);
+    assert_eq!(
+        state(&stand),
+        [
+            nothing("Not fetched yet"),
+            nothing("Not needed so far"),
+            nothing("Not needed so far"),
+            nothing("Not fetched yet"),
+        ]
+    );
+    stand.refresh(true);
+    assert_eq!(state(&stand)[0], nothing("Rates of 27 Dec, fetched 17:00"));
+    assert_eq!(state(&stand)[3], nothing("Prices of 16:53, fetched 17:00"));
+
+    // From the file as well, and with what went wrong since.
+    let stand = stand.restarted();
+    stand
+        .world
+        .fail_with(Source::CoinLore, FetchError::Status(TOO_MANY_REQUESTS));
+    stand.world.fail(Source::Frankfurter);
+    stand.clock.wait(24 * HOUR);
+    assert_eq!(
+        state(&stand)[0],
+        nothing("Rates of 27 Dec, fetched 27 Dec, 17:00")
+    );
+    stand.refresh(true);
+    let problems: Vec<_> = state(&stand)
+        .into_iter()
+        .map(|(_, problem)| problem)
+        .collect();
+    assert_eq!(
+        problems[0].as_deref(),
+        Some("Not updated. No route to host.")
+    );
+    assert_eq!(problems[1], None);
+    assert_eq!(
+        problems[3].as_deref(),
+        Some("It was asked too often. Not asked again before 17:20.")
+    );
+    let find = |code: &str| Currency::find(code).unwrap();
+    assert_eq!(
+        stand.rates.why_missing(find("KWD")),
+        "The rates could not be updated. No route to host."
+    );
+    stand.world.mend();
+    stand.clock.wait(HOUR);
+    stand.refresh(true);
+    let why = stand.rates.why_missing(find("QNT"));
+    assert_eq!(why, "None of the sources publishes it now");
+}
+
 #[test]
 fn offline_the_last_rates_are_used_with_their_age() {
     let stand = Stand::new();
@@ -328,7 +356,7 @@ fn a_clock_that_was_set_back_stops_nothing() {
     let stand = Stand::new();
     stand.world.fail(Source::CoinLore);
     stand.refresh(true);
-    stand.clock.0.fetch_sub(24 * 3600, Ordering::SeqCst);
+    stand.clock.set_back(24 * 3600);
     assert_eq!(stand.refresh(true), [Source::Frankfurter, Source::CoinLore]);
 }
 
