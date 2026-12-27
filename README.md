@@ -215,7 +215,8 @@ Arch does not start on Debian 13 or Ubuntu 24.04. The script says so, and instal
      extension "Window Calls" is installed. On KDE a borderless X11 window that can be resized counts as
      maximized and not as full screen: put such games on the list "Apps to leave alone".
 10. On Linux only KDE, because other desktops do not say when the screen is locked, or this was not confirmed yet.
-    There the shortcut fixes selected text. The limits are in
+    On Sway, i3, Hyprland and others the shortcut fixes selected text there. On GNOME with Wayland use the palette
+    [9]. The limits are in
     [Fixing what you just typed](#fixing-what-you-just-typed).
 
 The Windows code is written for Windows 10 2004 or later, the macOS code for macOS 14.2 or later.
@@ -301,7 +302,12 @@ managers, password prompts, games of Steam and virtual machines, and can take th
 - On Linux it needs the group `input`. **Every program that you run can then read your keyboard**, whether the
   option is on or not. If you switch it off, leave the group as well; see [Linux](#linux).
 - On GNOME, Sway, i3, Hyprland and other desktops than KDE nothing is read: there your unlock password would be
-  read, too, or nobody has checked yet that it is not. Selected text can be fixed there, with the limits above.
+  read, too, or nobody has checked yet that it is not. Selected text can be fixed there, except on GNOME with
+  Wayland: type or paste the text into "Fix Keyboard Layout of a Text…" in the palette.
+- With an input method, such as for Chinese or Japanese, the keys are not what ends up in the text, so nothing is
+  read. On Linux only Fcitx5 and IBus are asked whether one is active; others are not noticed.
+- While the palette or a radial menu opens or closes, a key or click may be for the app below. Which one is not
+  kept, but nothing is fixed then.
 - Autocorrect, completions that react to `.` or `;`, and editors that insert closing brackets change the text
   without a key. Then too much or too little is deleted. The way back is the undo of the app; a terminal has none.
 - The same goes for text that another program inserts, such as dictation or a password manager, and on Linux for a
@@ -312,7 +318,8 @@ managers, password prompts, games of Steam and virtual machines, and can take th
   way. Select the text.
 - In the normal mode of `vim`, Backspace and letters are commands.
 - What you type yourself while the text is replaced can end up in the middle of it. If another key is held, or
-  another window takes the keyboard, it stops. The next press in that window types only what is missing.
+  another window takes the keyboard, it stops, also when you click, switch the layout or press an editing shortcut.
+  The next press in that window types only what is missing.
 - On Windows, the keys of programs that run as administrator are not seen, and tools that press keys of their own,
   such as AutoHotkey or the remapping of PowerToys, make it forget what was typed.
 
