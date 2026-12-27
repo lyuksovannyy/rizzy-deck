@@ -87,6 +87,7 @@ menu bar, see that nothing opens it again, also after a restart, and that "Ask a
 | Recording | ffmpeg (`brew install ffmpeg`), Screen Recording | VideoToolbox encoders; cameras; separate files |
 | Playing recordings | ffmpeg | Pictures and sound together, also over Bluetooth; F fills the screen and Esc leaves it, also after the green button of the window; deleting a recording that is open |
 | Trimming recordings | ffmpeg | Dragging both ends, Cmd+S, Cmd+Shift+S with the folder dialog; saving in place while the recording is open; Cmd+Q with unsaved changes asks |
+| Texts on recordings | ffmpeg | T adds a text; dragging it, its corners and its bar on the timeline; Cmd+D copies it; a font of the Mac chosen in the list looks the same in the player and in the saved file |
 | Virtual camera | Our signed camera extension, or OBS Studio 30 with its camera allowed once | The picture in Zoom, FaceTime and a browser; the placeholder while nothing is sent; after an update with a new version, the extension is replaced and the camera comes back by itself |
 | Extensions | Nothing | `.tsx` extensions in a signed app, see above |
 | Launch at login, tray, notifications | The app bundle | The login item shows as Rizzy Deck |

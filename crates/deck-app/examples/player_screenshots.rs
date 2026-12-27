@@ -424,6 +424,8 @@ fn editor(shots: &mut Shots<'_>, own: &Path) -> Result<()> {
         shots.steps(name, size, 0, vec![Box::new(edit), Box::new(trim)])?;
     }
 
+    texts(shots, &edit)?;
+
     // Something that is written takes a while.
     shots.app.writer.take_time(Duration::from_secs(4));
     let save: Vec<Step> = vec![Box::new(edit), Box::new(trim), Box::new(keys(&["ctrl-s"]))];
@@ -494,6 +496,70 @@ fn editor(shots: &mut Shots<'_>, own: &Path) -> Result<()> {
         vec![Box::new(edit), Box::new(trim)],
     )?;
     shots.look(Theme::Dark, 1.0)
+}
+
+/// Texts on a video, being typed, chosen and pulled.
+fn texts(
+    shots: &mut Shots<'_>,
+    edit: &(impl Fn(&mut Window, &mut App, &Entity<RecordingPlayer>) + Copy + 'static),
+) -> Result<()> {
+    let add = |window: &mut Window, cx: &mut App, player: &Entity<RecordingPlayer>| {
+        presses(window, cx, player, &[Press::Skip(120), Press::AddText]);
+    };
+    let write = |words: &'static str| {
+        move |window: &mut Window, cx: &mut App, _: &Entity<RecordingPlayer>| {
+            window.input(words, cx);
+        }
+    };
+    let look = |window: &mut Window, cx: &mut App, _: &Entity<RecordingPlayer>| {
+        window.click("text-bold", cx);
+        window.press("escape", cx);
+    };
+    let begun = || -> Vec<Step> {
+        vec![
+            Box::new(*edit),
+            Box::new(add),
+            Box::new(write("The new menu opens at the pointer")),
+        ]
+    };
+    let two = || -> Vec<Step> {
+        let mut steps = begun();
+        steps.push(Box::new(look));
+        steps.push(Box::new(add));
+        steps.push(Box::new(write("Release 2.0")));
+        steps.push(Box::new(
+            |window: &mut Window, cx: &mut App, _: &Entity<RecordingPlayer>| {
+                window.press("escape", cx);
+                for _ in 0..30 {
+                    window.press("shift-up", cx);
+                }
+            },
+        ));
+        steps
+    };
+    shots.steps("player-text", WINDOW, 0, begun())?;
+    shots.steps("player-texts-large", LARGE, 0, two())?;
+
+    let mut menu = two();
+    menu.push(Box::new(
+        |window: &mut Window, cx: &mut App, _: &Entity<RecordingPlayer>| {
+            window.right_click(("text", 0_usize), cx);
+        },
+    ));
+    shots.steps("player-text-menu", WINDOW, 0, menu)?;
+    let mut held = two();
+    held.push(Box::new(
+        |window: &mut Window, cx: &mut App, _: &Entity<RecordingPlayer>| {
+            let at = window.find(("text-box", 1_usize)).bounds().center();
+            window.pointer_move(at, None, cx);
+            window.pointer_down(at, MouseButton::Left, cx);
+            window.render_frame(cx);
+            let to = at + point(px(3.0), px(20.0));
+            window.pointer_move(to, Some(MouseButton::Left), cx);
+        },
+    ));
+    shots.steps("player-text-held", WINDOW, 0, held)?;
+    shots.steps("player-text-smallest", SMALLEST, 0, begun())
 }
 
 fn presses(window: &mut Window, cx: &mut App, player: &Entity<RecordingPlayer>, presses: &[Press]) {
