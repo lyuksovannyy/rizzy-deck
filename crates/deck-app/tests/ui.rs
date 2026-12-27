@@ -190,6 +190,7 @@ impl PaletteModel for Numbers {
         Results {
             sections: vec![section("First", first), section("Second", second)],
             loading: query == "slow",
+            nothing: None,
         }
     }
 
@@ -389,6 +390,7 @@ impl PaletteModel for Fixed {
                 rows: vec![self.0.clone()],
             }],
             loading: false,
+            nothing: None,
         }
     }
 
@@ -417,6 +419,7 @@ fn late_results_replace_the_first_and_keep_the_chosen_row(cx: &mut TestAppContex
             rows: indices.iter().copied().map(row).collect(),
         }],
         loading: false,
+        nothing: None,
     };
     let first = log.borrow().updates.clone().unwrap();
     press(cx, window, &["down"]);

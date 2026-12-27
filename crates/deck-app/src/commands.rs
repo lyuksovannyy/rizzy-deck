@@ -36,6 +36,7 @@ struct OpenSettings {
 
 /// Registers the commands.
 pub fn register(services: &Services) {
+    (services.layouts).register(&services.commands, services.requests());
     let request = |command: Command, request: fn() -> Request| {
         let requests = services.requests();
         services.commands.register(

@@ -43,6 +43,7 @@
 //! | Simulated keys and mouse | [`Headless::typed`] |
 //! | The clipboard, for texts copied by [`Input::copy`](super::Input::copy) | [`Headless::copied`] |
 //! | The clipboard, for its history and for pasting | [`Headless::clipboard`] |
+//! | The keyboard layouts | [`Headless::layouts`], none until a test sets them up |
 //! | Opening addresses, files and programs, also from macros | [`Headless::opened`] |
 //! | The installed programs | None, or those of [`Headless::install_apps`] |
 //! | Screens, windows and cameras | [`FakeScreens`]: one of each, with a test pattern |
@@ -88,6 +89,7 @@ use deck_hotkeys::{
     HotkeyStatus, RawEvent,
 };
 use deck_input::Simulator;
+use deck_input::layouts::FakeLayouts;
 use deck_palette::apps::App;
 use deck_palette::cache::Catalog;
 use deck_palette::open::{CommandLine, OpenError, Opener};
@@ -134,6 +136,8 @@ pub struct Headless {
     pub copied: Copied,
     /// The clipboard.
     pub clipboard: FakeClipboard,
+    /// The keyboard layouts. None is set up until a test does it.
+    pub layouts: FakeLayouts,
     /// The screens, windows and cameras.
     pub screens: FakeScreens,
     /// The files of recordings, as the player reads them.
@@ -190,6 +194,7 @@ impl Headless {
             opened,
             copied: Copied::default(),
             clipboard: FakeClipboard::new(),
+            layouts: FakeLayouts::new(Vec::new()),
             screens,
             media: FakeMedia::default(),
             speaker: takes::fake::FakeSound::default(),
@@ -219,6 +224,7 @@ impl Headless {
         let paths = self.services.paths.clone();
         let settings = self.services.settings.clone();
         let clipboard = self.clipboard.clone();
+        let layouts = self.layouts.clone();
         let (copied, screens) = (self.copied.clone(), self.screens.clone());
         let media = self.media.clone();
         Backends {
@@ -244,6 +250,7 @@ impl Headless {
                 Ok(())
             })),
             clipboard_history: Some(Arc::new(move || Ok(Arc::new(clipboard.clone())))),
+            layouts: Some(Arc::new(move || Ok(Arc::new(layouts.clone())))),
             macros: Some(Arc::new(fakes::FakeComputer(self.opened.clone()))),
             radial: Some(self.radial.system()),
             ai: Some(Arc::new(move || {

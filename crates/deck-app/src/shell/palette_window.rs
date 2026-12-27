@@ -11,7 +11,7 @@
 //! remembered for that.
 
 use super::{APP_ID, Shell, Slot, clipboard_window, emoji_window};
-use crate::palette::{After, PaletteEvent, PaletteView, SubView};
+use crate::palette::{self, After, PaletteEvent, PaletteView, SubView};
 use crate::services::Services;
 use crate::services::input::{HAND_OVER, LOOK, LOOKS};
 use crate::system::{foreground, native_window};
@@ -159,15 +159,34 @@ fn bring_to_front(popup: Popup, window: WindowHandle<Root>, cx: &mut App) {
 /// Shows a panel of an extension in the palette, which opens if it has to.
 pub(super) fn show_panel(target: Target, cx: &mut App) {
     cx.global_mut::<Shell>().panel = Some(target);
+    show_with(push_panel, cx);
+}
+
+/// Shows the view that fixes the keyboard layout of this text in the palette, which opens if it has
+/// to.
+pub(super) fn fix_text(text: String, cx: &mut App) {
+    cx.global_mut::<Shell>().fix = Some(text);
+    show_with(open_fix, cx);
+}
+
+/// Opens the palette, or does this in the one that is open.
+fn show_with(act: fn(&mut PaletteView, &mut Window, &mut Context<PaletteView>), cx: &mut App) {
     if let Slot::Open(window) = &cx.global::<Shell>().palette {
         // Fails when the window is closing already.
         let _ = window.clone().update(cx, |root, window, cx| {
             if let Ok(view) = root.view().clone().downcast::<PaletteView>() {
-                view.update(cx, |view, cx| push_panel(view, window, cx));
+                view.update(cx, |view, cx| act(view, window, cx));
             }
         });
     }
     show(cx);
+}
+
+/// Shows the view for the text that waits, if any.
+fn open_fix(view: &mut PaletteView, window: &mut Window, cx: &mut Context<PaletteView>) {
+    if let Some(text) = cx.global_mut::<Shell>().fix.take() {
+        view.open_search(palette::fix_layout(&text), window, cx);
+    }
 }
 
 /// Shows the panel that waits, if any.
@@ -193,6 +212,8 @@ fn push_panel(view: &mut PaletteView, window: &mut Window, cx: &mut Context<Pale
 
 /// Closes the palette if it is open.
 pub(super) fn hide(cx: &mut App) {
+    // Not for the next time.
+    cx.global_mut::<Shell>().fix = None;
     hide_popup(PALETTE, cx);
 }
 
@@ -316,6 +337,7 @@ fn build(window: &mut Window, cx: &mut App) -> Entity<Root> {
     view.update(cx, |view, cx| {
         view.focus(window, cx);
         push_panel(view, window, cx);
+        open_fix(view, window, cx);
     });
     cx.new(|cx| Root::new(view, window, cx))
 }

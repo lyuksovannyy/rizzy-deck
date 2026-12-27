@@ -11,15 +11,16 @@ use deck_core::flume;
 use gpui_kit::base::{
     ElementExt as _, TestSupportExt as _, VirtualListScrollHandle, v_virtual_list,
 };
-use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::menu::ShowContextMenu;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::spinner::Spinner;
+use gpui_kit::component::{Sizable as _, window_paddings};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::any::TypeId;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -87,6 +88,14 @@ pub(super) fn bind_keys(cx: &mut App) {
     cx.bind_keys(bindings);
 }
 
+/// What stands in the field of the usual search.
+const USUAL: &str = "Search, calculate or run a command\u{2026}";
+
+/// Tells a model that nobody waits for it any more. The palette may go while it works.
+fn close(model: SharedModel, cx: &mut App) {
+    cx.defer(move |cx| model.borrow_mut().closed(cx));
+}
+
 /// What the window around the palette needs to know.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PaletteEvent {
@@ -107,6 +116,8 @@ enum Line {
 pub struct PaletteView {
     model: SharedModel,
     input: Entity<InputState>,
+    /// The usual search, while there is [another one](Search) in its place.
+    usual: Option<(SharedModel, Entity<InputState>)>,
     /// The number of the search shown, so that late answers to an older one are dropped.
     search: Arc<AtomicU64>,
     updates: flume::Sender<(u64, Results)>,
@@ -124,6 +135,8 @@ pub struct PaletteView {
     scroll: VirtualListScrollHandle,
     /// The selected action while the actions panel is open.
     actions: Option<usize>,
+    /// Where they were opened with the pointer, if they were.
+    actions_at: Option<Point<Pixels>>,
     actions_focus: FocusHandle,
     actions_scroll: ScrollHandle,
     pushed: Vec<SubView>,
@@ -162,18 +175,7 @@ impl EventEmitter<PaletteEvent> for PaletteView {}
 impl PaletteView {
     /// A palette over the application's model, with the results for no query.
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("Search, calculate or run a command\u{2026}")
-        });
-        cx.subscribe_in(&input, window, |this, _, event, _, cx| {
-            if matches!(event, InputEvent::Change) {
-                this.chosen = false;
-                this.notice = None;
-                this.actions = None;
-                this.refresh(cx);
-            }
-        })
-        .detach();
+        let input = Self::field(USUAL.into(), window, cx);
 
         let (updates, receiver) = flume::unbounded();
         let delivery = bridge::deliver(receiver, cx, |this: &mut Self, answers, cx| {
@@ -186,9 +188,10 @@ impl PaletteView {
         });
         cx.on_release(|this, cx| {
             this.search.fetch_add(1, Ordering::Relaxed);
-            let model = this.model.clone();
-            // The palette may go while the model works.
-            cx.defer(move |cx| model.borrow_mut().closed(cx));
+            let usual = this.usual.take().map(|(model, _)| model);
+            for model in std::iter::once(this.model.clone()).chain(usual) {
+                close(model, cx);
+            }
         })
         .detach();
 
@@ -209,6 +212,7 @@ impl PaletteView {
             actions_button: Rc::default(),
             model: model(cx),
             input,
+            usual: None,
             search: Arc::default(),
             updates,
             results: Results::default(),
@@ -220,6 +224,7 @@ impl PaletteView {
             chosen: false,
             scroll: VirtualListScrollHandle::new(),
             actions: None,
+            actions_at: None,
             actions_focus: cx.focus_handle(),
             actions_scroll: ScrollHandle::new(),
             pushed: Vec::new(),
@@ -228,6 +233,61 @@ impl PaletteView {
         };
         this.refresh(cx);
         this
+    }
+
+    /// A search field.
+    fn field(
+        placeholder: SharedString,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<InputState> {
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
+        cx.subscribe_in(&input, window, |this, _, event, _, cx| {
+            if matches!(event, InputEvent::Change) {
+                this.chosen = false;
+                this.notice = None;
+                this.actions = None;
+                this.refresh(cx);
+            }
+        })
+        .detach();
+        input
+    }
+
+    /// Puts another search in the place of the usual one, or of the last such search.
+    pub fn open_search(&mut self, search: Search, window: &mut Window, cx: &mut Context<Self>) {
+        let input = Self::field(search.placeholder, window, cx);
+        let model = Rc::new(RefCell::new(search.model));
+        let last = (
+            std::mem::replace(&mut self.model, model),
+            std::mem::replace(&mut self.input, input),
+        );
+        match self.usual {
+            Some(_) => close(last.0, cx),
+            None => self.usual = Some(last),
+        }
+        self.pushed.clear();
+        self.start_over(window, cx);
+        self.set_query(&search.query, window, cx);
+    }
+
+    /// Goes back to the usual search, with what was typed there. False if it is the one that is shown.
+    fn close_search(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some((model, input)) = self.usual.take() else {
+            return false;
+        };
+        close(std::mem::replace(&mut self.model, model), cx);
+        self.input = input;
+        self.start_over(window, cx);
+        self.refresh(cx);
+        true
+    }
+
+    fn start_over(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.actions = None;
+        self.notice = None;
+        self.chosen = false;
+        self.focus(window, cx);
     }
 
     /// What to do once the palette is gone, for whoever closes it.
@@ -374,6 +434,7 @@ impl PaletteView {
             Outcome::Done(text) => self.notice = Some(Notice::Done(text)),
             Outcome::Failed(text) => self.notice = Some(Notice::Failed(text)),
             Outcome::Push(view) => self.push(view, window, cx),
+            Outcome::Search(search) => self.open_search(search, window, cx),
             Outcome::SetQuery(query) => {
                 self.chosen = false;
                 self.set_query(&query, window, cx);
@@ -411,8 +472,22 @@ impl PaletteView {
     fn toggle_actions(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.actions.is_some() {
             self.close_actions(window, cx);
-        } else if self.selected_row().is_some() {
+        } else {
+            self.open_actions(None, window, cx);
+        }
+        cx.notify();
+    }
+
+    /// Opens the actions of the selected row, at the pointer if that is where they were asked for.
+    fn open_actions(
+        &mut self,
+        at: Option<Point<Pixels>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.selected_row().is_some() {
             self.actions = Some(0);
+            self.actions_at = at;
             self.actions_scroll.scroll_to_item(0);
             self.actions_focus.focus(window, cx);
         }
@@ -425,7 +500,7 @@ impl PaletteView {
         cx.notify();
     }
 
-    /// Closes the innermost thing: the actions, a sub-view, then the palette itself.
+    /// Closes the innermost thing: the actions, a sub-view, another search, then the palette itself.
     fn back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.actions.is_some() {
             self.close_actions(window, cx);
@@ -435,7 +510,7 @@ impl PaletteView {
                 None => self.focus(window, cx),
             }
             cx.notify();
-        } else {
+        } else if !self.close_search(window, cx) {
             cx.emit(PaletteEvent::Dismiss);
         }
     }
@@ -627,10 +702,22 @@ impl PaletteView {
             .w_full()
             .px(u(LIST_PADDING))
             .child(element)
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                    // The list around it would take the keyboard from the actions.
+                    window.prevent_default();
+                    this.chosen = true;
+                    this.notice = None;
+                    this.select(place);
+                    this.open_actions(Some(event.position), window, cx);
+                }),
+            )
             .into_any_element()
     }
 
     fn render_search(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let back = self.usual.is_some().then(|| self.render_back(cx));
         let tokens = cx.tokens();
         div()
             .h(u(SEARCH_HEIGHT))
@@ -638,13 +725,23 @@ impl PaletteView {
             .flex()
             .items_center()
             .gap(u(ICON_GAP))
-            .px(u(LIST_PADDING + ROW_INSET))
-            .child(icon("search", 16.0, tokens.text_tertiary))
+            .map(|this| match back {
+                None => this.px(u(LIST_PADDING + ROW_INSET)).child(icon(
+                    "search",
+                    16.0,
+                    tokens.text_tertiary,
+                )),
+                // Where the way back from a sub-view is.
+                Some(back) => this.pl(u(12.0)).pr(u(LIST_PADDING + ROW_INSET)).child(back),
+            })
             .child(
                 div().flex_1().min_w_0().child(
                     Input::new(&self.input)
                         .id("palette-search")
-                        .aria_label("Search")
+                        .aria_label(match self.usual {
+                            None => "Search".into(),
+                            Some(_) => self.input.read(cx).presentation().placeholder().clone(),
+                        })
                         .appearance(false)
                         .px_0()
                         .text_size(u(text::TITLE)),
@@ -657,24 +754,32 @@ impl PaletteView {
 
     fn render_results(&mut self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         if self.rows.is_empty() {
+            if self.results.loading {
+                return div().size_full().into_any_element();
+            }
             let query = self.input.read(cx).value();
-            return if self.results.loading {
-                div().size_full().into_any_element()
-            } else if query.trim().is_empty() {
-                EmptyState::new(
-                    "search",
-                    "Nothing to show yet",
-                    "Type to search, or press Escape to close.",
-                )
-                .into_any_element()
-            } else {
-                EmptyState::new(
-                    "search-x",
-                    "No results",
-                    format!("Nothing matches \u{201c}{}\u{201d}.", query.trim()),
-                )
-                .into_any_element()
+            let nothing = match &self.results.nothing {
+                Some(nothing) => nothing.clone(),
+                None if query.trim().is_empty() => Nothing {
+                    icon: "search".into(),
+                    title: "Nothing to show yet".into(),
+                    text: "Type to search, or press Escape to close.".into(),
+                },
+                None => Nothing {
+                    icon: "search-x".into(),
+                    title: "No results".into(),
+                    text: format!("Nothing matches \u{201c}{}\u{201d}.", query.trim()).into(),
+                },
             };
+            let Nothing { icon, title, text } = nothing;
+            return div()
+                .id("palette-nothing")
+                .role(Role::Status)
+                .aria_label(format!("{title}. {text}"))
+                .test_support()
+                .size_full()
+                .child(EmptyState::new(icon, title, text))
+                .into_any_element();
         }
         self.measure_lines(window);
         div()
@@ -793,75 +898,98 @@ impl PaletteView {
             })
     }
 
-    fn render_actions(&self, selected: usize, cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn render_actions(
+        &self,
+        selected: usize,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
         let row = self.selected_row()?;
         let tokens = cx.tokens();
         let count = row.actions.len();
-        Some(
-            div()
-                .id("palette-actions-panel")
-                .role(Role::ListBox)
-                .aria_label("Actions")
-                .key_context(ACTIONS_CONTEXT)
-                .test_support()
-                .track_focus(&self.actions_focus)
-                .occlude()
-                .absolute()
-                .right(u(8.0))
-                .bottom(u(FOOTER_HEIGHT + 8.0))
-                .w(u(ACTIONS_WIDTH))
-                .flex()
-                .flex_col()
-                .rounded(px(radius::PANEL))
-                .border_1()
-                .border_color(tokens.outline)
-                .bg(tokens.panel)
-                .shadow_lg()
-                .overflow_hidden()
-                .on_mouse_down_out(cx.listener(|this, event: &MouseDownEvent, window, cx| {
-                    // The click on the button closes the actions; closing them now would make it
-                    // open them again.
-                    if !this.actions_button.get().contains(&event.position) {
-                        this.close_actions(window, cx);
-                    }
-                }))
-                .child(
-                    div()
-                        .px(u(LIST_PADDING))
-                        .child(SectionHeader::new(row.title.clone())),
-                )
-                .child(
-                    div()
-                        .id("palette-actions-list")
-                        .track_scroll(&self.actions_scroll)
-                        .overflow_y_scroll()
-                        .max_h(u(ACTION_HEIGHT * 8.5))
-                        .px(u(LIST_PADDING))
-                        .pt(u(4.0))
-                        .pb(u(LIST_PADDING))
-                        .children(row.actions.iter().enumerate().map(|(index, action)| {
-                            let mut element =
-                                ListRow::new(("palette-action", index), action.title.clone())
-                                    .height(ACTION_HEIGHT)
-                                    .selected(index == selected)
-                                    .destructive(action.destructive)
-                                    .position(index, count)
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.perform(index, window, cx);
-                                    }));
-                            if index == 0 {
-                                element = element.trailing(Keycaps::parse("Enter"));
-                            } else if let Some(shortcut) = action.shortcut {
-                                element = element.trailing(Keycaps::builtin(shortcut));
-                            }
-                            element
-                        })),
-                )
-                .into_any_element(),
-        )
+        let panel = div()
+            .id("palette-actions-panel")
+            .role(Role::ListBox)
+            .aria_label("Actions")
+            .key_context(ACTIONS_CONTEXT)
+            .test_support()
+            .track_focus(&self.actions_focus)
+            .occlude()
+            .when(self.actions_at.is_none(), |this| {
+                this.absolute().right(u(8.0)).bottom(u(FOOTER_HEIGHT + 8.0))
+            })
+            .w(u(ACTIONS_WIDTH))
+            .flex()
+            .flex_col()
+            .rounded(px(radius::PANEL))
+            .border_1()
+            .border_color(tokens.outline)
+            .bg(tokens.panel)
+            .shadow_lg()
+            .overflow_hidden()
+            .on_mouse_down_out(cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                // The click on the button closes the actions; closing them now would make it
+                // open them again.
+                if !this.actions_button.get().contains(&event.position) {
+                    this.close_actions(window, cx);
+                }
+            }))
+            .child(
+                div()
+                    .px(u(LIST_PADDING))
+                    .child(SectionHeader::new(row.title.clone())),
+            )
+            .child(
+                div()
+                    .id("palette-actions-list")
+                    .track_scroll(&self.actions_scroll)
+                    .overflow_y_scroll()
+                    .max_h(u(ACTION_HEIGHT * 8.5))
+                    .px(u(LIST_PADDING))
+                    .pt(u(4.0))
+                    .pb(u(LIST_PADDING))
+                    .children(row.actions.iter().enumerate().map(|(index, action)| {
+                        let mut element =
+                            ListRow::new(("palette-action", index), action.title.clone())
+                                .height(ACTION_HEIGHT)
+                                .selected(index == selected)
+                                .destructive(action.destructive)
+                                .position(index, count)
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.perform(index, window, cx);
+                                }));
+                        if index == 0 {
+                            element = element.trailing(Keycaps::parse("Enter"));
+                        } else if let Some(shortcut) = action.shortcut {
+                            element = element.trailing(Keycaps::builtin(shortcut));
+                        }
+                        element
+                    })),
+            );
+        let Some(at) = self.actions_at else {
+            return Some(panel.into_any_element());
+        };
+        // Moved as far as it takes to be whole. The shadow around the window is a part of it.
+        let margins = window_paddings(window).map(|side| *side + px(8.0));
+        let panel = anchored()
+            .position(at)
+            .snap_to_window_with_margin(margins)
+            .child(panel);
+        Some(deferred(panel).into_any_element())
+    }
+
+    /// The button in front of the header.
+    fn render_back(&self, cx: &mut Context<Self>) -> Button {
+        Button::new("palette-back-icon")
+            .ghost()
+            .small()
+            .icon(icon("arrow-left", 16.0, cx.tokens().text_secondary))
+            .accessibility_label("Back")
+            .on_click(cx.listener(|this, _, window, cx| this.back(window, cx)))
     }
 
     fn render_pushed(&self, view: &SubView, cx: &mut Context<Self>) -> impl IntoElement {
+        let back = self.render_back(cx);
         let tokens = cx.tokens();
         div()
             .size_full()
@@ -875,14 +1003,7 @@ impl PaletteView {
                     .items_center()
                     .gap(u(8.0))
                     .px(u(12.0))
-                    .child(
-                        Button::new("palette-back-icon")
-                            .ghost()
-                            .small()
-                            .icon(icon("arrow-left", 16.0, tokens.text_secondary))
-                            .accessibility_label("Back")
-                            .on_click(cx.listener(|this, _, window, cx| this.back(window, cx))),
-                    )
+                    .child(back)
                     .child(
                         div()
                             .flex_1()
@@ -928,7 +1049,7 @@ impl Render for PaletteView {
         });
         let actions = self
             .actions
-            .and_then(|selected| self.render_actions(selected, cx));
+            .and_then(|selected| self.render_actions(selected, window, cx));
 
         div()
             .id("palette")
@@ -942,6 +1063,11 @@ impl Render for PaletteView {
                 this.toggle_actions(window, cx);
             }))
             .on_action(cx.listener(|this, _: &Back, window, cx| this.back(window, cx)))
+            .on_action(cx.listener(|this, _: &ShowContextMenu, window, cx| {
+                if this.pushed.is_empty() {
+                    this.open_actions(None, window, cx);
+                }
+            }))
             .relative()
             .size_full()
             .flex()

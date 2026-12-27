@@ -60,6 +60,8 @@ struct Shell {
     start: Option<EmojiStart>,
     /// A panel of an extension for the palette that is opening.
     panel: Option<deck_ext::Target>,
+    /// A text whose keyboard layout the palette that is opening is to fix.
+    fix: Option<String>,
     /// Where the main window was.
     bounds: Option<WindowBounds>,
     tray: Option<Tray>,
@@ -84,6 +86,7 @@ pub fn install(requests: Receiver<Request>, cx: &mut App) {
         greeted: false,
         start: None,
         panel: None,
+        fix: None,
         bounds: None,
         tray: None,
     });
@@ -154,6 +157,7 @@ fn handle(request: Request, cx: &mut App) {
             _ if start != EmojiStart::default() => emoji_window::show(start, cx),
             _ => emoji_window::hide(cx),
         },
+        Request::FixText(text) => palette_window::fix_text(text, cx),
         Request::ShowWindow => main_window::show(cx),
         Request::HideAll => {
             palette_window::hide(cx);

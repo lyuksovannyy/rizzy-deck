@@ -15,6 +15,7 @@ use deck_clipboard::backend::Backend as ClipboardBackend;
 use deck_core::paths::HOME_ENV;
 use deck_ext::BuiltIn;
 use deck_hotkeys::{BackendKind, DesktopEntry, HotkeyConfig, HotkeyManager};
+use deck_input::layouts::LayoutBackend;
 use deck_input::{InputSimulator, SimulatorOptions, TextOptions, WindowWatcher};
 use deck_recorder::{Ffmpeg, RecorderError, RecorderSettings};
 use deck_routing::{RouterOptions, RoutingBackend};
@@ -56,6 +57,8 @@ pub struct Backends {
     pub clipboard: Option<Copier>,
     /// The clipboard, for its history.
     pub clipboard_history: Option<Factory<Arc<dyn ClipboardBackend>>>,
+    /// The keyboard layouts of the system.
+    pub layouts: Option<Factory<Arc<dyn LayoutBackend>>>,
     /// The macro engine, and what it needs besides simulated keys.
     pub macros: Option<Arc<dyn MacroSystem>>,
     /// Radial menus, and what takes the mouse for them.
@@ -86,6 +89,7 @@ impl Backends {
             windows: None,
             clipboard: None,
             clipboard_history: None,
+            layouts: None,
             macros: None,
             radial: None,
             ai: None,
@@ -164,6 +168,10 @@ impl Backends {
                 backend
                     .map(Arc::from)
                     .map_err(|error| clipboard_error(&error))
+            })),
+            layouts: Some(Arc::new(|| {
+                let backend = deck_input::layouts::open();
+                (backend.map(Arc::from)).map_err(|error| input_error(ServiceId::Input, &error))
             })),
             macros: Some(Arc::new(ThisComputer)),
             radial: Some(RadialSystem::system()),

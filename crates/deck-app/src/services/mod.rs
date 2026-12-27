@@ -34,6 +34,7 @@ mod finder;
 pub mod headless;
 pub(crate) mod input;
 mod keybindings;
+mod layouts;
 mod lifecycle;
 mod macros;
 mod media;
@@ -66,6 +67,7 @@ pub use clipboard::{
     PAUSES, deliver_entries, deliver_place, describe_pause, history_shortcut,
 };
 pub(crate) use deck_core::text::sentence;
+pub(crate) use deliver::deliver_fixed;
 pub use deliver::{Delivery, deliver};
 pub use diagnostics::{Diagnostic, Diagnostics, Severity};
 pub use discord_channels::DiscordChannels;
@@ -76,6 +78,7 @@ pub(crate) use extensions::{Chosen, ROW_PREFIX};
 pub use finder::{Calculator, CalculatorSettings, Finder};
 pub use input::{Copier, Input, InputServiceError, InputSettings};
 pub use keybindings::{Binding, Bindings, Keybindings};
+pub use layouts::{FIX_TEXT, Layouts, LayoutsError, NotSwitched};
 pub use lifecycle::Stopped;
 pub(crate) use lifecycle::{Lifecycle, STOP_LIMIT};
 pub use macros::{MacroServiceError, MacroSystem, Macros, Trial, raw_input};
@@ -141,6 +144,8 @@ pub enum Request {
     PasteEntry(usize),
     /// Open the emoji picker, or close it if it is open and nothing special was asked for.
     ToggleEmoji(EmojiStart),
+    /// Open the palette with the view that fixes the keyboard layout of a text, and this text in it.
+    FixText(String),
     /// Open the main window or bring it to the front.
     ShowWindow,
     /// Close every window and keep running.
@@ -202,6 +207,8 @@ pub struct Services {
     pub input: Input,
     /// The clipboard history.
     pub clipboard: Clipboard,
+    /// The keyboard layouts.
+    pub layouts: Layouts,
     /// Macros.
     pub macros: Macros,
     /// Radial menus.
@@ -296,6 +303,7 @@ impl Services {
                 &own_input,
             ),
             clipboard: Clipboard::new(&settings, &diagnostics, &states),
+            layouts: Layouts::default(),
             macros: Macros::new(&diagnostics, &states),
             radial: Radial::new(&settings, &diagnostics, requests.clone(), &states),
             emoji: Emoji::new(&settings, &diagnostics, &states),
@@ -394,6 +402,7 @@ impl Services {
             windows,
             clipboard,
             clipboard_history,
+            layouts,
             macros,
             radial,
             ai,
@@ -407,6 +416,10 @@ impl Services {
         );
         if let Some(copier) = clipboard {
             self.input.set_copier(copier);
+        }
+        // Opened with the first use.
+        if let Some(open) = layouts {
+            self.layouts.set(open);
         }
         // Their devices are those of the mixer.
         let carrier = audio.clone();

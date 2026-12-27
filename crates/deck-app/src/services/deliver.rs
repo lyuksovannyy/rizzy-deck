@@ -17,7 +17,10 @@
 
 use super::input::{Focus, HAND_OVER, LOOK, LOOKS};
 use super::state::lock;
-use super::{Clipboard, Input, InputServiceError, Level, Notice, Notifier, Services, Shortcuts};
+use super::{
+    Clipboard, Input, InputServiceError, Layouts, Level, Notice, Notifier, Services, Shortcuts,
+    sentence,
+};
 use deck_clipboard::backend::Backend;
 use deck_clipboard::content::Content;
 use deck_core::flume::{self, Sender};
@@ -26,7 +29,8 @@ use deck_core::platform::Platform;
 use deck_core::settings::SettingKind;
 use deck_core::shortcut::Shortcut;
 use deck_input::FocusedWindow;
-use gpui_kit::{App, ClipboardEntry, ClipboardItem, Global};
+use deck_layout::LayoutId;
+use gpui_kit::{App, ClipboardEntry, ClipboardItem, Global, Task};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
@@ -93,10 +97,12 @@ impl Delivery {
 }
 
 /// Something to deliver: what makes it, on the thread that delivers, and how.
-type Parcel = (
-    Box<dyn FnOnce() -> Result<Content, String> + Send>,
-    Delivery,
-);
+struct Parcel {
+    make: Box<dyn FnOnce() -> Result<Content, String> + Send>,
+    delivery: Delivery,
+    /// The keyboard layout to switch to once it is delivered.
+    layout: Option<LayoutId>,
+}
 
 /// The way to the thread that delivers. There is one, because a delivery that starts before the last
 /// one has brought the old content back would take that one's content for the old one.
@@ -116,9 +122,14 @@ impl Post {
         std::thread::Builder::new()
             .name("deliver".to_owned())
             .spawn(move || {
-                for (make, delivery) in waiting {
-                    match make() {
-                        Ok(content) => carrier.deliver(&content, delivery),
+                for parcel in waiting {
+                    match (parcel.make)() {
+                        Ok(content) => {
+                            let is_delivered = carrier.deliver(&content, parcel.delivery);
+                            if let Some(layout) = parcel.layout.filter(|_| is_delivered) {
+                                carrier.switch_to(&layout);
+                            }
+                        }
                         Err(error) => carrier.notify.error("Nothing was copied", error),
                     }
                 }
@@ -126,8 +137,8 @@ impl Post {
         Ok(Self { parcels, courier })
     }
 
-    fn send(&self, make: impl FnOnce() -> Result<Content, String> + Send + 'static, how: Delivery) {
-        if self.parcels.send((Box::new(make), how)).is_err() {
+    fn send(&self, parcel: Parcel) {
+        if self.parcels.send(parcel).is_err() {
             log::error!("the thread that delivers is gone");
         }
     }
@@ -151,17 +162,43 @@ pub fn deliver(content: impl Into<Content>, delivery: Delivery, cx: &mut App) {
     deliver_made(move || Ok(content), delivery, cx);
 }
 
+/// [`deliver`] for a text whose keyboard layout was fixed. Then it switches to this layout, while the
+/// application that got the text has the keyboard: some desktops have a layout for each window.
+pub(crate) fn deliver_fixed(
+    text: String,
+    layout: Option<LayoutId>,
+    delivery: Delivery,
+    cx: &mut App,
+) {
+    let parcel = Parcel {
+        make: Box::new(move || Ok(Content::text(text))),
+        delivery,
+        layout,
+    };
+    send(parcel, cx);
+}
+
 /// [`deliver`] for content that takes a while to make, such as reading it from the disk.
 pub(super) fn deliver_made(
     make: impl FnOnce() -> Result<Content, String> + Send + 'static,
     delivery: Delivery,
     cx: &mut App,
 ) {
+    let parcel = Parcel {
+        make: Box::new(make),
+        delivery,
+        layout: None,
+    };
+    send(parcel, cx);
+}
+
+fn send(parcel: Parcel, cx: &mut App) {
     if !cx.has_global::<Post>() {
         let services = Services::global(cx);
         let courier = Courier {
             input: services.input.clone(),
             clipboard: services.clipboard.clone(),
+            layouts: services.layouts.clone(),
             shortcuts: services.shortcuts.clone(),
             notify: services.notify.clone(),
             told: Mutex::default(),
@@ -173,21 +210,40 @@ pub(super) fn deliver_made(
     }
     let post = cx.global::<Post>();
     if post.courier.clipboard.backend().is_ok() {
-        return post.send(make, delivery);
+        return post.send(parcel);
     }
     // Rare, and it has to be done before the window is gone.
     let courier = post.courier.clone();
+    let Parcel {
+        make,
+        delivery,
+        layout,
+    } = parcel;
     match make() {
         Ok(content) => match content.plain_text() {
-            Some(text) => with_toolkit(text, delivery, courier, cx),
+            Some(text) => {
+                let delivered = with_toolkit(text, delivery, courier.clone(), cx);
+                let Some(layout) = layout else {
+                    return delivered.detach();
+                };
+                cx.spawn(async move |cx| {
+                    delivered.await;
+                    // Nobody says when it was read.
+                    cx.background_executor().timer(READ).await;
+                    let switch = async move { courier.switch_to(&layout) };
+                    cx.background_executor().spawn(switch).await;
+                })
+                .detach();
+            }
             None => courier.notify.error("Nothing was copied", ONLY_TEXT),
         },
         Err(error) => courier.notify.error("Nothing was copied", error),
     }
 }
 
-/// Delivers a text where only the focused window may use the clipboard.
-fn with_toolkit(text: String, delivery: Delivery, courier: Arc<Courier>, cx: &mut App) {
+/// Delivers a text where only the focused window may use the clipboard. The task goes on until the old
+/// content is back.
+fn with_toolkit(text: String, delivery: Delivery, courier: Arc<Courier>, cx: &mut App) -> Task<()> {
     let pastes = delivery != Delivery::Copy;
     let cannot = courier.input.status().err().filter(|_| pastes);
     let restores = delivery == Delivery::Paste && cannot.is_none();
@@ -199,10 +255,11 @@ fn with_toolkit(text: String, delivery: Delivery, courier: Arc<Courier>, cx: &mu
     });
     cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
     if let Some(error) = cannot {
-        return courier.tell_copied(&error.to_string());
+        courier.tell_copied(&error.to_string());
+        return Task::ready(());
     }
     if !pastes {
-        return;
+        return Task::ready(());
     }
     if old == Some(Old::Lost) {
         courier.tell_lost(match is_wayland {
@@ -240,7 +297,6 @@ fn with_toolkit(text: String, delivery: Delivery, courier: Arc<Courier>, cx: &mu
             });
         }
     })
-    .detach();
 }
 
 /// What the toolkit found on the clipboard before a paste.
@@ -273,6 +329,7 @@ const LOST: &str = "The clipboard was not brought back";
 struct Courier {
     input: Input,
     clipboard: Clipboard,
+    layouts: Layouts,
     shortcuts: Shortcuts,
     notify: Notifier,
     /// What the user was told about how it goes here, by the title. Once in a run is enough.
@@ -280,7 +337,8 @@ struct Courier {
 }
 
 impl Courier {
-    fn deliver(&self, content: &Content, delivery: Delivery) {
+    /// Whether the content is where it was wanted, or at least on the clipboard.
+    fn deliver(&self, content: &Content, delivery: Delivery) -> bool {
         let result = match delivery {
             Delivery::Copy => self.copy(content),
             Delivery::Paste | Delivery::CopyAndPaste => match self.can_paste() {
@@ -288,9 +346,29 @@ impl Courier {
                 Err(why) => self.copy_instead(content, &why),
             },
         };
-        if let Err(error) = result {
-            self.notify.error("Nothing was copied", error);
+        result
+            .map_err(|error| self.notify.error("Nothing was copied", error))
+            .is_ok()
+    }
+
+    /// Switches the keyboard layout of the window that a text was for. The user is told if that fails:
+    /// what they type next would come out wrong again.
+    fn switch_to(&self, layout: &LayoutId) {
+        if !self.wait_for_focus() {
+            log::debug!("the layout is switched although no other window has the keyboard");
         }
+        let Err(failed) = self.layouts.switch_to(layout) else {
+            return;
+        };
+        let title = match failed.active {
+            Some(active) => {
+                format!("The text is fixed, but the keyboard layout is still {active}")
+            }
+            None => "The text is fixed, but the keyboard layout was not switched".to_owned(),
+        };
+        let body = sentence(&failed.error.to_string());
+        let notice = Notice::new(Level::Warning, title, body);
+        self.notify.show(notice.with_tag("keyboard-layout"));
     }
 
     fn copy(&self, content: &Content) -> Result<(), String> {
@@ -314,7 +392,7 @@ impl Courier {
         let body = format!(
             "It is on the clipboard: press {} where you want it. {}",
             paste_keys(false),
-            super::sentence(why)
+            sentence(why)
         );
         self.tell_once(COPIED, Notice::new(Level::Warning, COPIED, body));
     }
@@ -495,9 +573,18 @@ mod tests {
         Courier {
             input: app.services.input.clone(),
             clipboard: app.services.clipboard.clone(),
+            layouts: app.services.layouts.clone(),
             shortcuts: app.services.shortcuts.clone(),
             notify: app.services.notify.clone(),
             told: Mutex::default(),
+        }
+    }
+
+    fn parcel(text: &'static str, layout: Option<LayoutId>) -> Parcel {
+        Parcel {
+            make: Box::new(move || Ok(Content::text(text))),
+            delivery: Delivery::Paste,
+            layout,
         }
     }
 
@@ -648,10 +735,10 @@ mod tests {
             }
             pasted
         });
-        post.send(|| Ok(Content::text("one")), Delivery::Paste);
+        post.send(parcel("one", None));
         std::thread::sleep(Duration::from_millis(150));
-        post.send(|| Ok(Content::text("two")), Delivery::Paste);
-        post.send(|| Ok(Content::text("three")), Delivery::Paste);
+        post.send(parcel("two", None));
+        post.send(parcel("three", None));
         assert_eq!(application.join().unwrap(), ["one", "two", "three"]);
         let until = Instant::now() + Duration::from_secs(10);
         while app.clipboard.puts().len() < 6 {
@@ -679,6 +766,55 @@ mod tests {
         app.clipboard.hold_back(&["STRING"]);
         courier(&app).deliver(&Content::text("new"), Delivery::Paste);
         assert_eq!(app.clipboard.paste(), Content::text("old"));
+    }
+
+    #[test]
+    fn the_layout_is_switched_when_the_text_was_read_and_the_clipboard_is_back() {
+        use deck_layout::testing::{ru, us};
+        let (_folder, app) = start();
+        app.layouts.set_up(vec![us(), ru()]);
+        app.clipboard.copy(Content::text("mine"));
+        let post = Post::open(courier(&app)).unwrap();
+        let (typed, clipboard) = (app.typed.clone(), app.clipboard.clone());
+        let layouts = app.layouts.clone();
+        let application = std::thread::spawn(move || {
+            let until = Instant::now() + Duration::from_secs(10);
+            while typed.events().is_empty() && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            std::thread::sleep(Duration::from_millis(100));
+            (layouts.switches(), clipboard.paste())
+        });
+        post.send(parcel("fixed", Some(ru().id)));
+        let (switches, pasted) = application.join().unwrap();
+        assert_eq!((switches, pasted), (vec![], Content::text("fixed")));
+        until(|| app.layouts.switches() == [1]);
+        assert_eq!(app.clipboard.paste(), Content::text("mine"));
+        assert_eq!(notices(&app), 0);
+    }
+
+    #[test]
+    fn the_user_is_told_when_only_the_layout_was_not_switched() {
+        use deck_layout::testing::{ru, us};
+        let (_folder, app) = start();
+        app.layouts.set_up(vec![us(), ru()]);
+        app.layouts.refuse_switch(true);
+        notices(&app);
+        courier(&app).switch_to(&ru().id);
+        let notice = app.requests.try_iter().find_map(|request| match request {
+            crate::services::Request::Notify(notice) => Some(notice),
+            _ => None,
+        });
+        let title = notice.unwrap().title;
+        assert!(title.ends_with(&us().name), "{title}");
+    }
+
+    fn until(done: impl Fn() -> bool) {
+        let until = Instant::now() + Duration::from_secs(10);
+        while !done() {
+            assert!(Instant::now() < until);
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 
     const REOFFER: &str = "application/x-kde-onlyReplaceEmpty";
