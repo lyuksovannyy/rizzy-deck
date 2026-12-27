@@ -135,8 +135,13 @@ impl<'a, P: Page> Hand<'a, P> {
     }
 
     fn scroll(&mut self, position: Point<Pixels>, delta: ScrollDelta, modifiers: Modifiers) {
+        self.act(|window, cx| window.pointer_move(position, None, cx));
+        self.scroll_still(position, delta, modifiers);
+    }
+
+    /// The same with a pointer that is there already and does not move, so that the last input can be a key.
+    fn scroll_still(&mut self, position: Point<Pixels>, delta: ScrollDelta, modifiers: Modifiers) {
         self.act(|window, cx| {
-            window.pointer_move(position, None, cx);
             window.dispatch_event(
                 ScrollEvent {
                     position,
@@ -737,6 +742,80 @@ fn the_effects_on_a_recording_go_by_what_they_show(cx: &mut TestAppContext) {
         hand.ask(|player| player.view().track("Microphone").volume_db),
         0.0
     );
+}
+
+#[gpui_kit::test]
+fn a_turn_after_a_key_is_a_step_of_its_own(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let mut app = Headless::prepare(folder.path()).unwrap();
+    let mut hand = player(folder.path(), &mut app, cx);
+    hand.edit();
+    hand.click_label("Effects");
+    let notch = ScrollDelta::Lines(point(0.0, NOTCH));
+    let at = hand.slider("Contrast").bounds().center();
+    hand.act(|window, cx| window.pointer_move(at, None, cx));
+    hand.press(&["home"]);
+    // Two turns, with two notches each. For GPUI the last input is still the key.
+    for _ in 0..2 {
+        hand.wait(LATER);
+        for _ in 0..2 {
+            hand.scroll_still(at, notch, ctrl());
+            hand.wait(Duration::from_millis(50));
+        }
+        assert!(hand.act(|window, _| window.last_input_was_keyboard()));
+    }
+    hand.assert_value("Contrast", 4.0);
+    hand.wait(LATER);
+    hand.press(&["ctrl-z"]);
+    hand.assert_value("Contrast", 2.0);
+    hand.press(&["ctrl-z"]);
+    hand.assert_value("Contrast", 0.0);
+
+    // Steps with the keys are still undone together, but not with the turn after them.
+    // The knob does not take the keyboard, so the click is beside it.
+    let bounds = hand.slider("Contrast").bounds();
+    let at = at + point(bounds.size.width * 0.2, px(0.0));
+    hand.act(|window, cx| {
+        window.pointer_move(at, None, cx);
+        window.pointer_down(at, MouseButton::Left, cx);
+        window.pointer_up(at, MouseButton::Left, cx);
+    });
+    let clicked = hand.value("Contrast");
+    for _ in 0..3 {
+        hand.act(|window, cx| window.press("right", cx));
+    }
+    let pressed = hand.value("Contrast");
+    assert!(pressed > clicked + 1.5, "{clicked} {pressed}");
+    hand.wait(LATER);
+    hand.scroll_still(at, notch, ctrl());
+    hand.assert_value("Contrast", pressed + 1.0);
+    hand.wait(LATER);
+    hand.press(&["ctrl-z"]);
+    hand.assert_value("Contrast", pressed);
+    hand.press(&["ctrl-z"]);
+    hand.assert_value("Contrast", clicked);
+
+    // The same on an end of the timeline.
+    let start = hand.slider("Start").bounds().center();
+    hand.act(|window, cx| {
+        window.pointer_move(start, None, cx);
+        window.pointer_down(start, MouseButton::Left, cx);
+        window.pointer_up(start, MouseButton::Left, cx);
+    });
+    let clicked = hand.trim();
+    for _ in 0..2 {
+        hand.act(|window, cx| window.press("right", cx));
+    }
+    let pressed = hand.trim();
+    assert_ne!(pressed, clicked);
+    hand.wait(LATER);
+    hand.scroll_still(start, notch, ctrl());
+    assert_ne!(hand.trim(), pressed);
+    hand.wait(LATER);
+    hand.press(&["ctrl-z"]);
+    assert_eq!(hand.trim(), pressed);
+    hand.press(&["ctrl-z"]);
+    assert_eq!(hand.trim(), clicked);
 }
 
 #[gpui_kit::test]

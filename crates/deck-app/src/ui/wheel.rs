@@ -106,6 +106,8 @@ struct Wheel {
     part: f32,
     /// Whether the fingers left the touchpad. What still comes is only the page rolling on.
     is_let_go: bool,
+    /// Whether what changes right now is changed by the wheel.
+    is_changing: bool,
     step: Option<Step>,
     resting: Option<Resting>,
 }
@@ -324,7 +326,10 @@ impl Turning {
             from: shown,
             to,
         });
+        cx.global_mut::<Wheel>().is_changing = true;
         (self.change)(to, window, cx);
+        // Once those who follow the slider have heard of it: that is queued before this.
+        cx.defer(|cx| cx.global_mut::<Wheel>().is_changing = false);
         self.wait(cx);
     }
 
@@ -377,6 +382,13 @@ fn note(event: &ScrollEvent, is_asked: bool, cx: &mut App) {
     wheel.note(now, event.touch_phase, is_asked);
     // Once everything in the window has heard of it.
     cx.defer(|cx| cx.global_mut::<Wheel>().is_noted = false);
+}
+
+/// Whether the [`SliderEvent::Change`] that is being handled comes from the wheel. GPUI does not tell: for it
+/// the wheel is neither the mouse nor the keyboard, and the last input stays what it was before.
+pub(crate) fn is_turning(cx: &App) -> bool {
+    cx.try_global::<Wheel>()
+        .is_some_and(|wheel| wheel.is_changing)
 }
 
 /// Tells the slider that was turned last that its value is final.

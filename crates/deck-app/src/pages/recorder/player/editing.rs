@@ -14,7 +14,7 @@ use super::texts::Texts;
 use super::transport::precise;
 use super::{PlayerRequest, RecordingPlayer, Status};
 use crate::theme::{ActiveTokens as _, text, u};
-use crate::ui::{DISABLED, History, Left, Unsaved};
+use crate::ui::{DISABLED, History, Left, Unsaved, wheel};
 use deck_recorder::takes::{Edit, Halt, Part, Seek};
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -448,10 +448,14 @@ impl RecordingPlayer {
         }
         // All of a drag is one step back.
         let goes_on = is_held
-            && self
-                .editing
-                .as_mut()
-                .is_some_and(|editing| editing.moved.replace(edge) == Some(edge));
+            && self.editing.as_mut().is_some_and(|editing| {
+                let goes_on = editing.moved.replace(edge) == Some(edge);
+                if !goes_on && wheel::is_turning(cx) {
+                    // The arrow keys just before are not part of a turn of the wheel.
+                    editing.history.end_step();
+                }
+                goes_on
+            });
         self.change_on(edit, (edge.title(), goes_on), cx);
         if is_held {
             self.is_seeking = true;

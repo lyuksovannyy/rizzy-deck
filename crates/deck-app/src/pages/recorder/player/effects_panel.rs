@@ -11,7 +11,9 @@ use super::actions::Entry;
 use super::effects::{By, Control, Target};
 use crate::builtin_keys as all;
 use crate::theme::{ActiveTokens as _, text, u};
-use crate::ui::{DISABLED, EntryMenu as _, EntryMenus as _, FieldMenu as _, ROW_INSET, Switch};
+use crate::ui::{
+    DISABLED, EntryMenu as _, EntryMenus as _, FieldMenu as _, ROW_INSET, Switch, wheel,
+};
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::scroll::ScrollableElement as _;
@@ -147,10 +149,9 @@ impl RecordingPlayer {
     ) {
         match event {
             SliderEvent::Change(value) => {
-                let by = match window.last_input_was_keyboard() {
-                    true => By::Key,
-                    false => By::Drag,
-                };
+                // A turn of the wheel is one step back, as a drag is.
+                let is_key = window.last_input_was_keyboard() && !wheel::is_turning(cx);
+                let by = if is_key { By::Key } else { By::Drag };
                 self.set_control(control, id, value.start(), by, cx);
             }
             SliderEvent::Release(_) => {
