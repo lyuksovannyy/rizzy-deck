@@ -3,6 +3,7 @@
 //! [`EngineModel`](crate::palette::EngineModel).
 
 use super::keybindings::Bindings;
+use super::layouts::shortcut_setting;
 use super::rates::{ExchangeRates, Standing};
 use super::state::lock;
 use super::{Extensions, sentence};
@@ -365,6 +366,7 @@ impl Finder {
         let rates = ExchangeRates::new(rates, deps.fetch.clone());
         let calculator = Calculator::with_settings(settings.clone(), rates);
         deps.start = start();
+        deps.more_settings = vec![shortcut_setting()];
         let commands: CommandRegistry = deps.commands.clone();
         let opener = deps.opener.clone();
         deps = deps

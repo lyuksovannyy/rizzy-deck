@@ -39,6 +39,7 @@
 //! | `ai` | [`Ai`](services::Ai) | Providers, conversations, the prompt that waits | AI |
 //! | `extensions` | [`Extensions`](services::Extensions) | The extension host | Extensions |
 //! | `emoji` | [`Emoji`](services::Emoji) | What was picked in the emoji picker | the emoji picker and its page |
+//! | `scan` | [`Scan`](services::Scan) | Reading text and codes in pictures | [`scan`], the page Scan |
 //! | `finder` | [`Finder`](services::Finder) | The palette's search engine and calculator | the palette |
 //!
 //! [`services`] tells in which order they start and stop. A view follows a service by bridging its
@@ -79,6 +80,7 @@ pub mod keys;
 pub mod logging;
 pub mod pages;
 pub mod palette;
+pub mod scan;
 pub mod services;
 pub mod shell;
 pub mod startup;

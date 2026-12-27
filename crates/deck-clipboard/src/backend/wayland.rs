@@ -13,9 +13,9 @@
 
 use super::pipes::{self, Waker, Woken};
 use super::{Backend, Current, MAX_SAVED, Offer, PutId, Received, Selection, Sink, Unread};
-use super::{is_content, offer_of};
+use super::{is_content, is_reoffer, offer_of, selected_text, text_wanted};
 use crate::content::{Content, KDE_SECRET};
-use crate::error::{ClipboardError, Result};
+use crate::error::{ClipboardError, Result, Skipped};
 use crate::ignore::Focus;
 use crate::role::OURS;
 use deck_core::platform::PlatformError;
@@ -83,6 +83,8 @@ struct Clipboard {
     refused: PutId,
     /// When an application last read it.
     read_at: Option<Instant>,
+    /// How often another application copied something.
+    changes: u64,
 }
 
 impl Default for Clipboard {
@@ -94,6 +96,7 @@ impl Default for Clipboard {
             taken: PutId(0),
             refused: PutId(0),
             read_at: None,
+            changes: 0,
         }
     }
 }
@@ -105,6 +108,7 @@ struct Announced {
     types: Arc<Vec<String>>,
     /// Where the user was at that moment.
     source: Focus,
+    at: Instant,
 }
 
 /// An offer, which is destroyed when nobody needs it any more.
@@ -217,6 +221,7 @@ impl State {
                 .as_ref()
                 .map(|sink| sink.focus())
                 .unwrap_or_default(),
+            at: Instant::now(),
         });
         let put = announced.as_ref().and_then(Announced::own_put);
         {
@@ -227,6 +232,11 @@ impl State {
             {
                 clipboard.taken = put;
                 self.shared.news.notify_all();
+            } else if let Some(new) = &announced
+                && selection == Selection::Clipboard
+                && !is_reoffer(&new.types)
+            {
+                clipboard.changes += 1;
             }
         }
         // The reader has to know that the last one is gone, whoever replaced it.
@@ -553,6 +563,32 @@ impl Backend for Wayland {
         Ok(current)
     }
 
+    fn changes(&self) -> u64 {
+        self.shared.clipboard.lock().changes
+    }
+
+    fn primary_text(&self) -> Result<Option<String>> {
+        if !self.has_primary {
+            return Err(PlatformError::unsupported(
+                "Reading the selected text",
+                "this desktop does not show it to programs in the background",
+            )
+            .into());
+        }
+        let offer = self.shared.clipboard.lock().offers[Selection::Primary.index()].clone();
+        let Some(offer) = offer else {
+            return Ok(None);
+        };
+        if offer.is_sensitive() {
+            return Err(ClipboardError::NotKept(Skipped::Sensitive));
+        }
+        let Some(want) = text_wanted(&offer.types) else {
+            return Ok(None);
+        };
+        let until = Instant::now() + QUICK_READ_TIMEOUT;
+        selected_text(offer.read(&self.connection, &want.offered, want.limit, until))
+    }
+
     fn has(&self, put: PutId) -> bool {
         let clipboard = self.shared.clipboard.lock();
         clipboard.ours.is_some() && clipboard.put == put
@@ -741,6 +777,7 @@ impl Reader {
             types: announced.types.to_vec(),
             sensitive: announced.is_sensitive(),
             source: announced.source.clone(),
+            at: announced.at,
         };
         let wants = self.sink.offered(&offer);
         if wants.is_empty() {
@@ -815,5 +852,54 @@ mod private_session {
         let back = clipboard.set(&reoffer("saved"), false).unwrap();
         assert!(clipboard.has(back));
         assert_eq!(text_on(&open()).as_deref(), Some("saved"));
+    }
+
+    /// Selects a text as another program, and stays its owner until the end of the process.
+    fn select(content: Content) {
+        let connection = Connection::connect_to_env().unwrap();
+        let (globals, mut queue) = registry_queue_init::<State>(&connection).unwrap();
+        let (device, ..) = bind(&globals, &queue.handle()).unwrap();
+        let (reader, to_read) = flume::unbounded();
+        let mut state = State {
+            shared: Arc::default(),
+            announced: HashMap::new(),
+            reader,
+            sink: None,
+            finished: false,
+        };
+        let content = Arc::new(content);
+        let types = content.formats().iter().map(|format| format.mime.clone());
+        let Device::Ext { manager, device } = device else {
+            panic!("KWin has the newer protocol");
+        };
+        let source = manager.create_data_source(&queue.handle(), content.clone());
+        types.for_each(|mime| source.offer(mime));
+        device.set_primary_selection(Some(&source));
+        queue.roundtrip(&mut state).unwrap();
+        std::thread::spawn(move || {
+            let _to_read = to_read;
+            while queue.blocking_dispatch(&mut state).is_ok() {}
+        });
+    }
+
+    #[test]
+    #[ignore = "replaces the clipboard: run it with scripts/clipboard-session.sh"]
+    fn the_selected_text_is_read_without_a_copy() {
+        let clipboard = open();
+        let changes = clipboard.changes();
+        // KWin announces what is selected to others at its leisure.
+        let read = || {
+            std::thread::sleep(Duration::from_millis(200));
+            clipboard.primary_text()
+        };
+        select(Content::text("ghbdtn vbh").offered());
+        assert_eq!(read().unwrap().as_deref(), Some("ghbdtn vbh"));
+        assert_eq!(clipboard.changes(), changes, "nothing was copied");
+        select(offer_of(&Content::text("hunter2"), true));
+        let refused = read().unwrap_err();
+        assert!(matches!(
+            refused,
+            ClipboardError::NotKept(Skipped::Sensitive)
+        ));
     }
 }

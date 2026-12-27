@@ -13,11 +13,13 @@ pub mod macros;
 pub mod mixer;
 pub mod radial;
 pub mod recorder;
+pub mod scan;
 pub mod settings;
 pub mod shortcuts;
 pub mod soundboard;
 pub mod voice_changer;
 
+use crate::ui::Unsaved;
 use gpui_kit::{AnyView, App, AppContext as _, Context, FocusHandle, Render, Window};
 use std::rc::Rc;
 
@@ -70,6 +72,13 @@ pub trait Page: Render + Sized {
     fn initial_focus(&self) -> Option<FocusHandle> {
         None
     }
+
+    /// What the user has changed here and not saved, and would not find again without looking for it. The user is
+    /// asked about it before the window closes or the application quits.
+    fn unsaved(&self, cx: &mut Context<Self>) -> Option<Unsaved> {
+        let _ = cx;
+        None
+    }
 }
 
 /// The view of a page in a window.
@@ -80,8 +89,11 @@ pub(crate) struct OpenedPage {
     pub shown: ShownHook,
     /// [`Page::go_to`]
     pub go_to: PartHook,
+    /// [`Page::unsaved`]
+    pub unsaved: UnsavedHook,
 }
 
+type UnsavedHook = Rc<dyn Fn(&mut App) -> Option<Unsaved>>;
 type ShownHook = Rc<dyn Fn(bool, &mut Window, &mut App)>;
 type PartHook = Rc<dyn Fn(&str, &mut Window, &mut App)>;
 
@@ -108,7 +120,9 @@ impl PageEntry {
             install: P::install,
             build: |window, cx| {
                 let page = cx.new(|cx| P::new(window, cx));
+                let asked = page.clone();
                 OpenedPage {
+                    unsaved: Rc::new(move |cx| asked.update(cx, |page, cx| page.unsaved(cx))),
                     focus: page.read(cx).initial_focus(),
                     view: page.clone().into(),
                     shown: Rc::new({
@@ -139,6 +153,7 @@ pub fn all() -> &'static [PageEntry] {
         PageEntry::of::<radial::RadialPage>(),
         PageEntry::of::<clipboard::ClipboardPage>(),
         PageEntry::of::<emoji::EmojiPage>(),
+        PageEntry::of::<scan::ScanPage>(),
         PageEntry::of::<ai::AiPage>(),
         PageEntry::of::<extensions::ExtensionsPage>(),
         PageEntry::of::<shortcuts::ShortcutsPage>(),
@@ -177,6 +192,29 @@ mod tests {
             let icon = Assets.load(&icon_path(page.icon)).unwrap();
             assert!(icon.is_some(), "{}", page.icon);
         }
+    }
+
+    #[test]
+    fn pages_that_belong_together_are_next_to_each_other() {
+        let ids: Vec<_> = all().iter().map(|page| page.id).collect();
+        let wanted = [
+            "recorder",
+            "mixer",
+            "voice_changer",
+            "soundboard",
+            "app_router",
+            "macros",
+            "radial_menus",
+            "clipboard",
+            "emoji",
+            "scan",
+            "ai",
+            "extensions",
+            "shortcuts",
+            "diagnostics",
+            "settings",
+        ];
+        assert_eq!(ids, wanted);
     }
 
     #[test]

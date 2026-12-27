@@ -3,14 +3,20 @@
 //! These cover what GPUI Kit has no component for. Buttons, inputs, switches, sliders and the like
 //! come from the Kit, whose theme follows the same settings.
 
+pub(crate) mod apps;
+mod ask_name;
 mod confirm;
 mod empty_state;
 mod entry_menu;
 mod fade;
+mod history;
+mod key_button;
 mod keycap;
+pub(crate) mod list_field;
 mod list_row;
 mod more_modifiers;
 mod page_action;
+pub(crate) mod picker;
 mod replaced_note;
 mod scaffold;
 mod search_field;
@@ -23,14 +29,18 @@ mod switch;
 pub(crate) mod tooltip;
 mod unavailable;
 mod undo_bar;
+mod unsaved;
 pub(crate) mod wheel;
 
+pub use ask_name::ask_name;
 pub use confirm::confirm;
 pub use empty_state::EmptyState;
-pub(crate) use entry_menu::bind_keys;
 pub use entry_menu::{EntryMenu, EntryMenus, FieldMenu, does, keyed_danger, keyed_item};
 pub use fade::edge_fades;
+pub use history::History;
+pub use key_button::key_button;
 pub use keycap::Keycaps;
+pub use list_field::{ListChanged, ListField, ListKind};
 pub use list_row::{ListRow, row_frame};
 pub use more_modifiers::MoreModifiers;
 pub(crate) use more_modifiers::modifiers;
@@ -47,6 +57,7 @@ pub use switch::Switch;
 pub use tooltip::{ActionTooltip, SteadyTooltip};
 pub use unavailable::Unavailable;
 pub use undo_bar::{Removed, UndoBar};
+pub use unsaved::{Act, Left, Unsaved, choose};
 pub(crate) use wheel::wheel_slider;
 
 use crate::assets::icon_path;
@@ -54,7 +65,13 @@ use crate::theme::{text, u};
 use gpui_kit::base::A11yDisabledExt;
 use gpui_kit::component::Icon;
 use gpui_kit::component::button::Button;
-use gpui_kit::{Hsla, ParentElement as _, SharedString, Styled as _, div};
+use gpui_kit::{App, Hsla, ParentElement as _, SharedString, Styled as _, div};
+
+/// Registers the keys of what is on several pages.
+pub(crate) fn bind_keys(cx: &mut App) {
+    entry_menu::bind_keys(cx);
+    picker::bind_keys(cx);
+}
 
 /// The space between the edge of a row and its content, in design pixels. Headers, search fields and
 /// buttons above a list use it, too, so that everything starts on the same line.

@@ -407,10 +407,20 @@ function Invoke-InstallerProgram {
     if ($process.ExitCode -ne 0) { throw "The installer ended with code $($process.ExitCode)." }
 }
 
+# The names and aliases in the emoji picker, and what recognizes texts typed in the wrong keyboard layout, are
+# under these, which ask to come along.
+$notices = @(
+    @("deck-emoji", "LICENSE-UNICODE.txt", "emoji-unicode.txt"),
+    @("deck-emoji", "LICENSE-ALIASES.txt", "emoji-aliases.txt"),
+    @("deck-layout", "LICENSE-TATOEBA.txt", "layout-tatoeba.txt"),
+    @("deck-layout", "LICENSE-XKB.txt", "layout-xkb.txt")
+)
+
 # Only what this script put there. The folder goes if nothing else is in it.
 function Remove-UserCopy {
     Stop-RizzyDeck $program
-    foreach ($file in $program, (Join-Path $folder "licenses\emoji-unicode.txt"), (Join-Path $folder "licenses\emoji-aliases.txt"), $shortcut) {
+    $files = @($program) + @($notices | ForEach-Object { Join-Path $folder "licenses\$($_[2])" }) + @($shortcut)
+    foreach ($file in $files) {
         Say "  > Remove-Item ""$file"""
         if (-not $DryRun -and (Test-Path $file)) { Remove-Item $file -Force }
     }
@@ -453,10 +463,10 @@ function Invoke-Install {
         New-Item -ItemType Directory -Force (Join-Path $folder "licenses") | Out-Null
     }
     $changed = Copy-Changed $from $program
-    # The names and aliases in the emoji picker are under these, which ask to come along.
-    $data = Join-Path $root "crates\deck-emoji\data"
-    $changed = (Copy-Changed (Join-Path $data "LICENSE-UNICODE.txt") (Join-Path $folder "licenses\emoji-unicode.txt")) -or $changed
-    $changed = (Copy-Changed (Join-Path $data "LICENSE-ALIASES.txt") (Join-Path $folder "licenses\emoji-aliases.txt")) -or $changed
+    foreach ($notice in $notices) {
+        $source = Join-Path $root "crates\$($notice[0])\data\$($notice[1])"
+        $changed = (Copy-Changed $source (Join-Path $folder "licenses\$($notice[2])")) -or $changed
+    }
     if ($DryRun -or -not (Test-Path $shortcut)) {
         Say "  > create the shortcut ""$shortcut"""
         if (-not $DryRun) {
@@ -541,7 +551,7 @@ function Invoke-Ffmpeg {
 
 function Invoke-Tesseract {
     $script:step = "installing tesseract"
-    Write-Title "tesseract, for reading text in pictures"
+    Write-Title "tesseract, for reading text on the screen"
     $place = Join-Path $env:ProgramFiles "Tesseract-OCR\tesseract.exe"
     if ((Get-ProgramPath "tesseract") -or (Test-Path $place)) {
         Say "  It is there already."
@@ -549,9 +559,9 @@ function Invoke-Tesseract {
     }
     $language = (Get-UICulture).ThreeLetterISOLanguageName
     if ($language -eq "zho") { $language = "chi_sim or chi_tra" }
-    Say "  This version of Rizzy Deck does not read text yet; it is for a coming one. The installer opens and"
-    Say "  asks for an administrator, because it installs for all users. It always brings English. For your"
-    Say "  language ($language), tick it under ""Additional language data""."
+    Say "  This version of Rizzy Deck reads text on Linux only; on Windows it is for a coming one. The installer"
+    Say "  opens and asks for an administrator, because it installs for all users. It always brings English. For"
+    Say "  your language ($language), tick it under ""Additional language data""."
     if (Read-Answer "Install tesseract now?" $false) {
         Install-WithWinget "tesseract-ocr.tesseract" @("--interactive")
         $script:undo += "tesseract: winget uninstall --id tesseract-ocr.tesseract --exact"

@@ -3,21 +3,29 @@
 //! GPUI cannot hide a window, so hiding closes it and showing opens a new one. What must survive
 //! that (the page last shown, the size of the window) is kept here.
 
+mod area_window;
 mod clipboard_window;
 mod emoji_window;
+mod leaving;
 mod main_window;
 #[cfg(any(target_os = "macos", test))]
 mod menu;
 mod notices;
 mod palette_window;
+mod scan_window;
+pub(crate) mod screen_window;
 
+pub use area_window::{AreaPicker, PickError, Wanted, pick};
 pub use main_window::{MainWindow, page_width};
+pub use scan_window::show_scan;
 
 use crate::bridge;
 use crate::cli::RemoteCommand;
 use crate::emoji::EmojiStart;
 use crate::pages::{self, PageEntry, settings};
-use crate::services::{Request, Services, deliver_place};
+use crate::scan;
+use crate::services::input::{HAND_OVER, LOOK, LOOKS};
+use crate::services::{OwnWindow, Request, Services, TextToFix, deliver_place, fix_layout};
 use crate::system::tray::{Status, Tray};
 use crate::theme::{self, ActiveTokens as _, Tokens};
 use deck_core::command::Invocation;
@@ -25,7 +33,7 @@ use deck_core::flume::Receiver;
 use deck_core::renamed;
 use deck_core::settings::General;
 use gpui_kit::base::Root;
-use gpui_kit::{App, ClipboardItem, Global, WindowBounds, WindowHandle};
+use gpui_kit::{App, ClipboardItem, Global, Task, WindowBounds, WindowHandle};
 use std::time::Duration;
 
 /// Identifies the windows to the desktop, which finds the icon and the name of the application by
@@ -50,6 +58,15 @@ struct Shell {
     palette: Slot,
     clipboard: Slot,
     emoji: Slot,
+    scan: Slot,
+    /// What the window with a scan result that is opening shows.
+    session: Option<scan_window::Waiting>,
+    /// The selection of a part of the screen that the user is asked for.
+    area: Option<area_window::Picking>,
+    /// How many there were.
+    selections: u64,
+    /// For each popup that is open or on its way, by its name: nothing that is typed is read.
+    unread: Vec<(&'static str, OwnWindow)>,
     /// The page the main window shows, or shows next.
     page: &'static str,
     /// The part of that page that was asked for, until it is shown.
@@ -62,9 +79,13 @@ struct Shell {
     start: Option<EmojiStart>,
     /// A panel of an extension for the palette that is opening.
     panel: Option<deck_ext::Target>,
+    /// A text whose keyboard layout the palette that is opening is to fix.
+    fix: Option<TextToFix>,
     /// Where the main window was.
     bounds: Option<WindowBounds>,
     tray: Option<Tray>,
+    /// Waits for what is being saved, and then quits.
+    quits: Option<Task<()>>,
 }
 
 impl Global for Shell {}
@@ -81,14 +102,21 @@ pub fn install(requests: Receiver<Request>, cx: &mut App) {
         palette: Slot::Closed,
         clipboard: Slot::Closed,
         emoji: Slot::Closed,
+        scan: Slot::Closed,
+        session: None,
+        area: None,
+        selections: 0,
+        unread: Vec::new(),
         page: pages::all()[0].id,
         part: None,
         direct: false,
         greeted: false,
         start: None,
         panel: None,
+        fix: None,
         bounds: None,
         tray: None,
+        quits: None,
     });
     bridge::deliver_to_app(requests, cx, |requests, cx| {
         for request in requests {
@@ -127,8 +155,11 @@ pub fn open_without_tray(cx: &mut App) {
         cx.background_executor().timer(TRAY_PATIENCE).await;
         cx.update(|cx| {
             let shell = cx.global::<Shell>();
-            let windows = [&shell.main, &shell.palette, &shell.clipboard, &shell.emoji];
-            let hidden = windows.iter().all(|slot| matches!(slot, Slot::Closed));
+            let popups = [&shell.palette, &shell.clipboard, &shell.emoji, &shell.scan];
+            let is_closed = |slot: &Slot| matches!(slot, Slot::Closed);
+            let hidden = is_closed(&shell.main)
+                && popups.into_iter().all(is_closed)
+                && !area_window::is_open(shell);
             if hidden && tray_status(cx) != Status::Shown {
                 log::warn!("there is no tray icon, so the window opens");
                 main_window::show(cx);
@@ -157,11 +188,16 @@ fn handle(request: Request, cx: &mut App) {
             _ if start != EmojiStart::default() => emoji_window::show(start, cx),
             _ => emoji_window::hide(cx),
         },
+        Request::FixText(text) => palette_window::fix_text(text, cx),
+        Request::FixLayout => fix_layout(cx),
+        Request::GiveBack(window) => drop(window),
         Request::ShowWindow => main_window::show(cx),
         Request::HideAll => {
+            area_window::hide(cx);
             palette_window::hide(cx);
             clipboard_window::hide(cx);
             emoji_window::hide(cx);
+            scan_window::hide(cx);
             main_window::hide(cx);
         }
         Request::OpenPage(page) => open_page(&page, None, cx),
@@ -172,6 +208,7 @@ fn handle(request: Request, cx: &mut App) {
             }
             open_page(<settings::SettingsPage as pages::Page>::ID, None, cx);
         }
+        Request::Scan(job) => scan::begin(job, cx),
         Request::ShowPanel(target) => palette_window::show_panel(target, cx),
         Request::Invoke(invocation) => {
             let services = Services::global(cx).clone();
@@ -183,8 +220,9 @@ fn handle(request: Request, cx: &mut App) {
         }
         Request::Notify(notice) => notices::show(notice, cx),
         Request::Copy(text) => cx.write_to_clipboard(ClipboardItem::new_string(text)),
-        Request::Quit => quit(cx),
-        Request::Restart => end(cx, App::restart),
+        Request::Quit => leaving::quit(cx, end_now),
+        Request::End => end_now(cx),
+        Request::Restart => leaving::quit(cx, |cx| end(cx, App::restart)),
         Request::Remote(command, reply) => {
             let result = carry_out(command, cx);
             if reply.send(result).is_err() {
@@ -192,6 +230,24 @@ fn handle(request: Request, cx: &mut App) {
             }
         }
     }
+}
+
+/// Lets what is typed be read again once a window of ours has given the keyboard back. A command that was
+/// run in it comes first.
+pub(crate) fn give_back(window: OwnWindow, cx: &mut App) {
+    // The window goes only after this.
+    window.gives_back();
+    cx.spawn(async move |cx| {
+        cx.background_executor().timer(HAND_OVER).await;
+        for _ in 0..LOOKS {
+            if cx.update(|cx| Services::global(cx).input.focus().is_settled()) {
+                break;
+            }
+            cx.background_executor().timer(LOOK).await;
+        }
+        cx.update(|cx| Services::global(cx).request(Request::GiveBack(window)));
+    })
+    .detach();
 }
 
 fn carry_out(command: RemoteCommand, cx: &mut App) -> Result<(), String> {
@@ -257,18 +313,21 @@ fn take_part(cx: &mut App) -> Option<String> {
     }
 }
 
-/// Ends the application, or keeps it running in the tray, after the main window was closed.
-fn main_window_closed(cx: &mut App) {
+/// Whether nothing would show that the application runs once the main window is closed, so that it ends as well.
+fn closing_quits(cx: &App) -> bool {
     let keep_running = Services::global(cx).settings.get::<General>().close_to_tray;
-    match tray_status(cx) {
-        Status::Shown if keep_running => {}
-        Status::Starting if keep_running => open_without_tray(cx),
-        // Without a tray icon there would be no way back.
-        _ => quit(cx),
+    // Without a tray icon there would be no way back.
+    !keep_running || !matches!(tray_status(cx), Status::Shown | Status::Starting)
+}
+
+/// Looks after an application whose main window was closed, and that goes on.
+fn main_window_closed(cx: &mut App) {
+    if tray_status(cx) == Status::Starting {
+        open_without_tray(cx);
     }
 }
 
-fn quit(cx: &mut App) {
+fn end_now(cx: &mut App) {
     end(cx, |cx| cx.quit());
 }
 
@@ -276,9 +335,11 @@ fn quit(cx: &mut App) {
 fn end(cx: &mut App, how: fn(&mut App)) {
     // GPUI's Wayland client panics when quitting itself has to close a window that holds a Native
     // Shell or composition surface (gpui-fast-linux 0.1.24), so they go first.
+    area_window::hide(cx);
     palette_window::hide(cx);
     clipboard_window::hide(cx);
     emoji_window::hide(cx);
+    scan_window::hide(cx);
     main_window::hide(cx);
     // Fails when it does not run, and then no menu is open.
     let _ = Services::global(cx).radial.cancel();

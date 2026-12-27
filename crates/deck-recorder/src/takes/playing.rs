@@ -12,22 +12,22 @@
 //!
 //! When nothing plays and every picture is there, the thread waits for a command.
 
-use super::edit::{Edit, Look, gain, scene};
+use super::draw::{DrawAsk, TextBox, VideoDrawer};
+use super::edit::{Edit, SoundEdit, gain, picture_within};
 use super::feeds::{PICTURES_BEHIND, PictureFeed, PictureSetup, SoundFeed, Wake};
-use super::look::apply_look;
 use super::media::{Halt, Media};
 use super::player::{
     OnPictures, PlayView, PlayerEvent, PlayerProblem, PlayerState, ProblemWith, Seek, Shown,
 };
 use super::sound::{
-    Limiter, Ramp, SOUND_RATE, SoundChain, SoundMaker, SoundOut, frame_at, time_of,
+    CHAIN_BLOCK, Limiter, RAMP, Ramp, SOUND_RATE, SoundChain, SoundMaker, SoundOut, fade_sound,
+    frame_at, run_in_from, time_of,
 };
 use super::strip::KeyPictures;
 use super::take::{MAX_SOUNDS, Take};
-use crate::compositor::Compositor;
 use crate::error::RecorderError;
 use crate::pacing::FrameRate;
-use crate::scene::{CanvasSize, Crop, FitMode, ItemId, Scene};
+use crate::scene::{CanvasSize, Crop};
 use deck_core::bus::Bus;
 use deck_core::flume::{Receiver, Sender};
 use deck_core::media::VideoFrame;
@@ -35,7 +35,7 @@ use parking_lot::Mutex;
 use std::collections::BTreeMap;
 use std::ops::Range;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -63,6 +63,8 @@ const MAY_MISS: f64 = 0.1;
 const REST_OF_OUTPUT: Duration = Duration::from_secs(10);
 /// The widths in which videos are decoded, so that not every change of the window opens the files again.
 const WIDTHS: [u32; 6] = [320, 640, 960, 1280, 1920, 2560];
+/// With fewer pictures per second than this each is shown more than once. A little less than films have.
+const SLOWEST: f64 = 23.0;
 /// How many key pictures a video has at most, unless they would be closer than [`KEYS_APART`].
 const KEYS: u32 = 120;
 /// The recorder makes a key frame every two seconds.
@@ -89,6 +91,8 @@ pub(super) enum Command {
 #[derive(Default)]
 pub(super) struct Shared {
     pub state: Mutex<PlayerState>,
+    /// How many times it was sent somewhere.
+    pub moves: AtomicU64,
     pub events: Bus<PlayerEvent>,
     pub keys: Mutex<BTreeMap<usize, Arc<KeyPictures>>>,
 }
@@ -148,16 +152,6 @@ impl Clock {
     }
 }
 
-/// What was handed over last, so that the same is not drawn again.
-#[derive(PartialEq)]
-struct Drawn {
-    /// Where the pixels are, only to tell one picture from another.
-    data: usize,
-    size: CanvasSize,
-    scene: Scene,
-    look: Look,
-}
-
 /// A video that is watched.
 struct Screen {
     /// Its place in [`Take::tiles`].
@@ -167,10 +161,7 @@ struct Screen {
     feed: Option<PictureFeed>,
     /// Takes over as soon as it has the picture of the present time.
     next: Option<PictureFeed>,
-    compositor: Compositor,
-    /// The picture that is shown, which keeps its memory from being used for another one.
-    picture: Option<VideoFrame>,
-    drawn: Option<Drawn>,
+    drawer: VideoDrawer,
     /// The number of the picture that was due last, for counting.
     due: u64,
 }
@@ -199,13 +190,108 @@ impl Count {
     }
 }
 
+/// A chain of effects, and where it is.
+struct Running {
+    chain: SoundChain,
+    /// The frame that it takes next. After any other one it has to be run in again.
+    next: Option<u64>,
+}
+
+impl Running {
+    fn new(edit: SoundEdit) -> Self {
+        Self {
+            chain: SoundChain::new(edit),
+            next: None,
+        }
+    }
+
+    /// The sound at this place of the feed with its effects, from the cursor on.
+    fn read(&mut self, edit: SoundEdit, feed: &SoundFeed, place: usize, out: &mut [f32]) {
+        let start = feed.cursor + self.chain.latency() as u64;
+        let run_in = SoundChain::run_in(edit);
+        if self.next != Some(start) && run_in > 0 {
+            if self.next.is_some() {
+                self.chain = SoundChain::new(edit);
+            }
+            // What is no longer there cannot be heard; the blocks stay the same ones.
+            let mut at = run_in_from(start, run_in).max(feed.first());
+            let mut unheard = [0.0; 2 * CHAIN_BLOCK];
+            while at < start {
+                let to_block = CHAIN_BLOCK as u64 - at % CHAIN_BLOCK as u64;
+                let frames = to_block.min(start - at);
+                let part = &mut unheard[..2 * frames as usize];
+                feed.copy(place, at, part);
+                self.chain.process(part);
+                at += frames;
+            }
+        }
+        feed.copy(place, start, out);
+        self.chain.process(out);
+        self.next = Some(start + (out.len() / 2) as u64);
+    }
+}
+
+/// One of the sounds that are mixed.
+struct Voice {
+    now: Running,
+    edit: SoundEdit,
+    /// The chain before the last change, with its changes, and how many frames it is still heard. Going from one to
+    /// the other at once would click.
+    before: Option<(Running, SoundEdit, u32)>,
+    /// The volume of the view.
+    volume: Ramp,
+}
+
+impl Voice {
+    fn new(edit: SoundEdit) -> Self {
+        Self {
+            now: Running::new(edit),
+            edit,
+            before: None,
+            volume: Ramp::new(0.0),
+        }
+    }
+
+    fn read(
+        &mut self,
+        edit: SoundEdit,
+        feed: &SoundFeed,
+        place: usize,
+        out: &mut [f32],
+        spare: &mut Vec<f32>,
+    ) {
+        if !self.now.chain.set(edit) {
+            let old = std::mem::replace(&mut self.now, Running::new(edit));
+            let is_going_on = old.next == Some(feed.cursor + old.chain.latency() as u64);
+            self.before = is_going_on.then_some((old, self.edit, RAMP));
+        }
+        self.edit = edit;
+        self.now.read(edit, feed, place, out);
+        if let Some((old, edit, left)) = &mut self.before {
+            spare.resize(out.len(), 0.0);
+            old.read(*edit, feed, place, spare);
+            for (out, old) in out.chunks_mut(2).zip(spare.chunks(2)) {
+                let share = *left as f32 / RAMP as f32;
+                *left = left.saturating_sub(1);
+                for (out, old) in out.iter_mut().zip(old) {
+                    *out += (old - *out) * share;
+                }
+            }
+            if *left == 0 {
+                self.before = None;
+            }
+        }
+    }
+}
+
 /// What is mixed into the output.
 struct Mixer {
-    /// By place in [`Take::sounds`]: what the edit does, and the volume of the view.
-    sounds: BTreeMap<usize, (SoundChain, Ramp)>,
+    /// By place in [`Take::sounds`].
+    sounds: BTreeMap<usize, Voice>,
     all: Ramp,
     limiter: Limiter,
     one: Vec<f32>,
+    spare: Vec<f32>,
     out: Vec<f32>,
 }
 
@@ -254,7 +340,9 @@ pub(super) struct Worker {
     is_loading: bool,
     problems: Vec<PlayerProblem>,
     told: Instant,
-    told_position: Duration,
+    told_position: (Duration, u64),
+    /// How many times it has gone where it was sent, counting those that were passed over.
+    moves: u64,
 
     /// Makes key pictures.
     keys: Option<Job>,
@@ -300,6 +388,7 @@ impl Worker {
                 all: Ramp::new(0.0),
                 limiter: Limiter::default(),
                 one: Vec::new(),
+                spare: Vec::new(),
                 out: Vec::new(),
             },
             clock: None,
@@ -308,7 +397,8 @@ impl Worker {
             is_loading: false,
             problems: Vec::new(),
             told: now,
-            told_position: Duration::ZERO,
+            told_position: (Duration::ZERO, 0),
+            moves: 0,
             keys: None,
             has_keys: Vec::new(),
             ending: Vec::new(),
@@ -343,6 +433,7 @@ impl Worker {
         for command in commands {
             match command {
                 Command::Seek(at, how) => {
+                    self.moves += 1;
                     seek = Some((at, how));
                     continue;
                 }
@@ -361,7 +452,10 @@ impl Worker {
                 Command::View(view) => self.set_view(view),
                 Command::Play => self.play(),
                 Command::Pause => self.pause(),
-                Command::Step(pictures) => self.step(pictures),
+                Command::Step(pictures) => {
+                    self.moves += 1;
+                    self.step(pictures);
+                }
                 Command::Keys(tile, keys, is_first) => self.take_keys(tile, keys, is_first),
                 Command::Seek(..) | Command::Wake | Command::Close => {}
             }
@@ -413,23 +507,27 @@ impl Worker {
 
     // Times
 
+    /// What is played. An edit counts in milliseconds, so a picture that begins within the one of the start is the
+    /// first, as it is in the saved file.
     fn range(&self) -> Range<Duration> {
-        self.edit.range(self.take.length)
+        let Range { start, end } = self.edit.range(self.take.length);
+        match self.take.picture_rate() {
+            Some(rate) => picture_within(start, rate).min(end)..end,
+            None => start..end,
+        }
     }
 
-    /// Pictures per second: the highest rate among the videos, from 24 to 60, and less if this computer is
-    /// too slow.
+    /// Pictures per second of the videos.
+    fn own_rate(&self) -> FrameRate {
+        self.take.picture_rate().unwrap_or(FrameRate::FPS_30)
+    }
+
+    /// Pictures per second that are shown: [`Self::own_rate`], more if that is lower than that of films, and
+    /// less if this computer is too slow.
     fn rate(&self) -> FrameRate {
-        let parts = self.take.tiles.iter().flat_map(|tile| &tile.parts);
-        let rates = parts.filter_map(|part| part.picture);
-        let rates = rates.map(|picture| picture.fps.unwrap_or(FrameRate::FPS_60));
-        let rate = rates.max_by(|a, b| a.as_f64().total_cmp(&b.as_f64()));
-        let mut rate = rate.unwrap_or(FrameRate::FPS_30);
-        if rate.as_f64() > 60.0 {
-            rate = FrameRate::FPS_60;
-        }
-        // More of the same picture, so that all of them are on for the same time.
-        while rate.as_f64() < 24.0 {
+        let mut rate = self.own_rate();
+        // More of the same picture, so that all of them are on for the same time. Films have 23.976.
+        while rate.as_f64() < SLOWEST {
             rate = FrameRate::new(rate.num() * 2, rate.den()).unwrap_or(FrameRate::FPS_30);
         }
         for _ in 1..self.slowness {
@@ -495,9 +593,7 @@ impl Worker {
                 size,
                 feed: None,
                 next: None,
-                compositor: Compositor::for_watching(),
-                picture: None,
-                drawn: None,
+                drawer: VideoDrawer::new(),
                 due: 0,
             };
             if self.dragging.is_none() {
@@ -557,13 +653,15 @@ impl Worker {
         self.dragging = None;
         self.pause();
         self.slowness = 0;
-        let rate = self.rate();
+        // Where each picture is shown more than once, all of it is one step.
+        let rate = self.own_rate();
         let now = rate.index_at(self.shown_time());
         let index = now.saturating_add_signed(pictures.into());
         let first = rate.index_at(self.range().start);
         let last = rate.index_at(self.last_picture());
         let at = rate.time_of(index.clamp(first, last.max(first)));
         // Where the kept pictures end, some more are read, for the next steps back.
+        let rate = self.rate();
         let from = match pictures < 0 {
             true => rate.time_of(rate.index_at(at).saturating_sub(PICTURES_BEHIND as u64 - 1)),
             false => at,
@@ -748,7 +846,7 @@ impl Worker {
                 .cloned();
             let tile = screen.tile;
             if let Some(picture) = picture
-                && let Some(drawn) = self.draw(index, picture, at)
+                && let Some(drawn) = self.draw(index, &picture, at)
             {
                 pictures.push((tile, drawn));
             }
@@ -759,7 +857,12 @@ impl Worker {
             }
         }
         if !pictures.is_empty() {
-            (self.on_pictures)(Shown { at, pictures });
+            let texts = self.boxes(&pictures);
+            (self.on_pictures)(Shown {
+                at,
+                pictures,
+                texts,
+            });
         }
         let is_late = |screen: &Screen| !screen.is_ready(at.saturating_sub(LATE));
         if is_running && self.screens.iter().any(is_late) {
@@ -779,45 +882,39 @@ impl Worker {
     }
 
     /// Draws a picture with the edit. `None` if that is what is shown already.
-    fn draw(&mut self, index: usize, picture: VideoFrame, at: Duration) -> Option<VideoFrame> {
+    fn draw(&mut self, index: usize, picture: &VideoFrame, at: Duration) -> Option<VideoFrame> {
         let screen = &mut self.screens[index];
         let tile = self.take.tiles.get(screen.tile)?;
-        let track = self.edit.track(&tile.id);
-        let mut scene = scene(&self.edit, tile, self.take.length, at)?;
+        let video = tile.video_at(at)?;
         let (width, height) = (f64::from(picture.width()), f64::from(picture.height()));
-        let (kept_x, kept_y) = kept(track.crop);
+        let (whole, left) = (video.whole(), video.kept(&self.edit).size);
+        let kept_x = f64::from(left.width) / f64::from(whole.width);
+        let kept_y = f64::from(left.height) / f64::from(whole.height);
         let side = |len: f64| (len.round() as u32).max(1);
         let mut size = CanvasSize::new(side(width * kept_x), side(height * kept_y));
-        let shape = |width: f64, height: f64| width / height;
-        let (own_width, own_height) = tile.size()?;
-        let own = shape(own_width.into(), own_height.into());
-        if (shape(width, height) / own - 1.0).abs() < 0.02 {
-            // A small picture has not quite the shape of the video. Keeping it to a fraction of a pixel
-            // would scale all of it once more.
-            for item in &mut scene.items {
-                if item.id == ItemId::new("video") {
-                    item.fit = FitMode::Stretch;
-                }
-            }
-        } else {
+        let shape = |(width, height): (u32, u32)| f64::from(width) / f64::from(height);
+        let own = shape(tile.size()?);
+        if (width / height / own - 1.0).abs() >= 0.02 {
             // A file of another shape than the largest one has black borders.
-            let canvas = shape(scene.canvas.width.into(), scene.canvas.height.into());
-            size = CanvasSize::new(side(f64::from(size.height) * canvas), size.height);
+            size.width = side(f64::from(size.height) * own * kept_x / kept_y);
         }
-        let drawn = Drawn {
-            data: picture.data().as_ptr().addr(),
+        let ask = DrawAsk {
+            edit: &self.edit,
+            video,
             size,
-            scene,
-            look: track.look,
+            length: self.take.length,
+            at,
         };
-        if screen.drawn.as_ref() == Some(&drawn) {
-            return None;
-        }
-        let looked = apply_look(&track.look, picture.clone());
-        let result = (screen.compositor).render(&drawn.scene, size, at, |_| Some(looked.clone()));
-        screen.picture = Some(picture);
-        screen.drawn = Some(drawn);
-        Some(result)
+        screen.drawer.draw(&ask, picture)
+    }
+
+    /// The texts on the pictures of these videos.
+    fn boxes(&self, pictures: &[(usize, VideoFrame)]) -> Vec<(usize, Vec<TextBox>)> {
+        let shown = pictures.iter().filter_map(|(tile, _)| {
+            let screen = self.screens.iter().find(|screen| screen.tile == *tile)?;
+            Some((*tile, screen.drawer.boxes().to_vec()))
+        });
+        shown.collect()
     }
 
     // Key pictures
@@ -829,13 +926,18 @@ impl Worker {
             let tile = self.screens[index].tile;
             let keys = self.shared.keys.lock().get(&tile).cloned();
             if let Some(picture) = keys.and_then(|keys| keys.at(at).cloned())
-                && let Some(drawn) = self.draw(index, picture, at)
+                && let Some(drawn) = self.draw(index, &picture, at)
             {
                 pictures.push((tile, drawn));
             }
         }
         if !pictures.is_empty() {
-            (self.on_pictures)(Shown { at, pictures });
+            let texts = self.boxes(&pictures);
+            (self.on_pictures)(Shown {
+                at,
+                pictures,
+                texts,
+            });
         }
     }
 
@@ -914,7 +1016,23 @@ impl Worker {
 
     fn open_sound(&self, sounds: Vec<usize>, start: u64) -> SoundFeed {
         let media = self.media.clone();
-        SoundFeed::open(media, &self.take.sounds, sounds, start, self.wake())
+        let run_in = self.run_in(&sounds);
+        SoundFeed::open(
+            media,
+            &self.take.sounds,
+            sounds,
+            (start, run_in),
+            self.wake(),
+        )
+    }
+
+    /// How much the effects on these sounds have to hear before they are right.
+    fn run_in(&self, sounds: &[usize]) -> u64 {
+        let of = |index: &usize| {
+            let id = &self.take.sounds[*index].id;
+            SoundChain::run_in(self.edit.track(id).sound)
+        };
+        sounds.iter().map(of).max().unwrap_or(0)
     }
 
     /// Has the sounds that are wanted from the present time on, or soon.
@@ -922,14 +1040,24 @@ impl Worker {
         let wanted = self.wanted_sounds();
         let is_running = self.clock.is_some();
         let start = frame_at(self.position);
+        let run_in = self.run_in(&wanted);
+        let ahead = self.mixer.latency(&self.take, &self.edit, &wanted);
+        for feed in [&mut self.sound, &mut self.next_sound]
+            .into_iter()
+            .flatten()
+        {
+            feed.ahead = ahead;
+        }
         if let Some(sound) = &mut self.sound
             && !is_running
-            && (sound.sounds != wanted || !sound.go_to(start))
+            && (sound.sounds != wanted || !sound.go_to(start) || !sound.reaches_back(start, run_in))
         {
             self.drop_sound();
         }
         let Some(sound) = &self.sound else {
-            self.sound = Some(self.open_sound(wanted, start));
+            let mut sound = self.open_sound(wanted, start);
+            sound.ahead = ahead;
+            self.sound = Some(sound);
             return;
         };
         let latest = self.next_sound.as_ref().unwrap_or(sound);
@@ -1068,10 +1196,12 @@ impl Worker {
             is_loading: self.is_loading,
             reduced_fps: (self.slowness > 1).then(|| self.rate().as_f64().round() as u32),
             problems: self.problems.clone(),
+            moves: self.moves,
         };
         let mut shared = self.shared.state.lock();
         let at_old_position = PlayerState {
             position: shared.position,
+            moves: shared.moves,
             ..state.clone()
         };
         let has_changed = *shared != at_old_position;
@@ -1081,9 +1211,9 @@ impl Worker {
             self.shared.events.publish(PlayerEvent::State(state));
         }
         let is_due = self.clock.is_none() || now.saturating_duration_since(self.told) >= TELL;
-        if self.position != self.told_position && is_due {
+        if (self.position, self.moves) != self.told_position && is_due {
             self.told = now;
-            self.told_position = self.position;
+            self.told_position = (self.position, self.moves);
             let position = PlayerEvent::Position(self.position);
             self.shared.events.publish(position);
         }
@@ -1193,6 +1323,18 @@ impl Worker {
 }
 
 impl Mixer {
+    /// How much further than the others the sound is read that is ahead most. A chain that is about to change counts
+    /// with what it will be.
+    fn latency(&mut self, take: &Take, edit: &Edit, sounds: &[usize]) -> u64 {
+        let of = |index: &usize| {
+            let edited = edit.track(&take.sounds[*index].id).sound;
+            let known = self.sounds.get(index).filter(|voice| voice.edit == edited);
+            let now = known.map(|voice| voice.now.chain.latency());
+            now.unwrap_or_else(|| SoundChain::latency_of(edited)) as u64
+        };
+        sounds.iter().map(of).max().unwrap_or(0)
+    }
+
     /// The next frames, into [`Self::out`].
     fn mix(&mut self, take: &Take, edit: &Edit, view: &PlayView, feed: &SoundFeed, frames: usize) {
         self.out.clear();
@@ -1201,18 +1343,20 @@ impl Mixer {
         for (place, index) in feed.sounds.iter().enumerate() {
             let sound = &take.sounds[*index];
             let edited = edit.track(&sound.id).sound;
-            let (chain, volume) = self
+            let voice = self
                 .sounds
                 .entry(*index)
-                .or_insert_with(|| (SoundChain::new(edited), Ramp::new(0.0)));
-            chain.set(edited);
+                .or_insert_with(|| Voice::new(edited));
             let track = view.tracks.get(&sound.id).copied().unwrap_or_default();
-            let is_on = track.is_shown.unwrap_or(sound.is_on) && !track.is_muted;
-            volume.set(if is_on { gain(track.volume_db) } else { 0.0 });
-            feed.copy(place, &mut self.one);
-            chain.process(&mut self.one);
+            // What is left out will not be heard later either.
+            let is_on = track.is_shown.unwrap_or(sound.is_on)
+                && !track.is_muted
+                && edit.is_kept(&sound.id, sound.in_tile.as_deref());
+            let volume = if is_on { gain(track.volume_db) } else { 0.0 };
+            voice.volume.set(volume);
+            voice.read(edited, feed, place, &mut self.one, &mut self.spare);
             for (out, one) in self.out.chunks_mut(2).zip(self.one.chunks(2)) {
-                let volume = volume.next();
+                let volume = voice.volume.next();
                 for (out, one) in out.iter_mut().zip(one) {
                     *out += one * volume;
                 }
@@ -1224,11 +1368,9 @@ impl Mixer {
         } else {
             0.0
         });
-        let fade = |frame: u64| edit.fade(take.length, time_of(frame));
-        let from = fade(feed.cursor);
-        let by = (fade(feed.cursor + frames as u64) - from) / frames as f32;
-        for (n, frame) in self.out.chunks_mut(2).enumerate() {
-            let volume = self.all.next() * (from + by * n as f32);
+        fade_sound(edit.fades(take.length), feed.cursor, &mut self.out);
+        for frame in self.out.chunks_mut(2) {
+            let volume = self.all.next();
             for sample in frame {
                 *sample *= volume;
             }

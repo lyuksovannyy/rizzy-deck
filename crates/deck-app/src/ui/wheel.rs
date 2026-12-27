@@ -188,6 +188,7 @@ pub(crate) struct Turning {
     is_painted: bool,
     grain: f64,
     reach: (Pixels, Pixels),
+    is_kept: bool,
     at_rest: Option<AtRest>,
 }
 
@@ -210,6 +211,7 @@ impl Turning {
             is_painted: false,
             grain: 0.0,
             reach: (px(0.0), px(0.0)),
+            is_kept: false,
             at_rest: None,
         }
     }
@@ -229,6 +231,13 @@ impl Turning {
     /// Reaches this far over the element to its left and right, and above and below it.
     pub fn reach(mut self, x: Pixels, y: Pixels) -> Self {
         self.reach = (x, y);
+        self
+    }
+
+    /// Keeps the wheel until it pauses, wherever the pointer is. For what goes away from under the pointer as it is
+    /// turned, and lies on something that wants the wheel as well.
+    pub fn kept(mut self) -> Self {
+        self.is_kept = true;
         self
     }
 
@@ -260,7 +269,9 @@ impl Turning {
                     }
                     let is_asked = is_asked(&event.modifiers);
                     note(event, is_asked, cx);
-                    if is_asked && hitbox.should_handle_scroll(window) {
+                    let is_ours =
+                        self.is_kept && cx.global::<Wheel>().owner == Owner::Slider(self.key);
+                    if is_asked && (is_ours || hitbox.should_handle_scroll(window)) {
                         self.turn(event, window, cx);
                     }
                 });

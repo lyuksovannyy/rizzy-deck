@@ -87,6 +87,18 @@ pub enum CaptureError {
         /// What is wrong with it.
         reason: String,
     },
+    /// The picture that the desktop has made of the screen is of no use, and its file could not be deleted.
+    #[error(
+        "{reason}. Your desktop saved a picture of your screen as {}, and it could not be deleted. \
+         Delete it if you do not want it",
+        path.display()
+    )]
+    LeftBehind {
+        /// The file.
+        path: PathBuf,
+        /// What is wrong with the picture.
+        reason: String,
+    },
     /// Options or a source description that make no sense.
     #[error("invalid capture settings: {0}")]
     Invalid(String),

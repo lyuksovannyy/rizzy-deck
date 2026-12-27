@@ -1,4 +1,5 @@
-//! Linux: the desktop portal with PipeWire on Wayland, the X server on X11, V4L2 cameras.
+//! Linux: the desktop portal with PipeWire on Wayland, the X server on X11, V4L2 cameras. Still
+//! pictures come from KWin or the Screenshot portal where they are.
 
 #[cfg(feature = "pipewire")]
 mod cursor;
@@ -7,20 +8,25 @@ mod mapping;
 mod pipewire_stream;
 #[cfg(all(test, feature = "pipewire"))]
 mod pipewire_tests;
-#[cfg(feature = "pipewire")]
 mod portal;
+#[cfg(feature = "pipewire")]
+mod screen_cast;
+mod still;
+#[cfg(test)]
+mod test_bus;
 mod v4l2;
 mod x11;
 
 use crate::error::CaptureError;
 use crate::ffmpeg::FfmpegInput;
 use crate::source::{CaptureOptions, CaptureSource, SourceListing, SourceSpec};
+use crate::still::{Still, StillRequest};
 use crate::stream::CaptureStream;
 use crate::tokens::TokenStore;
 use crate::{PickTarget, Platform, unsupported};
 use deck_core::media::SourceKind;
 use deck_core::platform::PlatformError;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[derive(Debug)]
 pub(crate) struct LinuxPlatform {
@@ -28,7 +34,9 @@ pub(crate) struct LinuxPlatform {
     tokens: TokenStore,
     /// Asked at every listing, over a connection that lives as long as this.
     #[cfg(feature = "pipewire")]
-    portal: portal::Questions,
+    portal: screen_cast::Questions,
+    /// Asked for still pictures.
+    desktop: still::Desktop,
     /// Whether the X server, if there is one, is only there for the windows of X programs.
     wayland: bool,
 }
@@ -38,7 +46,8 @@ impl LinuxPlatform {
         Self {
             tokens,
             #[cfg(feature = "pipewire")]
-            portal: portal::Questions::default(),
+            portal: screen_cast::Questions::default(),
+            desktop: still::Desktop::of_session(),
             wayland: is_wayland(),
         }
     }
@@ -64,7 +73,7 @@ impl LinuxPlatform {
         options: &CaptureOptions,
     ) -> Result<CaptureStream, CaptureError> {
         let address = self.portal.address.clone();
-        portal::open_screen(address, target, key, self.tokens.clone(), options)
+        screen_cast::open_screen(address, target, key, self.tokens.clone(), options)
     }
 
     /// The entries that open the portal's picker.
@@ -201,7 +210,7 @@ impl Platform for LinuxPlatform {
             SourceSpec::Camera { id } => v4l2::open(id, options),
             #[cfg(feature = "pipewire")]
             SourceSpec::PortalCamera { name } => {
-                portal::open_camera(self.portal.address.clone(), name.clone(), options)
+                screen_cast::open_camera(self.portal.address.clone(), name.clone(), options)
             }
             #[cfg(not(feature = "pipewire"))]
             SourceSpec::PortalCamera { .. } => Err(built_without_pipewire()),
@@ -228,6 +237,29 @@ impl Platform for LinuxPlatform {
             }
             _ => Err(unsupported("capturing a portal source with ffmpeg")),
         }
+    }
+
+    fn can_take_still(&self) -> Result<(), CaptureError> {
+        Ok(())
+    }
+
+    fn still(&self, request: &StillRequest, timeout: Duration) -> Result<Still, CaptureError> {
+        if !self.wayland {
+            return x11::still(timeout);
+        }
+        // Remembered like the choice of a source, so that the desktop asks once.
+        const KEY: &str = "still:screen";
+        still::take(&self.desktop, request, timeout, |timeout| {
+            let options = CaptureOptions {
+                cursor: false,
+                timeout,
+                ..CaptureOptions::default()
+            };
+            let began = Instant::now();
+            let stream = self.open_portal(PickTarget::Display, KEY, &options)?;
+            let frame = stream.next_frame(timeout.saturating_sub(began.elapsed()))?;
+            Ok(Still::of_screen(frame, None))
+        })
     }
 
     fn without_question(&self, target: PickTarget) -> Option<SourceSpec> {

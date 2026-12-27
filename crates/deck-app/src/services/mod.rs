@@ -12,14 +12,15 @@
 //! 2. [`Soundboard`], whose player is a source of the mixer, then [`Audio`] and [`Routes`]. The
 //!    [`VoiceChanger`], which works in the effects of the mixer, is there before all of them,
 //! 3. [`Media`]: the screens, and Discord if [`ExperimentalSettings`] say so, then [`Recorder`], then
-//!    [`VirtualCamera`]. [`Playback`] has nothing to start,
+//!    [`VirtualCamera`]. [`Playback`] and [`Exports`] have nothing to start,
 //! 4. [`Input`], then [`Macros`], which press keys through it,
-//! 5. [`Clipboard`], which pastes through [`Input`], too,
-//! 6. [`Ai`] and [`Extensions`], then [`Radial`],
+//! 5. [`Typing`], which follows the focused window, and [`Clipboard`], which pastes through
+//!    [`Input`], too,
+//! 6. [`Ai`], [`Extensions`] and [`Scan`], then [`Radial`],
 //! 7. [`Shortcuts`], last, because the desktop is told of all of them at once.
 //!
 //! A back end that cannot start adds a [`Diagnostic`] to [`Services::diagnostics`] and nothing else
-//! stops. [`headless`] has back ends for tests, which touch no device.
+//! stops. The module `headless` has back ends for tests, which touch no device.
 
 mod ai;
 mod audio;
@@ -30,14 +31,19 @@ mod diagnostics;
 mod discord_channels;
 mod emoji;
 mod experimental;
+mod exports;
 mod extensions;
 mod finder;
+mod fix_layout;
+#[cfg(any(test, feature = "test-support"))]
 pub mod headless;
 pub(crate) mod input;
 mod keybindings;
+mod layouts;
 mod lifecycle;
 mod macros;
 mod media;
+mod nothing;
 mod notify;
 mod overview;
 mod playback;
@@ -48,10 +54,12 @@ mod renamed;
 mod routes;
 mod routing;
 mod saving;
+mod scan;
 mod shortcuts;
 mod soundboard;
 mod state;
 mod system;
+mod typing;
 mod voice;
 
 pub use ai::{Ai, AiNews, AiServiceError, Prompt};
@@ -68,16 +76,22 @@ pub use clipboard::{
     PAUSES, deliver_entries, deliver_place, describe_pause, history_shortcut,
 };
 pub(crate) use deck_core::text::sentence;
+pub(crate) use deliver::deliver_fixed;
 pub use deliver::{Delivery, deliver};
 pub use diagnostics::{Diagnostic, Diagnostics, Severity};
 pub use discord_channels::DiscordChannels;
 pub use emoji::{Emoji, EmojiSettings, StyleRows};
 pub use experimental::ExperimentalSettings;
+pub use exports::{Export, ExportId, ExportState, ExportWork, Exports};
 pub use extensions::Extensions;
 pub(crate) use extensions::{Chosen, ROW_PREFIX};
 pub use finder::{Calculator, CalculatorSettings, Finder};
-pub use input::{Copier, Input, InputServiceError, InputSettings};
+pub use fix_layout::TextToFix;
+pub(crate) use fix_layout::{Origin, fix_layout, replace_selection};
+pub use input::{Copier, HeldModifiers, Input, InputServiceError, InputSettings};
 pub use keybindings::{Binding, Bindings, Keybindings};
+pub use layouts::{FIX, FIX_TEXT, LayoutSettings, Layouts, LayoutsError, NotSwitched};
+pub(crate) use layouts::{shortcut_setting, unreadable_languages};
 pub use lifecycle::Stopped;
 pub(crate) use lifecycle::{Lifecycle, STOP_LIMIT};
 pub use macros::{MacroServiceError, MacroSystem, Macros, Trial, raw_input};
@@ -90,12 +104,14 @@ pub use notify::{Level, Notice, Notifier};
 pub use overview::{Condition, ServiceReport};
 pub use playback::{
     EngineOutput, Loaded, MediaMaker, Playback, PlaybackError, PlaybackSettings, PlaybackSystem,
-    PreviewTask, SilentOutput,
+    PreviewTask, SilentOutput, WriterMaker,
 };
 pub use radial::Radial;
 pub use recorder::{Recorder, Use, ffmpeg_command, is_matched, pictures_of, split_source};
 pub use routes::{RouteError, RouteHealth, RouteInfo, RouteMeters, Routes};
 pub use routing::{PlayingApp, Routing, RoutingServiceError};
+pub use scan::{Reading, SCAN_THREAD, Scan, ScanError, ScanJob, ScanSettings};
+pub(crate) use scan::{can_mark_secrets, deliver_read, deliver_secret, line_count, names_of};
 pub use shortcuts::{
     BindError, BindingFailure, BindingHealth, BindingId, BindingInfo, Capture, CaptureError,
     CaptureUpdate, Combinations, GlobalKeys, KeyUse, OnConflict, OwnedShortcut, ShortcutEvent,
@@ -104,6 +120,8 @@ pub use shortcuts::{
 pub use soundboard::Soundboard;
 pub use state::{ServiceError, ServiceId};
 pub use system::Backends;
+pub(crate) use typing::Typed;
+pub use typing::{OwnWindow, ReaderMaker, Recording, Typing};
 pub use voice::{VoiceChanger, VoiceError};
 
 use crate::cli::RemoteCommand;
@@ -144,6 +162,14 @@ pub enum Request {
     PasteEntry(usize),
     /// Open the emoji picker, or close it if it is open and nothing special was asked for.
     ToggleEmoji(EmojiStart),
+    /// Open the palette with the view that fixes the keyboard layout of a text, and this text in it.
+    FixText(TextToFix),
+    /// Fix what was just typed in the focused window, or the text that is selected there, which was
+    /// typed in the wrong keyboard layout.
+    FixLayout,
+    /// A window of ours is closed and the focus is back. This comes behind what was asked for in that
+    /// window.
+    GiveBack(OwnWindow),
     /// Open the main window or bring it to the front.
     ShowWindow,
     /// Close every window and keep running.
@@ -160,6 +186,8 @@ pub enum Request {
     },
     /// Open the settings, at a setting if one is given.
     OpenSetting(Option<String>),
+    /// Read a text or a code on the screen.
+    Scan(ScanJob),
     /// Show a panel of an extension in the palette.
     ShowPanel(deck_ext::Target),
     /// Invoke a command, and tell the user if it fails.
@@ -168,8 +196,10 @@ pub enum Request {
     Notify(Notice),
     /// Put a text on the clipboard.
     Copy(String),
-    /// End the process.
+    /// End the process, after asking about what is not saved.
     Quit,
+    /// End the process without a question: the session ends, and nobody may be there to answer.
+    End,
     /// End the process and start it again, for a service that can only start with it.
     Restart,
     /// Carry out a command of another process and tell it how it went.
@@ -209,12 +239,18 @@ pub struct Services {
     pub recorder: Recorder,
     /// Playing recordings.
     pub playback: Playback,
+    /// What is being saved in the background.
+    pub exports: Exports,
     /// The virtual camera.
     pub camera: VirtualCamera,
     /// Simulated keys, the focused window, the clipboard.
     pub input: Input,
     /// The clipboard history.
     pub clipboard: Clipboard,
+    /// The keyboard layouts.
+    pub layouts: Layouts,
+    /// Fixing what was just typed.
+    pub typing: Typing,
     /// Macros.
     pub macros: Macros,
     /// Radial menus.
@@ -225,6 +261,8 @@ pub struct Services {
     pub emoji: Emoji,
     /// Extensions.
     pub extensions: Extensions,
+    /// Reading text and codes in pictures.
+    pub scan: Scan,
     /// The search engine of the palette.
     pub finder: Finder,
     /// The keys that the deck itself presses. Whoever presses keys goes through it, and whoever
@@ -244,9 +282,10 @@ impl Global for Services {}
 impl Services {
     /// Services over `settings` with every back end off, and the requests to carry out
     /// ([`crate::shell::install`]). The palette finds no programs and starts none. This is what
-    /// tests of the user interface use, with [`Self::start`] for the back ends they need.
+    /// tests of the user interface use, with [`Self::start`] for the back ends they need, and the window
+    /// that says why the application cannot start.
     pub fn new(paths: Paths, settings: SettingsStore) -> (Self, Receiver<Request>) {
-        Self::build(paths, settings, headless::palette)
+        Self::build(paths, settings, nothing::palette)
     }
 
     /// Services for a real run. [`Self::start`] starts them.
@@ -296,23 +335,44 @@ impl Services {
         );
         let media = Media::new(&settings, &diagnostics, &audio, &states);
         let notify = Notifier::new(requests.clone());
-        let playback = Playback::new(&paths, &recorder, &notify);
+        let reader = typing::ReaderSlot::default();
+        let input = Input::new(
+            &settings,
+            &diagnostics,
+            requests.clone(),
+            &states,
+            &own_input,
+            &reader,
+        );
+        let layouts = Layouts::new(&settings, &diagnostics);
+        let recording = recorder.clone();
+        let exports = Exports::new(&notify, move || {
+            recording
+                .handle()
+                .is_ok_and(|recorder| recorder.is_recording())
+        });
+        let playback = Playback::new(&paths, &settings, &recorder, &exports, &notify);
         let services = Self {
             notify,
             soundboard: Soundboard::new(&settings, &diagnostics, &states),
             camera: VirtualCamera::new(&settings, &diagnostics, &recorder, &media, &states),
             media,
-            input: Input::new(
+            typing: Typing::new(
+                reader,
                 &settings,
-                &diagnostics,
-                requests.clone(),
-                &states,
+                &input,
+                &layouts,
                 &own_input,
+                &diagnostics,
+                &states,
             ),
+            input,
             clipboard: Clipboard::new(&settings, &diagnostics, &states),
+            layouts,
             macros: Macros::new(&diagnostics, &states),
             radial: Radial::new(&settings, &diagnostics, requests.clone(), &states),
             emoji: Emoji::new(&settings, &diagnostics, &states),
+            scan: Scan::new(&settings, &states),
             ai: Ai::new(&paths, &settings, &diagnostics, requests.clone(), &states),
             shortcuts,
             routing,
@@ -321,6 +381,7 @@ impl Services {
             routes,
             recorder,
             playback,
+            exports,
             extensions,
             finder,
             own_input,
@@ -354,6 +415,7 @@ impl Services {
     /// Makes these the services of the application and starts saving the settings.
     pub fn install(self, cx: &mut App) {
         saving::follow(&self, cx);
+        self.layouts.follow_settings(cx);
         cx.set_global(self);
     }
 
@@ -375,8 +437,11 @@ impl Services {
         // Nothing is opened before a recording is watched, so there is nothing to wait for.
         if let Some(system) = backends.playback.take() {
             self.playback.set(system);
-            let playback = self.playback.clone();
+            let (playback, exports) = (self.playback.clone(), self.exports.clone());
             (self.lifecycle).on_stop(ServiceId::Recorder, STOP_LIMIT, move || {
+                if !exports.finish(STOP_LIMIT / 2) {
+                    log::warn!("a recording was still being saved when the application quit");
+                }
                 playback.finish(STOP_LIMIT);
             });
         }
@@ -410,8 +475,12 @@ impl Services {
             windows,
             clipboard,
             clipboard_history,
+            layouts,
+            held_modifiers,
+            typing,
             macros,
             radial,
+            text_reader,
             ai,
             extensions,
             shortcuts,
@@ -423,6 +492,13 @@ impl Services {
         );
         if let Some(copier) = clipboard {
             self.input.set_copier(copier);
+        }
+        if let Some(held) = held_modifiers {
+            self.input.set_held_modifiers(held);
+        }
+        // Opened with the first use.
+        if let Some(open) = layouts {
+            self.layouts.set(open);
         }
         // Their devices are those of the mixer.
         let carrier = audio.clone();
@@ -505,6 +581,11 @@ impl Services {
                 all.input.start_watcher(&open, &all.lifecycle);
             });
         }
+        if let Some(make) = typing {
+            self.step(ServiceId::Typing, move |all| {
+                all.typing.start(&make, &all.shortcuts, &all.lifecycle);
+            });
+        }
         if let Some(system) = macros {
             self.step(ServiceId::Macros, move |all| {
                 all.macros.start(
@@ -542,6 +623,11 @@ impl Services {
                     &all.notify,
                     &all.lifecycle,
                 );
+            });
+        }
+        if let Some(open) = text_reader {
+            self.step(ServiceId::Scan, move |all| {
+                (all.scan).start(&open, &all.diagnostics, &all.lifecycle);
             });
         }
         if let Some(system) = radial {
@@ -613,6 +699,7 @@ impl Services {
     pub fn shutdown(&self) -> Vec<Stopped> {
         // First of all: otherwise it would be heard until the recorder has completed its files.
         self.playback.end();
+        self.exports.end();
         let stopped = self.lifecycle.stop();
         // What was starting undoes itself as soon as it has started.
         if !self.wait_started(STOP_LIMIT) {
@@ -677,9 +764,11 @@ fn register_sections(settings: &SettingsStore, defaults: &SettingsStore) {
         store.register::<CameraSettings>();
         store.register::<InputSettings>();
         store.register::<ClipboardSettings>();
+        store.register::<LayoutSettings>();
         store.register::<deck_radial::RadialSettings>();
         store.register::<deck_ai::AiSettings>();
         store.register::<EmojiSettings>();
+        store.register::<ScanSettings>();
     }
     // The palette adds its own to the real store, with the choices of this system.
     deck_palette::settings::register(defaults, &deck_palette::engines::builtin(), &[]);

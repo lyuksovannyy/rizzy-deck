@@ -23,6 +23,9 @@ pub(crate) fn section_title(section: &str) -> String {
         "ai" => Some(ServiceId::Ai),
         _ => None,
     };
+    if section == "keyboard_layout" {
+        return "Keyboard layout fixing".to_owned();
+    }
     if section == "emoji" {
         // Like its page.
         return "Emojis".to_owned();

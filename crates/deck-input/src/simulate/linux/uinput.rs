@@ -27,7 +27,7 @@ use super::text::{Keys, Typist};
 use crate::display::{Point, Rect};
 use crate::error::{InputError, Result};
 use crate::simulate::{ABS_MAX, Backend, Remainder, TextOptions, abs_value};
-use deck_core::injected::{Out, OwnInput};
+use deck_core::injected::{Out, OwnInput, Private};
 use deck_core::keys::{Key, MouseButton};
 use deck_core::platform::input_devices_allowed;
 use deck_core::shortcut::{Shortcut, Trigger};
@@ -541,6 +541,10 @@ impl Backend for UinputBackend {
 
     fn key(&mut self, key: Key, down: bool) -> Result<()> {
         self.devices.key(key, down)
+    }
+
+    fn private(&self) -> Option<Private> {
+        Some(self.devices.own.private())
     }
 
     fn button(&mut self, button: MouseButton, down: bool) -> Result<()> {

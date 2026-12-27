@@ -2,13 +2,14 @@
 
 use super::level::{Fader, Scale, THICKNESS, decibels, parse_level};
 use super::meter::MeterView;
-use super::widgets::{IconToggle, Typing, ask_name, note, report, value_button};
+use super::widgets::{IconToggle, Typing, note, report, value_button};
 use crate::builtin_keys::{self, BuiltinKey};
 use crate::services::{Audio, ChainTarget, ServiceError, Services};
 use crate::theme::{self, ActiveTokens as _, radius, text, u};
 use crate::ui::SteadyTooltip as _;
 use crate::ui::{
-    EntryMenu as _, FieldMenu as _, confirm, does, icon, keyed_danger, keyed_item, percent,
+    EntryMenu as _, FieldMenu as _, ask_name, confirm, does, icon, keyed_danger, keyed_item,
+    percent,
 };
 use deck_audio::{
     AudioError, ChannelConfig, ChannelId, DeviceInfo, DeviceSelection, Direction, Endpoint, MixId,

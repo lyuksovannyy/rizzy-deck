@@ -22,10 +22,10 @@ use deck_recorder::takes::{
 };
 use deck_recorder::{RecorderError, RecorderSettings};
 use gpui_kit::base::Root;
-use gpui_kit::test::{TestEventExt as _, TestWindowExt as _};
+use gpui_kit::test::{TestEventExt as _, TestQueryExt as _, TestWindowExt as _};
 use gpui_kit::{
     AnyWindowHandle, App, AppContext as _, Context, Entity, HeadlessAppContext, Modifiers,
-    MouseButton, Pixels, Size, Window, point, px, size,
+    MouseButton, Pixels, Role, Size, Window, point, px, size,
 };
 use rizzy_deck::assets::Assets;
 use rizzy_deck::pages::recorder::player::RecordingPlayer;
@@ -225,10 +225,12 @@ fn main() -> Result<()> {
         end: Duration::from_secs(3725),
         ..FakeFile::video(1920, 1080)
     });
-    let (media, sound) = (app.media.clone(), app.speaker.maker());
+    let (media, writer) = (app.media.clone(), app.writer.clone());
+    let sound = app.speaker.maker();
     let backends = Backends {
         playback: Some(PlaybackSystem {
             media: Arc::new(move || Ok(Arc::new(Drawn(media.clone())))),
+            writer: Arc::new(move || Ok(Arc::new(writer.clone()))),
             sound,
         }),
         ..app.backends()
@@ -323,6 +325,7 @@ fn main() -> Result<()> {
     shots.take("player-narrow", size(px(820.0), px(1300.0)), 0, still)?;
     shots.look(Theme::Dark, 1.0)?;
     shots.take("player-stacked", size(px(820.0), px(900.0)), 0, still)?;
+    editor(&mut shots, &own)?;
     let out = shots.out.clone();
     drop(shots);
     drop(app);
@@ -334,6 +337,7 @@ fn main() -> Result<()> {
     let backends = Backends {
         playback: Some(PlaybackSystem {
             media: Arc::new(move || Err(missing())),
+            writer: Arc::new(move || Err(missing())),
             sound: Arc::new(|| Box::new(SilentOutput::new("Nothing is played here."))),
         }),
         ..app.backends()
@@ -353,6 +357,333 @@ fn main() -> Result<()> {
     shots.take("recorder-no-ffmpeg-list", WINDOW, 0, still)?;
     println!("{}", shots.out.display());
     Ok(())
+}
+
+/// Trimming, saving and versions.
+fn editor(shots: &mut Shots<'_>, own: &Path) -> Result<()> {
+    let split = own.join("split");
+    for (index, name) in ["Microphone Mix", "Spotify", "Game", "Voice chat"]
+        .into_iter()
+        .enumerate()
+    {
+        std::fs::write(split.join(format!("{name}.flac")), sound(754, index as f32))?;
+    }
+    let edit = |window: &mut Window, cx: &mut App, player: &Entity<RecordingPlayer>| {
+        player.read(cx).focus_handle().focus(window, cx);
+        presses(window, cx, player, &[Press::Edit]);
+    };
+    let trim = |window: &mut Window, cx: &mut App, player: &Entity<RecordingPlayer>| {
+        let skip = Press::Skip;
+        presses(window, cx, player, &[skip(95), Press::SetStart, skip(317)]);
+        presses(window, cx, player, &[Press::SetEnd, skip(-140)]);
+    };
+    let keys = |keys: &'static [&'static str]| {
+        move |window: &mut Window, cx: &mut App, _: &Entity<RecordingPlayer>| {
+            for key in keys {
+                window.press(key, cx);
+                window.render_frame(cx);
+            }
+        }
+    };
+    let click = |id: &'static str| {
+        move |window: &mut Window, cx: &mut App, _: &Entity<RecordingPlayer>| window.click(id, cx)
+    };
+    shots.steps("player-edit", WINDOW, 0, vec![Box::new(edit)])?;
+    shots.steps(
+        "player-trim",
+        WINDOW,
+        0,
+        vec![Box::new(edit), Box::new(trim)],
+    )?;
+    shots.steps(
+        "player-trim-large",
+        LARGE,
+        0,
+        vec![
+            Box::new(edit),
+            Box::new(trim),
+            Box::new(keys(&["=", "=", "="])),
+        ],
+    )?;
+    for (name, key) in [
+        ("player-save-menu", None),
+        ("player-unsaved", Some("escape")),
+    ] {
+        let last: Step = match key {
+            Some(key) => {
+                Box::new(move |window: &mut Window, cx: &mut App, _: &_| window.press(key, cx))
+            }
+            None => Box::new(click("save-menu")),
+        };
+        shots.steps(name, WINDOW, 0, vec![Box::new(edit), Box::new(trim), last])?;
+    }
+    for (name, size) in [
+        ("player-trim-smallest", SMALLEST),
+        ("player-trim-stacked", size(px(820.0), px(900.0))),
+    ] {
+        shots.steps(name, size, 0, vec![Box::new(edit), Box::new(trim)])?;
+    }
+
+    effects(shots, &edit)?;
+    texts(shots, &edit)?;
+
+    // Something that is written takes a while.
+    shots.app.writer.take_time(Duration::from_secs(4));
+    let save: Vec<Step> = vec![Box::new(edit), Box::new(trim), Box::new(keys(&["ctrl-s"]))];
+    shots.steps("player-saving", WINDOW, 0, save)?;
+    let finish = |shots: &mut Shots<'_>| {
+        while shots.app.services.exports.is_busy() {
+            settle_closed(&mut shots.cx);
+        }
+    };
+    finish(shots);
+    shots.app.writer.take_time(Duration::ZERO);
+    let shorter = |window: &mut Window, cx: &mut App, player: &Entity<RecordingPlayer>| {
+        let keys = [Press::Skip(40), Press::SetStart];
+        presses(window, cx, player, &keys);
+    };
+    let save: Vec<Step> = vec![
+        Box::new(edit),
+        Box::new(shorter),
+        Box::new(keys(&["ctrl-s"])),
+        Box::new(|_, _, _| std::thread::sleep(Duration::from_millis(500))),
+        Box::new(keys(&["escape"])),
+    ];
+    shots.steps("player-versions", WINDOW, 0, save)?;
+    finish(shots);
+    let menu = |window: &mut Window, cx: &mut App, _: &Entity<RecordingPlayer>| {
+        window.right_click(("version", 2_u32), cx);
+    };
+    shots.steps("player-version-menu", WINDOW, 0, vec![Box::new(menu)])?;
+    let chosen = |window: &mut Window, cx: &mut App, _: &Entity<RecordingPlayer>| {
+        window.click(("version", 3_u32), cx);
+    };
+    shots.steps(
+        "player-version-delete",
+        WINDOW,
+        0,
+        vec![Box::new(chosen), Box::new(keys(&["delete"]))],
+    )?;
+    let replace = |window: &mut Window, cx: &mut App, _: &Entity<RecordingPlayer>| {
+        let elements = window.elements().into_iter();
+        let mut items = elements.filter(|item| item.role() == Some(Role::MenuItem));
+        let item = items.find(|item| item.label().is_some_and(|label| label.contains("in place")));
+        if let Some(at) = item.map(|item| item.bounds().center()) {
+            window.pointer_move(at, None, cx);
+            window.pointer_down(at, MouseButton::Left, cx);
+            window.pointer_up(at, MouseButton::Left, cx);
+        }
+    };
+    let steps: Vec<Step> = vec![
+        Box::new(edit),
+        Box::new(trim),
+        Box::new(click("save-menu")),
+        Box::new(replace),
+    ];
+    shots.steps("player-replace", WINDOW, 0, steps)?;
+    shots.steps("player-versions-smallest", SMALLEST, usize::MAX, vec![])?;
+    shots.look(Theme::Light, 1.0)?;
+    shots.steps(
+        "player-trim-light",
+        WINDOW,
+        0,
+        vec![Box::new(edit), Box::new(trim)],
+    )?;
+    shots.look(Theme::Dark, 2.0)?;
+    shots.steps(
+        "player-trim-narrow",
+        size(px(820.0), px(1300.0)),
+        0,
+        vec![Box::new(edit), Box::new(trim)],
+    )?;
+    shots.look(Theme::Dark, 1.0)
+}
+
+/// Texts on a video, being typed, chosen and pulled.
+fn texts(
+    shots: &mut Shots<'_>,
+    edit: &(impl Fn(&mut Window, &mut App, &Entity<RecordingPlayer>) + Copy + 'static),
+) -> Result<()> {
+    let add = |window: &mut Window, cx: &mut App, player: &Entity<RecordingPlayer>| {
+        presses(window, cx, player, &[Press::Skip(120), Press::AddText]);
+    };
+    let write = |words: &'static str| {
+        move |window: &mut Window, cx: &mut App, _: &Entity<RecordingPlayer>| {
+            window.input(words, cx);
+        }
+    };
+    let look = |window: &mut Window, cx: &mut App, _: &Entity<RecordingPlayer>| {
+        window.click("text-bold", cx);
+        window.press("escape", cx);
+    };
+    let begun = || -> Vec<Step> {
+        vec![
+            Box::new(*edit),
+            Box::new(add),
+            Box::new(write("The new menu opens at the pointer")),
+        ]
+    };
+    let two = || -> Vec<Step> {
+        let mut steps = begun();
+        steps.push(Box::new(look));
+        steps.push(Box::new(add));
+        steps.push(Box::new(write("Release 2.0")));
+        steps.push(Box::new(
+            |window: &mut Window, cx: &mut App, _: &Entity<RecordingPlayer>| {
+                window.press("escape", cx);
+                for _ in 0..30 {
+                    window.press("shift-up", cx);
+                }
+            },
+        ));
+        steps
+    };
+    shots.steps("player-text", WINDOW, 0, begun())?;
+    shots.steps("player-texts-large", LARGE, 0, two())?;
+
+    let mut menu = two();
+    menu.push(Box::new(
+        |window: &mut Window, cx: &mut App, _: &Entity<RecordingPlayer>| {
+            window.right_click(("text", 0_usize), cx);
+        },
+    ));
+    shots.steps("player-text-menu", WINDOW, 0, menu)?;
+    let mut held = two();
+    held.push(Box::new(
+        |window: &mut Window, cx: &mut App, _: &Entity<RecordingPlayer>| {
+            let at = window.find(("text-box", 1_usize)).bounds().center();
+            window.pointer_move(at, None, cx);
+            window.pointer_down(at, MouseButton::Left, cx);
+            window.render_frame(cx);
+            let to = at + point(px(3.0), px(20.0));
+            window.pointer_move(to, Some(MouseButton::Left), cx);
+        },
+    ));
+    shots.steps("player-text-held", WINDOW, 0, held)?;
+    shots.steps("player-text-smallest", SMALLEST, 0, begun())
+}
+
+/// Effects on a video and a sound, one of which is left out.
+fn effects(
+    shots: &mut Shots<'_>,
+    edit: &(impl Fn(&mut Window, &mut App, &Entity<RecordingPlayer>) + Copy + 'static),
+) -> Result<()> {
+    let open = |window: &mut Window, cx: &mut App, player: &Entity<RecordingPlayer>| {
+        presses(window, cx, player, &[Press::Skip(120)]);
+        click_label(window, "Effects", cx);
+    };
+    let row = |row: usize| {
+        move |window: &mut Window, cx: &mut App, _: &Entity<RecordingPlayer>| {
+            window.click(("effect", row), cx);
+        }
+    };
+    let slide = |label: &'static str, share: f32| {
+        move |window: &mut Window, cx: &mut App, _: &Entity<RecordingPlayer>| {
+            let all = window.elements().into_iter();
+            let mut found = all.filter(|element| element.label() == Some(label));
+            if let Some(slider) = found.next_back() {
+                let bounds = slider.bounds();
+                let at = point(bounds.left() + bounds.size.width * share, bounds.center().y);
+                window.pointer_move(at, None, cx);
+                window.pointer_down(at, MouseButton::Left, cx);
+                window.pointer_up(at, MouseButton::Left, cx);
+            }
+        }
+    };
+    let click = |id: &'static str| {
+        move |window: &mut Window, cx: &mut App, _: &Entity<RecordingPlayer>| {
+            window.click(id, cx);
+        }
+    };
+    // Some rows are out of view, where the keys go as well.
+    let keys = |key: &'static str, times: usize| {
+        move |window: &mut Window, cx: &mut App, _: &Entity<RecordingPlayer>| {
+            for _ in 0..times {
+                window.press(key, cx);
+            }
+        }
+    };
+    let look = || -> Vec<Step> {
+        vec![
+            Box::new(*edit),
+            Box::new(open),
+            Box::new(row(3)),
+            Box::new(click("include")),
+            Box::new(row(2)),
+            Box::new(slide("Saturation", 0.0)),
+            Box::new(slide("Blur", 0.4)),
+        ]
+    };
+    let heard = || -> Vec<Step> {
+        let mut steps = look();
+        steps.push(Box::new(row(2)));
+        steps.push(Box::new(keys("down", 2)));
+        steps.push(Box::new(slide("Volume", 0.9)));
+        steps.push(Box::new(click("reducenoise")));
+        steps
+    };
+    let mut whole = heard();
+    whole.push(Box::new(row(4)));
+    whole.push(Box::new(keys("up", 4)));
+    whole.push(Box::new(slide("Fade in", 0.2)));
+    shots.steps("player-effects", WINDOW, 0, look())?;
+    shots.steps("player-effects-large", LARGE, 0, look())?;
+    shots.steps("player-effects-sound", WINDOW, 0, heard())?;
+    shots.steps("player-effects-whole", WINDOW, 0, whole)?;
+    let begun: Vec<Step> = vec![Box::new(*edit), Box::new(open)];
+    shots.steps("player-effects-smallest", SMALLEST, 0, begun)?;
+    let mut tracks = heard();
+    tracks.push(Box::new(
+        |window: &mut Window, cx: &mut App, _: &Entity<RecordingPlayer>| {
+            click_label(window, "Tracks", cx);
+        },
+    ));
+    shots.steps("player-effects-tracks", WINDOW, 0, tracks)
+}
+
+fn click_label(window: &mut Window, label: &str, cx: &mut App) {
+    let mut all = window.elements().into_iter();
+    let Some(found) = all.rfind(|element| element.label() == Some(label)) else {
+        return;
+    };
+    let at = found.bounds().center();
+    window.pointer_move(at, None, cx);
+    window.pointer_down(at, MouseButton::Left, cx);
+    window.pointer_up(at, MouseButton::Left, cx);
+}
+
+fn presses(window: &mut Window, cx: &mut App, player: &Entity<RecordingPlayer>, presses: &[Press]) {
+    player.update(cx, |player, cx| {
+        for press in presses {
+            player.press(*press, false, window, cx);
+        }
+    });
+}
+
+/// So many seconds of something that rises and falls, as a WAV file. What reads it looks at the content and not at
+/// the name.
+fn sound(seconds: u32, kind: f32) -> Vec<u8> {
+    const RATE: u32 = 4000;
+    let bytes = seconds * RATE * 2;
+    let mut file = Vec::with_capacity(bytes as usize + 44);
+    file.extend(b"RIFF");
+    file.extend((bytes + 36).to_le_bytes());
+    file.extend(b"WAVEfmt ");
+    file.extend(16_u32.to_le_bytes());
+    file.extend([1_u16, 1].map(u16::to_le_bytes).concat());
+    file.extend([RATE, RATE * 2].map(u32::to_le_bytes).concat());
+    file.extend([2_u16, 16].map(u16::to_le_bytes).concat());
+    file.extend(b"data");
+    file.extend(bytes.to_le_bytes());
+    for at in 0..seconds * RATE {
+        let time = at as f32 / RATE as f32;
+        let words = (time * (0.7 + kind * 0.2)).sin().max(0.0);
+        let parts = (time * 0.021 + kind * 2.0).sin() * 0.5 + 0.5;
+        let level = words * parts * (0.7 + 0.3 * (time * 3.1).sin());
+        let sample = level * (time * 1300.0).sin() * 30_000.0;
+        file.extend((sample as i16).to_le_bytes());
+    }
+    file
 }
 
 /// Shows the newest recording of a folder with the real ffmpeg.
@@ -398,6 +729,8 @@ fn context(app: &Headless) -> HeadlessAppContext {
     cx
 }
 
+type Step = Box<dyn FnOnce(&mut Window, &mut App, &Entity<RecordingPlayer>)>;
+
 struct Shots<'a> {
     cx: HeadlessAppContext,
     out: PathBuf,
@@ -424,7 +757,18 @@ impl Shots<'_> {
         name: &str,
         size: Size<Pixels>,
         row: usize,
-        act: impl FnOnce(&mut Window, &mut App, &Entity<RecordingPlayer>),
+        act: impl FnOnce(&mut Window, &mut App, &Entity<RecordingPlayer>) + 'static,
+    ) -> Result<()> {
+        self.steps(name, size, row, vec![Box::new(act)])
+    }
+
+    /// The same with several things to do, each when what the one before has started is over.
+    fn steps(
+        &mut self,
+        name: &str,
+        size: Size<Pixels>,
+        row: usize,
+        steps: Vec<Step>,
     ) -> Result<()> {
         let cx = &mut self.cx;
         let entry = pages::find("recorder").ok_or("no such page")?;
@@ -455,8 +799,11 @@ impl Shots<'_> {
             }
         })?;
         ready(cx, window, &page)?;
-        let player = page.read_with(cx, |page, _| page.recording_player().cloned());
-        if let Some(player) = player {
+        for act in steps {
+            let player = page.read_with(cx, |page, _| page.recording_player().cloned());
+            let Some(player) = player else {
+                break;
+            };
             cx.update_window(window, |_, window, cx| {
                 window.render_frame(cx);
                 act(window, cx, &player);
@@ -479,8 +826,12 @@ impl Shots<'_> {
             .set(&PlaybackSettings::default())?;
         for recording in ["split", "five"] {
             let root = self.app.services.settings.get::<RecorderSettings>();
-            let view = root.output_folder().join(recording).join("view.json");
-            let _ = std::fs::remove_file(view);
+            let folder = root.output_folder().join(recording);
+            let _ = std::fs::remove_file(folder.join("view.json"));
+            // Neither does a draft stay.
+            if !folder.join("versions").exists() {
+                let _ = std::fs::remove_file(folder.join("edits.json"));
+            }
         }
         Ok(())
     }

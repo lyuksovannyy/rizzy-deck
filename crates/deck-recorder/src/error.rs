@@ -98,9 +98,40 @@ pub enum RecorderError {
     /// None of the files of a recording is there.
     #[error("the files of this recording were moved or deleted")]
     NothingToPlay,
-    /// A part of the application that is still to be written.
-    #[error("{0} is not possible in this version yet")]
-    NotYet(&'static str),
+    /// The folder belongs to another program, or to a newer version of this one.
+    #[error("nothing can be changed in the folder of this recording; save it somewhere else")]
+    NotKept,
+    /// Its files are others now than those that were edited.
+    #[error("the recording was replaced meanwhile; make the changes again")]
+    Replaced,
+    /// The trim leaves nothing, or everything is left out.
+    #[error("nothing is left to be saved")]
+    NothingToSave,
+    /// The folder for a copy is that of the recording itself.
+    #[error("choose a folder outside of the recording")]
+    InsideRecording,
+    /// The version was deleted.
+    #[error("there is no version {0} any more")]
+    UnknownVersion(u32),
+    /// A file was written and is not what it should be. It was not used.
+    #[error("{} was not written well: {problem}", file.display())]
+    BadFile {
+        /// The file.
+        file: PathBuf,
+        /// What is wrong with it.
+        problem: String,
+    },
+    /// Not all of a file could be read, and what is missing would be lost with the original.
+    #[error(
+        "{} is damaged or was cut off ({problem}); the old files were kept, save it as a version instead",
+        file.display()
+    )]
+    Damaged {
+        /// The file.
+        file: PathBuf,
+        /// What ffmpeg said about it.
+        problem: String,
+    },
     /// The recorder has shut down.
     #[error("the recorder is not running")]
     Closed,

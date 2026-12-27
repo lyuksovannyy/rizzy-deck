@@ -37,6 +37,8 @@ GPUI. Every other crate is UI-free, so it builds and tests in seconds.
 | `deck-ai` | AI: HTTP APIs and local CLI harnesses (claude, codex, omp, pi, custom), streaming |
 | `deck-hotkeys` | Global shortcuts: XDG portal, X11, Windows, macOS |
 | `deck-input` | Input simulation and focused-window detection |
+| `deck-layout` | Which layout a text was typed in: tables, conversion, language data |
+| `deck-typing` | Reads what is typed for the layout fix: observes only, opt-in, a short buffer in protected memory. No key leaves it, in the API or in a log. Never a shortcut back end; only `deck-app` may use it |
 | `deck-macros` | Macro model and engine (pushie-compatible) |
 | `deck-clipboard` | Clipboard history: watching and setting the clipboard per OS, pins, hidden passwords and sensitive text, search, limits, the store on disk. It never logs content |
 | `deck-radial` | Radial menus: model, geometry, sessions, pointer capture per OS |
@@ -44,9 +46,10 @@ GPUI. Every other crate is UI-free, so it builds and tests in seconds.
 | `deck-audio` | Devices, streams, resampling, the mixer graph (channels; monitor, stream and microphone mixes), meters |
 | `deck-routing` | Virtual audio devices, per-app stream routing, microphone rules per OS |
 | `deck-soundboard` | Sound library, decoding, playback voices |
-| `deck-capture` | Screen, window, camera and audio capture per OS |
-| `deck-recorder` | Scenes, compositor, encoders, per-source recording, instant replay, playing recordings (`takes`) |
+| `deck-capture` | Screen, window, camera and audio capture per OS, and single pictures of the screen |
+| `deck-recorder` | Scenes, compositor, encoders, per-source recording, instant replay, playing and editing recordings (`takes`) |
 | `deck-vcam` | Virtual camera output |
+| `deck-vision` | Reading pictures on this machine: QR codes and barcodes and what is in them, text through the Tesseract program, its languages and how to install them. What was read is never logged |
 | `deck-sunbird` | Protocol and receiver for Discord sources; the Sunbird plugin is in `sunbird-plugin/` |
 | `deck-sunbird-native` | The plugin's native library, loaded into Discord: taps the decoded media and serves `deck-sunbird`. It must never panic, block or write outside its own folders there; see its crate documentation. `deck-app` builds and includes it only with `RIZZY_DECK_BUNDLE_PLUGIN=1` (`crates/deck-app/build.rs`), and `sunbird-plugin/scripts/install.sh` builds and installs it alone |
 | `deck-ext` | Native Shell extension host |
@@ -103,7 +106,8 @@ Rules for every view:
   an input hook: the desktop treats a virtual mouse as a real one, and a test once clicked all over the user's
   screen. Tests and examples of that kind are written, marked `#[ignore = "creates input devices: run only
   when asked by the user"]`, and not run. Test the logic through a fake device layer instead. When running the
-  real app, set `RIZZY_DECK_NO_INPUT_DEVICES=1`.
+  real app, set `RIZZY_DECK_NO_INPUT_DEVICES=1`. Nor read it: never run code that opens `/dev/input`,
+  installs a keyboard hook or tap, or sets `RIZZY_DECK_READ_MY_KEYS`.
 - **Nor the clipboard, the sound or the shortcuts.** Do not read or change the user's clipboard, change the
   default devices, nodes or links of the audio session, or register global shortcuts in the user's session.
   Run the real app only in a nested or headless compositor with its own D-Bus session and PipeWire and a

@@ -3,8 +3,7 @@
 use super::RecorderPage;
 use super::widgets::{Tone, choice, choice_with, field, hint, note};
 use deck_recorder::{
-    AUDIO_BITRATES, AudioCodec, AudioFileFormat, AudioSupport, BitDepth, Container,
-    RecorderSettings, SampleRate,
+    AUDIO_BITRATES, AudioCodec, AudioFileFormat, BitDepth, Container, RecorderSettings, SampleRate,
 };
 use gpui_kit::*;
 
@@ -205,7 +204,7 @@ impl RecorderPage {
 
     /// Shows the page as with an ffmpeg that has only these encoders, for tests and pictures.
     #[cfg(any(test, feature = "test-support"))]
-    pub fn pretend_sounds(&mut self, sounds: AudioSupport, cx: &mut Context<Self>) {
+    pub fn pretend_sounds(&mut self, sounds: deck_recorder::AudioSupport, cx: &mut Context<Self>) {
         self.output.sounds = Some(sounds);
         cx.notify();
     }

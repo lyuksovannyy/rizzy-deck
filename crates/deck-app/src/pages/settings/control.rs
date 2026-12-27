@@ -2,13 +2,16 @@
 
 use super::appearance;
 use super::entries::{EntryKind, EntryList};
+use super::layout;
 use super::linked::{self, DeviceSetting, Owner};
+use super::typing::{self, TypingSetup};
 use crate::commands::TOGGLE_PALETTE;
-use crate::services::{BindError, BindingId, OnConflict, Services};
+use crate::services::{BindError, BindingId, FIX, OnConflict, Services};
 use crate::theme::{self, ActiveTokens as _, text, u};
+use crate::ui::list_field::place_of;
 use crate::ui::{
-    DISABLED, EntryMenu as _, FieldMenu as _, Segmented, ShortcutField, ShortcutFieldEvent, does,
-    icon, number, percent,
+    DISABLED, EntryMenu as _, FieldMenu as _, ListChanged, ListField, ListKind, Named as _,
+    Segmented, ShortcutField, ShortcutFieldEvent, does, icon, number, percent,
 };
 use deck_core::accent::Accent;
 use deck_core::settings::{Appearance, SettingDescriptor, SettingKind};
@@ -127,6 +130,10 @@ pub struct SettingControl {
     error: Option<SharedString>,
     /// Puts the draft into the store after a pause.
     typing: Option<Task<()>>,
+    /// The keyboard layouts there are, for the settings about them.
+    layouts: Option<SharedString>,
+    /// Whether the switch works, for the one that needs a setup.
+    setup: Option<Entity<TypingSetup>>,
 }
 
 /// See [`SettingControl::shown`].
@@ -145,8 +152,15 @@ enum Kind {
     Segments,
     Select(Entity<SelectState<Vec<Choice>>>),
     Shortcut(Entity<ShortcutField>),
+    /// The shortcut of a command, which is no value of the store.
+    Command(Entity<ShortcutField>),
     Color(Entity<ColorPickerState>),
     List(Entity<InputState>),
+    /// Applications, one by one or in a few words.
+    Apps {
+        list: Entity<ListField>,
+        is_open: bool,
+    },
     /// The entries of a table, below the text of the setting.
     Entries(Entity<EntryList>),
     /// Another page has the editor.
@@ -197,6 +211,24 @@ impl SettingControl {
         cx.on_release(|this, cx| this.commit_draft(cx)).detach();
         let focus = cx.focus_handle();
         let dark = cx.tokens().dark;
+        if layout::names_layouts(&setting.id) {
+            let services = Services::global(cx).clone();
+            let known = cx.background_spawn(async move { layout::layouts(&services) });
+            cx.spawn(async move |this, cx| {
+                let known = known.await;
+                // Fails when the control is gone.
+                let _ = this.update(cx, |this: &mut Self, cx| {
+                    this.layouts = known;
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
+        let setup = (setting.id == typing::SWITCH).then(|| {
+            let setup = cx.new(TypingSetup::new);
+            cx.observe(&setup, |_, _, cx| cx.notify()).detach();
+            setup
+        });
         Self {
             setting,
             values,
@@ -206,6 +238,8 @@ impl SettingControl {
             draft: false,
             error: None,
             typing: None,
+            layouts: None,
+            setup,
         }
     }
 
@@ -218,6 +252,24 @@ impl SettingControl {
         match setting.id.as_str() {
             "appearance.theme" => return Kind::Theme,
             "appearance.accent" => return Kind::Accent(Self::color_picker(value, window, cx)),
+            layout::SHORTCUT => {
+                let title = setting.title.clone();
+                let field = ShortcutField::for_command(title, FIX.into(), window, cx);
+                return Kind::Command(field);
+            }
+            layout::APPS => {
+                let (title, apps) = (setting.title.clone(), texts(value));
+                let list =
+                    cx.new(|cx| ListField::new(ListKind::Apps, title, "None", apps, window, cx));
+                cx.subscribe(&list, |this, _, ListChanged(apps), cx| {
+                    this.commit(apps.clone(), cx);
+                })
+                .detach();
+                return Kind::Apps {
+                    list,
+                    is_open: false,
+                };
+            }
             id => {
                 if let Some(owner) = Owner::of(id) {
                     return Kind::Linked(owner);
@@ -310,7 +362,10 @@ impl SettingControl {
             }
             SettingKind::Color => Kind::Color(Self::color_picker(value, window, cx)),
             SettingKind::List => {
-                let field = cx.new(|cx| InputState::new(window, cx).placeholder("Add an entry"));
+                let field = cx.new(|cx| {
+                    let placeholder = layout::placeholder(&setting.id).unwrap_or("Add an entry");
+                    InputState::new(window, cx).placeholder(placeholder)
+                });
                 cx.subscribe_in(&field, window, |this, _, event, window, cx| {
                     if matches!(event, InputEvent::PressEnter { .. }) {
                         this.add_item(window, cx);
@@ -464,7 +519,16 @@ impl SettingControl {
 
     /// Whether it needs a line of its own, below the text of the setting.
     pub fn is_wide(&self) -> bool {
-        matches!(self.kind, Kind::Entries(_))
+        matches!(
+            self.kind,
+            Kind::Entries(_) | Kind::Apps { is_open: true, .. }
+        )
+    }
+
+    /// What to show below the setting, over the whole width.
+    pub(super) fn below(&self, cx: &App) -> Option<AnyView> {
+        let setup = self.setup.as_ref()?;
+        (!setup.read(cx).is_empty()).then(|| setup.clone().into())
     }
 
     /// What is wrong with the last value entered.
@@ -484,11 +548,15 @@ impl SettingControl {
     }
 
     /// What to say about the setting instead of its description, if there is something.
-    pub fn note(&self, cx: &App) -> Option<&'static str> {
+    pub fn note(&self, cx: &App) -> Option<SharedString> {
         if self.setting.id == GLASS && !theme::blur_supported(cx) {
-            return Some("This desktop does not blur windows, so they stay solid.");
+            return Some("This desktop does not blur windows, so they stay solid.".into());
         }
-        self.unavailable(cx)
+        if let Some(layouts) = &self.layouts {
+            return Some(format!("{} {layouts}", self.setting.description).into());
+        }
+        let unavailable = self.unavailable(cx).map(Into::into);
+        unavailable.or_else(|| layout::note(&self.setting.id, cx))
     }
 
     /// Gives the control the keyboard. Works before the control was drawn, too.
@@ -500,7 +568,9 @@ impl SettingControl {
             Kind::Select(select) => {
                 select.update(cx, |select, cx| select.focus(window, cx));
             }
-            Kind::Shortcut(field) => field.focus_handle(cx).focus(window, cx),
+            Kind::Shortcut(field) | Kind::Command(field) => {
+                field.focus_handle(cx).focus(window, cx);
+            }
             Kind::Color(picker) => picker.focus_handle(cx).focus(window, cx),
             Kind::Entries(list) => list.update(cx, |list, cx| list.focus(window, cx)),
             Kind::Unknown => {}
@@ -508,6 +578,7 @@ impl SettingControl {
             Kind::Toggle
             | Kind::Slider(_)
             | Kind::Segments
+            | Kind::Apps { .. }
             | Kind::Linked(_)
             | Kind::Device(_)
             | Kind::Theme
@@ -556,6 +627,8 @@ impl SettingControl {
             Kind::Shortcut(field) => field.read(cx).value() == as_shortcut(value),
             Kind::Toggle
             | Kind::Segments
+            | Kind::Command(_)
+            | Kind::Apps { .. }
             | Kind::List(_)
             | Kind::Entries(_)
             | Kind::Linked(_)
@@ -785,7 +858,12 @@ impl SettingControl {
             }
             // It draws what the store has, too.
             Kind::Entries(list) => list.update(cx, |_, cx| cx.notify()),
-            Kind::Toggle
+            Kind::Apps { list, .. } => {
+                let apps = texts(value.as_ref());
+                list.update(cx, |list, cx| list.set_entries(apps, cx));
+            }
+            Kind::Command(_)
+            | Kind::Toggle
             | Kind::Segments
             | Kind::List(_)
             | Kind::Linked(_)
@@ -952,7 +1030,8 @@ impl SettingControl {
                         .text_size(u(text::BODY)),
                 )
                 .into_any_element(),
-            Kind::Shortcut(field) => field.clone().into_any_element(),
+            Kind::Shortcut(field) | Kind::Command(field) => field.clone().into_any_element(),
+            Kind::Apps { list, is_open } => self.render_apps(list, *is_open, cx),
             Kind::Color(picker) => {
                 let color = picker.read(cx).value();
                 crate::ui::color_button(picker, color, false, Vec::new(), title, window, cx)
@@ -968,6 +1047,7 @@ impl SettingControl {
                     .gap(u(2.0))
                     .children(items.iter().enumerate().map(|(index, item)| {
                         let text = SharedString::from(as_text(item));
+                        let entry = item.clone();
                         div()
                             .id(("item", index))
                             .test_support()
@@ -997,9 +1077,12 @@ impl SettingControl {
                                 None,
                                 |_, _, _| {},
                                 move |this, menu, _, _| {
-                                    let item = PopupMenuItem::new("Remove").danger();
+                                    let (item, entry) =
+                                        (PopupMenuItem::new("Remove").danger(), entry.clone());
                                     menu.item(does(this, item, move |this, _, cx| {
-                                        this.remove_item(index, cx);
+                                        if let Some(at) = place_of(&this.items(cx), index, &entry) {
+                                            this.remove_item(at, cx);
+                                        }
                                     }))
                                 },
                             )
@@ -1110,10 +1193,58 @@ impl SettingControl {
         }
     }
 
+    /// How many applications there are, or all of them.
+    fn render_apps(
+        &self,
+        list: &Entity<ListField>,
+        is_open: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let label = if is_open { "Done" } else { "Edit\u{2026}" };
+        let toggle = Button::new("edit-apps")
+            .outline()
+            .small()
+            .named(label)
+            .accessibility_label(format!("{}: {label}", self.setting.title))
+            .on_click(cx.listener(|this, _, _, cx| {
+                if let Kind::Apps { is_open, .. } = &mut this.kind {
+                    *is_open = !*is_open;
+                    cx.notify();
+                }
+            }));
+        if is_open {
+            return self
+                .focus_scope(false)
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(u(8.0))
+                .child(list.clone())
+                .child(div().flex().child(toggle))
+                .into_any_element();
+        }
+        let apps = texts(self.value(cx).as_ref());
+        self.focus_scope(false)
+            .flex()
+            .items_center()
+            .gap(u(12.0))
+            .child(
+                div()
+                    .text_color(cx.tokens().text_secondary)
+                    .child(layout::summary(&apps)),
+            )
+            .child(toggle)
+            .into_any_element()
+    }
+
     /// Whether there is something to reset, and the button for it.
     fn can_reset(&self) -> bool {
         // Its own page resets a linked one, and to lose a list takes more than a click.
-        let can_reset = !matches!(self.kind, Kind::Linked(_) | Kind::Entries(_));
+        let can_reset = !matches!(
+            self.kind,
+            Kind::Linked(_) | Kind::Entries(_) | Kind::Command(_)
+        );
         let changed = can_reset && self.values.is_default(&self.setting.id) == Some(false);
         changed || self.draft && self.error.is_some()
     }
@@ -1122,7 +1253,7 @@ impl SettingControl {
     /// a shortcut.
     pub(crate) fn menu(this: &Entity<Self>, menu: PopupMenu, cx: &App) -> PopupMenu {
         let menu = match &this.read(cx).kind {
-            Kind::Shortcut(field) => ShortcutField::menu(field, menu, cx),
+            Kind::Shortcut(field) | Kind::Command(field) => ShortcutField::menu(field, menu, cx),
             _ => menu,
         };
         if !this.read(cx).can_reset() {
@@ -1159,6 +1290,12 @@ fn as_text(value: &Value) -> String {
         Value::String(text) => text.clone(),
         value => as_number(value).map_or_else(|| value.to_string(), number),
     }
+}
+
+/// The texts of a list.
+fn texts(value: Option<&Value>) -> Vec<String> {
+    let items = value.and_then(Value::as_array);
+    items.into_iter().flatten().map(as_text).collect()
 }
 
 fn as_shortcut(value: Option<&Value>) -> Option<Shortcut> {

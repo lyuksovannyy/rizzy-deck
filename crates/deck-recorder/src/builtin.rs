@@ -29,6 +29,26 @@ const PULSE: Duration = Duration::from_millis(100);
 /// Larger images are scaled down when they are loaded.
 const MAX_IMAGE_SIDE: u32 = 8192;
 
+/// The fonts of the system and the letters that were drawn. Looking for them takes a while and much memory, so
+/// they are kept.
+static FONTS: LazyLock<Mutex<(FontSystem, SwashCache)>> =
+    LazyLock::new(|| Mutex::new((FontSystem::new(), SwashCache::new())));
+
+/// The names of the font families that a [`TextSource`] can have, in order. The first time it blocks while the
+/// fonts of the system are looked for, which can take a second.
+pub fn font_families() -> Vec<String> {
+    let fonts = FONTS.lock();
+    let faces = fonts.0.db().faces();
+    let mut names: Vec<String> = faces
+        .filter_map(|face| Some(face.families.first()?.0.clone()))
+        // macOS hides the fonts of its own windows like this.
+        .filter(|name| !name.starts_with('.'))
+        .collect();
+    names.sort_by_cached_key(|name| (name.to_lowercase(), name.clone()));
+    names.dedup();
+    names
+}
+
 /// Opens images, colors, text and test signals itself and everything else through `P`.
 #[derive(Debug, Clone, Default)]
 pub struct BuiltinSources<P> {
@@ -85,7 +105,7 @@ fn frame(
         .map_err(|error| SourceError::Failed(error.to_string()))
 }
 
-fn solid(Rgb { r, g, b }: Rgb) -> Result<VideoFrame, SourceError> {
+pub(crate) fn solid(Rgb { r, g, b }: Rgb) -> Result<VideoFrame, SourceError> {
     frame(2, 2, [b, g, r, 255].repeat(4), Duration::ZERO)
 }
 
@@ -113,15 +133,26 @@ fn load_image(path: &Path) -> Result<VideoFrame, SourceError> {
     frame(width, height, pixels, Duration::ZERO)
 }
 
-/// Draws text on a transparent picture just large enough for it.
-fn draw_text(source: &TextSource) -> Result<VideoFrame, SourceError> {
-    // Looking for the system's fonts takes a while and much memory, so they are kept.
-    static FONTS: LazyLock<Mutex<(FontSystem, SwashCache)>> =
-        LazyLock::new(|| Mutex::new((FontSystem::new(), SwashCache::new())));
+/// The size with which a text is drawn, whatever it asks for.
+pub(crate) fn letter_size(size: u32) -> u32 {
+    size.clamp(4, 1000)
+}
+
+/// The empty pixels on each side of a drawn text: italic letters and accents reach beyond the box of their line.
+pub(crate) fn text_margin(size: u32) -> u32 {
+    (letter_size(size) as f32 * 0.15).ceil() as u32
+}
+
+/// Draws text on a transparent picture just large enough for it, or as wide as its lines may be.
+pub(crate) fn draw_text(source: &TextSource) -> Result<VideoFrame, SourceError> {
     let mut fonts = FONTS.lock();
     let (fonts, glyphs) = &mut *fonts;
+    if fonts.db().is_empty() {
+        // Shaping panics without any.
+        return Err(SourceError::Failed("no font is installed".to_owned()));
+    }
 
-    let size = source.size.clamp(4, 1000) as f32;
+    let size = letter_size(source.size) as f32;
     let mut buffer = Buffer::new(fonts, Metrics::relative(size, 1.25));
     let mut buffer = buffer.borrow_with(fonts);
     let family = match source.font.trim() {
@@ -169,8 +200,7 @@ fn draw_text(source: &TextSource) -> Result<VideoFrame, SourceError> {
     buffer.shape_until_scroll(false);
     let bottom = |line: cosmic_text::LayoutRun<'_>| line.line_top + line.line_height;
     let height = buffer.layout_runs().map(bottom).fold(1.0f32, f32::max);
-    // Italic letters and accents reach beyond the box of their line.
-    let margin = (size * 0.15).ceil() as i32;
+    let margin = text_margin(source.size) as i32;
     let width = limit.unwrap_or(width + 1.0).ceil() as i32 + 2 * margin;
     let height = height.ceil().min(MAX_IMAGE_SIDE as f32) as i32 + 2 * margin;
 

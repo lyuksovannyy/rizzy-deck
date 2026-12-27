@@ -151,6 +151,7 @@ fn deck_with(change: impl FnOnce(&mut PaletteDeps)) -> Deck {
         ]),
         usage_file: Some(dir.path().join("usage.json")),
         start: Start::default(),
+        more_settings: Vec::new(),
     };
     change(&mut deps);
     Deck {

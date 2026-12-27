@@ -4,7 +4,9 @@ use crate::browsers::BrowserId;
 use deck_core::command::Invocation;
 use deck_core::shortcut::Shortcut;
 use deck_core::toml;
+use deck_layout::LayoutId;
 use serde::{Deserialize, Serialize};
+use std::fmt;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
@@ -152,6 +154,24 @@ pub enum View {
     Page(String),
 }
 
+/// A text whose keyboard layout was fixed. It can be a password, so `Debug` does not show it.
+#[derive(Clone, PartialEq, Eq)]
+pub struct FixedText {
+    /// The text. Never log it.
+    pub text: String,
+    /// The layout to switch to afterwards; `None` leaves the active one.
+    pub layout: Option<LayoutId>,
+}
+
+/// Without the text.
+impl fmt::Debug for FixedText {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FixedText")
+            .field("layout", &self.layout)
+            .finish_non_exhaustive()
+    }
+}
+
 /// What happens when a row is chosen. [`Palette::perform`](crate::Palette::perform) carries it out.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Action {
@@ -168,6 +188,11 @@ pub enum Action {
     },
     /// Put text on the clipboard.
     CopyText(String),
+    /// Paste a text into the window that had the keyboard before the palette, and then switch the
+    /// keyboard layout if it names one.
+    PasteText(FixedText),
+    /// Put a text on the clipboard and switch the keyboard layout, where keys cannot be pressed.
+    CopyAndSwitch(FixedText),
     /// Open a file or directory with its default program.
     OpenPath(PathBuf),
     /// Show a file in the file manager.
@@ -232,7 +257,7 @@ impl ItemAction {
 }
 
 /// A row.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct Item {
     /// Identifies the row between queries, as "provider:name". Usage counts and aliases go by it.
     pub id: String,
@@ -261,6 +286,23 @@ pub struct Item {
     /// The id of another row that a use counts for: a search made of the query counts for the row of
     /// its engine, without what was searched.
     pub usage_id: Option<String>,
+}
+
+/// A row that is not [tracked](Item::tracked) is made of what the user typed, so of it there is only
+/// the id.
+impl fmt::Debug for Item {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut item = f.debug_struct("Item");
+        item.field("id", &self.id).field("section", &self.section);
+        if self.tracked {
+            item.field("title", &self.title)
+                .field("subtitle", &self.subtitle)
+                .field("score", &self.score)
+                .field("primary", &self.primary)
+                .field("secondary", &self.secondary);
+        }
+        item.finish_non_exhaustive()
+    }
 }
 
 impl Item {

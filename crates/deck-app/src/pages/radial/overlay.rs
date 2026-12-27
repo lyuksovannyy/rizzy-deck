@@ -16,9 +16,9 @@
 
 use super::ring::{self, Face, Look, Motion};
 use crate::bridge;
-use crate::services::Services;
 use crate::services::radial::{Aimed, OpenMenu, Placement, RadialNews};
-use crate::shell::APP_ID;
+use crate::services::{OwnWindow, Services};
+use crate::shell::{APP_ID, screen_window};
 use crate::theme::Tokens;
 use deck_core::keys::MouseButton as DeckButton;
 use deck_radial::cursor::{Aim, Feel, Frame as Shapes, Shape};
@@ -37,9 +37,9 @@ const PAGE: f32 = 60.0;
 /// A ring this close to the pointer, in pixels, is at the pointer.
 const SAME_PLACE: f64 = 4.0;
 
-/// The open overlay.
+/// The open overlay, and what keeps the clicks on it from counting as clicks in the app below.
 #[derive(Default)]
-struct Overlay(Slot);
+struct Overlay(Slot, Option<OwnWindow>);
 
 #[derive(Default)]
 enum Slot {
@@ -66,8 +66,18 @@ pub(super) fn install(cx: &mut App) {
 
 fn follow(news: RadialNews, cx: &mut App) {
     match news {
-        RadialNews::Opened(menu) => open(*menu, cx),
-        RadialNews::Closed(_) => close(cx),
+        RadialNews::Opened(menu) => {
+            let unread = Services::global(cx).typing.overlay();
+            // The one of a menu that was open until now goes after it.
+            let _last = cx.global_mut::<Overlay>().1.replace(unread);
+            open(*menu, cx);
+        }
+        RadialNews::Closed(_) => {
+            if let Some(unread) = cx.global_mut::<Overlay>().1.take() {
+                crate::shell::give_back(unread, cx);
+            }
+            close(cx);
+        }
         change => match &mut cx.global_mut::<Overlay>().0 {
             Slot::Closed => {}
             Slot::Opening(_, missed) => missed.push(change),
@@ -183,13 +193,9 @@ fn frames(menu: &OpenMenu, cx: &App) -> Vec<Frame> {
 fn wayland_frames(menu: &OpenMenu, reach: f64, cx: &App) -> Vec<Frame> {
     use gpui_kit::layer_shell::{Anchor, KeyboardInteractivity, Layer, LayerShellOptions};
 
-    // By name: what GPUI says about the place and the size of a Wayland display is wrong as soon
-    // as one is scaled (gpui-fast-linux 0.1.24). The names are how it makes the ids.
     let screen = menu.placement.screen.as_ref().and_then(|screen| {
-        let wanted = uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_DNS, screen.name.as_bytes());
-        let displays = cx.displays();
-        let display = (displays.iter()).find(|display| display.uuid().ok() == Some(wanted))?;
-        Some((display.id(), screen.bounds))
+        let display = screen_window::wayland_display(&screen.name, cx)?;
+        Some((display, screen.bounds))
     });
     let layer = |anchor, margin| {
         WindowKind::LayerShell(LayerShellOptions {
@@ -271,16 +277,7 @@ fn popup_frame(menu: &OpenMenu, reach: f64, cx: &App) -> Frame {
             bounds.size.height.into(),
         )
     };
-    let displays = cx.displays();
-    let display = wanted
-        .and_then(|at| {
-            let is_there = |display: &&std::rc::Rc<dyn PlatformDisplay>| {
-                area_of(display.as_ref()).contains(at)
-            };
-            displays.iter().find(is_there).cloned()
-        })
-        .or_else(|| cx.primary_display())
-        .or_else(|| displays.first().cloned());
+    let display = screen_window::display_at(wanted.map(|at| (at.x, at.y)), cx);
     let side = 2.0 * reach;
     let area = (display.as_ref()).map_or(Rect::new(0.0, 0.0, side, side), |display| {
         area_of(display.as_ref())

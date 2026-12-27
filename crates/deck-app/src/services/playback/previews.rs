@@ -152,7 +152,7 @@ impl Previews {
             let (folder, reads) = match &work {
                 None => return,
                 Some(Work::Look(order) | Work::Make(order, _)) => {
-                    let reads = playback.0.reading.begin(&order.halt);
+                    let reads = playback.0.reading.begin(&order.folder, &order.halt);
                     (order.folder.clone(), reads)
                 }
             };

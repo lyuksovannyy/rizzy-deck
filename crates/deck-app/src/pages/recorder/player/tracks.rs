@@ -4,6 +4,7 @@ use super::super::studio::main_width;
 use super::super::text::{bytes, sentence, track_kind};
 use super::super::widgets::{PANEL_INSET, icon_button};
 use super::actions::{Entry, Offer, opening, own};
+use super::effects::{Control, Tab, Target};
 use super::{RecordingPlayer, Standing};
 use crate::theme::{ActiveTokens as _, text, u};
 use crate::ui::{SteadyTooltip as _, icon, number};
@@ -25,11 +26,21 @@ const HEADING: f32 = 32.0;
 const BELOW: f32 = 4.0;
 /// How much of the height the list may take, beside the list of recordings.
 const SHARE: f32 = 0.38;
+/// The same while the timeline is there, or little would be left of the videos.
+const SHARE_EDITING: f32 = 0.2;
+/// With the effects or the texts, whose fields are more.
+const SHARE_PANEL: f32 = 0.32;
+/// The height of the choice between this list, the effects and the texts, and of the last two.
+const TABS: f32 = 36.0;
+const PANEL: f32 = 224.0;
 /// With less room than this the sizes of the files are left out.
 const NARROW: f32 = 460.0;
 
+/// What is said about something that is left out.
+const NOT_SAVED: &str = "Not saved";
+
 /// A volume as the user reads it.
-fn decibels(db: f32) -> String {
+pub(super) fn decibels(db: f32) -> String {
     if db <= SILENT_DB {
         return "Off".into();
     }
@@ -48,9 +59,19 @@ impl RecordingPlayer {
             || take.sounds.iter().any(|sound| !sound.is_on);
         let heading = if has_others { HEADING } else { 0.0 };
         let height = count as f32 * ROW + heading + BELOW;
+        let tab = self.tab();
+        let height = match tab {
+            Some(Tab::Tracks) => TABS + height,
+            Some(_) => TABS + PANEL,
+            None => height,
+        };
         let mut style = StyleRefinement::default().w_full().flex_none().h(u(height));
         if self.standing == Standing::Beside {
-            style = style.max_h(relative(SHARE));
+            style = style.max_h(relative(match tab {
+                Some(Tab::Tracks) => SHARE_EDITING,
+                Some(_) => SHARE_PANEL,
+                None => SHARE,
+            }));
         }
         Some(self.tracks.clone().cached(style).into_any_element())
     }
@@ -60,6 +81,24 @@ impl RecordingPlayer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let below = match self.tab() {
+            Some(Tab::Text) => self.render_text_panel(window, cx),
+            Some(Tab::Effects) => self.render_effects_panel(window, cx),
+            _ => self.render_list(window, cx),
+        };
+        match self.render_tabs(cx) {
+            Some(tabs) => div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .child(div().h(u(TABS)).flex_none().px(u(PANEL_INSET)).child(tabs))
+                .child(div().flex_1().min_h_0().child(below))
+                .into_any_element(),
+            None => below,
+        }
+    }
+
+    fn render_list(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let Some(take) = self.take.clone() else {
             return div().into_any_element();
         };
@@ -201,7 +240,13 @@ impl RecordingPlayer {
             None => {
                 let size = tile.size().filter(|_| !is_narrow);
                 let size = size.map(|(width, height)| format!("{width} \u{d7} {height}"));
-                let facts: Vec<_> = size.into_iter().chain([bytes(tile.bytes)]).collect();
+                let is_kept = !self.is_editing() || self.is_kept(Target::Video(at));
+                let last = if is_kept {
+                    bytes(tile.bytes)
+                } else {
+                    NOT_SAVED.into()
+                };
+                let facts: Vec<_> = size.into_iter().chain([last]).collect();
                 about(facts.join("  \u{b7}  "), cx).into_any_element()
             }
         };
@@ -248,7 +293,8 @@ impl RecordingPlayer {
                 cx,
             );
         }
-        let track = self.view.track(&sound.id);
+        let volume = self.shown_volume(sound);
+        let is_kept = !self.is_editing() || self.is_kept(Target::Sound(at));
         let is_heard = self.is_heard(sound);
         let name = sound.label.clone();
         let state = if is_heard { "volume-2" } else { "volume-x" };
@@ -258,11 +304,15 @@ impl RecordingPlayer {
         let middle = if let Some(problem) = self.problem_with(&with) {
             self.render_problem(index, "Can\u{2019}t play this sound", problem, cx)
         } else {
-            let slider = self.volume_of(sound, track.volume_db, window, cx);
-            let look = Slider::new(&slider).accessibility_label(format!("Volume of {name}"));
-            let slider = crate::ui::wheel_slider(&slider, 1.0, look, cx);
-            let size = (!is_narrow).then(|| {
+            let slider = self.volume_of(sound, volume, window, cx);
+            let is_locked = self.is_editing() && self.is_locked();
+            let look = Slider::new(&slider)
+                .disabled(is_locked)
+                .accessibility_label(format!("Volume of {name}"));
+            let slider = crate::ui::wheel_slider(&slider, (!is_locked).then_some(1.0), look, cx);
+            let size = (!is_narrow || !is_kept).then(|| {
                 let size = match sound.in_tile {
+                    _ if !is_kept => NOT_SAVED.to_owned(),
                     Some(_) => String::new(),
                     None => bytes(sound.bytes),
                 };
@@ -275,7 +325,7 @@ impl RecordingPlayer {
                 .items_center()
                 .gap(u(8.0))
                 .child(div().w(u(width)).flex_none().child(slider))
-                .child(about(decibels(track.volume_db), cx).w(u(56.0)).text_right())
+                .child(about(decibels(volume), cx).w(u(56.0)).text_right())
                 .children(size)
                 .into_any_element()
         };
@@ -318,7 +368,7 @@ impl RecordingPlayer {
         change: impl FnOnce(&mut TrackView),
     ) {
         self.view.change_track(id, change);
-        self.unsaved.0 = true;
+        self.unsaved.view = true;
         self.changed(cx);
     }
 
@@ -332,7 +382,7 @@ impl RecordingPlayer {
         let wanted = db.clamp(SILENT_DB, MAX_DB);
         if let Some(slider) = self.volumes.get(&sound.id) {
             let slider = slider.clone();
-            if (slider.read(cx).value().start() - wanted).abs() > 0.3 {
+            if (slider.read(cx).value().start() - wanted).abs() > 0.05 {
                 slider.update(cx, |slider, cx| slider.set_value(wanted, window, cx));
             }
             return slider;
@@ -345,7 +395,12 @@ impl RecordingPlayer {
                 .default_value(wanted)
         });
         let id = sound.id.clone();
-        cx.subscribe(&slider, move |this, _, event, cx| {
+        cx.subscribe_in(&slider, window, move |this, _, event, window, cx| {
+            if this.is_editing() {
+                // There it is what is saved, and can be undone.
+                this.on_slider(Control::Volume, &id, event, window, cx);
+                return;
+            }
             let (SliderEvent::Change(value) | SliderEvent::Release(value)) = event;
             let db = value.start();
             if (this.view.track(&id).volume_db - db).abs() > 0.05 {

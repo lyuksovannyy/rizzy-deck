@@ -173,15 +173,79 @@ impl Waveform {
         path: impl AsRef<Path>,
         cache: impl AsRef<Path>,
     ) -> Result<Self, DecodeError> {
-        match load_json::<Self>(cache.as_ref()) {
-            Ok(waveform) if waveform.is_valid() => return Ok(waveform),
-            Ok(_) => {}
-            Err(error) if error.is_not_found() => {}
-            Err(error) => log::warn!("ignoring a waveform cache file: {error}"),
+        let (path, cache) = (path.as_ref(), cache.as_ref());
+        if let Some(waveform) = Self::load(cache) {
+            return Ok(waveform);
         }
         let waveform = Self::compute(path)?;
-        waveform.store(cache.as_ref());
+        waveform.store(cache);
         Ok(waveform)
+    }
+
+    /// The same for a file that may be hours long. `None` as soon as `goes_on` says no, which it is asked many
+    /// times a second.
+    pub fn load_or_compute_while(
+        path: impl AsRef<Path>,
+        cache: impl AsRef<Path>,
+        goes_on: &dyn Fn() -> bool,
+    ) -> Result<Option<Self>, DecodeError> {
+        let (path, cache) = (path.as_ref(), cache.as_ref());
+        if let Some(waveform) = Self::load(cache) {
+            return Ok(Some(waveform));
+        }
+        let rate = probe(path)?.sample_rate;
+        let waveform = guard(path, || {
+            let mut reader = SoundReader::open(path, rate)?;
+            let mut builder = Builder::new();
+            while let Some(block) = reader.next_block()? {
+                if !goes_on() {
+                    return Ok(None);
+                }
+                builder.push(block);
+            }
+            Ok(Some(builder.finish(rate)))
+        })?;
+        if let Some(waveform) = &waveform {
+            waveform.store(cache);
+        }
+        Ok(waveform)
+    }
+
+    /// The same for a sound that somebody else reads. `next` gives left and right samples of `sample_rate`, one block
+    /// after the other, and none at the end; `None` from it gives all of it up, and nothing is cached.
+    pub fn load_or_collect(
+        cache: impl AsRef<Path>,
+        sample_rate: u32,
+        next: &mut dyn FnMut(&mut Vec<f32>) -> Option<()>,
+    ) -> Option<Self> {
+        let cache = cache.as_ref();
+        if let Some(waveform) = Self::load(cache) {
+            return Some(waveform);
+        }
+        let mut builder = Builder::new();
+        let mut block = Vec::new();
+        loop {
+            block.clear();
+            next(&mut block)?;
+            if block.is_empty() {
+                break;
+            }
+            builder.push(&block);
+        }
+        let waveform = builder.finish(sample_rate);
+        waveform.store(cache);
+        Some(waveform)
+    }
+
+    fn load(cache: &Path) -> Option<Self> {
+        match load_json::<Self>(cache) {
+            Ok(waveform) => Some(waveform).filter(Self::is_valid),
+            Err(error) if error.is_not_found() => None,
+            Err(error) => {
+                log::warn!("ignoring a waveform cache file: {error}");
+                None
+            }
+        }
     }
 
     pub(crate) fn store(&self, cache: &Path) {
@@ -214,6 +278,21 @@ impl Waveform {
     pub fn volume_for_level(&self, level: f32) -> f32 {
         let loudest = self.max_level();
         if loudest > 0.0 { level / loudest } else { 1.0 }
+    }
+
+    /// The peak of what lies between two times. Silent where the file has nothing.
+    pub fn between(&self, from: Duration, to: Duration) -> Peak {
+        let covers = self.frames_per_peak as f64 / f64::from(self.sample_rate.max(1));
+        let index = |time: Duration| (time.as_secs_f64() / covers.max(f64::MIN_POSITIVE)) as usize;
+        let from = index(from);
+        let part = self.peaks.get(from..).unwrap_or_default();
+        let part = &part[..part.len().min(index(to).saturating_sub(from).max(1))];
+        let squares: f32 = part.iter().map(|p| p.rms * p.rms).sum();
+        Peak {
+            min: part.iter().fold(0.0, |v: f32, p| v.min(p.min)),
+            max: part.iter().fold(0.0, |v: f32, p| v.max(p.max)),
+            rms: (squares / part.len().max(1) as f32).sqrt(),
+        }
     }
 
     /// Exactly `columns` peaks for drawing, each covering an equal share of the file.
@@ -270,6 +349,52 @@ mod tests {
         assert_eq!(waveform.peaks[0].rms, 0.25);
         assert_eq!(waveform.volume_for_level(1.0), 4.0);
         assert_eq!(waveform.columns(7).len(), 7);
+    }
+
+    #[test]
+    fn a_part_of_the_time_has_its_own_peak() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = ramp_wav(dir.path(), "ramp.wav", 48_000, 2, 50_000);
+        let waveform = Waveform::compute(&path).unwrap();
+        let ms = Duration::from_millis;
+        assert!(waveform.between(ms(0), ms(100)).max > 0.9);
+        assert!(waveform.between(ms(600), ms(650)).max < 0.2);
+        assert_eq!(waveform.between(ms(2000), ms(3000)), Peak::default());
+    }
+
+    #[test]
+    fn a_long_file_can_be_given_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = constant_wav(dir.path(), "c.wav", 0.5, 4_000);
+        let cache = dir.path().join("c.json");
+        let given_up = Waveform::load_or_compute_while(&path, &cache, &|| false).unwrap();
+        assert!(given_up.is_none() && !cache.exists());
+        let made = Waveform::load_or_compute_while(&path, &cache, &|| true).unwrap();
+        assert_eq!(made, Some(Waveform::compute(&path).unwrap()));
+        assert!(cache.exists());
+        let known = Waveform::load_or_compute_while(&path, &cache, &|| false).unwrap();
+        assert_eq!(known, made);
+    }
+
+    #[test]
+    fn a_sound_can_be_read_by_somebody_else() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("c.json");
+        let given_up = Waveform::load_or_collect(&cache, 48_000, &mut |_| None);
+        assert!(given_up.is_none() && !cache.exists());
+        let mut left = 10;
+        let mut next = |block: &mut Vec<f32>| {
+            if left > 0 {
+                left -= 1;
+                block.resize(9600, 0.5);
+            }
+            Some(())
+        };
+        let made = Waveform::load_or_collect(&cache, 48_000, &mut next).unwrap();
+        assert_eq!(made.duration(), Duration::from_secs(1));
+        assert_eq!(made.max_level(), 0.5);
+        let known = Waveform::load_or_collect(&cache, 48_000, &mut |_| None);
+        assert_eq!(known, Some(made));
     }
 
     #[test]

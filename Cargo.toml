@@ -44,6 +44,13 @@ opt-level = 3
 [profile.dev.package.deck-radial]
 opt-level = 3
 
+# Reading codes and pictures is many times slower without it.
+[profile.dev.package.deck-vision]
+opt-level = 3
+
+[profile.dev.package.rxing]
+opt-level = 3
+
 [profile.release]
 lto = "thin"
 codegen-units = 4

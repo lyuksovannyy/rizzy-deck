@@ -52,6 +52,8 @@ services! {
     Input = "Simulated input",
     /// The focused window.
     Windows = "Focused window",
+    /// Fixing what was just typed in the wrong keyboard layout.
+    Typing = "Fixing what you type",
     /// Global shortcuts.
     Shortcuts = "Global shortcuts",
     /// Language models and conversations.
@@ -60,6 +62,8 @@ services! {
     Discord = "Discord sources",
     /// The emoji picker.
     Emoji = "Emoji picker",
+    /// Reading text and codes in pictures.
+    Scan = "Text recognition",
     /// Native Shell extensions.
     Extensions = "Extensions",
     /// The file with the settings.

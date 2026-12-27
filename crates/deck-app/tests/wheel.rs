@@ -24,12 +24,14 @@ use rizzy_deck::pages::Page;
 use rizzy_deck::pages::app_router::AppRouterPage;
 use rizzy_deck::pages::mixer::MixerPage;
 use rizzy_deck::pages::radial::RadialPage;
+use rizzy_deck::pages::recorder::player::RecordingPlayer;
 use rizzy_deck::pages::recorder::{RecorderPage, Tab as Panel, View};
 use rizzy_deck::pages::settings::SettingsPage;
 use rizzy_deck::pages::soundboard::SoundboardPage;
 use rizzy_deck::services::headless::{FakeSound, Headless, settle};
 use rizzy_deck::services::{Backends, ChainTarget};
 use sound::{FakeAudio, RoutesAudio};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -594,35 +596,268 @@ fn the_recorder_goes_by_a_decibel_and_a_percent(cx: &mut TestAppContext) {
     assert!((20.0 * gain.log10() + 2.0).abs() < 0.01, "{gain}");
 }
 
-#[gpui_kit::test]
-fn the_player_goes_by_a_second_a_decibel_and_a_percent(cx: &mut TestAppContext) {
-    let folder = tempfile::tempdir().unwrap();
+/// The player with a recording of ten seconds.
+fn player<'a>(
+    folder: &Path,
+    app: &mut Headless,
+    cx: &'a mut TestAppContext,
+) -> Hand<'a, RecorderPage> {
     let made = Made {
         videos: &[("Wide", (1920, 1080)), ("Left", (1920, 1080))],
         sounds: &["Microphone", "Music"],
         ..Made::default()
     };
-    let recordings = folder.path().join("recordings");
-    playing::write(&recordings.join("one"), 1_000_000, &made);
-    let mut app = Headless::prepare(folder.path()).unwrap();
+    playing::write(&folder.join("recordings").join("one"), 1_000_000, &made);
     app.media.set_others(FakeFile {
         sounds: 1,
         ..FakeFile::video(1920, 1080)
     });
     let backends = app.backends();
     app.run(backends).unwrap();
-    let mut hand = Hand::<RecorderPage>::open(&app, cx);
+    let mut hand = Hand::<RecorderPage>::open(app, cx);
     let page = hand.page.clone();
     page.update(hand.cx, |page, cx| page.show(View::Recordings, cx));
-    let window = hand.window;
-    settle(hand.cx, "the first pictures", |cx| {
-        cx.update_window(window, |_, window, cx| window.render_frame(cx))
-            .unwrap();
-        page.read_with(cx, |page, cx| {
-            let player = page.recording_player();
-            player.is_some_and(|player| player.read(cx).has_pictures())
+    hand.wait_for_pictures();
+    hand
+}
+
+impl Hand<'_, RecorderPage> {
+    fn wait_for_pictures(&mut self) {
+        let (window, page) = (self.window, self.page.clone());
+        settle(self.cx, "the first pictures", |cx| {
+            cx.update_window(window, |_, window, cx| window.render_frame(cx))
+                .unwrap();
+            page.read_with(cx, |page, cx| {
+                let player = page.recording_player();
+                player.is_some_and(|player| player.read(cx).has_pictures())
+            })
+        });
+    }
+
+    fn ask<T>(&self, ask: impl FnOnce(&RecordingPlayer) -> T) -> T {
+        self.page.read_with(self.cx, |page, cx| {
+            ask(page.recording_player().unwrap().read(cx))
         })
+    }
+
+    /// Gives the player the keyboard, and presses these.
+    fn press(&mut self, keys: &[&'static str]) {
+        let focus = self.ask(RecordingPlayer::focus_handle);
+        self.act(|window, cx| focus.focus(window, cx));
+        for key in keys {
+            self.act(|window, cx| window.press(key, cx));
+        }
+    }
+
+    fn edit(&mut self) {
+        self.press(&["e"]);
+        self.wait_for_pictures();
+        assert!(self.ask(RecordingPlayer::is_editing));
+    }
+
+    fn click_label(&mut self, label: &str) {
+        let found = self.see(label, |element| element.label() == Some(label));
+        let at = found.bounds().center();
+        self.act(|window, cx| {
+            window.pointer_move(at, None, cx);
+            window.pointer_down(at, MouseButton::Left, cx);
+            window.pointer_up(at, MouseButton::Left, cx);
+        });
+    }
+
+    /// The part of the time that the timeline shows.
+    fn seen(&self) -> std::ops::Range<Duration> {
+        let timeline = self.ask(|player| player.timeline().unwrap());
+        timeline.read_with(self.cx, |timeline, _| timeline.seen())
+    }
+
+    fn trim(&self) -> (u64, Option<u64>) {
+        self.ask(|player| (player.edit().start_ms, player.edit().end_ms))
+    }
+}
+
+#[gpui_kit::test]
+fn the_effects_on_a_recording_go_by_what_they_show(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let mut app = Headless::prepare(folder.path()).unwrap();
+    let mut hand = player(folder.path(), &mut app, cx);
+    hand.edit();
+    hand.click_label("Effects");
+    for label in ["Brightness", "Contrast", "Saturation"] {
+        hand.check(label, 1.0);
+    }
+    hand.turn("Blur", 5.0, ctrl());
+    hand.check("Blur", 1.0);
+    let look = hand.ask(|player| player.edit().track("Wide").look);
+    assert!((look.brightness + 0.02).abs() < 1e-5, "{look:?}");
+    assert!((look.blur - 0.03).abs() < 1e-5, "{look:?}");
+
+    // A turn is one step back, however many notches it has.
+    hand.wait(LATER);
+    let at = hand.slider("Contrast").bounds().center();
+    for _ in 0..3 {
+        hand.turn_at(at, 1.0, ctrl());
+        hand.wait(Duration::from_millis(50));
+    }
+    hand.assert_value("Contrast", 1.0);
+    hand.wait(LATER);
+    hand.press(&["ctrl-z"]);
+    hand.assert_value("Contrast", -2.0);
+
+    hand.act(|window, cx| window.click(("effect", 0_usize), cx));
+    for label in ["Fade in", "Fade out"] {
+        hand.turn(label, 5.0, ctrl());
+        hand.check(label, 0.1);
+    }
+    for _ in 0..3 {
+        hand.turn("Fade in", 1.0, ctrl_shift());
+    }
+    let fades = hand.ask(|player| (player.edit().fade_in_ms, player.edit().fade_out_ms));
+    assert_eq!(fades, (330, 300));
+
+    // Whole, two videos, then the sounds.
+    hand.act(|window, cx| window.click(("effect", 3_usize), cx));
+    hand.check("Volume", 1.0);
+    let volume = |hand: &Hand<RecorderPage>| {
+        hand.ask(|player| player.edit().track("Microphone").sound.volume_db)
+    };
+    assert_eq!(volume(&hand), -2.0);
+
+    // The same volume in the list of tracks. A small change that is taken back is not where the next one starts.
+    hand.click_label("Tracks");
+    let label = "Volume of Microphone";
+    hand.assert_value(label, -2.0);
+    hand.turn(label, -2.0, ctrl_shift());
+    assert!((volume(&hand) + 2.2).abs() < 1e-4, "{}", volume(&hand));
+    hand.wait(LATER);
+    hand.press(&["ctrl-z"]);
+    hand.turn(label, -1.0, ctrl());
+    assert_eq!(volume(&hand), -3.0);
+    assert_eq!(
+        hand.ask(|player| player.view().track("Microphone").volume_db),
+        0.0
+    );
+}
+
+#[gpui_kit::test]
+fn the_timeline_zooms_and_its_ends_go_by_a_picture(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let mut app = Headless::prepare(folder.path()).unwrap();
+    let mut hand = player(folder.path(), &mut app, cx);
+    hand.edit();
+    let whole = Duration::ZERO..Duration::from_secs(10);
+    let middle = hand.see("the timeline", |element| {
+        element.path().last() == Some(&"timeline".into())
     });
+    let middle = middle.bounds().center();
+    hand.wait(LATER);
+    hand.turn_at(middle, 1.0, ctrl());
+    let near = hand.seen();
+    assert!(near.start > whole.start && near.end < whole.end, "{near:?}");
+    assert_eq!(hand.ask(RecordingPlayer::position), Duration::ZERO);
+    // It goes on zooming when an end comes under the pointer.
+    hand.wait(Duration::from_millis(100));
+    for _ in 0..4 {
+        hand.turn_at(middle, -5.0, ctrl());
+    }
+    assert_eq!(hand.seen(), whole);
+    let on_start = hand.slider("Start").bounds().center();
+    hand.turn_at(on_start, 1.0, ctrl());
+    assert_eq!(hand.trim(), (0, None));
+    assert_ne!(hand.seen(), whole);
+    hand.turn_at(on_start, -5.0, ctrl());
+    assert_eq!(hand.seen(), whole);
+
+    // Sixty pictures a second.
+    hand.turn("Start", 1.0, ctrl());
+    assert_eq!(hand.trim(), (16, None));
+    hand.turn("Start", 2.0, ctrl());
+    assert_eq!(hand.trim(), (50, None));
+    hand.turn("Start", -1.0, ctrl());
+    assert_eq!(hand.trim(), (33, None));
+    hand.turn("Start", -1.0, Modifiers::default());
+    assert_eq!(hand.trim(), (33, None));
+    hand.turn("End", -3.0, ctrl());
+    assert_eq!(hand.trim(), (33, Some(9950)));
+    assert_eq!(hand.seen(), whole, "it does not zoom there");
+    for _ in 0..10 {
+        hand.turn("End", 1.0, ctrl_shift());
+    }
+    assert_eq!(hand.trim(), (33, Some(9966)), "ten tenths");
+    hand.wait(LATER);
+    hand.press(&["ctrl-z", "ctrl-z"]);
+    assert_eq!(hand.trim(), (33, None));
+
+    // Seen closely, the end goes away from under the pointer and is still what is turned.
+    hand.press(&["home"]);
+    hand.press(&["="; 9]);
+    let near = hand.seen();
+    assert_eq!(near.end - near.start, Duration::from_millis(500));
+    hand.wait(LATER);
+    let start = hand.slider("Start").bounds();
+    for _ in 0..4 {
+        hand.turn_at(start.center(), 1.0, ctrl());
+        hand.wait(Duration::from_millis(50));
+    }
+    assert_eq!(hand.trim(), (100, None));
+    assert_eq!(hand.seen(), near);
+    let moved = hand.slider("Start").bounds();
+    assert!(moved.left() > start.right(), "{start:?} {moved:?}");
+    // All of it is one step back, and then the wheel is free again.
+    hand.wait(LATER);
+    hand.press(&["ctrl-z"]);
+    assert_eq!(hand.trim(), (33, None));
+    hand.turn_at(middle, -1.0, ctrl());
+    assert_ne!(hand.seen(), near);
+
+    // The ends meet at a tenth of a second.
+    hand.press(&["x"]);
+    for _ in 0..12 {
+        hand.act(|window, cx| window.click("zoom-out", cx));
+    }
+    assert_eq!(hand.seen(), whole);
+    for _ in 0..125 {
+        hand.turn("End", -5.0, ctrl());
+        if hand.trim().1 == Some(100) {
+            break;
+        }
+    }
+    assert_eq!(hand.trim(), (0, Some(100)));
+}
+
+#[gpui_kit::test]
+fn nothing_turns_while_the_original_is_overwritten(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let mut app = Headless::prepare(folder.path()).unwrap();
+    let mut hand = player(folder.path(), &mut app, cx);
+    hand.edit();
+    hand.turn("Start", 5.0, ctrl());
+    let label = "Volume of Music";
+    hand.turn(label, -3.0, ctrl());
+    app.writer.take_time(Duration::from_secs(600));
+    hand.act(|window, cx| window.click("save-menu", cx));
+    hand.click_label("Save in place, over the original\u{2026}");
+    hand.click_label("Overwrite the original");
+    let path = folder.path().join("recordings").join("one");
+    settle(hand.cx, "the writer", |_| {
+        app.services.exports.is_overwriting(&path) && !app.writer.asked().is_empty()
+    });
+    let before = hand.ask(|player| player.edit().clone());
+    hand.turn(label, -1.0, ctrl());
+    hand.assert_value(label, -3.0);
+    hand.turn("Start", 1.0, ctrl());
+    hand.click_label("Effects");
+    hand.turn("Brightness", 1.0, ctrl());
+    hand.assert_value("Brightness", 0.0);
+    assert_eq!(hand.ask(|player| player.edit().clone()), before);
+}
+
+#[gpui_kit::test]
+fn the_player_goes_by_a_second_a_decibel_and_a_percent(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let mut app = Headless::prepare(folder.path()).unwrap();
+    let mut hand = player(folder.path(), &mut app, cx);
+    let page = hand.page.clone();
     let position = |hand: &Hand<RecorderPage>| {
         page.read_with(hand.cx, |page, cx| {
             page.recording_player().unwrap().read(cx).position()

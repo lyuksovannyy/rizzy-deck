@@ -54,8 +54,8 @@ application whose move to a mixer channel was refused before.
 | Camera | Camera sources in scenes | at once |
 | Screen & System Audio Recording | Screens and windows in scenes | after a restart |
 | System Audio Recording Only | Applications on mixer channels, system sound | at once |
-| Accessibility | Macros and everything that presses keys; titles of windows | at once |
-| Input Monitoring | Shortcuts with mouse buttons, media keys or a lone modifier; recording macros | after a restart |
+| Accessibility | Macros and everything that presses keys; titles of windows; fixing what you just typed | at once |
+| Input Monitoring | Shortcuts with mouse buttons, media keys or a lone modifier; recording macros; on some systems fixing what you just typed | after a restart |
 
 macOS has no question for each screen or window. "Not shared" in the recorder means one of two things here: a
 permission from the table is missing, with the button for its settings or "Try again" beside it, or you chose
@@ -77,6 +77,9 @@ menu bar, see that nothing opens it again, also after a restart, and that "Ask a
 | Macros | Accessibility | Typing text; a macro's own keys do not set off shortcuts |
 | Macros that press the key of a shortcut | Accessibility | A macro on F13 that presses F13 runs once, and the application in front gets F13, the first time and afterwards; the same as Toggle and While held, and the hold goes on until F13 is let go. After that F13 pressed by hand runs the macro and does not reach the application. What happens in a password field. Without Accessibility nothing loops. Open questions: whether Carbon reports events that the app posts itself, and whether the event tap comes before Carbon |
 | Clipboard history | Nothing for recording; Accessibility for pasting into another application | A copied text, picture and file from the Finder each appear once, within half a second; a password from a password manager is a row of dots that Show reveals, and is gone after a restart; an entry goes back with its formatting; Shift+Cmd+V opens the list and Enter pastes into the application that was in front. Newer versions of macOS may ask before a program reads the clipboard |
+| Fix Keyboard Layout | Accessibility, for the copy and paste shortcuts | The list of the input sources and what their keys give, with "Your layouts" under Settings, Keyboard layout fixing; `ghbdtn vbh` selected in TextEdit becomes `привет мир`, the input source is Russian and the clipboard as before; the other way round, with Russian active; a dead key; Caps Lock text; Chinese and Japanese input methods are left out; nothing is pressed in Terminal and iTerm2; with two windows of one application, going to the other one in the middle of a fix changes nothing there: macOS gives no id of a window, so the title has to do; nothing happens in an application in full screen, also on a display with a notch, and in a game with a window as large as the display, but it does in a zoomed window; whether the layout switches in the application in front and in the menu bar |
+| Fixing what you just typed, off until it is switched on in the settings | Accessibility, maybe Input Monitoring | See [below](#fixing-what-you-just-typed) |
+| Copying text and scanning codes from the screen | Not written for macOS yet: there is no picture of the screen for it | The page Scan and both commands say so |
 | Mixer, effects, voice changer | Microphone | Devices that come and go |
 | Sliders with Control or Command and the wheel | Nothing | One click of a mouse wheel is one step, and with Shift a tenth, whichever way the system turns the wheel then; two fingers on a trackpad go by the way, and a slider stops when they are lifted. With Control and the wheel as the zoom of the screen (System Settings > Accessibility > Zoom), Command still works |
 | Applications on channels | macOS 14.6, System Audio Recording | One application moves and is silent on its old output; it comes back when the mixer stops; refuse the question, see the problem in the list, then allow it and the application moves |
@@ -88,6 +91,9 @@ menu bar, see that nothing opens it again, also after a restart, and that "Ask a
 | Being the system microphone | The same virtual device | With the mixer on, it is the input in System Settings > Sound; an application on the default input hears the soundboard; an input chosen there is recorded by the mixer and the virtual device is the default again; the real one is back after quitting, and after a kill and a new start. Muted with the shortcut of Rizzy Deck, the voice is gone and a sound is still heard; with the virtual device muted both are gone, and the Soundboard page says so |
 | Recording | ffmpeg (`brew install ffmpeg`), Screen Recording | VideoToolbox encoders; cameras; separate files |
 | Playing recordings | ffmpeg | Pictures and sound together, also over Bluetooth; F fills the screen and Esc leaves it, also after the green button of the window; deleting a recording that is open |
+| Trimming recordings | ffmpeg | Dragging both ends, Cmd+S, Cmd+Shift+S with the folder dialog; saving in place while the recording is open; Cmd+Q with unsaved changes asks |
+| Texts on recordings | ffmpeg | T adds a text; dragging it, its corners and its bar on the timeline; Cmd+D copies it; a font of the Mac chosen in the list looks the same in the player and in the saved file |
+| Effects on recordings | ffmpeg | Moving the sliders under Effects while it plays; "Reduce noise" on a microphone; a saved file against the player, in picture and sound |
 | Virtual camera | Our signed camera extension, or OBS Studio 30 with its camera allowed once | The picture in Zoom, FaceTime and a browser; the placeholder while nothing is sent; after an update with a new version, the extension is replaced and the camera comes back by itself |
 | Extensions | Nothing | `.tsx` extensions in a signed app, see above |
 | Launch at login, tray, notifications | The app bundle | The login item shows as Rizzy Deck |
@@ -103,3 +109,26 @@ these:
 - Take the desktop through the mixer: add "System sound" as a channel, mute the channel of the application in
   the stream mix, **and** remove the track "Desktop Audio" on the Recorder page. A recording that was set up
   before keeps that track until you remove it. The page warns while everything is in the video twice.
+
+### Fixing what you just typed
+
+An event tap that only listens reads the keyboard while the option is on. It cannot change, delay or keep an event.
+The README has what is kept and for how long, and the limits.
+
+- **Permissions.** macOS asks for Accessibility when the option is switched on, not before. If the tap is refused all
+  the same, the settings ask for Input Monitoring. If Rizzy Deck is not in that list, add it with "+", and start it
+  again.
+- **Password fields** turn on the secure keyboard entry of macOS, with which their keys come to nobody. Another app
+  can leave it on by mistake. Then nothing is read, and the settings say "Paused: a password field, or an app that
+  protects the keyboard". Quit the app that asked for a password last. Terminal has the menu item Secure Keyboard
+  Entry, which does the same on purpose.
+- **A tap that macOS stops.** macOS stops a tap that it finds too slow. It is started again at most three times in a
+  minute. After that the settings say "Paused: macOS keeps stopping it", with "Check Again".
+- A letter that is held makes it forget what was typed, as macOS may show the accents instead of repeating it.
+
+To try on a Mac: `ghbdtn vbh` and the shortcut in TextEdit, Safari and Terminal, and again to take it back; with
+Shift, Caps Lock and Option; which of the two permissions is asked for; that the settings say that it is paused in a
+password field of Safari and in a password prompt of the system; that the log (with `RIZZY_DECK_LOG=debug`) has "Locked"
+before the first key of the unlock password; that the palette, which leaves the other application in front, is not
+read, and that "Fix Keyboard Layout" run from it fixes the text below; an application on the list and one in full
+screen.

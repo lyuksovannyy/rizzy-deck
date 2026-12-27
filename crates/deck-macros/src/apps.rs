@@ -1,5 +1,6 @@
 //! Matching macros against the focused application.
 
+use deck_core::apps::fits;
 use serde::{Deserialize, Serialize};
 
 /// The application that has the keyboard focus, as the [host](crate::MacroHost) reports it.
@@ -30,12 +31,9 @@ impl FocusedApp {
     /// trailing ".exe" or ".app". `*` stands for any text: "steam_app_*". An empty pattern matches
     /// nothing.
     pub fn matches(&self, pattern: &str) -> bool {
-        let pattern = normalize(pattern);
-        !pattern.is_empty()
-            && [&self.process, &self.app_id]
-                .into_iter()
-                .map(|name| normalize(name))
-                .any(|name| !name.is_empty() && wildcard(&pattern, &name))
+        [&self.process, &self.app_id]
+            .into_iter()
+            .any(|name| fits(pattern, name))
     }
 
     /// Whether any of `patterns` names this app.
@@ -44,36 +42,6 @@ impl FocusedApp {
             .iter()
             .any(|pattern| self.matches(pattern.as_ref()))
     }
-}
-
-fn normalize(name: &str) -> String {
-    let name = name.trim().to_lowercase();
-    let stem = name
-        .strip_suffix(".exe")
-        .or_else(|| name.strip_suffix(".app"))
-        .filter(|stem| !stem.is_empty());
-    stem.map(str::to_owned).unwrap_or(name)
-}
-
-/// Whether `text` matches `pattern`, where `*` is any run of characters.
-fn wildcard(pattern: &str, text: &str) -> bool {
-    let Some((first, rest)) = pattern.split_once('*') else {
-        return pattern == text;
-    };
-    let Some(mut text) = text.strip_prefix(first) else {
-        return false;
-    };
-    let mut parts: Vec<&str> = rest.split('*').collect();
-    // `split` yields at least one part.
-    let last = parts.pop().unwrap_or_default();
-    // Taking the earliest place for every middle part leaves the most text for the last one.
-    for part in parts {
-        match text.find(part) {
-            Some(at) => text = &text[at + part.len()..],
-            None => return false,
-        }
-    }
-    text.ends_with(last)
 }
 
 /// Which apps a macro works in.
@@ -134,14 +102,6 @@ mod tests {
             assert!(!app.matches(pattern), "{pattern}");
         }
         assert!(!FocusedApp::default().matches("*"));
-    }
-
-    #[test]
-    fn wildcards_do_not_reuse_text() {
-        assert!(wildcard("a*b*c", "a-b-b-c"));
-        assert!(!wildcard("ab*bc", "abc"));
-        assert!(wildcard("steam_app_*", "steam_app_1808500"));
-        assert!(wildcard("*é*", "caféteria"));
     }
 
     #[test]

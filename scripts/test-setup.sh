@@ -701,7 +701,7 @@ archive
 expect "Installed."
 CHECKS=$((CHECKS + 5))
 [[ "$("$WORK/unpacked/.local/bin/rizzy-deck")" == "rizzy-deck 9" ]] || problem "the program is not there"
-[[ "$(find "$WORK/unpacked" -type f | wc -l)" == 5 ]] || problem "not five files"
+[[ "$(find "$WORK/unpacked" -type f | wc -l)" == 7 ]] || problem "not seven files"
 archive
 expect "nothing was changed"
 archive --uninstall

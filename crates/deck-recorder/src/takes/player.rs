@@ -3,6 +3,7 @@
 //! [`Player`] only sends commands. The work is done by a thread of its own (`takes/playing.rs`), which waits
 //! without using the processor while nothing plays.
 
+use super::draw::TextBox;
 use super::edit::Edit;
 use super::media::{Media, Stopper};
 use super::playing::{Command, Shared, Worker};
@@ -17,6 +18,7 @@ use deck_core::media::VideoFrame;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -64,6 +66,8 @@ pub struct Shown {
     /// By place in [`Take::tiles`], only for videos whose picture has changed. They are BGRA without
     /// transparency.
     pub pictures: Vec<(usize, VideoFrame)>,
+    /// The texts that are on these pictures, for the same videos.
+    pub texts: Vec<(usize, Vec<TextBox>)>,
 }
 
 /// Takes new pictures. It runs on the thread of the player, so it should be quick.
@@ -103,6 +107,8 @@ pub struct PlayerState {
     pub reduced_fps: Option<u32>,
     /// What does not play.
     pub problems: Vec<PlayerProblem>,
+    /// How many times it has gone where it was sent.
+    pub(super) moves: u64,
 }
 
 /// What [`Player::events`] tells.
@@ -198,12 +204,22 @@ impl Player {
 
     /// Goes to a time of the take, or as close as the edit lets it.
     pub fn seek(&self, at: Duration, how: Seek) {
+        self.shared.moves.fetch_add(1, Ordering::AcqRel);
         self.send(Command::Seek(at, how));
     }
 
     /// Pauses and goes so many pictures forward, or back if it is negative.
     pub fn step(&self, pictures: i32) {
+        self.shared.moves.fetch_add(1, Ordering::AcqRel);
         self.send(Command::Step(pictures));
+    }
+
+    /// Where it is, once it has gone wherever [`Self::seek`] and [`Self::step`] have sent it. Until then `None`; an
+    /// event follows.
+    pub fn settled_position(&self) -> Option<Duration> {
+        let state = self.shared.state.lock();
+        let is_settled = self.shared.moves.load(Ordering::Acquire) == state.moves;
+        is_settled.then_some(state.position)
     }
 
     /// How it is doing now.

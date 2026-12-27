@@ -4,28 +4,24 @@
 //! the system anew after each. What the list shows is the page's own copy, so that nothing waits
 //! for the disk.
 
-mod apps;
 mod edit;
 mod editor;
 mod form;
-mod history;
-mod list_field;
 mod look;
-pub(crate) mod picker;
 mod record;
 mod store;
 
 pub use editor::MacroEditor;
 pub use form::ActionForm;
-pub use list_field::ListField;
 pub use record::RecordPanel;
 
 use super::Page;
 use crate::services::{ServiceError, ServiceId, Services};
 use crate::shell::page_width;
 use crate::theme::{ActiveTokens as _, radius, text, u};
+pub(crate) use crate::ui::picker;
 use crate::ui::{
-    ActionTooltip as _, EmptyState, EntryMenu as _, EntryMenus as _, Keycaps, ListRow,
+    ActionTooltip as _, EmptyState, EntryMenu as _, EntryMenus as _, History, Keycaps, ListRow,
     PageScaffold, ROW_INSET, Removed, SearchField, Switch, Unavailable, UndoBar, Weight, icon,
     page_action, row_frame,
 };
@@ -41,7 +37,6 @@ use gpui_kit::component::menu::PopupMenu;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use history::History;
 use look::Words as _;
 use std::collections::{BTreeMap, HashMap};
 use std::time::Instant;
@@ -95,7 +90,7 @@ pub struct MacrosPage {
     /// Which macros are not on the disk as they are here, and why.
     unsaved: BTreeMap<MacroId, SharedString>,
     /// What can be undone in the macros that the editor does not show now.
-    histories: HashMap<MacroId, History>,
+    histories: HashMap<MacroId, History<Macro>>,
     focus: FocusHandle,
     list_focus: FocusHandle,
     /// Where the current macro is in the list, for its menu.
@@ -113,7 +108,6 @@ impl Page for MacrosPage {
     fn install(cx: &mut App) {
         Services::global(cx).register_section::<MacroOrder>();
         Writer::install(cx);
-        picker::bind_keys(cx);
         // The second context beats what a text field does with the keys.
         for context in ["Macros", "Macros > Input"] {
             let context = Some(context);

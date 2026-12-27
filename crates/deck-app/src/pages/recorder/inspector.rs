@@ -1,31 +1,26 @@
 //! What can be said about the selected source, or about the scene when nothing is selected.
 
 use super::RecorderPage;
+use super::fields::{LABEL, NumberField, group, row, show_color, swatch};
 use super::geometry::{Rect, fitted};
 use super::sources::describe;
 use super::studio::TIGHT_BELOW;
 use super::text::item_name;
-use super::widgets::{Titled as _, choice, control_size, hint, toggle_button};
+use super::widgets::{Titled as _, choice, hint, toggle_button};
 use crate::services::Media;
 use crate::shell::page_width;
-use crate::theme::{self, ActiveTokens as _, radius, text, u};
+use crate::theme::{self, ActiveTokens as _, text, u};
 use crate::ui::{DISABLED, ROW_INSET, Segmented, number, percent};
 use deck_core::color::Rgb;
 use deck_recorder::{CanvasSize, FitMode, FrameRate, ItemId, Rotation, SceneItem, SourceSpec};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::color_picker::{ColorPicker, ColorPickerEvent, ColorPickerState};
-use gpui_kit::component::input::{
-    Input, InputEvent, InputState, NumberInput, Textarea, TextareaState,
-};
+use gpui_kit::component::color_picker::{ColorPickerEvent, ColorPickerState};
+use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
 use gpui_kit::component::{Disableable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use std::cell::Cell;
-use std::rc::Rc;
 
-/// The width of the names in front of the fields, in design pixels.
-const LABEL: f32 = 72.0;
 /// The same in the second column.
 const SECOND_LABEL: f32 = 56.0;
 /// The first of two columns.
@@ -34,96 +29,22 @@ const COLUMN: f32 = 256.0;
 const TWO_COLUMNS: f32 = 580.0;
 /// From here on four numbers stand side by side in one.
 const FOUR_FIELDS: f32 = 484.0;
-/// The height of a line: that of a switch with several choices, the highest there is.
-const LINE: f32 = 28.0;
-
 type Get = fn(&SceneItem) -> f32;
 type Set = fn(&mut SceneItem, f32);
 
 /// A number of the selected item.
-struct NumberField {
-    label: &'static str,
-    /// Stands in the field.
-    letter: &'static str,
-    state: Entity<InputState>,
-    /// What the field was made to show last.
-    shown: Rc<Cell<f32>>,
+struct ItemNumber {
+    field: NumberField,
     get: Get,
 }
 
-impl NumberField {
-    fn new(
-        label: &'static str,
-        letter: &'static str,
-        (min, max): (f64, f64),
-        get: Get,
-        set: Set,
-        window: &mut Window,
-        cx: &mut Context<RecorderPage>,
-    ) -> Self {
-        let state = cx.new(|cx| InputState::new(window, cx).min(min).max(max).step(1.0));
-        let shown = Rc::new(Cell::new(f32::NAN));
-        let last = shown.clone();
-        cx.subscribe(&state, move |page, state, event, cx| match event {
-            InputEvent::Change => {
-                let typed = state.read(cx).value().trim().parse::<f64>();
-                if let Ok(value) = typed
-                    && (min..=max).contains(&value)
-                    && value as f32 != last.get()
-                {
-                    last.set(value as f32);
-                    page.edit_selected(|item| set(item, value as f32), cx);
-                }
-            }
-            // Puts a number in place of what is none.
-            InputEvent::Blur | InputEvent::PressEnter { .. } => {
-                last.set(f32::NAN);
-                cx.notify();
-            }
-            InputEvent::Focus => {}
-        })
-        .detach();
-        Self {
-            label,
-            letter,
-            state,
-            shown,
-            get,
-        }
-    }
-
-    /// Shows the value of the item, but not over what is being typed about the same item.
+impl ItemNumber {
     fn sync(&self, item: &SceneItem, is_new: bool, window: &mut Window, cx: &mut App) {
-        let value = (self.get)(item);
-        if value == self.shown.get() {
-            return;
-        }
-        let is_typing = self.state.focus_handle(cx).is_focused(window);
-        if is_typing && !is_new && !self.shown.get().is_nan() {
-            return;
-        }
-        self.shown.set(value);
-        let text = number((f64::from(value) * 10.0).round() / 10.0);
-        if self.state.read(cx).value() != text.as_str() {
-            // The field reports it as a change, which is no news then.
-            self.state
-                .update(cx, |state, cx| state.set_value(text, window, cx));
-        }
+        self.field.sync((self.get)(item).into(), is_new, window, cx);
     }
 
     fn render(&self, is_locked: bool, window: &Window, cx: &App) -> impl IntoElement + use<> {
-        let color = cx.tokens().text_tertiary;
-        div().w(u(84.0)).flex_none().child(
-            NumberInput::new(&self.state)
-                .stepper(false)
-                .with_size(control_size(window))
-                .disabled(is_locked)
-                .accessibility_label(self.label)
-                .text_size(u(text::BODY))
-                .when(!self.letter.is_empty(), |this| {
-                    this.prefix(div().text_color(color).child(self.letter))
-                }),
-        )
+        self.field.render(is_locked, window, cx)
     }
 }
 
@@ -133,11 +54,11 @@ pub struct Inspector {
     item: Option<ItemId>,
     name: Entity<InputState>,
     words: Entity<TextareaState>,
-    place: [NumberField; 2],
-    size: [NumberField; 2],
-    crop: [NumberField; 4],
-    radius: NumberField,
-    text_size: NumberField,
+    place: [ItemNumber; 2],
+    size: [ItemNumber; 2],
+    crop: [ItemNumber; 4],
+    radius: ItemNumber,
+    text_size: ItemNumber,
     opacity: Entity<SliderState>,
     color: Entity<ColorPickerState>,
     background: Entity<ColorPickerState>,
@@ -200,7 +121,11 @@ impl Inspector {
         const SIDE: (f64, f64) = (1.0, 16_384.0);
         const PERCENT: (f64, f64) = (0.0, 98.0);
         let mut field = |label, letter, range, get: Get, set: Set| {
-            NumberField::new(label, letter, range, get, set, window, cx)
+            let change = move |page: &mut RecorderPage, value: f64, cx: &mut Context<_>| {
+                page.edit_selected(|item| set(item, value as f32), cx);
+            };
+            let field = NumberField::new((label, letter), range, 1, change, window, cx);
+            ItemNumber { field, get }
         };
         // The two crops of a direction leave at least a fiftieth.
         fn rest(other: f32, wanted: f32) -> f32 {
@@ -354,14 +279,6 @@ fn color_of(source: &SourceSpec) -> Option<Rgb> {
     }
 }
 
-fn show_color(picker: &Entity<ColorPickerState>, color: Rgb, window: &mut Window, cx: &mut App) {
-    if picker.read(cx).value().map(theme::to_rgb) != Some(color) {
-        picker.update(cx, |picker, cx| {
-            picker.set_value(theme::color(color), window, cx);
-        });
-    }
-}
-
 impl RecorderPage {
     fn edit_text(
         &mut self,
@@ -413,7 +330,7 @@ impl RecorderPage {
         let size = self.statuses.get(&item.id).and_then(|status| status.size);
         let is_wide = width >= TWO_COLUMNS;
         let fields = &self.inspector;
-        let number = |field: &NumberField| field.render(is_locked, window, cx).into_any_element();
+        let number = |field: &ItemNumber| field.render(is_locked, window, cx).into_any_element();
         let mut name = vec![
             div()
                 .w(u(176.0))
@@ -895,58 +812,6 @@ impl RecorderPage {
     }
 }
 
-/// A name and what belongs to it, which goes on in the next line where there is no room.
-fn group(
-    label: &'static str,
-    width: f32,
-    controls: impl IntoIterator<Item = AnyElement>,
-    cx: &App,
-) -> Div {
-    div()
-        .flex()
-        .items_start()
-        .gap(u(8.0))
-        .child(
-            div()
-                .w(u(width))
-                .h(u(LINE))
-                .flex_none()
-                .flex()
-                .items_center()
-                .text_color(cx.tokens().text_secondary)
-                .child(label),
-        )
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .flex()
-                .flex_wrap()
-                .gap(u(4.0))
-                .children(controls.into_iter().map(|control| {
-                    // Also in the first of several lines the name is beside its middle.
-                    div()
-                        .min_h(u(LINE))
-                        .min_w_0()
-                        .flex()
-                        .items_center()
-                        .child(control)
-                })),
-        )
-}
-
-fn row(
-    label: &'static str,
-    cx: &App,
-    controls: impl IntoIterator<Item = AnyElement>,
-) -> AnyElement {
-    group(label, LABEL, controls, cx)
-        .w_full()
-        .px(u(ROW_INSET))
-        .py(u(2.0))
-        .into_any_element()
-}
-
 type Part = (&'static str, Vec<AnyElement>);
 
 /// Two or three names in one row.
@@ -960,34 +825,5 @@ fn pair(first: Part, second: Part, third: Option<Part>, cx: &App) -> AnyElement 
         .child(group(first.0, LABEL, first.1, cx).w(u(COLUMN)).flex_none())
         .child(group(second.0, SECOND_LABEL, second.1, cx).flex_none())
         .children(third.map(|(name, controls)| group(name, 40.0, controls, cx).flex_none()))
-        .into_any_element()
-}
-
-/// A color with its value, as nobody can tell a dark one from the window behind it.
-fn swatch(
-    picker: &Entity<ColorPickerState>,
-    color: Option<Rgb>,
-    label: &'static str,
-    cx: &App,
-) -> AnyElement {
-    let tokens = cx.tokens();
-    let value = color.map(|color| color.to_string()).unwrap_or_default();
-    div()
-        .flex()
-        .items_center()
-        .gap(u(8.0))
-        .child(
-            div()
-                .rounded(px(radius::SMALL + 1.0))
-                .border_1()
-                .border_color(tokens.outline)
-                .hover(|style| style.border_color(tokens.text_secondary))
-                .child(
-                    ColorPicker::new(picker)
-                        .small()
-                        .accessibility_label(format!("{label}: {value}")),
-                ),
-        )
-        .child(div().text_color(tokens.text_secondary).child(value))
         .into_any_element()
 }

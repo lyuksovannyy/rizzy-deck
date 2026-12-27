@@ -224,6 +224,8 @@ struct State {
     lacks_exact: bool,
     /// How many [`Sending`] there are.
     sending: usize,
+    /// How many [`Private`] there are.
+    private: usize,
     /// When the last of them ended.
     ended: Option<u32>,
     epoch: u64,
@@ -267,6 +269,17 @@ impl Slow {
 }
 
 impl Binding {
+    /// Whether `key` runs it with just what the deck holds.
+    fn runs_with(&self, key: Key, held: Modifiers) -> bool {
+        let is_modifier = key.as_modifier().is_some();
+        match &self.keys {
+            Keys::Unknown => !is_modifier,
+            Keys::Known(shortcuts) => shortcuts.iter().any(|shortcut| {
+                shortcut.key() == Some(key) && (is_modifier || shortcut.modifiers == held)
+            }),
+        }
+    }
+
     /// Whether `key` could run it while the deck holds `held`. The user may hold the rest.
     fn could_run(&self, key: Key, held: Modifiers) -> bool {
         let is_modifier = key.as_modifier().is_some();
@@ -280,20 +293,25 @@ impl Binding {
 
     /// Whether the desktop may still run it for this key.
     fn waits_for(&self, note: &Sent) -> bool {
-        let is_its_key = self.could_run(note.key, note.held)
+        let is_its_key = self.is_run_by(note)
             // The user may have assigned a modifier alone, which runs when it is let go.
             || self.keys == Keys::Unknown && note.let_go.is_some();
         !note.lifted && note.is_awaited && is_its_key
     }
 
+    /// Whether the key of the note could run it.
+    fn is_run_by(&self, note: &Sent) -> bool {
+        match &note.what {
+            What::Key(key) => self.could_run(*key, note.held),
+            What::Private(runs) => runs.contains(&self.token),
+        }
+    }
+
     /// Whether the deck pressed all of it. If not, and the user held nothing, no echo ever comes.
     fn is_complete(&self, note: &Sent) -> bool {
-        match &self.keys {
-            Keys::Unknown => true,
-            Keys::Known(shortcuts) => shortcuts.iter().any(|shortcut| {
-                shortcut.key() == Some(note.key)
-                    && (note.key.as_modifier().is_some() || shortcut.modifiers == note.held)
-            }),
+        match &note.what {
+            What::Key(key) => self.keys == Keys::Unknown || self.runs_with(*key, note.held),
+            What::Private(runs) => runs.contains(&self.token),
         }
     }
 
@@ -314,10 +332,17 @@ impl Binding {
     }
 }
 
+/// Which key a [`Sent`] is about.
+enum What {
+    Key(Key),
+    /// One that the user has typed, so it is not written down. Only the shortcuts that it may run are.
+    Private(Vec<u64>),
+}
+
 /// A key that the deck pressed.
 struct Sent {
     id: u64,
-    key: Key,
+    what: What,
     /// The modifiers that the deck held.
     held: Modifiers,
     from: u32,
@@ -349,6 +374,17 @@ impl Drop for Sending {
         let mut state = self.0.state();
         state.sending = state.sending.saturating_sub(1);
         state.ended = Some(now);
+    }
+}
+
+/// While this exists, the keys are what somebody typed. See [`OwnInput::private`].
+#[must_use = "it ends when dropped"]
+pub struct Private(OwnInput);
+
+impl Drop for Private {
+    fn drop(&mut self) {
+        let mut state = self.0.state();
+        state.private = state.private.saturating_sub(1);
     }
 }
 
@@ -414,6 +450,15 @@ impl OwnInput {
         Sending(self.clone())
     }
 
+    /// Says that the keys from now on are what the user typed, until the result is dropped, and that the
+    /// user holds none. Which keys they are is not remembered then, so that the text does not stay in
+    /// memory: only that there was one, and only if it runs a shortcut with just what the deck holds.
+    /// They still go out as ever, but [`Self::was_sent`] does not know them.
+    pub fn private(&self) -> Private {
+        self.state().private += 1;
+        Private(self.clone())
+    }
+
     /// Whether this key, with what the deck holds, could run a shortcut that is in force.
     pub fn could_run(&self, key: Key) -> bool {
         !self.state().runs(key).is_empty()
@@ -435,7 +480,7 @@ impl OwnInput {
             && let Lift::Lifted(mut lifted) = gate.lift(key, &tokens)
         {
             // From here on every way out drops `lifted`, or hands it to the held key.
-            let note = self.note(key, true, true);
+            let note = self.note(key, true, tokens);
             out.write_exact(true)?;
             note.done();
             lifted.pressed();
@@ -443,7 +488,7 @@ impl OwnInput {
             return Ok(());
         }
         out.prepare();
-        let note = self.note(key, false, !tokens.is_empty());
+        let note = self.note(key, false, tokens);
         out.write(true)?;
         note.done();
         self.hold(key, false, None);
@@ -467,7 +512,7 @@ impl OwnInput {
             out.write(false)
         };
         if result.is_ok() {
-            self.state().held.retain(|held| held.key != key);
+            self.state().forget_held(key);
         }
         // Only now, and in any case.
         drop(lifted);
@@ -478,14 +523,19 @@ impl OwnInput {
         lock(&self.0.gate).as_ref().and_then(Weak::upgrade)
     }
 
-    fn note(&self, key: Key, lifted: bool, is_awaited: bool) -> Writing<'_> {
+    /// `runs` are the shortcuts that the key may run.
+    fn note(&self, key: Key, lifted: bool, runs: Vec<u64>) -> Writing<'_> {
         let from = self.now();
         let mut state = self.state();
         state.forget_old(from);
         state.next_note += 1;
+        let is_awaited = !runs.is_empty();
         let sent = Sent {
             id: state.next_note,
-            key,
+            what: match state.private {
+                0 => What::Key(key),
+                _ => What::Private(runs),
+            },
             held: state.modifiers(),
             from,
             to: None,
@@ -495,14 +545,15 @@ impl OwnInput {
             used_by: Vec::new(),
         };
         let note = sent.id;
-        state.notes.push_back(sent);
+        if is_awaited || state.private == 0 {
+            state.notes.push_back(sent);
+        }
         Writing { own: self, note }
     }
 
     fn hold(&self, key: Key, exact: bool, lifted: Option<Box<dyn Lifted>>) {
         let mut state = self.state();
-        let old = state.held.iter().position(|held| held.key == key);
-        let old = old.map(|index| state.held.swap_remove(index));
+        let old = state.forget_held(key);
         state.held.push(Held { key, exact, lifted });
         drop(state);
         // It may call the system.
@@ -577,7 +628,9 @@ impl OwnInput {
     pub fn was_sent(&self, key: Key, reported: u32) -> bool {
         let now = self.now();
         let state = self.state();
-        (state.notes.iter().rev()).any(|note| note.key == key && note.is_at(reported, (4, 4), now))
+        (state.notes.iter().rev()).any(|note| {
+            matches!(note.what, What::Key(sent) if sent == key) && note.is_at(reported, (4, 4), now)
+        })
     }
 
     /// Whether the deck holds this key.
@@ -630,11 +683,27 @@ impl State {
         self.held.iter().map(|held| held.key).collect()
     }
 
+    /// Takes a key out of those that are held, and leaves no trace of it in the memory.
+    fn forget_held(&mut self, key: Key) -> Option<Held> {
+        let at = self.held.iter().position(|held| held.key == key)?;
+        // To the end first, as taking it out of the middle would leave a copy there.
+        self.held[at..].rotate_left(1);
+        let last = self.held.last_mut()?;
+        last.key = Key::ShiftLeft;
+        // Without this, the compiler may leave the writing out.
+        std::hint::black_box(&mut *last);
+        self.held.pop()
+    }
+
     /// The shortcuts that the key could run now.
     fn runs(&self, key: Key) -> Vec<u64> {
         let held = self.modifiers();
         let bindings = self.bindings.iter();
-        let run = bindings.filter(|binding| binding.could_run(key, held));
+        // What the user has typed is only pressed while they hold nothing.
+        let run = bindings.filter(|binding| match self.private {
+            0 => binding.could_run(key, held),
+            _ => binding.runs_with(key, held),
+        });
         run.map(|binding| binding.token).collect()
     }
 
@@ -651,7 +720,10 @@ impl State {
         let may_run = (self.bindings.iter()).any(|binding| binding.keys == Keys::Unknown);
         let last = self.next_note;
         let note = self.notes.back_mut();
-        if let Some(note) = note.filter(|note| note.key == key && note.id == last) {
+        let is_it = |note: &&mut Sent| {
+            matches!(note.what, What::Key(sent) if sent == key) && note.id == last
+        };
+        if let Some(note) = note.filter(is_it) {
             note.let_go = Some(now);
             note.is_awaited |= may_run;
         }
@@ -685,8 +757,7 @@ impl State {
     fn is_echo_by_time(&self, index: usize, reported: u32, now: u32) -> bool {
         let binding = &self.bindings[index];
         self.notes.iter().any(|note| {
-            let is_its_key =
-                binding.keys == Keys::Unknown || binding.could_run(note.key, note.held);
+            let is_its_key = binding.keys == Keys::Unknown || binding.is_run_by(note);
             is_its_key && note.is_at(reported, binding.source.slack(note.lifted), now)
         })
     }
@@ -1253,6 +1324,68 @@ mod tests {
         assert!(!desk.own.is_echo(5, Some(desk.now() + 30)));
         assert!(!desk.own.is_echo(5, None));
         assert!(!desk.own.is_echo(77, Some(desk.now())), "not ours");
+    }
+
+    #[test]
+    fn what_somebody_typed_is_not_remembered() {
+        let desk = Desk::new();
+        desk.bind(Source::Portal, &[(1, "Ctrl+F13"), (2, "Ctrl+F14")]);
+        let private = desk.own.private();
+        desk.tap(A);
+        assert!(!desk.own.was_sent(A, desk.now()));
+        assert!(desk.own.state().notes.is_empty());
+        // Its echo has to be known.
+        desk.press(ControlLeft);
+        desk.tap(F13);
+        desk.release(ControlLeft);
+        assert!(desk.echoes(1) && !desk.echoes(2));
+        drop(private);
+        desk.tap(A);
+        assert!(desk.own.was_sent(A, desk.now()));
+    }
+
+    #[test]
+    fn a_letter_that_a_shortcut_also_has_is_not_written_down() {
+        let desk = Desk::new();
+        let _gate = gate(&desk);
+        desk.bind(Source::Portal, &[(1, "Ctrl+Shift+K"), (2, "Alt+F14")]);
+        let private = desk.own.private();
+        assert!(!desk.own.could_run(Key::K));
+        desk.tap(Key::K);
+        assert_eq!(desk.log(), "down up", "and nothing is taken away for it");
+        assert!(desk.own.state().notes.is_empty());
+        // Where the desktop does not tell the keys, any may be the one. Its echo has to be known, but
+        // which it was is not kept.
+        desk.bind(Source::Portal, &[(1, "Ctrl+Shift+K"), (3, "?")]);
+        let slow = Desk {
+            exact: false,
+            ..desk.clone()
+        };
+        slow.tap(Key::K);
+        {
+            let state = desk.own.state();
+            assert_eq!(state.notes.len(), 1);
+            assert!(matches!(&state.notes[0].what, What::Private(runs) if *runs == [3]));
+        }
+        assert!(!desk.own.was_sent(Key::K, desk.now()));
+        assert!(!desk.echoes(1) && desk.echoes(3));
+        drop(private);
+    }
+
+    #[test]
+    fn the_keys_that_are_held_keep_their_order() {
+        let desk = Desk::new();
+        for key in [ControlLeft, Key::K, F13] {
+            desk.press(key);
+        }
+        desk.release(Key::K);
+        let held = |desk: &Desk| -> Vec<Key> {
+            let state = desk.own.state();
+            state.held.iter().map(|held| held.key).collect()
+        };
+        assert_eq!(held(&desk), [ControlLeft, F13]);
+        desk.press(ControlLeft);
+        assert_eq!(held(&desk), [F13, ControlLeft]);
     }
 
     #[test]

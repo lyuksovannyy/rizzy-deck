@@ -3,13 +3,13 @@
 
 use crate::bridge;
 use crate::pages::mixer::widgets::{
-    IconToggle, ask_name, note, picker, problem_row, report, text_button, why,
+    IconToggle, note, picker, problem_row, report, text_button, why,
 };
 use crate::services::{Diagnostic, Routing, ServiceError, ServiceId, Services};
 use crate::theme::{ActiveTokens as _, radius, text, u};
 use crate::ui::{
     EmptyState, EntryMenu as _, ICON_GAP, ListRow, ROW_INSET, Removed, SectionHeader, UndoBar,
-    confirm, does, icon,
+    ask_name, confirm, does, icon,
 };
 use deck_audio::{ChannelId, DeviceSelection, MixId};
 use deck_routing::{

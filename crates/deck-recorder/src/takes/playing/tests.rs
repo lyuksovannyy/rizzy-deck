@@ -125,6 +125,31 @@ fn is_sounds(asked: &Asked) -> bool {
     matches!(asked, Asked::Sounds(_))
 }
 
+/// The interface adds to where it is with every key, so it must not hear of a place that was left already.
+#[test]
+fn a_position_from_before_the_last_move_is_not_told() {
+    let rig = Rig::new(1, 0);
+    rig.shows(0);
+    for second in 1..=200 {
+        let at = SECOND * (second % 4 + 1);
+        rig.player.seek(at, Seek::Exact);
+        until("the answer", || {
+            let settled = rig.player.settled_position();
+            assert!(settled.is_none_or(|settled| settled == at), "{settled:?}");
+            settled.is_some()
+        });
+    }
+    // Every move is answered with an event, even one that leads nowhere.
+    let events = rig.player.events();
+    rig.player.seek(rig.position(), Seek::Exact);
+    let answer = events.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(answer, PlayerEvent::Position(rig.position()));
+    rig.player.step(1);
+    until("the step", || rig.player.settled_position().is_some());
+    assert!(rig.position() > SECOND);
+    rig.close();
+}
+
 #[test]
 fn it_opens_paused_with_its_first_picture() {
     let rig = Rig::new(3, 2);
@@ -295,6 +320,36 @@ fn steps_go_back_further_than_pictures_are_kept() {
 }
 
 #[test]
+fn a_step_is_one_picture_whatever_the_rate() {
+    for (num, den, shown) in [(24_000, 1001, 1), (24, 1, 1), (15, 1, 2), (10, 1, 4)] {
+        let fps = FrameRate::new(num, den).unwrap();
+        let mut take = take(&[(1280, 720)], 0);
+        if let Some(picture) = &mut take.tiles[0].parts[0].picture {
+            picture.fps = Some(fps);
+        }
+        let media = FakeMedia::of(&take);
+        let rig = Rig::of(take, media);
+        rig.player.set_view(view(1));
+        rig.shows(0);
+        for n in 1..5 {
+            rig.player.step(1);
+            rig.shows(n);
+            // The picture is there a moment before the player says so.
+            until("the time", || rig.position() == fps.time_of(n.into()));
+        }
+        rig.player.step(-2);
+        rig.shows(2);
+        // A film is not read twice as fast as it is, and slower videos are.
+        for asked in rig.media.asked() {
+            if let Asked::Pictures(ask) = asked {
+                assert_eq!(ask.rate.num() * den, num * shown * ask.rate.den());
+            }
+        }
+        rig.close();
+    }
+}
+
+#[test]
 fn steps_back_do_not_open_a_file_that_is_on_its_way() {
     let rig = Rig::new(1, 0);
     rig.shows(0);
@@ -388,6 +443,47 @@ fn volumes_change_nothing_but_the_volume() {
     rig.player.set_view(quiet);
     rig.hear(SECOND / 2);
     assert_eq!(last(&rig).0, 0.0);
+    assert_eq!(streams(), asked);
+    rig.close();
+}
+
+#[test]
+fn effects_change_while_it_plays_and_open_nothing_again() {
+    let rig = Rig::new(1, 2);
+    rig.player.play();
+    rig.hear(SECOND);
+    let streams = || rig.asked(is_pictures) + rig.asked(is_sounds);
+    let asked = streams();
+    let last = |rig: &Rig| {
+        let heard = rig.sound.heard();
+        let frame = heard.len() / 2 - 1;
+        (heard[2 * frame], sample_at(frame as u64))
+    };
+    let mut edit = Edit::default();
+    edit.change_track("Sound", |track| track.sound.volume_db = -6.0);
+    edit.change_track("Sound 2", |track| track.is_left_out = true);
+    rig.player.set_edit(Arc::new(edit.clone()));
+    // What was pushed before is heard first, and that is more when the computer has much to do.
+    rig.hear(3 * SECOND / 4);
+    let (found, whole) = last(&rig);
+    assert!((found - whole * gain(-6.0)).abs() < 1e-3, "{found} {whole}");
+    // Whatever is turned on and off, it goes from one to the other without a jump.
+    for (reduce_noise, even_volume) in [(true, false), (true, true), (false, true), (false, false)]
+    {
+        edit.change_track("Sound", |track| {
+            (track.sound.reduce_noise, track.sound.even_volume) = (reduce_noise, even_volume);
+        });
+        rig.player.set_edit(Arc::new(edit.clone()));
+        rig.hear(SECOND / 4);
+    }
+    let (found, whole) = last(&rig);
+    assert!((found - whole * gain(-6.0)).abs() < 1e-3, "{found} {whole}");
+    let heard = rig.sound.heard();
+    // The sound itself jumps once a second.
+    let steps = heard.windows(3).enumerate().skip(2 * 48_000);
+    let steps = steps.filter(|(n, _)| (500..47_500).contains(&(n / 2 % 48_000)));
+    let jump = steps.fold(0.0_f32, |most, (_, s)| most.max((s[0] - s[2]).abs()));
+    assert!(jump < 0.005, "{jump}");
     assert_eq!(streams(), asked);
     rig.close();
 }
@@ -582,6 +678,23 @@ fn a_slow_computer_gets_fewer_pictures_and_says_so() {
     // Until the next time it is looked for.
     rig.player.seek(9 * SECOND, Seek::Exact);
     until("all pictures", || rig.player.state().reduced_fps.is_none());
+    rig.close();
+}
+
+#[test]
+fn a_trim_begins_with_the_picture_that_was_chosen() {
+    let rig = Rig::new(1, 0);
+    rig.player.set_view(view(1));
+    for number in [61_u16, 62, 64] {
+        // Those begin at 1016.7, 1033.3 and 1066.7 ms.
+        let at = FrameRate::FPS_60.time_of(number.into());
+        let mut edit = Edit::default();
+        edit.set_start(at, rig.take.length);
+        rig.player.set_edit(Arc::new(edit));
+        rig.player.seek(Duration::ZERO, Seek::Exact);
+        rig.is_at(at);
+        rig.shows(number);
+    }
     rig.close();
 }
 

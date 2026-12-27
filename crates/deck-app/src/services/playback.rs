@@ -7,6 +7,7 @@
 //!   play: ffmpeg is missing, the files are gone, or they are still being written.
 //! - [`Playback::open`] plays it.
 //! - [`Playback::preview`] makes the small moving pictures of the list, a few at a time.
+//! - [`Playback::save`] writes an edited recording, as one of the [`Exports`].
 
 mod output;
 mod previews;
@@ -17,32 +18,44 @@ pub use output::{EngineOutput, SilentOutput};
 pub use previews::PreviewTask;
 
 use super::state::{ServiceError, ServiceId, lock};
-use super::{Notifier, Recorder, Services};
+use super::{ExportId, ExportWork, Exports, Notifier, Recorder, Services};
 use deck_core::flume::Sender;
 use deck_core::paths::Paths;
-use deck_core::settings::{Section, SettingDescriptor};
+use deck_core::settings::{Section, SettingDescriptor, SettingsStore};
 use deck_recorder::takes::{
-    Arrangement, FfmpegMedia, Halt, LayoutMode, Media, OnPictures, Player, SoundMaker, Take,
-    TakeStore, TakeView,
+    Arrangement, Edit, EditsFile, FfmpegMedia, FfmpegWriter, FileSettings, FileWriter, Halt,
+    LayoutMode, Media, OnPictures, Part, Player, SOUND_RATE, SaveEnd, SaveJob, SaveNews,
+    SaveProgress, SaveTo, SoundAsk, SoundInput, SoundMaker, Take, TakeStore, TakeView,
+    VERSIONS_FOLDER, save,
 };
-use deck_recorder::{Ffmpeg, Manifest, RecorderError, RecorderSettings};
+use deck_recorder::{EncoderCatalog, Ffmpeg, Manifest, RecorderError, RecorderSettings};
+use deck_soundboard::Waveform;
 use previews::Previews;
 use reading::Reading;
 use serde::{Deserialize, Serialize};
+use std::hash::{DefaultHasher, Hash, Hasher as _};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use views::Views;
+use views::{Kept, Views};
 
 /// Gives what reads the files. It may look for ffmpeg, which takes a moment, and is asked again for every
 /// recording, as the user may have installed it meanwhile.
 pub type MediaMaker = Arc<dyn Fn() -> Result<Arc<dyn Media>, RecorderError> + Send + Sync>;
 
-/// What playing needs from the system.
+/// Gives what writes files, likewise.
+pub type WriterMaker = Arc<dyn Fn() -> Result<Arc<dyn FileWriter>, RecorderError> + Send + Sync>;
+
+/// How long files may take to be closed before others take their places.
+const CLOSE_LIMIT: Duration = Duration::from_secs(10);
+
+/// What playing and saving need from the system.
 #[derive(Clone)]
 pub struct PlaybackSystem {
     /// Reads the files.
     pub media: MediaMaker,
+    /// Writes others.
+    pub writer: WriterMaker,
     /// Opens the sound output.
     pub sound: SoundMaker,
 }
@@ -52,30 +65,35 @@ impl PlaybackSystem {
     pub fn system(services: &Services) -> Self {
         let settings = services.settings.clone();
         // The one that was found, and the path in the settings with which it was.
-        let found: Mutex<Option<(Option<PathBuf>, FfmpegMedia)>> = Mutex::default();
-        let media = move || {
+        let found: Mutex<Option<(Option<PathBuf>, FfmpegMedia, FfmpegWriter)>> = Mutex::default();
+        let find = move || {
             let settings: RecorderSettings = settings.get();
             let wanted = settings.ffmpeg().map(ToOwned::to_owned);
             let mut found = lock(&found);
             let known = found.as_ref();
             let known =
-                known.filter(|(path, media)| *path == wanted && media.ffmpeg().path().exists());
-            // The same one every time, as it remembers what it knows about files.
-            let media = match known {
-                Some((_, media)) => media.clone(),
+                known.filter(|(path, media, _)| *path == wanted && media.ffmpeg().path().exists());
+            // The same ones every time, as they remember what they know about files and encoders.
+            Ok::<_, RecorderError>(match known {
+                Some((_, media, writer)) => (media.clone(), writer.clone()),
                 None => {
-                    let media = FfmpegMedia::new(Ffmpeg::locate(wanted.as_deref())?);
-                    *found = Some((wanted, media.clone()));
-                    media
+                    let ffmpeg = Ffmpeg::locate(wanted.as_deref())?;
+                    let media = FfmpegMedia::new(ffmpeg.clone());
+                    let writer = FfmpegWriter::new(EncoderCatalog::new(ffmpeg));
+                    *found = Some((wanted, media.clone(), writer.clone()));
+                    (media, writer)
                 }
-            };
-            let media: Arc<dyn Media> = Arc::new(media);
-            Ok(media)
+            })
         };
+        let find = Arc::new(find);
+        let finds = find.clone();
+        let media = move || find().map(|(media, _)| Arc::new(media) as Arc<dyn Media>);
+        let writer = move || finds().map(|(_, writer)| Arc::new(writer) as Arc<dyn FileWriter>);
         let audio = services.audio.clone();
         let device: output::ChooseDevice = Arc::new(move |devices| audio.output_beside(devices));
         Self {
             media: Arc::new(media),
+            writer: Arc::new(writer),
             sound: Arc::new(move || {
                 let backend = Box::new(deck_audio::SystemBackend::new());
                 output::open(backend, device.clone())
@@ -116,19 +134,53 @@ pub struct Playback(Arc<Inner>);
 struct Inner {
     system: Mutex<Option<PlaybackSystem>>,
     recorder: Recorder,
+    settings: SettingsStore,
+    exports: Exports,
     previews: Previews,
     views: Views,
     reading: Reading,
+    /// Where the pictures of sounds are kept.
+    waveforms: PathBuf,
+}
+
+/// A name for something in the cache.
+fn hash_of(what: &impl Hash) -> String {
+    let mut hasher = DefaultHasher::new();
+    what.hash(&mut hasher);
+    format!("{:016x}", hasher.finish())
+}
+
+/// The largest video whose sound is drawn. All of it has to be read for that, as the sound lies between the pictures.
+const LARGEST_DRAWN: u64 = 2 << 30;
+
+/// The name of the picture of a sound: another one once the file is another. `stream` is its place in a video.
+fn waveform_name(file: &Path, stream: Option<usize>) -> Option<String> {
+    let data = file.metadata().ok()?;
+    let what = (file, data.len(), data.modified().ok());
+    let name = match stream {
+        Some(stream) => hash_of(&(what, stream)),
+        None => hash_of(&what),
+    };
+    Some(format!("{name}.json"))
 }
 
 impl Playback {
-    pub(super) fn new(paths: &Paths, recorder: &Recorder, notify: &Notifier) -> Self {
+    pub(super) fn new(
+        paths: &Paths,
+        settings: &SettingsStore,
+        recorder: &Recorder,
+        exports: &Exports,
+        notify: &Notifier,
+    ) -> Self {
         Self(Arc::new(Inner {
             system: Mutex::default(),
             recorder: recorder.clone(),
+            settings: settings.clone(),
+            exports: exports.clone(),
             previews: Previews::new(paths.cache_dir.join("recording-previews")),
             views: Views::new(notify),
             reading: Reading::default(),
+            waveforms: paths.cache_dir.join("recording-waveforms"),
         }))
     }
 
@@ -180,7 +232,11 @@ impl Playback {
             return Err(PlaybackError::StillWritten);
         }
         // Dropped last, when the files are closed.
-        let _reads = self.0.reading.begin(halt).ok_or(RecorderError::Closed)?;
+        let _reads = self
+            .0
+            .reading
+            .begin(folder, halt)
+            .ok_or(RecorderError::Closed)?;
         let media = self.media()?;
         let mut take = Take::load(folder, manifest)?;
         let unreadable = take.measure(&*media, halt);
@@ -208,13 +264,102 @@ impl Playback {
 
     /// Deletes the pictures that are kept of a recording, after it was deleted. Not for the main thread.
     pub fn forget_preview(&self, folder: &Path) -> Result<(), RecorderError> {
+        let waveforms = self.waveforms_of(folder);
+        if let Err(error) = std::fs::remove_dir_all(&waveforms)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            log::warn!("{} is not deleted: {error}", waveforms.display());
+        }
         self.0.previews.forget(folder)
     }
 
     /// Writes how a recording is watched, soon and without blocking. Why that does not work goes to `refused`,
     /// or to the user if nobody is there any more.
     pub fn keep_view(&self, store: TakeStore, view: TakeView, refused: Sender<RecorderError>) {
-        self.0.views.keep(store, view, refused);
+        self.0.views.keep(store, Kept::View(view), refused);
+    }
+
+    /// The same for the changes the user is making, before they are saved as a version. [`Self::save`] waits for
+    /// it. Nothing is written if the recording was replaced since `store` was opened. `base` is the version that is
+    /// changed, or the recording, if that is another one than before.
+    pub fn keep_draft(
+        &self,
+        store: TakeStore,
+        draft: Edit,
+        base: Option<Option<u32>>,
+        refused: Sender<RecorderError>,
+    ) {
+        self.0.views.keep(store, Kept::Draft(draft, base), refused);
+    }
+
+    /// The picture of a sound of this recording, which is made once and kept in the cache. Reading an hour takes
+    /// some seconds, so it is not for the main thread. `None` if the file cannot be read, or once `halt` is set.
+    pub fn waveform(&self, folder: &Path, file: &Path, halt: &Halt) -> Option<Waveform> {
+        // Dropped last, when the file is closed.
+        let _reads = self.0.reading.begin(folder, halt)?;
+        let cache = self.waveforms_of(folder).join(waveform_name(file, None)?);
+        let goes_on = || !halt.is_set();
+        Waveform::load_or_compute_while(file, cache, &goes_on)
+            .inspect_err(|error| log::info!("no picture of {}: {error}", file.display()))
+            .ok()?
+    }
+
+    /// The same for a sound in the file of a video, in a recording of this length. `None` also for a file so large that
+    /// the disk would be busy for too long.
+    pub fn waveform_in_video(
+        &self,
+        folder: &Path,
+        part: &Part,
+        length: Duration,
+        halt: &Halt,
+    ) -> Option<Waveform> {
+        /// A tenth of a second.
+        const BLOCK: usize = SOUND_RATE as usize / 10;
+        // Dropped last, when the file is closed.
+        let _reads = self.0.reading.begin(folder, halt)?;
+        let cache = waveform_name(&part.file, Some(part.stream))?;
+        let cache = self.waveforms_of(folder).join(cache);
+        let mut left = length.saturating_sub(part.file_start).as_millis() / 100;
+        let mut stream = None;
+        Waveform::load_or_collect(cache, SOUND_RATE, &mut |block| {
+            if halt.is_set() {
+                return None;
+            }
+            if left == 0 {
+                return Some(());
+            }
+            left -= 1;
+            if stream.is_none() {
+                if part.file.metadata().ok()?.len() > LARGEST_DRAWN {
+                    return None;
+                }
+                let sound = SoundInput {
+                    file: part.file.clone(),
+                    stream: part.stream,
+                    file_start: part.file_start,
+                };
+                let ask = SoundAsk {
+                    at: part.file_start,
+                    sounds: vec![sound],
+                };
+                let opened = self.media().ok()?.sounds(&ask).ok()?;
+                halt.watch(opened.stopper());
+                stream = Some(opened);
+            }
+            block.resize(2 * BLOCK, 0.0);
+            let read = stream.as_mut()?.read(block);
+            read.inspect_err(|error| {
+                log::info!(
+                    "no picture of the sound in {}: {error}",
+                    part.file.display()
+                );
+            })
+            .ok()
+        })
+    }
+
+    fn waveforms_of(&self, folder: &Path) -> PathBuf {
+        self.0.waveforms.join(hash_of(&folder))
     }
 
     /// Writes nothing more for this recording, which is about to be deleted. Not for the main thread.
@@ -236,6 +381,77 @@ impl Playback {
         Ok((system.media)()?)
     }
 
+    /// Closes all files of a recording and its versions that are read here, by players as well, which end for good.
+    /// Not for the main thread. False if one is still open after ten seconds.
+    pub fn close_files(&self, folder: &Path) -> bool {
+        let is_closed = (self.0.reading).close(folder, Instant::now() + CLOSE_LIMIT);
+        if !is_closed {
+            log::warn!("files in {} are still open", folder.display());
+        }
+        is_closed
+    }
+
+    /// Saves an edited recording in the background, with the formats and qualities that are set for recording.
+    /// `title` says what it is, for the user. See [`Exports`] for how it goes on.
+    ///
+    /// Before the new files of a [`SaveTo::InPlace`] take their places, all that has files of the recording open
+    /// is ended ([`Self::close_files`]). So open the recording again when the save is over, however it ended:
+    /// its [`TakeStore`], its manifest and its player.
+    pub fn save(&self, title: impl Into<String>, job: SaveJob) -> ExportId {
+        let folder = job.store.folder().to_owned();
+        let settings: RecorderSettings = self.0.settings.get();
+        let settings = FileSettings::from(&settings);
+        let is_in_place = matches!(job.to, SaveTo::InPlace { version: None });
+        // It is in the queue that this has, so it must not keep it.
+        let this = Arc::downgrade(&self.0);
+        let work: ExportWork =
+            Arc::new(move |halt: &Halt, progress: &mut dyn FnMut(SaveProgress)| {
+                let this = Self(this.upgrade().ok_or(RecorderError::Closed)?);
+                let folder = job.store.folder();
+                // A version becomes what is edited only if the draft on the disk is what it was made of.
+                this.finish_views(Some(folder), CLOSE_LIMIT);
+                if this.is_written(folder) {
+                    return Err(PlaybackError::StillWritten);
+                }
+                let system = this.system()?;
+                let (media, writer) = ((system.media)()?, (system.writer)()?);
+                let mut news = |news| match news {
+                    SaveNews::Progress(now) => progress(now),
+                    SaveNews::Replacing => {
+                        let changed = match job.to {
+                            SaveTo::InPlace {
+                                version: Some(number),
+                            } => folder.join(VERSIONS_FOLDER).join(format!("v{number}")),
+                            _ => folder.to_owned(),
+                        };
+                        this.close_files(&changed);
+                    }
+                };
+                let end = save(&*media, &*writer, &settings, &job, halt, &mut news)?;
+                if is_in_place && matches!(end, SaveEnd::Saved(_)) {
+                    // To try them again would be about files that are gone.
+                    this.0.exports.forget_failed(folder);
+                }
+                Ok(end)
+            });
+        match is_in_place {
+            true => self.0.exports.add_in_place(title, folder, work),
+            false => self.0.exports.add(title, folder, work),
+        }
+    }
+
+    /// Deletes a version for good, after closing its files. Returns the edits of the recording as they are then.
+    /// Not for the main thread.
+    pub fn delete_version(
+        &self,
+        store: &TakeStore,
+        number: u32,
+    ) -> Result<Option<EditsFile>, PlaybackError> {
+        let versions = store.folder().join(VERSIONS_FOLDER);
+        self.close_files(&versions.join(format!("v{number}")));
+        Ok(store.delete_version(number)?)
+    }
+
     /// Opens a player with the files of `media` and the sound output of this system. It does not block. When
     /// the application quits, the player ends by itself.
     pub fn open(
@@ -245,8 +461,13 @@ impl Playback {
         on_pictures: OnPictures,
     ) -> Result<Player, PlaybackError> {
         let system = self.system()?;
+        let folder = take.folder.clone();
         let player = Player::open(media, take, system.sound, on_pictures)?;
-        if !self.0.reading.add(player.stopper(), player.ended()) {
+        if !self
+            .0
+            .reading
+            .add(&folder, player.stopper(), player.ended())
+        {
             return Err(RecorderError::Closed.into());
         }
         Ok(player)
@@ -268,6 +489,9 @@ pub struct PlaybackSettings {
     pub volume: f32,
     /// Whether the player is silent, with the volume kept.
     pub is_muted: bool,
+    /// The folder that something was last saved in with "Save as".
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub save_folder: Option<PathBuf>,
 }
 
 impl Default for PlaybackSettings {
@@ -277,6 +501,7 @@ impl Default for PlaybackSettings {
             custom: None,
             volume: 1.0,
             is_muted: false,
+            save_folder: None,
         }
     }
 }
@@ -292,8 +517,9 @@ impl Section for PlaybackSettings {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::services::ExportState;
     use crate::services::headless::Headless;
-    use deck_core::settings::SettingsStore;
+    use deck_recorder::takes::Edit;
     use deck_recorder::takes::fake::{FakeFile, take};
     use deck_recorder::takes::{Placed, StageRect, StageSize};
 
@@ -325,6 +551,7 @@ mod tests {
             custom: Some(custom),
             volume: 0.5,
             is_muted: true,
+            save_folder: Some("/films".into()),
         };
         store.set(&changed).unwrap();
         assert_eq!(store.get::<PlaybackSettings>(), changed);
@@ -437,6 +664,117 @@ mod tests {
         ));
     }
 
+    /// A recording with this trim, to be saved.
+    fn job(folder: &Path, end_ms: u64, to: SaveTo) -> SaveJob {
+        let manifest = Manifest::load(folder).unwrap();
+        SaveJob {
+            store: TakeStore::open(folder, false).store,
+            copied: None,
+            take: Arc::new(Take::load(folder, &manifest).unwrap()),
+            edit: Arc::new(Edit {
+                end_ms: Some(end_ms),
+                ..Edit::default()
+            }),
+            to,
+        }
+    }
+
+    fn over(app: &Headless, id: ExportId) -> ExportState {
+        let end = Instant::now() + Duration::from_secs(30);
+        loop {
+            let export = app.services.exports.get(id).unwrap();
+            if export.state.is_over() {
+                return export.state;
+            }
+            assert!(Instant::now() < end, "it takes too long: {export:?}");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn an_edited_recording_is_saved_in_the_background() {
+        let folder = tempfile::tempdir().unwrap();
+        let app = Headless::start(folder.path()).unwrap();
+        let recording = folder.path().join("take");
+        write_recording(&recording);
+        app.media.set_others(FakeFile {
+            sounds: 1,
+            end: Duration::from_secs(65),
+            ..FakeFile::video(1920, 1080)
+        });
+        let playback = &app.services.playback;
+        let id = playback.save("Version 2", job(&recording, 9000, SaveTo::NewVersion));
+        let state = over(&app, id);
+        assert!(matches!(&state, ExportState::Saved(saved) if saved.version == Some(2)));
+
+        // A version is loaded and played like the recording.
+        let opened = TakeStore::open(&recording, false);
+        let (place, manifest) = opened.store.version(&opened.edits.versions[0]).unwrap();
+        let play = |folder: &Path, manifest: &Manifest| {
+            let loaded = playback.load(folder, manifest, &Halt::default()).unwrap();
+            let take = Arc::new(loaded.take);
+            assert!(take.length <= Duration::from_secs(65));
+            playback.open(loaded.media, take, Box::new(|_| {})).unwrap()
+        };
+        let version = play(&place, &manifest);
+        let original = play(&recording, &Manifest::load(&recording).unwrap());
+
+        // One that fails can be tried again until the recording itself is another one.
+        app.writer.fail_at(app.writer.asked().len() + 1);
+        let failed = playback.save("Version 3", job(&recording, 5000, SaveTo::NewVersion));
+        assert!(matches!(over(&app, failed), ExportState::Failed(_)));
+        app.writer.repair();
+
+        // Only what is replaced is closed.
+        let to = SaveTo::InPlace { version: Some(2) };
+        let id = playback.save("Version 2", job(&recording, 8000, to));
+        assert!(matches!(over(&app, id), ExportState::Saved(_)));
+        assert!(version.ended().is_disconnected() && !original.ended().is_disconnected());
+        assert!(app.services.exports.get(failed).is_some());
+        let to = SaveTo::InPlace { version: None };
+        let id = playback.save("The recording", job(&recording, 7000, to));
+        assert!(matches!(over(&app, id), ExportState::Saved(_)));
+        assert!(original.ended().is_disconnected());
+        assert!(app.services.exports.get(failed).is_none());
+        assert_eq!(Manifest::load(&recording).unwrap().duration_ms, 7000);
+
+        let store = TakeStore::open(&recording, false).store;
+        let edits = playback.delete_version(&store, 2).unwrap().unwrap();
+        assert!(edits.versions.is_empty() && !recording.join(VERSIONS_FOLDER).exists());
+    }
+
+    #[test]
+    fn quitting_leaves_nothing_of_what_is_being_saved() {
+        let folder = tempfile::tempdir().unwrap();
+        let app = Headless::start(folder.path()).unwrap();
+        let recording = folder.path().join("take");
+        write_recording(&recording);
+        app.media.set_others(FakeFile {
+            end: Duration::from_secs(65),
+            ..FakeFile::video(1920, 1080)
+        });
+        app.writer.take_time(Duration::from_secs(600));
+        let services = &app.services;
+        let to = SaveTo::InPlace { version: None };
+        let id = services.playback.save("It", job(&recording, 9000, to));
+        let end = Instant::now() + Duration::from_secs(30);
+        while app.writer.asked().is_empty() {
+            assert!(Instant::now() < end, "nothing is saved");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(services.exports.is_saving(&recording) && services.exports.is_busy());
+        services.shutdown();
+        assert!(matches!(over(&app, id), ExportState::Cancelled));
+        let left = std::fs::read_dir(&recording).unwrap();
+        let mut left: Vec<_> = left.map(|entry| entry.unwrap().file_name()).collect();
+        left.sort();
+        assert_eq!(left, ["manifest.json", "program.mkv"]);
+        assert_eq!(
+            std::fs::read(recording.join("program.mkv")).unwrap(),
+            [0; 100]
+        );
+    }
+
     #[test]
     fn a_missing_ffmpeg_says_how_to_get_it() {
         let folder = tempfile::tempdir().unwrap();
@@ -445,7 +783,8 @@ mod tests {
         let nowhere = |recorder: &mut RecorderSettings| recorder.ffmpeg_path = "/nowhere".into();
         settings.update(nowhere).unwrap();
         let system = PlaybackSystem::system(&app.services);
-        let missing = (system.media)().map(drop);
-        assert!(matches!(missing, Err(RecorderError::FfmpegMissing { .. })));
+        for missing in [(system.media)().map(drop), (system.writer)().map(drop)] {
+            assert!(matches!(missing, Err(RecorderError::FfmpegMissing { .. })));
+        }
     }
 }

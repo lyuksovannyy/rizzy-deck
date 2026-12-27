@@ -38,6 +38,12 @@
 //! # Ok::<(), deck_input::InputError>(())
 //! ```
 //!
+//! # Keyboard layouts
+//!
+//! [`layouts::open`] returns a [`LayoutBackend`], which lists the keyboard layouts that are set up,
+//! with what their keys give, tells the active one and switches. See [`layouts`] for what each system
+//! can do.
+//!
 //! # Platforms
 //!
 //! | | Input | Text | Focused window | Displays |
@@ -66,6 +72,7 @@
 
 pub mod display;
 mod error;
+pub mod layouts;
 #[cfg(target_os = "linux")]
 mod portal;
 #[cfg(target_os = "linux")]
@@ -79,11 +86,16 @@ mod x11;
 
 pub use display::{Display, DisplaySelector, Point, Position, Rect, displays, pointer_position};
 pub use error::{InputError, Result};
+#[cfg(any(test, feature = "testing"))]
+pub use layouts::FakeLayouts;
+pub use layouts::{LayoutBackend, LayoutEvent, LayoutEvents};
 pub use simulate::{
-    Backend, BackendChoice, InputSimulator, Recorder, SimulatedEvent, Simulator, SimulatorOptions,
-    TextMethod, TextOptions, open as open_simulator, own_input,
+    Backend, BackendChoice, InputSimulator, Simulator, SimulatorOptions, Stroke, Strokes,
+    StrokesEnd, TextMethod, TextOptions, open as open_simulator, own_input,
 };
-pub use window::{FocusedWindow, WindowEvents, WindowWatcher, open as open_watcher};
+#[cfg(any(test, feature = "testing"))]
+pub use simulate::{Recorder, SimulatedEvent};
+pub use window::{FocusedWindow, WindowEvents, WindowKey, WindowWatcher, open as open_watcher};
 
 /// Copies text from a process that has no focused window, which Wayland refuses to an ordinary
 /// client. Uses the data control protocol; the text stays until something else is copied or this

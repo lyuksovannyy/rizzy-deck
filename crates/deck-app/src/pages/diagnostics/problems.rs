@@ -10,8 +10,8 @@ use crate::pages::mixer::MixerPage;
 use crate::pages::shortcuts::{Advice, copy_button, has_commands, home, labeled};
 use crate::pages::voice_changer::VoiceChangerPage;
 use crate::services::{
-    Condition, Diagnostic, InputSettings, Request, Routing, ServiceError, ServiceId, ServiceReport,
-    Services, Severity, VoiceChanger,
+    Condition, Diagnostic, InputSettings, LayoutSettings, Request, Routing, ServiceError,
+    ServiceId, ServiceReport, Services, Severity, VoiceChanger,
 };
 use crate::system::permissions;
 use crate::theme::{ActiveTokens as _, text, u};
@@ -58,8 +58,10 @@ pub(crate) fn place(service: ServiceId) -> Option<Place> {
         ServiceId::Macros => Place::Page("macros"),
         ServiceId::Clipboard => Place::Page("clipboard"),
         ServiceId::Radial => Place::Page("radial_menus"),
+        ServiceId::Typing => Place::Settings(LayoutSettings::NAME),
         ServiceId::Ai => Place::Page("ai"),
         ServiceId::Emoji => Place::Page("emoji"),
+        ServiceId::Scan => Place::Page("scan"),
         ServiceId::Extensions => Place::Page("extensions"),
     })
 }

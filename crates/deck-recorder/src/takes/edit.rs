@@ -3,16 +3,14 @@
 //! There is no canvas with all videos: each is saved as a file of its own, with its own crop, look and
 //! texts. Only the trim and the fades are the same for all, so that the files stay in sync.
 //!
-//! To be written: texts and fades in [`scene`] (packages 6 and 4). The signatures are final.
+//! How a video looks with its changes is up to [`VideoDrawer`](super::VideoDrawer), and how a sound sounds to
+//! [`SoundChain`](super::SoundChain): the player and whoever saves use the same ones.
 
-use super::take::Tile;
+use super::media::PictureInfo;
+use crate::builtin::letter_size;
 use crate::pacing::FrameRate;
-use crate::scene::{
-    CanvasSize, Crop, FitMode, ItemId, ItemSize, Position, Rotation, Scene, SceneId, SceneItem,
-    SourceSpec, TextAlign,
-};
+use crate::scene::{CanvasSize, Crop, TextAlign, TextSource};
 use deck_core::color::Rgb;
-use deck_core::media::SourceId;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::ops::Range;
@@ -24,6 +22,9 @@ pub const SILENT_DB: f32 = -60.0;
 pub const MAX_DB: f32 = 12.0;
 /// How long a new text is seen.
 pub const NEW_TEXT: Duration = Duration::from_secs(5);
+
+/// The shortest that a take can be trimmed to.
+pub const MIN_LENGTH: Duration = Duration::from_millis(100);
 
 /// The factor for a volume in decibels.
 pub fn gain(volume_db: f32) -> f32 {
@@ -96,12 +97,13 @@ pub struct SoundEdit {
     pub even_volume: bool,
 }
 
-/// A text on a video.
+/// A text on a video. It is on from the picture that begins in the millisecond [`Self::start_ms`] to the one before
+/// that of [`Self::end_ms`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TextLayer {
     /// Its id, different for every text of the edit.
     pub id: String,
-    /// The id of the [`Tile`] it is on, and in whose file it is drawn.
+    /// The id of the video it is on, and in whose file it is drawn: that of a [`Tile`](super::Tile).
     pub tile: String,
     /// The text; lines are split at line breaks.
     pub text: String,
@@ -154,6 +156,11 @@ impl Edit {
         }
     }
 
+    /// Whether a video or a sound is a part of what is saved. A sound `inside` the file of a video goes with that.
+    pub fn is_kept(&self, id: &str, inside: Option<&str>) -> bool {
+        !self.track(id).is_left_out && inside.is_none_or(|video| !self.track(video).is_left_out)
+    }
+
     /// Whether nothing is changed.
     pub fn is_empty(&self) -> bool {
         *self == Self::default()
@@ -166,89 +173,294 @@ impl Edit {
         Duration::from_millis(self.start_ms).min(end)..end
     }
 
+    /// Whether something of a take of this length is cut off.
+    pub fn is_trimmed(&self, length: Duration) -> bool {
+        self.range(length) != (Duration::ZERO..length)
+    }
+
+    /// Lets everything begin at this time, at least [`MIN_LENGTH`] before the end. Where it really begins is
+    /// in [`Self::range`].
+    pub fn set_start(&mut self, at: Duration, length: Duration) {
+        let last = self.range(length).end.saturating_sub(MIN_LENGTH);
+        // To the millisecond before, at which a picture that begins at `at` counts as begun.
+        self.start_ms = millis(at.min(last));
+    }
+
+    /// Lets everything end at this time, at least [`MIN_LENGTH`] after the start.
+    pub fn set_end(&mut self, at: Duration, length: Duration) {
+        let at = at.max(self.range(length).start + MIN_LENGTH);
+        self.end_ms = (at < length).then(|| millis(at));
+    }
+
+    /// Cuts nothing off any more.
+    pub fn clear_trim(&mut self) {
+        self.start_ms = 0;
+        self.end_ms = None;
+    }
+
+    /// The texts of a video, from the bottom to the top, that say something.
+    pub fn texts_of(&self, video: &str) -> impl Iterator<Item = &TextLayer> {
+        let own = self.texts.iter().filter(move |text| text.tile == video);
+        own.filter(|text| !text.text.trim().is_empty())
+    }
+
+    /// Whether anything of a video looks different within this time of a take of this length, so that its pictures
+    /// cannot be copied.
+    pub fn is_drawn_on(&self, video: &str, range: &Range<Duration>, length: Duration) -> bool {
+        let track = self.track(video);
+        let has_text = self.texts_of(video).any(|text| {
+            let end = Duration::from_millis(text.end_ms).min(range.end);
+            Duration::from_millis(text.start_ms).max(range.start) < end
+        });
+        has_text
+            || !track.crop.is_none()
+            || !track.look.is_none()
+            || self.fades(length).is_within(range)
+    }
+
+    /// Whether anything of a sound is different within this time, likewise.
+    pub fn is_sound_changed(&self, sound: &str, range: &Range<Duration>, length: Duration) -> bool {
+        !self.track(sound).sound.is_none() || self.fades(length).is_within(range)
+    }
+
+    /// How a take of this length fades in and out.
+    pub(super) fn fades(&self, length: Duration) -> Fades {
+        let Range { start, end } = self.range(length);
+        let seconds = |millis: u32| f64::from(millis) / 1000.0;
+        Fades {
+            start: start.as_secs_f64(),
+            end: end.as_secs_f64(),
+            fade_in: seconds(self.fade_in_ms),
+            fade_out: seconds(self.fade_out_ms),
+        }
+    }
+
     /// How much of the picture and the sound is there at this time, from 0 to 1, as it fades in and out.
     pub fn fade(&self, length: Duration, at: Duration) -> f32 {
-        let Range { start, end } = self.range(length);
-        let share = |time: Duration, fade_ms: u32| match fade_ms {
-            0 => 1.0,
-            fade => (time.as_secs_f32() * 1000.0 / fade as f32).min(1.0),
+        self.fades(length).at(at.as_secs_f64())
+    }
+}
+
+/// How something fades in and out, in seconds.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct Fades {
+    start: f64,
+    end: f64,
+    fade_in: f64,
+    fade_out: f64,
+}
+
+impl Fades {
+    /// How much is there at this time.
+    pub fn at(self, at: f64) -> f32 {
+        let share = |time: f64, fade: f64| match fade > 0.0 {
+            true => (time / fade).clamp(0.0, 1.0) as f32,
+            false => 1.0,
         };
-        let fade_in = share(at.saturating_sub(start), self.fade_in_ms);
-        fade_in * share(end.saturating_sub(at), self.fade_out_ms)
+        share(at - self.start, self.fade_in) * share(self.end - at, self.fade_out)
+    }
+
+    /// Whether everything is there all the time.
+    pub fn is_none(self) -> bool {
+        self.fade_in <= 0.0 && self.fade_out <= 0.0
+    }
+
+    /// Whether some of it is not there within this time.
+    fn is_within(self, range: &Range<Duration>) -> bool {
+        let (start, end) = (range.start.as_secs_f64(), range.end.as_secs_f64());
+        (self.fade_in > 0.0 && start < self.start + self.fade_in)
+            || (self.fade_out > 0.0 && end > self.end - self.fade_out)
     }
 }
 
-/// The size of a video after cropping, in its own pixels, as it is saved. Even, as encoders need it. `None`
-/// if the size of the video is not known.
-pub fn canvas(edit: &Edit, tile: &Tile) -> Option<CanvasSize> {
-    let (width, height) = tile.size()?;
-    let crop = edit.track(&tile.id).crop;
-    let left = |size: u32, a: f32, b: f32| {
-        let kept = 1.0 - f64::from(a.clamp(0.0, 1.0)) - f64::from(b.clamp(0.0, 1.0));
-        // To the nearest even number.
-        let half = (f64::from(size) * kept.max(0.0) / 2.0).round() as u32;
-        half.max(1) * 2
-    };
-    Some(CanvasSize::new(
-        left(width, crop.left, crop.right),
-        left(height, crop.top, crop.bottom),
-    ))
-}
-
-/// What a scene of [`scene`] calls the picture of a video. Only a key for the `frame_of` of
-/// [`Compositor::render`](crate::Compositor::render); it is never opened or saved.
-pub fn tile_source(id: &str) -> SourceSpec {
-    SourceSpec::Window {
-        id: SourceId::new(format!("take:{id}")),
-        title: String::new(),
+impl TrackEdit {
+    /// The changes to a video, but whether it is saved.
+    pub fn is_seen_as_recorded(&self) -> bool {
+        self.crop.is_none() && self.look.is_none()
     }
 }
 
-/// One video as it is at this time, with its crop, its texts and the fades; for the player and for saving
-/// alike, so that they cannot differ. `length` is that of the take. The look is not in it: that is applied to
-/// the picture before ([`apply_look`](super::apply_look)).
-///
-/// The canvas is [`canvas`]. A smaller picture is made by rendering the scene in a smaller size, so that
-/// lines of text break the same. The ids of the items are the same every time, as the compositor remembers
-/// them.
-///
-/// `None` if the size of the video is not known.
-///
-/// So far without texts (package 6) and fades (package 4).
-pub fn scene(edit: &Edit, tile: &Tile, length: Duration, at: Duration) -> Option<Scene> {
-    let _ = (length, at);
-    let canvas = canvas(edit, tile)?;
-    let fps = tile.parts.iter().filter_map(|part| part.picture?.fps);
-    let fps = fps.max_by(|a, b| a.as_f64().total_cmp(&b.as_f64()));
-    let video = SceneItem {
-        id: ItemId::new("video"),
-        position: Position::default(),
-        size: ItemSize {
-            width: canvas.width as f32,
-            height: canvas.height as f32,
-        },
-        crop: edit.track(&tile.id).crop,
-        rotation: Rotation::None,
-        // A part of another shape is not distorted.
-        fit: FitMode::Contain,
-        ..SceneItem::new(tile_source(&tile.id), 0.0, 0.0, 0.0, 0.0)
-    };
-    Some(Scene {
-        id: SceneId::new("take"),
-        name: String::new(),
-        canvas,
-        fps: fps.unwrap_or(FrameRate::FPS_60),
-        background: Rgb::new(0, 0, 0),
-        items: vec![video],
-    })
+impl Look {
+    /// Whether it changes nothing.
+    pub fn is_none(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+impl SoundEdit {
+    /// Whether it changes nothing.
+    pub fn is_none(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// The part of a video that is left after cropping, in its own pixels. All of it is even, so that the colors of a
+/// video, which are kept for two by two pixels, can be cut there as well.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeptPart {
+    /// Pixels cut off at the left.
+    pub x: u32,
+    /// Pixels cut off at the top.
+    pub y: u32,
+    /// Its size.
+    pub size: CanvasSize,
+}
+
+/// The time at which a picture begins within the millisecond after this one, or else the same time. Edits count in
+/// milliseconds, and pictures rarely begin with one.
+pub(super) fn picture_within(at: Duration, rate: FrameRate) -> Duration {
+    let last = at + Duration::from_millis(1) - Duration::from_nanos(1);
+    rate.time_of(rate.index_at(last)).max(at)
+}
+
+fn millis(time: Duration) -> u64 {
+    u64::try_from(time.as_millis()).unwrap_or(u64::MAX)
+}
+
+/// A video as an [`Edit`] knows it, whatever it belongs to.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EditedVideo<'a> {
+    /// What the edit calls it, in [`Edit::tracks`] and [`TextLayer::tile`].
+    pub id: &'a str,
+    /// Its own size and rate. Times are counted in its pictures.
+    pub picture: PictureInfo,
+}
+
+impl EditedVideo<'_> {
+    /// Its size before cropping. Even, as encoders need it.
+    pub fn whole(&self) -> CanvasSize {
+        let even = |side: u32| (side / 2).max(1) * 2;
+        CanvasSize::new(even(self.picture.width), even(self.picture.height))
+    }
+
+    /// What is left of it after cropping. A crop falls on whole pixels, or what is left would be blurred.
+    pub fn kept(&self, edit: &Edit) -> KeptPart {
+        let crop = edit.track(self.id).crop;
+        let whole = self.whole();
+        let along = |size: u32, from: f32, to: f32| {
+            // To the nearest even number. What is no number cuts nothing off.
+            let cut = |part: f32| {
+                let half = f64::from(size) * f64::from(part.clamp(0.0, 1.0)) / 2.0;
+                half.round() as u32 * 2
+            };
+            let start = cut(from).min(size - 2);
+            (start, (size - cut(to)).max(start + 2) - start)
+        };
+        let (x, width) = along(whole.width, crop.left, crop.right);
+        let (y, height) = along(whole.height, crop.top, crop.bottom);
+        KeptPart {
+            x,
+            y,
+            size: CanvasSize::new(width, height),
+        }
+    }
+
+    /// The crop that leaves exactly [`Self::kept`].
+    pub(super) fn crop(&self, edit: &Edit) -> Crop {
+        let (whole, kept) = (self.whole(), self.kept(edit));
+        let part = |pixels: u32, all: u32| pixels as f32 / all as f32;
+        Crop {
+            left: part(kept.x, whole.width),
+            top: part(kept.y, whole.height),
+            right: part(whole.width - kept.x - kept.size.width, whole.width),
+            bottom: part(whole.height - kept.y - kept.size.height, whole.height),
+        }
+    }
+
+    /// Its size after cropping, in its own pixels, as it is saved.
+    pub fn canvas(&self, edit: &Edit) -> CanvasSize {
+        self.kept(edit).size
+    }
+
+    /// Pictures per second.
+    pub fn rate(&self) -> FrameRate {
+        self.picture.fps.unwrap_or(FrameRate::FPS_60)
+    }
+
+    /// When the picture begins that is on at this time.
+    pub fn picture_time(&self, at: Duration) -> Duration {
+        self.rate().time_of(self.rate().index_at(at))
+    }
+}
+
+impl TextLayer {
+    /// A new one at this time, for [`NEW_TEXT`] or as long as there is something: white on black, in the middle
+    /// near the bottom.
+    pub fn new(video: &str, at: Duration, length: Duration) -> Self {
+        Self {
+            id: crate::scene::new_id("text"),
+            tile: video.to_owned(),
+            text: "Text".to_owned(),
+            font: String::new(),
+            bold: false,
+            italic: false,
+            color: Rgb::new(255, 255, 255),
+            align: TextAlign::Center,
+            x: 0.5,
+            y: 0.9,
+            height: 0.05,
+            wrap: 0.0,
+            background: Some(Rgb::new(0, 0, 0)),
+            start_ms: millis(at),
+            end_ms: millis((at + NEW_TEXT).min(length)),
+        }
+    }
+
+    /// The same as another one.
+    #[must_use]
+    pub fn copied(&self) -> Self {
+        Self {
+            id: crate::scene::new_id("text"),
+            ..self.clone()
+        }
+    }
+
+    /// Whether it is on in the picture that begins at this time.
+    pub fn is_on(&self, picture: Duration) -> bool {
+        (self.start_ms..self.end_ms).contains(&millis(picture))
+    }
+
+    /// How large its letters are on a video of this size, in pixels.
+    pub fn letters(&self, canvas: CanvasSize) -> u32 {
+        // What is no number becomes zero.
+        letter_size((self.height * canvas.height as f32).round() as u32)
+    }
+
+    /// The space between its letters and the edge of its box.
+    pub(super) fn padding(letters: u32) -> f32 {
+        (letters as f32 / 4.0).round()
+    }
+
+    /// Lets its lines wrap so that its box has this width, in pixels of a video of this size.
+    pub fn wrap_box(&mut self, width: f32, canvas: CanvasSize) {
+        let letters = self.letters(canvas);
+        // Narrower than a letter it would be a column.
+        let inner = (width - 2.0 * Self::padding(letters)).max(letters as f32);
+        self.wrap = inner / canvas.width.max(1) as f32;
+    }
+
+    /// What is drawn on a video of this size. Its lines break the same in every picture of the video, as one of
+    /// another size is made from it.
+    pub(super) fn source(&self, canvas: CanvasSize) -> TextSource {
+        TextSource {
+            text: self.text.clone(),
+            font: self.font.clone(),
+            size: self.letters(canvas),
+            bold: self.bold,
+            italic: self.italic,
+            color: self.color,
+            align: self.align,
+            wrap_width: match self.wrap > 0.0 {
+                true => ((self.wrap * canvas.width as f32).round() as u32).max(1),
+                false => 0,
+            },
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Compositor;
-    use crate::takes::fake::take;
-    use deck_core::media::{PixelFormat, VideoFrame};
 
     const SECOND: Duration = Duration::from_secs(1);
 
@@ -261,6 +473,74 @@ mod tests {
         assert_eq!(edit.range(9 * SECOND), 2 * SECOND..9 * SECOND);
         edit.end_ms = Some(1000);
         assert!(edit.range(9 * SECOND).is_empty());
+    }
+
+    #[test]
+    fn a_trim_keeps_its_order_and_a_shortest_length() {
+        let mut edit = Edit::default();
+        assert!(!edit.is_trimmed(9 * SECOND));
+        edit.set_start(SECOND + SECOND / 60, 9 * SECOND);
+        edit.set_end(4 * SECOND, 9 * SECOND);
+        assert_eq!((edit.start_ms, edit.end_ms), (1016, Some(4000)));
+        assert!(edit.is_trimmed(9 * SECOND));
+        // One cannot pass the other.
+        edit.set_start(8 * SECOND, 9 * SECOND);
+        assert_eq!(edit.start_ms, 3900);
+        edit.set_end(Duration::ZERO, 9 * SECOND);
+        assert_eq!(edit.end_ms, Some(4000));
+        // The end of the take is no trim, however it is reached.
+        edit.set_end(20 * SECOND, 9 * SECOND);
+        assert_eq!(edit.end_ms, None);
+        edit.clear_trim();
+        assert!(edit.is_empty());
+        // One that is shorter than the shortest is left as it is.
+        edit.set_start(SECOND, SECOND / 20);
+        edit.set_end(SECOND / 40, SECOND / 20);
+        assert!(edit.is_empty());
+    }
+
+    #[test]
+    fn a_picture_begins_within_its_millisecond() {
+        let film = FrameRate::new(24_000, 1001).unwrap();
+        for rate in [FrameRate::FPS_60, FrameRate::FPS_30, film] {
+            for index in 0..5000 {
+                let at = rate.time_of(index);
+                let kept = Duration::from_millis(millis(at));
+                assert_eq!(picture_within(kept, rate), at, "{index} of {rate}");
+            }
+        }
+        // None does here.
+        let at = Duration::from_millis(1010);
+        assert_eq!(picture_within(at, FrameRate::FPS_60), at);
+    }
+
+    #[test]
+    fn what_is_changed_cannot_be_copied() {
+        const ALL: Range<Duration> = Duration::ZERO..Duration::from_secs(9);
+        let length = 9 * SECOND;
+        let mut edit = Edit::default();
+        let drawn = |edit: &Edit, range| edit.is_drawn_on("a", &range, length);
+        let sound = |edit: &Edit, range| edit.is_sound_changed("a/0", &range, length);
+        assert!(!drawn(&edit, ALL) && !sound(&edit, ALL));
+        edit.change_track("a", |track| track.look.blur = 0.1);
+        assert!(drawn(&edit, ALL) && !sound(&edit, ALL));
+        assert!(!edit.is_drawn_on("b", &ALL, length));
+        edit.change_track("a", |track| *track = TrackEdit::default());
+        edit.change_track("a", |track| track.crop.top = 0.1);
+        assert!(drawn(&edit, ALL) && !edit.track("a").is_seen_as_recorded());
+        edit.change_track("a", |track| track.crop.top = 0.0);
+        edit.change_track("a/0", |track| track.sound.volume_db = -3.0);
+        assert!(!drawn(&edit, ALL) && sound(&edit, ALL));
+        // A fade is on everything, but only where it is.
+        edit = Edit {
+            start_ms: 1000,
+            fade_in_ms: 500,
+            ..Edit::default()
+        };
+        assert!(drawn(&edit, SECOND..2 * SECOND) && sound(&edit, SECOND..2 * SECOND));
+        assert!(!drawn(&edit, 2 * SECOND..length));
+        (edit.fade_in_ms, edit.fade_out_ms) = (0, 500);
+        assert!(!drawn(&edit, SECOND..8 * SECOND) && sound(&edit, 2 * SECOND..length));
     }
 
     #[test]
@@ -300,29 +580,106 @@ mod tests {
     }
 
     #[test]
-    fn a_video_is_drawn_with_its_crop() {
-        let take = take(&[(640, 480)], 0);
-        let tile = &take.tiles[0];
+    fn a_sound_goes_with_its_video() {
         let mut edit = Edit::default();
-        assert_eq!(canvas(&edit, tile), Some(CanvasSize::new(640, 480)));
-        edit.change_track(&tile.id, |track| track.crop.right = 0.5);
-        assert_eq!(canvas(&edit, tile), Some(CanvasSize::new(320, 480)));
-        edit.change_track(&tile.id, |track| track.crop.left = 0.7);
-        assert_eq!(canvas(&edit, tile), Some(CanvasSize::new(2, 480)));
+        assert!(edit.is_kept("Game/0", Some("Game")));
+        edit.change_track("Game", |track| track.is_left_out = true);
+        assert!(!edit.is_kept("Game", None) && !edit.is_kept("Game/0", Some("Game")));
+        assert!(edit.is_kept("Music", None));
+        edit.change_track("Game", |track| track.is_left_out = false);
+        edit.change_track("Game/0", |track| track.is_left_out = true);
+        assert!(edit.is_kept("Game", None) && !edit.is_kept("Game/0", Some("Game")));
+    }
 
-        edit.change_track(&tile.id, |track| track.crop.left = 0.0);
-        let scene = scene(&edit, tile, SECOND, Duration::ZERO).unwrap();
-        // White at the left, black at the right.
-        let row = [[255; 4 * 320], [0; 4 * 320]].concat();
-        let whole = row.repeat(480);
-        let whole = VideoFrame::packed(640, 480, PixelFormat::Bgra8, whole, Duration::ZERO);
-        let whole = whole.unwrap();
-        let source = tile_source(&tile.id);
-        let size = CanvasSize::new(80, 120);
-        let drawn = Compositor::new().render(&scene, size, Duration::ZERO, |asked| {
-            (*asked == source).then(|| whole.clone())
-        });
-        assert_eq!((drawn.width(), drawn.height()), (80, 120));
-        assert!(drawn.data().iter().all(|byte| *byte == 255));
+    #[test]
+    fn a_cropped_video_is_even() {
+        let video = EditedVideo {
+            id: "a",
+            picture: PictureInfo {
+                width: 640,
+                height: 480,
+                fps: None,
+            },
+        };
+        let mut edit = Edit::default();
+        assert_eq!(video.canvas(&edit), CanvasSize::new(640, 480));
+        edit.change_track("a", |track| track.crop.right = 0.5);
+        assert_eq!(video.canvas(&edit), CanvasSize::new(320, 480));
+        edit.change_track("a", |track| track.crop.left = 0.7);
+        assert_eq!(video.canvas(&edit), CanvasSize::new(2, 480));
+        // It falls on whole pixels, two by two.
+        let crop = Crop {
+            left: 0.1003,
+            top: 0.33,
+            right: 0.0,
+            bottom: f32::NAN,
+        };
+        edit.change_track("a", |track| track.crop = crop);
+        let kept = video.kept(&edit);
+        assert_eq!((kept.x, kept.y), (64, 158));
+        assert_eq!(kept.size, CanvasSize::new(576, 322));
+        assert_eq!(video.crop(&edit).left, 0.1);
+        let odd = EditedVideo {
+            picture: PictureInfo {
+                width: 641,
+                height: 1,
+                fps: None,
+            },
+            ..video
+        };
+        assert_eq!(odd.canvas(&Edit::default()), CanvasSize::new(640, 2));
+    }
+
+    #[test]
+    fn a_text_is_on_from_its_first_picture_to_its_last() {
+        let rate = FrameRate::FPS_60;
+        let mut text = TextLayer::new("a", rate.time_of(61), 9 * SECOND);
+        assert_eq!((text.start_ms, text.end_ms), (1016, 6016));
+        let on: Vec<_> = (0..500).filter(|n| text.is_on(rate.time_of(*n))).collect();
+        assert_eq!((on[0], on.len()), (61, 300));
+        // It is not longer than what it is on.
+        text = TextLayer::new("a", 8 * SECOND, 9 * SECOND);
+        assert_eq!((text.start_ms, text.end_ms), (8000, 9000));
+        assert_ne!(text.id, text.copied().id);
+
+        let mut edit = Edit::default();
+        edit.texts.push(text);
+        let on = |edit: &Edit, video, range| edit.is_drawn_on(video, &range, 9 * SECOND);
+        assert!(on(&edit, "a", Duration::ZERO..9 * SECOND));
+        assert!(!on(&edit, "b", Duration::ZERO..9 * SECOND));
+        assert!(!on(&edit, "a", Duration::ZERO..8 * SECOND));
+        edit.texts[0].text = " \n".into();
+        assert!(!on(&edit, "a", Duration::ZERO..9 * SECOND));
+    }
+
+    #[test]
+    fn a_text_has_the_size_of_its_video() {
+        let mut text = TextLayer::new("a", Duration::ZERO, SECOND);
+        let (small, large) = (CanvasSize::new(640, 360), CanvasSize::new(1280, 720));
+        assert_eq!((text.letters(small), text.letters(large)), (18, 36));
+        assert_eq!(text.source(large).wrap_width, 0);
+        text.wrap_box(658.0, large);
+        assert_eq!(text.source(large).wrap_width, 640);
+        // Nonsense from a file does no harm.
+        (text.height, text.wrap) = (f32::MAX, -5.0);
+        assert_eq!(text.source(small).size, 1000);
+        assert_eq!(text.source(small).wrap_width, 0);
+        text.height = -1.0;
+        assert_eq!(text.letters(small), 4);
+    }
+
+    #[test]
+    fn an_edit_of_the_version_before_is_read() {
+        let old = r##"{"start_ms": 1016, "end_ms": 9000, "fade_in_ms": 0, "fade_out_ms": 0,
+            "tracks": {"Game": {"is_left_out": true}}}"##;
+        let edit: Edit = serde_json::from_str(old).unwrap();
+        assert!(edit.texts.is_empty() && edit.track("Game").is_left_out);
+        // One with as little as a text can have.
+        let old = r##"{"texts": [{"id": "1", "tile": "Game", "text": "Hi", "color": "#ffffff",
+            "x": 0.5, "y": 0.5, "height": 0.1, "start_ms": 0, "end_ms": 5}]}"##;
+        let edit: Edit = serde_json::from_str(old).unwrap();
+        assert_eq!((edit.texts[0].wrap, edit.texts[0].background), (0.0, None));
+        let text = serde_json::to_string(&edit).unwrap();
+        assert_eq!(serde_json::from_str::<Edit>(&text).unwrap(), edit);
     }
 }

@@ -9,10 +9,12 @@
 //! - **The layout is only for watching.** It is kept in the [`TakeView`] beside the recording and is
 //!   never part of a saved file.
 //! - **Editing.** An [`Edit`] holds what is changed: the trim, which is the same for all files so that
-//!   they stay in sync, and per video or sound the rest. [`scene`] draws one video with its texts and
-//!   effects, for the player and for saving alike.
-//! - **Saving.** Every video and sound becomes a file of its own again. A [`Version`] is a folder with
-//!   these files and a [`VERSION_FILE`], which is a manifest, so it is played like the recording.
+//!   they stay in sync, and per video or sound the rest. A [`VideoDrawer`] draws one video with its texts
+//!   and effects, for the player and for saving alike.
+//! - **Saving.** Every video and sound becomes a file of its own again, and a sound in the file of a video stays
+//!   there. A [`Version`] is a folder with these files and a [`VERSION_FILE`], which is a manifest, so it is
+//!   played like the recording. [`save`] makes one, replaces one or the recording itself, or writes the files
+//!   somewhere else; [`write_file`] is the part of it that writes one file, whatever it belongs to.
 //!
 //! ```text
 //! 2026-12-26 13-52-51/
@@ -20,6 +22,7 @@
 //!   view.json                                      TakeView
 //!   edits.json                                     EditsFile
 //!   versions/v2/version.json, Screen/stream.mkv    a version
+//!   versions/v2/saved.json                         its Version, in case edits.json is lost
 //! ```
 //!
 //! ```no_run
@@ -63,6 +66,7 @@
 //! [`fake`] has files and a sound output that a test makes up, and moves by hand.
 
 mod decode;
+mod draw;
 mod edit;
 mod export;
 pub mod fake;
@@ -70,6 +74,7 @@ mod feeds;
 mod look;
 mod media;
 mod mosaic;
+mod plan;
 mod player;
 mod playing;
 mod preview;
@@ -79,13 +84,15 @@ mod store;
 mod strip;
 mod take;
 mod view;
+mod write;
 
 pub use decode::FfmpegMedia;
+pub use draw::{DrawAsk, TextBox, VideoDrawer};
 pub use edit::{
-    Edit, Look, MAX_DB, NEW_TEXT, SILENT_DB, SoundEdit, TextLayer, TrackEdit, canvas, gain, scene,
-    tile_source,
+    Edit, EditedVideo, KeptPart, Look, MAX_DB, MIN_LENGTH, NEW_TEXT, SILENT_DB, SoundEdit,
+    TextLayer, TrackEdit, gain,
 };
-pub use export::{SaveEnd, SaveJob, SaveProgress, SaveTo, Saved, save};
+pub use export::{SaveEnd, SaveJob, SaveNews, SaveProgress, SaveTo, Saved, save};
 pub use look::apply_look;
 pub use media::{
     Halt, KeyAsk, Media, PictureAsk, PictureInfo, PictureStream, Probe, SoundAsk, SoundInput,
@@ -105,9 +112,13 @@ pub use snap::{
 };
 pub use sound::{SOUND_RATE, SoundChain, SoundMaker, SoundOut};
 pub use store::{
-    EDITS_FILE, EditsFile, OpenedTake, Replacing, TakeStore, VERSION_FILE, VERSIONS_FOLDER,
+    EDITS_FILE, EditsFile, OpenedTake, RECORD_FILE, TakeStore, VERSION_FILE, VERSIONS_FOLDER,
     VIEW_FILE, Version,
 };
 pub use strip::KeyPictures;
 pub use take::{ALL_VOICES, MAX_SOUNDS, PROGRAM, Part, Sound, Take, TakeKind, Tile, inside};
-pub use view::{CustomLayout, CustomPlace, TakeView, TrackView, arrange};
+pub use view::{CustomLayout, CustomPlace, TakeView, TrackView, arrange, arrange_edited};
+pub use write::{
+    FfmpegWriter, FileSettings, FileWriter, KeptSound, SoundSettings, VideoSettings, Way, WriteAsk,
+    Written, extension_for, write_file,
+};

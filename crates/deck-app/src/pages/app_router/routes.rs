@@ -6,12 +6,12 @@ use crate::bridge;
 use crate::pages::mixer::level::{Fader, Scale};
 use crate::pages::mixer::meter::MeterView;
 use crate::pages::mixer::strip::mute_icon;
-use crate::pages::mixer::widgets::{IconToggle, Name, ask_name, report, text_button, why};
+use crate::pages::mixer::widgets::{IconToggle, Name, report, text_button, why};
 use crate::services::{AudioSettings, RouteHealth, RouteInfo, RouteMeters, ServiceError, Services};
 use crate::theme::{ActiveTokens as _, radius, text, u};
 use crate::ui::{
     DISABLED, EmptyState, EntryMenu as _, ICON_GAP, ROW_INSET, Removed, Switch, UndoBar, Weight,
-    does, icon, page_action,
+    ask_name, does, icon, page_action,
 };
 use deck_routing::{
     AppRef, AudioRoute, MAX_ROUTE_VOLUME, RouteDestination, RouteSource, RoutingConfig,

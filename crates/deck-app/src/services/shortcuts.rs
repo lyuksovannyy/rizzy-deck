@@ -413,6 +413,8 @@ struct Inner {
     let_go: Condvar,
     /// The bindings that did not get to the system, and why.
     rejected: Mutex<BTreeMap<BindingId, BindingHealth>>,
+    /// The binding whose keys were pressed last.
+    last: Mutex<Option<(String, Instant)>>,
     /// The keys that carry out a binding right now; see [`in_force`].
     in_force: Mutex<BTreeMap<BindingId, Vec<Shortcut>>>,
     /// The combinations that other bindings of ours have, with what those do.
@@ -465,6 +467,7 @@ impl Shortcuts {
             held: Mutex::default(),
             let_go: Condvar::new(),
             rejected: Mutex::default(),
+            last: Mutex::default(),
             in_force: Mutex::default(),
             elsewhere: Mutex::default(),
             combinations: Mutex::default(),
@@ -748,6 +751,9 @@ impl Shortcuts {
     fn dispatch(&self, event: &HotkeyEvent) {
         let pressed = event.state == HotkeyState::Pressed;
         self.note_held(&event.id, pressed);
+        if pressed {
+            *lock(&self.0.last) = Some((event.id.clone(), Instant::now()));
+        }
         let Some((owner, id)) = event.id.split_once(':') else {
             return;
         };
@@ -992,6 +998,31 @@ impl Shortcuts {
     /// does nothing. Cheap, like [`Self::is_in_force`].
     pub fn keys_in_force(&self, id: &BindingId) -> Vec<Shortcut> {
         lock(&self.0.in_force).get(id).cloned().unwrap_or_default()
+    }
+
+    /// The keys that run the shortcut that was pressed last, if that was not longer than `within` ago. The
+    /// system does not tell which of them were pressed. None if it does not tell which it has.
+    pub(super) fn just_pressed(&self, within: Duration) -> Vec<Shortcut> {
+        let last = lock(&self.0.last).clone();
+        let Some((last, _)) = last.filter(|(_, at)| at.elapsed() < within) else {
+            return Vec::new();
+        };
+        let in_force = lock(&self.0.in_force);
+        let mut found = in_force.iter().filter(|(id, _)| id.to_string() == last);
+        found
+            .next()
+            .map(|(_, keys)| keys.clone())
+            .unwrap_or_default()
+    }
+
+    /// All keys that may run something of ours, with those of more modifiers: those that the system was
+    /// asked for, and those it has.
+    pub(super) fn all_keys(&self) -> Vec<Shortcut> {
+        let mut all: Vec<_> = (lock(&self.0.bound).values())
+            .flat_map(|(own, also)| std::iter::once(own).chain(also).copied())
+            .collect();
+        all.extend(lock(&self.0.in_force).values().flatten());
+        all
     }
 
     /// The system's own view, with the backends and why some are not available. May take a moment.
@@ -1535,6 +1566,30 @@ mod tests {
         };
         let expected = format!("{ctrl} runs \u{201c}Mute\u{201d} instead.");
         assert_eq!(others.others(), Some(expected));
+    }
+
+    #[test]
+    fn the_reader_is_told_all_keys_of_a_binding() {
+        let shortcuts = Shortcuts::new(
+            &SettingsStore::in_memory(),
+            &CommandRegistry::new(),
+            flume::unbounded().0,
+            &Diagnostics::default(),
+            &Bus::new(),
+            &OwnInput::default(),
+        );
+        let id = BindingId::Command("a.b".into());
+        let more = vec![keys("Shift+F13"), keys("Ctrl+F13")];
+        shortcuts.note_bound(&[
+            HotkeySpec::new(id.to_string(), keys("F13"), "").with_also(more.clone())
+        ]);
+        let all = [vec![keys("F13")], more].concat();
+        assert_eq!(shortcuts.all_keys(), all);
+        *lock(&shortcuts.0.last) = Some((id.to_string(), Instant::now()));
+        assert_eq!(shortcuts.just_pressed(Duration::from_secs(9)), []);
+        lock(&shortcuts.0.in_force).insert(id, all.clone());
+        assert_eq!(shortcuts.just_pressed(Duration::from_secs(9)), all);
+        assert_eq!(shortcuts.just_pressed(Duration::ZERO), []);
     }
 
     #[test]

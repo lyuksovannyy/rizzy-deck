@@ -1,5 +1,6 @@
 //! Logging to stderr and to the log file.
 
+use crate::services::SCAN_THREAD;
 use deck_core::paths::Paths;
 use log::{Level, LevelFilter, Log, Metadata, Record};
 use std::fs::{self, File, OpenOptions};
@@ -87,9 +88,25 @@ pub fn init(paths: &Paths) {
     }
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
+        if is_private(std::thread::current().name()) {
+            let place = info.location().map(ToString::to_string);
+            let place = place.unwrap_or_else(|| "an unknown place".to_owned());
+            log::log!(target: "rizzy_deck", Level::Error, "{}", private_panic(&place));
+            return;
+        }
         log::log!(target: "rizzy_deck", Level::Error, "{info}");
         previous(info);
     }));
+}
+
+/// Whether the message of a panic on this thread stays out of the log, because it may quote what was
+/// read in a picture of the user.
+fn is_private(thread: Option<&str>) -> bool {
+    thread.is_some_and(|name| [deck_vision::codes::THREAD, SCAN_THREAD].contains(&name))
+}
+
+fn private_panic(place: &str) -> String {
+    format!("the reader of pictures failed at {place}; what it said is left out")
 }
 
 /// Whether [`init`] was called, so that errors reach the error output through the log.
@@ -182,6 +199,12 @@ mod tests {
         assert_eq!(civil_from_days(20_819), (2027, 1, 1));
         let time = UNIX_EPOCH + Duration::from_millis(951_782_399_123);
         assert_eq!(timestamp(time), "2000-02-28 23:59:59.123");
+    }
+
+    #[test]
+    fn what_was_read_in_a_picture_is_in_no_message() {
+        assert!(is_private(Some(deck_vision::codes::THREAD)) && is_private(Some(SCAN_THREAD)));
+        assert!(!is_private(Some("main")) && !is_private(None));
     }
 
     #[test]

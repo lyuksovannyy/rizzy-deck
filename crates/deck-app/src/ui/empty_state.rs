@@ -1,5 +1,6 @@
 use super::icon;
 use crate::theme::{ActiveTokens as _, text, u};
+use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::*;
 
 /// What a page or a list shows when it has nothing: what belongs here, and optionally how to get
@@ -38,6 +39,10 @@ impl RenderOnce for EmptyState {
     fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
         let tokens = cx.tokens();
         div()
+            .id("empty-state")
+            .role(Role::Status)
+            .aria_label(format!("{}. {}", self.title, self.text))
+            .test_support()
             .size_full()
             .flex()
             .flex_col()

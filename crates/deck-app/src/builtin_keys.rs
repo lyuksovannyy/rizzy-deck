@@ -46,6 +46,12 @@ pub enum Where {
     Player,
     /// There, while the videos of a custom layout are moved.
     Arranging,
+    /// There, while the recording is edited.
+    Editing,
+    /// There, while a text on the recording is selected.
+    OnText,
+    /// On the start or the end of what is kept, in the timeline.
+    TimelineEdge,
     /// On the page Radial Menus.
     Radial,
     /// On the page AI, or in the answer that the palette shows.
@@ -62,6 +68,12 @@ pub enum Where {
     Clipboard,
     /// In the emoji picker.
     Emoji,
+    /// Where an area of the screen is selected.
+    AreaPicker,
+    /// In the window with what was read in a picture.
+    ScanResult,
+    /// In the list of languages on the page Scan.
+    ScanLanguages,
 }
 
 impl Where {
@@ -74,7 +86,13 @@ impl Where {
             Self::Soundboard => "Soundboard",
             Self::AppRouter => "App Router",
             Self::Macros | Self::MacroList | Self::MacroActions => "Macros",
-            Self::Recorder | Self::Recordings | Self::Player | Self::Arranging => "Recorder",
+            Self::Recorder
+            | Self::Recordings
+            | Self::Player
+            | Self::Arranging
+            | Self::Editing
+            | Self::OnText
+            | Self::TimelineEdge => "Recorder",
             Self::Radial => "Radial Menus",
             Self::Ai => "AI",
             Self::Extensions => "Extensions",
@@ -83,6 +101,9 @@ impl Where {
             Self::Palette => "command palette",
             Self::Clipboard => "Clipboard",
             Self::Emoji => "emoji picker",
+            Self::AreaPicker => "area selection",
+            Self::ScanResult => "scan result",
+            Self::ScanLanguages => "Scan",
         }
     }
 
@@ -264,6 +285,8 @@ builtin_keys! {
     GO_TO_PLAYER: Recordings, "Enter", "Go to the player";
     DELETE_RECORDING: Recordings, "Delete", "Delete";
     DELETE_RECORDING_TOO: Recordings, "Backspace", "Delete";
+    EDIT_CHOSEN: Recordings, "E", "Edit";
+    RENAME_VERSION: Recordings, "F2", "Rename";
 
     PLAY_RECORDING: Player, "Space", "Play or pause";
     SKIP_BACK: Player, "Left", "Back 5 s";
@@ -290,6 +313,8 @@ builtin_keys! {
     MUTE_PLAYER: Player, "M", "Mute";
     FULL_SCREEN: Player, "F", "Full screen";
     STEP_BACK: Player, "Escape", "One step back";
+    EDIT_RECORDING: Player, "E", "Edit";
+    SAVE_COPY: Player, "Mod+Shift+S", "Save as";
     MOVE_VIDEO_LEFT: Arranging, "Left", "Move";
     MOVE_VIDEO_RIGHT: Arranging, "Right", "Move";
     MOVE_VIDEO_UP: Arranging, "Up", "Move";
@@ -301,6 +326,39 @@ builtin_keys! {
     SHRINK_VIDEO: Arranging, "Minus", "Make smaller";
     ENLARGE_VIDEO: Arranging, "Equal", "Make larger";
     ENLARGE_VIDEO_TOO: Arranging, "Shift+Equal", "Make larger";
+    SET_START: Editing, "I", "Set the start here";
+    SET_END: Editing, "O", "Set the end here";
+    CLEAR_TRIM: Editing, "X", "Clear the trim";
+    SAVE_VERSION: Editing, "Mod+S", "Save as a version";
+    UNDO_EDIT: Editing, "Mod+Z", "Undo";
+    REDO_EDIT: Editing, "Mod+Shift+Z", "Redo";
+    REDO_EDIT_TOO: Editing, "Mod+Y", "Redo";
+    ZOOM_IN: Editing, "Equal", "Zoom in";
+    ZOOM_IN_TOO: Editing, "Shift+Equal", "Zoom in";
+    ZOOM_OUT: Editing, "Minus", "Zoom out";
+    ADD_TEXT: Editing, "T", "Add text";
+    TYPE_TEXT: OnText, "Enter", "Edit";
+    MOVE_TEXT_LEFT: OnText, "Left", "Move";
+    MOVE_TEXT_RIGHT: OnText, "Right", "Move";
+    MOVE_TEXT_UP: OnText, "Up", "Move";
+    MOVE_TEXT_DOWN: OnText, "Down", "Move";
+    MOVE_TEXT_FAR_LEFT: OnText, "Shift+Left", "Move farther";
+    MOVE_TEXT_FAR_RIGHT: OnText, "Shift+Right", "Move farther";
+    MOVE_TEXT_FAR_UP: OnText, "Shift+Up", "Move farther";
+    MOVE_TEXT_FAR_DOWN: OnText, "Shift+Down", "Move farther";
+    START_TEXT: OnText, "Shift+I", "Show the text from here";
+    END_TEXT: OnText, "Shift+O", "Show the text up to here";
+    RAISE_TEXT: OnText, "Alt+Up", "Move";
+    LOWER_TEXT: OnText, "Alt+Down", "Move";
+    DUPLICATE_TEXT: OnText, "Mod+D", "Duplicate";
+    DELETE_TEXT: OnText, "Delete", "Delete";
+    DELETE_TEXT_TOO: OnText, "Backspace", "Delete";
+    EDGE_BACK: TimelineEdge, "Left", "Move by one picture";
+    EDGE_FORWARD: TimelineEdge, "Right", "Move by one picture";
+    EDGE_FAR_BACK: TimelineEdge, "Shift+Left", "Move by one second";
+    EDGE_FAR_FORWARD: TimelineEdge, "Shift+Right", "Move by one second";
+    EDGE_TO_START: TimelineEdge, "Home", "Move as far as it goes";
+    EDGE_TO_END: TimelineEdge, "End", "Move as far as it goes";
 
     MOVE_ITEM_LEFT: Radial, "Alt+Left", "Move";
     MOVE_ITEM_RIGHT: Radial, "Alt+Right", "Move";
@@ -366,6 +424,26 @@ builtin_keys! {
     PREVIOUS_CATEGORY: Emoji, "Shift+Tab", "Previous category";
     NEXT_EMOJI_PART: Emoji, "F6", "Next part";
     PREVIOUS_EMOJI_PART: Emoji, "Shift+F6", "Previous part";
+
+    WHOLE_SCREEN: AreaPicker, "Enter", "Take the whole screen";
+    CANCEL_AREA: AreaPicker, "Escape", "Cancel";
+
+    ACCEPT_SCAN: ScanResult, "Enter", "Copy or paste";
+    ACCEPT_SCAN_OTHERWISE: ScanResult, "Shift+Enter", "Copy or paste instead";
+    COPY_SCAN_REST: ScanResult, "Mod+Shift+C", "Copy the network name or the whole link";
+    OPEN_SCANNED_LINK: ScanResult, "Mod+O", "Open in browser";
+    SHOW_SCANNED_SECRET: ScanResult, "Mod+R", "Show or hide the password";
+    SHOW_RAW: ScanResult, "Mod+U", "Show what is in the code as it is";
+    EDIT_SCAN: ScanResult, "Mod+E", "Edit text";
+    DELIVER_EDITED: ScanResult, "Mod+Enter", "Copy or paste";
+    JOIN_LINES: ScanResult, "Mod+J", "Join lines or keep them";
+    READ_AGAIN: ScanResult, "Mod+L", "Read again in another language";
+    SAVE_SCAN: ScanResult, "Mod+S", "Save as";
+    SCAN_ACTIONS: ScanResult, "Mod+K", "Show actions";
+    CLOSE_SCAN: ScanResult, "Escape", "Close";
+    MOVE_LANGUAGE_UP: ScanLanguages, "Alt+Up", "Move";
+    MOVE_LANGUAGE_DOWN: ScanLanguages, "Alt+Down", "Move";
+    REMOVE_LANGUAGE: ScanLanguages, "Delete", "Remove";
 }
 
 /// Lets the shortcuts of the user go first, in every window that is open now or later.

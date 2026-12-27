@@ -3,12 +3,12 @@
 use super::RecorderPage;
 use super::library::{Session, Sessions, delete};
 use super::moving::MovingPreviews;
-use super::player::{PlayerRequest, RecordingPlayer, Standing};
+use super::player::{PlayerRequest, RecordingPlayer, Soon, Standing, length_of};
 use super::studio::{BAR, TIGHT_BELOW, is_stacked, keyed_item};
-use super::text::{ago, bytes, clock, count};
+use super::text::{ago, bytes, clock, count, moment};
+use super::versions::version_menu;
 use super::widgets::{
-    PANEL_INSET, Titled as _, Tone, hint, icon_button, line, list_focus, note, person_picture,
-    reveal,
+    PANEL_INSET, Titled as _, Tone, hint, icon_button, line, note, person_picture, reveal,
 };
 use crate::builtin_keys;
 use crate::shell::page_width;
@@ -16,16 +16,18 @@ use crate::theme::{ActiveTokens as _, radius, text, u};
 use crate::ui::{EmptyState, ROW_INSET, SteadyTooltip as _, confirm, icon};
 use deck_palette::open::Opener;
 use deck_recorder::RecorderState;
+use deck_recorder::takes::Version;
 use deck_sunbird::{SunbirdSettings, avatar_url};
 use gpui_kit::base::TestSupportExt as _;
-use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::Button;
 use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::tooltip::Tooltip;
+use gpui_kit::component::{Disableable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, SystemTime};
@@ -33,17 +35,17 @@ use std::time::{Duration, SystemTime};
 /// The list and what is open in it.
 #[derive(Default)]
 pub struct Recordings {
-    found: Option<Rc<Sessions>>,
+    pub(super) found: Option<Rc<Sessions>>,
     /// The recording whose contents are shown.
-    open: Option<PathBuf>,
-    player: Option<Entity<RecordingPlayer>>,
+    pub(super) open: Option<PathBuf>,
+    pub(super) player: Option<Entity<RecordingPlayer>>,
     /// Whether the files of what it plays were still written when it was opened.
     was_busy: bool,
     pub(super) previews: MovingPreviews,
     /// The keyboard of each row.
-    rows: HashMap<PathBuf, FocusHandle>,
+    pub(super) rows: HashMap<(PathBuf, Row), FocusHandle>,
     /// The chosen row has to come into view.
-    must_reveal: bool,
+    pub(super) must_reveal: bool,
     is_scanning: bool,
     /// Something changed while the folders were read.
     is_stale: bool,
@@ -51,6 +53,21 @@ pub struct Recordings {
     deleting: Vec<PathBuf>,
     pub(super) scroll: ScrollHandle,
 }
+
+/// A row that belongs to a recording.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) enum Row {
+    /// Its own.
+    Recording,
+    /// That of the original among its versions, where its own row is for closing it.
+    Original,
+    /// That of the version with this number.
+    Version(u32),
+}
+
+/// What an edited recording has above and below its videos: the bar for saving, the timeline and the buttons. In
+/// design pixels.
+const AROUND_STAGE: f32 = 256.0;
 
 /// How a recording is listed.
 #[derive(Clone, Copy)]
@@ -85,7 +102,9 @@ impl RecorderPage {
                 this.recordings.is_scanning = false;
                 this.match_previews(&found, cx);
                 let is_there = |folder: &PathBuf| found.list.iter().any(|s| s.folder == *folder);
-                this.recordings.rows.retain(|folder, _| is_there(folder));
+                this.recordings
+                    .rows
+                    .retain(|(folder, _), _| is_there(folder));
                 this.recordings.found = Some(Rc::new(found));
                 if std::mem::take(&mut this.recordings.is_stale) {
                     this.scan_recordings(cx);
@@ -153,7 +172,12 @@ impl RecorderPage {
             || (self.recorder.as_ref()).is_ok_and(|now| is_written(&now.state(), folder))
     }
 
-    fn ask_to_delete(&mut self, session: &Session, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn ask_to_delete(
+        &mut self,
+        session: &Session,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if session.is_foreign {
             return;
         }
@@ -164,10 +188,22 @@ impl RecorderPage {
             "Delete \u{201c}{}\u{201d}?",
             session.title(SystemTime::now())
         );
-        let text = format!(
+        let versions = self.versions_of(session, cx);
+        let size = session.bytes + versions.iter().map(|version| version.bytes).sum::<u64>();
+        let mut text = format!(
             "The folder with all its files ({}) is deleted for good.",
-            bytes(session.bytes)
+            bytes(size)
         );
+        match versions.len() {
+            0 => {}
+            1 => text.push_str(" This also deletes its other version."),
+            n => {
+                let _ = write!(text, " This also deletes its {n} other versions.");
+            }
+        }
+        if self.services.exports.is_saving(&session.folder) {
+            text.push_str(" What is being saved of it is given up.");
+        }
         let (page, folder) = (cx.weak_entity(), session.folder.clone());
         confirm(
             title,
@@ -203,13 +239,16 @@ impl RecorderPage {
         cx.notify();
         let root = self.settings.output_folder();
         let (playback, notify) = (self.services.playback.clone(), self.services.notify.clone());
+        let exports = self.services.exports.clone();
         let deleted = folder.clone();
         let done = cx.background_spawn(async move {
             if let Some(left) = left {
                 left.close().await;
             }
+            exports.give_up(&folder);
             playback.drop_view(&folder);
             playback.stop_preview(&folder);
+            playback.close_files(&folder);
             delete(&folder, &root)?;
             if let Err(error) = playback.forget_preview(&folder) {
                 notify.error(
@@ -246,7 +285,7 @@ impl RecorderPage {
     }
 
     /// The place in the list of the recording that is shown. Beside the list that is always one.
-    fn chosen(&self, is_wide: bool) -> Option<usize> {
+    pub(super) fn chosen(&self, is_wide: bool) -> Option<usize> {
         let found = self.recordings.found.as_ref()?;
         let open = self.recordings.open.as_ref();
         let at = open.and_then(|open| {
@@ -279,7 +318,8 @@ impl RecorderPage {
             let now = self.recordings.player.as_ref();
             let is_same = match (now, session) {
                 (Some(player), Some(session)) => {
-                    player.read(cx).session() == session && self.recordings.was_busy == is_busy
+                    player.read(cx).session().is_same(session)
+                        && self.recordings.was_busy == is_busy
                 }
                 (now, session) => now.is_none() && session.is_none(),
             };
@@ -294,6 +334,7 @@ impl RecorderPage {
                     let player = cx.new(|cx| RecordingPlayer::new(services, session.clone(), cx));
                     cx.subscribe(&player, |this, _, request, cx| match request {
                         PlayerRequest::Open(file) => this.open_file(Some(file.clone()), cx),
+                        PlayerRequest::Changed => cx.notify(),
                     })
                     .detach();
                     player
@@ -305,6 +346,9 @@ impl RecorderPage {
             player.update(cx, |player, cx| {
                 player.set_shown(is_seen, window, cx);
                 player.set_recording(is_recording, cx);
+                if is_seen {
+                    player.carry_out(window, cx);
+                }
             });
         }
     }
@@ -320,24 +364,6 @@ impl RecorderPage {
     /// The player of the recording that is shown.
     pub fn recording_player(&self) -> Option<&Entity<RecordingPlayer>> {
         self.recordings.player.as_ref()
-    }
-
-    /// Shows the recording above or below the one that is shown, and gives its row the keyboard.
-    fn choose_next(&mut self, way: isize, cx: &mut Context<Self>) {
-        let (Some(at), Some(found)) = (self.chosen(true), &self.recordings.found) else {
-            return;
-        };
-        let next = at.saturating_add_signed(way);
-        let Some(session) = found.list.get(next) else {
-            return;
-        };
-        let folder = session.folder.clone();
-        if let Some(row) = self.recordings.rows.get(&folder).cloned() {
-            self.focus_on(&row, cx);
-        }
-        self.recordings.open = Some(folder);
-        self.recordings.must_reveal = true;
-        cx.notify();
     }
 
     pub(super) fn render_recordings(
@@ -485,9 +511,16 @@ impl RecorderPage {
         let session = chosen.and_then(|at| found.as_ref()?.list.get(at));
         let details = session.map(|session| {
             let now = SystemTime::now();
-            let tokens = cx.tokens();
-            let title = session.title(now);
-            let facts = self.facts(session, now);
+            let mut title = session.title(now);
+            let mut facts = self.facts(session, now);
+            if let Some(version) = self.shown_version(session, cx) {
+                let _ = write!(title, "  \u{b7}  {}", version.title());
+                facts = vec![
+                    length_of(version.duration_ms),
+                    bytes(version.bytes),
+                    format!("Saved {}", moment(version.created_unix_ms, now)),
+                ];
+            }
             let header = div()
                 .flex_none()
                 .w_full()
@@ -513,7 +546,7 @@ impl RecorderPage {
                                 .truncate()
                                 .text_size(u(text::SMALL))
                                 .line_height(u(16.0))
-                                .text_color(tokens.text_secondary)
+                                .text_color(cx.tokens().text_secondary)
                                 .child(facts.join("  \u{b7}  ")),
                         ),
                 )
@@ -521,7 +554,7 @@ impl RecorderPage {
             let player = self.recordings.player.clone();
             if let Some(player) = &player {
                 player.update(cx, |player, cx| {
-                    player.set_standing(Standing::Beside, cx);
+                    player.set_standing(Standing::Beside, None, cx);
                 });
             }
             div()
@@ -560,6 +593,10 @@ impl RecorderPage {
         }
         facts.push(clock(Duration::from_millis(manifest.duration_ms)));
         facts.push(bytes(session.bytes));
+        match session.versions.len() {
+            0 => {}
+            n => facts.push(count(n + 1, "version")),
+        }
         if session.is_split() {
             facts.push(format!("Split, {}", count(manifest.tracks.len(), "file")));
         } else if !manifest.tracks.is_empty() {
@@ -592,17 +629,34 @@ impl RecorderPage {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let is_row = matches!(look, Look::Row);
         let preview = self.render_preview(session, cx);
         let badge = self.badge(session);
+        let saving = self.saving_words(&session.folder);
+        let versions = self.versions_of(session, cx);
+        // One of its versions is shown, and has a row of its own.
+        let is_shown = is_open && (!is_row || self.shown_version(session, cx).is_none());
+        let focus = self.row_focus(&session.folder, Row::Recording, cx);
         let tokens = cx.tokens().clone();
-        let is_row = matches!(look, Look::Row);
         let title = SharedString::from(session.title(now));
         let lines: Vec<String> = match look {
             Look::Row => {
                 let (first, second) = session.title_lines(now);
                 let length = clock(Duration::from_millis(session.manifest.duration_ms));
                 let last = badge.map_or_else(|| bytes(session.bytes), ToOwned::to_owned);
-                vec![first, second, format!("{length}  \u{b7}  {last}")]
+                let mut last = format!("{length}  \u{b7}  {last}");
+                if let Some(saving) = saving {
+                    last = saving;
+                } else if !versions.is_empty() && is_open {
+                    // The others are listed below it.
+                    last = format!("v1  \u{b7}  {last}");
+                } else if !versions.is_empty() {
+                    let versions = count(versions.len() + 1, "version");
+                    // There is no room for the size as well.
+                    let first = if badge.is_some() { &last } else { &length };
+                    last = format!("{first}  \u{b7}  {versions}");
+                }
+                vec![first, second, last]
             }
             Look::Fold { is_tight } => {
                 // Where there is no room for all, whole ones are left out.
@@ -618,6 +672,9 @@ impl RecorderPage {
                 if is_tight {
                     facts.truncate(2);
                 }
+                if let Some(saving) = saving {
+                    facts = vec![saving];
+                }
                 vec![title.to_string(), facts.join("  \u{b7}  ")]
             }
         };
@@ -627,18 +684,13 @@ impl RecorderPage {
         let folder = session.folder.clone();
         let (menu_page, menu_session) = (cx.weak_entity(), session.clone());
         let on_key = session.clone();
-        let rows = &mut self.recordings.rows;
-        let focus = rows
-            .entry(session.folder.clone())
-            .or_insert_with(|| list_focus(cx))
-            .clone();
-        let must_reveal = self.recordings.must_reveal && is_open;
+        let must_reveal = self.recordings.must_reveal && is_shown;
         let header = div()
             .id("header")
             .role(Role::Button)
             .aria_label(title.clone())
             .map(|this| match is_row {
-                true => this.aria_selected(is_open),
+                true => this.aria_selected(is_shown),
                 false => this.aria_expanded(is_open),
             })
             .test_support()
@@ -652,61 +704,41 @@ impl RecorderPage {
             .border_1()
             .border_color(tokens.accent.opacity(0.0))
             .focus_visible(|style| style.border_color(tokens.accent))
-            .bg(if is_open {
+            .bg(if is_shown {
                 tokens.selected
             } else {
                 tokens.hovered.opacity(0.0)
             })
             .hover(|style| {
-                style.bg(if is_open {
+                style.bg(if is_shown {
                     tokens.selected_hover
                 } else {
                     tokens.hovered
                 })
             })
             .active(|style| {
-                style.bg(if is_open {
+                style.bg(if is_shown {
                     tokens.selected_pressed
                 } else {
                     tokens.pressed
                 })
             })
             .steady_tooltip(move |window, cx| Tooltip::new(folder_name.clone()).build(window, cx))
-            .on_click(cx.listener(move |this, _, _, cx| {
-                let open = &mut this.recordings.open;
-                let closes = !is_row && open.as_ref() == Some(&folder);
-                *open = (!closes).then(|| folder.clone());
-                cx.notify();
+            .on_click(cx.listener(move |this, _, window, cx| {
+                let closes = !is_row && this.recordings.open.as_ref() == Some(&folder);
+                let open = (!closes).then(|| folder.clone());
+                this.go_to(open, None, window, cx, |_, _, _| {});
             }))
             .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
-                let keystroke = &event.keystroke;
-                if keystroke.modifiers.modified() {
-                    return;
+                let is = |key: &builtin_keys::BuiltinKey| key.pressed(&event.keystroke);
+                // Where a row opens below itself, the other keys open it or move the list.
+                let is_ours = is_row
+                    || is(&builtin_keys::DELETE_RECORDING)
+                    || is(&builtin_keys::DELETE_RECORDING_TOO)
+                    || is(&builtin_keys::EDIT_CHOSEN);
+                if is_ours && this.on_row_key((&on_key, None), event, window, cx) {
+                    cx.stop_propagation();
                 }
-                let is_one_of = |keys: &[&builtin_keys::BuiltinKey]| {
-                    keys.iter().any(|key| key.pressed(keystroke))
-                };
-                let deletes = is_one_of(&[
-                    &builtin_keys::DELETE_RECORDING,
-                    &builtin_keys::DELETE_RECORDING_TOO,
-                ]);
-                let player = this.recordings.player.clone().filter(|_| is_open);
-                match (keystroke.key.as_str(), player) {
-                    _ if deletes => this.ask_to_delete(&on_key, window, cx),
-                    ("up", _) if is_row => this.choose_next(-1, cx),
-                    ("down", _) if is_row => this.choose_next(1, cx),
-                    // The row is chosen already, so the keys are free for what it shows.
-                    (_, Some(_)) if is_row && is_one_of(&[&builtin_keys::PLAY_CHOSEN]) => {
-                        if !event.is_held {
-                            this.play(&on_key, window, cx);
-                        }
-                    }
-                    (_, Some(player)) if is_row && is_one_of(&[&builtin_keys::GO_TO_PLAYER]) => {
-                        player.read(cx).focus_handle().focus(window, cx);
-                    }
-                    _ => return,
-                }
-                cx.stop_propagation();
             }))
             .child(preview)
             .child(
@@ -750,6 +782,7 @@ impl RecorderPage {
             false => header.into_any_element(),
         };
         let is_busy = self.is_busy(&session.folder);
+        let can_copy = self.can_copy(&session.folder, None, cx);
         let row = div()
             .id(SharedString::from(format!(
                 "recording-{}",
@@ -759,13 +792,12 @@ impl RecorderPage {
             .w_full()
             .flex_none()
             .child(header)
-            .context_menu(move |menu, _, cx| {
+            .context_menu(move |menu, window, cx| {
                 // Fails when the window is closing.
                 let now = menu_page.update(cx, |page, cx| {
                     if is_row {
                         // Where a row opens below itself, it would move from under the menu.
-                        page.recordings.open = Some(menu_session.folder.clone());
-                        cx.notify();
+                        page.select_for_menu(&menu_session.folder, None, window, cx);
                     }
                     page.player_of(&menu_session.folder, cx)
                         .map(|player| (player.is_playing(), player.has_failed()))
@@ -776,7 +808,13 @@ impl RecorderPage {
                     has_failed,
                     plays_with_key: is_row,
                 };
-                actions(menu, &menu_page, &menu_session, is_busy, Some(row))
+                actions_menu(
+                    menu,
+                    &menu_page,
+                    &menu_session,
+                    (is_busy, can_copy),
+                    Some(row),
+                )
             });
         match is_open && !is_row {
             // Its own menu ends with the row: what is below has others.
@@ -786,8 +824,28 @@ impl RecorderPage {
                 .child(row)
                 .child(self.render_opened(session, window, cx))
                 .into_any_element(),
-            false => row.into_any_element(),
+            false => div()
+                .w_full()
+                .flex_none()
+                .flex()
+                .flex_col()
+                .gap(u(2.0))
+                .child(row)
+                .children(match is_open {
+                    true => self.render_versions(session, false, window, cx),
+                    false => None,
+                })
+                .into_any_element(),
         }
+    }
+
+    /// The version that is played or edited, if this recording is open and it is not the original.
+    fn shown_version(&self, session: &Session, cx: &App) -> Option<Version> {
+        let number = self.player_of(&session.folder, cx)?.version()?;
+        let versions = self.versions_of(session, cx);
+        versions
+            .into_iter()
+            .find(|version| version.number == number)
     }
 
     /// The opened recording below its row.
@@ -801,9 +859,16 @@ impl RecorderPage {
         let most = (self.room.get() * 0.7).max(160.0);
         let height = (across * 9.0 / 16.0).clamp(120.0, most.max(120.0));
         let player = self.recordings.player.clone();
+        let page = self.recordings.scroll.clone();
+        let is_editing = (player.as_ref()).is_some_and(|player| player.read(cx).is_editing());
+        let height = match is_editing {
+            // The videos and the timeline are seen together, if the window is not too low for that.
+            true => height.min((self.room.get() - AROUND_STAGE).max(120.0)),
+            false => height,
+        };
         if let Some(player) = &player {
             player.update(cx, |player, cx| {
-                player.set_standing(Standing::Row(height), cx);
+                player.set_standing(Standing::Row(height), Some(&page), cx);
             });
         }
         div()
@@ -815,6 +880,7 @@ impl RecorderPage {
             .gap(u(8.0))
             .py(u(8.0))
             .children(self.render_people(session, cx))
+            .children(self.render_versions(session, true, window, cx))
             .children(player)
             .child(
                 div()
@@ -857,37 +923,101 @@ impl RecorderPage {
         Some(row.into_any_element())
     }
 
-    /// What can be done with the whole recording.
-    fn render_actions(&self, session: &Session, cx: &mut Context<Self>) -> [AnyElement; 2] {
+    /// What can be done with what is shown: the recording, or a version of it.
+    fn render_actions(&self, session: &Session, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let version = self.shown_version(session, cx);
+        let player = self.player_of(&session.folder, cx);
+        let is_editing = player.is_some_and(|player| player.is_editing());
+        let why_not = player.map_or(Some("It is not open yet"), |player| player.why_not_edit());
+        let number = version.as_ref().map(|version| version.number);
+        let mut actions = Vec::new();
+        if !is_editing {
+            let title = match number {
+                Some(_) => "Edit this version",
+                None => "Edit",
+            };
+            let hint = builtin_keys::EDIT_RECORDING.hint(cx);
+            let hint = hint.map_or_else(String::new, |keys| format!(" ({keys})"));
+            let folder = session.folder.clone();
+            let edit = Button::new("edit-recording")
+                .outline()
+                .small()
+                .title(title)
+                .disabled(why_not.is_some() || self.is_busy(&session.folder))
+                .tooltip(match why_not {
+                    Some(why_not) => why_not.to_owned(),
+                    None => format!("Trim it, and save versions{hint}"),
+                })
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.edit_recording(&folder, number, window, cx);
+                }));
+            actions.push(edit.into_any_element());
+        }
         let open = session.clone();
+        let button = Button::new("open-recording").outline().small();
+        let button = button.title(open_title(session));
+        let button = button.on_click(cx.listener(move |this, _, _, cx| {
+            let target = this.player_of(&open.folder, cx).and_then(|player| {
+                player.version()?;
+                player.target()
+            });
+            match target {
+                Some(target) => this.open_file(Some(target), cx),
+                None => this.open_whole(&open, cx),
+            }
+        }));
+        actions.push(button.into_any_element());
         let (page, listed) = (cx.weak_entity(), session.clone());
         let is_busy = self.is_busy(&session.folder);
-        let open = Button::new("open-recording")
-            .outline()
-            .small()
-            .title(open_title(session))
-            .on_click(cx.listener(move |this, _, _, cx| this.open_whole(&open, cx)));
-        let more = icon_button("recording-menu", "ellipsis", "More", cx)
-            .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
-                actions(menu, &page, &listed, is_busy, None)
-            });
-        [open.into_any_element(), more.into_any_element()]
+        let can_copy = self.can_copy(&session.folder, number, cx);
+        let more = icon_button("recording-menu", "ellipsis", "More", cx).dropdown_menu_with_anchor(
+            Anchor::TopRight,
+            move |menu, _, cx| match (&version, page.upgrade()) {
+                (Some(version), Some(page)) => {
+                    version_menu(menu, &page, &listed, version, false, cx)
+                }
+                _ => actions_menu(menu, &page, &listed, (is_busy, can_copy), None),
+            },
+        );
+        actions.push(more.into_any_element());
+        actions
+    }
+
+    /// Whether a copy of a recording or a version can be made now: as the player says, if it has it.
+    pub(super) fn can_copy(&self, folder: &Path, version: Option<u32>, cx: &App) -> bool {
+        let player = self.player_of(folder, cx);
+        let player = player.filter(|player| player.version() == version);
+        !self.is_busy(folder)
+            && !self.services.exports.is_saving(folder)
+            && player.is_none_or(|player| player.why_not_copy().is_none())
     }
 
     /// The player, if it has this recording.
-    fn player_of<'a>(&self, folder: &Path, cx: &'a App) -> Option<&'a RecordingPlayer> {
+    pub(super) fn player_of<'a>(&self, folder: &Path, cx: &'a App) -> Option<&'a RecordingPlayer> {
         let player = self.recordings.player.as_ref()?.read(cx);
         (player.session().folder == folder).then_some(player)
     }
 
-    /// Plays or pauses a recording, and shows it if another one is shown.
-    fn play(&mut self, session: &Session, window: &mut Window, cx: &mut Context<Self>) {
-        self.recordings.open = Some(session.folder.clone());
-        self.follow_player(window, cx);
-        if let Some(player) = &self.recordings.player {
-            player.update(cx, RecordingPlayer::toggle_play);
-        }
-        cx.notify();
+    /// Plays or pauses a recording or a version, and shows it if another one is shown.
+    pub(super) fn play(
+        &mut self,
+        folder: &Path,
+        version: Option<u32>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.go_to(
+            Some(folder.to_owned()),
+            version,
+            window,
+            cx,
+            |this, _, cx| {
+                if let Some(player) = &this.recordings.player {
+                    player.update(cx, RecordingPlayer::toggle_play);
+                }
+                cx.notify();
+            },
+        );
     }
 
     /// Opens a recording with another program. None of the files of a split recording is the whole of it.
@@ -900,7 +1030,7 @@ impl RecorderPage {
     }
 }
 
-fn open_title(session: &Session) -> &'static str {
+pub(super) fn open_title(session: &Session) -> &'static str {
     if session.is_split() {
         "Open folder"
     } else {
@@ -918,12 +1048,13 @@ struct RowMenu {
     plays_with_key: bool,
 }
 
-/// The menu of a recording, for the button and for the row.
-fn actions(
+/// The menu of a recording, for the button and for the row. `is_busy` while its files are written, and `can_copy` as
+/// [`RecorderPage::can_copy`] says.
+fn actions_menu(
     menu: PopupMenu,
     page: &WeakEntity<RecorderPage>,
     session: &Session,
-    is_busy: bool,
+    (is_busy, can_copy): (bool, bool),
     row: Option<RowMenu>,
 ) -> PopupMenu {
     type Run = fn(&mut RecorderPage, &Session, &mut Window, &mut Context<RecorderPage>);
@@ -941,30 +1072,66 @@ fn actions(
                 true => keyed_item(title, builtin_keys::PLAY_CHOSEN.keys),
                 false => PopupMenuItem::new(title),
             };
-            let play = item(play, RecorderPage::play).disabled(is_busy || row.has_failed);
-            menu.item(play).item(item(
-                PopupMenuItem::new(open_title(session)),
-                |page, session, _, cx| page.open_whole(session, cx),
-            ))
+            let play = item(play, |page, session, window, cx| {
+                page.play(&session.folder, None, window, cx);
+            });
+            let edit = keyed_item("Edit", builtin_keys::EDIT_CHOSEN.keys);
+            let edit = item(edit, |page, session, window, cx| {
+                page.edit_recording(&session.folder, None, window, cx);
+            });
+            menu.item(play.disabled(is_busy || row.has_failed))
+                .item(item(
+                    PopupMenuItem::new(open_title(session)),
+                    |page, session, _, cx| page.open_whole(session, cx),
+                ))
+                .item(edit.disabled(is_busy || row.has_failed))
         }
         None => menu,
     };
-    menu.item(item(
-        PopupMenuItem::new("Show in folder"),
-        |page, session, _, cx| page.reveal(session, cx),
-    ))
-    .separator()
-    .item(
-        item(
-            keyed_item(
-                "Delete recording\u{2026}",
-                builtin_keys::DELETE_RECORDING.keys,
-            ),
-            |page, session, window, cx| page.ask_to_delete(session, window, cx),
+    let copy = item(
+        PopupMenuItem::new("Save as\u{2026}"),
+        |page, session, window, cx| {
+            page.ask_player(&session.folder, None, Soon::SaveAs, window, cx);
+        },
+    );
+    menu.item(copy.disabled(!can_copy))
+        .item(item(
+            PopupMenuItem::new("Show in folder"),
+            |page, session, _, cx| page.reveal(session, cx),
+        ))
+        .separator()
+        .item(
+            item(
+                keyed_item(
+                    "Delete recording\u{2026}",
+                    builtin_keys::DELETE_RECORDING.keys,
+                ),
+                |page, session, window, cx| page.ask_to_delete(session, window, cx),
+            )
+            .danger()
+            .disabled(session.is_foreign || is_busy),
         )
-        .danger()
-        .disabled(session.is_foreign || is_busy),
-    )
+}
+
+/// The menu of the original in the list of versions, where the recording has a row of its own above.
+pub(super) fn original_menu(
+    menu: PopupMenu,
+    page: &Entity<RecorderPage>,
+    session: &Session,
+    cx: &App,
+) -> PopupMenu {
+    let this = page.read(cx);
+    let player = this.player_of(&session.folder, cx);
+    let player = player.filter(|player| player.version().is_none());
+    let row = RowMenu {
+        is_playing: player.is_some_and(RecordingPlayer::is_playing),
+        has_failed: player.is_some_and(RecordingPlayer::has_failed),
+        plays_with_key: true,
+    };
+    let is_busy = this.is_busy(&session.folder);
+    let can_copy = this.can_copy(&session.folder, None, cx);
+    let state = (is_busy, can_copy);
+    actions_menu(menu, &page.downgrade(), session, state, Some(row))
 }
 
 /// Whose a recording is that is not our own.
@@ -978,8 +1145,9 @@ fn render_owner(session: &Session, cx: &App) -> Option<AnyElement> {
             .line_height(u(16.0))
             .text_color(cx.tokens().text_secondary)
             .child(
-                "Made by the Discord call recorder. Delete it there. Your own arrangement, and which \
-                 videos and sounds are on and how loud, are not kept for it.",
+                "Made by the Discord call recorder. Delete it there. Your own arrangement, which \
+                 videos and sounds are on and how loud, and what you edit are not kept for it. Use \
+                 \u{201c}Save as\u{2026}\u{201d} for a copy.",
             )
             .into_any_element()
     })

@@ -7,7 +7,9 @@
 mod appearance;
 mod control;
 mod entries;
+mod layout;
 mod linked;
+mod typing;
 
 pub use control::{SettingControl, SettingValues};
 pub(crate) use entries::{EntryForm, EntryFormEvent};
@@ -39,7 +41,7 @@ const HIGHLIGHT: Duration = Duration::from_secs(2);
 const STACKED_BELOW: f32 = 560.0;
 
 /// The sections in the order of the page: the application, then the features as in the sidebar.
-const SECTIONS: [&str; 16] = [
+const SECTIONS: [&str; 18] = [
     "general",
     "appearance",
     "palette",
@@ -53,7 +55,9 @@ const SECTIONS: [&str; 16] = [
     "soundboard",
     "radial",
     "clipboard",
+    "keyboard_layout",
     "emoji",
+    "scan",
     "input",
     "ai",
 ];
@@ -125,7 +129,8 @@ impl Page for SettingsPage {
             cx,
             |this: &mut Self, _, cx| {
                 // A feature may have registered a section in the meantime.
-                this.descriptors = Services::global(cx).settings.all_descriptors();
+                let settings = &Services::global(cx).settings;
+                this.descriptors = layout::with_shortcut(settings.all_descriptors());
                 for control in this.controls.values() {
                     control.update(cx, |_, cx| cx.notify());
                 }
@@ -136,7 +141,7 @@ impl Page for SettingsPage {
         cx.observe_global_in::<Target>(window, |this, window, cx| this.go_to_target(window, cx))
             .detach();
 
-        let descriptors = services.settings.all_descriptors();
+        let descriptors = layout::with_shortcut(services.settings.all_descriptors());
         let mut this = Self {
             search,
             section: General::NAME.to_owned(),
@@ -253,12 +258,12 @@ impl SettingsPage {
         let (error, note, disabled) = {
             let control = control.read(cx);
             let disabled = control.unavailable(cx).is_some();
-            (control.error(), control.note(cx), disabled)
+            let error = control.error();
+            let error = error.or_else(|| layout::problem(&setting.id, cx));
+            (error, control.note(cx), disabled)
         };
-        let description = note.map_or_else(
-            || SharedString::from(setting.description.clone()),
-            Into::into,
-        );
+        let below = control.read(cx).below(cx);
+        let description = note.unwrap_or_else(|| setting.description.clone().into());
         Some(
             div()
                 .id(SharedString::from(format!("setting-{}", setting.id)))
@@ -315,6 +320,7 @@ impl SettingsPage {
                         .when(wide, |this| this.w_full())
                         .child(control),
                 )
+                .children(below.map(|below| div().w_full().child(below)))
                 .entry_menu_of(
                     of,
                     None,

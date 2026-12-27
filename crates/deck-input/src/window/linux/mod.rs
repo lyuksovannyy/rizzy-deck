@@ -2,7 +2,7 @@
 
 mod gnome;
 mod hyprland;
-mod i3;
+pub(crate) mod i3;
 mod kde;
 
 pub(crate) use hyprland::pointer as hyprland_pointer;
@@ -89,6 +89,7 @@ fn with_process(app_id: String, title: String, pid: Option<u32>) -> FocusedWindo
         pid,
         process,
         executable,
+        ..FocusedWindow::default()
     }
 }
 

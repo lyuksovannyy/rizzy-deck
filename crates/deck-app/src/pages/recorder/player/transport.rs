@@ -155,6 +155,10 @@ impl RecordingPlayer {
                     ))
                     .children(full),
             );
+        let bar = match self.render_trim(cx) {
+            Some(trim) => trim,
+            None => self.render_bar(cx),
+        };
         div()
             .id("transport")
             .test_support()
@@ -163,7 +167,7 @@ impl RecordingPlayer {
             .flex()
             .flex_col()
             .gap(u(4.0))
-            .child(self.render_bar(cx))
+            .child(bar)
             .child(row)
             .into_any_element()
     }
@@ -365,7 +369,7 @@ impl RecordingPlayer {
         self.seek(at, how, cx);
     }
 
-    fn let_go(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn let_go(&mut self, cx: &mut Context<Self>) {
         if std::mem::take(&mut self.is_seeking) {
             self.seek(self.position, Seek::Exact, cx);
             self.transport.update(cx, |_, cx| cx.notify());

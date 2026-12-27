@@ -939,7 +939,7 @@ step_ffmpeg() {
 step_ocr() {
   local packages
   STEP="installing tesseract"
-  title "tesseract, for reading text in pictures"
+  title "tesseract, for reading text on the screen"
   # shellcheck disable=SC2046 # a list of names
   packages="$(missing_packages $(ocr_packages))"
   if [[ -z "$packages" ]]; then
@@ -951,13 +951,17 @@ step_ocr() {
       say "  It is there already, but not from Homebrew. \"tesseract --list-langs\" shows its languages."
       return
     elif ! has_brew; then
-      say "  This version of Rizzy Deck does not read text yet; it is for a coming one."
+      say "  This version of Rizzy Deck reads text on Linux only; on macOS it is for a coming one."
       needs_brew "tesseract: not needed yet"
       return
     fi
   fi
-  say "  This version of Rizzy Deck does not read text yet; it is for a coming one. The languages are"
-  say "  those of your system and English: $(ocr_languages)."
+  if [[ "$OS" == macos ]]; then
+    say "  This version of Rizzy Deck reads text on Linux only; on macOS it is for a coming one."
+  else
+    say "  Rizzy Deck reads text on the screen with it, on this computer. QR codes and barcodes need nothing."
+  fi
+  say "  The languages are those of your system and English: $(ocr_languages)."
   say "  It installs: $packages"
   if ask "Install tesseract now?" n; then
     # shellcheck disable=SC2086 # a list of names
@@ -965,7 +969,11 @@ step_ocr() {
     # shellcheck disable=SC2086 # a list of names
     undo "tesseract:" "$(removal $packages)"
   else
-    skipped "tesseract: not needed yet"
+    if [[ "$OS" == macos ]]; then
+      skipped "tesseract: not needed yet"
+    else
+      skipped "tesseract: text on the screen is not read; the page Scan shows the command"
+    fi
   fi
 }
 
@@ -1139,10 +1147,19 @@ step_uinput() {
 }
 
 step_input() {
-  local user
+  local user goal lost
   user="$(id -un)"
+  goal="for radial menus over games"
+  lost="a game that locked the pointer still sees the mouse behind a radial menu"
+  # Only there the deck knows when the screen is locked, and reads the keyboard for a fix.
+  case ":${XDG_CURRENT_DESKTOP:-}:" in
+    *:KDE:*)
+      goal="$goal and for fixing what you just typed"
+      lost="$lost, and only selected text can be fixed"
+      ;;
+  esac
   STEP="adding you to the group input"
-  title "The group input, for radial menus over games"
+  title "The group input, $goal"
   case " $(id -nG "$user") " in
     *" input "*)
       say "  You are in it already. If it is new, log out and in again."
@@ -1155,8 +1172,9 @@ step_input() {
     skipped "the group input: there is none"
     return
   fi
-  say "  With it, an open radial menu keeps the mouse from a game that has locked the pointer. A coming"
-  say "  feature that fixes what you just typed in the wrong layout needs it, too. Nothing else does."
+  say "  With it, an open radial menu keeps the mouse from a game that has locked the pointer. On KDE"
+  say "  Plasma, fixing what you just typed in the wrong keyboard layout needs it, too, and is off until you"
+  say "  switch it on in the settings. On other desktops that does not work yet. Selected text needs no group."
   say "  CAREFUL: every program that you run can then read everything typed on the keyboard, passwords"
   say "  included. It applies after you log out and in again."
   if ask "Add $user to the group input?" n; then
@@ -1164,7 +1182,7 @@ step_input() {
     undo_input
     note "Log out and in again, so that the group input applies."
   else
-    skipped "the group input: a game that locked the pointer still sees the mouse behind a radial menu"
+    skipped "the group input: $lost"
   fi
 }
 

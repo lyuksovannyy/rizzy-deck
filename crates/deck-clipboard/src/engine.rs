@@ -32,6 +32,14 @@ const SAVE_AFTER: Duration = Duration::from_millis(500);
 /// How often old entries are looked for when nothing else happens.
 const AGE_CHECK: Duration = Duration::from_secs(60);
 
+/// How long after a copy that was [skipped](Engine::skip_next) another one belongs to it: some
+/// applications fill the clipboard in several steps.
+const SAME_COPY: Duration = Duration::from_millis(100);
+
+/// How long a time without recording is remembered after its end. A slow application holds up the
+/// news of later copies for a few seconds.
+const LATE_NEWS: Duration = Duration::from_secs(60);
+
 /// The longer side of a thumbnail in pixels: enough for the preview on a dense display.
 const THUMBNAIL: u32 = 640;
 
@@ -209,6 +217,51 @@ struct State {
     size: u64,
     /// Counts how often something was [cleared](Engine::clear).
     era: u64,
+    /// The times in which a copy is not kept, the oldest first.
+    unrecorded: Vec<Unrecorded>,
+}
+
+/// A time in which the next copy is not kept; see [`Engine::skip_next`].
+struct Unrecorded {
+    since: Instant,
+    until: Instant,
+    /// When the copy that this is for was made.
+    copied: Option<Instant>,
+}
+
+impl Unrecorded {
+    /// Whether this is for something that was copied or selected then.
+    fn covers(&mut self, selection: Selection, at: Instant) -> bool {
+        if at < self.since || at > self.until {
+            return false;
+        }
+        match selection {
+            Selection::Primary => true,
+            Selection::Clipboard => at <= *self.copied.get_or_insert(at) + SAME_COPY,
+        }
+    }
+}
+
+/// Ends what [`Engine::skip_next`] began, when it is dropped.
+#[must_use = "copies are kept again as soon as this is dropped"]
+pub struct SkipNext {
+    shared: std::sync::Weak<Shared>,
+    since: Instant,
+}
+
+impl Drop for SkipNext {
+    fn drop(&mut self) {
+        let Some(shared) = self.shared.upgrade() else {
+            return;
+        };
+        let now = Instant::now();
+        let mut state = shared.state.lock();
+        let mut times = state.unrecorded.iter_mut();
+        if let Some(time) = times.find(|time| time.since == self.since) {
+            // What was copied until now stays out, also if the news of it comes later.
+            time.until = time.until.min(now);
+        }
+    }
 }
 
 enum Wake {
@@ -292,6 +345,7 @@ impl Engine {
             state: Mutex::new(State {
                 size: history.size(),
                 era: 0,
+                unrecorded: Vec::new(),
                 history,
                 config: Config {
                     in_memory: false,
@@ -481,6 +535,33 @@ impl Engine {
     /// Keeps what is copied from now on.
     pub fn resume(&self) -> Result<()> {
         self.shared.set_pause(None)
+    }
+
+    /// Keeps the next copy of another application out of the history: one that this program asks
+    /// for by pressing the copy shortcut, to read a selection. That is over after `within`, or when
+    /// the result is dropped; what the user copies after that is kept as usual.
+    ///
+    /// Until then nothing of the primary selection is kept either. What was copied before this was
+    /// called is, also if a slow application hands it over later. Nobody is told of what was skipped.
+    ///
+    /// Not [`Engine::pause`], which outlives the program and shows.
+    pub fn skip_next(&self, within: Duration) -> SkipNext {
+        let mut state = self.shared.state.lock();
+        // Under the lock, so that no two are the same: a time is known by its start.
+        let mut since = Instant::now();
+        if let Some(last) = state.unrecorded.last() {
+            since = since.max(last.since + Duration::from_nanos(1));
+        }
+        (state.unrecorded).retain(|time| time.until + LATE_NEWS > since);
+        state.unrecorded.push(Unrecorded {
+            since,
+            until: since + within,
+            copied: None,
+        });
+        SkipNext {
+            shared: Arc::downgrade(&self.shared),
+            since,
+        }
     }
 
     /// Everything of an entry, ready for the clipboard.
@@ -1172,7 +1253,15 @@ impl Recorder {
     fn wants(shared: &Shared, offer: &Offer) -> Result<Vec<Want>, Skipped> {
         // Nobody copied anything. What the user did copy was reported when it happened, and kept or
         // not: something that was removed, or came from an ignored application, stays away.
-        if Self::has(offer, Role::Reoffer) {
+        if offer.is_reoffer() {
+            return Ok(Vec::new());
+        }
+        let is_skipped = {
+            let mut state = shared.state.lock();
+            let mut times = state.unrecorded.iter_mut();
+            times.any(|time| time.covers(offer.selection, offer.at))
+        };
+        if is_skipped {
             return Ok(Vec::new());
         }
         shared.end_pause();

@@ -13,8 +13,8 @@
 //!
 //! # Testing a page
 //!
-//! The helpers for windows need the feature `test-support`, which the tests of this crate have on
-//! by its own dev-dependency on itself. Tests are written with [`gpui_kit::test`]:
+//! All of this needs the feature `test-support`, which the tests of this crate have on by its own
+//! dev-dependency on itself. Tests are written with [`gpui_kit::test`]:
 //!
 //! ```ignore
 //! use rizzy_deck::pages::mixer::MixerPage;
@@ -43,14 +43,22 @@
 //! | Simulated keys and mouse | [`Headless::typed`] |
 //! | The clipboard, for texts copied by [`Input::copy`](super::Input::copy) | [`Headless::copied`] |
 //! | The clipboard, for its history and for pasting | [`Headless::clipboard`] |
+//! | The keyboard layouts | [`Headless::layouts`], none until a test sets them up |
+//! | The modifiers that the user holds | [`Headless::held`], none |
+//! | The keyboard that is read to fix what was just typed | `Headless::keyboard`, with its own clock, lock screen and password fields |
+//! | The focused window | Off, or [`Headless::desktop`] |
+//! | An application that copies and pastes | [`FakeEditor`] |
 //! | Opening addresses, files and programs, also from macros | [`Headless::opened`] |
 //! | The installed programs | None, or those of [`Headless::install_apps`] |
 //! | Screens, windows and cameras | [`FakeScreens`]: one of each, with a test pattern |
+//! | A picture of the screen, to select an area in | [`FakeScreens::put_still`], of 640x360 pixels at first |
+//! | Reading text in pictures | [`FakeReader`], not installed until a test does it. Codes are really read |
 //! | The virtual camera | [`FakeCamera`] |
 //! | The mouse of radial menus, and where it is | [`FakeRadial`] |
 //! | Audio devices | None: the mixer runs without any |
 //! | Recordings | Go to "recordings" in the folder of the test. They need ffmpeg |
 //! | Playing recordings | [`Headless::media`], files that the test makes up, and [`Headless::speaker`], whose time it moves. Neither ffmpeg nor a device |
+//! | Saving edited recordings | [`Headless::writer`]. The folders, manifests and names are the real ones |
 //! | Language models | No keys and no programs, so none is available |
 //!
 //! The virtual audio devices, Discord and the focused window are off, and their handles return
@@ -60,23 +68,26 @@
 //! [`Backends::discord`] a [`deck_sunbird::Receiver`] whose
 //! [`ReceiverConfig::endpoint`](deck_sunbird::ReceiverConfig::endpoint) is that address.
 
+mod editor;
 mod fakes;
 mod radial;
-#[cfg(any(test, feature = "test-support"))]
+mod reader;
 mod window;
 
+pub use editor::{FakeDesktop, FakeEditor};
 pub use fakes::{Answer, FakeCamera, FakeScreens, FakeSound};
 pub use radial::FakeRadial;
-#[cfg(any(test, feature = "test-support"))]
+pub use reader::FakeReader;
 pub use window::settle;
 
+use super::nothing::palette;
 use super::state::lock;
 use super::{
-    Backends, ExperimentalSettings, GlobalKeys, PlaybackSystem, PluginKit, Request, Services,
+    Backends, ExperimentalSettings, GlobalKeys, PlaybackSystem, PluginKit, ReaderMaker, Request,
+    Services,
 };
 use deck_clipboard::backend::fake::Fake as FakeClipboard;
 use deck_core::bus::Bus;
-use deck_core::command::CommandRegistry;
 use deck_core::flume::{self, Receiver, Sender};
 use deck_core::keys::Modifiers;
 use deck_core::paths::{Paths, PathsError};
@@ -88,12 +99,16 @@ use deck_hotkeys::{
     HotkeyStatus, MoreModifiers, RawEvent,
 };
 use deck_input::Simulator;
+use deck_input::layouts::FakeLayouts;
+use deck_palette::PaletteDeps;
 use deck_palette::apps::App;
 use deck_palette::cache::Catalog;
 use deck_palette::open::{CommandLine, OpenError, Opener};
-use deck_palette::{PaletteDeps, Start};
 use deck_recorder::RecorderSettings;
-use deck_recorder::takes::{self, fake::FakeMedia};
+use deck_recorder::takes::{
+    self,
+    fake::{FakeMedia, FakeWriter},
+};
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -134,16 +149,28 @@ pub struct Headless {
     pub copied: Copied,
     /// The clipboard.
     pub clipboard: FakeClipboard,
+    /// The keyboard layouts. None is set up until a test does it.
+    pub layouts: FakeLayouts,
+    /// The modifiers that the user holds; `None` for a system that does not tell.
+    pub held: Arc<Mutex<Option<Modifiers>>>,
+    /// The keyboard that the user types on, for fixing what was just typed.
+    pub keyboard: deck_typing::FakeSource,
+    /// The focused window, for [`Backends::windows`], which is off otherwise.
+    pub desktop: FakeDesktop,
     /// The screens, windows and cameras.
     pub screens: FakeScreens,
     /// The files of recordings, as the player reads them.
     pub media: FakeMedia,
+    /// Writes edited recordings: small files with a text in them.
+    pub writer: FakeWriter,
     /// What the player of recordings plays into.
     pub speaker: takes::fake::FakeSound,
     /// The virtual camera.
     pub camera: FakeCamera,
     /// The mouse, as radial menus take it.
     pub radial: FakeRadial,
+    /// What reads text in pictures.
+    pub reader: FakeReader,
     installed: Arc<Mutex<Vec<App>>>,
 }
 
@@ -182,6 +209,7 @@ impl Headless {
             });
         // The same answers on every desktop that runs the tests.
         services.media.set_desktop("");
+        let media = FakeMedia::default();
         Ok(Self {
             services,
             requests,
@@ -190,11 +218,17 @@ impl Headless {
             opened,
             copied: Copied::default(),
             clipboard: FakeClipboard::new(),
+            layouts: FakeLayouts::new(Vec::new()),
+            held: Arc::new(Mutex::new(Some(Modifiers::NONE))),
+            keyboard: deck_typing::FakeSource::new(),
+            desktop: FakeDesktop::default(),
             screens,
-            media: FakeMedia::default(),
+            writer: FakeWriter::new(&media),
+            media,
             speaker: takes::fake::FakeSound::default(),
             camera: FakeCamera::default(),
             radial: FakeRadial::default(),
+            reader: FakeReader::default(),
             installed,
         })
     }
@@ -219,8 +253,11 @@ impl Headless {
         let paths = self.services.paths.clone();
         let settings = self.services.settings.clone();
         let clipboard = self.clipboard.clone();
+        let layouts = self.layouts.clone();
+        let held = self.held.clone();
         let (copied, screens) = (self.copied.clone(), self.screens.clone());
-        let media = self.media.clone();
+        let (media, writer) = (self.media.clone(), self.writer.clone());
+        let reader = self.reader.clone();
         Backends {
             soundboard: true,
             audio: Some(Arc::new(|| Ok(Box::new(deck_audio::NullBackend)))),
@@ -233,6 +270,7 @@ impl Headless {
             recorder: true,
             playback: Some(PlaybackSystem {
                 media: Arc::new(move || Ok(Arc::new(media.clone()))),
+                writer: Arc::new(move || Ok(Arc::new(writer.clone()))),
                 sound: self.speaker.maker(),
             }),
             camera: Some(Arc::new(self.camera.clone())),
@@ -244,8 +282,12 @@ impl Headless {
                 Ok(())
             })),
             clipboard_history: Some(Arc::new(move || Ok(Arc::new(clipboard.clone())))),
+            layouts: Some(Arc::new(move || Ok(Arc::new(layouts.clone())))),
+            held_modifiers: Some(Arc::new(move || Ok(*lock(&held)))),
+            typing: self.typing_reader(),
             macros: Some(Arc::new(fakes::FakeComputer(self.opened.clone()))),
             radial: Some(self.radial.system()),
+            text_reader: Some(Arc::new(move || Ok(Arc::new(reader.clone())))),
             ai: Some(Arc::new(move || {
                 // No environment, so no keys, and no folders, so no command line tools.
                 let secrets = deck_ai::Secrets::with_env(&paths, |_| None);
@@ -263,6 +305,14 @@ impl Headless {
         }
     }
 
+    /// Never the real one: a test does not read the keyboard of whoever runs it.
+    fn typing_reader(&self) -> Option<ReaderMaker> {
+        let keyboard = self.keyboard.clone();
+        Some(Arc::new(move |layouts, own, shortcuts| {
+            deck_typing::Typing::with_fake(keyboard.clone(), Some(layouts), own, shortcuts)
+        }))
+    }
+
     /// Starts these back ends and waits for them.
     pub fn run(&mut self, backends: Backends) -> Result<(), HeadlessError> {
         self.services.start(backends);
@@ -277,26 +327,6 @@ impl Headless {
 impl Drop for Headless {
     fn drop(&mut self) {
         self.services.shutdown();
-    }
-}
-
-/// What the palette searches without a system: commands and settings, no programs and no network.
-pub(super) fn palette(
-    settings: SettingsStore,
-    commands: CommandRegistry,
-    _: &Paths,
-) -> PaletteDeps {
-    PaletteDeps {
-        settings,
-        commands,
-        shortcut_of: None,
-        calculator: None,
-        fetch: None,
-        opener: Arc::new(Opened::default()),
-        apps: Catalog::fixed(Vec::new()),
-        browsers: Catalog::fixed(Vec::new()),
-        usage_file: None,
-        start: Start::default(),
     }
 }
 

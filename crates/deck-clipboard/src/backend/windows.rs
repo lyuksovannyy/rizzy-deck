@@ -26,7 +26,7 @@ use flume::{Receiver, Sender};
 use parking_lot::Mutex;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicIsize, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{CloseHandle, GlobalFree, HGLOBAL, HWND};
 use windows_sys::Win32::System::DataExchange::{
@@ -477,6 +477,8 @@ pub(super) struct Windows {
     orders: Sender<Order>,
     /// The window of the thread.
     window: AtomicIsize,
+    /// How often another program copied something.
+    changes: Arc<AtomicU64>,
     thread: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
@@ -485,10 +487,12 @@ impl Windows {
     pub fn open() -> Result<Self> {
         let (orders, ordered) = flume::unbounded();
         let (ready, made) = flume::bounded(1);
+        let changes = Arc::new(AtomicU64::new(0));
         let thread = {
+            let changes = changes.clone();
             std::thread::Builder::new()
                 .name("deck-clipboard".to_owned())
-                .spawn(move || match Listener::new(ordered) {
+                .spawn(move || match Listener::new(ordered, changes) {
                     Ok(listener) => {
                         let _ = ready.send(Ok(listener.window as isize));
                         listener.run();
@@ -503,6 +507,7 @@ impl Windows {
         Ok(Self {
             orders,
             window: AtomicIsize::new(window),
+            changes,
             thread: Mutex::new(Some(thread)),
         })
     }
@@ -549,6 +554,10 @@ impl Backend for Windows {
         self.ask(Order::Current)
     }
 
+    fn changes(&self) -> u64 {
+        self.changes.load(Ordering::Relaxed)
+    }
+
     fn has(&self, put: PutId) -> bool {
         let now = Listener::sequence();
         now != 0 && u64::from(now) == put.0
@@ -584,10 +593,11 @@ struct Listener {
     sink: Option<Arc<dyn Sink>>,
     /// The state of the clipboard that was reported last.
     seen: u32,
+    changes: Arc<AtomicU64>,
 }
 
 impl Listener {
-    fn new(ordered: Receiver<Order>) -> Result<Self> {
+    fn new(ordered: Receiver<Order>, changes: Arc<AtomicU64>) -> Result<Self> {
         // A class that every process has: the messages that matter are posted, so they come out of
         // `GetMessageW` and need no procedure of the window.
         let class = wide("STATIC");
@@ -620,6 +630,7 @@ impl Listener {
             sink: None,
             // SAFETY: the call takes nothing.
             seen: unsafe { GetClipboardSequenceNumber() },
+            changes,
         };
         // SAFETY: the window belongs to this thread.
         if unsafe { AddClipboardFormatListener(window) } == 0 {
@@ -673,6 +684,9 @@ impl Listener {
         let now = Self::sequence();
         let is_ours = now == self.ours;
         let is_new = std::mem::replace(&mut self.seen, now) != now;
+        if is_new && !is_ours {
+            self.changes.fetch_add(1, Ordering::Relaxed);
+        }
         let Some(sink) = self.sink.clone() else {
             return;
         };
@@ -685,7 +699,7 @@ impl Listener {
     }
 
     fn read(&self, sink: &dyn Sink, now: u32) -> Result<()> {
-        let focus = sink.focus();
+        let (focus, at) = (sink.focus(), Instant::now());
         let offer = {
             let open = Open::new(self.window)?;
             let mut types: Vec<String> = Vec::new();
@@ -699,6 +713,7 @@ impl Listener {
                 types,
                 sensitive: open.is_sensitive(&self.formats),
                 source: owner().map_or(focus, Into::into),
+                at,
             }
         };
         // Closed meanwhile, so that no other program has to wait.
@@ -758,6 +773,11 @@ impl Listener {
     }
 
     fn set(&mut self, content: &Content, passing: bool) -> Result<PutId> {
+        // The message about what another program copied just now comes too late to tell.
+        let before = Self::sequence();
+        if before != self.ours && std::mem::replace(&mut self.seen, before) != before {
+            self.changes.fetch_add(1, Ordering::Relaxed);
+        }
         {
             let open = Open::new(self.window)?;
             // SAFETY: the clipboard is open.

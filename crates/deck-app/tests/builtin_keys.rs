@@ -660,11 +660,28 @@ fn the_keys_of_the_player_give_way(cx: &mut TestAppContext) {
             builtin_keys::Where::Recordings,
             builtin_keys::Where::Player,
             builtin_keys::Where::Arranging,
+            builtin_keys::Where::Editing,
+            builtin_keys::Where::TimelineEdge,
         ];
-        if places.contains(&key.place) {
+        // Those with Ctrl and the like are free for a shortcut, and so is F2, as everywhere.
+        let is_typed = !key.keys.contains("Mod+") && key.keys != "F2";
+        if places.contains(&key.place) && is_typed {
             let taken = owner.register("one", key.shortcut().unwrap(), "Something else");
             assert!(taken.is_err(), "{}", key.keys);
         }
+    }
+    for key in [
+        &builtin_keys::RENAME_VERSION,
+        &builtin_keys::SAVE_VERSION,
+        &builtin_keys::SAVE_COPY,
+        &builtin_keys::UNDO_EDIT,
+    ] {
+        let is_there = |stage: &mut Stage| stage.cx.update(|cx| key.hint(cx)).is_some();
+        assert!(is_there(&mut stage), "{}", key.keys);
+        let owner = stage.bind(key.keys);
+        assert!(!is_there(&mut stage), "{}", key.keys);
+        stage.free(&owner, key.keys);
+        assert!(is_there(&mut stage), "{}", key.keys);
     }
     let _owner = stage.bind("F9");
     let m = keys::parse("M").unwrap();
@@ -1489,7 +1506,7 @@ fn every_key_binding_is_in_the_list(cx: &mut TestAppContext) {
     assert_eq!(missing, Vec::<String>::new());
 }
 
-const OURS: [&str; 17] = [
+const OURS: [&str; 18] = [
     "ai",
     "ai_answer",
     "ai_composer",
@@ -1498,12 +1515,13 @@ const OURS: [&str; 17] = [
     "clipboard_history",
     "emoji",
     "extensions",
-    "macro_picker",
     "macros",
     "main_window",
     "menu",
     "palette",
+    "picker",
     "recorder",
+    "scan",
     "settings",
     "shortcuts",
     "soundboard",

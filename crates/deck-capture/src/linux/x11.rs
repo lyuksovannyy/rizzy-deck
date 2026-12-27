@@ -11,6 +11,7 @@ use crate::convert::{CursorImage, Layout, RawImage};
 use crate::error::CaptureError;
 use crate::ffmpeg::{Area, FfmpegInput};
 use crate::source::{CaptureOptions, CaptureSource, Size, SourceSpec, match_window};
+use crate::still::{ScreenPlace, Still};
 use crate::stream::{Backend, CaptureStream, Sink, StopSignal, spawn};
 use deck_core::media::{MediaClock, VideoFrame};
 use rustix::fs::{MemfdFlags, ftruncate, memfd_create};
@@ -47,6 +48,16 @@ impl Server {
             .map_err(|error| CaptureError::backend("cannot connect to the X server", error))?;
         let root = connection.setup().roots[screen].root;
         Ok(Self { connection, root })
+    }
+
+    /// The size of all monitors together.
+    fn size(&self) -> Option<Size> {
+        let mut roots = self.connection.setup().roots.iter();
+        let screen = roots.find(|screen| screen.root == self.root)?;
+        Some(Size::new(
+            screen.width_in_pixels.into(),
+            screen.height_in_pixels.into(),
+        ))
     }
 
     fn require(&self, extension: &'static str) -> Result<(), CaptureError> {
@@ -232,6 +243,47 @@ pub(super) fn open_primary_display(
     options: &CaptureOptions,
 ) -> Result<CaptureStream, CaptureError> {
     open_monitor(None, options)
+}
+
+/// The monitor under this point of the desktop, or else the primary one.
+fn monitor_at(monitors: &[Monitor], (x, y): (i32, i32)) -> Option<&Monitor> {
+    let is_there = |monitor: &&Monitor| {
+        let area = monitor.area;
+        let inside = |at: i32, start: i32, len: u32| {
+            at >= start && i64::from(at) < i64::from(start) + i64::from(len)
+        };
+        inside(x, area.x, area.size.width) && inside(y, area.y, area.size.height)
+    };
+    let monitor = monitors.iter().find(is_there);
+    monitor
+        .or_else(|| monitors.iter().find(|monitor| monitor.primary))
+        .or(monitors.first())
+}
+
+/// One picture of the monitor that the pointer is on.
+pub(super) fn still(timeout: Duration) -> Result<Still, CaptureError> {
+    let server = Server::connect()?;
+    let pointer = server
+        .connection
+        .query_pointer(server.root)
+        .map_err(unsent)?
+        .reply()
+        .map_err(failed("cannot ask for the pointer"))?;
+    let monitors = server.monitors()?;
+    let monitor = monitor_at(&monitors, (pointer.root_x.into(), pointer.root_y.into()))
+        .ok_or_else(|| CaptureError::NotFound("a display".into()))?;
+    let options = CaptureOptions {
+        cursor: false,
+        timeout,
+        ..CaptureOptions::default()
+    };
+    let frame = open_display(&monitor.name, &options)?.next_frame(timeout)?;
+    let screen = ScreenPlace {
+        name: monitor.name.clone(),
+        corner: Some((monitor.area.x, monitor.area.y)),
+        desktop: server.size(),
+    };
+    Ok(Still::of_screen(frame, Some(screen)))
 }
 
 pub(super) fn open_display(
@@ -748,6 +800,30 @@ mod tests {
         let size = Size::new(frame.width(), frame.height());
         assert_eq!(Some(size), display.size);
         windows().unwrap();
+    }
+
+    #[test]
+    fn a_still_picture_is_of_the_monitor_with_the_pointer() {
+        let monitor = |name: &str, x, width, primary| Monitor {
+            name: name.into(),
+            primary,
+            area: Area {
+                x,
+                y: 0,
+                size: Size::new(width, 1080),
+            },
+        };
+        let monitors = [
+            monitor("left", -1920, 1920, false),
+            monitor("right", 0, 2560, true),
+        ];
+        let name = |at| monitor_at(&monitors, at).unwrap().name.as_str();
+        assert_eq!(name((-1, 5)), "left");
+        assert_eq!(name((-1920, 1079)), "left");
+        assert_eq!(name((0, 0)), "right");
+        // Where no monitor is, as one is not as high as the other.
+        assert_eq!(name((-5, 1200)), "right");
+        assert!(monitor_at(&[], (0, 0)).is_none());
     }
 
     #[test]

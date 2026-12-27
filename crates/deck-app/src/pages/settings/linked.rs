@@ -2,7 +2,7 @@
 
 use crate::pages::Page as _;
 use crate::pages::app_router::{AppRouterPage, View};
-use crate::services::{Request, Services};
+use crate::services::{Request, Services, names_of};
 use deck_ai::AiSettings;
 use deck_core::command::Invocation;
 use deck_core::toml::Value;
@@ -14,6 +14,7 @@ use gpui_kit::{App, SharedString};
 pub(super) enum Owner {
     AiProviders,
     AppRouter,
+    Scan,
 }
 
 impl Owner {
@@ -24,6 +25,7 @@ impl Owner {
                 Self::AiProviders
             }
             "routing.channels" | "routing.rules" | "routing.routes" => Self::AppRouter,
+            "scan.languages" => Self::Scan,
             _ => return None,
         })
     }
@@ -32,6 +34,7 @@ impl Owner {
         match self {
             Self::AiProviders => "Edit in AI Providers",
             Self::AppRouter => "Edit in App Router",
+            Self::Scan => "Edit in Scan",
         }
     }
 
@@ -46,6 +49,7 @@ impl Owner {
                     _ => View::Apps.part().into(),
                 },
             },
+            Self::Scan => Request::OpenPage("scan".into()),
         });
     }
 }
@@ -86,6 +90,10 @@ pub(super) fn summary(setting: &str, cx: &App) -> SharedString {
         "routing.channels" => count(routing().channels.len(), "channel"),
         "routing.routes" => count(routing().routes.len(), "route"),
         "routing.rules" => count(routing().rules.len(), "rule"),
+        "scan.languages" => match &Services::global(cx).scan.languages()[..] {
+            [] => "None chosen".to_owned(),
+            chosen => names_of(chosen),
+        },
         _ => String::new(),
     }
     .into()
