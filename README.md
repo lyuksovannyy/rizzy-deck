@@ -99,11 +99,13 @@ Arch does not start on Debian 13 or Ubuntu 24.04. The script says so, and instal
   and what others hear. What you hear, what the stream gets and what calls get stand at the left of the
   channels and stay there while those scroll; in a narrow window they are above them. Rules send applications
   to channels by their name or their program, with or without ".exe", so a rule for "PEAK" also finds the
-  "PEAK.exe" of Wine. Effects include equalizers, dynamics, noise removal (RNNoise), reverb, delay and voice
-  changers. While it runs, its microphone can be the one of the system, so that calls hear your voice with its
+  "PEAK.exe" of Wine. Effects include equalizers, dynamics, noise removal (RNNoise), reverb and delay.
+  While it runs, its microphone can be the one of the system, so that calls hear your voice with its
   effects and the soundboard without choosing anything. Muting your microphone in the system mutes your voice,
   while sounds and routes stay on; a setting silences them with it [8]. The mute button of the call itself
   always silences everything: the deck cannot get around that.
+- **Voice Changer**: a robot, a ghost, a radio and more voices for your microphone, on a page of their own under
+  the Mixer. Each can have a shortcut, and you can hear yourself while you try them.
 - **Routes**: the sound of an application, a microphone or a device sent live to another output, into the
   microphone of another application, or to a virtual microphone with a name of your choice.
 - **Recorder**: scenes of displays, windows, cameras and images. It records the scene, each
@@ -154,6 +156,7 @@ Arch does not start on Debian 13 or Ubuntu 24.04. The script says so, and instal
 | Clipboard history: actions on right click, hidden passwords and sensitive text | Partly: tested with a pretended clipboard and looked at in pictures without a window; not tried with a real password manager | Not run | Not run |
 | Clipboard history: pasting into the app in front | Works on KDE (Wayland), run once into Kate through the command, with Copy, Paste and Copy and paste; needs access to `/dev/uinput` | Not run | Not run, needs Accessibility |
 | Mixer and soundboard | Works on PipeWire | Not run | Not run |
+| Voice Changer as a page of its own | Not run in a real window; tested without a display | Not run | Not run |
 | Sliders with Ctrl and the wheel | Not run with a real mouse or touchpad; tested without a display | Not run | Not run |
 | Being the system microphone: calls hear effects and sounds with nothing to choose [5] | Works on PipeWire, tested in a session of its own | Not run, needs a driver such as VB-CABLE | Not run, needs a driver such as BlackHole |
 | Muting the microphone mutes the voice, and calls still hear sounds [8] | Works on PipeWire, tested in a session of its own; not yet tried with the microphone key of a desktop or in a call | Not run; only with the mute of Rizzy Deck | Not run; only with the mute of Rizzy Deck |
