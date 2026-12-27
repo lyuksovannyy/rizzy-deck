@@ -90,7 +90,7 @@ use deck_palette::cache::Catalog;
 use deck_palette::open::{CommandLine, OpenError, Opener};
 use deck_palette::{PaletteDeps, Start};
 use deck_recorder::RecorderSettings;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -363,7 +363,7 @@ struct Keys {
     /// How shortcuts get more modifiers, if not by themselves.
     more_modifiers: Option<MoreModifiers>,
     /// The names by which the desktop knows some shortcuts.
-    names: BTreeMap<String, String>,
+    names: std::collections::BTreeMap<String, String>,
 }
 
 type StatusChange = Box<dyn Fn(&mut HotkeyStatus) + Send>;
