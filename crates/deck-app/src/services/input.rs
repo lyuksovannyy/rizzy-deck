@@ -458,6 +458,11 @@ impl Input {
         self.watcher.get().map(|_| ())
     }
 
+    /// Whether this desktop leaves it to a guess if a window is full screen. Cheap.
+    pub fn guesses_fullscreen(&self) -> bool {
+        (self.watcher.get()).is_ok_and(|watcher| watcher.guesses_fullscreen())
+    }
+
     /// Waits until it is known which window has the focus, unless it never will be, but not longer
     /// than `timeout`.
     pub(super) fn wait_for_window(&self, timeout: Duration) {

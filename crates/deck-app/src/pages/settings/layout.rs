@@ -73,9 +73,16 @@ pub(super) fn note(setting: &str, cx: &App) -> Option<SharedString> {
         }
         FULL_SCREEN => {
             let window = services.input.focused_window().ok()??;
-            window.fullscreen.is_none().then(|| {
-                "This desktop does not say whether a window is full screen. Add your games to the \
-                 list instead."
+            if window.fullscreen.is_none() {
+                return Some(
+                    "This desktop does not say whether a window is full screen. Add your games to \
+                     the list instead."
+                        .into(),
+                );
+            }
+            services.input.guesses_fullscreen().then(|| {
+                "Most of them are games. Here this is a guess from the window's size, so a \
+                 maximized window can count as well."
                     .into()
             })
         }

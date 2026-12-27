@@ -19,6 +19,7 @@ use std::time::Duration;
 pub struct FakeDesktop {
     focused: Arc<Mutex<Option<FocusedWindow>>>,
     changes: Bus<Option<FocusedWindow>>,
+    guesses: Arc<AtomicBool>,
 }
 
 impl FakeDesktop {
@@ -32,6 +33,11 @@ impl FakeDesktop {
     pub fn focus(&self, window: Option<FocusedWindow>) {
         lock(&self.focused).clone_from(&window);
         self.changes.publish(window);
+    }
+
+    /// Whether [`FocusedWindow::fullscreen`] is only a guess on this desktop.
+    pub fn guess_fullscreen(&self, guesses: bool) {
+        self.guesses.store(guesses, Ordering::Relaxed);
     }
 
     /// Gives it to the window of this application.
@@ -69,6 +75,10 @@ impl WindowWatcher for FakeDesktop {
             }
         });
         Ok(WindowEvents::from_receiver(receiver))
+    }
+
+    fn guesses_fullscreen(&self) -> bool {
+        self.guesses.load(Ordering::Relaxed)
     }
 
     fn windows(&self) -> deck_input::Result<Vec<FocusedWindow>> {

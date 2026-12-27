@@ -426,8 +426,18 @@ fn the_settings_have_a_section_with_the_shortcut_and_the_apps(cx: &mut TestAppCo
             .any(|text| text.contains(part))
     };
     assert!(says(cx, "shortcut", "Pause is a good key"));
-    // No back end tells it so far.
+    // The window of the test says nothing about it.
     assert!(says(cx, "skip_fullscreen", "does not say"));
+    let mut told = services.input.focused_window().unwrap().unwrap();
+    told.fullscreen = Some(false);
+    for (guesses, part) in [(false, "full-screen videos"), (true, "a guess from")] {
+        test.app.desktop.guess_fullscreen(guesses);
+        test.app.desktop.focus(Some(told.clone()));
+        settle(cx, part, |cx| {
+            act(cx, window, |_, cx| page.update(cx, |_, cx| cx.notify()));
+            says(cx, "skip_fullscreen", part)
+        });
+    }
     settle(cx, "the names of the layouts", |cx| {
         says(cx, "languages", &format!("us ({})", us().name))
     });

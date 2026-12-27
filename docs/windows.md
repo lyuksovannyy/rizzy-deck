@@ -133,4 +133,6 @@ One pass on Windows 10 and one on Windows 11, as unit tests cannot tell:
 14. Fix Keyboard Layout with a US and a Russian layout: `ghbdtn vbh` selected in the Notepad becomes `привет мир`,
     the layout switches and the clipboard is as before; the other way round; a dead key of a layout such as
     US International; nothing is pressed in the Windows Terminal, a console window and mintty, with or without a
-    selection; a program that runs as administrator is told as such.
+    selection; a program that runs as administrator is told as such. Nothing happens in a game that has the
+    display for itself, in one with a borderless window and in a browser after F11, within a second of the
+    change; a maximized window, also with a taskbar that hides itself, and the desktop are not full screen.

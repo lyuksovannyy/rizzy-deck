@@ -207,7 +207,10 @@ Arch does not start on Debian 13 or Ubuntu 24.04. The script says so, and instal
      editor cannot be told from the editor.
    - GNOME lets no app switch the layout and no app read the selection in the background: use the palette there,
      and switch by hand.
-   - No desktop tells yet whether a window is full screen, so put your games on the list "Apps to leave alone".
+   - It is off in full-screen apps, also in games that only have a window without a frame as large as the screen.
+     GNOME does not say which these are, so the size of the window decides, unless a recent version of the
+     extension "Window Calls" is installed. On KDE a borderless X11 window that can be resized counts as
+     maximized and not as full screen: put such games on the list "Apps to leave alone".
 
 The Windows code is written for Windows 10 2004 or later, the macOS code for macOS 14.2 or later.
 [docs/windows.md](docs/windows.md) and [docs/macos.md](docs/macos.md) say what each feature needs there and what
