@@ -139,7 +139,9 @@ One pass on Windows 10 and one on Windows 11, as unit tests cannot tell:
     selection; a program that runs as administrator is told as such. Nothing happens in a game that has the
     display for itself, in one with a borderless window and in a browser after F11, within a second of the
     change; a maximized window, also with a taskbar that hides itself, and the desktop are not full screen.
-15. Fixing what you just typed, after switching it on under Settings, Keyboard layout fixing; see
+15. The page Scan says that no picture of the screen can be taken on Windows yet, and "Copy Text from the
+    Screen" and "Scan a QR Code on the Screen" show a message with the same words.
+16. Fixing what you just typed, after switching it on under Settings, Keyboard layout fixing; see
     [below](#fixing-what-you-just-typed).
 
 ## Fixing what you just typed
