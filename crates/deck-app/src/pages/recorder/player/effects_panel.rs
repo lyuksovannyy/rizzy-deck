@@ -1,8 +1,11 @@
 //! The list of everything that has [effects](super::effects), and the controls for the one that is chosen.
 
 use super::super::fields::{LINE, NumberField, group};
+use super::super::studio::main_width;
 use super::super::text::track_kind;
-use super::super::widgets::{Lead, PANEL_INSET, Row, Titled as _, hint as advice, icon_button};
+use super::super::widgets::{
+    FocusRows, Lead, PANEL_INSET, Row, Titled as _, hint as advice, icon_button, reveal,
+};
 use super::RecordingPlayer;
 use super::actions::Entry;
 use super::effects::{Control, Target};
@@ -21,6 +24,10 @@ use std::collections::HashMap;
 /// The width of the names in front of the controls, and of a slider, in design pixels.
 const NAME: f32 = 112.0;
 const SLIDER: f32 = 160.0;
+/// With less room than this the controls are below the list, and not beside it.
+const NARROW: f32 = 560.0;
+/// With less than this, what is changed about something is written below its name.
+const TIGHT: f32 = 800.0;
 /// The most that can be cut off at one side, in percent.
 const MOST: f64 = 95.0;
 
@@ -31,7 +38,11 @@ pub(super) struct EffectFields {
     sliders: HashMap<Control, Entity<SliderState>>,
     /// Left, top, right, bottom.
     crop: [NumberField; 4],
+    /// That of the controls, and of everything where there is only one column.
     scroll: ScrollHandle,
+    list_scroll: ScrollHandle,
+    /// Keeps what has the keyboard in view.
+    rows: FocusRows,
     /// Around what is typed into.
     focus: FocusHandle,
 }
@@ -58,6 +69,8 @@ impl EffectFields {
             sliders: HashMap::new(),
             crop,
             scroll: ScrollHandle::new(),
+            list_scroll: ScrollHandle::new(),
+            rows: FocusRows::default(),
             focus: cx.focus_handle(),
         }
     }
@@ -146,47 +159,64 @@ impl RecordingPlayer {
         let mut fields = fields.unwrap_or_else(|| EffectFields::new(window, cx));
         let target = self.effect_target();
         let shown = target.map(|target| self.render_controls(target, &mut fields, window, cx));
-        let scroll = fields.scroll.clone();
+        let (scroll, list_scroll) = (fields.scroll.clone(), fields.list_scroll.clone());
         if let Some(effects) = self.effects_mut() {
             effects.fields = Some(fields);
         }
-        let list = self.render_targets(window, cx);
+        let shown = shown.into_iter();
+        if main_width(window) < NARROW {
+            let list = self.render_targets(&scroll, window, cx);
+            let both = div().flex().flex_col().gap(u(8.0)).child(list);
+            return Self::scrolled("effects-panel", &scroll, both.children(shown))
+                .size_full()
+                .into_any_element();
+        }
+        // Each scrolls by itself: the controls for the last of many sounds are beside it.
+        let list = self.render_targets(&list_scroll, window, cx);
+        let list = Self::scrolled("effects-list", &list_scroll, list);
         div()
             .size_full()
-            .relative()
-            .child(
-                div()
-                    .id("effects-panel")
-                    .test_support()
-                    .size_full()
-                    .overflow_y_scroll()
-                    .track_scroll(&scroll)
-                    .px(u(PANEL_INSET))
-                    .pb(u(PANEL_INSET))
-                    .child(
-                        div()
-                            .w_full()
-                            .flex()
-                            .flex_wrap()
-                            .items_start()
-                            .gap(u(8.0))
-                            .child(div().flex_1().min_w(u(190.0)).child(list))
-                            .children(shown.map(|shown| {
-                                // As beside the list of texts.
-                                div().flex_basis(u(360.0)).flex_grow(2.0).child(shown)
-                            })),
-                    ),
-            )
-            .vertical_scrollbar(&scroll)
+            .flex()
+            .child(list.h_full().flex_1().min_w(u(190.0)))
+            .children(shown.map(|shown| {
+                Self::scrolled("effects-panel", &scroll, shown)
+                    .h_full()
+                    .flex_grow(2.0)
+                    .flex_basis(u(340.0))
+                    .min_w_0()
+            }))
             .into_any_element()
     }
 
-    fn render_targets(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+    fn scrolled(id: &'static str, scroll: &ScrollHandle, content: impl IntoElement) -> Div {
+        let inner = div()
+            .id(id)
+            .test_support()
+            .size_full()
+            .overflow_y_scroll()
+            .track_scroll(scroll)
+            .px(u(PANEL_INSET))
+            .pb(u(PANEL_INSET))
+            .child(content);
+        div().relative().child(inner).vertical_scrollbar(scroll)
+    }
+
+    fn render_targets(
+        &mut self,
+        scroll: &ScrollHandle,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let has_moved = self
+            .effects_mut()
+            .is_some_and(|effects| std::mem::take(&mut effects.has_moved));
         let Some(focus) = self.effects().map(|effects| effects.list.clone()) else {
             return div().into_any_element();
         };
         let chosen = self.effect_target();
         let has_keys = focus.is_focused(window) && window.last_input_was_keyboard();
+        let width = main_width(window);
+        let is_tight = (NARROW..TIGHT).contains(&width);
         let targets = self.targets().into_iter().enumerate();
         let rows = targets.map(|(index, target)| {
             let is_selected = chosen == Some(target);
@@ -198,15 +228,22 @@ impl RecordingPlayer {
                     take.map_or("volume-2", |take| track_kind(take.sounds[at].kind).0)
                 }
             };
+            let words = SharedString::from(self.effect_words(target));
+            let (about, detail) = match is_tight {
+                true => (SharedString::default(), words),
+                false => (words, SharedString::default()),
+            };
             let row = Row {
-                about: self.effect_words(target).into(),
+                about,
+                detail,
                 is_selected,
                 has_ring: is_selected && has_keys,
                 is_quiet: !self.is_kept(target),
                 ..Row::new(Lead::Icon(sign), self.target_name(target))
             };
             let list = focus.clone();
-            row.render(("effect", index), None, cx)
+            let row = row
+                .render(("effect", index), None, cx)
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, _, window, cx| {
@@ -221,8 +258,12 @@ impl RecordingPlayer {
                     move |player, menu, _, cx| {
                         Self::entry_menu(&player.downgrade(), Entry::from(target), menu, cx)
                     },
-                )
-                .into_any_element()
+                );
+            // Its place is known when it is drawn.
+            match is_selected && has_moved {
+                true => reveal(div().w_full().child(row), scroll).into_any_element(),
+                false => row.into_any_element(),
+            }
         });
         let rows: Vec<AnyElement> = rows.collect();
         div()
@@ -280,6 +321,8 @@ impl RecordingPlayer {
                 rows.push(advice("Blurred text can sometimes still be read.", cx));
             }
         }
+        let scroll = fields.scroll.clone();
+        let rows = fields.rows.wrap(rows, &scroll, window, cx);
         div()
             .id("effect-fields")
             .role(Role::Group)
@@ -364,20 +407,28 @@ impl RecordingPlayer {
         div()
             .size(u(LINE))
             .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
             .children(button)
             .into_any_element()
     }
 
-    fn render_line(
-        control: Control,
-        controls: impl IntoIterator<Item = AnyElement>,
-        cx: &App,
-    ) -> AnyElement {
-        group(control.title(), NAME, controls, cx)
+    /// A line that begins with the name.
+    fn render_name(control: Control, cx: &App) -> Div {
+        let name = div()
+            .w(u(NAME))
+            .flex_none()
+            .text_color(cx.tokens().text_secondary)
+            .child(control.title());
+        div()
             .w_full()
+            .min_h(u(LINE + 2.0))
             .px(u(ROW_INSET))
-            .py(u(1.0))
-            .into_any_element()
+            .flex()
+            .items_center()
+            .gap(u(8.0))
+            .child(name)
     }
 
     fn render_slider(
@@ -390,7 +441,9 @@ impl RecordingPlayer {
     ) -> AnyElement {
         let is_locked = self.is_locked();
         let bar = div()
-            .w(u(SLIDER))
+            .flex_1()
+            .min_w(u(80.0))
+            .max_w(u(SLIDER))
             .when(is_locked, |this| this.opacity(DISABLED))
             .child(
                 Slider::new(slider)
@@ -405,7 +458,6 @@ impl RecordingPlayer {
             .role(Role::Status)
             .aria_label(words.clone())
             .test_support()
-            .ml(u(8.0))
             .w(u(56.0))
             .flex_none()
             .whitespace_nowrap()
@@ -413,8 +465,12 @@ impl RecordingPlayer {
             .text_color(cx.tokens().text_secondary)
             .child(words);
         let reset = self.render_reset(control, id, cx);
-        let parts = [bar.into_any_element(), number.into_any_element(), reset];
-        Self::render_line(control, parts, cx)
+        // All of it stays in one line, and the slider gives way.
+        Self::render_name(control, cx)
+            .child(bar)
+            .child(number)
+            .child(reset)
+            .into_any_element()
     }
 
     fn render_choice(
@@ -425,7 +481,7 @@ impl RecordingPlayer {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let about = match control {
-            Control::ReduceNoise => "For voices: takes out everything else",
+            Control::ReduceNoise => "Takes out everything but voices",
             _ => "Soft parts get louder and loud ones softer",
         };
         let own = id.to_owned();
@@ -439,12 +495,16 @@ impl RecordingPlayer {
                 this.set_control(control, &own, value, false, cx);
             }));
         let about = div()
-            .ml(u(4.0))
+            .flex_1()
+            .min_w_0()
             .text_size(u(text::SMALL))
+            .line_height(u(16.0))
             .text_color(cx.tokens().text_secondary)
             .child(about);
-        let parts = [switch.into_any_element(), about.into_any_element()];
-        Self::render_line(control, parts, cx)
+        Self::render_name(control, cx)
+            .child(switch)
+            .child(about)
+            .into_any_element()
     }
 
     fn render_crop(
@@ -478,6 +538,12 @@ impl RecordingPlayer {
             .text_color(cx.tokens().text_secondary)
             .child(words.unwrap_or_else(|| "%".to_owned()));
         let reset = self.render_reset(Control::Crop, id, cx);
-        Self::render_line(Control::Crop, [numbers, unit.into_any_element(), reset], cx)
+        let parts = [numbers, unit.into_any_element(), reset];
+        // Its fields go on in the next line where there is no room.
+        group(Control::Crop.title(), NAME, parts, cx)
+            .w_full()
+            .px(u(ROW_INSET))
+            .py(u(1.0))
+            .into_any_element()
     }
 }

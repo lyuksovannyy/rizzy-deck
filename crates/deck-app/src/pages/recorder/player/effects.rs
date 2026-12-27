@@ -161,6 +161,8 @@ impl Control {
 /// The effects while a recording is edited.
 pub(super) struct Effects {
     pub target: Option<Target>,
+    /// It was chosen with a key, and may be out of view.
+    pub has_moved: bool,
     /// The slider that the pointer holds, and for what. All of a drag is one step back.
     held: Option<(Control, String)>,
     pub fields: Option<EffectFields>,
@@ -171,6 +173,7 @@ impl Effects {
     pub fn new(cx: &mut Context<RecordingPlayer>) -> Self {
         Self {
             target: None,
+            has_moved: false,
             held: None,
             fields: None,
             list: cx.focus_handle().tab_index(0).tab_stop(true),
@@ -269,11 +272,15 @@ impl RecordingPlayer {
         let now = all
             .iter()
             .position(|target| Some(*target) == self.effect_target());
+        // The whole is always there.
         let to = now
             .unwrap_or(0)
             .saturating_add_signed(by)
             .min(all.len() - 1);
         self.choose_target(all[to], cx);
+        if let Some(effects) = self.effects_mut() {
+            effects.has_moved = true;
+        }
     }
 
     // Changing them

@@ -595,6 +595,14 @@ fn effects(
             window.click(id, cx);
         }
     };
+    // Some rows are out of view, where the keys go as well.
+    let keys = |key: &'static str, times: usize| {
+        move |window: &mut Window, cx: &mut App, _: &Entity<RecordingPlayer>| {
+            for _ in 0..times {
+                window.press(key, cx);
+            }
+        }
+    };
     let look = || -> Vec<Step> {
         vec![
             Box::new(*edit),
@@ -608,13 +616,15 @@ fn effects(
     };
     let heard = || -> Vec<Step> {
         let mut steps = look();
-        steps.push(Box::new(row(4)));
+        steps.push(Box::new(row(2)));
+        steps.push(Box::new(keys("down", 2)));
         steps.push(Box::new(slide("Volume", 0.9)));
         steps.push(Box::new(click("reducenoise")));
         steps
     };
     let mut whole = heard();
-    whole.push(Box::new(row(0)));
+    whole.push(Box::new(row(4)));
+    whole.push(Box::new(keys("up", 4)));
     whole.push(Box::new(slide("Fade in", 0.2)));
     shots.steps("player-effects", WINDOW, 0, look())?;
     shots.steps("player-effects-large", LARGE, 0, look())?;

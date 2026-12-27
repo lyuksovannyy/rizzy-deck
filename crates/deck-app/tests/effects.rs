@@ -387,3 +387,24 @@ fn a_recording_of_sounds_has_them_too(cx: &mut TestAppContext) {
     test.click(cx, "evenvolume");
     assert!(test.track(cx, "Microphone").sound.even_volume);
 }
+
+#[gpui_kit::test]
+fn the_keys_bring_a_row_into_view_with_its_controls_beside_it(cx: &mut TestAppContext) {
+    let test = open(cx);
+    cx.simulate_window_resize(test.window, size(px(1080.0), px(720.0)));
+    test.choose_row(cx, WHOLE);
+    let is_seen = |test: &Test, cx: &mut TestAppContext, row: usize| {
+        let mut is_seen = false;
+        test.act(cx, |window, _| {
+            is_seen = window.find(ElementId::from(("effect", row))).visible();
+        });
+        is_seen
+    };
+    assert!(!is_seen(&test, cx, MUSIC));
+    test.press(cx, &["down", "down", "down", "down", "down"]);
+    assert_eq!(test.target(cx), Some(Target::Sound(1)));
+    assert!(is_seen(&test, cx, MUSIC) && !is_seen(&test, cx, WHOLE));
+    // The controls have not moved away.
+    test.click(cx, "reducenoise");
+    assert!(test.track(cx, "Music").sound.reduce_noise);
+}
