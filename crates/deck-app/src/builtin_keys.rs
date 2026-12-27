@@ -372,10 +372,15 @@ builtin_keys! {
 
     SEARCH_SHORTCUTS: Shortcuts, "Mod+F", "Search";
     SEARCH_SETTINGS: Settings, "Mod+F", "Search";
+    MOVE_CURRENCY_UP: Settings, "Alt+Up", "Move";
+    MOVE_CURRENCY_DOWN: Settings, "Alt+Down", "Move";
+    REMOVE_CURRENCY: Settings, "Delete", "Remove";
 
     PALETTE_ACTIONS: Palette, "Mod+K", "Show actions";
     SECOND_ACTION: Palette, "Mod+Enter", "The second action";
     SHOW_DETAILS: Palette, "Mod+D", "Show details";
+    // Without something to complete it moves to the next row.
+    COMPLETE_QUERY: Palette, "Tab", "Complete what is typed";
 
     CLIPBOARD_ACTIONS: Clipboard, "Mod+K", "Show actions";
     CLIPBOARD_PAGE_ACTIONS: Clipboard, "Mod+.", "Show actions";

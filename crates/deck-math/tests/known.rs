@@ -8,7 +8,16 @@ use deck_math::*;
 fn session() -> Session {
     let date = Date::new(2026, 12, 24).unwrap();
     let now = DateTime::new(date, 17, 5, 33).unwrap();
-    let rates = RateTable::new("EUR", [("USD", 1.25), ("GBP", 0.8), ("JPY", 160.0)]);
+    let rates = RateTable::new(
+        "EUR",
+        [
+            ("USD", 1.25),
+            ("GBP", 0.8),
+            ("JPY", 160.0),
+            ("BTC", 0.000_025),
+            ("USDT", 1.248),
+        ],
+    );
     Session::new()
         .with_clock(FixedClock::new(now))
         .with_rates(Arc::new(rates))
@@ -520,6 +529,10 @@ fn money() {
             "error: expected an operator here Span { start: 13, end: 14 }",
         ),
         ("0.001 jpy in gbp", "0.000005 GBP"),
+        ("1 btc in usd", "50,000.00 USD"),
+        ("10 usd in btc", "0.0002 BTC"),
+        ("3 usd in bitcoins", "0.00006 BTC"),
+        ("5 usdt in dollars", "5.01 USD"),
     ]);
     let evaluation = session().preview("$1,234.5 * 2").unwrap();
     assert_eq!(evaluation.copy_text, "2469.00 USD");
@@ -890,6 +903,10 @@ fn separators_are_configurable() {
             ("1234,5 * 2", "2.469"),
             ("1234,5 / 10", "123,45"),
             ("$1.234,5 * 1", "1.234,50 USD"),
+            // Read as it is written, but only where it is about money.
+            ("1.000 eur to usd", "1.250,00 USD"),
+            ("1,234 eur to eur", "1,23 EUR"),
+            ("1.500 * 2", "3"),
         ],
     );
 }

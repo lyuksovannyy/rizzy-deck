@@ -778,7 +778,7 @@ fn the_palette_calculates_and_remembers(cx: &mut TestAppContext) {
     let output = |cx: &TestAppContext| {
         view.read_with(cx, |view, _| match &view.selected_row()?.kind {
             RowKind::Calculation { output, .. } => Some(output.to_string()),
-            RowKind::Item => None,
+            RowKind::Item | RowKind::Detailed(_) => None,
         })
     };
     typed(cx, "2+2");

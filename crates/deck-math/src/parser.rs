@@ -131,7 +131,7 @@ pub(crate) struct Ast {
 
 /// Parses an input. With `units_first`, a name that is both a variable and a unit means the unit.
 pub(crate) fn parse(input: &str, session: &Session, units_first: bool) -> Result<Ast, MathError> {
-    let tokens = lex(input)?;
+    let tokens = lex(input, session.number_format())?;
     let mut parser = Parser {
         tokens,
         pos: 0,
@@ -166,6 +166,16 @@ struct Parser<'a> {
 type Parsed<T = NodeId> = Result<T, MathError>;
 
 /// Words with a grammatical role, which therefore are never operands.
+/// Whether a lower-case word has a meaning of its own in a calculation.
+pub(crate) fn is_reserved(word: &str) -> bool {
+    is_keyword(word)
+        || constant(word).is_some()
+        || matches!(
+            word,
+            "ans" | "now" | "today" | "tomorrow" | "yesterday" | "x"
+        )
+}
+
 fn is_keyword(word: &str) -> bool {
     matches!(
         word,

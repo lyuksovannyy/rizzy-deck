@@ -59,6 +59,7 @@
 //! | Recordings | Go to "recordings" in the folder of the test. They need ffmpeg |
 //! | Playing recordings | [`Headless::media`], files that the test makes up, and [`Headless::speaker`], whose time it moves. Neither ffmpeg nor a device |
 //! | Saving edited recordings | [`Headless::writer`]. The folders, manifests and names are the real ones |
+//! | Sources of exchange rates | [`Headless::rates`], with made-up rates and a clock of their own |
 //! | Language models | No keys and no programs, so none is available |
 //!
 //! The virtual audio devices, Discord and the focused window are off, and their handles return
@@ -80,6 +81,9 @@ pub use radial::FakeRadial;
 pub use reader::FakeReader;
 pub use window::settle;
 
+pub use super::rates::fake::{TestClock as RateClock, World as FakeRates};
+
+use super::finder::RatesFrom;
 use super::nothing::palette;
 use super::state::lock;
 use super::{
@@ -171,6 +175,10 @@ pub struct Headless {
     pub radial: FakeRadial,
     /// What reads text in pictures.
     pub reader: FakeReader,
+    /// The sources of exchange rates, which are asked once the settings allow it.
+    pub rates: Arc<FakeRates>,
+    /// The time by which the rates get old: 27 December 2026, 17:00, until a test moves it.
+    pub rate_clock: Arc<RateClock>,
     installed: Arc<Mutex<Vec<App>>>,
 }
 
@@ -200,13 +208,20 @@ impl Headless {
         let opened = Opened::default();
         let opener = opened.clone();
         let installed: Arc<Mutex<Vec<App>>> = Arc::default();
+        let (rates, clock) = (Arc::new(FakeRates::default()), RateClock::new());
+        let from = RatesFrom {
+            fetch: Some(rates.clone()),
+            clock: clock.clone(),
+        };
         let apps = installed.clone();
-        let (services, requests) =
-            Services::build(paths, settings, |settings, commands, paths| PaletteDeps {
+        let (services, requests) = Services::build(paths, settings, |settings, commands, paths| {
+            let deps = PaletteDeps {
                 opener: Arc::new(opener),
                 apps: Catalog::new(None, move || lock(&apps).clone()),
                 ..palette(settings, commands, paths)
-            });
+            };
+            (deps, from)
+        });
         // The same answers on every desktop that runs the tests.
         services.media.set_desktop("");
         let media = FakeMedia::default();
@@ -229,6 +244,8 @@ impl Headless {
             camera: FakeCamera::default(),
             radial: FakeRadial::default(),
             reader: FakeReader::default(),
+            rates,
+            rate_clock: clock,
             installed,
         })
     }

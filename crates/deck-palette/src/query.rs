@@ -191,6 +191,14 @@ impl Query {
         &self.text
     }
 
+    /// The input that says `text` instead, to the calculator if this one is for the calculator alone.
+    pub fn edited(&self, text: &str) -> String {
+        match self.route {
+            Route::Calculator => with_prefix(&self.config.settings.calculator_prefix, text),
+            _ => text.to_owned(),
+        }
+    }
+
     /// Who it is for.
     pub fn route(&self) -> &Route {
         &self.route

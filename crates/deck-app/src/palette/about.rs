@@ -30,6 +30,9 @@ pub(crate) fn section_title(section: &str) -> String {
         // Like its page.
         return "Emojis".to_owned();
     }
+    if section == "currency" {
+        return "Currency conversion".to_owned();
+    }
     if let Some(service) = service {
         return service.title().to_owned();
     }
