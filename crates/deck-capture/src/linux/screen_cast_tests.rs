@@ -1,15 +1,18 @@
 //! The connections to the portal, with a bus and a desktop of their own.
 
 use super::super::LinuxPlatform;
+use super::super::portal::{REQUEST, is_of_portal};
+use super::super::test_bus::Daemon;
 use super::*;
 use crate::Platform as _;
 use crate::source::{CaptureSource, SourceSpec};
 use deck_core::paths::Paths;
-use std::io::{BufRead, BufReader};
 use std::path::Path;
-use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Instant;
+use zbus::Message;
+use zbus::blocking::connection::Builder;
 
 struct Camera;
 #[zbus::interface(name = "org.freedesktop.portal.Camera")]
@@ -124,45 +127,20 @@ impl ScreenCast {
     }
 }
 
-/// Without any services to start: the usual configuration would bring up the real portal.
-const BUS: &str = r#"<busconfig>
-  <type>session</type>
-  <listen>unix:path=SOCKET</listen>
-  <auth>EXTERNAL</auth>
-  <policy context="default">
-    <allow send_destination="*" eavesdrop="true"/>
-    <allow eavesdrop="true"/>
-    <allow own="*"/>
-  </policy>
-</busconfig>"#;
-
 struct Bus {
-    daemon: Child,
     address: String,
     desktop: Option<Connection>,
+    _daemon: Daemon,
 }
 
 impl Bus {
     /// Starts a bus with its socket in this folder.
     fn start(folder: &Path) -> Self {
-        let (config, socket) = (folder.join("bus.conf"), folder.join("bus"));
-        let _ = std::fs::remove_file(&socket);
-        let text = BUS.replace("SOCKET", &socket.display().to_string());
-        std::fs::write(&config, text).unwrap();
-        let mut daemon = Command::new("dbus-daemon")
-            .args(["--nofork", "--nopidfile", "--print-address=1"])
-            .arg(format!("--config-file={}", config.display()))
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
-        // Printed when it listens.
-        let output = daemon.stdout.take().unwrap();
-        let mut line = String::new();
-        BufReader::new(output).read_line(&mut line).unwrap();
+        let daemon = Daemon::start(folder);
         Self {
-            daemon,
-            address: format!("unix:path={}", socket.display()),
+            address: daemon.address.clone(),
             desktop: None,
+            _daemon: daemon,
         }
     }
 
@@ -201,13 +179,6 @@ impl Bus {
         let bus = zbus::blocking::fdo::DBusProxy::new(&connection).unwrap();
         let names = bus.list_names().unwrap();
         names.iter().filter(|name| name.starts_with(':')).count() - 1
-    }
-}
-
-impl Drop for Bus {
-    fn drop(&mut self) {
-        let _ = self.daemon.kill();
-        let _ = self.daemon.wait();
     }
 }
 

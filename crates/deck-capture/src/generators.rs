@@ -212,17 +212,35 @@ fn load_image(path: &Path) -> Result<(Size, Vec<u8>, &'static str), CaptureError
             reason: error.to_string(),
         },
     })?;
-    let result = if bytes.starts_with(b"\x89PNG") {
-        decode_png(&bytes).map(|(size, pixels)| (size, pixels, "PNG"))
-    } else if bytes.starts_with(&[0xFF, 0xD8]) {
-        decode_jpeg(&bytes).map(|(size, pixels)| (size, pixels, "JPEG"))
-    } else {
-        Err("it is neither PNG nor JPEG".into())
-    };
-    result.map_err(|reason| CaptureError::Image {
+    decode_image(&bytes).map_err(|reason| CaptureError::Image {
         path: path.to_owned(),
         reason,
     })
+}
+
+/// Whether these are the contents of a file that [`decode_image`] is for.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn is_image(bytes: &[u8]) -> bool {
+    is_png(bytes) || is_jpeg(bytes)
+}
+
+fn is_png(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"\x89PNG")
+}
+
+fn is_jpeg(bytes: &[u8]) -> bool {
+    bytes.starts_with(&[0xFF, 0xD8])
+}
+
+/// The picture in the contents of a PNG or JPEG file as premultiplied BGRA, and which of the two it is.
+pub(crate) fn decode_image(bytes: &[u8]) -> Result<(Size, Vec<u8>, &'static str), String> {
+    if is_png(bytes) {
+        decode_png(bytes).map(|(size, pixels)| (size, pixels, "PNG"))
+    } else if is_jpeg(bytes) {
+        decode_jpeg(bytes).map(|(size, pixels)| (size, pixels, "JPEG"))
+    } else {
+        Err("it is neither PNG nor JPEG".into())
+    }
 }
 
 fn decode_png(bytes: &[u8]) -> Result<(Size, Vec<u8>), String> {

@@ -67,6 +67,8 @@ pub struct Tokens {
     pub warning: Hsla,
     /// Text on a fill of [`Self::danger`].
     pub on_danger: Hsla,
+    /// Over a picture of the screen, to set apart what is selected in it.
+    pub scrim: Hsla,
 }
 
 impl Global for Tokens {}
@@ -172,6 +174,8 @@ impl Tokens {
             warning: text_on(pick(0xf5c242, 0x8f5f00), &[on(selected_hover)]),
             // The danger color is light on dark and dark on light.
             on_danger: color(pick(0x1a0608, 0xffffff)),
+            // The same in both themes: what is behind it is not ours.
+            scrim: alpha(Rgb::BLACK, 0.45),
         }
     }
 

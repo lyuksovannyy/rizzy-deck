@@ -6,8 +6,8 @@ use crate::ipc::{self, IpcError};
 use crate::services::{Backends, Request, Services};
 use crate::system::{autostart, console, signals};
 use crate::{
-    bridge, builtin_keys, clipboard, commands, emoji, logging, pages, palette, shell, startup,
-    theme, ui, unused_keys,
+    bridge, builtin_keys, clipboard, commands, emoji, logging, pages, palette, scan, shell,
+    startup, theme, ui, unused_keys,
 };
 use deck_core::flume;
 use deck_core::paths::{HOME_ENV, Paths};
@@ -241,6 +241,7 @@ pub fn install(services: Services, requests: flume::Receiver<Request>, cx: &mut 
     theme::install(cx);
     palette::install(cx);
     clipboard::install(cx);
+    scan::bind_keys(cx);
     emoji::install(cx);
     pages::install(cx);
     shell::install(requests, cx);

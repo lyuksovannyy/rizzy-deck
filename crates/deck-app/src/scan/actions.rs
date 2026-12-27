@@ -1,0 +1,313 @@
+//! What can be done with what was read. The buttons, the menus and the keys all take it from here.
+
+use crate::builtin_keys::{self, BuiltinKey};
+use crate::services::Delivery;
+use deck_vision::codes::Code;
+use deck_vision::payload::Payload;
+
+/// Something to do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Act {
+    /// Hands the text over, with the changes of the user.
+    Deliver(Delivery),
+    /// Copies a part of a code.
+    Copy(Part),
+    OpenLink,
+    /// Shows the password or the key, or hides it again.
+    Reveal(bool),
+    /// Shows what is in the code as it is, or no longer.
+    ShowRaw(bool),
+    EditText,
+    /// Keeps the line breaks of the picture, or joins the lines of each paragraph.
+    KeepLines(bool),
+    /// Lets the user choose a language to read in.
+    ReadAgain,
+    SaveAs,
+    /// Shows the code that is in the picture of a text.
+    ShowCode,
+    /// Goes back to the text.
+    ShowText,
+}
+
+/// A part of a code to copy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Part {
+    /// All of it.
+    Whole,
+    /// The password of a network, or the key of a one-time password.
+    Secret,
+    /// The name of a network.
+    Network,
+}
+
+/// An action as it is shown.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Item {
+    pub act: Act,
+    pub title: &'static str,
+    pub key: Option<&'static BuiltinKey>,
+    /// Whether a line sets it apart from the one before.
+    pub starts_group: bool,
+}
+
+const fn item(act: Act, title: &'static str, key: Option<&'static BuiltinKey>) -> Item {
+    Item {
+        act,
+        title,
+        key,
+        starts_group: false,
+    }
+}
+
+const fn delivering(delivery: Delivery) -> &'static str {
+    match delivery {
+        Delivery::Copy => "Copy",
+        Delivery::Paste => "Paste",
+        Delivery::CopyAndPaste => "Copy and Paste",
+    }
+}
+
+fn deliveries(delivery: Delivery) -> [Item; 2] {
+    let other = delivery.other();
+    [
+        item(
+            Act::Deliver(delivery),
+            delivering(delivery),
+            Some(&builtin_keys::ACCEPT_SCAN),
+        ),
+        item(
+            Act::Deliver(other),
+            delivering(other),
+            Some(&builtin_keys::ACCEPT_SCAN_OTHERWISE),
+        ),
+    ]
+}
+
+const SAVE: Item = item(
+    Act::SaveAs,
+    "Save as File\u{2026}",
+    Some(&builtin_keys::SAVE_SCAN),
+);
+
+/// What the actions for a text depend on.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct TextSituation {
+    pub delivery: Delivery,
+    /// Whether there is a text.
+    pub has_text: bool,
+    /// Whether the lines of the picture are kept now; `None` if joining them changes nothing.
+    pub keeps_lines: Option<bool>,
+    /// Whether it is still being read.
+    pub is_reading: bool,
+    /// Whether there is a code in the picture, too.
+    pub has_code: bool,
+}
+
+/// What can be done with a text. The first is what Enter does.
+pub(super) fn for_text(now: TextSituation) -> Vec<Item> {
+    let mut items = Vec::new();
+    if now.has_text {
+        items.extend(deliveries(now.delivery));
+        let edit = item(Act::EditText, "Edit Text", Some(&builtin_keys::EDIT_SCAN));
+        items.push(Item {
+            starts_group: true,
+            ..edit
+        });
+        items.extend(now.keeps_lines.map(|keeps| {
+            let title = match keeps {
+                true => "Join Lines",
+                false => "Keep Line Breaks",
+            };
+            item(
+                Act::KeepLines(!keeps),
+                title,
+                Some(&builtin_keys::JOIN_LINES),
+            )
+        }));
+        items.push(SAVE);
+    }
+    let mut more = Vec::new();
+    if !now.is_reading {
+        let again = "Read Again in\u{2026}";
+        more.push(item(Act::ReadAgain, again, Some(&builtin_keys::READ_AGAIN)));
+    }
+    if now.has_code {
+        more.push(item(Act::ShowCode, "Show the Code", None));
+    }
+    if let Some(first) = more.first_mut() {
+        first.starts_group = !items.is_empty();
+    }
+    items.extend(more);
+    items
+}
+
+/// What the actions for a code depend on besides the code.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct CodeSituation {
+    pub delivery: Delivery,
+    pub is_revealed: bool,
+    pub is_raw: bool,
+    /// Whether the picture was read for a text.
+    pub has_text: bool,
+}
+
+/// What can be done with a code. The first is what Enter does.
+pub(super) fn for_code(code: &Code, now: CodeSituation) -> Vec<Item> {
+    const FIRST: Option<&BuiltinKey> = Some(&builtin_keys::ACCEPT_SCAN);
+    const REST: Option<&BuiltinKey> = Some(&builtin_keys::COPY_SCAN_REST);
+    let copy = |part, title, key| item(Act::Copy(part), title, key);
+    let mut items = Vec::new();
+    match &code.payload {
+        Payload::Link(_) => items.extend([
+            copy(Part::Whole, "Copy", FIRST),
+            item(
+                Act::OpenLink,
+                "Open in Browser",
+                Some(&builtin_keys::OPEN_SCANNED_LINK),
+            ),
+        ]),
+        Payload::Wifi(wifi) if wifi.password.is_some() => {
+            items.push(copy(Part::Secret, "Copy Password", FIRST));
+            if !wifi.network.is_empty() {
+                items.push(copy(Part::Network, "Copy Network Name", REST));
+            }
+        }
+        Payload::Wifi(_) => items.push(copy(Part::Network, "Copy Network Name", FIRST)),
+        Payload::OneTimePassword(otp) if otp.key.is_some() => items.extend([
+            copy(Part::Secret, "Copy Setup Key", FIRST),
+            copy(Part::Whole, "Copy Whole Link", REST),
+        ]),
+        Payload::OneTimePassword(_) => items.push(copy(Part::Whole, "Copy Whole Link", FIRST)),
+        Payload::Text(_) => {
+            items.extend(deliveries(now.delivery));
+            items.push(SAVE);
+        }
+    }
+    let mut looks = Vec::new();
+    // The rest of an export or of a damaged one-time password is nowhere but in the raw text.
+    let has_field = match &code.payload {
+        Payload::Wifi(wifi) => wifi.password.is_some(),
+        Payload::OneTimePassword(otp) => otp.key.is_some(),
+        Payload::Link(_) | Payload::Text(_) => false,
+    };
+    if has_field && !now.is_raw {
+        let (title, act) = match (&code.payload, now.is_revealed) {
+            (Payload::Wifi(_), false) => ("Show Password", Act::Reveal(true)),
+            (Payload::Wifi(_), true) => ("Hide Password", Act::Reveal(false)),
+            (_, false) => ("Show Setup Key", Act::Reveal(true)),
+            (_, true) => ("Hide Setup Key", Act::Reveal(false)),
+        };
+        looks.push(item(act, title, Some(&builtin_keys::SHOW_SCANNED_SECRET)));
+    }
+    let raw = match now.is_raw {
+        true => "Hide Raw",
+        false => "Show Raw",
+    };
+    let raw_key = Some(&builtin_keys::SHOW_RAW);
+    looks.push(item(Act::ShowRaw(!now.is_raw), raw, raw_key));
+    if now.has_text {
+        looks.push(item(Act::ShowText, "Back to the Text", None));
+    }
+    looks[0].starts_group = true;
+    items.extend(looks);
+    items
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use deck_vision::codes::Format;
+
+    fn code(text: &str) -> Code {
+        Code {
+            format: Format::QrCode,
+            text: text.to_owned(),
+            bytes: Vec::new(),
+            corners: Vec::new(),
+            payload: Payload::parse(text),
+        }
+    }
+
+    fn titles(items: &[Item]) -> Vec<&'static str> {
+        items.iter().map(|item| item.title).collect()
+    }
+
+    const NOW: CodeSituation = CodeSituation {
+        delivery: Delivery::Copy,
+        is_revealed: false,
+        is_raw: false,
+        has_text: false,
+    };
+
+    #[test]
+    fn enter_does_the_first_thing_and_no_key_does_two() {
+        let texts = [
+            "https://example.org",
+            "WIFI:T:WPA;S:Home;P:x;;",
+            "WIFI:S:Open;;",
+            "otpauth://totp/A:b?secret=ABCD",
+            "otpauth-migration://offline?data=x",
+            "plain",
+        ];
+        let text = TextSituation {
+            delivery: Delivery::Paste,
+            has_text: true,
+            keeps_lines: Some(true),
+            is_reading: false,
+            has_code: true,
+        };
+        let lists = (texts.iter().map(|text| for_code(&code(text), NOW))).chain([for_text(text)]);
+        for items in lists {
+            let first = items[0].key.map(|key| key.keys);
+            assert_eq!(first, Some("Enter"), "{:?}", titles(&items));
+            let mut keys: Vec<_> = items.iter().filter_map(|item| item.key).collect();
+            let all = keys.len();
+            keys.sort_by_key(|key| key.keys);
+            keys.dedup_by_key(|key| key.keys);
+            assert_eq!(keys.len(), all);
+        }
+    }
+
+    #[test]
+    fn a_link_is_copied_first_and_a_secret_is_shown_only_on_request() {
+        let of = |text: &str| titles(&for_code(&code(text), NOW));
+        assert_eq!(
+            of("https://example.org"),
+            ["Copy", "Open in Browser", "Show Raw"]
+        );
+        assert_eq!(
+            of("WIFI:T:WPA;S:Home;P:x;;"),
+            [
+                "Copy Password",
+                "Copy Network Name",
+                "Show Password",
+                "Show Raw"
+            ]
+        );
+        assert_eq!(
+            of("WIFI:S:;P:x;;"),
+            ["Copy Password", "Show Password", "Show Raw"]
+        );
+        assert_eq!(of("WIFI:S:Open;;"), ["Copy Network Name", "Show Raw"]);
+        assert_eq!(
+            of("otpauth-migration://offline?data=x"),
+            ["Copy Whole Link", "Show Raw"]
+        );
+        // It may open another program, so there is no way to open it.
+        assert!(!of("steam://run/1").contains(&"Open in Browser"));
+    }
+
+    #[test]
+    fn without_a_text_it_can_only_be_read_again() {
+        let mut now = TextSituation {
+            delivery: Delivery::Copy,
+            has_text: false,
+            keeps_lines: None,
+            is_reading: false,
+            has_code: false,
+        };
+        assert_eq!(titles(&for_text(now)), ["Read Again in\u{2026}"]);
+        now.is_reading = true;
+        assert!(for_text(now).is_empty());
+    }
+}

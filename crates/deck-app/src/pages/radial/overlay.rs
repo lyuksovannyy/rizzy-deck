@@ -18,7 +18,7 @@ use super::ring::{self, Face, Look, Motion};
 use crate::bridge;
 use crate::services::radial::{Aimed, OpenMenu, Placement, RadialNews};
 use crate::services::{OwnWindow, Services};
-use crate::shell::APP_ID;
+use crate::shell::{APP_ID, screen_window};
 use crate::theme::Tokens;
 use deck_core::keys::MouseButton as DeckButton;
 use deck_radial::cursor::{Aim, Feel, Frame as Shapes, Shape};
@@ -193,13 +193,9 @@ fn frames(menu: &OpenMenu, cx: &App) -> Vec<Frame> {
 fn wayland_frames(menu: &OpenMenu, reach: f64, cx: &App) -> Vec<Frame> {
     use gpui_kit::layer_shell::{Anchor, KeyboardInteractivity, Layer, LayerShellOptions};
 
-    // By name: what GPUI says about the place and the size of a Wayland display is wrong as soon
-    // as one is scaled (gpui-fast-linux 0.1.24). The names are how it makes the ids.
     let screen = menu.placement.screen.as_ref().and_then(|screen| {
-        let wanted = uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_DNS, screen.name.as_bytes());
-        let displays = cx.displays();
-        let display = (displays.iter()).find(|display| display.uuid().ok() == Some(wanted))?;
-        Some((display.id(), screen.bounds))
+        let display = screen_window::wayland_display(&screen.name, cx)?;
+        Some((display, screen.bounds))
     });
     let layer = |anchor, margin| {
         WindowKind::LayerShell(LayerShellOptions {
@@ -281,16 +277,7 @@ fn popup_frame(menu: &OpenMenu, reach: f64, cx: &App) -> Frame {
             bounds.size.height.into(),
         )
     };
-    let displays = cx.displays();
-    let display = wanted
-        .and_then(|at| {
-            let is_there = |display: &&std::rc::Rc<dyn PlatformDisplay>| {
-                area_of(display.as_ref()).contains(at)
-            };
-            displays.iter().find(is_there).cloned()
-        })
-        .or_else(|| cx.primary_display())
-        .or_else(|| displays.first().cloned());
+    let display = screen_window::display_at(wanted.map(|at| (at.x, at.y)), cx);
     let side = 2.0 * reach;
     let area = (display.as_ref()).map_or(Rect::new(0.0, 0.0, side, side), |display| {
         area_of(display.as_ref())

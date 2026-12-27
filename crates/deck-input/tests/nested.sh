@@ -3,6 +3,8 @@
 # clipboard do not touch the desktop. uinput devices do not reach it; use DECK_TEST_BACKEND=x11.
 #
 #   tests/nested.sh cargo test -p deck-input --test desktop -- --ignored --test-threads 1 types
+#
+# DECK_TEST_KWIN has more options for KWin, such as "--output-count 2 --scale 1.25".
 set -eu
 runtime="${XDG_RUNTIME_DIR:-/tmp}/d$$"
 # Short, because the socket paths of Hyprland in there have to fit into 108 bytes.
@@ -44,5 +46,5 @@ env -u DISPLAY -u WAYLAND_DISPLAY \
     XDG_RUNTIME_DIR="$runtime" XDG_CONFIG_HOME="$runtime/config" \
     DECK_NESTED=1 XDG_CURRENT_DESKTOP=KDE XDG_SESSION_TYPE=wayland GDK_DEBUG=no-portals GTK_A11Y=none QT_LOGGING_RULES='*=false' \
     dbus-run-session --config-file "$runtime/bus.conf" -- kwin_wayland --virtual --xwayland --no-lockscreen \
-    --socket wayland-deck --exit-with-session "$runtime/session"
+    ${DECK_TEST_KWIN:-} --socket wayland-deck --exit-with-session "$runtime/session"
 exit "$(cat "$runtime/status")"

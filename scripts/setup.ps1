@@ -551,7 +551,7 @@ function Invoke-Ffmpeg {
 
 function Invoke-Tesseract {
     $script:step = "installing tesseract"
-    Write-Title "tesseract, for reading text in pictures"
+    Write-Title "tesseract, for reading text on the screen"
     $place = Join-Path $env:ProgramFiles "Tesseract-OCR\tesseract.exe"
     if ((Get-ProgramPath "tesseract") -or (Test-Path $place)) {
         Say "  It is there already."
@@ -559,9 +559,9 @@ function Invoke-Tesseract {
     }
     $language = (Get-UICulture).ThreeLetterISOLanguageName
     if ($language -eq "zho") { $language = "chi_sim or chi_tra" }
-    Say "  This version of Rizzy Deck does not read text yet; it is for a coming one. The installer opens and"
-    Say "  asks for an administrator, because it installs for all users. It always brings English. For your"
-    Say "  language ($language), tick it under ""Additional language data""."
+    Say "  This version of Rizzy Deck reads text on Linux only; on Windows it is for a coming one. The installer"
+    Say "  opens and asks for an administrator, because it installs for all users. It always brings English. For"
+    Say "  your language ($language), tick it under ""Additional language data""."
     if (Read-Answer "Install tesseract now?" $false) {
         Install-WithWinget "tesseract-ocr.tesseract" @("--interactive")
         $script:undo += "tesseract: winget uninstall --id tesseract-ocr.tesseract --exact"

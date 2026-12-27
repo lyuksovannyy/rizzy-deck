@@ -19,6 +19,7 @@ use deck_input::layouts::LayoutBackend;
 use deck_input::{InputSimulator, SimulatorOptions, TextOptions, WindowWatcher};
 use deck_recorder::{Ffmpeg, RecorderError, RecorderSettings};
 use deck_routing::{RouterOptions, RoutingBackend};
+use deck_vision::ocr::{Tesseract, TextReader};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -68,6 +69,8 @@ pub struct Backends {
     pub macros: Option<Arc<dyn MacroSystem>>,
     /// Radial menus, and what takes the mouse for them.
     pub radial: Option<RadialSystem>,
+    /// What reads text in pictures. Codes are read as well only if it is there.
+    pub text_reader: Option<Factory<Arc<dyn TextReader>>>,
     /// Language models.
     pub ai: Option<Factory<deck_ai::Registry>>,
     /// Extensions, with the ones that are part of the application.
@@ -99,6 +102,7 @@ impl Backends {
             typing: None,
             macros: None,
             radial: None,
+            text_reader: None,
             ai: None,
             extensions: None,
             shortcuts: None,
@@ -186,6 +190,7 @@ impl Backends {
             })),
             macros: Some(Arc::new(ThisComputer)),
             radial: Some(RadialSystem::system()),
+            text_reader: Some(Arc::new(|| Ok(Arc::new(Tesseract::new())))),
             ai: Some(Arc::new(move || {
                 Ok(deck_ai::Registry::new(&ai_paths, ai_settings.get()))
             })),

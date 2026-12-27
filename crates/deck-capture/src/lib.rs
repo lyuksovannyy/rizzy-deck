@@ -44,6 +44,9 @@
 //! | macOS 14.2+ | ScreenCaptureKit | AVFoundation | not run on this OS yet |
 //! | all | ffmpeg child process | ffmpeg child process | Linux grabbers run here |
 //!
+//! [`Capture::still`] takes a single picture of the screen: from KWin or the Screenshot portal on Wayland,
+//! from the X server on X11, and on Windows and macOS not yet.
+//!
 //! On Wayland an application cannot list displays and windows. The listing then has one entry each
 //! that opens the system's picker ([`SourceSpec::Picker`]), and the choice is remembered on disk.
 //! A [`SourceSpec::Display`] from an X11 session gives [`CaptureError::Unsupported`] there, since
@@ -84,6 +87,7 @@ mod mac_geometry;
 mod macos;
 mod process;
 mod source;
+mod still;
 mod stream;
 mod tokens;
 #[cfg(windows)]
@@ -94,6 +98,7 @@ pub use source::{
     BackendChoice, CameraEncoding, CameraFormat, CaptureOptions, CaptureSource, FrameRate,
     NotShared, PickTarget, Size, SourceListing, SourceSpec, choose_camera_format,
 };
+pub use still::{FADED, ScreenPlace, Still, StillRequest};
 pub use stream::{Backend, CaptureStream, Stage, StreamEnder, StreamInfo};
 
 use deck_core::fs::{FsError, SetAside};
@@ -102,6 +107,7 @@ use ffmpeg::FfmpegInput;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 use tokens::TokenStore;
 
 #[cfg(target_os = "linux")]
@@ -127,6 +133,19 @@ trait Platform {
         spec: &SourceSpec,
         options: &CaptureOptions,
     ) -> Result<FfmpegInput, CaptureError>;
+    /// See [`Capture::can_take_still`]. Not written for Windows and macOS yet.
+    fn can_take_still(&self) -> Result<(), CaptureError> {
+        Err(deck_core::platform::PlatformError::unsupported(
+            "Taking a picture of the screen",
+            "this version can do it on Linux only",
+        )
+        .into())
+    }
+    /// See [`Capture::still`].
+    fn still(&self, _: &StillRequest, _: Duration) -> Result<Still, CaptureError> {
+        self.can_take_still()?;
+        Err(CaptureError::NotFound("a screen".into()))
+    }
     /// See [`Capture::without_question`].
     fn without_question(&self, _: PickTarget) -> Option<SourceSpec> {
         None
@@ -260,6 +279,22 @@ impl Capture {
                 })
             }
         }
+    }
+
+    /// Whether [`Self::still`] is there for this system at all. It asks nobody and nothing, so it can
+    /// still fail later. If not, that is [`CaptureError::Unsupported`].
+    pub fn can_take_still(&self) -> Result<(), CaptureError> {
+        self.platform().can_take_still()
+    }
+
+    /// One picture of the screen the user is at, without the mouse pointer. Blocks, for at most `timeout`:
+    /// the desktop may ask for permission or let the user select an area, so call it on a worker thread.
+    ///
+    /// Wayland takes KWin or the Screenshot portal, X11 the screen that the pointer is on. On Windows and
+    /// macOS it is [`CaptureError::Unsupported`] so far. If the user says no, that is
+    /// [`CaptureError::refusal`], and nothing else is tried.
+    pub fn still(&self, request: &StillRequest, timeout: Duration) -> Result<Still, CaptureError> {
+        self.platform().still(request, timeout)
     }
 
     fn open_with_ffmpeg(

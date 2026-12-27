@@ -1506,7 +1506,7 @@ fn every_key_binding_is_in_the_list(cx: &mut TestAppContext) {
     assert_eq!(missing, Vec::<String>::new());
 }
 
-const OURS: [&str; 17] = [
+const OURS: [&str; 18] = [
     "ai",
     "ai_answer",
     "ai_composer",
@@ -1521,6 +1521,7 @@ const OURS: [&str; 17] = [
     "palette",
     "picker",
     "recorder",
+    "scan",
     "settings",
     "shortcuts",
     "soundboard",

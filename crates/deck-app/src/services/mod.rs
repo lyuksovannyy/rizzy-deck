@@ -15,7 +15,7 @@
 //! 4. [`Input`], then [`Macros`], which press keys through it,
 //! 5. [`Typing`], which follows the focused window, and [`Clipboard`], which pastes through
 //!    [`Input`], too,
-//! 6. [`Ai`] and [`Extensions`], then [`Radial`],
+//! 6. [`Ai`], [`Extensions`] and [`Scan`], then [`Radial`],
 //! 7. [`Shortcuts`], last, because the desktop is told of all of them at once.
 //!
 //! A back end that cannot start adds a [`Diagnostic`] to [`Services::diagnostics`] and nothing else
@@ -53,6 +53,7 @@ mod renamed;
 mod routes;
 mod routing;
 mod saving;
+mod scan;
 mod shortcuts;
 mod soundboard;
 mod state;
@@ -107,6 +108,8 @@ pub use radial::Radial;
 pub use recorder::{Recorder, Use, ffmpeg_command, is_matched, pictures_of, split_source};
 pub use routes::{RouteError, RouteHealth, RouteInfo, RouteMeters, Routes};
 pub use routing::{PlayingApp, Routing, RoutingServiceError};
+pub use scan::{Reading, SCAN_THREAD, Scan, ScanError, ScanJob, ScanSettings};
+pub(crate) use scan::{can_mark_secrets, deliver_read, deliver_secret, line_count, names_of};
 pub use shortcuts::{
     BindError, BindingFailure, BindingHealth, BindingId, BindingInfo, Capture, CaptureError,
     CaptureUpdate, Combinations, GlobalKeys, KeyUse, OnConflict, OwnedShortcut, ShortcutEvent,
@@ -172,6 +175,8 @@ pub enum Request {
     OpenPage(String),
     /// Open the settings, at a setting if one is given.
     OpenSetting(Option<String>),
+    /// Read a text or a code on the screen.
+    Scan(ScanJob),
     /// Show a panel of an extension in the palette.
     ShowPanel(deck_ext::Target),
     /// Invoke a command, and tell the user if it fails.
@@ -243,6 +248,8 @@ pub struct Services {
     pub emoji: Emoji,
     /// Extensions.
     pub extensions: Extensions,
+    /// Reading text and codes in pictures.
+    pub scan: Scan,
     /// The search engine of the palette.
     pub finder: Finder,
     /// The keys that the deck itself presses. Whoever presses keys goes through it, and whoever
@@ -351,6 +358,7 @@ impl Services {
             macros: Macros::new(&diagnostics, &states),
             radial: Radial::new(&settings, &diagnostics, requests.clone(), &states),
             emoji: Emoji::new(&settings, &diagnostics, &states),
+            scan: Scan::new(&settings, &states),
             ai: Ai::new(&paths, &settings, &diagnostics, requests.clone(), &states),
             shortcuts,
             routing,
@@ -456,6 +464,7 @@ impl Services {
             typing,
             macros,
             radial,
+            text_reader,
             ai,
             extensions,
             shortcuts,
@@ -596,6 +605,11 @@ impl Services {
                 );
             });
         }
+        if let Some(open) = text_reader {
+            self.step(ServiceId::Scan, move |all| {
+                (all.scan).start(&open, &all.diagnostics, &all.lifecycle);
+            });
+        }
         if let Some(system) = radial {
             self.step(ServiceId::Radial, move |all| {
                 (all.radial).start(
@@ -734,6 +748,7 @@ fn register_sections(settings: &SettingsStore, defaults: &SettingsStore) {
         store.register::<deck_radial::RadialSettings>();
         store.register::<deck_ai::AiSettings>();
         store.register::<EmojiSettings>();
+        store.register::<ScanSettings>();
     }
     // The palette adds its own to the real store, with the choices of this system.
     deck_palette::settings::register(defaults, &deck_palette::engines::builtin(), &[]);

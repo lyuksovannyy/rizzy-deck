@@ -1,11 +1,14 @@
 //! How every service is doing, the ones that work included: for the Diagnostics page, and for the
 //! welcome.
 
+use super::scan::names_of;
 use super::state::{ServiceError, ServiceId};
-use super::{Services, Severity, sentence};
+use super::{MediaError, Services, Severity, sentence};
 use deck_ai::Readiness;
 use deck_radial::RadialSettings;
 use deck_sunbird::Status;
+use deck_vision::language::Tag;
+use deck_vision::ocr::{EngineStatus, LanguageState, OcrError};
 
 /// How a service is doing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -55,6 +58,36 @@ fn working(detail: impl Into<String>) -> State {
 
 fn needs(detail: &str) -> State {
     Ok((Condition::NeedsSetup, sentence(detail)))
+}
+
+/// What can be read of the languages that the user has chosen.
+fn scan_state(engine: Result<EngineStatus, OcrError>, languages: &[Tag]) -> State {
+    let engine = match engine {
+        Ok(engine) => engine,
+        Err(error) => return needs(&error.to_string()),
+    };
+    if languages.is_empty() {
+        return needs("codes can be read. For text, choose the languages to read on the page Scan");
+    }
+    let (ready, missing): (Vec<_>, Vec<_>) = (languages.iter().cloned())
+        .partition(|language| engine.state(language) == LanguageState::Ready);
+    if ready.is_empty() {
+        let missing = names_of(&missing);
+        return needs(&format!("the data to read {missing} is not installed"));
+    }
+    let name = engine.engine.name();
+    let read = format!(
+        "Codes, and text in {}, are read. Text through {name}.",
+        names_of(&ready)
+    );
+    Ok(match missing.is_empty() {
+        true => (Condition::Working, read),
+        false => {
+            let missing = names_of(&missing);
+            let detail = format!("{read} The data to read {missing} is not installed.");
+            (Condition::Limited, detail)
+        }
+    })
 }
 
 impl Services {
@@ -236,6 +269,11 @@ impl Services {
                 self.emoji.status()?;
                 working("Emojis and symbols can be picked.")
             }
+            ServiceId::Scan => match self.media.can_take_still() {
+                Err(MediaError::Capture(error)) => needs(&error.to_string()),
+                // The rest is on the line of the screens.
+                _ => scan_state(self.scan.status()?, &self.scan.languages()),
+            },
             ServiceId::Extensions => {
                 self.extensions.host()?;
                 working("Extensions can be installed and run.")

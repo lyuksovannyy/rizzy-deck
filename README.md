@@ -1,7 +1,7 @@
 # Rizzy Deck
 
 A desktop deck for Linux, Windows and macOS. One program with a command palette, global shortcuts, macros,
-radial menus, a clipboard history, an emoji picker, a soundboard, an audio mixer with effects and routes, and a
+radial menus, a clipboard history, an emoji picker, reading text and QR codes on the screen, a soundboard, an audio mixer with effects and routes, and a
 scene recorder with a virtual camera.
 
 It is developed and run on Linux. **For Windows and macOS, GitHub's machines build the program and start
@@ -40,8 +40,8 @@ It prints a plan, shows every command before it runs, and asks before it uses ro
 2. **Build**: several minutes and several GB of disk.
 3. **Install**: for your user, with an entry in the application menu. On macOS into Applications, or into the
    Applications folder of your home if you are not an administrator.
-4. **Optional steps**, one question each: ffmpeg, PipeWire and the portal, tesseract for a coming feature,
-   access to `/dev/uinput`, the group `input`, the virtual camera, a virtual audio device, and the permissions of
+4. **Optional steps**, one question each: ffmpeg, PipeWire and the portal, tesseract for reading text on the
+   screen, access to `/dev/uinput`, the group `input`, the virtual camera, a virtual audio device, and the permissions of
    macOS. Just Enter means no for everything that touches groups, device rules, kernel modules or drivers. The
    end tells how to undo each.
 
@@ -94,6 +94,14 @@ Arch does not start on Debian 13 or Ubuntu 24.04. The script says so, and instal
   type or paste there. It knows English, Dutch, German, Russian and Ukrainian. If you switch on "Fix what I just
   typed", the last words need not be selected. For that the program reads your keyboard, so it is off until you
   want it; see [Fixing what you just typed](#fixing-what-you-just-typed).
+- **Scan text and codes**: select a part of the screen and copy the text in it, or open what a QR code or barcode
+  says. You see the text before it is copied, with a line under the words that may be wrong. There you can correct
+  it, join its lines, save it, or read the picture again in other languages. A setting copies or pastes it at once
+  instead. The address of a link is shown before you open it, with a warning if it is misleading. The password of a
+  Wi-Fi network and the key of a one-time password stay hidden until you ask. Copying one marks it as a password,
+  and it is not in the clipboard history. Everything is read on your computer, and Rizzy Deck keeps no picture
+  [11]. "Copy Text from the Screen" and "Scan a QR Code on the Screen" are commands: use them from the
+  palette, or give them a shortcut on the page Scan. Codes need nothing else; text needs [Tesseract](#text-on-the-screen).
 - **Soundboard**: boards of sounds, played to your headphones, your microphone or both. Reads MP3, WAV, AIFF,
   FLAC, Ogg Vorbis, Opus, ALAC and AAC-LC. The page says who hears sounds, and repairs what keeps somebody
   from hearing them. Its volumes for you and for others come before its channel in the Mixer, where the
@@ -145,6 +153,8 @@ Arch does not start on Debian 13 or Ubuntu 24.04. The script says so, and instal
 
 ![The effects on one of three videos, another of which is left out](docs/screenshots/player-effects-large.png)
 
+![A text that was read on the screen, with a word that may be wrong](docs/screenshots/scan-text.png)
+
 [docs/ROADMAP.md](docs/ROADMAP.md) lists what is planned, Discord sources among it.
 
 ## Status
@@ -174,6 +184,7 @@ Arch does not start on Debian 13 or Ubuntu 24.04. The script says so, and instal
 | Clipboard history: pasting into the app in front | Works on KDE (Wayland), run once into Kate through the command, with Copy, Paste and Copy and paste; needs access to `/dev/uinput` | Not run | Not run, needs Accessibility |
 | Fix Keyboard Layout: the selected text, and a text in the palette [9] | Partly: works on KDE (Wayland) in a nested session, with Kate, Firefox and GTK windows (Wayland and Xwayland), where the command was started from code and not with a shortcut; needs access to `/dev/uinput`, without which the palette copies the text. Not run on GNOME, Sway, Hyprland and X.Org | Not run | Not run, needs Accessibility |
 | Fix Keyboard Layout: what you just typed, off by default [10] | Partly: deleting and typing again works on KDE (Wayland) in a nested session, with Kate, Firefox and GTK windows (Wayland and Xwayland), where a pretended keyboard stood in for the real one. Reading a real keyboard, and stopping before the unlock password, were never run. KDE only; needs the group `input` and access to `/dev/uinput` | Not run | Not run, needs Accessibility, maybe Input Monitoring |
+| Copying text from the screen, and scanning QR codes and barcodes [11] | Partly: run once from the command to the result in a headless KDE session (Wayland), with Tesseract, on a made-up screen. Everything else is tested without a display. **Nobody has seen it in a real window yet**, and on other desktops nothing of it was run | No: it cannot take the picture of the screen yet, and says so | No: it cannot take the picture of the screen yet, and says so |
 | Mixer and soundboard | Works on PipeWire | Not run | Not run |
 | Being the system microphone: calls hear effects and sounds with nothing to choose [5] | Works on PipeWire, tested in a session of its own | Not run, needs a driver such as VB-CABLE | Not run, needs a driver such as BlackHole |
 | Muting the microphone mutes the voice, and calls still hear sounds [8] | Works on PipeWire, tested in a session of its own; not yet tried with the microphone key of a desktop or in a call | Not run; only with the mute of Rizzy Deck | Not run; only with the mute of Rizzy Deck |
@@ -244,6 +255,12 @@ Arch does not start on Debian 13 or Ubuntu 24.04. The script says so, and instal
     On Sway, i3, Hyprland and others the shortcut fixes selected text there. On GNOME with Wayland use the palette
     [9]. The limits are in
     [Fixing what you just typed](#fixing-what-you-just-typed).
+
+11. KDE gives the picture without a question from Plasma 6.8 on. On X11 it is of the screen that the pointer is
+    on. An older KDE and other desktops may ask, and hand the picture over as a file, which Rizzy Deck deletes as
+    soon as it has read it. On GNOME its own screenshot tool opens, which also puts the picture on the clipboard and shows a
+    notification; Rizzy Deck cannot prevent that. Pasting at once works only if the window that you started from
+    still has the keyboard when the text is read; otherwise it is copied, and a notice says so.
 
 The Windows code is written for Windows 10 2004 or later, the macOS code for macOS 14.2 or later.
 [docs/windows.md](docs/windows.md) and [docs/macos.md](docs/macos.md) say what each feature needs there and what
@@ -396,6 +413,8 @@ rest keeps working.
 | Global shortcuts on Wayland | an XDG desktop portal with global shortcuts, such as that of KDE Plasma |
 | Keeping the mouse from games in radial menus | the group `input` |
 | Fixing what you just typed | KDE Plasma, the group `input`, and write access to `/dev/uinput` |
+| Copying text from the screen | `tesseract`, with the data of every language to read; see [below](#text-on-the-screen). QR codes and barcodes need nothing |
+| Selecting a part of the screen on Wayland, except on KDE Plasma 6.8 or later | an XDG desktop portal with screenshots |
 
 Access to `/dev/uinput` for whoever sits at the computer:
 
@@ -418,6 +437,21 @@ To leave it again, which also needs you to log out and in:
 ```sh
 sudo gpasswd -d $USER input
 ```
+
+#### Text on the screen
+
+Text is read by [Tesseract](https://github.com/tesseract-ocr/tesseract), a free program that runs on your computer.
+Each language needs its data. For English and Ukrainian:
+
+| | |
+|---|---|
+| Arch | `sudo pacman -S --needed tesseract tesseract-data-eng tesseract-data-ukr` |
+| Debian, Ubuntu | `sudo apt install tesseract-ocr tesseract-ocr-eng tesseract-ocr-ukr` |
+| Fedora | `sudo dnf install tesseract tesseract-langpack-eng tesseract-langpack-ukr` |
+| openSUSE | `sudo zypper install tesseract-ocr tesseract-ocr-traineddata-eng tesseract-ocr-traineddata-ukr` |
+
+The page Scan has the list of languages to read, says which are missing, and shows the command for your system. It
+never runs the command itself. `scripts/setup.sh --optional` offers to install Tesseract with your languages.
 
 ### Windows
 

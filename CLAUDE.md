@@ -46,9 +46,10 @@ GPUI. Every other crate is UI-free, so it builds and tests in seconds.
 | `deck-audio` | Devices, streams, resampling, the mixer graph (channels; monitor, stream and microphone mixes), meters |
 | `deck-routing` | Virtual audio devices, per-app stream routing, microphone rules per OS |
 | `deck-soundboard` | Sound library, decoding, playback voices |
-| `deck-capture` | Screen, window, camera and audio capture per OS |
+| `deck-capture` | Screen, window, camera and audio capture per OS, and single pictures of the screen |
 | `deck-recorder` | Scenes, compositor, encoders, per-source recording, instant replay, playing and editing recordings (`takes`) |
 | `deck-vcam` | Virtual camera output |
+| `deck-vision` | Reading pictures on this machine: QR codes and barcodes and what is in them, text through the Tesseract program, its languages and how to install them. What was read is never logged |
 | `deck-sunbird` | Protocol and receiver for Discord sources; the Sunbird plugin is in `sunbird-plugin/` |
 | `deck-sunbird-native` | The plugin's native library, loaded into Discord: taps the decoded media and serves `deck-sunbird`. It must never panic, block or write outside its own folders there; see its crate documentation. `deck-app` builds and includes it only with `RIZZY_DECK_BUNDLE_PLUGIN=1` (`crates/deck-app/build.rs`), and `sunbird-plugin/scripts/install.sh` builds and installs it alone |
 | `deck-ext` | Native Shell extension host |

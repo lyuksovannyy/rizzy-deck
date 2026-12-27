@@ -52,6 +52,7 @@ pub(crate) fn place(service: ServiceId) -> Option<Place> {
         ServiceId::Typing => Place::Settings(LayoutSettings::NAME),
         ServiceId::Ai => Place::Page("ai"),
         ServiceId::Emoji => Place::Page("emoji"),
+        ServiceId::Scan => Place::Page("scan"),
         ServiceId::Extensions => Place::Page("extensions"),
     })
 }

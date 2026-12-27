@@ -16,7 +16,7 @@ use crate::shell::page_width;
 use crate::theme::{self, ActiveTokens as _, radius, text, u};
 use crate::ui::{
     EmptyState, ICON_GAP, Keycaps, ListRow, Named as _, ROW_INSET, Removed, SEARCH_HEIGHT,
-    SectionHeader, Unavailable, edge_fades, icon,
+    SectionHeader, Unavailable, edge_fades, icon, key_button,
 };
 use crate::{bridge, keys};
 use deck_clipboard::{
@@ -1843,6 +1843,7 @@ impl HistoryView {
                         "Undo",
                         builtin_keys::UNDO_ENTRY.keys,
                         tokens.text,
+                        Where::Clipboard,
                         cx,
                     )
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.undo(cx))),
@@ -1935,6 +1936,7 @@ impl HistoryView {
                         "Save",
                         editor.subject.save_keys(),
                         tokens.text,
+                        Where::Clipboard,
                         cx,
                     )
                     .on_click(cx.listener(
@@ -1945,10 +1947,19 @@ impl HistoryView {
                 )
                 .child(line())
                 .child(
-                    key_button("cancel-edit", "Cancel", "Escape", tokens.text_secondary, cx)
-                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                    key_button(
+                        "cancel-edit",
+                        "Cancel",
+                        "Escape",
+                        tokens.text_secondary,
+                        Where::Clipboard,
+                        cx,
+                    )
+                    .on_click(cx.listener(
+                        |this, _: &ClickEvent, window, cx| {
                             this.close_editor(window, cx);
-                        })),
+                        },
+                    )),
                 );
         }
         footer
@@ -1969,6 +1980,7 @@ impl HistoryView {
                         &item.title,
                         builtin_keys::DELIVER_ENTRY.keys,
                         tokens.text,
+                        Where::Clipboard,
                         cx,
                     )
                     .on_click(cx.listener(
@@ -1985,6 +1997,7 @@ impl HistoryView {
                     "Actions",
                     self.mode.actions_keys(),
                     tokens.text_secondary,
+                    Where::Clipboard,
                     cx,
                 )
                 .on_prepaint({
@@ -2099,36 +2112,6 @@ impl HistoryView {
     }
 }
 
-/// A button of the footer: what it does, and the keys that do the same.
-fn key_button(
-    id: &'static str,
-    label: &str,
-    keycap: &str,
-    color: Hsla,
-    cx: &App,
-) -> impl StatefulInteractiveElement + ParentElement + IntoElement + use<> {
-    let tokens = cx.tokens();
-    let (hovered, pressed) = (tokens.hovered, tokens.pressed);
-    let label = SharedString::from(label.to_owned());
-    div()
-        .id(id)
-        .role(Role::Button)
-        .aria_label(label.clone())
-        .test_support()
-        .h(u(28.0))
-        .flex_none()
-        .flex()
-        .items_center()
-        .gap(u(8.0))
-        .px(u(8.0))
-        .rounded(px(radius::CONTROL))
-        .hover(move |style| style.bg(hovered))
-        .active(move |style| style.bg(pressed))
-        .text_color(color)
-        .child(label)
-        .child(Keycaps::parse(keycap).at(Where::Clipboard))
-}
-
 /// The number that picks a row together with Ctrl. It lights up while Ctrl is held.
 fn digit(row: usize, is_picking: bool, cx: &App) -> impl IntoElement + use<> {
     let tokens = cx.tokens();
@@ -2172,9 +2155,8 @@ pub(crate) fn resume_button(cx: &App) -> Button {
         })
 }
 
-/// An error as a sentence.
 /// Why a link was not opened, without the link: there may be a password or an address in it.
-fn unopened(error: OpenError) -> String {
+pub(crate) fn unopened(error: OpenError) -> String {
     let reason = match error {
         OpenError::Refused { reason, .. } => reason,
         OpenError::BadUrl(_) => "it is not a valid address".to_owned(),
@@ -2183,6 +2165,7 @@ fn unopened(error: OpenError) -> String {
     format!("The link could not be opened: {reason}")
 }
 
+/// An error as a sentence.
 fn words(error: &ClipboardError) -> SharedString {
     sentence(&error.to_string()).into()
 }
