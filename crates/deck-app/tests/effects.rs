@@ -9,7 +9,7 @@ mod support;
 use deck_core::serde_json;
 use deck_recorder::takes::{EDITS_FILE, Edit, EditsFile, TrackEdit};
 use gpui_kit::test::{TestEventExt as _, TestQueryExt as _, TestWindowExt as _};
-use gpui_kit::{ElementId, MouseButton, TestAppContext, point, px, size};
+use gpui_kit::{Bounds, ElementId, MouseButton, TestAppContext, point, px, size};
 use menu::Menus;
 use rizzy_deck::pages::recorder::player::effects::Target;
 use rizzy_deck::services::headless::settle;
@@ -52,19 +52,29 @@ impl Effects for Test {
 
     /// Holds a slider, moves it to these shares of its width, and lets it go.
     fn slide(&self, cx: &mut TestAppContext, label: &str, to: &[f32]) {
-        self.act(cx, |window, cx| {
+        let mut bounds = Bounds::default();
+        self.act(cx, |window, _| {
             let all = window.elements().into_iter();
             let found = all.rev().find(|element| element.label() == Some(label));
-            let bounds = found.unwrap_or_else(|| panic!("no {label}")).bounds();
-            let at = |share: f32| {
-                let x = bounds.left() + bounds.size.width * share;
-                point(x, bounds.center().y)
-            };
-            window.pointer_move(at(to[0]), None, cx);
+            bounds = found.unwrap_or_else(|| panic!("no {label}")).bounds();
+        });
+        let at = |share: f32| {
+            let x = bounds.left() + bounds.size.width * share;
+            point(x, bounds.center().y)
+        };
+        // One after the other: what a slider says is heard when the event is over.
+        let left = Some(MouseButton::Left);
+        self.act(cx, |window, cx| window.pointer_move(at(to[0]), None, cx));
+        self.act(cx, |window, cx| {
             window.pointer_down(at(to[0]), MouseButton::Left, cx);
-            for share in to {
-                window.pointer_move(at(*share), Some(MouseButton::Left), cx);
+        });
+        for share in to {
+            // The first move of a drag only begins it.
+            for _ in 0..2 {
+                self.act(cx, |window, cx| window.pointer_move(at(*share), left, cx));
             }
+        }
+        self.act(cx, |window, cx| {
             window.pointer_up(at(to[to.len() - 1]), MouseButton::Left, cx);
         });
     }
@@ -143,7 +153,8 @@ fn a_look_is_set_with_sliders_and_each_drag_is_one_step(cx: &mut TestAppContext)
 #[gpui_kit::test]
 fn a_slider_with_the_keyboard_goes_by_steps(cx: &mut TestAppContext) {
     let test = open(cx);
-    test.slide(cx, "Contrast", &[0.5]);
+    // Not on the knob, which does not take the keyboard.
+    test.slide(cx, "Contrast", &[0.7]);
     let before = test.track(cx, "Wide").look.contrast;
     test.press(cx, &["right", "right"]);
     let after = test.track(cx, "Wide").look.contrast;
@@ -209,7 +220,9 @@ fn sounds_have_their_own(cx: &mut TestAppContext) {
     test.wait(cx);
     test.slide(cx, "Volume of Microphone", &[0.5, 0.2]);
     assert!(test.edit_of(cx).is_empty());
-    assert!(test.ask(cx, |player| player.view().track("Microphone").volume_db) < -36.0);
+    assert!(!test.ask(cx, |player| player.is_editing()));
+    let volume = test.ask(cx, |player| player.view().track("Microphone").volume_db);
+    assert!(volume < -36.0, "{volume}");
 }
 
 #[gpui_kit::test]
@@ -357,6 +370,7 @@ fn a_recording_of_sounds_has_them_too(cx: &mut TestAppContext) {
         ..Made::default()
     };
     let test = Test::open(cx, &[("one", sounds)]);
+    cx.simulate_window_resize(test.window, size(px(1720.0), px(1200.0)));
     settle(cx, "the player", |cx| {
         test.act(cx, |_, _| {});
         test.has(cx, "transport") && test.ask(cx, |player| player.why_not_edit().is_none())

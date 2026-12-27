@@ -425,7 +425,6 @@ fn editor(shots: &mut Shots<'_>, own: &Path) -> Result<()> {
     }
 
     effects(shots, &edit)?;
-    std::process::exit(0);
     texts(shots, &edit)?;
 
     // Something that is written takes a while.
