@@ -10,7 +10,7 @@ use super::widgets::{ask_name, report};
 use crate::bridge;
 use crate::pages::recorder::heard_twice;
 use crate::services::{ChainTarget, Request, Services};
-use crate::theme::{ActiveTokens as _, design_height, text, u};
+use crate::theme::{ActiveTokens as _, text, to_px, u};
 use crate::ui::{EmptyState, Weight, icon, page_action};
 use deck_audio::{
     ChannelConfig, ChannelId, DeviceSelection, Endpoint, Meter, Meters, MixId, MixerConfig,
@@ -27,9 +27,9 @@ use gpui_kit::*;
 use std::sync::Arc;
 use std::time::Instant;
 
-/// The height of the window, in design pixels, below which the mixes scroll with the channels where they
-/// lie above them. In a higher one a whole channel fits below the mixes.
-const LOW_BELOW: f32 = 560.0;
+/// The height that the mixes and the channels have together, in design pixels, below which the mixes
+/// scroll with the channels where they lie above them. In a higher one a whole channel fits below them.
+const LOW_BELOW: f32 = 360.0;
 /// The space between the mixes and the channels, in design pixels, with a line on either side of it. Both
 /// may have a "Microphone", and these are next to each other.
 const GAP: f32 = 4.0;
@@ -50,6 +50,9 @@ pub struct Channels {
     narrow: bool,
     /// The width of the page, in design pixels.
     width: f32,
+    /// Whether there was too little height for the mixes to stand still when this was drawn last. What the
+    /// page opens above them counts, so only the layout knows it.
+    is_low: bool,
     scroll: ScrollHandle,
     /// Reads the levels while somebody looks.
     levels: Option<Task<()>>,
@@ -85,6 +88,7 @@ impl Channels {
             focused: None,
             narrow: false,
             width: 0.0,
+            is_low: false,
             scroll: ScrollHandle::new(),
             levels: None,
             renders: 0,
@@ -113,7 +117,7 @@ impl Channels {
         match target {
             ChainTarget::Channel(id) => self.wanted_focus = Some(id),
             ChainTarget::Mix(mix) => {
-                if self.masters_scroll(window) {
+                if self.masters_scroll() {
                     self.scroll.scroll_to_item(mix as usize);
                 }
                 let focus = self.masters[mix as usize].read(cx).effects_focus().clone();
@@ -299,8 +303,35 @@ impl Channels {
     }
 
     /// Whether the mixes are a part of the list instead of standing still.
-    fn masters_scroll(&self, window: &Window) -> bool {
-        self.narrow && design_height(window) < LOW_BELOW
+    fn masters_scroll(&self) -> bool {
+        self.narrow && self.is_low
+    }
+
+    /// Sees how much height there is, and draws again when that changes where the mixes are.
+    fn measure(cx: &Context<Self>) -> impl IntoElement + use<> {
+        let this = cx.weak_entity();
+        canvas(
+            move |bounds, window, cx| {
+                let is_low = bounds.size.height < to_px(u(LOW_BELOW), window);
+                if this
+                    .upgrade()
+                    .is_none_or(|this| this.read(cx).is_low == is_low)
+                {
+                    return;
+                }
+                // A view cannot ask to be drawn again while it is drawn.
+                window.defer(cx, move |_, cx| {
+                    // Fails when the page is gone.
+                    let _ = this.update(cx, |this, cx| {
+                        this.is_low = is_low;
+                        cx.notify();
+                    });
+                });
+            },
+            |_, (), _, _| {},
+        )
+        .absolute()
+        .inset_0()
     }
 
     /// Lays the strips out for the width of the page, in design pixels.
@@ -742,7 +773,7 @@ fn cut_width(count: usize, room: f32) -> Option<f32> {
 impl Render for Channels {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.renders += 1;
-        let masters_scroll = self.masters_scroll(window);
+        let masters_scroll = self.masters_scroll();
         let masters = match masters_scroll {
             true => &self.masters[..],
             false => &[],
@@ -775,6 +806,7 @@ impl Render for Channels {
             }
         }
         div()
+            .relative()
             .size_full()
             .tab_group()
             .text_size(u(text::BODY))
@@ -782,6 +814,7 @@ impl Render for Channels {
                 true => self.render_flat(masters_scroll, cx),
                 false => self.render_tall(cx),
             })
+            .child(Self::measure(cx))
     }
 }
 

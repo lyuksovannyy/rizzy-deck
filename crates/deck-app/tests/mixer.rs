@@ -1252,8 +1252,36 @@ fn in_a_narrow_window_the_mixes_stand_above_the_channels(cx: &mut TestAppContext
     assert!(places.masters[2].bottom() <= places.list.top() + ABOUT);
     assert!(places.strips[0].bottom() < places.list.bottom());
 
-    // In a lower one they scroll with the channels.
+    // Not once the options above them take that room.
+    let options = |cx: &mut TestAppContext| {
+        act(cx, mixer.window, |window, cx| {
+            window.click("system-microphone-options", cx);
+        });
+        for _ in 0..2 {
+            act(cx, mixer.window, |_, _| {});
+        }
+    };
+    for height in [600.0, 660.0] {
+        mixer.resize(cx, 600.0, height);
+        let places = mixer.places(cx);
+        assert!(places.masters[2].bottom() <= places.list.top() + ABOUT);
+        options(cx);
+        mixer.scroll(cx, point(px(0.0), px(9000.0)));
+        let places = mixer.places(cx);
+        assert_eq!(places.masters[0].top(), places.list.top());
+        let hidden = places.strips[0].bottom() - places.list.bottom();
+        mixer.scroll(cx, point(px(0.0), -hidden.max(px(0.0))));
+        let places = mixer.places(cx);
+        assert!(places.strips[0].top() >= places.list.top(), "{height}");
+        assert!(places.strips[0].bottom() <= places.list.bottom() + ABOUT);
+        options(cx);
+        let places = mixer.places(cx);
+        assert!(places.masters[2].bottom() <= places.list.top() + ABOUT);
+    }
+
+    // In a lower window they scroll with the channels.
     mixer.resize(cx, 600.0, 400.0);
+    mixer.scroll(cx, point(px(0.0), px(9000.0)));
     let before = mixer.places(cx);
     assert_eq!(before.masters[0].top(), before.list.top());
     mixer.scroll(cx, point(px(0.0), px(-150.0)));
