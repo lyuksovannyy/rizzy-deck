@@ -111,7 +111,8 @@ pub use error::{MathError, MathErrorKind, Span};
 pub use format::NumberFormat;
 pub use functions::AngleMode;
 pub use money::{
-    Conversion, Converted, MoneyInput, complete_currency, convert_all, money_text, rate_text,
+    Conversion, Converted, MoneyInput, amount_text, complete_currency, convert_all, money_text,
+    rate_text,
 };
 pub use number::Number;
 pub use session::Session;

@@ -42,10 +42,15 @@ const OTHER_WORDS: &[&str] = &[
 pub struct MoneyInput {
     /// How much; never negative.
     pub amount: f64,
+    /// The amount as it was typed, such as "10,3".
+    pub number: String,
     /// The currencies that the text can mean, best first, see [`complete_currency`]. Never empty.
     pub currencies: Vec<&'static Currency>,
     /// Whether the first one was typed in full, by its code, sign or name. Otherwise it completes the text.
     pub is_exact: bool,
+    /// Whether that was its code or sign, so that nothing else can be meant. A name such as "dollar" is also a
+    /// part of others.
+    pub is_code: bool,
 }
 
 impl MoneyInput {
@@ -70,11 +75,13 @@ impl MoneyInput {
         if !means_money(typed) {
             return None;
         }
-        let (currencies, is_exact) = complete(typed, preferred);
-        (!currencies.is_empty()).then_some(Self {
+        let (currencies, is_exact, is_code) = complete(typed, preferred);
+        (!currencies.is_empty()).then(|| Self {
             amount,
+            number: input[..len].trim_end().to_owned(),
             currencies,
             is_exact,
+            is_code,
         })
     }
 
@@ -95,9 +102,17 @@ impl MoneyInput {
         let currency = Currency::all().iter().find(|c| is_sign(c) || is_code(c))?;
         Some(Self {
             amount,
+            number: number.to_owned(),
             currencies: vec![currency],
             is_exact: true,
+            is_code: true,
         })
+    }
+
+    /// The same amount of another currency, as it can be typed: "10,3 CAD".
+    #[must_use]
+    pub fn typed_in(&self, currency: &Currency) -> String {
+        format!("{} {}", self.number, currency.code())
     }
 
     /// The currency that is meant, as far as anybody can tell.
@@ -150,8 +165,8 @@ fn is_traded(currency: &Currency) -> bool {
     TRADED.contains(&currency.code())
 }
 
-/// [`complete_currency`], and whether the first one is there in full.
-fn complete(typed: &str, preferred: &[&'static Currency]) -> (Vec<&'static Currency>, bool) {
+/// [`complete_currency`], whether the first one is there in full, and whether by its code or sign.
+fn complete(typed: &str, preferred: &[&'static Currency]) -> (Vec<&'static Currency>, bool, bool) {
     let lower = typed.to_lowercase();
     let words: Vec<&str> = lower.split_whitespace().collect();
     let text = words.join(" ");
@@ -171,14 +186,14 @@ fn complete(typed: &str, preferred: &[&'static Currency]) -> (Vec<&'static Curre
         })
         .collect();
     found.sort_unstable_by_key(|(key, _)| *key);
-    let is_exact = found
-        .first()
-        .is_some_and(|((likeness, ..), _)| *likeness < 2);
+    let best = found.first().map(|((likeness, ..), _)| *likeness);
+    let is_exact = best.is_some_and(|likeness| likeness < 2);
     // Short forms are complete as they are, but `us` and `tr` are also on the way to something longer.
     let is_exact = is_exact && !matches!(text.as_str(), "us" | "tr");
     (
         found.into_iter().map(|(_, currency)| currency).collect(),
         is_exact,
+        best == Some(0),
     )
 }
 
@@ -279,6 +294,12 @@ pub fn convert_all(
         .collect()
 }
 
+/// An amount without its code, such as "1,234.50", as [`money_text`] writes it.
+#[must_use]
+pub fn amount_text(amount: f64, currency: &Currency, format: NumberFormat) -> String {
+    format::money(amount, currency, format)
+}
+
 /// An amount with its code, such as "1,234.50 USD" or "0.00020032 BTC", rounded to the digits of the currency.
 /// Smaller amounts keep three digits that count. For the clipboard use [`NumberFormat::PLAIN`].
 #[must_use]
@@ -370,6 +391,23 @@ mod tests {
             ("10 TOP", 10.0, "TOP", true),
         ] {
             assert_eq!(read(input), Some((amount, code, is_exact)), "{input}");
+        }
+    }
+
+    #[test]
+    fn another_currency_takes_the_place_of_the_typed_one() {
+        let cad = Currency::find("CAD").unwrap();
+        for (input, is_code, expected) in [
+            ("10,3 dol", false, "10,3 CAD"),
+            ("10dollar", false, "10 CAD"),
+            ("1 000 usd", true, "1 000 CAD"),
+            ("$ .5", true, ".5 CAD"),
+        ] {
+            let input = MoneyInput::parse(input, &[]).unwrap();
+            assert_eq!(input.is_code, is_code);
+            assert_eq!(input.typed_in(cad), expected);
+            let again = MoneyInput::parse(expected, &[]).unwrap();
+            assert_eq!((again.amount, again.currency()), (input.amount, cad));
         }
     }
 
