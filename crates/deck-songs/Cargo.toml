@@ -1,0 +1,17 @@
+[package]
+name = "deck-songs"
+description = "Song recognition: songs, music providers and the history of recognized songs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+deck-core = { path = "../deck-core" }
+log = "0.4"
+percent-encoding = "2.3"
+serde = { version = "1.0", features = ["derive"] }
+thiserror = "2.0"
+uuid = { version = "1", features = ["serde", "v4"] }
+
+[dev-dependencies]
+tempfile = "3.27"
