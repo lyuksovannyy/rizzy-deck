@@ -35,9 +35,12 @@
 //! Cuts were measured on Linux with x264, NVENC and VAAPI. The same code is not run on Windows and macOS yet.
 
 use self::feed::Feed;
-use super::decode::{Input, Running, StopSwitch, TOLERANCE, input, on_time, seconds, seek_args};
+use super::decode::{
+    Input, Running, SoundFormat, StopSwitch, TOLERANCE, WARM_UP, input, on_time, seconds, seek_args,
+};
 use super::edit::{Edit, EditedVideo};
 use super::media::{Halt, Media, PictureInfo, Probe};
+use super::sound::SOUND_RATE;
 use crate::encoder::{
     AudioCodec, AudioFileFormat, BitDepth, Encoder, EncoderCatalog, EncoderPreference, Quality,
     SampleRate, VideoCodec,
@@ -58,8 +61,6 @@ use std::time::{Duration, Instant};
 
 mod feed;
 
-/// Decoders of compressed sound need some of it before the first sample is right.
-const WARM_UP: Duration = Duration::from_secs(1);
 /// How far from its length a file may end: the formats of sound fill up their last block.
 const SLACK: Duration = Duration::from_millis(150);
 /// How long ffmpeg may work without getting any further. Its encoder for AAC was seen in an endless loop, with a
@@ -610,8 +611,8 @@ impl FfmpegWriter {
         })
     }
 
-    /// The codec of an uncompressed sound, such as `pcm_s24le`.
-    fn pcm(&self, file: &Path) -> Option<String> {
+    /// What ffmpeg says about a file.
+    fn describe(&self, file: &Path) -> Option<String> {
         let args = ["-loglevel", "info", "-i"].map(OsString::from);
         let args = args.into_iter().chain([input(file)]);
         let limit = Duration::from_secs(20);
@@ -620,7 +621,12 @@ impl FfmpegWriter {
             .encoders
             .ffmpeg()
             .ask("reading a sound", args, limit, |_| {});
-        let said = said.ok()?.stderr;
+        Some(said.ok()?.stderr)
+    }
+
+    /// The codec of an uncompressed sound, such as `pcm_s24le`.
+    fn pcm(&self, file: &Path) -> Option<String> {
+        let said = self.describe(file)?;
         let codec = said.split_once("Audio: pcm_")?.1;
         let codec = codec.split(|c: char| !c.is_ascii_alphanumeric()).next()?;
         Some(format!("pcm_{codec}"))
@@ -670,7 +676,11 @@ impl FileWriter for FfmpegWriter {
         let mut ask = ask.clone();
         self.adapt_sound(&mut ask, to)?;
         let ask = &ask;
-        let feed = Feed::new(ask, ask.new_size().filter(|_| way == Way::Encode), to)?;
+        let has_new_sound = ask.sounds.iter().any(|sound| ask.is_changed(sound));
+        let said = has_new_sound.then(|| self.describe(&ask.file)).flatten();
+        let formats = said.map_or_else(Vec::new, |said| SoundFormat::all(&said));
+        let size = ask.new_size().filter(|_| way == Way::Encode);
+        let feed = Feed::new(ask, size, &formats, to)?;
         let feed = feed.as_ref();
         if way == Way::EncodeSounds {
             return self.run(ask, move_args(ask, feed, to), feed, halt, progress);
@@ -758,10 +768,12 @@ fn move_args(ask: &WriteAsk, feed: Option<&Feed<'_>>, to: &Path) -> Vec<OsString
     let inputs = |sound: &KeptSound| feed.and_then(|feed| feed.sound_input(sound.stream));
     let inputs: Vec<_> = ask.sounds.iter().map(inputs).collect();
     let made = inputs.iter().enumerate();
+    let codec = ask.settings.sound.codec;
     let chains = made.filter_map(|(n, input)| {
-        let rate = ask.settings.sound.rate;
-        let rate = rate.map(|rate| ask.settings.sound.codec.rate(rate));
-        let chain = sound_chain(ask, rate, 1024, true);
+        let rate = ask.settings.sound.rate.map(|rate| codec.rate(rate));
+        let format = feed.and_then(|feed| feed.sound_format(ask.sounds[n].stream));
+        let made = made_format(format, codec == AudioCodec::Opus);
+        let chain = sound_chain(ask, rate, 1024, Some(made));
         Some(format!("[{}]{chain}[a{n}]", input.as_ref()?))
     });
     let chains: Vec<_> = chains.collect();
@@ -862,11 +874,17 @@ fn encode_args(
             .map(|rate| settings.sound.codec.rate(rate)),
         None => settings.sound.rate.map(|rate| format.rate(rate)),
     };
+    let is_opus = match encoder {
+        Some(_) => settings.sound.codec == AudioCodec::Opus,
+        None => matches!(format, AudioFileFormat::Ogg | AudioFileFormat::Opus),
+    };
     for (n, KeptSound { stream, .. }) in ask.sounds.iter().enumerate() {
-        let made = feed.and_then(|feed| feed.sound_input(*stream));
+        let input = feed.and_then(|feed| feed.sound_input(*stream));
+        let own = feed.and_then(|feed| feed.sound_format(*stream));
+        let made = input.is_some().then(|| made_format(own, is_opus));
         let block = if encoder.is_some() { 1024 } else { 4096 };
-        let chain = sound_chain(ask, rate, block, made.is_some());
-        let from = made.unwrap_or_else(|| format!("0:a:{stream}"));
+        let chain = sound_chain(ask, rate, block, made);
+        let from = input.unwrap_or_else(|| format!("0:a:{stream}"));
         chains.push(format!("[{from}]{chain}[a{n}]"));
         add(&mut output, &format!("-map [a{n}]"));
     }
@@ -957,15 +975,39 @@ fn picture_chain(ask: &WriteAsk, size: CanvasSize) -> String {
     format!("{kept},{times},{}", picture_format(size))
 }
 
-/// A sound of the range, with what is missing in it silent. One that `is_made` here has the times of the new file, and
+/// What a sound that is made here is brought back to: what it is in the file.
+fn made_format(own: Option<SoundFormat>, is_opus: bool) -> SoundFormat {
+    let own = own.unwrap_or(SoundFormat {
+        rate: SOUND_RATE,
+        channels: 2,
+    });
+    SoundFormat {
+        // Opus does not know most others, and it would be converted twice.
+        rate: if is_opus { SOUND_RATE } else { own.rate },
+        ..own
+    }
+}
+
+/// A sound of the range, with what is missing in it silent. One that is `made` here has the times of the new file, and
 /// only what is kept.
-fn sound_chain(ask: &WriteAsk, rate: Option<SampleRate>, block: u32, is_made: bool) -> String {
+fn sound_chain(
+    ask: &WriteAsk,
+    rate: Option<SampleRate>,
+    block: u32,
+    made: Option<SoundFormat>,
+) -> String {
     let Range { start, end } = ask.range();
     let origin = ask.sound_origin();
-    let rate = rate.map(|rate| format!(",aresample={}", rate.hertz()));
+    let own = made.map(|made| made.rate).filter(|own| *own != SOUND_RATE);
+    let rate = rate.map(SampleRate::hertz).or(own);
+    let rate = rate.map(|rate| format!(",aresample={rate}"));
+    let single = match made {
+        Some(SoundFormat { channels: 1, .. }) => ",pan=mono|c0=c0",
+        _ => "",
+    };
     let is_late = !(origin - start).is_zero();
     let late = seconds(origin - start);
-    let cut = match is_made {
+    let cut = match made.is_some() {
         true if is_late => format!("asetpts=PTS-{late}/TB,"),
         true => String::new(),
         false => format!(
@@ -980,7 +1022,7 @@ fn sound_chain(ask: &WriteAsk, rate: Option<SampleRate>, block: u32, is_made: bo
         false => String::new(),
     };
     format!(
-        "{cut}aresample=async=1:min_hard_comp=0.01:first_pts=0{},{}{back}",
+        "{cut}aresample=async=1:min_hard_comp=0.01:first_pts=0{}{single},{}{back}",
         rate.unwrap_or_default(),
         even_blocks(block),
     )

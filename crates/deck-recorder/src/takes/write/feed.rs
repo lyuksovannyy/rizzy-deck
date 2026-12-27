@@ -5,17 +5,22 @@
 //! in [`encode_args`](super::encode_args). What is changed comes as one Matroska stream through its standard input, as
 //! it does while recording, with the times of the new file.
 //!
+//! Everything here is in stereo at 48 kHz. Whoever encodes brings a sound back to the rate that it had in the file, and
+//! to one channel if it had no more ([`SoundFormat`]). One with more than two becomes stereo, as it is heard.
+//!
 //! Reading, drawing, the effects on the sounds and writing have a thread each. The queues between them are short, as
 //! pictures are large.
 
-use super::super::decode::{FfmpegSounds, Frames, Running, input, seek_args, sound_args};
+use super::super::decode::{
+    FfmpegSounds, Frames, Running, SoundFormat, WARM_UP, input, seek_args, sound_args,
+};
 use super::super::draw::{DrawAsk, VideoDrawer};
 use super::super::edit::{EditedVideo, SoundEdit};
 use super::super::media::{Halt, SoundAsk, SoundInput, Stopper};
 use super::super::sound::{
-    CHAIN_BLOCK, SOUND_RATE, SoundChain, fade_sound, frame_at, run_in_from, time_of,
+    CHAIN_BLOCK, Limiter, SOUND_RATE, SoundChain, fade_sound, frame_at, run_in_from, time_of,
 };
-use super::{Kept, WARM_UP, WriteAsk, add, damage, picture_format, reserve};
+use super::{Kept, WriteAsk, add, damage, picture_format, reserve};
 use crate::error::RecorderError;
 use crate::ffmpeg::Ffmpeg;
 use crate::mkv::{RawVideo, feed_block, feed_header};
@@ -61,6 +66,21 @@ struct ChangedSound {
     /// Its place among the audio streams of the file.
     stream: usize,
     edit: SoundEdit,
+    /// What it is in the file, if known.
+    format: Option<SoundFormat>,
+}
+
+/// A [`ChangedSound`] while it is made.
+struct Making {
+    chain: SoundChain,
+    /// The first frame that the chain hears.
+    start: u64,
+    /// The one after the last that is in the file, once it is known.
+    end: Option<u64>,
+    /// For one with a single channel, which is quieter in stereo: what keeps it from getting too loud.
+    single: Option<Limiter>,
+    /// What came out of it and was not sent.
+    made: Vec<f32>,
 }
 
 /// A small file that is there as long as this.
@@ -77,24 +97,21 @@ impl Drop for TextFile {
 /// What decodes the file for a [`Feed`].
 pub(super) struct Sources {
     pictures: Option<Running>,
-    sounds: Option<FfmpegSounds>,
+    /// Each has as many of the [`Feed::sounds`] as [`Feed::together`] says.
+    sounds: Vec<FfmpegSounds>,
 }
 
 impl Sources {
     /// Lets this end them.
     pub fn watched_by(&self, halt: &Halt) {
-        for stopper in self.stoppers() {
-            halt.watch(stopper);
-        }
+        let all = self.stoppers();
+        halt.watch(Stopper::new(move || all.iter().for_each(Stopper::stop)));
     }
 
     pub fn stoppers(&self) -> Vec<Stopper> {
-        let trees = [
-            self.pictures.as_ref().map(|running| running.tree.clone()),
-            self.sounds.as_ref().map(FfmpegSounds::tree),
-        ];
-        let stoppers = trees.into_iter().flatten();
-        stoppers
+        let pictures = self.pictures.as_ref().map(|running| running.tree.clone());
+        let sounds = self.sounds.iter().map(FfmpegSounds::tree);
+        (pictures.into_iter().chain(sounds))
             .map(|tree| Stopper::new(move || tree.kill()))
             .collect()
     }
@@ -111,10 +128,11 @@ struct Block<T> {
 
 impl<'a> Feed<'a> {
     /// `size` is that of the new pictures, if they are encoded, and `to` is the new file, beside which there is room
-    /// for others. `None` if nothing has to be made here.
+    /// for others. `formats` are those of all sounds of the file, as far as they are known. `None` if nothing has to be made here.
     pub fn new(
         ask: &'a WriteAsk,
         size: Option<CanvasSize>,
+        formats: &[SoundFormat],
         to: &Path,
     ) -> Result<Option<Self>, RecorderError> {
         let video = ask.edited().filter(|_| ask.is_drawn_on());
@@ -134,6 +152,7 @@ impl<'a> Feed<'a> {
             .map(|sound| ChangedSound {
                 stream: sound.stream,
                 edit: ask.edit.track(&sound.id).sound,
+                format: formats.get(sound.stream).copied(),
             })
             .collect();
         if pictures.is_none() && sounds.is_empty() {
@@ -183,6 +202,22 @@ impl<'a> Feed<'a> {
         Some(format!("{}:a:{place}", self.input()))
     }
 
+    /// What it is in the file. One with a single channel has the same in both here.
+    pub fn sound_format(&self, stream: usize) -> Option<SoundFormat> {
+        let mut sounds = self.sounds.iter();
+        sounds.find(|sound| sound.stream == stream)?.format
+    }
+
+    /// How many sounds one ffmpeg reads. In a video it is all of them, or the video would be read as many times, and
+    /// they are silent where they end before it. In a file with only sound, where each ends has to be known: if that is
+    /// too early, the file is damaged.
+    fn together(&self) -> usize {
+        match self.ask.picture {
+            Some(_) => self.sounds.len().max(1),
+            None => 1,
+        }
+    }
+
     /// Begins to decode what is needed.
     pub fn start(&self, ffmpeg: &Ffmpeg) -> Result<Sources, RecorderError> {
         let what = format!("reading {}", self.ask.file.display());
@@ -192,8 +227,8 @@ impl<'a> Feed<'a> {
             Running::start(&mut command, what.clone())
         });
         let pictures = pictures.transpose()?;
-        let sounds = (!self.sounds.is_empty()).then(|| {
-            let sounds = self.sounds.iter().map(|sound| SoundInput {
+        let sounds = self.sounds.chunks(self.together()).map(|sounds| {
+            let sounds = sounds.iter().map(|sound| SoundInput {
                 file: self.ask.file.clone(),
                 stream: sound.stream,
                 file_start: self.ask.file_start,
@@ -204,12 +239,12 @@ impl<'a> Feed<'a> {
                 sounds: sounds.collect(),
             };
             let mut command = ffmpeg.command();
-            command.args(sound_args(&ask));
-            Running::start(&mut command, what).map(FfmpegSounds::new)
+            command.args(sound_args(&ask, self.ask.picture.is_some()));
+            Running::start(&mut command, what.clone()).map(FfmpegSounds::new)
         });
         Ok(Sources {
             pictures,
-            sounds: sounds.transpose()?,
+            sounds: sounds.collect::<Result<_, _>>()?,
         })
     }
 
@@ -247,9 +282,9 @@ impl<'a> Feed<'a> {
                 threads.push(thread);
                 made
             });
-            let sounds = from.sounds.map(|from| {
+            let sounds = (!from.sounds.is_empty()).then(|| {
                 let (sender, made) = flume::bounded(BLOCKS);
-                threads.push(scope.spawn(move || self.change_sounds(from, &sender)));
+                threads.push(scope.spawn(move || self.change_sounds(from.sounds, &sender)));
                 made
             });
             // If this fails, it has ended, and says itself why.
@@ -282,7 +317,7 @@ impl<'a> Feed<'a> {
         &self,
         to: &mut ChildStdin,
         pictures: Option<Receiver<Block<Bytes>>>,
-        sounds: Option<Receiver<Block<Vec<u8>>>>,
+        sounds: Option<Receiver<Block<Vec<Vec<u8>>>>>,
     ) -> io::Result<()> {
         let video = self.pictures.as_ref().map(|drawing| RawVideo {
             width: drawing.size.width,
@@ -294,9 +329,10 @@ impl<'a> Feed<'a> {
         let mut next = sounds.as_ref().and_then(|sounds| sounds.recv().ok());
         let mut until = |to: &mut ChildStdin, at: Duration| -> io::Result<()> {
             while let Some(block) = next.take_if(|block| block.at <= at) {
-                let long = block.data.len() / self.sounds.len().max(1);
-                for (track, data) in (first_sound..).zip(block.data.chunks_exact(long.max(1))) {
-                    feed_block(to, track, block.at, data)?;
+                for (track, data) in (first_sound..).zip(&block.data) {
+                    if !data.is_empty() {
+                        feed_block(to, track, block.at, data)?;
+                    }
                 }
                 next = sounds.as_ref().and_then(|sounds| sounds.recv().ok());
             }
@@ -310,74 +346,123 @@ impl<'a> Feed<'a> {
         to.flush()
     }
 
-    /// Lets the sounds go through their chains, and sends them next to each other.
-    fn change_sounds(&self, mut from: FfmpegSounds, to: &Sender<Block<Vec<u8>>>) -> Read {
+    /// Lets the sounds go through their chains, and sends the same time of all together. One that has ended is empty.
+    fn change_sounds(&self, mut from: Vec<FfmpegSounds>, to: &Sender<Block<Vec<Vec<u8>>>>) -> Read {
         let (begin, end) = self.sound_range();
         let fades = self.ask.edit.fades(self.ask.length);
-        let count = self.sounds.len();
-        // What came out of each and was not sent, and the chain with the first frame that it hears.
-        let mut chains: Vec<_> = self
-            .sounds
-            .iter()
-            .map(|sound| (SoundChain::new(sound.edit), sound.start(begin), Vec::new()))
-            .collect();
+        let together = self.together();
+        let all = self.sounds.iter().map(|sound| sound.make(begin));
+        let mut all: Vec<Making> = all.collect();
         let new_time = |frame: u64| time_of(frame).saturating_sub(self.ask.range().start);
         let mut at = self.first_read();
         let mut sent = begin;
-        let mut read = vec![0.0; 2 * CHAIN_BLOCK * count];
+        let mut read = vec![0.0; 2 * CHAIN_BLOCK * together];
         let mut one = vec![0.0; 2 * CHAIN_BLOCK];
-        while sent < end {
-            from.fill(&mut read)?;
-            for (place, (chain, start, made)) in chains.iter_mut().enumerate() {
-                if at < *start {
-                    continue;
+        while sent < end
+            && all
+                .iter()
+                .any(|sound| sound.end.is_none_or(|end| sent < end))
+        {
+            for (from, sounds) in from.iter_mut().zip(all.chunks_mut(together)) {
+                let count = sounds.len();
+                let read = &mut read[..2 * CHAIN_BLOCK * count];
+                if self.ask.picture.is_some() {
+                    from.fill(read)?;
+                } else if sounds.iter().any(|sound| sound.end.is_some()) {
+                    read.fill(0.0);
+                } else {
+                    let there = from.fill_to_end(read)? / (2 * count);
+                    if there < CHAIN_BLOCK {
+                        let end = Some(at + there as u64);
+                        sounds.iter_mut().for_each(|sound| sound.end = end);
+                    }
                 }
-                let frames = one.as_chunks_mut::<2>().0.iter_mut();
-                for (one, all) in frames.zip(read.chunks_exact(2 * count)) {
-                    *one = [all[2 * place], all[2 * place + 1]];
+                for (place, sound) in sounds.iter_mut().enumerate() {
+                    let frames = one.as_chunks_mut::<2>().0.iter_mut();
+                    for (one, all) in frames.zip(read.chunks_exact(2 * count)) {
+                        *one = [all[2 * place], all[2 * place + 1]];
+                    }
+                    sound.hear(&mut one, at, begin);
                 }
-                chain.process(&mut one);
-                // The time at which this was heard before the chain.
-                let latency = chain.latency() as u64;
-                let early = (begin + latency).saturating_sub(at);
-                let early = usize::try_from(early).map_or(CHAIN_BLOCK, |n| n.min(CHAIN_BLOCK));
-                made.extend_from_slice(&one[2 * early..]);
             }
             at += CHAIN_BLOCK as u64;
-            while sent < end
-                && chains
-                    .iter()
-                    .all(|(.., made)| made.len() >= 2 * CHAIN_BLOCK)
-            {
-                let left = usize::try_from(end - sent).unwrap_or(usize::MAX);
-                let frames = left.min(CHAIN_BLOCK);
-                let mut data = Vec::with_capacity(2 * frames * size_of::<f32>() * count);
-                for (.., made) in &mut chains {
-                    let mut block: Vec<f32> = made.drain(..2 * CHAIN_BLOCK).collect();
-                    block.truncate(2 * frames);
+            while sent < end && all.iter().all(|sound| sound.made.len() >= 2 * CHAIN_BLOCK) {
+                let left = |end: u64| {
+                    let left = usize::try_from(end.saturating_sub(sent)).unwrap_or(usize::MAX);
+                    left.min(CHAIN_BLOCK)
+                };
+                let data = all.iter_mut().map(|sound| {
+                    let mut block: Vec<f32> = sound.made.drain(..2 * CHAIN_BLOCK).collect();
+                    // Every block is heard at least as late as it is read, so its end is known by now.
+                    block.truncate(2 * left(sound.end.map_or(end, |own| own.min(end))));
                     fade_sound(fades, sent, &mut block);
-                    data.extend(block.into_iter().flat_map(f32::to_le_bytes));
-                }
-                let at = new_time(sent);
+                    block.into_iter().flat_map(f32::to_le_bytes).collect()
+                });
+                let (at, data) = (new_time(sent), data.collect());
                 if to.send(Block { at, data }).is_err() {
                     return Ok(None);
                 }
-                sent += frames as u64;
+                sent += left(end) as u64;
             }
         }
-        for _ in 0..BEYOND / CHAIN_BLOCK as u64 {
-            from.fill(&mut read)?;
+        let mut damage = None;
+        for (mut from, sounds) in from.into_iter().zip(all.chunks(together)) {
+            for _ in 0..BEYOND / CHAIN_BLOCK as u64 {
+                if sounds.iter().all(|sound| sound.end.is_none()) {
+                    let read = &mut read[..2 * CHAIN_BLOCK * sounds.len()];
+                    if from.fill_to_end(read)? < read.len() {
+                        break;
+                    }
+                }
+            }
+            damage = damage.or(from.finish());
         }
-        Ok(from.finish())
+        Ok(damage)
     }
 }
 
 impl ChangedSound {
+    fn make(&self, begin: u64) -> Making {
+        let is_single = self.format.is_some_and(|format| format.channels == 1);
+        Making {
+            chain: SoundChain::new(self.edit),
+            start: self.start(begin),
+            end: None,
+            single: is_single.then(Limiter::default),
+            made: Vec::new(),
+        }
+    }
+
     /// The first frame that its chain has to hear, for what is saved from `begin` on. It is the start of a block, as
     /// in the player.
     fn start(&self, begin: u64) -> u64 {
         let latency = SoundChain::latency_of(self.edit) as u64;
         run_in_from(begin + latency, SoundChain::run_in(self.edit))
+    }
+}
+
+impl Making {
+    /// Takes the block that is read `at` this frame, and keeps what is heard from `begin` on.
+    fn hear(&mut self, block: &mut [f32], at: u64, begin: u64) {
+        if at < self.start {
+            return;
+        }
+        self.chain.process(block);
+        if let Some(limiter) = &mut self.single {
+            // ffmpeg spreads one channel over two so that both together are as loud as it was. In one again, it is
+            // twice the power, and what was not too loud in stereo may be so then.
+            for sample in &mut *block {
+                *sample *= std::f32::consts::SQRT_2;
+            }
+            if !self.chain.edit().is_none() {
+                limiter.process(block);
+            }
+        }
+        // The time at which this was heard before the chain.
+        let latency = self.chain.latency() as u64;
+        let early = (begin + latency).saturating_sub(at);
+        let early = usize::try_from(early).map_or(CHAIN_BLOCK, |n| n.min(CHAIN_BLOCK));
+        self.made.extend_from_slice(&block[2 * early..]);
     }
 }
 

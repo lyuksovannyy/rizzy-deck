@@ -195,10 +195,10 @@ fn command_lines() {
     // The pictures come through this program, with the numbers they had.
     let dir = tempfile::tempdir().unwrap();
     let to = dir.path().join("y.part.mkv");
-    assert!(Feed::new(&cut, cut.new_size(), &to).unwrap().is_none());
+    assert!(Feed::new(&cut, cut.new_size(), &[], &to).unwrap().is_none());
     let edit = Arc::make_mut(&mut cut.edit);
     edit.change_track("Game", |track| track.look.contrast = 0.5);
-    let feed = Feed::new(&cut, cut.new_size(), &to).unwrap().unwrap();
+    let feed = Feed::new(&cut, cut.new_size(), &[], &to).unwrap().unwrap();
     let args = text(encode_args(
         &cut,
         Some(&encoder(Backend::Software)),
@@ -219,11 +219,12 @@ fn command_lines() {
     louder.sounds.push(kept(1));
     let edit = Arc::make_mut(&mut louder.edit);
     edit.change_track("Game/1", |track| track.sound.volume_db = 3.0);
-    let feed = Feed::new(&louder, None, &to).unwrap();
+    let formats = [48_000, 44_100].map(|rate| SoundFormat { rate, channels: 1 });
+    let feed = Feed::new(&louder, None, &formats, &to).unwrap();
     let args = text(move_args(&louder, feed.as_ref(), &to));
     let wanted = "-copyts -i file:/x.mkv -f matroska -i pipe:0 -filter_complex \
                   [1:a:0]aresample=async=1:min_hard_comp=0.01:first_pts=0,\
-                  asetnsamples=n=1024:p=0[a1] -map 0:V:0 -map 0:a:0 -map [a1]";
+                  aresample=44100,pan=mono|c0=c0,asetnsamples=n=1024:p=0[a1] -map 0:V:0 -map 0:a:0 -map [a1]";
     assert!(args.starts_with(wanted), "{args}");
     assert!(
         args.contains("-c:v copy -c:a aac -b:a 192k -c:a:0 copy"),
@@ -1014,6 +1015,154 @@ fn every_change_of_a_sound_is_in_the_file_as_it_was_heard() {
                 "{name} from {start}: {}",
                 level(&apart)
             );
+        }
+    }
+}
+
+/// Encodes a sound of these filters as this format, with 192 kbit/s if there is loss.
+fn sound_file(media: &FfmpegMedia, file: &Path, source: &str, more: &str) {
+    let format = sound_format(&extension_of(file));
+    let mut command = media.ffmpeg().command();
+    command.args(["-f", "lavfi", "-i", source]);
+    command.args(format.codec_args(192, BitDepth::Bits24));
+    command.args(more.split_whitespace());
+    command.args(format.container_args());
+    assert!(command.arg(file).status().unwrap().success());
+}
+
+/// A decoder that begins at the cut has the first samples wrong. Neither the file nor the player may have them so.
+#[test]
+#[ignore = "needs ffmpeg; private: only files it makes itself"]
+fn the_first_samples_after_a_cut_are_right_in_every_format() {
+    let dir = tempfile::tempdir().unwrap();
+    let (media, writer) = real();
+    for format in AudioFileFormat::ALL {
+        let name = format.extension();
+        let from = dir.path().join(format!("x.{name}"));
+        sound_file(&media, &from, VOICE, "");
+        // Decoded in one go from the start, up to 100 ms after the cut. The voice is loud there.
+        let cut = 1100;
+        let whole = samples(&media, &from, 0, Duration::ZERO, 48 * (cut + 100));
+        let right: Vec<f32> = whole[2 * 48 * cut..]
+            .iter()
+            .map(|sample| sample / 2.0)
+            .collect();
+        let mut ask = ask(&from, None, cut as u64..5000);
+        ask.file_end = media.probe(&from, &Halt::default()).unwrap().end;
+        ask.length = 6 * SECOND;
+        let edit = Arc::make_mut(&mut ask.edit);
+        edit.change_track("Game/0", |track| track.sound.volume_db = -6.0206);
+        // Without loss, so that only the reading counts.
+        let to = dir.path().join(format!("{name}.flac"));
+        write_whole(&media, &writer, &ask, &to, &mut |_| {});
+        let saved = samples(&media, &to, 0, Duration::ZERO, 48 * 100);
+        let heard = played(&media, &ask, "Game/0", cut as u32 * MS, 48 * 100);
+        for (who, found, skip) in [("saved", saved, 0), ("played", heard, 10)] {
+            // The player begins softly, so that it does not click.
+            let from = 2 * 48 * skip;
+            let apart = found[from..].iter().zip(&right[from..]);
+            let apart: Vec<f32> = apart.map(|(a, b)| a - b).collect();
+            let apart = level(&apart[..2 * 48 * (30 - skip)]);
+            let own = level(&right[from..2 * 48 * 30]);
+            println!("{name} {who}: {own:.1} dB, {apart:.1} dB apart");
+            assert!(apart < own - 50.0, "{name} {who}: {own}, {apart}");
+        }
+    }
+}
+
+/// A volume or a fade leaves the rate and the channels as they are, and a single channel as loud as it should be.
+#[test]
+#[ignore = "needs ffmpeg; private: only files it makes itself"]
+fn a_changed_sound_keeps_its_rate_and_its_channels() {
+    let dir = tempfile::tempdir().unwrap();
+    let (media, writer) = real();
+    let tone = "sine=440:sample_rate=44100:duration=4,volume=2";
+    let loudness = |file: &Path| {
+        let mut command = media.ffmpeg().command();
+        command.args(["-loglevel", "error", "-i"]).arg(file);
+        // As it is in the file, whatever its channels.
+        let args = "-af atrim=start=1:end=2 -f f32le pipe:1";
+        let out = command.args(args.split(' ')).output().unwrap().stdout;
+        let all: Vec<f32> = (out.as_chunks::<4>().0.iter())
+            .map(|bytes| f32::from_le_bytes(*bytes))
+            .collect();
+        level(&all)
+    };
+    for (name, rate, channels) in [
+        ("a.wav", 44_100, 2),
+        ("b.wav", 44_100, 1),
+        ("c.flac", 44_100, 1),
+        ("d.m4a", 44_100, 2),
+        ("e.mp3", 44_100, 1),
+        ("f.opus", 48_000, 1),
+        ("g.wav", 96_000, 2),
+    ] {
+        let from = dir.path().join(name);
+        sound_file(&media, &from, tone, &format!("-ar {rate} -ac {channels}"));
+        for (db, fades) in [(-6.0, 0), (0.0, 500), (3.0, 0)] {
+            let mut ask = ask(&from, None, 0..1);
+            let edit = Arc::make_mut(&mut ask.edit);
+            (edit.end_ms, edit.fade_in_ms) = (None, fades);
+            edit.change_track("Game/0", |track| track.sound.volume_db = db);
+            (ask.length, ask.file_end) = (4 * SECOND, Some(4 * SECOND));
+            let to = dir.path().join(format!("new {name}"));
+            write_whole(&media, &writer, &ask, &to, &mut |_| {});
+            let said = writer.describe(&to).unwrap();
+            let wanted = SoundFormat { rate, channels };
+            assert_eq!(SoundFormat::all(&said), [wanted], "{name}: {said}");
+            let louder = loudness(&to) - loudness(&from);
+            // Every time LAME encodes a sound it is a quarter of a decibel softer, whoever asks.
+            let least = if name.ends_with("mp3") { 0.4 } else { 0.2 };
+            assert!((louder - db).abs() < least, "{name}: {louder} dB, not {db}");
+        }
+        // Too loud for one channel, but not for two: it is held back instead of being cut off.
+        if channels == 1 {
+            let mut ask = ask(&from, None, 0..4000);
+            (ask.length, ask.file_end) = (4 * SECOND, Some(4 * SECOND));
+            let edit = Arc::make_mut(&mut ask.edit);
+            edit.change_track("Game/0", |track| track.sound.volume_db = 12.0);
+            let to = dir.path().join("loud.wav");
+            write_whole(&media, &writer, &ask, &to, &mut |_| {});
+            // A sine is 3 dB below its peak, and one that is cut off is not.
+            let found = loudness(&to);
+            assert!((found + 3.2).abs() < 0.2, "{name}: {found}");
+        }
+    }
+}
+
+/// One that ends before the time it says, and of which ffmpeg does not complain, is not saved as if it were whole,
+/// whether it has effects or not.
+#[test]
+#[ignore = "needs ffmpeg; private: only files it makes itself"]
+fn a_sound_that_ends_too_early_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let (media, writer) = real();
+    for name in ["x.wav", "x.flac", "x.ogg", "x.m4a", "x.mp3"] {
+        let (from, to) = (
+            dir.path().join(name),
+            dir.path().join(format!("new {name}")),
+        );
+        sound_file(&media, &from, VOICE, "");
+        let mut ask = ask(&from, None, 0..1);
+        // It has six seconds.
+        (ask.length, ask.file_end) = (8 * SECOND, Some(8 * SECOND));
+        for change in [
+            Edit::default(),
+            Edit {
+                fade_out_ms: 500,
+                ..Edit::default()
+            },
+        ] {
+            let mut change = change;
+            (change.start_ms, change.end_ms) = (1000, None);
+            ask.edit = Arc::new(change);
+            let halt = Halt::default();
+            let error = write_file(&media, &writer, &ask, &to, &halt, &mut |_| {}).unwrap_err();
+            assert!(
+                matches!(error, RecorderError::BadFile { .. }),
+                "{name}: {error}"
+            );
+            assert!(!to.exists());
         }
     }
 }

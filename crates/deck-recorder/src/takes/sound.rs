@@ -190,6 +190,11 @@ impl SoundChain {
         true
     }
 
+    /// The changes that it makes.
+    pub(super) fn edit(&self) -> SoundEdit {
+        self.edit
+    }
+
     /// How many frames later a sound comes out than it goes in.
     pub fn latency(&self) -> usize {
         self.latency

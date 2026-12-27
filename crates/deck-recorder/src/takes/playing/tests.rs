@@ -462,7 +462,8 @@ fn effects_change_while_it_plays_and_open_nothing_again() {
     edit.change_track("Sound", |track| track.sound.volume_db = -6.0);
     edit.change_track("Sound 2", |track| track.is_left_out = true);
     rig.player.set_edit(Arc::new(edit.clone()));
-    rig.hear(SECOND / 2);
+    // What was pushed before is heard first, and that is more when the computer has much to do.
+    rig.hear(3 * SECOND / 4);
     let (found, whole) = last(&rig);
     assert!((found - whole * gain(-6.0)).abs() < 1e-3, "{found} {whole}");
     // Whatever is turned on and off, it goes from one to the other without a jump.

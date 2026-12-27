@@ -51,26 +51,27 @@ fn sounds_are_merged_and_begin_on_the_frame() {
         file_start,
     };
     let mut ask = SoundAsk {
-        at: SECOND / 2,
+        at: 5 * SECOND / 2,
         sounds: vec![
             sound("a.flac", 0, Duration::ZERO),
-            sound("b.mkv", 2, SECOND),
+            sound("b.mkv", 2, 2 * SECOND),
         ],
     };
     assert_eq!(
-        text(sound_args(&ask)),
-        "-noaccurate_seek -seek_timestamp 1 -ss 0.500000 -vn -i file:a.flac -vn -i file:b.mkv \
+        text(sound_args(&ask, true)),
+        "-noaccurate_seek -seek_timestamp 1 -ss 1.500000 -vn -i file:a.flac -vn -i file:b.mkv \
          -copyts -filter_complex \
-         [0:a:0]aresample=48000:async=1:first_pts=24000,\
+         [0:a:0]aresample=48000:async=1:first_pts=120000,\
          aformat=sample_fmts=flt:channel_layouts=stereo,apad[a0];\
-         [1:a:2]aresample=48000:async=1:first_pts=24000,\
+         [1:a:2]aresample=48000:async=1:first_pts=120000,\
          aformat=sample_fmts=flt:channel_layouts=stereo,apad[a1];\
          [a0][a1]amerge=inputs=2[o] -map [o] -f f32le pipe:1"
     );
     ask.sounds.truncate(1);
-    assert!(text(sound_args(&ask)).contains("[a0]anull[o]"));
+    assert!(text(sound_args(&ask, true)).contains("[a0]anull[o]"));
+    assert!(!text(sound_args(&ask, false)).contains("apad"));
     ask.sounds = vec![sound("a.flac", 0, Duration::ZERO); 32];
-    assert!(text(sound_args(&ask)).contains("[a30][a31]amerge=inputs=32[o]"));
+    assert!(text(sound_args(&ask, true)).contains("[a30][a31]amerge=inputs=32[o]"));
 }
 
 #[test]
@@ -111,6 +112,12 @@ Output #0, framecrc, to 'pipe:1':
     let said = Said::of(split).unwrap();
     let end = Some(Duration::from_millis(15_550));
     assert_eq!((said.has_video, said.sounds, said.end), (true, 2, end));
+    let format = |rate, channels| SoundFormat { rate, channels };
+    assert_eq!(SoundFormat::all(split), [format(48_000, 2); 2]);
+    let others = "Stream #0:0(eng): Audio: pcm_s16le ([1][0][0][0] / 0x0001), 44100 Hz, mono, s16\n\
+                  Stream #0:1: Audio: aac (LC), 96000 Hz, 5.1, fltp\n  Stream #0:2: Audio: aac";
+    let wanted = [format(44_100, 1), format(96_000, 2), format(48_000, 2)];
+    assert_eq!(SoundFormat::all(others), wanted);
 
     let mp4 = "Input #0, mov,mp4,m4a, from 'x':\n  Duration: 01:00:10.00, start: 2.500000, bitrate: 1\n  \
                Stream #0:0: Audio: aac\n  Stream #0:1: Video: png, 1x1 (attached pic)";

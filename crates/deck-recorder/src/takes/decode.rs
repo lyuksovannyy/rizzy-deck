@@ -17,7 +17,7 @@ use super::media::{
     Halt, KeyAsk, Media, PictureAsk, PictureInfo, PictureStream, Probe, SoundAsk, SoundStream,
     Stopper,
 };
-use super::sound::frame_at;
+use super::sound::{SOUND_RATE, frame_at};
 use crate::compositor::BufferPool;
 use crate::error::RecorderError;
 use crate::ffmpeg::{Ffmpeg, last_words};
@@ -57,6 +57,9 @@ const SEEK_FROM: Duration = Duration::from_secs(5);
 const LOOK_LATER: Duration = Duration::from_millis(140);
 /// How many small pictures one process looks up.
 const BATCH: usize = 10;
+/// Decoders of compressed sound need some of it before the first sample is right: their blocks overlap, and some
+/// remember more than that.
+pub(super) const WARM_UP: Duration = Duration::from_secs(1);
 /// The lines of ffmpeg's messages that are kept.
 const WORDS: usize = 20;
 
@@ -221,7 +224,7 @@ impl Media for FfmpegMedia {
         let Some(first) = ask.sounds.first() else {
             return Err(RecorderError::NothingToPlay);
         };
-        let running = self.start(&first.file, sound_args(ask))?;
+        let running = self.start(&first.file, sound_args(ask, true))?;
         Ok(Box::new(FfmpegSounds::new(running)))
     }
 }
@@ -336,19 +339,24 @@ pub(super) fn on_time(file: &Path) -> &'static str {
     }
 }
 
-pub(super) fn sound_args(ask: &SoundAsk) -> Vec<OsString> {
+/// If `goes_on`, there is silence after the end of each. Otherwise the first of them that ends ends all.
+pub(super) fn sound_args(ask: &SoundAsk, goes_on: bool) -> Vec<OsString> {
+    let (begin, pad) = (
+        ask.at.saturating_sub(WARM_UP),
+        if goes_on { ",apad" } else { "" },
+    );
     let mut args: Vec<OsString> = Vec::new();
     let mut filter = String::new();
     let first = frame_at(ask.at);
     for (n, sound) in ask.sounds.iter().enumerate() {
-        args.extend(seek_args(ask.at, sound.file_start));
+        args.extend(seek_args(begin, sound.file_start));
         args.push("-vn".into());
         args.push("-i".into());
         args.push(input(&sound.file));
         // What is before the first sample is dropped, and what is missing there is silent.
         filter += &format!(
             "[{n}:a:{}]{}aresample=48000:async=1:first_pts={first},\
-             aformat=sample_fmts=flt:channel_layouts=stereo,apad[a{n}];",
+             aformat=sample_fmts=flt:channel_layouts=stereo{pad}[a{n}];",
             sound.stream,
             on_time(&sound.file),
         );
@@ -422,6 +430,41 @@ impl Said {
             }
         }
         Some(said)
+    }
+}
+
+/// How a sound is in its file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct SoundFormat {
+    /// Samples per second.
+    pub rate: u32,
+    /// One or two. More count as two.
+    pub channels: u32,
+}
+
+impl SoundFormat {
+    /// Those of all sounds of a file, from what ffmpeg prints about it.
+    pub fn all(text: &str) -> Vec<Self> {
+        let lines = text.lines().map(str::trim);
+        let lines = lines.take_while(|line| !line.starts_with("Output #0"));
+        let sounds = lines.filter_map(|line| {
+            let line = line.strip_prefix("Stream #0:")?;
+            Some(line.split_once(": Audio: ")?.1)
+        });
+        let read = |sound: &str| {
+            let mut parts = sound.split(", ");
+            let rate = parts.find_map(|part| part.strip_suffix(" Hz")?.parse().ok());
+            let channels = match parts.next() {
+                Some("mono" | "1 channels") => 1,
+                _ => 2,
+            };
+            Self {
+                // One that is not said stays at the rate that everything here has.
+                rate: rate.unwrap_or(SOUND_RATE),
+                channels,
+            }
+        };
+        sounds.map(read).collect()
     }
 }
 
@@ -969,23 +1012,33 @@ impl FfmpegSounds {
 
     /// [`SoundStream::read`].
     pub(super) fn fill(&mut self, out: &mut [f32]) -> Result<(), RecorderError> {
+        if self.fill_to_end(out)? < out.len() {
+            // It never ends by itself.
+            return Err(RecorderError::Ffmpeg {
+                what: self.running.what.clone(),
+                message: "it ended too early".to_owned(),
+            });
+        }
+        Ok(())
+    }
+
+    /// The same for one that does end, and says how many samples there were. The rest is silent.
+    pub(super) fn fill_to_end(&mut self, out: &mut [f32]) -> Result<usize, RecorderError> {
         self.bytes.resize(size_of_val(out), 0);
         let len = self.running.read(&mut self.bytes)?;
         if len < self.bytes.len() {
             if self.stop.is_off() {
                 return Err(RecorderError::Closed);
             }
-            // It never ends by itself.
-            let failure = self.running.failure();
-            return Err(failure.unwrap_or_else(|| RecorderError::Ffmpeg {
-                what: self.running.what.clone(),
-                message: "it ended too early".to_owned(),
-            }));
+            if let Some(error) = self.running.failure() {
+                return Err(error);
+            }
+            self.bytes[len..].fill(0);
         }
         for (sample, bytes) in out.iter_mut().zip(self.bytes.as_chunks::<4>().0) {
             *sample = f32::from_le_bytes(*bytes);
         }
-        Ok(())
+        Ok(len / size_of::<f32>())
     }
 }
 
