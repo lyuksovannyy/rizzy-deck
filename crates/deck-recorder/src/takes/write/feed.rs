@@ -332,8 +332,9 @@ impl<'a> Feed<'a> {
                 if at < *start {
                     continue;
                 }
-                for (one, all) in one.chunks_exact_mut(2).zip(read.chunks_exact(2 * count)) {
-                    one.copy_from_slice(&all[2 * place..2 * place + 2]);
+                let frames = one.as_chunks_mut::<2>().0.iter_mut();
+                for (one, all) in frames.zip(read.chunks_exact(2 * count)) {
+                    *one = [all[2 * place], all[2 * place + 1]];
                 }
                 chain.process(&mut one);
                 // The time at which this was heard before the chain.

@@ -251,6 +251,8 @@ mod tests {
             include_str!("actions.rs"),
             include_str!("editing.rs"),
             include_str!("saving.rs"),
+            include_str!("effects.rs"),
+            include_str!("effects_panel.rs"),
             include_str!("texts.rs"),
             include_str!("text_panel.rs"),
         ];

@@ -1,7 +1,7 @@
 //! What a manifest holds, for the player: videos and sounds, each made of the files that follow one
 //! another.
 
-use super::edit::EditedVideo;
+use super::edit::{Edit, EditedVideo};
 use super::media::{Halt, Media, PictureInfo, Probe};
 use super::view::TakeView;
 use crate::error::RecorderError;
@@ -636,6 +636,24 @@ impl Tile {
         let sizes = self.parts.iter().filter_map(|part| part.picture);
         let sizes = sizes.map(|picture| (picture.width, picture.height));
         sizes.max_by_key(|(width, height)| u64::from(*width) * u64::from(*height))
+    }
+
+    /// The same after cropping.
+    pub fn size_with(&self, edit: &Edit) -> Option<(u32, u32)> {
+        let (width, height) = self.size()?;
+        if edit.track(&self.id).crop.is_none() {
+            return Some((width, height));
+        }
+        let video = EditedVideo {
+            id: &self.id,
+            picture: PictureInfo {
+                width,
+                height,
+                fps: None,
+            },
+        };
+        let left = video.canvas(edit);
+        Some((left.width, left.height))
     }
 }
 

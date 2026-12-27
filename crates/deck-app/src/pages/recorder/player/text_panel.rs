@@ -5,6 +5,7 @@ use super::super::text::clock;
 use super::super::widgets::{Lead, PANEL_INSET, Row, Titled as _, hint as advice, toggle_button};
 use super::RecordingPlayer;
 use super::actions::Entry;
+use super::effects::Tab;
 use super::keys::{Press, hint};
 use super::texts::{LARGEST, TextAct, name_of, time_of};
 use crate::builtin_keys as all;
@@ -226,9 +227,12 @@ impl RecordingPlayer {
     /// Whether one of the fields has the keyboard. A letter is typed there, unless a listener keeps it from going on:
     /// the player has to leave it alone.
     pub(super) fn is_in_fields(&self, window: &Window, cx: &App) -> bool {
-        let texts = self.editing.as_ref().map(|editing| &editing.texts);
-        let fields = texts.and_then(|texts| texts.fields.as_ref());
-        fields.is_some_and(|fields| fields.focus.contains_focused(window, cx))
+        let Some(editing) = &self.editing else {
+            return false;
+        };
+        let (texts, effects) = (&editing.texts.fields, &editing.effects.fields);
+        (texts.as_ref()).is_some_and(|fields| fields.focus.contains_focused(window, cx))
+            || (effects.as_ref()).is_some_and(|fields| fields.is_typed_in(window, cx))
     }
 
     /// Changes the selected text; `kind` is that of [`Self::change_text`].
@@ -275,44 +279,53 @@ impl RecordingPlayer {
         }
     }
 
-    /// Whether the texts are shown in the place of the videos and sounds; `None` where there is no choice.
-    pub(super) fn has_text_panel(&self) -> Option<bool> {
-        let has_video = !self.take.as_ref()?.tiles.is_empty();
-        let editing = self.editing.as_ref().filter(|_| has_video)?;
-        Some(editing.texts.is_open)
-    }
-
-    /// The choice between the videos and sounds and the texts.
+    /// The choice of what is edited, and what goes with it.
     pub(super) fn render_tabs(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let is_open = self.has_text_panel()?;
+        let open = self.tab()?;
+        let has_video = !self.take.as_ref()?.tiles.is_empty();
+        let tabs = Tab::ALL.into_iter();
+        let tabs: Vec<_> = tabs.filter(|tab| has_video || *tab != Tab::Text).collect();
         let count = self.edit.texts.len();
-        let texts = match count {
-            0 => "Text".to_owned(),
-            count => format!("Text ({count})"),
-        };
+        let titles = tabs.iter().map(|tab| match tab {
+            Tab::Tracks => "Tracks".into(),
+            Tab::Effects => "Effects".into(),
+            Tab::Text if count == 0 => "Text".into(),
+            Tab::Text => format!("Text ({count})").into(),
+        });
         let player = cx.weak_entity();
         let choice = Segmented::new(
             "edit-tab",
             "What is edited",
-            vec!["Tracks".into(), texts.into()],
-            Some(usize::from(is_open)),
+            titles.collect(),
+            tabs.iter().position(|tab| *tab == open),
         )
         .on_change(move |index, _, cx| {
             // Fails when the player is gone.
-            let _ = player.update(cx, |player, cx| {
-                if let Some(texts) = player.texts_mut() {
-                    texts.is_open = index == 1;
-                }
-                cx.notify();
-            });
+            let _ = player.update(cx, |player, cx| player.open_tab(tabs[index], cx));
         });
+        let button = match open {
+            Tab::Effects => Some(self.render_reset_all(cx)),
+            _ => has_video.then(|| self.render_add_text(cx)),
+        };
+        let row = div()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(u(8.0))
+            .child(choice)
+            .children(button);
+        Some(row.into_any_element())
+    }
+
+    fn render_add_text(&self, cx: &mut Context<Self>) -> AnyElement {
         let target = self.text_target();
         let title = target.and_then(|tile| self.take.as_ref()?.tiles.get(tile));
         let about = match title {
             Some(tile) => format!("Add a text to {}", tile.label),
             None => "Turn a video on first".to_owned(),
         };
-        let add = Button::new("add-text")
+        Button::new("add-text")
             .outline()
             .small()
             .icon(icon("plus", 14.0, cx.tokens().text_secondary))
@@ -321,16 +334,24 @@ impl RecordingPlayer {
             .disabled(target.is_none() || self.is_locked())
             .on_click(cx.listener(|this, _, window, cx| {
                 this.press(Press::AddText, false, window, cx);
-            }));
-        let tabs = div()
-            .size_full()
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(u(8.0))
-            .child(choice)
-            .child(add);
-        Some(tabs.into_any_element())
+            }))
+            .into_any_element()
+    }
+
+    fn render_reset_all(&self, cx: &mut Context<Self>) -> AnyElement {
+        let offer = self.reset_all_offer();
+        Button::new("reset-all-effects")
+            .outline()
+            .small()
+            .title("Reset all")
+            .tooltip("Take back the fades and every effect on a video or sound")
+            .disabled(offer.is_none())
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if let Some(offer) = &offer {
+                    this.act(&offer.act, cx);
+                }
+            }))
+            .into_any_element()
     }
 
     pub(super) fn render_text_panel(

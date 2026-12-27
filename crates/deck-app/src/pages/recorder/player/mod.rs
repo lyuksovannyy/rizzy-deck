@@ -9,6 +9,7 @@
 //! - `tracks` lists the videos and sounds.
 //! - `actions` has what can be done with one of them.
 //! - `editing` trims the recording, with a [timeline](super::timeline) in the place of the time.
+//! - `effects` changes how single videos and sounds look and sound, with the controls in `effects_panel`.
 //! - `texts` puts texts on the videos and moves them there, and `text_panel` lists them and changes the rest.
 //! - `saving` makes versions and copies of it, and plays the versions.
 //! - [`keys`] has all keys.
@@ -18,6 +19,8 @@
 
 mod actions;
 mod editing;
+pub mod effects;
+mod effects_panel;
 pub mod keys;
 mod saving;
 mod stage;
@@ -47,7 +50,7 @@ use deck_core::flume;
 use deck_recorder::takes::{
     Edit, EditsFile, Halt, LayoutMode, MAX_SOUNDS, Media, OpenedTake, PlayView, Player,
     PlayerEvent, PlayerState, ProblemWith, Seek, Shown, StageSize, Take, TakeStore, TakeView,
-    TextBox, ranks,
+    TextBox, Tile, ranks,
 };
 use deck_recorder::{CanvasSize, Manifest, RecorderError};
 use gpui_kit::base::TestSupportExt as _;
@@ -950,12 +953,23 @@ impl RecordingPlayer {
         take.map_or_else(Vec::new, |take| take.shown_tiles(&self.view))
     }
 
+    /// The size by which a video is laid out: what is left of it after cropping.
+    fn shape_of(&self, tile: &Tile) -> (u32, u32) {
+        let size = match self.is_editing() {
+            true => tile.size_with(&self.edit),
+            false => tile.size(),
+        };
+        size.unwrap_or((1280, 720))
+    }
+
     /// The video with this rank among those that are on, for the number keys.
     fn ranked(&self, rank: usize) -> Option<usize> {
         let take = self.take.as_ref()?;
         let videos = self.videos();
-        let sizes = videos.iter().map(|tile| take.tiles[*tile].size());
-        let sizes: Vec<_> = sizes.map(|size| size.unwrap_or((1280, 720))).collect();
+        let sizes: Vec<_> = videos
+            .iter()
+            .map(|tile| self.shape_of(&take.tiles[*tile]))
+            .collect();
         ranks(&sizes).get(rank).map(|input| videos[*input])
     }
 
@@ -963,6 +977,13 @@ impl RecordingPlayer {
     pub fn show_alone(&mut self, tile: Option<usize>, cx: &mut Context<Self>) {
         self.is_used = true;
         self.solo = tile.filter(|_| tile != self.solo);
+        if let Some(editing) = &mut self.editing
+            && let Some(solo) = self.solo
+            && editing.tab == effects::Tab::Effects
+        {
+            // It is the one that is looked at.
+            editing.effects.target = Some(effects::Target::Video(solo));
+        }
         self.sync_timeline(cx);
         cx.notify();
     }
@@ -1054,7 +1075,8 @@ impl RecordingPlayer {
         let on_edge = (self.editing.as_ref())
             .is_some_and(|editing| editing.timeline.read(cx).has_keyboard(window));
         let is_button = matches!(press, Press::Play | Press::Text(TextAct::Type));
-        let has_keys = self.focus.is_focused(window) || on_edge || self.is_on_texts(window);
+        let on_list = self.is_on_texts(window) || self.is_on_effects(window);
+        let has_keys = self.focus.is_focused(window) || on_edge || on_list;
         if is_button && !has_keys {
             return;
         }
@@ -1190,9 +1212,14 @@ impl RecordingPlayer {
     }
 
     fn tell(&mut self) {
+        let mut tracks = self.view.tracks.clone();
+        if self.is_editing() {
+            // What is heard is what is saved, and the volumes for watching are not a part of that.
+            tracks.values_mut().for_each(|track| track.volume_db = 0.0);
+        }
         let view = PlayView {
             tiles: self.rooms.clone(),
-            tracks: self.view.tracks.clone(),
+            tracks,
             volume: self.settings.volume,
             is_muted: self.settings.is_muted,
         };

@@ -24,6 +24,8 @@ use std::time::{Duration, SystemTime};
 
 /// Why nothing can be saved while something is.
 const IS_SAVING: &str = "Wait until the last save is finished";
+/// The same when nothing would be in it.
+const NOTHING_KEPT: &str = "Everything is left out";
 /// How long drafts may take to be written before the recording is read again.
 const LIMIT: Duration = Duration::from_secs(10);
 
@@ -120,6 +122,8 @@ impl RecordingPlayer {
             Some(why_not)
         } else if !self.is_editing() || self.edit == self.saved_edit() {
             Some("Nothing is changed")
+        } else if !self.keeps_something() {
+            Some(NOTHING_KEPT)
         } else {
             self.why_not_now()
         }
@@ -159,7 +163,9 @@ impl RecordingPlayer {
             title: "Save as\u{2026}".into(),
             key: key_of(Press::SaveAs),
             act: SaveAct::Elsewhere,
-            why_not: self.why_not_now(),
+            why_not: self
+                .why_not_now()
+                .or_else(|| (self.is_editing() && !self.keeps_something()).then_some(NOTHING_KEPT)),
         }
     }
 
@@ -210,7 +216,7 @@ impl RecordingPlayer {
             None => {
                 let mut text =
                     "The original files are overwritten with the changed ones, and what \
-                                was cut off is gone. This cannot be undone."
+                                was cut off or left out is gone. This cannot be undone."
                         .to_owned();
                 if !self.edits.versions.is_empty() {
                     text.push_str(
@@ -252,8 +258,11 @@ impl RecordingPlayer {
         let parts = |parts: usize| parts.max(1);
         let take = self.take.as_ref();
         let files = take.map_or(1, |take| {
-            let videos = take.tiles.iter().map(|tile| parts(tile.parts.len()));
+            let is_kept = |id: &str| !self.is_editing() || self.edit.is_kept(id, None);
+            let videos = take.tiles.iter().filter(|tile| is_kept(&tile.id));
+            let videos = videos.map(|tile| parts(tile.parts.len()));
             let sounds = take.sounds.iter().filter(|sound| sound.in_tile.is_none());
+            let sounds = sounds.filter(|sound| is_kept(&sound.id));
             let sounds = sounds.map(|sound| parts(sound.parts.len()));
             videos.chain(sounds).sum::<usize>()
         });

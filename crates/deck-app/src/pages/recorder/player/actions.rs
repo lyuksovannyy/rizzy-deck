@@ -2,6 +2,7 @@
 //! click opens.
 
 use super::super::studio::keyed_item;
+use super::effects::{Tab, Target};
 use super::keys::{Press, key_of};
 use super::texts::TextAct;
 use super::{PlayerRequest, RecordingPlayer};
@@ -25,6 +26,12 @@ pub enum Act {
     Resize(f32),
     /// Opens a file or a folder with another program.
     Open(PathBuf),
+    /// Opens the effects on this.
+    ShowEffects(Target),
+    /// Leaves a video or sound out of what is saved, or takes it in again.
+    KeepOrLeave(Target),
+    ResetEffects(Target),
+    ResetAllEffects,
     /// Puts a text on the video at this place in the take.
     AddText(usize),
     /// Does this with the text that has this id.
@@ -61,6 +68,8 @@ pub enum Entry {
     Video(usize),
     Sound(usize),
     Text(usize),
+    /// All of the recording.
+    Whole,
 }
 
 impl RecordingPlayer {
@@ -103,6 +112,7 @@ impl RecordingPlayer {
                     groups.extend(self.arranging_offers(at));
                     groups.push(self.showing_offers(at, tile));
                     groups.extend(self.adding_offer(at).map(|offer| vec![offer]));
+                    groups.extend(self.effect_offers(Target::Video(at)));
                 }
                 &tile.parts[..]
             }
@@ -112,10 +122,12 @@ impl RecordingPlayer {
                 };
                 if can_play {
                     groups.push(vec![self.sound_switch(at, sound)]);
+                    groups.extend(self.effect_offers(Target::Sound(at)));
                 }
                 own(sound)
             }
             Entry::Text(at) => return self.text_offers(at),
+            Entry::Whole => return self.effect_offers(Target::Whole),
         };
         groups.extend(opening(parts).map(|offer| vec![offer]));
         groups
@@ -197,6 +209,13 @@ impl RecordingPlayer {
             Act::Resize(by) => {
                 self.grow(*by, cx);
             }
+            Act::ShowEffects(target) => {
+                self.choose_target(*target, cx);
+                self.open_tab(Tab::Effects, cx);
+            }
+            Act::KeepOrLeave(target) => self.keep_or_leave(*target, cx),
+            Act::ResetEffects(target) => self.reset_effects(*target, cx),
+            Act::ResetAllEffects => self.reset_all_effects(cx),
             Act::AddText(at) => self.add_text(*at, cx),
             Act::Text(id, act) => self.act_on_text(id, *act, cx),
             Act::MoveTextTo(id, at) => self.move_text_to(id, *at, cx),

@@ -9,6 +9,7 @@ use super::super::geometry::{Guides, Handle, Rect, SnapLines, moved, resized};
 use super::super::timeline::{Bar, BarMenu};
 use super::RecordingPlayer;
 use super::actions::{Act, Entry, Offer};
+use super::effects::Tab;
 use super::keys::{Press, key_of};
 use super::stage::{HANDLE, SHAKE};
 use super::text_panel::Fields;
@@ -119,8 +120,6 @@ pub(super) struct Texts {
     gesture: Option<Gesture>,
     /// The bar that is moved in the timeline.
     held_bar: Option<usize>,
-    /// Their list is shown, and not that of the videos and sounds.
-    pub is_open: bool,
     /// The field with the words gets the keyboard as soon as it is there.
     pub wants_typing: bool,
     pub fields: Option<Fields>,
@@ -148,7 +147,6 @@ impl Texts {
             selected: None,
             gesture: None,
             held_bar: None,
-            is_open: false,
             wants_typing: false,
             fields: None,
             fonts: None,
@@ -296,12 +294,7 @@ impl RecordingPlayer {
             return;
         };
         change(text);
-        if !goes_on {
-            self.change_edit(edit, kind, cx);
-        } else if edit != self.edit {
-            self.edit = edit;
-            self.edited(cx);
-        }
+        self.change_on(edit, (kind, goes_on), cx);
     }
 
     /// The video that a new text goes on: the one that is shown alone, that of the selected text, or the largest.
@@ -332,9 +325,9 @@ impl RecordingPlayer {
     fn type_soon(&mut self) {
         // Nobody sees them there.
         let can_type = !self.is_full_screen();
-        if let Some(texts) = self.texts_mut() {
-            texts.is_open = true;
-            texts.wants_typing = can_type;
+        if let Some(editing) = &mut self.editing {
+            editing.tab = Tab::Text;
+            editing.texts.wants_typing = can_type;
         }
     }
 

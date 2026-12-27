@@ -28,6 +28,9 @@ use std::time::Duration;
 const RULER: f32 = 20.0;
 const STRIP: f32 = 44.0;
 const SOUND: f32 = 20.0;
+/// The height of each where there are more than [`MANY`].
+const LOW_SOUND: f32 = 13.0;
+const MANY: usize = 3;
 /// The height of a row of bars, and of a bar in it.
 const BARS: f32 = 20.0;
 const BAR_HEIGHT: f32 = 16.0;
@@ -489,7 +492,14 @@ impl Timeline {
         let strip = if self.has_pictures { STRIP } else { 0.0 };
         // Without anything below the numbers there would be nothing to hold.
         let sounds = self.sounds.len().max(usize::from(!self.has_pictures));
-        RULER + strip + self.bars_height() + SOUND * sounds as f32
+        RULER + strip + self.bars_height() + self.sound_height() * sounds as f32
+    }
+
+    fn sound_height(&self) -> f32 {
+        match self.sounds.len() > MANY {
+            true => LOW_SOUND,
+            false => SOUND,
+        }
     }
 
     fn bars_height(&self) -> f32 {
@@ -1074,7 +1084,7 @@ impl Render for Timeline {
         let unit = to_px(u(1.0), window);
         let has_strip = self.has_pictures;
         let (sounds, span) = (self.sounds.clone(), self.span);
-        let bars_height = self.bars_height();
+        let (bars_height, sound_height) = (self.bars_height(), self.sound_height());
         let is_held = self.held.is_some();
         let measured = timeline.clone();
         let painted = canvas(
@@ -1101,7 +1111,7 @@ impl Render for Timeline {
                         log::debug!("a small picture was not drawn: {error}");
                     }
                 }
-                let row = unit * SOUND;
+                let row = unit * sound_height;
                 paint_sounds(
                     &sounds,
                     span,
@@ -1118,7 +1128,7 @@ impl Render for Timeline {
         );
         let names = self.sounds.iter().enumerate().map(|(index, sound)| {
             let above = RULER + if has_strip { STRIP } else { 0.0 } + bars_height;
-            let top = above + SOUND * index as f32;
+            let top = above + sound_height * index as f32;
             div()
                 .id(("timeline-sound", index))
                 .role(Role::Image)
@@ -1128,7 +1138,7 @@ impl Render for Timeline {
                 .top(u(top))
                 .left_0()
                 .size_full()
-                .h(u(SOUND))
+                .h(u(sound_height))
         });
         let names: Vec<_> = names.collect();
         let now = self.times.now.as_secs_f64();

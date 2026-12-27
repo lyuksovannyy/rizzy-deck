@@ -1,0 +1,483 @@
+//! The list of everything that has [effects](super::effects), and the controls for the one that is chosen.
+
+use super::super::fields::{LINE, NumberField, group};
+use super::super::text::track_kind;
+use super::super::widgets::{Lead, PANEL_INSET, Row, Titled as _, hint as advice, icon_button};
+use super::RecordingPlayer;
+use super::actions::Entry;
+use super::effects::{Control, Target};
+use crate::builtin_keys as all;
+use crate::theme::{ActiveTokens as _, text, u};
+use crate::ui::{DISABLED, EntryMenu as _, EntryMenus as _, FieldMenu as _, ROW_INSET, Switch};
+use gpui_kit::base::TestSupportExt as _;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
+use gpui_kit::component::{Disableable as _, Sizable as _};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+use std::collections::HashMap;
+
+/// The width of the names in front of the controls, and of a slider, in design pixels.
+const NAME: f32 = 112.0;
+const SLIDER: f32 = 160.0;
+/// The most that can be cut off at one side, in percent.
+const MOST: f64 = 95.0;
+
+/// The widgets that keep a state of their own.
+pub(super) struct EffectFields {
+    /// Whose values they show.
+    shown: Option<Target>,
+    sliders: HashMap<Control, Entity<SliderState>>,
+    /// Left, top, right, bottom.
+    crop: [NumberField; 4],
+    scroll: ScrollHandle,
+    /// Around what is typed into.
+    focus: FocusHandle,
+}
+
+impl EffectFields {
+    fn new(window: &mut Window, cx: &mut Context<RecordingPlayer>) -> Self {
+        let sides = [
+            ("Percent cut off at the left", "L"),
+            ("Percent cut off at the top", "T"),
+            ("Percent cut off at the right", "R"),
+            ("Percent cut off at the bottom", "B"),
+        ];
+        let mut side = 0;
+        let crop = sides.map(|names| {
+            let own = side;
+            side += 1;
+            let change = move |player: &mut RecordingPlayer, value, cx: &mut Context<_>| {
+                player.set_crop(own, value, cx);
+            };
+            NumberField::new(names, (0.0, MOST), 1, change, window, cx)
+        });
+        Self {
+            shown: None,
+            sliders: HashMap::new(),
+            crop,
+            scroll: ScrollHandle::new(),
+            focus: cx.focus_handle(),
+        }
+    }
+
+    /// The slider for something, which shows this value.
+    fn slider(
+        &mut self,
+        control: Control,
+        value: f32,
+        window: &mut Window,
+        cx: &mut Context<RecordingPlayer>,
+    ) -> Option<Entity<SliderState>> {
+        let (min, max, step) = control.range()?;
+        if let Some(slider) = self.sliders.get(&control) {
+            let slider = slider.clone();
+            if (slider.read(cx).value().start() - value).abs() > 0.01 {
+                slider.update(cx, |slider, cx| slider.set_value(value, window, cx));
+            }
+            return Some(slider);
+        }
+        let slider = cx.new(|_| {
+            SliderState::new()
+                .min(min)
+                .max(max)
+                .step(step)
+                .default_value(value)
+        });
+        cx.subscribe(&slider, move |player, _, event, cx| {
+            let Some(id) = player
+                .effect_target()
+                .map(|target| player.target_id(target))
+            else {
+                return;
+            };
+            player.on_slider(control, &id, event, cx);
+        })
+        .detach();
+        self.sliders.insert(control, slider.clone());
+        Some(slider)
+    }
+
+    fn sync_crop(
+        &self,
+        crop: deck_recorder::Crop,
+        is_new: bool,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let sides = [crop.left, crop.top, crop.right, crop.bottom];
+        for (field, side) in self.crop.iter().zip(sides) {
+            field.sync(f64::from(side) * 100.0, is_new, window, cx);
+        }
+    }
+
+    pub fn is_typed_in(&self, window: &Window, cx: &App) -> bool {
+        self.focus.contains_focused(window, cx)
+    }
+}
+
+impl RecordingPlayer {
+    /// Follows a slider.
+    pub(super) fn on_slider(
+        &mut self,
+        control: Control,
+        id: &str,
+        event: &SliderEvent,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            SliderEvent::Change(value) => self.set_control(control, id, value.start(), true, cx),
+            SliderEvent::Release(_) => {
+                if let Some(effects) = self.effects_mut() {
+                    effects.let_go();
+                }
+            }
+        }
+    }
+
+    pub(super) fn render_effects_panel(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        // It is taken out, as making it changes the player.
+        let fields = self.effects_mut().and_then(|effects| effects.fields.take());
+        let mut fields = fields.unwrap_or_else(|| EffectFields::new(window, cx));
+        let target = self.effect_target();
+        let shown = target.map(|target| self.render_controls(target, &mut fields, window, cx));
+        let scroll = fields.scroll.clone();
+        if let Some(effects) = self.effects_mut() {
+            effects.fields = Some(fields);
+        }
+        let list = self.render_targets(window, cx);
+        div()
+            .size_full()
+            .relative()
+            .child(
+                div()
+                    .id("effects-panel")
+                    .test_support()
+                    .size_full()
+                    .overflow_y_scroll()
+                    .track_scroll(&scroll)
+                    .px(u(PANEL_INSET))
+                    .pb(u(PANEL_INSET))
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_wrap()
+                            .items_start()
+                            .gap(u(8.0))
+                            .child(div().flex_1().min_w(u(190.0)).child(list))
+                            .children(shown.map(|shown| {
+                                // As beside the list of texts.
+                                div().flex_basis(u(360.0)).flex_grow(2.0).child(shown)
+                            })),
+                    ),
+            )
+            .vertical_scrollbar(&scroll)
+            .into_any_element()
+    }
+
+    fn render_targets(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let Some(focus) = self.effects().map(|effects| effects.list.clone()) else {
+            return div().into_any_element();
+        };
+        let chosen = self.effect_target();
+        let has_keys = focus.is_focused(window) && window.last_input_was_keyboard();
+        let targets = self.targets().into_iter().enumerate();
+        let rows = targets.map(|(index, target)| {
+            let is_selected = chosen == Some(target);
+            let take = self.take.as_ref();
+            let sign = match target {
+                Target::Whole => "clapperboard",
+                Target::Video(at) => take.map_or("video", |take| track_kind(take.tiles[at].kind).0),
+                Target::Sound(at) => {
+                    take.map_or("volume-2", |take| track_kind(take.sounds[at].kind).0)
+                }
+            };
+            let row = Row {
+                about: self.effect_words(target).into(),
+                is_selected,
+                has_ring: is_selected && has_keys,
+                is_quiet: !self.is_kept(target),
+                ..Row::new(Lead::Icon(sign), self.target_name(target))
+            };
+            let list = focus.clone();
+            row.render(("effect", index), None, cx)
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, window, cx| {
+                        list.focus(window, cx);
+                        this.choose_target(target, cx);
+                    }),
+                )
+                .entry_menu_of(
+                    cx.weak_entity(),
+                    is_selected.then_some(&focus),
+                    move |player, _, cx| player.choose_target(target, cx),
+                    move |player, menu, _, cx| {
+                        Self::entry_menu(&player.downgrade(), Entry::from(target), menu, cx)
+                    },
+                )
+                .into_any_element()
+        });
+        let rows: Vec<AnyElement> = rows.collect();
+        div()
+            .id("effects")
+            .role(Role::ListBox)
+            .aria_label("What has effects")
+            .test_support()
+            .track_focus(&focus)
+            .entry_menus(&focus)
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(u(2.0))
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                // As in the list of texts, these go through the list, and all others are those of the player.
+                let by = if all::MOVE_TEXT_UP.pressed(&event.keystroke) {
+                    -1
+                } else if all::MOVE_TEXT_DOWN.pressed(&event.keystroke) {
+                    1
+                } else {
+                    return;
+                };
+                cx.stop_propagation();
+                this.step_target(by, cx);
+            }))
+            .children(rows)
+            .into_any_element()
+    }
+
+    /// Everything that can be set about one of them.
+    fn render_controls(
+        &mut self,
+        target: Target,
+        fields: &mut EffectFields,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let id = self.target_id(target);
+        let is_new = fields.shown.replace(target) != Some(target);
+        let mut rows = vec![self.render_heading(target, cx)];
+        let notes = self.effect_notes(target).into_iter();
+        rows.extend(notes.map(|note| advice(note, cx)));
+        for control in Control::of(target) {
+            let value = control.value(&self.edit, &id);
+            let row = if let Some(slider) = fields.slider(*control, value, window, cx) {
+                self.render_slider(*control, &id, value, &slider, cx)
+            } else if *control == Control::Crop {
+                fields.sync_crop(self.edit.track(&id).crop, is_new, window, cx);
+                self.render_crop(target, &id, fields, window, cx)
+            } else {
+                self.render_choice(*control, &id, value > 0.0, cx)
+            };
+            rows.push(row);
+            if *control == Control::Blur {
+                rows.push(advice("Blurred text can sometimes still be read.", cx));
+            }
+        }
+        div()
+            .id("effect-fields")
+            .role(Role::Group)
+            .aria_label(format!("Effects on {}", self.target_name(target)))
+            .test_support()
+            .w_full()
+            .children(rows)
+            .into_any_element()
+    }
+
+    /// What it is about, whether that is saved, and a button that takes everything back.
+    fn render_heading(&self, target: Target, cx: &mut Context<Self>) -> AnyElement {
+        let name = self.target_name(target);
+        let reset = self.reset_offer(target);
+        let can_reset = reset.is_some();
+        let button = Button::new("reset-effects")
+            .ghost()
+            .small()
+            .title("Reset")
+            .tooltip(match target {
+                Target::Whole => "Reset the fades".to_owned(),
+                _ => format!("Reset the effects on {name}"),
+            })
+            .disabled(!can_reset)
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if let Some(offer) = &reset {
+                    this.act(&offer.act, cx);
+                }
+            }));
+        let include = (target != Target::Whole).then(|| {
+            let is_kept = self.is_kept(target);
+            let cannot = self.is_locked() || self.goes_with_video(target);
+            div()
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap(u(8.0))
+                .child(
+                    div()
+                        .text_color(cx.tokens().text_secondary)
+                        .child("Include"),
+                )
+                .child(
+                    Switch::new("include")
+                        .small()
+                        .checked(is_kept)
+                        .disabled(cannot)
+                        .accessibility_label(format!("Include {name} when saving"))
+                        .on_click(cx.listener(move |this, _: &bool, _, cx| {
+                            this.keep_or_leave(target, cx);
+                        })),
+                )
+        });
+        div()
+            .w_full()
+            .h(u(32.0))
+            .px(u(ROW_INSET))
+            .flex()
+            .items_center()
+            .gap(u(12.0))
+            .child(div().flex_1().min_w_0().truncate().child(name))
+            .children(include)
+            .child(button)
+            .into_any_element()
+    }
+
+    /// The button that takes one thing back. It keeps its place while there is nothing to take back.
+    fn render_reset(&self, control: Control, id: &str, cx: &mut Context<Self>) -> AnyElement {
+        let is_changed = control.is_changed(&self.edit, id) && !self.is_locked();
+        let title = format!("Reset {}", control.title().to_lowercase());
+        let name = SharedString::from(format!("reset-{control:?}").to_lowercase());
+        let id = id.to_owned();
+        let button = is_changed.then(|| {
+            icon_button(name, "rotate-ccw", title, cx).on_click(cx.listener(
+                move |this, _, window, cx| {
+                    // The button goes, and the keyboard must not go with it.
+                    this.focus.focus(window, cx);
+                    this.reset_control(control, &id, cx);
+                },
+            ))
+        });
+        div()
+            .size(u(LINE))
+            .flex_none()
+            .children(button)
+            .into_any_element()
+    }
+
+    fn render_line(
+        control: Control,
+        controls: impl IntoIterator<Item = AnyElement>,
+        cx: &App,
+    ) -> AnyElement {
+        group(control.title(), NAME, controls, cx)
+            .w_full()
+            .px(u(ROW_INSET))
+            .py(u(1.0))
+            .into_any_element()
+    }
+
+    fn render_slider(
+        &self,
+        control: Control,
+        id: &str,
+        value: f32,
+        slider: &Entity<SliderState>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let is_locked = self.is_locked();
+        let bar = div()
+            .w(u(SLIDER))
+            .when(is_locked, |this| this.opacity(DISABLED))
+            .child(
+                Slider::new(slider)
+                    .disabled(is_locked)
+                    .accessibility_label(control.title()),
+            );
+        let words = control.words(value);
+        let number = div()
+            .id(SharedString::from(
+                format!("value-{control:?}").to_lowercase(),
+            ))
+            .role(Role::Status)
+            .aria_label(words.clone())
+            .test_support()
+            .ml(u(8.0))
+            .w(u(56.0))
+            .flex_none()
+            .whitespace_nowrap()
+            .text_right()
+            .text_color(cx.tokens().text_secondary)
+            .child(words);
+        let reset = self.render_reset(control, id, cx);
+        let parts = [bar.into_any_element(), number.into_any_element(), reset];
+        Self::render_line(control, parts, cx)
+    }
+
+    fn render_choice(
+        &self,
+        control: Control,
+        id: &str,
+        is_on: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let about = match control {
+            Control::ReduceNoise => "For voices: takes out everything else",
+            _ => "Soft parts get louder and loud ones softer",
+        };
+        let own = id.to_owned();
+        let switch = Switch::new(SharedString::from(format!("{control:?}").to_lowercase()))
+            .small()
+            .checked(is_on)
+            .disabled(self.is_locked())
+            .accessibility_label(control.title())
+            .on_click(cx.listener(move |this, is_on: &bool, _, cx| {
+                let value = if *is_on { 1.0 } else { 0.0 };
+                this.set_control(control, &own, value, false, cx);
+            }));
+        let about = div()
+            .ml(u(4.0))
+            .text_size(u(text::SMALL))
+            .text_color(cx.tokens().text_secondary)
+            .child(about);
+        let parts = [switch.into_any_element(), about.into_any_element()];
+        Self::render_line(control, parts, cx)
+    }
+
+    fn render_crop(
+        &self,
+        target: Target,
+        id: &str,
+        fields: &EffectFields,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let is_locked = self.is_locked();
+        let numbers = (fields.crop.iter())
+            .map(|field| field.render(is_locked, window, cx).into_any_element());
+        let numbers = div()
+            .track_focus(&fields.focus)
+            .keeps_field_menu()
+            .flex()
+            .flex_wrap()
+            .gap(u(4.0))
+            .children(numbers)
+            .into_any_element();
+        let size = match target {
+            Target::Video(at) => {
+                let tile = self.take.as_ref().and_then(|take| take.tiles.get(at));
+                tile.and_then(|tile| tile.size_with(&self.edit))
+            }
+            _ => None,
+        };
+        let words = size.map(|(width, height)| format!("%, leaves {width} \u{d7} {height}"));
+        let unit = div()
+            .text_color(cx.tokens().text_secondary)
+            .child(words.unwrap_or_else(|| "%".to_owned()));
+        let reset = self.render_reset(Control::Crop, id, cx);
+        Self::render_line(Control::Crop, [numbers, unit.into_any_element(), reset], cx)
+    }
+}

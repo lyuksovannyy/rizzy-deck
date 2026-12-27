@@ -424,6 +424,8 @@ fn editor(shots: &mut Shots<'_>, own: &Path) -> Result<()> {
         shots.steps(name, size, 0, vec![Box::new(edit), Box::new(trim)])?;
     }
 
+    effects(shots, &edit)?;
+    std::process::exit(0);
     texts(shots, &edit)?;
 
     // Something that is written takes a while.
@@ -560,6 +562,85 @@ fn texts(
     ));
     shots.steps("player-text-held", WINDOW, 0, held)?;
     shots.steps("player-text-smallest", SMALLEST, 0, begun())
+}
+
+/// Effects on a video and a sound, one of which is left out.
+fn effects(
+    shots: &mut Shots<'_>,
+    edit: &(impl Fn(&mut Window, &mut App, &Entity<RecordingPlayer>) + Copy + 'static),
+) -> Result<()> {
+    let open = |window: &mut Window, cx: &mut App, player: &Entity<RecordingPlayer>| {
+        presses(window, cx, player, &[Press::Skip(120)]);
+        click_label(window, "Effects", cx);
+    };
+    let row = |row: usize| {
+        move |window: &mut Window, cx: &mut App, _: &Entity<RecordingPlayer>| {
+            window.click(("effect", row), cx);
+        }
+    };
+    let slide = |label: &'static str, share: f32| {
+        move |window: &mut Window, cx: &mut App, _: &Entity<RecordingPlayer>| {
+            let all = window.elements().into_iter();
+            let mut found = all.filter(|element| element.label() == Some(label));
+            if let Some(slider) = found.next_back() {
+                let bounds = slider.bounds();
+                let at = point(bounds.left() + bounds.size.width * share, bounds.center().y);
+                window.pointer_move(at, None, cx);
+                window.pointer_down(at, MouseButton::Left, cx);
+                window.pointer_up(at, MouseButton::Left, cx);
+            }
+        }
+    };
+    let click = |id: &'static str| {
+        move |window: &mut Window, cx: &mut App, _: &Entity<RecordingPlayer>| {
+            window.click(id, cx);
+        }
+    };
+    let look = || -> Vec<Step> {
+        vec![
+            Box::new(*edit),
+            Box::new(open),
+            Box::new(row(3)),
+            Box::new(click("include")),
+            Box::new(row(2)),
+            Box::new(slide("Saturation", 0.0)),
+            Box::new(slide("Blur", 0.4)),
+        ]
+    };
+    let heard = || -> Vec<Step> {
+        let mut steps = look();
+        steps.push(Box::new(row(4)));
+        steps.push(Box::new(slide("Volume", 0.9)));
+        steps.push(Box::new(click("reducenoise")));
+        steps
+    };
+    let mut whole = heard();
+    whole.push(Box::new(row(0)));
+    whole.push(Box::new(slide("Fade in", 0.2)));
+    shots.steps("player-effects", WINDOW, 0, look())?;
+    shots.steps("player-effects-large", LARGE, 0, look())?;
+    shots.steps("player-effects-sound", WINDOW, 0, heard())?;
+    shots.steps("player-effects-whole", WINDOW, 0, whole)?;
+    let begun: Vec<Step> = vec![Box::new(*edit), Box::new(open)];
+    shots.steps("player-effects-smallest", SMALLEST, 0, begun)?;
+    let mut tracks = heard();
+    tracks.push(Box::new(
+        |window: &mut Window, cx: &mut App, _: &Entity<RecordingPlayer>| {
+            click_label(window, "Tracks", cx);
+        },
+    ));
+    shots.steps("player-effects-tracks", WINDOW, 0, tracks)
+}
+
+fn click_label(window: &mut Window, label: &str, cx: &mut App) {
+    let mut all = window.elements().into_iter();
+    let Some(found) = all.rfind(|element| element.label() == Some(label)) else {
+        return;
+    };
+    let at = found.bounds().center();
+    window.pointer_move(at, None, cx);
+    window.pointer_down(at, MouseButton::Left, cx);
+    window.pointer_up(at, MouseButton::Left, cx);
 }
 
 fn presses(window: &mut Window, cx: &mut App, player: &Entity<RecordingPlayer>, presses: &[Press]) {

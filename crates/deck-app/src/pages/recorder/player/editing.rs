@@ -8,6 +8,7 @@
 use super::super::text::{clock, sentence};
 use super::super::timeline::{Edge, Sound, Timeline, TimelineEvent, Times};
 use super::super::widgets::{Titled as _, icon_button};
+use super::effects::{Effects, Tab};
 use super::keys::{Press, hint};
 use super::texts::Texts;
 use super::transport::precise;
@@ -25,13 +26,16 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 /// How many sounds are drawn below the pictures. More would leave no room for the videos.
-const SOUNDS: usize = 3;
+const SOUNDS: usize = 6;
 
 /// While the recording is edited.
 pub(super) struct Editing {
     pub history: History<Edit>,
     pub timeline: Entity<Timeline>,
     pub texts: Texts,
+    pub effects: Effects,
+    /// What is shown below the videos.
+    pub tab: Tab,
     /// The edge that is being moved. Meanwhile all of the recording can be seen.
     moved: Option<Edge>,
     /// Ends reading the sounds.
@@ -51,6 +55,7 @@ impl Editing {
     pub fn let_go(&mut self) {
         self.moved = None;
         self.texts.let_go();
+        self.effects.let_go();
     }
 }
 
@@ -180,6 +185,8 @@ impl RecordingPlayer {
             history: History::default(),
             timeline,
             texts: Texts::new(cx),
+            effects: Effects::new(cx),
+            tab: Tab::default(),
             moved: None,
             halt: Halt::default(),
             _sounds: None,
@@ -304,27 +311,30 @@ impl RecordingPlayer {
         editing.timeline.update(cx, |timeline, cx| {
             timeline.set_rate(take.picture_rate());
             timeline.set_marks(marks, cx);
-            let rows = sounds.iter().map(|(title, part)| Sound {
+            let rows = sounds.iter().map(|(title, part, _)| Sound {
                 title: title.clone(),
                 from: part.file_start,
                 waveform: None,
             });
             timeline.set_sounds(rows.collect(), cx);
         });
-        let playback = self.services.playback.clone();
+        let (playback, length) = (self.services.playback.clone(), take.length);
         let (folder, halt) = (self.session.folder.clone(), editing.halt.clone());
         let timeline = editing.timeline.downgrade();
         editing._sounds = Some(cx.spawn(async move |_, cx| {
             let mut rows: Vec<Sound> = Vec::new();
-            let all = sounds.iter().map(|(title, part)| Sound {
+            let all = sounds.iter().map(|(title, part, _)| Sound {
                 title: title.clone(),
                 from: part.file_start,
                 waveform: None,
             });
             rows.extend(all);
-            for (index, (_, part)) in sounds.into_iter().enumerate() {
+            for (index, (_, part, is_own)) in sounds.into_iter().enumerate() {
                 let (playback, folder, halt) = (playback.clone(), folder.clone(), halt.clone());
-                let read = move || playback.waveform(&folder, &part.file, &halt);
+                let read = move || match is_own {
+                    true => playback.waveform(&folder, &part.file, &halt),
+                    false => playback.waveform_in_video(&folder, &part, length, &halt),
+                };
                 let waveform = cx.background_spawn(async move { read() }).await;
                 rows[index].waveform = waveform.map(Arc::new);
                 let rows = rows.clone();
@@ -339,16 +349,22 @@ impl RecordingPlayer {
         self.sync_timeline(cx);
     }
 
-    /// The sounds that are drawn: those that are heard and have one file of their own. Reading the sound of a long
-    /// video would take minutes.
-    fn drawn_sounds(&self) -> Vec<(SharedString, Part)> {
+    /// The sounds that are drawn, and whether each has a file of its own: those that are heard, the ones with a file
+    /// first, as the others take longer to read.
+    fn drawn_sounds(&self) -> Vec<(SharedString, Part, bool)> {
         let sounds = self.take.iter().flat_map(|take| &take.sounds);
-        let own = sounds.filter(|sound| sound.in_tile.is_none() && self.is_heard(sound));
-        let own = own.filter_map(|sound| match &sound.parts[..] {
-            [part] => Some((SharedString::from(sound.label.clone()), part.clone())),
+        let heard = sounds.filter(|sound| self.is_heard(sound));
+        let drawn = heard.filter_map(|sound| match &sound.parts[..] {
+            [part] => {
+                let title = SharedString::from(sound.label.clone());
+                Some((title, part.clone(), sound.in_tile.is_none()))
+            }
             _ => None,
         });
-        own.take(SOUNDS).collect()
+        let mut drawn: Vec<_> = drawn.collect();
+        drawn.sort_by_key(|(.., is_own)| !is_own);
+        drawn.truncate(SOUNDS);
+        drawn
     }
 
     /// Shows the present times and the pictures of the video that is watched.
@@ -501,6 +517,21 @@ impl RecordingPlayer {
         self.edited(cx);
     }
 
+    /// The same, unless it goes on with a drag, which is no step of its own.
+    pub(super) fn change_on(
+        &mut self,
+        edit: Edit,
+        (kind, goes_on): (&str, bool),
+        cx: &mut Context<Self>,
+    ) {
+        if !goes_on {
+            self.change_edit(edit, kind, cx);
+        } else if edit != self.edit && self.is_editing() && !self.is_locked() {
+            self.edit = edit;
+            self.edited(cx);
+        }
+    }
+
     pub(super) fn undo(&mut self, is_redo: bool, cx: &mut Context<Self>) {
         if self.is_locked() {
             return;
@@ -508,6 +539,8 @@ impl RecordingPlayer {
         let Some(editing) = &mut self.editing else {
             return;
         };
+        // What a slider still holds begins a new step.
+        editing.effects.let_go();
         let other = match is_redo {
             true => editing.history.redo(&self.edit),
             false => editing.history.undo(&self.edit),

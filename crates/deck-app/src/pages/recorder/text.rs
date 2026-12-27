@@ -383,6 +383,7 @@ mod tests {
             include_str!("split.rs"),
             include_str!("thumbs.rs"),
             include_str!("player/text_panel.rs"),
+            include_str!("player/effects_panel.rs"),
         ];
         let mut names: Vec<&str> = [
             SourceKind::Display,

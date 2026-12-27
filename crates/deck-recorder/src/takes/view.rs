@@ -1,5 +1,6 @@
 //! How a recording is watched: the layout, what is shown, and how loud. Never part of a saved file.
 
+use super::edit::Edit;
 use super::mosaic::{Arrangement, Layout, LayoutMode, Placed, StageRect, StageSize, layout, ranks};
 use super::take::Take;
 use serde::{Deserialize, Serialize};
@@ -55,7 +56,7 @@ impl CustomLayout {
         places: &[Placed],
         stage: StageSize,
     ) -> Arrangement {
-        let ranks = ranks(&sizes_of(take, tiles));
+        let ranks = ranks(&sizes_of(take, tiles, &Edit::default()));
         let places = places.iter().filter_map(|place| {
             Some(Placed {
                 input: ranks.iter().position(|input| *input == place.input)?,
@@ -173,8 +174,10 @@ impl Default for TakeView {
     }
 }
 
-fn sizes_of(take: &Take, tiles: &[usize]) -> Vec<(u32, u32)> {
-    let sizes = tiles.iter().map(|index| take.tiles.get(*index)?.size());
+fn sizes_of(take: &Take, tiles: &[usize], edit: &Edit) -> Vec<(u32, u32)> {
+    let sizes = tiles
+        .iter()
+        .map(|index| take.tiles.get(*index)?.size_with(edit));
     sizes.map(|size| size.unwrap_or((1280, 720))).collect()
 }
 
@@ -194,7 +197,26 @@ pub fn arrange(
     usual_custom: Option<&Arrangement>,
     stage: StageSize,
 ) -> Vec<Placed> {
-    let sizes = sizes_of(take, tiles);
+    arrange_edited(
+        take,
+        tiles,
+        view,
+        (usual, usual_custom),
+        &Edit::default(),
+        stage,
+    )
+}
+
+/// The same for videos that are cropped by an edit: they are laid out by what is left of them.
+pub fn arrange_edited(
+    take: &Take,
+    tiles: &[usize],
+    view: &TakeView,
+    (usual, usual_custom): (LayoutMode, Option<&Arrangement>),
+    edit: &Edit,
+    stage: StageSize,
+) -> Vec<Placed> {
+    let sizes = sizes_of(take, tiles, edit);
     let custom = || {
         if let Some(own) = &view.custom {
             let input_of = |id: &str| {
@@ -375,6 +397,19 @@ mod tests {
             let input = row.input;
             assert_same(&[Placed { input, ..*place }], &[*row]);
         }
+    }
+
+    #[test]
+    fn a_cropped_video_is_laid_out_by_what_is_left() {
+        let take = super::super::fake::take(&[(1920, 1080), (1280, 720)], 0);
+        let mut edit = Edit::default();
+        edit.change_track(&take.tiles[0].id, |track| track.crop.left = 0.75);
+        assert_eq!(take.tiles[0].size_with(&edit), Some((480, 1080)));
+        assert_eq!(take.tiles[1].size_with(&edit), Some((1280, 720)));
+        let how = (LayoutMode::SideBySide, None);
+        let places = arrange_edited(&take, &[0, 1], &TakeView::default(), how, &edit, STAGE);
+        let cropped = places.iter().find(|place| place.input == 0).unwrap().rect;
+        assert!((cropped.width / cropped.height - 480.0 / 1080.0).abs() < 0.01);
     }
 
     #[test]

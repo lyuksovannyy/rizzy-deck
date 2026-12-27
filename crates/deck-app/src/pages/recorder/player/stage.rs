@@ -3,6 +3,7 @@
 use super::super::picture::filled;
 use super::super::widgets::Titled as _;
 use super::actions::Entry;
+use super::effects::Target;
 use super::keys::{self, Press};
 use super::transport::TRANSPORT;
 use super::{FullScreen, RecordingPlayer, Status};
@@ -11,8 +12,8 @@ use crate::theme::{ActiveTokens as _, radius, text, to_px, u};
 use crate::ui::{Keycaps, SteadyTooltip as _, icon};
 use deck_recorder::CanvasSize;
 use deck_recorder::takes::{
-    CustomLayout, LayoutMode, PlaceHandle, Placed, ProblemWith, SNAP_REACH, SnapGuides, SnapLines,
-    StageRect, StageSize, arrange, grow_place, move_place, resize_place,
+    CustomLayout, Edit, LayoutMode, PlaceHandle, Placed, ProblemWith, SNAP_REACH, SnapGuides,
+    SnapLines, StageRect, StageSize, arrange_edited, grow_place, move_place, resize_place,
 };
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::Sizable as _;
@@ -65,13 +66,15 @@ impl RecordingPlayer {
         };
         if let Some(tile) = self.solo {
             let whole = StageRect::new(0.0, 0.0, stage.width, stage.height);
-            let size = take.tiles.get(tile).and_then(|tile| tile.size());
+            let size = take.tiles.get(tile).map(|tile| self.shape_of(tile));
             let rect = whole.fitted(size.unwrap_or((1280, 720)));
             return (vec![tile], vec![Placed { input: 0, rect }]);
         }
         let videos = self.videos();
         let (usual, custom) = (self.settings.layout, self.settings.custom.as_ref());
-        let places = arrange(take, &videos, &self.view, usual, custom, stage);
+        let none = Edit::default();
+        let edit = if self.is_editing() { &self.edit } else { &none };
+        let places = arrange_edited(take, &videos, &self.view, (usual, custom), edit, stage);
         (videos, places)
     }
 
@@ -444,7 +447,7 @@ impl RecordingPlayer {
         let scale = window.scale_factor() * unit;
         let rooms = places.iter().filter_map(|place| {
             let tile = videos[place.input];
-            let size = take.tiles.get(tile)?.size().unwrap_or((1280, 720));
+            let size = self.shape_of(take.tiles.get(tile)?);
             let room = place.rect.fitted(size);
             let side = |length: f32| (length * scale).round().max(1.0) as u32;
             Some((tile, CanvasSize::new(side(room.width), side(room.height))))
@@ -511,6 +514,7 @@ impl RecordingPlayer {
                 .child(words)
         };
         let is_empty = picture.is_none() && problem.is_none();
+        let is_left_out = self.is_editing() && !self.is_kept(Target::Video(tile));
         let focus = self.tile_focus(tile, can_choose, cx);
         let player = cx.weak_entity();
         div()
@@ -539,8 +543,20 @@ impl RecordingPlayer {
                 img(picture)
                     .size_full()
                     .rounded(px(radius::SMALL))
+                    .when(is_left_out, |this| this.opacity(0.35))
                     .object_fit(ObjectFit::Contain)
             }))
+            .when(is_left_out, |this| {
+                this.child(
+                    div()
+                        .absolute()
+                        .left(u(4.0))
+                        .bottom(u(4.0))
+                        .right(u(4.0))
+                        .flex()
+                        .child(caption("Not saved".into())),
+                )
+            })
             .when_some(problem, |this, problem| {
                 let why = SharedString::from(problem);
                 this.flex()
