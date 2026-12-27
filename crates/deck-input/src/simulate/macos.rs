@@ -7,7 +7,7 @@
 use super::{Backend, Remainder};
 use crate::display::{Point, Rect};
 use crate::error::{InputError, Result};
-use deck_core::injected::{MARKER, Out, OwnInput};
+use deck_core::injected::{MARKER, Out, OwnInput, Private};
 use deck_core::keys::{Key, Modifiers, MouseButton};
 use objc2::rc::autoreleasepool;
 use objc2_app_kit::{NSEvent, NSEventModifierFlags, NSEventType};
@@ -250,6 +250,10 @@ impl Backend for CgEventBackend {
         } else {
             own.release(key, &mut out)
         }
+    }
+
+    fn private(&self) -> Option<Private> {
+        Some(self.own.private())
     }
 
     fn button(&mut self, button: MouseButton, down: bool) -> Result<()> {

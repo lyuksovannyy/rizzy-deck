@@ -16,7 +16,7 @@
 
 use crate::display::{self, Display, DisplaySelector, Point, Position, Rect};
 use crate::error::{InputError, Result};
-use deck_core::injected::OwnInput;
+use deck_core::injected::{OwnInput, Private};
 use deck_core::keys::{Key, Modifiers, MouseButton};
 use deck_core::platform::{NO_INPUT_DEVICES_ENV, input_devices_allowed};
 use deck_core::shortcut::{Shortcut, Trigger};
@@ -114,7 +114,10 @@ pub trait InputSimulator: Send {
 
     /// Presses keys one after the other, as fast as applications can follow. Asks `go_on` before each
     /// one, and stops at the first "no". Whatever happens, it leaves no key down that was not down
-    /// before. It neither logs a key nor names one in an error.
+    /// before. It neither logs a key nor names one in an error, and remembers none.
+    ///
+    /// Windows takes all of them at once, so that nothing the user presses gets in between. There
+    /// `go_on` is asked only once.
     fn strokes(&mut self, strokes: &[Stroke], go_on: &mut dyn FnMut() -> bool) -> Strokes;
 
     /// Types text, any Unicode. `\n` is Enter and `\t` is Tab. Modifiers held through this
@@ -173,6 +176,20 @@ pub trait Backend: Send {
     }
     /// Presses or releases a key.
     fn key(&mut self, key: Key, down: bool) -> Result<()>;
+    /// Whether [`Self::keys_at_once`] can send these, and none of them runs a shortcut of ours.
+    fn takes_at_once(&self, _keys: &[(Key, bool)]) -> bool {
+        false
+    }
+    /// Presses and releases keys in one go, so that no other input gets in between. Returns how many
+    /// of the events went out. Only called if [`Self::takes_at_once`].
+    fn keys_at_once(&mut self, _keys: &[(Key, bool)]) -> (usize, Result<()>) {
+        let error = InputError::service(self.name(), "it cannot press several keys at once");
+        (0, Err(error))
+    }
+    /// See [`OwnInput::private`]. Held while [strokes](InputSimulator::strokes) are pressed.
+    fn private(&self) -> Option<Private> {
+        None
+    }
     /// Presses or releases a mouse button.
     fn button(&mut self, button: MouseButton, down: bool) -> Result<()>;
     /// Moves the pointer to a point in desktop coordinates; `desktop` surrounds all displays.
@@ -453,20 +470,105 @@ impl<B: Backend> Simulator<B> {
     }
 }
 
+/// The events of several strokes. They are overwritten when it is dropped, as they are what somebody
+/// typed.
+struct Burst {
+    events: Vec<(Key, bool)>,
+    /// For each stroke, the event with which its key goes down.
+    arrivals: Vec<usize>,
+}
+
+impl Burst {
+    /// The keys whose last event among the first `sent` ones was a press, or was a release.
+    fn left(&self, sent: usize, down: bool) -> Vec<Key> {
+        let sent = &self.events[..sent.min(self.events.len())];
+        let mut left = Vec::new();
+        for (index, (key, is_down)) in sent.iter().enumerate() {
+            let is_last = sent[index + 1..].iter().all(|(later, _)| later != key);
+            if is_last && *is_down == down {
+                left.push(*key);
+            }
+        }
+        left
+    }
+}
+
+impl Drop for Burst {
+    fn drop(&mut self) {
+        wipe(&mut self.events, (Key::ShiftLeft, false));
+    }
+}
+
+/// Overwrites values that nobody reads again.
+fn wipe<T: Clone>(values: &mut [T], blank: T) {
+    values.fill(blank);
+    // Without this, the compiler may leave the writing out.
+    std::hint::black_box(values);
+}
+
 impl<B: Backend> Simulator<B> {
+    /// The modifiers of a stroke that are not held yet.
+    fn missing(&self, stroke: Stroke) -> impl DoubleEndedIterator<Item = Key> + use<B> {
+        let missing = |wanted: bool, key| (wanted && !self.keys.contains(&key)).then_some(key);
+        [
+            missing(stroke.shift, Key::ShiftLeft),
+            missing(stroke.alt_gr, Key::AltRight),
+        ]
+        .into_iter()
+        .flatten()
+    }
+
+    /// What [`Self::stroke`] sends for each of these.
+    fn burst(&self, strokes: &[Stroke]) -> Burst {
+        // Growing would leave copies behind. A stroke has at most two modifiers.
+        let mut events = Vec::with_capacity(strokes.len() * 6);
+        let mut arrivals = Vec::with_capacity(strokes.len());
+        for stroke in strokes {
+            let key = stroke.key;
+            events.extend(self.missing(*stroke).map(|key| (key, true)));
+            let was_held = self.keys.contains(&key);
+            if was_held {
+                events.push((key, false));
+            }
+            arrivals.push(events.len());
+            events.push((key, true));
+            if !was_held {
+                events.push((key, false));
+            }
+            events.extend(self.missing(*stroke).rev().map(|key| (key, false)));
+        }
+        Burst { events, arrivals }
+    }
+
+    /// Presses strokes in one go.
+    fn press_at_once(&mut self, burst: &Burst) -> Strokes {
+        let (sent, result) = self.backend.keys_at_once(&burst.events);
+        let pressed = burst.arrivals.iter().filter(|at| **at < sent).count();
+        let Err(error) = result else {
+            let end = StrokesEnd::Done;
+            return Strokes { pressed, end };
+        };
+        // A key that was held and could only be let go does not count as held any more.
+        let released = burst.left(sent, false);
+        self.keys.retain(|key| !released.contains(key));
+        for key in burst.left(sent, true).into_iter().rev() {
+            if !self.keys.contains(&key) {
+                // Once more if it fails: a key that stays down repeats itself.
+                let _ = self.key_up(key).or_else(|_| self.key_up(key));
+            }
+        }
+        Strokes {
+            pressed,
+            end: StrokesEnd::Failed(self.without_key(error)),
+        }
+    }
+
     /// Presses one stroke. An error comes with whether the key itself went down.
     fn stroke(&mut self, stroke: Stroke) -> Result<(), (bool, InputError)> {
-        let modifiers = [
-            (stroke.shift, Key::ShiftLeft),
-            (stroke.alt_gr, Key::AltRight),
-        ];
-        let missing: Vec<Key> = (modifiers.into_iter())
-            .filter(|(wanted, key)| *wanted && !self.keys.contains(key))
-            .map(|(_, key)| key)
-            .collect();
+        let missing = self.missing(stroke);
         let was_held = self.keys.contains(&stroke.key);
         let mut arrived = false;
-        let result = self.with_keys(missing.into_iter(), |this| {
+        let result = self.with_keys(missing, |this| {
             if was_held {
                 this.key_up(stroke.key)?;
             }
@@ -543,6 +645,16 @@ impl<B: Backend> InputSimulator for Simulator<B> {
     }
 
     fn strokes(&mut self, strokes: &[Stroke], go_on: &mut dyn FnMut() -> bool) -> Strokes {
+        let _private = self.backend.private();
+        let burst = self.burst(strokes);
+        if !strokes.is_empty() && self.backend.takes_at_once(&burst.events) {
+            if !go_on() {
+                let end = StrokesEnd::Stopped;
+                return Strokes { pressed: 0, end };
+            }
+            return self.press_at_once(&burst);
+        }
+        drop(burst);
         for (pressed, stroke) in strokes.iter().enumerate() {
             if pressed > 0 {
                 std::thread::sleep(STROKE_PAUSE);
@@ -931,11 +1043,7 @@ mod tests {
     #[test]
     fn strokes_that_fail_say_how_far_they_got() {
         let mut s = simulator();
-        let shifted = Stroke {
-            key: Key::B,
-            shift: true,
-            alt_gr: false,
-        };
+        let shifted = shifted(Key::B);
         s.backend_ref().fail_on(Some(K(Key::B, true)));
         let failed = s.strokes(&[PLAIN, shifted, PLAIN], &mut || true);
         assert!(matches!(failed.end, StrokesEnd::Failed(_)));
@@ -946,6 +1054,92 @@ mod tests {
         let failed = s.strokes(&[PLAIN, shifted, PLAIN], &mut || true);
         assert_eq!(failed.pressed, 2);
         s.backend_ref().fail_on(None);
+    }
+
+    fn shifted(key: Key) -> Stroke {
+        Stroke {
+            key,
+            shift: true,
+            alt_gr: false,
+        }
+    }
+
+    #[test]
+    fn strokes_at_once_are_the_same_events() {
+        let strokes = [
+            PLAIN,
+            Stroke {
+                alt_gr: true,
+                ..shifted(Key::B)
+            },
+            shifted(Key::W),
+        ];
+        let events = |at_once: Option<usize>, held: &[Key]| {
+            let mut s = simulator();
+            for key in held {
+                s.key_down(*key).unwrap();
+            }
+            s.backend_ref().take();
+            s.backend_ref().take_at_once(at_once);
+            let mut asked = 0;
+            let done = s.strokes(&strokes, &mut || {
+                asked += 1;
+                true
+            });
+            assert!(matches!(done.end, StrokesEnd::Done) && done.pressed == 3);
+            assert_eq!(asked, if at_once.is_some() { 1 } else { 3 });
+            // One that was pressed again can be the newest now.
+            assert_eq!(s.held_keys().len(), held.len());
+            assert!(held.iter().all(|key| s.held_keys().contains(key)));
+            s.backend_ref().take()
+        };
+        for held in [&[][..], &[Key::ShiftLeft], &[Key::W, Key::AltRight]] {
+            assert_eq!(events(Some(usize::MAX), held), events(None, held));
+        }
+    }
+
+    #[test]
+    fn strokes_at_once_can_be_refused() {
+        let mut s = simulator();
+        s.backend_ref().take_at_once(Some(usize::MAX));
+        let stopped = s.strokes(&[PLAIN], &mut || false);
+        assert!(matches!(stopped.end, StrokesEnd::Stopped) && stopped.pressed == 0);
+        let nothing = s.strokes(&[], &mut || panic!("there is nothing to ask for"));
+        assert!(matches!(nothing.end, StrokesEnd::Done) && nothing.pressed == 0);
+        assert!(s.backend_ref().events().is_empty());
+    }
+
+    #[test]
+    fn no_key_stays_down_if_only_some_strokes_went_out() {
+        // Down and up of A; Shift, B, and both up again; the same with W.
+        let strokes = [PLAIN, shifted(Key::B), shifted(Key::W)];
+        let pressed = [0, 1, 1, 1, 2, 2, 2, 2, 3, 3];
+        for (sent, pressed) in pressed.into_iter().enumerate() {
+            let mut s = simulator();
+            s.backend_ref().take_at_once(Some(sent));
+            let failed = s.strokes(&strokes, &mut || true);
+            assert!(matches!(failed.end, StrokesEnd::Failed(_)));
+            assert_eq!(failed.pressed, pressed, "after {sent} events");
+            let mut down = Vec::new();
+            for event in s.backend_ref().events() {
+                match event {
+                    K(key, true) => down.push(key),
+                    K(key, false) => down.retain(|held| *held != key),
+                    _ => unreachable!(),
+                }
+            }
+            assert!(down.is_empty(), "{down:?} after {sent} events");
+        }
+    }
+
+    #[test]
+    fn a_held_key_that_did_not_come_back_is_not_held() {
+        let mut s = simulator();
+        s.key_down(Key::A).unwrap();
+        s.backend_ref().take_at_once(Some(1));
+        let failed = s.strokes(&[PLAIN], &mut || true);
+        assert_eq!(failed.pressed, 0);
+        assert!(s.held_keys().is_empty());
     }
 
     #[test]

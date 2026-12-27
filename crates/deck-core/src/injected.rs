@@ -224,6 +224,8 @@ struct State {
     lacks_exact: bool,
     /// How many [`Sending`] there are.
     sending: usize,
+    /// How many [`Private`] there are.
+    private: usize,
     /// When the last of them ended.
     ended: Option<u32>,
     epoch: u64,
@@ -352,6 +354,17 @@ impl Drop for Sending {
     }
 }
 
+/// While this exists, the keys are what somebody typed. See [`OwnInput::private`].
+#[must_use = "it ends when dropped"]
+pub struct Private(OwnInput);
+
+impl Drop for Private {
+    fn drop(&mut self) {
+        let mut state = self.0.state();
+        state.private = state.private.saturating_sub(1);
+    }
+}
+
 /// Forgets a note unless its key was written, however the writing ended.
 struct Writing<'a> {
     own: &'a OwnInput,
@@ -412,6 +425,14 @@ impl OwnInput {
         state.epoch += 1;
         drop(state);
         Sending(self.clone())
+    }
+
+    /// Says that the keys from now on are what the user typed, until the result is dropped. A key that
+    /// can run no shortcut is not remembered then, so that the text does not stay in memory. It still
+    /// goes out as ever, but [`Self::was_sent`] does not know it.
+    pub fn private(&self) -> Private {
+        self.state().private += 1;
+        Private(self.clone())
     }
 
     /// Whether this key, with what the deck holds, could run a shortcut that is in force.
@@ -495,7 +516,9 @@ impl OwnInput {
             used_by: Vec::new(),
         };
         let note = sent.id;
-        state.notes.push_back(sent);
+        if is_awaited || state.private == 0 {
+            state.notes.push_back(sent);
+        }
         Writing { own: self, note }
     }
 
@@ -1253,6 +1276,24 @@ mod tests {
         assert!(!desk.own.is_echo(5, Some(desk.now() + 30)));
         assert!(!desk.own.is_echo(5, None));
         assert!(!desk.own.is_echo(77, Some(desk.now())), "not ours");
+    }
+
+    #[test]
+    fn what_somebody_typed_is_not_remembered() {
+        let desk = Desk::new();
+        desk.bind(Source::Portal, &[(1, "Ctrl+F13"), (2, "Ctrl+F14")]);
+        let private = desk.own.private();
+        desk.tap(A);
+        assert!(!desk.own.was_sent(A, desk.now()));
+        assert!(desk.own.state().notes.is_empty());
+        // Its echo has to be known.
+        desk.press(ControlLeft);
+        desk.tap(F13);
+        desk.release(ControlLeft);
+        assert!(desk.echoes(1) && !desk.echoes(2));
+        drop(private);
+        desk.tap(A);
+        assert!(desk.own.was_sent(A, desk.now()));
     }
 
     #[test]
