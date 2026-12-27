@@ -376,14 +376,14 @@ mod tests {
             include_str!("inspector.rs"),
             include_str!("audio.rs"),
             include_str!("output.rs"),
-            include_str!("recordings.rs"),
+            include_str!("../media/recordings.rs"),
             include_str!("widgets.rs"),
             include_str!("add.rs"),
             include_str!("undo.rs"),
             include_str!("split.rs"),
             include_str!("thumbs.rs"),
-            include_str!("player/text_panel.rs"),
-            include_str!("player/effects_panel.rs"),
+            include_str!("../media/player/text_panel.rs"),
+            include_str!("../media/player/effects_panel.rs"),
         ];
         let mut names: Vec<&str> = [
             SourceKind::Display,

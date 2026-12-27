@@ -12,12 +12,16 @@ mod fields;
 mod geometry;
 pub(crate) mod heard_twice;
 mod inspector;
+#[path = "../media/library.rs"]
 mod library;
 mod meters;
+#[path = "../media/moving.rs"]
 mod moving;
 mod output;
 mod picture;
+#[path = "../media/player/mod.rs"]
 pub mod player;
+#[path = "../media/recordings.rs"]
 mod recordings;
 mod sharing;
 mod sound;
@@ -27,8 +31,10 @@ mod stage;
 mod studio;
 mod text;
 mod thumbs;
+#[path = "../media/timeline.rs"]
 pub mod timeline;
 mod undo;
+#[path = "../media/versions.rs"]
 mod versions;
 mod widgets;
 
