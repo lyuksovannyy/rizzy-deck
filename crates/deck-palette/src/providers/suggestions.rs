@@ -15,6 +15,9 @@ pub enum FetchError {
     /// The request failed.
     #[error("{0}")]
     Request(String),
+    /// The server answered, with a status other than success. 429 means that it was asked too often.
+    #[error("the server refused (status {0})")]
+    Status(u16),
     /// The answer is not in the OpenSearch format.
     #[error("the suggestions cannot be read: {0}")]
     Format(String),
@@ -71,7 +74,10 @@ impl Default for HttpFetch {
 #[cfg(feature = "http")]
 impl Fetch for HttpFetch {
     fn get(&self, url: &str) -> Result<String, FetchError> {
-        let failed = |error: ureq::Error| FetchError::Request(error.to_string());
+        let failed = |error: ureq::Error| match error {
+            ureq::Error::StatusCode(status) => FetchError::Status(status),
+            error => FetchError::Request(error.to_string()),
+        };
         let mut response = self.agent.get(url).call().map_err(failed)?;
         let body = response.body_mut().with_config().limit(Self::MAX_BYTES);
         body.read_to_string().map_err(failed)
