@@ -211,6 +211,32 @@ impl Waveform {
         Ok(waveform)
     }
 
+    /// The same for a sound that somebody else reads. `next` gives left and right samples of `sample_rate`, one block
+    /// after the other, and none at the end; `None` from it gives all of it up, and nothing is cached.
+    pub fn load_or_collect(
+        cache: impl AsRef<Path>,
+        sample_rate: u32,
+        next: &mut dyn FnMut(&mut Vec<f32>) -> Option<()>,
+    ) -> Option<Self> {
+        let cache = cache.as_ref();
+        if let Some(waveform) = Self::load(cache) {
+            return Some(waveform);
+        }
+        let mut builder = Builder::new();
+        let mut block = Vec::new();
+        loop {
+            block.clear();
+            next(&mut block)?;
+            if block.is_empty() {
+                break;
+            }
+            builder.push(&block);
+        }
+        let waveform = builder.finish(sample_rate);
+        waveform.store(cache);
+        Some(waveform)
+    }
+
     fn load(cache: &Path) -> Option<Self> {
         match load_json::<Self>(cache) {
             Ok(waveform) => Some(waveform).filter(Self::is_valid),
@@ -348,6 +374,27 @@ mod tests {
         assert!(cache.exists());
         let known = Waveform::load_or_compute_while(&path, &cache, &|| false).unwrap();
         assert_eq!(known, made);
+    }
+
+    #[test]
+    fn a_sound_can_be_read_by_somebody_else() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("c.json");
+        let given_up = Waveform::load_or_collect(&cache, 48_000, &mut |_| None);
+        assert!(given_up.is_none() && !cache.exists());
+        let mut left = 10;
+        let mut next = |block: &mut Vec<f32>| {
+            if left > 0 {
+                left -= 1;
+                block.resize(9600, 0.5);
+            }
+            Some(())
+        };
+        let made = Waveform::load_or_collect(&cache, 48_000, &mut next).unwrap();
+        assert_eq!(made.duration(), Duration::from_secs(1));
+        assert_eq!(made.max_level(), 0.5);
+        let known = Waveform::load_or_collect(&cache, 48_000, &mut |_| None);
+        assert_eq!(known, Some(made));
     }
 
     #[test]

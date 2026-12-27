@@ -5,7 +5,7 @@
 //! needs no file to be opened again.
 
 use super::media::{Halt, Media, PictureAsk, PictureStream, SoundAsk, SoundInput, SoundStream};
-use super::sound::{SOUND_RATE, frame_at, time_of};
+use super::sound::{SOUND_RATE, frame_at, run_in_from, time_of};
 use super::strip::within;
 use super::take::{Part, Sound, Tile};
 use crate::error::RecorderError;
@@ -31,7 +31,7 @@ const OPEN_EARLY: Duration = Duration::from_secs(2);
 const BLOCK: usize = SOUND_RATE as usize / 100;
 /// Blocks that wait in the queue, and as many again in the player.
 const BLOCKS_AHEAD: usize = 40;
-/// Frames that were heard and are kept: half a second.
+/// Frames that were heard and are kept: half a second, and more if there are effects.
 const FRAMES_BEHIND: u64 = SOUND_RATE as u64 / 2;
 
 fn spawn(name: &str, work: impl FnOnce() + Send + 'static) -> Result<JoinHandle<()>, String> {
@@ -293,8 +293,14 @@ enum SoundItem {
 pub(super) struct SoundFeed {
     /// The places in [`Take::sounds`](super::Take::sounds).
     pub sounds: Vec<usize>,
-    /// The first frame that is there, counted from the start of the take.
+    /// The first frame that is to be heard, counted from the start of the take.
     pub start: u64,
+    /// The first one that is there. What lies between is for the effects, which have to hear it first.
+    from: u64,
+    /// How many frames before the cursor are kept.
+    behind: u64,
+    /// How much further than the cursor the effects read, as what they do comes out later.
+    pub ahead: u64,
     /// The next frame that is wanted.
     pub cursor: u64,
     items: Receiver<SoundItem>,
@@ -313,9 +319,11 @@ impl SoundFeed {
         media: Arc<dyn Media>,
         all: &[Sound],
         sounds: Vec<usize>,
-        start: u64,
+        (start, run_in): (u64, u64),
         wake: Wake,
     ) -> Self {
+        let from = run_in_from(start, run_in);
+        let from = if run_in == 0 { start } else { from };
         let (sender, items) = flume::bounded(BLOCKS_AHEAD);
         let halt = Halt::default();
         let reader = SoundReader {
@@ -326,7 +334,7 @@ impl SoundFeed {
             halt: halt.clone(),
             wake,
         };
-        let reader = spawn("deck-sounds", move || reader.run(start));
+        let reader = spawn("deck-sounds", move || reader.run(from));
         let mut problems = Vec::new();
         let reader = reader
             .map_err(|problem| {
@@ -337,10 +345,13 @@ impl SoundFeed {
             broken: problems.iter().map(|(index, _)| *index).collect(),
             sounds,
             start,
+            from,
+            behind: FRAMES_BEHIND + run_in,
+            ahead: 0,
             cursor: start,
             items,
             blocks: VecDeque::new(),
-            end: start,
+            end: from,
             problems,
             halt,
             reader,
@@ -381,7 +392,7 @@ impl SoundFeed {
 
     /// Whether this sound is known to be played by it.
     pub fn plays(&self, index: usize) -> bool {
-        self.end > self.start && self.sounds.contains(&index) && !self.broken.contains(&index)
+        self.end > self.from && self.sounds.contains(&index) && !self.broken.contains(&index)
     }
 
     /// How many frames are there from the cursor on. All of them if there are no sounds, as silence needs no
@@ -389,35 +400,49 @@ impl SoundFeed {
     pub fn available(&self) -> u64 {
         match self.sounds.is_empty() || self.reader.is_none() {
             true => u64::MAX,
-            false => self.end.saturating_sub(self.cursor),
+            false => self.end.saturating_sub(self.cursor + self.ahead),
         }
+    }
+
+    /// The first frame that is still there.
+    pub fn first(&self) -> u64 {
+        self.blocks.front().map_or(self.from, |(start, _)| *start)
+    }
+
+    /// Whether there is enough before this frame for effects that have to hear so much.
+    pub fn reaches_back(&self, frame: u64, run_in: u64) -> bool {
+        run_in == 0
+            || self.sounds.is_empty()
+            || self.reader.is_none()
+            || self.first() <= run_in_from(frame, run_in)
     }
 
     /// Goes to a frame that is still or already there. False if it is not.
     pub fn go_to(&mut self, frame: u64) -> bool {
-        let first = self.blocks.front().map_or(self.start, |(start, _)| *start);
         let is_silent = self.sounds.is_empty() || self.reader.is_none();
-        let is_there = is_silent || (first..=self.end).contains(&frame);
+        // It is on its way to where it starts.
+        let end = self.end.max(self.start);
+        let is_there = is_silent || (self.first()..=end).contains(&frame);
         if is_there {
             self.cursor = frame;
         }
         is_there
     }
 
-    /// Writes left and right of one of the sounds, from the cursor on.
-    pub fn copy(&self, place: usize, stereo: &mut [f32]) {
+    /// Writes left and right of one of the sounds, from this frame on.
+    pub fn copy(&self, place: usize, first: u64, stereo: &mut [f32]) {
         stereo.fill(0.0);
         let channels = 2 * self.sounds.len();
-        let last = self.cursor + (stereo.len() / 2) as u64;
+        let last = first + (stereo.len() / 2) as u64;
         for (start, block) in &self.blocks {
             let end = start + (block.len() / channels) as u64;
-            let (from, to) = (self.cursor.max(*start), last.min(end));
+            let (from, to) = (first.max(*start), last.min(end));
             if from >= to {
                 continue;
             }
             let block =
                 &block[(from - start) as usize * channels..(to - start) as usize * channels];
-            let out = &mut stereo[2 * (from - self.cursor) as usize..];
+            let out = &mut stereo[2 * (from - first) as usize..];
             for (frame, out) in block.chunks_exact(channels).zip(out.as_chunks_mut::<2>().0) {
                 *out = [frame[2 * place], frame[2 * place + 1]];
             }
@@ -428,7 +453,7 @@ impl SoundFeed {
     pub fn skip(&mut self, frames: usize) {
         self.cursor += frames as u64;
         while let Some((_, (second, _))) = self.blocks.front().zip(self.blocks.get(1))
-            && second + FRAMES_BEHIND <= self.cursor
+            && second + self.behind <= self.cursor
         {
             self.blocks.pop_front();
         }
@@ -647,7 +672,7 @@ mod tests {
         let take = take(&[(640, 360)], 1);
         let media = Arc::new(FakeMedia::of(&take));
         let feed = PictureFeed::open(media.clone(), &take.tiles[0], SECOND, SETUP, quiet());
-        let sound = SoundFeed::open(media.clone(), &take.sounds, vec![0], 0, quiet());
+        let sound = SoundFeed::open(media.clone(), &take.sounds, vec![0], (0, 0), quiet());
         until("the streams", || media.open_streams() == 2);
         std::thread::sleep(Duration::from_millis(30));
         join(feed.close());
@@ -701,14 +726,14 @@ mod tests {
         let media = FakeMedia::of(&take);
         let start = 47_000;
         let media_ = Arc::new(media.clone());
-        let mut feed = SoundFeed::open(media_, &take.sounds, vec![1, 2], start, quiet());
+        let mut feed = SoundFeed::open(media_, &take.sounds, vec![1, 2], (start, 0), quiet());
         until("a tenth of a second", || {
             feed.pull();
             feed.available() >= 4800
         });
         let read = |feed: &SoundFeed, place| {
             let mut stereo = vec![9.0; 2 * 2000];
-            feed.copy(place, &mut stereo);
+            feed.copy(place, feed.cursor, &mut stereo);
             stereo
         };
         for place in [0, 1] {
@@ -733,7 +758,7 @@ mod tests {
         let file = &take.sounds[1].parts[0].file;
         media.change(file, |file| file.broken = Some("Oh no".into()));
         let media_ = Arc::new(media.clone());
-        let mut feed = SoundFeed::open(media_, &take.sounds, vec![0, 1, 2], 4800, quiet());
+        let mut feed = SoundFeed::open(media_, &take.sounds, vec![0, 1, 2], (4800, 0), quiet());
         until("the others", || {
             feed.pull();
             feed.available() >= 480
@@ -743,7 +768,7 @@ mod tests {
         let wanted = [sample_at(4800), 0.0, sample_at(4800)];
         for (place, wanted) in wanted.into_iter().enumerate() {
             let mut stereo = [9.0; 2];
-            feed.copy(place, &mut stereo);
+            feed.copy(place, feed.cursor, &mut stereo);
             assert_eq!(stereo, [wanted, -wanted]);
         }
         join(feed.close());
@@ -751,9 +776,35 @@ mod tests {
     }
 
     #[test]
+    fn effects_get_what_was_before_and_what_comes_after() {
+        let take = take(&[], 1);
+        let media = FakeMedia::of(&take);
+        let all: Arc<dyn Media> = Arc::new(media.clone());
+        let mut feed = SoundFeed::open(all, &take.sounds, vec![0], (100_000, 48_000), quiet());
+        feed.ahead = 959;
+        // It is not opened again while it is on its way.
+        assert!(feed.go_to(100_000) && feed.reaches_back(100_000, 48_000));
+        assert!(!feed.reaches_back(100_000, 96_000));
+        until("the sound", || {
+            feed.pull();
+            feed.available() >= 480
+        });
+        assert!(feed.end >= 100_000 + 959 + 480);
+        // From the start of a block of 10 ms.
+        assert_eq!(feed.first(), 51_840);
+        let mut stereo = [0.0; 2];
+        feed.copy(0, 52_000, &mut stereo);
+        assert_eq!(stereo[0], sample_at(52_000));
+        // So much stays behind.
+        feed.skip(480);
+        assert!(feed.reaches_back(feed.cursor, 48_000));
+        join(feed.close());
+    }
+
+    #[test]
     fn without_sounds_there_is_as_much_silence_as_one_wants() {
         let media = Arc::new(FakeMedia::default());
-        let mut feed = SoundFeed::open(media, &[], Vec::new(), 100, quiet());
+        let mut feed = SoundFeed::open(media, &[], Vec::new(), (100, 0), quiet());
         assert!(feed.available() > 1 << 40 && feed.go_to(3));
         join(feed.close());
     }

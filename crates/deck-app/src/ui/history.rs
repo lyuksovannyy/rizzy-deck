@@ -58,6 +58,12 @@ impl<T: Clone> History<T> {
         Some(earlier)
     }
 
+    /// The state before the last change, which is given up as if it had never been made: nothing brings it back.
+    pub fn give_up(&mut self) -> Option<T> {
+        self.last = None;
+        self.past.pop()
+    }
+
     /// The state that was undone last.
     pub fn redo(&mut self, now: &T) -> Option<T> {
         let later = self.future.pop()?;
@@ -115,5 +121,8 @@ mod tests {
         history.record(named("a"), "drag", later(10));
         assert_eq!(history.undo(&named("ab")).unwrap(), "a");
         assert_eq!(history.undo(&named("a")).unwrap(), "");
+        history.record(named("b"), "drag", later(20));
+        assert_eq!(history.give_up().unwrap(), "b");
+        assert!(!history.can_undo() && !history.can_redo());
     }
 }

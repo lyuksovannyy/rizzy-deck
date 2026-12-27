@@ -178,9 +178,6 @@ impl Saver<'_> {
             to,
             ..
         } = self.job;
-        if let Some(what) = edit.not_yet_saved() {
-            return Err(RecorderError::NotYet(what));
-        }
         if !matches!(to, SaveTo::Elsewhere { .. }) && !store.keeps_edits() {
             return Err(RecorderError::NotKept);
         }

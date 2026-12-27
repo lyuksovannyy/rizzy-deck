@@ -24,8 +24,9 @@ use deck_core::paths::Paths;
 use deck_core::settings::{Section, SettingDescriptor, SettingsStore};
 use deck_recorder::takes::{
     Arrangement, Edit, EditsFile, FfmpegMedia, FfmpegWriter, FileSettings, FileWriter, Halt,
-    LayoutMode, Media, OnPictures, Player, SaveEnd, SaveJob, SaveNews, SaveProgress, SaveTo,
-    SoundMaker, Take, TakeStore, TakeView, VERSIONS_FOLDER, save,
+    LayoutMode, Media, OnPictures, Part, Player, SOUND_RATE, SaveEnd, SaveJob, SaveNews,
+    SaveProgress, SaveTo, SoundAsk, SoundInput, SoundMaker, Take, TakeStore, TakeView,
+    VERSIONS_FOLDER, save,
 };
 use deck_recorder::{EncoderCatalog, Ffmpeg, Manifest, RecorderError, RecorderSettings};
 use deck_soundboard::Waveform;
@@ -149,10 +150,17 @@ fn hash_of(what: &impl Hash) -> String {
     format!("{:016x}", hasher.finish())
 }
 
-/// The name of the picture of a sound: another one once the file is another.
-fn waveform_name(file: &Path) -> Option<String> {
+/// The largest video whose sound is drawn. All of it has to be read for that, as the sound lies between the pictures.
+const LARGEST_DRAWN: u64 = 2 << 30;
+
+/// The name of the picture of a sound: another one once the file is another. `stream` is its place in a video.
+fn waveform_name(file: &Path, stream: Option<usize>) -> Option<String> {
     let data = file.metadata().ok()?;
-    let name = hash_of(&(file, data.len(), data.modified().ok()));
+    let what = (file, data.len(), data.modified().ok());
+    let name = match stream {
+        Some(stream) => hash_of(&(what, stream)),
+        None => hash_of(&what),
+    };
     Some(format!("{name}.json"))
 }
 
@@ -289,11 +297,65 @@ impl Playback {
     pub fn waveform(&self, folder: &Path, file: &Path, halt: &Halt) -> Option<Waveform> {
         // Dropped last, when the file is closed.
         let _reads = self.0.reading.begin(folder, halt)?;
-        let cache = self.waveforms_of(folder).join(waveform_name(file)?);
+        let cache = self.waveforms_of(folder).join(waveform_name(file, None)?);
         let goes_on = || !halt.is_set();
         Waveform::load_or_compute_while(file, cache, &goes_on)
             .inspect_err(|error| log::info!("no picture of {}: {error}", file.display()))
             .ok()?
+    }
+
+    /// The same for a sound in the file of a video, in a recording of this length. `None` also for a file so large that
+    /// the disk would be busy for too long.
+    pub fn waveform_in_video(
+        &self,
+        folder: &Path,
+        part: &Part,
+        length: Duration,
+        halt: &Halt,
+    ) -> Option<Waveform> {
+        /// A tenth of a second.
+        const BLOCK: usize = SOUND_RATE as usize / 10;
+        // Dropped last, when the file is closed.
+        let _reads = self.0.reading.begin(folder, halt)?;
+        let cache = waveform_name(&part.file, Some(part.stream))?;
+        let cache = self.waveforms_of(folder).join(cache);
+        let mut left = length.saturating_sub(part.file_start).as_millis() / 100;
+        let mut stream = None;
+        Waveform::load_or_collect(cache, SOUND_RATE, &mut |block| {
+            if halt.is_set() {
+                return None;
+            }
+            if left == 0 {
+                return Some(());
+            }
+            left -= 1;
+            if stream.is_none() {
+                if part.file.metadata().ok()?.len() > LARGEST_DRAWN {
+                    return None;
+                }
+                let sound = SoundInput {
+                    file: part.file.clone(),
+                    stream: part.stream,
+                    file_start: part.file_start,
+                };
+                let ask = SoundAsk {
+                    at: part.file_start,
+                    sounds: vec![sound],
+                };
+                let opened = self.media().ok()?.sounds(&ask).ok()?;
+                halt.watch(opened.stopper());
+                stream = Some(opened);
+            }
+            block.resize(2 * BLOCK, 0.0);
+            let read = stream.as_mut()?.read(block);
+            read.inspect_err(|error| {
+                log::info!(
+                    "no picture of the sound in {}: {error}",
+                    part.file.display()
+                );
+            })
+            .ok()
+        })
     }
 
     fn waveforms_of(&self, folder: &Path) -> PathBuf {

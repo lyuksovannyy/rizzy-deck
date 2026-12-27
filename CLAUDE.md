@@ -47,7 +47,7 @@ GPUI. Every other crate is UI-free, so it builds and tests in seconds.
 | `deck-routing` | Virtual audio devices, per-app stream routing, microphone rules per OS |
 | `deck-soundboard` | Sound library, decoding, playback voices |
 | `deck-capture` | Screen, window, camera and audio capture per OS, and single pictures of the screen |
-| `deck-recorder` | Scenes, compositor, encoders, per-source recording, instant replay, playing recordings (`takes`) |
+| `deck-recorder` | Scenes, compositor, encoders, per-source recording, instant replay, playing and editing recordings (`takes`) |
 | `deck-vcam` | Virtual camera output |
 | `deck-vision` | Reading pictures on this machine: QR codes and barcodes and what is in them, text through the Tesseract program, its languages and how to install them. What was read is never logged |
 | `deck-sunbird` | Protocol and receiver for Discord sources; the Sunbird plugin is in `sunbird-plugin/` |

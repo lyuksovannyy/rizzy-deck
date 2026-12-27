@@ -764,7 +764,6 @@ pub fn take(videos: &[(u32, u32)], sounds: usize) -> Take {
 mod tests {
     use super::*;
     use crate::scene::{Scene, SceneItem};
-    use crate::takes::tile_source;
 
     const SECOND: Duration = Duration::from_secs(1);
 
@@ -784,7 +783,7 @@ mod tests {
         for number in [None, Some(0), Some(1), Some(599), Some(65_534)] {
             let picture = numbered(number, CanvasSize::new(320, 180), SECOND).unwrap();
             assert_eq!(picture_number(&picture), number);
-            let source = tile_source("x");
+            let source = crate::SourceSpec::Display { id: "x".into() };
             let mut scene = Scene::new("");
             let item = SceneItem::new(source, 0.0, 0.0, 1920.0, 1080.0);
             scene = scene.with_item(item);

@@ -131,7 +131,17 @@ Arch does not start on Debian 13 or Ubuntu 24.04. The script says so, and instal
   pictures, sounds and your marks, or with I and O. It applies to every file of the recording. Saving makes the
   next version (v2, v3 and so on) and leaves the original alone; the versions are listed with the recording and
   play like it. "Save in place" overwrites the original after a question, which cannot be undone, and "Save as"
-  puts the files into another folder. Texts and effects are for a later release.
+  puts the files into another folder.
+- **Texts on recordings**: press T while editing to put a text on a video, from the picture that is shown. Move
+  it on the video, pull its corners and sides, and drag its bar on the timeline. It is saved into the file of the
+  video it is on, looking as it does in the player; that video is encoded again, the others are not.
+  A right click on a text, in the video, the list or the timeline, or Shift+F10 opens what can be done with it.
+- **Effects on recordings**: under Effects, each video has brightness, contrast, saturation, blur and a crop, and
+  each sound a volume, "Reduce noise" and "Even out volume", also a sound inside a video. The whole recording can
+  fade in and out, and a video or a sound can be left out of what is saved. You see and hear every change at once,
+  and the saved files look and sound the same. A changed sound keeps its sample rate, and mono stays mono. A file
+  that ends before its time is not saved as if it were whole. Blurred text can sometimes still be read: crop away
+  what is secret.
 - **Virtual camera**: other programs see the scene, or another one of your scenes, as a webcam.
 - **AI**: the Anthropic API, any OpenAI-compatible server (OpenAI, OpenRouter, Ollama, LM Studio and others),
   and command line tools such as `claude` and `codex`.
@@ -140,6 +150,8 @@ Arch does not start on Debian 13 or Ubuntu 24.04. The script says so, and instal
 ![The recordings with their previews, and one with three videos in the player](docs/screenshots/recorder-recordings.png)
 
 ![A recording being trimmed on the timeline](docs/screenshots/player-trim.png)
+
+![The effects on one of three videos, another of which is left out](docs/screenshots/player-effects-large.png)
 
 ![A text that was read on the screen, with a word that may be wrong](docs/screenshots/scan-text.png)
 
@@ -186,6 +198,8 @@ Arch does not start on Debian 13 or Ubuntu 24.04. The script says so, and instal
 | Split recording: each screen, window, camera and sound in a file of its own, without a scene | Partly: tested with made-up sources and ffmpeg, no real screen yet | Not run, needs ffmpeg | Not run, needs ffmpeg |
 | Playing recordings, their layouts and moving previews | Partly: the player ran in a nested KDE session (Wayland) with a private sound output and a copy of a real recording; the page is tested without a display, with ffmpeg reading that copy, too; reading every sound format the recorder writes is tested with short files, without the page. Not yet used in a real window or heard through a real device; needs ffmpeg | Not run, needs ffmpeg | Not run, needs ffmpeg |
 | Trimming recordings, versions, saving in place and elsewhere | Partly: saving is tested with ffmpeg and short made-up files, the page without a display and with stand-ins for the files. Nobody has seen it in a real window or saved a long recording with it yet; needs ffmpeg | Not run, needs ffmpeg | Not run, needs ffmpeg |
+| Texts on recordings | Partly: a saved file is compared with the picture in the player, with ffmpeg and short made-up files; adding, moving and typing is tested without a display. Nobody has seen it in a real window or saved a long recording with it yet; needs ffmpeg | Not run, needs ffmpeg | Not run, needs ffmpeg |
+| Effects on recordings | Partly: saved files are compared with the pictures and the sound of the player, with ffmpeg and short made-up files; the controls are tested without a display. Nobody has seen or heard it in a real window or on a real recording yet; needs ffmpeg | Not run, needs ffmpeg | Not run, needs ffmpeg |
 | Hardware encoders | NVENC works; others were not used for a recording | Not run | Not run |
 | Virtual camera | Partly: read back with ffmpeg and GStreamer, not tried in a browser or a call | Not run; the installer or a button registers it on Windows 11, Windows 10 needs OBS Studio | Not run; an own camera in a signed app, else OBS Studio 30 or later |
 | AI: command line tools and Ollama | `claude`, `codex`, `omp`, `opencode` and Ollama work; `pi` and `gemini` were not run | Not run | Not run |

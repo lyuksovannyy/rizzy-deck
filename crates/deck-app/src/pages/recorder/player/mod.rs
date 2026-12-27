@@ -9,6 +9,8 @@
 //! - `tracks` lists the videos and sounds.
 //! - `actions` has what can be done with one of them.
 //! - `editing` trims the recording, with a [timeline](super::timeline) in the place of the time.
+//! - `effects` changes how single videos and sounds look and sound, with the controls in `effects_panel`.
+//! - `texts` puts texts on the videos and moves them there, and `text_panel` lists them and changes the rest.
 //! - `saving` makes versions and copies of it, and plays the versions.
 //! - [`keys`] has all keys.
 //!
@@ -17,9 +19,13 @@
 
 mod actions;
 mod editing;
+pub mod effects;
+mod effects_panel;
 pub mod keys;
 mod saving;
 mod stage;
+mod text_panel;
+mod texts;
 mod tracks;
 mod transport;
 
@@ -31,6 +37,7 @@ use self::editing::Editing;
 use self::keys::{Press, When};
 use self::saving::SaveAct;
 use self::stage::Arranging;
+use self::texts::TextAct;
 use super::library::Session;
 use super::picture::to_picture;
 use super::text::count;
@@ -43,7 +50,7 @@ use deck_core::flume;
 use deck_recorder::takes::{
     Edit, EditsFile, Halt, LayoutMode, MAX_SOUNDS, Media, OpenedTake, PlayView, Player,
     PlayerEvent, PlayerState, ProblemWith, Seek, Shown, StageSize, Take, TakeStore, TakeView,
-    ranks,
+    TextBox, Tile, ranks,
 };
 use deck_recorder::{CanvasSize, Manifest, RecorderError};
 use gpui_kit::base::TestSupportExt as _;
@@ -76,6 +83,11 @@ pub enum PlayerRequest {
 #[derive(Clone, PartialEq, Default, Debug, gpui_kit::Action)]
 #[action(namespace = recording_player)]
 pub struct UndoEdit;
+
+/// Copies the selected text. The page has something else for these keys, too.
+#[derive(Clone, PartialEq, Default, Debug, gpui_kit::Action)]
+#[action(namespace = recording_player)]
+pub struct DuplicateText;
 
 /// The key context while a recording is edited.
 pub(super) const EDITOR: &str = "RecordingEditor";
@@ -191,9 +203,9 @@ impl Render for Part {
     }
 }
 
-/// The newest picture of each video that the page has not taken yet. Older ones are never kept, however
+/// The newest picture of each video that the page has not taken yet, and the texts on it. Older ones are never kept, however
 /// long the main thread is busy.
-type Fresh = Arc<Mutex<BTreeMap<usize, Arc<RenderImage>>>>;
+type Fresh = Arc<Mutex<BTreeMap<usize, (Arc<RenderImage>, Vec<TextBox>)>>>;
 
 /// A player that is open, and what it tells.
 struct Open {
@@ -282,6 +294,8 @@ pub struct RecordingPlayer {
     open: Option<Open>,
     state: PlayerState,
     pictures: BTreeMap<usize, Arc<RenderImage>>,
+    /// The texts on these pictures.
+    boxes: BTreeMap<usize, Vec<TextBox>>,
     /// The time the controls show.
     position: Duration,
     /// It plays as soon as it is open.
@@ -312,6 +326,8 @@ pub struct RecordingPlayer {
     volumes: HashMap<String, Entity<SliderState>>,
     tracks_scroll: ScrollHandle,
     standing: Standing,
+    /// That of the page, where the player stands in a row of it.
+    page_scroll: Option<ScrollHandle>,
     is_shown: bool,
     /// The recorder runs, and may hear what is played here.
     is_recording: bool,
@@ -396,6 +412,7 @@ impl RecordingPlayer {
             open: None,
             state: PlayerState::default(),
             pictures: BTreeMap::new(),
+            boxes: BTreeMap::new(),
             position: Duration::ZERO,
             plays_soon: false,
             is_seeking: false,
@@ -414,6 +431,7 @@ impl RecordingPlayer {
             volumes: HashMap::new(),
             tracks_scroll: ScrollHandle::new(),
             standing: Standing::Beside,
+            page_scroll: None,
             is_shown: true,
             is_recording: false,
             focus: cx.focus_handle(),
@@ -452,6 +470,7 @@ impl RecordingPlayer {
         self.loading = None;
         self.open = None;
         self.pictures.clear();
+        self.boxes.clear();
         self.state = PlayerState::default();
         self.position = at;
         self.is_seeking = false;
@@ -623,8 +642,11 @@ impl RecordingPlayer {
         let pictures = {
             let fresh = fresh.clone();
             move |shown: Shown| {
-                let new = shown.pictures.iter();
-                let new = new.filter_map(|(tile, frame)| Some((*tile, to_picture(frame)?)));
+                let texts: BTreeMap<_, _> = shown.texts.into_iter().collect();
+                let new = shown.pictures.iter().filter_map(|(tile, frame)| {
+                    let boxes = texts.get(tile).cloned().unwrap_or_default();
+                    Some((*tile, (to_picture(frame)?, boxes)))
+                });
                 let new: Vec<_> = new.collect();
                 let mut fresh = fresh.lock().unwrap_or_else(PoisonError::into_inner);
                 fresh.extend(new);
@@ -649,7 +671,10 @@ impl RecordingPlayer {
             edit: Edit::default(),
             _pictures: bridge::deliver(woken, cx, move |this: &mut Self, _, cx| {
                 let mut fresh = fresh.lock().unwrap_or_else(PoisonError::into_inner);
-                this.pictures.append(&mut fresh);
+                for (tile, (picture, boxes)) in std::mem::take(&mut *fresh) {
+                    this.pictures.insert(tile, picture);
+                    this.boxes.insert(tile, boxes);
+                }
                 this.stage.update(cx, |_, cx| cx.notify());
                 if !this.pictures.is_empty() {
                     drop(fresh);
@@ -742,6 +767,7 @@ impl RecordingPlayer {
             self.plays_soon = false;
             self.open = None;
             self.pictures.clear();
+            self.boxes.clear();
             self.state.is_playing = false;
             self.state.is_loading = false;
             self.save();
@@ -757,6 +783,7 @@ impl RecordingPlayer {
         self.store = None;
         self.editing = None;
         self.pictures.clear();
+        self.boxes.clear();
         let loading = self.loading.take();
         Leaving {
             player: self.open.take().map(|open| open.player),
@@ -772,7 +799,14 @@ impl RecordingPlayer {
         }
     }
 
-    pub fn set_standing(&mut self, standing: Standing, cx: &mut Context<Self>) {
+    /// `page` is what scrolls the player as a whole, if something does.
+    pub fn set_standing(
+        &mut self,
+        standing: Standing,
+        page: Option<&ScrollHandle>,
+        cx: &mut Context<Self>,
+    ) {
+        self.page_scroll = page.cloned();
         if self.standing != standing {
             self.standing = standing;
             cx.notify();
@@ -929,12 +963,23 @@ impl RecordingPlayer {
         take.map_or_else(Vec::new, |take| take.shown_tiles(&self.view))
     }
 
+    /// The size by which a video is laid out: what is left of it after cropping.
+    fn shape_of(&self, tile: &Tile) -> (u32, u32) {
+        let size = match self.is_editing() {
+            true => tile.size_with(&self.edit),
+            false => tile.size(),
+        };
+        size.unwrap_or((1280, 720))
+    }
+
     /// The video with this rank among those that are on, for the number keys.
     fn ranked(&self, rank: usize) -> Option<usize> {
         let take = self.take.as_ref()?;
         let videos = self.videos();
-        let sizes = videos.iter().map(|tile| take.tiles[*tile].size());
-        let sizes: Vec<_> = sizes.map(|size| size.unwrap_or((1280, 720))).collect();
+        let sizes: Vec<_> = videos
+            .iter()
+            .map(|tile| self.shape_of(&take.tiles[*tile]))
+            .collect();
         ranks(&sizes).get(rank).map(|input| videos[*input])
     }
 
@@ -942,6 +987,13 @@ impl RecordingPlayer {
     pub fn show_alone(&mut self, tile: Option<usize>, cx: &mut Context<Self>) {
         self.is_used = true;
         self.solo = tile.filter(|_| tile != self.solo);
+        if let Some(editing) = &mut self.editing
+            && let Some(solo) = self.solo
+            && editing.tab == effects::Tab::Effects
+        {
+            // It is the one that is looked at.
+            editing.effects.target = Some(effects::Target::Video(solo));
+        }
         self.sync_timeline(cx);
         cx.notify();
     }
@@ -1008,23 +1060,49 @@ impl RecordingPlayer {
     }
 
     fn on_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_in_fields(window, cx) {
+            let modifiers = event.keystroke.modifiers;
+            if crate::builtin_keys::STEP_BACK.pressed(&event.keystroke) {
+                self.focus.focus(window, cx);
+                cx.stop_propagation();
+                return;
+            }
+            // What is typed is for the field.
+            if !(modifiers.secondary(cx) || modifiers.control || modifiers.alt) {
+                return;
+            }
+        }
         let now = match (&self.arranging, &self.editing) {
             (Some(_), _) => When::Arranging,
+            (None, Some(_)) if self.are_keys_for_text(window, cx) => When::OnText,
             (None, Some(_)) => When::Editing,
             (None, None) => When::Watching,
         };
         let Some(press) = keys::pressed(&event.keystroke, now) else {
             return;
         };
-        // On a button Space presses that button, and nothing else. An edge of the timeline is no button.
+        // On a button Space and Enter press that button, and nothing else. An edge of the timeline is no button.
         let on_edge = (self.editing.as_ref())
             .is_some_and(|editing| editing.timeline.read(cx).has_keyboard(window));
-        if press == Press::Play && !self.focus.is_focused(window) && !on_edge {
+        let is_button = matches!(press, Press::Play | Press::Text(TextAct::Type));
+        let on_list = self.is_on_texts(window) || self.is_on_effects(window);
+        let has_keys = self.focus.is_focused(window) || on_edge || on_list;
+        if is_button && !has_keys {
             return;
         }
         if self.press(press, event.is_held, window, cx) {
             cx.stop_propagation();
         }
+    }
+
+    /// Whether a text is selected and keys are about it. While something else has the keyboard on the page with the
+    /// effects, nobody means a text there.
+    fn are_keys_for_text(&self, window: &Window, cx: &App) -> bool {
+        let on_edge = (self.editing.as_ref())
+            .is_some_and(|editing| editing.timeline.read(cx).has_keyboard(window));
+        let is_elsewhere = self.tab() == Some(effects::Tab::Effects)
+            && !(self.focus.is_focused(window) || on_edge);
+        self.selected_text().is_some() && !is_elsewhere
     }
 
     /// Does what a key stands for. False if there was nothing to do, and somebody else may want the key.
@@ -1049,7 +1127,9 @@ impl RecordingPlayer {
             | Press::Edit
             | Press::SaveVersion
             | Press::SaveAs
+            | Press::AddText
                 if is_held => {}
+            Press::Text(TextAct::Delete | TextAct::Duplicate | TextAct::Type) if is_held => {}
             Press::Play => self.toggle_play(cx),
             Press::Skip(seconds) => {
                 let by = Duration::from_secs(seconds.unsigned_abs().into());
@@ -1102,6 +1182,17 @@ impl RecordingPlayer {
                     timeline.update(cx, |timeline, cx| timeline.zoom(is_closer, cx));
                 }
             }
+            Press::AddText => match self.text_target() {
+                Some(tile) => self.add_text(tile, cx),
+                None => return false,
+            },
+            Press::MoveText(x, y) => self.nudge_text((x, y), cx),
+            Press::Text(act) => {
+                let Some(id) = self.selected_text().map(|text| text.id.clone()) else {
+                    return false;
+                };
+                self.act_on_text(&id, act, cx);
+            }
             Press::SaveVersion => return self.save_with(SaveAct::Version, window, cx),
             Press::SaveAs => return self.save_with(SaveAct::Elsewhere, window, cx),
         }
@@ -1111,6 +1202,8 @@ impl RecordingPlayer {
     fn step_back(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if self.arranging.is_some() {
             self.leave_arranging_by_one(cx);
+        } else if self.leave_text_by_one(cx) {
+            // A drag, or the selection.
         } else if self.full != FullScreen::Off {
             self.leave_full_screen(window);
         } else if self.solo.is_some() {
@@ -1139,9 +1232,14 @@ impl RecordingPlayer {
     }
 
     fn tell(&mut self) {
+        let mut tracks = self.view.tracks.clone();
+        if self.is_editing() {
+            // What is heard is what is saved, and the volumes for watching are not a part of that.
+            tracks.values_mut().for_each(|track| track.volume_db = 0.0);
+        }
         let view = PlayView {
             tiles: self.rooms.clone(),
-            tracks: self.view.tracks.clone(),
+            tracks,
             volume: self.settings.volume,
             is_muted: self.settings.is_muted,
         };
@@ -1252,6 +1350,11 @@ impl RecordingPlayer {
         if let Some(problem) = self.problem_with(&ProblemWith::Output) {
             add("no-output", Tone::Info, problem, String::new());
         }
+        if let Some(font) = self.missing_font() {
+            let matter =
+                format!("The font \u{201c}{font}\u{201d} is not installed. Another one is used.");
+            add("missing-font", Tone::Info, matter, String::new());
+        }
         for (index, problem) in self.not_kept.iter().enumerate() {
             let id = ["not-kept", "not-kept-edits"][index.min(1)];
             add(id, Tone::Info, problem.clone(), String::new());
@@ -1333,6 +1436,12 @@ impl Render for RecordingPlayer {
             .on_key_down(cx.listener(Self::on_key))
             .on_action(cx.listener(Self::open_menu))
             .on_action(cx.listener(|this, _: &UndoEdit, _, cx| this.undo(false, cx)))
+            .on_action(cx.listener(|this, _: &DuplicateText, window, cx| {
+                if !this.are_keys_for_text(window, cx) {
+                    return;
+                }
+                this.press(Press::Text(TextAct::Duplicate), false, window, cx);
+            }))
             .w_full()
             .when(self.standing == Standing::Beside, |this| this.h_full())
             .flex()

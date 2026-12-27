@@ -382,6 +382,8 @@ mod tests {
             include_str!("undo.rs"),
             include_str!("split.rs"),
             include_str!("thumbs.rs"),
+            include_str!("player/text_panel.rs"),
+            include_str!("player/effects_panel.rs"),
         ];
         let mut names: Vec<&str> = [
             SourceKind::Display,
@@ -398,6 +400,7 @@ mod tests {
         ]
         .map(kind_icon)
         .into();
+        names.extend(["bold", "italic", "highlighter", "text-wrap"]);
         names.extend(["tv-minimal", "mic", "volume-2", "screen-share", "webcam"]);
         for source in sources {
             for start in ["icon(\"", "EmptyState::new(\"", "Lead::Icon(\"", "icon: \""] {

@@ -17,7 +17,7 @@ use super::media::{
     Halt, KeyAsk, Media, PictureAsk, PictureInfo, PictureStream, Probe, SoundAsk, SoundStream,
     Stopper,
 };
-use super::sound::frame_at;
+use super::sound::{SOUND_RATE, frame_at};
 use crate::compositor::BufferPool;
 use crate::error::RecorderError;
 use crate::ffmpeg::{Ffmpeg, last_words};
@@ -32,7 +32,7 @@ use std::ffi::OsString;
 use std::fmt;
 use std::io::{BufRead as _, BufReader, ErrorKind, Read as _, Write as _};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
@@ -57,6 +57,9 @@ const SEEK_FROM: Duration = Duration::from_secs(5);
 const LOOK_LATER: Duration = Duration::from_millis(140);
 /// How many small pictures one process looks up.
 const BATCH: usize = 10;
+/// Decoders of compressed sound need some of it before the first sample is right: their blocks overlap, and some
+/// remember more than that.
+pub(super) const WARM_UP: Duration = Duration::from_secs(1);
 /// The lines of ffmpeg's messages that are kept.
 const WORDS: usize = 20;
 
@@ -221,14 +224,8 @@ impl Media for FfmpegMedia {
         let Some(first) = ask.sounds.first() else {
             return Err(RecorderError::NothingToPlay);
         };
-        let running = self.start(&first.file, sound_args(ask))?;
-        let stop = StopSwitch::default();
-        stop.watch(&running.tree);
-        Ok(Box::new(FfmpegSounds {
-            running,
-            stop,
-            bytes: Vec::new(),
-        }))
+        let running = self.start(&first.file, sound_args(ask, true))?;
+        Ok(Box::new(FfmpegSounds::new(running)))
     }
 }
 
@@ -342,19 +339,24 @@ pub(super) fn on_time(file: &Path) -> &'static str {
     }
 }
 
-fn sound_args(ask: &SoundAsk) -> Vec<OsString> {
+/// If `goes_on`, there is silence after the end of each. Otherwise the first of them that ends ends all.
+pub(super) fn sound_args(ask: &SoundAsk, goes_on: bool) -> Vec<OsString> {
+    let (begin, pad) = (
+        ask.at.saturating_sub(WARM_UP),
+        if goes_on { ",apad" } else { "" },
+    );
     let mut args: Vec<OsString> = Vec::new();
     let mut filter = String::new();
     let first = frame_at(ask.at);
     for (n, sound) in ask.sounds.iter().enumerate() {
-        args.extend(seek_args(ask.at, sound.file_start));
+        args.extend(seek_args(begin, sound.file_start));
         args.push("-vn".into());
         args.push("-i".into());
         args.push(input(&sound.file));
         // What is before the first sample is dropped, and what is missing there is silent.
         filter += &format!(
             "[{n}:a:{}]{}aresample=48000:async=1:first_pts={first},\
-             aformat=sample_fmts=flt:channel_layouts=stereo,apad[a{n}];",
+             aformat=sample_fmts=flt:channel_layouts=stereo{pad}[a{n}];",
             sound.stream,
             on_time(&sound.file),
         );
@@ -428,6 +430,41 @@ impl Said {
             }
         }
         Some(said)
+    }
+}
+
+/// How a sound is in its file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct SoundFormat {
+    /// Samples per second.
+    pub rate: u32,
+    /// One or two. More count as two.
+    pub channels: u32,
+}
+
+impl SoundFormat {
+    /// Those of all sounds of a file, from what ffmpeg prints about it.
+    pub fn all(text: &str) -> Vec<Self> {
+        let lines = text.lines().map(str::trim);
+        let lines = lines.take_while(|line| !line.starts_with("Output #0"));
+        let sounds = lines.filter_map(|line| {
+            let line = line.strip_prefix("Stream #0:")?;
+            Some(line.split_once(": Audio: ")?.1)
+        });
+        let read = |sound: &str| {
+            let mut parts = sound.split(", ");
+            let rate = parts.find_map(|part| part.strip_suffix(" Hz")?.parse().ok());
+            let channels = match parts.next() {
+                Some("mono" | "1 channels") => 1,
+                _ => 2,
+            };
+            Self {
+                // One that is not said stays at the rate that everything here has.
+                rate: rate.unwrap_or(SOUND_RATE),
+                channels,
+            }
+        };
+        sounds.map(read).collect()
     }
 }
 
@@ -515,11 +552,20 @@ impl StopSwitch {
     }
 }
 
+/// What an ffmpeg gets from its standard input.
+pub(super) enum Input {
+    Nothing,
+    Text(String),
+    /// Whatever is written into [`Running::pipe`].
+    Pipe,
+}
+
 /// An ffmpeg that writes to a pipe. It ends when this is dropped.
 pub(super) struct Running {
     child: Child,
     pub(super) tree: Arc<Tree>,
     pub(super) out: Option<ChildStdout>,
+    pub(super) pipe: Option<ChildStdin>,
     words: Arc<Mutex<VecDeque<String>>>,
     /// The first line about something that could not be read, see [`is_about_reading`].
     complaint: Arc<Mutex<Option<String>>>,
@@ -528,26 +574,34 @@ pub(super) struct Running {
 }
 
 impl Running {
-    fn start(command: &mut Command, what: String) -> Result<Self, RecorderError> {
-        Self::start_with(command, what, None)
+    pub(super) fn start(command: &mut Command, what: String) -> Result<Self, RecorderError> {
+        Self::start_with(command, what, Input::Nothing)
     }
 
     /// The same, with something for its standard input.
     pub(super) fn start_with(
         command: &mut Command,
         what: String,
-        input: Option<String>,
+        input: Input,
     ) -> Result<Self, RecorderError> {
         command
             .stdin(match input {
-                Some(_) => Stdio::piped(),
-                None => Stdio::null(),
+                Input::Text(_) | Input::Pipe => Stdio::piped(),
+                Input::Nothing => Stdio::null(),
             })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         let started = deck_process::spawn(command);
         let (mut child, tree) = started.map_err(RecorderError::io(format!("{what}: ffmpeg")))?;
-        if let (Some(mut pipe), Some(input)) = (child.stdin.take(), input) {
+        let mut pipe = child.stdin.take();
+        #[cfg(target_os = "linux")]
+        if let Some(pipe) = &pipe {
+            // As for the other direction below.
+            let _ = rustix::pipe::fcntl_setpipe_size(pipe, 1 << 20);
+        }
+        if let Input::Text(input) = input
+            && let Some(mut pipe) = pipe.take()
+        {
             // It may be more than the pipe holds, and ffmpeg may stop reading because of an error that it is
             // about to report.
             let write = move || drop(pipe.write_all(input.as_bytes()));
@@ -594,6 +648,7 @@ impl Running {
             child,
             tree: Arc::new(tree),
             out,
+            pipe,
             words,
             complaint,
             listener,
@@ -689,6 +744,7 @@ fn without_place(line: &str) -> &str {
 
 impl Drop for Running {
     fn drop(&mut self) {
+        self.pipe = None;
         self.tree.kill();
         if let Err(error) = self.tree.reap(&mut self.child) {
             log::warn!("an ffmpeg did not end: {error}");
@@ -700,14 +756,14 @@ impl Drop for Running {
 }
 
 /// Cuts what comes out of ffmpeg into pictures.
-struct Frames {
+pub(super) struct Frames {
     size: CanvasSize,
     pool: BufferPool,
     last: Option<Bytes>,
 }
 
 impl Frames {
-    fn new(size: CanvasSize) -> Self {
+    pub(super) fn new(size: CanvasSize) -> Self {
         Self {
             size,
             pool: BufferPool::default(),
@@ -728,7 +784,7 @@ impl Frames {
 
     /// The next one, or `None` at the end. One like that before shares its memory, by which the player knows
     /// that nothing has to be drawn: a screen often stands still.
-    fn next(
+    pub(super) fn next(
         &mut self,
         running: &mut Running,
         at: Duration,
@@ -924,31 +980,71 @@ impl PictureStream for FfmpegKeys {
     }
 }
 
-struct FfmpegSounds {
+pub(super) struct FfmpegSounds {
     running: Running,
     stop: StopSwitch,
     bytes: Vec<u8>,
 }
 
-impl SoundStream for FfmpegSounds {
-    fn read(&mut self, out: &mut [f32]) -> Result<(), RecorderError> {
+impl FfmpegSounds {
+    /// What comes out of an ffmpeg with [`sound_args`].
+    pub(super) fn new(running: Running) -> Self {
+        let stop = StopSwitch::default();
+        stop.watch(&running.tree);
+        Self {
+            running,
+            stop,
+            bytes: Vec::new(),
+        }
+    }
+
+    pub(super) fn tree(&self) -> Arc<Tree> {
+        self.running.tree.clone()
+    }
+
+    /// Ends it, and says what it could not read so far.
+    pub(super) fn finish(mut self) -> Option<String> {
+        self.running.tree.kill();
+        // Why it ended is known, but only then everything that it said was heard.
+        let _ = self.running.failure();
+        self.running.complaint()
+    }
+
+    /// [`SoundStream::read`].
+    pub(super) fn fill(&mut self, out: &mut [f32]) -> Result<(), RecorderError> {
+        if self.fill_to_end(out)? < out.len() {
+            // It never ends by itself.
+            return Err(RecorderError::Ffmpeg {
+                what: self.running.what.clone(),
+                message: "it ended too early".to_owned(),
+            });
+        }
+        Ok(())
+    }
+
+    /// The same for one that does end, and says how many samples there were. The rest is silent.
+    pub(super) fn fill_to_end(&mut self, out: &mut [f32]) -> Result<usize, RecorderError> {
         self.bytes.resize(size_of_val(out), 0);
         let len = self.running.read(&mut self.bytes)?;
         if len < self.bytes.len() {
             if self.stop.is_off() {
                 return Err(RecorderError::Closed);
             }
-            // It never ends by itself.
-            let failure = self.running.failure();
-            return Err(failure.unwrap_or_else(|| RecorderError::Ffmpeg {
-                what: self.running.what.clone(),
-                message: "it ended too early".to_owned(),
-            }));
+            if let Some(error) = self.running.failure() {
+                return Err(error);
+            }
+            self.bytes[len..].fill(0);
         }
         for (sample, bytes) in out.iter_mut().zip(self.bytes.as_chunks::<4>().0) {
             *sample = f32::from_le_bytes(*bytes);
         }
-        Ok(())
+        Ok(len / size_of::<f32>())
+    }
+}
+
+impl SoundStream for FfmpegSounds {
+    fn read(&mut self, out: &mut [f32]) -> Result<(), RecorderError> {
+        self.fill(out)
     }
 
     fn stopper(&self) -> Stopper {
