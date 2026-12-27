@@ -633,7 +633,7 @@ fn session_node(
 }
 
 /// The file of the program that a process runs.
-fn process_path(process_id: u32) -> Option<String> {
+pub(crate) fn process_path(process_id: u32) -> Option<String> {
     let mut path = [0u16; 1024];
     let mut len = path.len() as u32;
     // SAFETY: the buffer is as long as `len` says, and the handle is closed right after its use.

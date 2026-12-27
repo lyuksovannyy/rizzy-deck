@@ -2,6 +2,7 @@
 
 use crate::device::{AggregateSpec, Capabilities, DeviceSpec, VirtualDevice};
 use crate::error::{Result, RoutingError};
+use crate::family::{Processes, system_processes};
 use crate::graph::{Direction, Graph, GraphChange, NodeId, PortId};
 use std::sync::Arc;
 use std::time::Instant;
@@ -47,6 +48,11 @@ pub trait RoutingBackend: Send + Sync {
 
     /// The graph as last reported. Cheap.
     fn graph(&self) -> Arc<Graph>;
+
+    /// The processes behind the streams, for the rules for launchers.
+    fn processes(&self) -> Arc<dyn Processes> {
+        system_processes()
+    }
 
     /// The graph asked for anew.
     fn snapshot(&self) -> Result<Graph>;

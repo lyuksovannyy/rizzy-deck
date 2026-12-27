@@ -12,7 +12,8 @@ use crate::ui::{
 use deck_audio::{ChannelId, DeviceSelection, MixId};
 use deck_routing::{
     Capabilities, DEFAULT_NAMESPACE, DeckDevice, DeviceRef, Direction, Graph, MatchField, Node,
-    NodeId, RouteMode, RoutingConfig, RoutingRule, VirtualCable, detect_cables, is_routable,
+    NodeId, RouteMode, RoutingConfig, RoutingRule, RuleKind, StreamFamilies, Subject, VirtualCable,
+    detect_cables, is_routable,
 };
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
@@ -60,6 +61,8 @@ struct Known {
     /// The node behind each device of the deck, its own or one in its place.
     nodes: BTreeMap<DeckDevice, Node>,
     capabilities: Option<Capabilities>,
+    /// What the applications were started by. Only asked for while there is a rule for a launcher.
+    families: StreamFamilies,
     /// The output of the mixer that feeds the virtual microphone.
     feed: Option<DeviceSelection>,
 }
@@ -89,6 +92,14 @@ impl Known {
                     })
                     .collect(),
                 capabilities: Some(router.backend().capabilities()),
+                families: match config
+                    .rules
+                    .iter()
+                    .any(|rule| rule.kind() == RuleKind::Launcher)
+                {
+                    true => router.families(),
+                    false => StreamFamilies::new(),
+                },
                 feed: None,
             }
         });
@@ -150,11 +161,13 @@ fn app_name(node: &Node) -> &str {
     }
 }
 
-/// Whether a rule is about this one application and nothing else, as the pin makes it.
+/// Whether a rule is about this one application and nothing else, as the pin makes it. One for a launcher
+/// and its games is not.
 fn is_pin(rule: &RoutingRule, name: &str, direction: Direction) -> bool {
     rule.direction == direction
         && rule.field == MatchField::App
         && rule.mode == RouteMode::Move
+        && !rule.with_children
         && rule.pattern.eq_ignore_ascii_case(name)
 }
 
@@ -241,11 +254,13 @@ fn in_background(
 
 /// Where an application has to be put by hand to be at the default of the system, which only a rule
 /// for many applications makes necessary.
-fn by_default(graph: &Graph, config: &RoutingConfig, app: &AppStreams) -> Option<DeviceRef> {
+fn by_default(known: &Known, config: &RoutingConfig, app: &AppStreams) -> Option<DeviceRef> {
+    let graph = &known.graph;
     let rules = config.effective_rules();
     let is_ruled = |stream: &NodeId| {
         graph.node(*stream).is_some_and(|node| {
-            (rules.iter()).any(|rule| rule.mode == RouteMode::Move && rule.matches(node))
+            let subject = Subject::new(node, &known.families);
+            (rules.iter()).any(|rule| rule.mode == RouteMode::Move && rule.matches(subject))
         })
     };
     if !app.streams.iter().any(is_ruled) {
@@ -273,6 +288,9 @@ fn move_all(
 fn title_of(rule: &RoutingRule) -> SharedString {
     match rule.pattern.trim() {
         "*" => "Every application".into(),
+        launcher if rule.kind() == RuleKind::Launcher => {
+            format!("{launcher} and what it starts").into()
+        }
         pattern => pattern.to_owned().into(),
     }
 }
@@ -460,7 +478,7 @@ impl Apps {
         // Without a hand on it, the rules decide, or the system.
         let by_hand = match device {
             _ if app.pinned => None,
-            DeviceRef::Default => by_default(&self.known.graph, &self.config, app),
+            DeviceRef::Default => by_default(&self.known, &self.config, app),
             device => Some(device),
         };
         in_background(
@@ -1730,6 +1748,10 @@ mod tests {
             node(7, "alsa.speakers", "Desk Speakers", NodeClass::Sink),
         ]);
         graph.defaults.sink = Some("alsa.speakers".into());
+        let known = Known {
+            graph: graph.into(),
+            ..Known::default()
+        };
         let mut config = RoutingConfig::default();
         let app = AppStreams {
             name: "Spotify".into(),
@@ -1741,12 +1763,12 @@ mod tests {
             paused: false,
             pinned: false,
         };
-        assert_eq!(by_default(&graph, &config, &app), None);
+        assert_eq!(by_default(&known, &config, &app), None);
         config.rules = vec![RoutingRule::playback("Spot*", DeviceRef::Stream)];
         let speakers = Some(DeviceRef::Device("alsa.speakers".into()));
-        assert_eq!(by_default(&graph, &config, &app), speakers);
+        assert_eq!(by_default(&known, &config, &app), speakers);
         config.rules[0].enabled = false;
-        assert_eq!(by_default(&graph, &config, &app), None);
+        assert_eq!(by_default(&known, &config, &app), None);
     }
 
     #[test]
@@ -1806,7 +1828,14 @@ mod tests {
         assert!(is_pin(&rule, "spotify", Direction::Playback));
         assert!(!is_pin(&rule, "Spotify", Direction::Recording));
         assert!(!is_pin(&rule, "Firefox", Direction::Playback));
-        assert!(!is_pin(&rule.copying(), "Spotify", Direction::Playback));
+        assert!(!is_pin(
+            &rule.clone().copying(),
+            "Spotify",
+            Direction::Playback
+        ));
+        let launcher = rule.with_children();
+        assert!(!is_pin(&launcher, "Spotify", Direction::Playback));
+        assert_eq!(title_of(&launcher), "Spotify and what it starts");
         let pattern = RoutingRule::playback("*", music);
         assert!(!is_pin(&pattern, "Spotify", Direction::Playback));
     }

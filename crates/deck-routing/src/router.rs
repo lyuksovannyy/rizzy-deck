@@ -13,10 +13,11 @@ use crate::backend::{GraphEvent, MoveOutcome, RoutingBackend};
 use crate::config::{DeckDevice, RoutingConfig};
 use crate::device::VirtualDevice;
 use crate::error::{Result, RoutingError};
+use crate::family::{Families, StreamFamilies};
 use crate::graph::{Direction, Graph, Node, NodeId, PortId, pair_ports};
 use crate::ownership::{DEFAULT_NAMESPACE, process_start};
 use crate::route::{AudioRoute, CarryJob, RouteStatus};
-use crate::rules::{ActiveRule, DeviceRef, PlannedRoute, RouteMode, RuleOwner, decide};
+use crate::rules::{ActiveRule, DeviceRef, PlannedRoute, RouteMode, RuleKind, RuleOwner, decide};
 use deck_core::bus::Bus;
 use deck_core::fs::Loaded;
 use deck_core::paths::Paths;
@@ -168,6 +169,9 @@ struct Inner {
     seen: Mutex<Seen>,
     /// See [`Router::why`]. Only held for a moment.
     why: Mutex<Why>,
+    /// What the applications were started by. Held for the time it takes to ask the system, which is some
+    /// milliseconds.
+    families: Mutex<Families>,
     events: Bus<RouterEvent>,
     /// Makes the worker look at the graph.
     wake: flume::Sender<()>,
@@ -417,6 +421,7 @@ impl Router {
         let _ = wake.try_send(());
         let state = State::default();
         let inner = Arc::new(Inner {
+            families: Mutex::new(Families::new(backend.processes())),
             backend,
             options,
             config: Mutex::new(config),
@@ -515,6 +520,18 @@ impl Router {
     /// has changed. [`RouterEvent::WhyChanged`] says when to ask again.
     pub fn why(&self) -> BTreeMap<NodeId, RuleOwner> {
         self.inner.why.lock().clone()
+    }
+
+    /// What the applications that play or record now were started by, for
+    /// [`RoutingRule::matches`](crate::RoutingRule::matches) and [`launcher_of`](crate::launcher_of).
+    /// Streams without a process that is known are not in here.
+    ///
+    /// This asks the system about processes it has not seen, so call it outside of the UI thread. The
+    /// router itself asks only while a rule for a launcher is on.
+    pub fn families(&self) -> StreamFamilies {
+        let graph = self.inner.backend.graph();
+        let mut families = self.inner.families.lock();
+        families.of_streams(&graph, std::process::id())
     }
 
     /// Brings the audio graph in line with the configuration now and returns everything that does
@@ -1264,7 +1281,9 @@ impl Inner {
         };
         rules.retain(|active| active.rule.enabled);
         self.check_rules(&graph, config, &mut rules, state);
-        let mut decision = decide(&graph, &rules, std::process::id(), |device, direction| {
+        let own = std::process::id();
+        let families = self.families_for(&graph, &rules);
+        let mut decision = decide(&graph, &families, &rules, own, |device, direction| {
             resolve(&graph, config, state, device, direction)
         });
         self.plan_direct_recorders(&graph, config, state, &mut decision);
@@ -1298,6 +1317,17 @@ impl Inner {
         self.tell_routes(planned, config, state);
         self.tell_why(decision.why, state);
         finished
+    }
+
+    /// What the applications were started by, if there is a rule that wants to know.
+    fn families_for(&self, graph: &Graph, rules: &[ActiveRule]) -> StreamFamilies {
+        let is_wanted = (rules.iter()).any(|active| active.rule.kind() == RuleKind::Launcher);
+        let mut families = self.families.lock();
+        families.remember(is_wanted);
+        match is_wanted {
+            true => families.of_streams(graph, std::process::id()),
+            false => StreamFamilies::new(),
+        }
     }
 
     /// Says which rules have put the streams where they are, without those that something else has

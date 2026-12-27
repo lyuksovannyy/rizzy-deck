@@ -1,5 +1,6 @@
 //! Which application goes where.
 
+use crate::family::{Family, StreamFamilies, kinship};
 use crate::graph::{Direction, Graph, Node, NodeId};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::BTreeMap;
@@ -158,10 +159,44 @@ pub struct RoutingRule {
     pub mode: RouteMode,
     /// Where to.
     pub target: DeviceRef,
+    /// Also what the application starts: a launcher and its games. Only for a rule that compares names or
+    /// executables. An older version takes it for a rule for the application alone.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub with_children: bool,
 }
 
 fn yes() -> bool {
     true
+}
+
+fn is_false(value: &bool) -> bool {
+    !value
+}
+
+/// A stream with what is known about it, for asking whether a rule is about it.
+#[derive(Debug, Clone, Copy)]
+pub struct Subject<'a> {
+    /// The stream.
+    pub node: &'a Node,
+    /// Where its process comes from; see [`Router::families`](crate::Router::families). Without it, a rule
+    /// for a launcher finds only the launcher, and what is in its sandbox.
+    pub family: Option<&'a Family>,
+}
+
+impl<'a> Subject<'a> {
+    /// A stream, with its family if that is known.
+    pub fn new(node: &'a Node, families: &'a StreamFamilies) -> Self {
+        Self {
+            node,
+            family: families.get(&node.id).map(|family| &**family),
+        }
+    }
+}
+
+impl<'a> From<&'a Node> for Subject<'a> {
+    fn from(node: &'a Node) -> Self {
+        Self { node, family: None }
+    }
 }
 
 impl RoutingRule {
@@ -174,6 +209,7 @@ impl RoutingRule {
             pattern: pattern.into(),
             mode: RouteMode::Move,
             target,
+            with_children: false,
         }
     }
 
@@ -198,11 +234,25 @@ impl RoutingRule {
         }
     }
 
+    /// Makes the rule count for what the application starts as well.
+    pub fn with_children(self) -> Self {
+        Self {
+            with_children: true,
+            ..self
+        }
+    }
+
     /// Whether the rule is about this stream.
-    pub fn matches(&self, node: &Node) -> bool {
+    pub fn matches<'a>(&self, stream: impl Into<Subject<'a>>) -> bool {
+        let Subject { node, family } = stream.into();
         if !self.enabled || node.stream_direction() != Some(self.direction) {
             return false;
         }
+        self.names(node) || self.started(node, family)
+    }
+
+    /// Whether what it compares fits the stream itself.
+    fn names(&self, node: &Node) -> bool {
         let is = |text: &str| matches_pattern(&self.pattern, text);
         // Programs in Wine are often called like their file.
         let is_program = |name: &str| is(name) || strip_exe(name).is_some_and(is);
@@ -215,10 +265,19 @@ impl RoutingRule {
         }
     }
 
+    /// Whether the rule is for a launcher that has started the application of the stream.
+    fn started(&self, node: &Node, family: Option<&Family>) -> bool {
+        let is = |text: &str| matches_pattern(&self.pattern, text);
+        self.kind() == RuleKind::Launcher && kinship(&node.app, family, is).is_some()
+    }
+
     /// How narrow the rule is.
     pub fn kind(&self) -> RuleKind {
         match self.field {
             _ if self.is_for_all() => RuleKind::Everything,
+            MatchField::App | MatchField::Name | MatchField::Binary if self.with_children => {
+                RuleKind::Launcher
+            }
             MatchField::App | MatchField::Name | MatchField::Binary => RuleKind::App,
             MatchField::Role => RuleKind::Role,
             MatchField::Media => RuleKind::Title,
@@ -241,7 +300,7 @@ impl RoutingRule {
 }
 
 /// The name of a program without ".exe", if it has that.
-fn strip_exe(name: &str) -> Option<&str> {
+pub(crate) fn strip_exe(name: &str) -> Option<&str> {
     let name = name.trim();
     let at = name.len().checked_sub(4)?;
     let suffix = name.get(at..)?;
@@ -260,7 +319,7 @@ pub enum RuleKind {
     Title,
     /// One application, by its name or its executable.
     App,
-    /// An application with everything that it starts. No rule is of this kind yet.
+    /// An application with everything that it starts.
     Launcher,
     /// The media role that applications declare.
     Role,
@@ -322,9 +381,13 @@ pub struct Decision {
 ///
 /// `resolve` finds the device of a reference. Rules whose device is missing are skipped, so the next
 /// matching rule counts. A stream that records what a sink plays (a screen recorder, for example)
-/// is only touched by a rule that names it, not by a pattern of nothing but stars.
+/// is only touched by a rule that names it, not by a pattern of nothing but stars or by one for the
+/// launcher that has started it.
+///
+/// `families` says what the launcher rules need to know; see [`Router::families`](crate::Router::families).
 pub fn decide(
     graph: &Graph,
+    families: &StreamFamilies,
     rules: &[ActiveRule],
     own_process: u32,
     resolve: impl Fn(&DeviceRef, Direction) -> Option<NodeId>,
@@ -333,9 +396,11 @@ pub fn decide(
     let streams = graph.nodes.values().filter(|n| is_routable(n, own_process));
     for stream in streams {
         let mut moved = false;
-        for ActiveRule { owner, rule } in rules.iter().filter(|r| r.rule.matches(stream)) {
+        let subject = Subject::new(stream, families);
+        for ActiveRule { owner, rule } in rules.iter().filter(|r| r.rule.matches(subject)) {
             let is_move = rule.mode == RouteMode::Move;
-            if (stream.captures_monitor && rule.is_for_all()) || (moved && is_move) {
+            let is_named = !rule.is_for_all() && rule.names(stream);
+            if (stream.captures_monitor && !is_named) || (moved && is_move) {
                 continue;
             }
             if rule.target == DeviceRef::Default && is_move {
@@ -417,7 +482,7 @@ mod tests {
         let rule = |pattern: &str, field| {
             RoutingRule::playback(pattern, DeviceRef::Default)
                 .with_field(field)
-                .matches(node)
+                .matches(&*node)
         };
         assert!(rule("spotify", MatchField::App));
         assert!(rule("spotify.exe", MatchField::Binary));
@@ -425,12 +490,12 @@ mod tests {
         assert!(rule("spotify ab", MatchField::Name));
         assert!(rule("music", MatchField::Role));
         assert!(!rule("spotify", MatchField::Media));
-        assert!(!RoutingRule::recording("spotify", DeviceRef::Default).matches(node));
+        assert!(!RoutingRule::recording("spotify", DeviceRef::Default).matches(&*node));
         let off = RoutingRule {
             enabled: false,
             ..RoutingRule::playback("*", DeviceRef::Default)
         };
-        assert!(!off.matches(node));
+        assert!(!off.matches(&*node));
     }
 
     #[test]
@@ -442,7 +507,7 @@ mod tests {
         let matches = |pattern: &str, field| {
             RoutingRule::playback(pattern, DeviceRef::Stream)
                 .with_field(field)
-                .matches(node)
+                .matches(&*node)
         };
         for pattern in ["PEAK", "peak", "PEAK.exe", "p?ak"] {
             assert!(matches(pattern, MatchField::App), "{pattern}");
@@ -470,9 +535,13 @@ mod tests {
         let app = rule("Firefox", MatchField::App);
         let role = rule("Game", MatchField::Role);
         let all = rule(" * ", MatchField::App);
-        let kinds = [&title, &app, &role, &all].map(|rule| rule.kind());
+        let launcher = rule("Steam", MatchField::App).with_children();
+        let kinds = [&title, &app, &launcher, &role, &all].map(|rule| rule.kind());
         use RuleKind::{App, Everything, Launcher, Role, Tab, Title};
-        assert_eq!(kinds, [Title, App, Role, Everything]);
+        assert_eq!(kinds, [Title, App, Launcher, Role, Everything]);
+        // Nothing is started by a title, a role or everything.
+        let plain = [&title, &role, &all].map(|rule| rule.clone().with_children().kind());
+        assert_eq!(plain, [Title, Role, Everything]);
         assert!([Tab, Title, App, Launcher, Role, Everything].is_sorted());
         for field in [MatchField::Name, MatchField::Binary] {
             assert_eq!(rule("Firefox", field).kind(), App);
@@ -484,6 +553,8 @@ mod tests {
         let list = [app.clone(), role.clone(), all.clone()];
         assert_eq!(title.place_in(&list), 0);
         assert_eq!(app.place_in(&list), 1, "behind those of its own kind");
+        assert_eq!(launcher.place_in(&list), 1);
+        assert_eq!(app.place_in(&[launcher]), 0);
         assert_eq!(role.place_in(&list), 2);
         assert_eq!(all.place_in(&list), 3);
         assert_eq!(all.place_in(&[]), 0);
@@ -511,7 +582,7 @@ mod tests {
             let rules = [(first, "50"), (second, "51")].map(|((pattern, field), device)| {
                 RoutingRule::playback(*pattern, channel(device)).with_field(*field)
             });
-            let decision = decide(&graph, &active(&rules), 0, resolve);
+            let decision = decide(&graph, &StreamFamilies::new(), &active(&rules), 0, resolve);
             let devices: Vec<_> = decision.planned.iter().map(|r| r.device.0).collect();
             assert_eq!(devices, [50], "{first:?} before {second:?}");
             assert_eq!(decision.why, [(id, RuleOwner::User(0))].into());
@@ -527,7 +598,7 @@ mod tests {
             owner: None,
             rule: RoutingRule::playback("*", DeviceRef::Microphone).copying(),
         });
-        let decision = decide(&graph, &rules, 0, resolve);
+        let decision = decide(&graph, &StreamFamilies::new(), &rules, 0, resolve);
         assert_eq!(decision.planned.len(), 2);
         assert!(decision.planned.iter().all(|route| route.stream == app));
         assert!(decision.why.is_empty());
@@ -569,10 +640,10 @@ mod tests {
             RoutingRule::playback("app", DeviceRef::Default),
             rules[2].clone(),
         ];
-        let decision = decide(&graph, &active(&exempt), 0, resolve);
+        let decision = decide(&graph, &StreamFamilies::new(), &active(&exempt), 0, resolve);
         assert!(decision.planned.is_empty());
         assert_eq!(decision.why, [(app, RuleOwner::User(0))].into());
-        let decision = decide(&graph, &active(&rules), 0, resolve);
+        let decision = decide(&graph, &StreamFamilies::new(), &active(&rules), 0, resolve);
         // Not the first one, whose device is missing.
         assert_eq!(decision.why, [(app, RuleOwner::User(1))].into());
         let plan: Vec<_> = decision
@@ -599,7 +670,7 @@ mod tests {
         add(4, |_| {});
         let all = [RoutingRule::recording("*", channel("50"))];
         let streams = |rules: &[_]| -> Vec<u64> {
-            let decision = decide(&graph, &active(rules), 7, resolve);
+            let decision = decide(&graph, &StreamFamilies::new(), &active(rules), 7, resolve);
             let streams: Vec<_> = decision.planned.iter().map(|r| r.stream).collect();
             assert_eq!(decision.why.into_keys().collect::<Vec<_>>(), streams);
             streams.iter().map(|id| id.0).collect()

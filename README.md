@@ -99,7 +99,10 @@ Arch does not start on Debian 13 or Ubuntu 24.04. The script says so, and instal
   and what others hear. What you hear, what the stream gets and what calls get stand at the left of the
   channels and stay there while those scroll; in a narrow window they are above them. Rules send applications
   to channels by their name or their program, with or without ".exe", so a rule for "PEAK" also finds the
-  "PEAK.exe" of Wine. Effects include equalizers, dynamics, noise removal (RNNoise), reverb and delay.
+  "PEAK.exe" of Wine. A rule can also be for a launcher and everything that it starts, such as Steam and its
+  games, also after the launcher was closed. For now that is a line in the settings file, `with_children = true`
+  in a rule below `[[routing.rules]]`: no page makes such rules yet. Effects include equalizers,
+  dynamics, noise removal (RNNoise), reverb and delay.
   While it runs, its microphone can be the one of the system, so that calls hear your voice with its
   effects and the soundboard without choosing anything. Muting your microphone in the system mutes your voice,
   while sounds and routes stay on; a setting silences them with it [8]. The mute button of the call itself
@@ -162,6 +165,7 @@ Arch does not start on Debian 13 or Ubuntu 24.04. The script says so, and instal
 | Muting the microphone mutes the voice, and calls still hear sounds [8] | Works on PipeWire, tested in a session of its own; not yet tried with the microphone key of a desktop or in a call | Not run; only with the mute of Rizzy Deck | Not run; only with the mute of Rizzy Deck |
 | Virtual microphone, output for streaming software | Works on PipeWire | Not run, needs a driver such as VB-CABLE | Not run, needs a driver such as BlackHole |
 | Moving an application to a mixer channel | Works on PipeWire | Not run, needs a cable of VB-CABLE for each channel | Not run, macOS 14.6 or later |
+| Rules for a launcher and what it starts | Works on PipeWire, tested in a session of its own with a script as the launcher; a running Minecraft was recognized by the folder of its launcher; not tried with a game of Steam, Proton or a Flatpak | Not run; by the parents and the folder of a program | Not run; mostly by the folder of a program |
 | Routes: the sound of an application or device into an application's microphone, a virtual microphone or another output | Works on PipeWire, tested in a session of its own | Not run; an application is copied to an output or a virtual cable | Not run, macOS 14.6 or later for applications; needs a virtual device to be a microphone |
 | Recording what the computer plays; needs the mixer to be on | Works on PipeWire | Not run | Not run, macOS 14.6 or later |
 | Capturing displays and windows | Works on KDE (Wayland); X11 only under Xwayland | Not run | Not run, needs Screen Recording |

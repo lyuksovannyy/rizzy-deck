@@ -136,3 +136,8 @@ One pass on Windows 10 and one on Windows 11, as unit tests cannot tell:
 14. Ctrl and the wheel over a fader: one notch is one decibel, also after another number of lines, or "One screen
     at a time", was chosen for the wheel under Settings > Mouse, and with a touchpad. With Shift as well it is a
     tenth, also after the characters of a sideways turn were changed.
+15. A rule for "Steam" with `with_children = true`, with a cable for the channel: a game started from Steam goes there,
+    also when Steam is closed before the game plays its first sound, and also one in a second library on another
+    drive. The same with the Epic Games Launcher and GOG Galaxy, whose names and folders were written from memory.
+    While there is such a rule, a thread looks at the list of processes every two seconds: it should not show in
+    the Task Manager.

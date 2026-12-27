@@ -267,6 +267,68 @@ fn a_rule_moves_a_stream_when_it_appears() {
 }
 
 /// Leaves devices behind. Only does so for the test below.
+/// A script stands in for the launcher, and its child for the game.
+#[test]
+#[ignore = "needs the session of private-pipewire.sh"]
+fn private_a_rule_for_a_launcher_moves_what_it_starts() {
+    use std::io::BufRead as _;
+    require_private();
+    let dir = tempfile::tempdir().unwrap();
+    let sine = dir.path().join("sine.raw");
+    write_sine(&sine, 440.0, 0.1, 30.0);
+    let script = dir.path().join("rizzy-launcher.sh");
+    let play = "pw-cat --playback --raw --format f32 --channels 2 --rate 48000";
+    let play =
+        format!(r#"{play} -P '{{ "application.name": "Rizzy Game" }}' "$1" & echo $!; wait"#);
+    std::fs::write(&script, play).unwrap();
+
+    let backend = open("rizzy-test-launcher");
+    // Somewhere else to play.
+    let hardware = speakers(backend.as_ref());
+    let rule = RoutingRule::playback("rizzy-launcher", DeviceRef::Channel("game".into()));
+    let config = RoutingConfig {
+        rules: vec![rule.with_children()],
+        ..settings()
+    };
+    let options = options("rizzy-test-launcher");
+    let router = Router::start(backend.clone(), config.clone(), options).unwrap();
+    assert_eq!(router.reconcile(), []);
+    let game = DeviceRef::Channel("game".into());
+    let game = router.resolve(&game, Direction::Playback).unwrap().id;
+
+    let launcher = Command::new("sh")
+        .args([&script, &sine])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .spawn();
+    let mut launcher = Stream(launcher.unwrap());
+    let output = launcher.0.stdout.take().unwrap();
+    let mut line = String::new();
+    std::io::BufReader::new(output)
+        .read_line(&mut line)
+        .unwrap();
+    let child: u32 = line.trim().parse().unwrap();
+    let on_game = || {
+        let graph = backend.graph();
+        let mut streams = graph.streams(Direction::Playback);
+        let stream = streams.find(|n| n.app.process_id == Some(child))?.id;
+        Some(graph.devices_of(stream).contains(&game))
+    };
+    eventually("the move", || on_game().filter(|on| *on));
+
+    // The launcher ends, and the rule is changed: the game is still known.
+    drop(launcher);
+    let mut off = config.clone();
+    off.rules[0].enabled = false;
+    router.set_config(off);
+    eventually("the way back", || on_game().filter(|on| !on));
+    router.set_config(config);
+    eventually("the second move", || on_game().filter(|on| *on));
+    let _ = Command::new("kill").arg(child.to_string()).status();
+    assert_eq!(router.shutdown(), []);
+    backend.remove_device(&hardware).unwrap();
+}
+
 #[test]
 #[ignore = "a helper of another test"]
 fn crash() {

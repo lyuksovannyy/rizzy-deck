@@ -641,6 +641,55 @@ fn the_service_tells_which_rule_moved_an_application(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn a_rule_for_a_launcher_takes_its_games(cx: &mut TestAppContext) {
+    use deck_routing::{RoutingRule, RuleOwner};
+    let folder = tempfile::tempdir().unwrap();
+    let mixer = open(folder.path(), cx);
+    let routing = mixer.services().routing.clone();
+    let settings = &mixer.services().settings;
+    let rule = RoutingRule::playback("Steam", DeviceRef::Channel("game".into())).with_children();
+    settings
+        .update(|config: &mut RoutingConfig| config.rules = vec![rule.clone()])
+        .unwrap();
+    let steam = mixer.sound.start_program("steam", None);
+    let game = mixer.sound.start_program("celeste", Some(steam));
+    let first = mixer.sound.play_from(game, "Celeste");
+    settle(cx, "the rule for Steam", |_| {
+        routing.why() == [(first, RuleOwner::User(0))].into()
+    });
+    mixer.show_applications(cx);
+    let says = |cx: &mut TestAppContext, target: &str| {
+        let wanted = format!("Where Celeste plays: {target}");
+        settle(cx, target, |cx| {
+            mixer.app_target(cx).as_ref() == Some(&wanted)
+        });
+    };
+    says(cx, "Game");
+
+    // The game goes on without Steam, and opens a new stream.
+    mixer.sound.end_program(steam);
+    mixer.sound.stop(first);
+    let second = mixer.sound.play_from(game, "Celeste");
+    settle(cx, "the rule for the second stream", |_| {
+        routing.why() == [(second, RuleOwner::User(0))].into()
+    });
+    says(cx, "Game");
+    // The rule does not take back what was sent to the default by hand.
+    mixer.move_app(cx, "System default");
+    says(cx, "Test Speakers");
+
+    // The list says what the rule is for, and brings it back whole.
+    act(cx, mixer.window, |window, cx| {
+        click_label(window, "Remove the rule for Steam and what it starts", cx);
+    });
+    assert!(settings.get::<RoutingConfig>().rules.is_empty());
+    act(cx, mixer.window, |window, cx| {
+        window.click("undo-removal", cx);
+    });
+    assert_eq!(settings.get::<RoutingConfig>().rules, [rule]);
+}
+
+#[gpui_kit::test]
 fn a_removed_rule_comes_back_to_its_place(cx: &mut TestAppContext) {
     use deck_routing::RoutingRule;
     let folder = tempfile::tempdir().unwrap();

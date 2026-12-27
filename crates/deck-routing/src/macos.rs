@@ -914,7 +914,7 @@ fn app_in(path: &str) -> Option<&str> {
     path.split('/').find_map(|part| part.strip_suffix(".app"))
 }
 
-fn process_path(pid: u32) -> Option<String> {
+pub(crate) fn process_path(pid: u32) -> Option<String> {
     let mut path = [0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
     // SAFETY: the buffer has the size it is said to have.
     let len = unsafe {
@@ -928,7 +928,7 @@ fn process_path(pid: u32) -> Option<String> {
     Some(String::from_utf8_lossy(path.get(..len)?).into_owned())
 }
 
-fn process_name(pid: u32) -> Option<String> {
+pub(crate) fn process_name(pid: u32) -> Option<String> {
     let mut name = [0u8; 256];
     // SAFETY: the buffer has the size it is said to have.
     let len = unsafe {
@@ -942,8 +942,8 @@ fn process_name(pid: u32) -> Option<String> {
     Some(String::from_utf8_lossy(name.get(..len)?).into_owned())
 }
 
-/// When a process started, in microseconds; `Some(0)` if it exists but does not tell.
-pub(crate) fn process_start(pid: u32) -> Option<u64> {
+/// What the system says about a process. `None` if there is none, or if it is not told.
+pub(crate) fn process_info(pid: u32) -> Option<libc::proc_bsdinfo> {
     let pid: libc::c_int = pid.try_into().ok()?;
     let mut info = MaybeUninit::<libc::proc_bsdinfo>::zeroed();
     let size = size_of::<libc::proc_bsdinfo>() as libc::c_int;
@@ -957,13 +957,22 @@ pub(crate) fn process_start(pid: u32) -> Option<u64> {
             size,
         )
     };
-    if written == size {
-        // SAFETY: filled completely, and it is made of numbers.
-        let info = unsafe { info.assume_init() };
-        return Some(info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec);
+    // SAFETY: filled completely, and it is made of numbers.
+    (written == size).then(|| unsafe { info.assume_init() })
+}
+
+/// When it started, in microseconds.
+pub(crate) fn start_of(info: &libc::proc_bsdinfo) -> u64 {
+    info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec
+}
+
+/// When a process started, in microseconds; `Some(0)` if it exists but does not tell.
+pub(crate) fn process_start(pid: u32) -> Option<u64> {
+    if let Some(info) = process_info(pid) {
+        return Some(start_of(&info));
     }
     // SAFETY: signal 0 only asks whether the process exists.
-    let exists = unsafe { libc::kill(pid, 0) } == 0
+    let exists = unsafe { libc::kill(pid.try_into().ok()?, 0) } == 0
         || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
     exists.then_some(0)
 }

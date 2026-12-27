@@ -623,7 +623,8 @@ mod tests {
             let node = graph.nodes.get_mut(&id).unwrap();
             node.media_name = title.into();
             node.media_role = role.into();
-            let decision = decide(&graph, &config.active_rules(), 0, resolve);
+            let families = Default::default();
+            let decision = decide(&graph, &families, &config.active_rules(), 0, resolve);
             let planned = decision.planned.iter();
             let steps: Vec<_> = planned.map(|r| (r.device.0, r.mode)).collect();
             (steps, decision.why.get(&id).copied())
@@ -652,6 +653,21 @@ mod tests {
         let recorder = |app| plan(app, "", "", NodeClass::RecordingStream);
         assert_eq!(recorder("obs"), (vec![(120, moves)], user(8)));
         assert_eq!(recorder("Discord"), (vec![], None));
+    }
+
+    /// A rule for a launcher is one more line in the file, and only there.
+    #[test]
+    fn a_rule_for_a_launcher_is_saved() {
+        let rule = RoutingRule::playback("Steam", DeviceRef::Channel("game".into()));
+        let config = RoutingConfig {
+            rules: vec![rule.clone(), rule.with_children()],
+            ..RoutingConfig::default()
+        };
+        let saved = deck_core::toml::Value::try_from(&config).unwrap();
+        let rules = saved["rules"].as_array().unwrap();
+        assert!(rules[0].get("with_children").is_none());
+        assert_eq!(rules[1]["with_children"].as_bool(), Some(true));
+        assert_eq!(saved.try_into::<RoutingConfig>().unwrap(), config);
     }
 
     #[test]

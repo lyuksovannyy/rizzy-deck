@@ -672,6 +672,7 @@ fn route_applications(studio: &mut Studio) -> Result<()> {
             pattern: "Spotify".into(),
             mode: RouteMode::Move,
             target: DeviceRef::Channel("music".into()),
+            with_children: false,
         });
     })?;
     Ok(())

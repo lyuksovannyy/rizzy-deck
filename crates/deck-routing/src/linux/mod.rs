@@ -807,7 +807,7 @@ impl Programs {
 }
 
 /// The file of the program that a process runs. `None` for one of another user, or that has ended.
-fn program_of(process_id: u32) -> Option<PathBuf> {
+pub(crate) fn program_of(process_id: u32) -> Option<PathBuf> {
     let file = std::fs::read_link(format!("/proc/{process_id}/exe")).ok()?;
     // What the system adds after an update that has replaced the file.
     let replaced = file

@@ -1,5 +1,7 @@
 use super::*;
 use crate::device::{Capabilities, DeviceSpec};
+use crate::family::tests::FakeProcesses;
+use crate::family::{Processes, launcher_of};
 use crate::graph::tests::{add_node, link};
 use crate::graph::{Defaults, NodeClass, Volume};
 use crate::mic::{MicControl, MicRules};
@@ -13,6 +15,8 @@ struct Fake {
     next: Mutex<u64>,
     owner: OwnerTag,
     capabilities: Capabilities,
+    /// What the streams belong to that have a process id.
+    processes: Arc<FakeProcesses>,
     calls: Mutex<Vec<String>>,
     /// Those that played into a sink when it was removed. WirePlumber asks them to pause.
     paused: Mutex<Vec<String>>,
@@ -67,6 +71,7 @@ impl Fake {
             next: Mutex::new(100),
             owner: OwnerTag::current("test"),
             capabilities,
+            processes: Arc::default(),
             calls: Mutex::default(),
             paused: Mutex::default(),
             gate: Mutex::default(),
@@ -133,6 +138,13 @@ impl Fake {
             settle(g, node);
             node
         })
+    }
+
+    /// A stream of the process with this number.
+    fn add_of(&self, name: &str, class: NodeClass, process: u32) -> NodeId {
+        let id = self.add(name, class);
+        self.change(|g| g.nodes.get_mut(&id).unwrap().app.process_id = Some(process));
+        id
     }
 
     fn device_of(&self, stream: NodeId) -> Vec<String> {
@@ -272,6 +284,9 @@ impl RoutingBackend for Fake {
     }
     fn graph(&self) -> Arc<Graph> {
         self.live.get()
+    }
+    fn processes(&self) -> Arc<dyn Processes> {
+        self.processes.clone()
     }
     fn snapshot(&self) -> Result<Graph> {
         Ok(self.graph.lock().clone())
@@ -676,6 +691,100 @@ fn the_rule_that_moved_a_stream_is_known() {
     eventually(|| router.why().len() == 2);
     reconfigure(&router, |config| config.enabled = false);
     assert!(router.why().is_empty());
+}
+
+/// Steam with one game: 10 and 20. The game plays.
+fn with_a_game(fake: &Fake) -> NodeId {
+    let processes = &fake.processes;
+    processes.start(10, 1, 100, "steam", &["/usr/lib/steam/steam"]);
+    processes.start(20, 10, 200, "peak", &["/opt/peak"]);
+    fake.add_of("PEAK", NodeClass::PlaybackStream, 20)
+}
+
+#[test]
+fn a_rule_for_a_launcher_takes_its_games() {
+    let fake = Fake::new();
+    let first = with_a_game(&fake);
+    let other = fake.add("Spotify", NodeClass::PlaybackStream);
+    let steam = RoutingRule::playback("Steam", music());
+    let router = start(&fake, with_rules(vec![steam.clone()]));
+    assert_eq!(fake.device_of(first), ["speakers"]);
+    assert!(fake.processes.looks.lock().is_empty(), "nobody asks");
+    assert!(!*fake.processes.remembers.lock());
+
+    reconfigure(&router, |config| {
+        config.rules = vec![steam.clone().with_children()];
+    });
+    eventually(|| fake.device_of(first) == ["test.channel.music"]);
+    assert_eq!(fake.device_of(other), ["speakers"]);
+    assert_eq!(router.why(), [(first, RuleOwner::User(0))].into());
+    assert!(*fake.processes.remembers.lock());
+
+    // It opens another stream after Steam has ended.
+    fake.processes.end(10);
+    let second = fake.add_of("PEAK", NodeClass::PlaybackStream, 20);
+    eventually(|| fake.device_of(second) == ["test.channel.music"]);
+    assert_eq!(fake.device_of(first), ["test.channel.music"]);
+
+    reconfigure(&router, |config| config.rules.clear());
+    eventually(|| fake.device_of(first) == ["speakers"] && fake.device_of(second) == ["speakers"]);
+    assert!(!*fake.processes.remembers.lock());
+}
+
+/// The first rule in the list decides, whichever is the narrower one.
+#[test]
+fn launcher_rules_have_their_place_in_the_list() {
+    let fake = Fake::new();
+    let game = with_a_game(&fake);
+    let own = RoutingRule::playback("PEAK", DeviceRef::Channel("system".into()));
+    let steam = RoutingRule::playback("Steam", music()).with_children();
+    let router = start(&fake, with_rules(vec![own.clone(), steam.clone()]));
+    eventually(|| fake.device_of(game) == ["test.channel.system"]);
+    reconfigure(&router, |config| {
+        config.rules = vec![steam.clone(), own.clone()];
+    });
+    eventually(|| fake.device_of(game) == ["test.channel.music"]);
+    // "Leave this game alone" in front of it.
+    let alone = RoutingRule::playback("PEAK", DeviceRef::Default);
+    reconfigure(&router, |config| config.rules = vec![alone, steam.clone()]);
+    eventually(|| fake.device_of(game) == ["speakers"]);
+    assert_eq!(router.why(), [(game, RuleOwner::User(0))].into());
+    // Copies are for what it starts as well.
+    reconfigure(&router, |config| config.rules = vec![steam.copying()]);
+    eventually(|| fake.device_of(game) == ["speakers", "test.channel.music"]);
+}
+
+/// Steam records its games itself. Only a rule for that program may give it a microphone instead.
+#[test]
+fn a_launcher_rule_leaves_recordings_of_an_output_alone() {
+    let fake = Fake::new();
+    with_a_game(&fake);
+    let voice = fake.add_of("Voice", NodeClass::RecordingStream, 20);
+    let video = fake.add_of("Video", NodeClass::RecordingStream, 20);
+    fake.change(|g| g.nodes.get_mut(&video).unwrap().captures_monitor = true);
+    let rule = RoutingRule::recording("Steam", DeviceRef::Microphone).with_children();
+    let config = RoutingConfig {
+        system_microphone: false,
+        ..with_rules(vec![rule])
+    };
+    let router = start(&fake, config);
+    eventually(|| fake.device_of(voice) == ["test.microphone"]);
+    assert_eq!(fake.device_of(video), ["mic"]);
+    assert_eq!(router.why(), [(voice, RuleOwner::User(0))].into());
+}
+
+#[test]
+fn whoever_asks_is_told_what_started_an_application() {
+    let fake = Fake::new();
+    let game = with_a_game(&fake);
+    let other = fake.add("Spotify", NodeClass::PlaybackStream);
+    let router = start(&fake, RoutingConfig::default());
+    let families = router.families();
+    assert!(!families.contains_key(&other));
+    let graph = fake.live.get();
+    let app = &graph.nodes[&game].app;
+    let launcher = launcher_of(app, families.get(&game).map(|f| &**f));
+    assert_eq!(launcher.map(|l| l.name), Some("Steam"));
 }
 
 #[test]
