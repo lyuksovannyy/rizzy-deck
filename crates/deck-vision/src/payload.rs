@@ -348,7 +348,7 @@ fn digit(value: u32) -> char {
 /// How to join a wireless network.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Wifi {
-    /// The name of the network.
+    /// The name of the network. Empty in a damaged code that still has a password.
     pub network: String,
     /// How it is protected.
     pub security: Security,
@@ -396,7 +396,8 @@ impl Security {
 }
 
 impl Wifi {
-    /// `WIFI:T:WPA;S:name;P:password;H:true;;`, with the fields in any order.
+    /// `WIFI:T:WPA;S:name;P:password;H:true;;`, with the fields in any order. One without a name counts
+    /// as well if it has a password, which would be treated as an ordinary text otherwise.
     fn parse(text: &str) -> Option<Self> {
         let fields = strip_prefix_any_case(text, "WIFI:")?;
         let (mut network, mut password, mut kind, mut is_hidden) = (None, None, None, false);
@@ -404,7 +405,7 @@ impl Wifi {
             let Some((name, value)) = field.split_once(':') else {
                 continue;
             };
-            match name.to_ascii_uppercase().as_str() {
+            match name.trim().to_ascii_uppercase().as_str() {
                 "S" => network = Some(unescape(value)),
                 "P" => password = Some(unescape(value)),
                 "T" => kind = Some(value.to_ascii_uppercase()),
@@ -413,6 +414,10 @@ impl Wifi {
             }
         }
         let password = password.filter(|password| !password.is_empty());
+        let network = network.unwrap_or_default();
+        if network.is_empty() && password.is_none() {
+            return None;
+        }
         let security = match kind.as_deref() {
             Some("WEP") => Security::Wep,
             Some("WPA" | "WPA2" | "WPA/WPA2") => Security::Wpa,
@@ -422,7 +427,7 @@ impl Wifi {
             _ => Security::Unknown,
         };
         Some(Self {
-            network: network.filter(|network| !network.is_empty())?,
+            network,
             security,
             password: password.map(Secret),
             is_hidden,
@@ -592,25 +597,74 @@ fn percent_decode(text: &str) -> String {
 pub fn visible(text: &str) -> String {
     let text = text.replace("\r\n", "\n");
     let mut shown = String::with_capacity(text.len());
-    for c in text.chars() {
+    let mut rest = text.as_str();
+    let mut is_after_selector = true;
+    while let Some(c) = rest.chars().next() {
+        let flag = flag_of_region(rest);
+        if !flag.is_empty() {
+            shown.push_str(flag);
+            rest = &rest[flag.len()..];
+            is_after_selector = false;
+            continue;
+        }
+        rest = &rest[c.len_utf8()..];
+        // One of these belongs to the character before it, such as the one that makes a heart red.
+        // More of them can only be there to hide something.
+        let is_selector = matches!(c, '\u{fe00}'..='\u{fe0f}');
+        let is_extra = is_selector && is_after_selector;
+        is_after_selector = is_selector;
         match c {
             '\n' | '\t' => shown.push(c),
+            _ if is_extra => push_number(&mut shown, c),
             // The pictures of the control characters are in the same order.
             '\0'..='\x1f' => shown.extend(char::from_u32(0x2400 + c as u32)),
             '\x7f' => shown.push('\u{2421}'),
             '\u{80}'..='\u{9f}'
             | '\u{ad}'
+            | '\u{34f}'
             | '\u{61c}'
+            | '\u{115f}'
+            | '\u{1160}'
+            | '\u{17b4}'
+            | '\u{17b5}'
+            | '\u{180e}'
             | '\u{200b}'
             | '\u{200e}'
             | '\u{200f}'
             | '\u{2028}'..='\u{202e}'
             | '\u{2060}'..='\u{2069}'
-            | '\u{feff}' => shown.push_str(&format!("<U+{:04X}>", c as u32)),
+            | '\u{3164}'
+            | '\u{feff}'
+            | '\u{ffa0}'
+            | '\u{fff9}'..='\u{fffb}'
+            | '\u{1d173}'..='\u{1d17a}'
+            // Tags, which can spell a whole message, and the rest of the selectors.
+            | '\u{e0000}'..='\u{e0fff}' => push_number(&mut shown, c),
             _ => shown.push(c),
         }
     }
     shown
+}
+
+fn push_number(shown: &mut String, c: char) {
+    shown.push_str(&format!("<U+{:04X}>", c as u32));
+}
+
+/// The flag of a region such as Scotland that `text` begins with, or nothing: a black flag, the few letters
+/// of the region as tags, and the tag that ends them.
+fn flag_of_region(text: &str) -> &str {
+    let Some(tags) = text.strip_prefix('\u{1f3f4}') else {
+        return "";
+    };
+    let is_letter = |c: &char| matches!(c, '\u{e0030}'..='\u{e0039}' | '\u{e0061}'..='\u{e007a}');
+    let letters: usize = (tags.chars().take_while(is_letter))
+        .map(char::len_utf8)
+        .sum();
+    let most = 6 * '\u{e0061}'.len_utf8();
+    match tags[letters..].strip_prefix('\u{e007f}') {
+        Some(rest) if (1..=most).contains(&letters) => &text[..text.len() - rest.len()],
+        _ => "",
+    }
 }
 
 /// Whether pasting this text could do more than write it: in a terminal, a line break runs what is
@@ -843,8 +897,20 @@ mod tests {
                 "{text}"
             );
         }
-        for text in ["WIFI:", "WIFI:;;", "WIFI:S:;P:x;;", "WIFI:T:WPA", "WIF"] {
+        for text in ["WIFI:", "WIFI:;;", "WIFI:S:;P:;;", "WIFI:T:WPA", "WIF"] {
             assert!(matches!(Payload::parse(text), Payload::Text(_)), "{text}");
+        }
+        // Damaged, but there is a password in it.
+        for text in [
+            "WIFI:S:;P:x;;",
+            "WIFI:T:WPA;P:x;;",
+            "WIFI:P:x",
+            "WIFI: T:WPA; P:x;;",
+        ] {
+            let wifi = wifi(text);
+            assert_eq!(wifi.network, "", "{text}");
+            assert_eq!(wifi.password.unwrap().reveal(), "x", "{text}");
+            assert!(Payload::parse(text).is_secret(), "{text}");
         }
         assert!(Payload::parse("WIFI:S:a;P:b;;").is_secret());
         assert!(!Payload::parse("WIFI:S:a;;").is_secret());
@@ -924,5 +990,23 @@ mod tests {
         assert!(
             is_risky_to_paste("ls\n") && is_risky_to_paste("\x1b") && !is_risky_to_paste("ls -l")
         );
+        for (text, shown) in [
+            // Tags that say "hi", after a letter and after a flag.
+            ("a\u{e0068}\u{e0069}", "a<U+E0068><U+E0069>"),
+            ("\u{1f3f4}\u{e0068}\u{e0069}", "\u{1f3f4}<U+E0068><U+E0069>"),
+            ("a\u{180e}\u{3164}\u{115f}b", "a<U+180E><U+3164><U+115F>b"),
+            // A red heart, and one with something behind it.
+            ("\u{2764}\u{fe0f}", "\u{2764}\u{fe0f}"),
+            ("\u{2764}\u{fe0f}\u{fe01}", "\u{2764}\u{fe0f}<U+FE01>"),
+            ("\u{fe01}a\u{e0101}", "<U+FE01>a<U+E0101>"),
+        ] {
+            assert_eq!(visible(text), shown);
+        }
+        let scotland = "\u{1f3f4}\u{e0067}\u{e0062}\u{e0073}\u{e0063}\u{e0074}\u{e007f}";
+        assert_eq!(visible(scotland), scotland);
+        let more = format!("{scotland}\u{e0068}");
+        assert_eq!(visible(&more), format!("{scotland}<U+E0068>"));
+        let long = format!("\u{1f3f4}{}\u{e007f}", "\u{e0061}".repeat(7));
+        assert!(visible(&long).contains("<U+E0061>"));
     }
 }

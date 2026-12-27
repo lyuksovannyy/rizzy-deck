@@ -166,10 +166,12 @@ pub(super) fn for_code(code: &Code, now: CodeSituation) -> Vec<Item> {
                 Some(&builtin_keys::OPEN_SCANNED_LINK),
             ),
         ]),
-        Payload::Wifi(wifi) if wifi.password.is_some() => items.extend([
-            copy(Part::Secret, "Copy Password", FIRST),
-            copy(Part::Network, "Copy Network Name", REST),
-        ]),
+        Payload::Wifi(wifi) if wifi.password.is_some() => {
+            items.push(copy(Part::Secret, "Copy Password", FIRST));
+            if !wifi.network.is_empty() {
+                items.push(copy(Part::Network, "Copy Network Name", REST));
+            }
+        }
         Payload::Wifi(_) => items.push(copy(Part::Network, "Copy Network Name", FIRST)),
         Payload::OneTimePassword(otp) if otp.key.is_some() => items.extend([
             copy(Part::Secret, "Copy Setup Key", FIRST),
@@ -281,6 +283,10 @@ mod tests {
                 "Show Password",
                 "Show Raw"
             ]
+        );
+        assert_eq!(
+            of("WIFI:S:;P:x;;"),
+            ["Copy Password", "Show Password", "Show Raw"]
         );
         assert_eq!(of("WIFI:S:Open;;"), ["Copy Network Name", "Show Raw"]);
         assert_eq!(

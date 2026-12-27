@@ -64,7 +64,9 @@ pub(super) fn facts(code: &Code) -> Vec<Fact> {
     match &code.payload {
         Payload::Link(_) | Payload::Text(_) => {}
         Payload::Wifi(wifi) => {
-            facts.push(fact("Network", visible(&wifi.network)));
+            if !wifi.network.is_empty() {
+                facts.push(fact("Network", visible(&wifi.network)));
+            }
             facts.push(fact("Security", wifi.security.name()));
             if wifi.is_hidden {
                 facts.push(fact("Visibility", "Does not announce its name"));
@@ -109,6 +111,9 @@ pub(super) fn notes(code: &Code) -> Vec<String> {
         Payload::OneTimePassword(_) => vec![
             "Whoever has this can sign in as you. Copy it only into your authenticator.".to_owned(),
         ],
+        Payload::Wifi(wifi) if wifi.network.is_empty() => {
+            vec!["The code does not say which network the password is for.".to_owned()]
+        }
         Payload::Wifi(_) | Payload::Text(_) => Vec::new(),
     }
 }
@@ -168,6 +173,7 @@ mod tests {
         for (text, kind_of, name) in [
             ("https://example.org/a", "Web link", "example.org"),
             ("WIFI:T:WPA;S:Home;P:hunter2;;", "Wi-Fi network", "Home"),
+            ("WIFI:T:WPA;P:hunter2;;", "Wi-Fi network", "Wi-Fi network"),
             (
                 "otpauth://totp/Example:me?secret=HUNTER",
                 "One-time password",
@@ -191,9 +197,11 @@ mod tests {
     fn secrets_are_marked() {
         for text in [
             "WIFI:T:WPA;S:Home;P:HUNTER;H:true;;",
+            "WIFI:T:WPA;S:;P:HUNTER;;",
             "otpauth://totp/Example:me?secret=HUNTER&digits=8",
         ] {
             let facts = facts(&qr(text));
+            assert!(facts.iter().all(|fact| !fact.value.is_empty()));
             let of = |is_secret| facts.iter().filter(move |fact| fact.is_secret == is_secret);
             assert_eq!(of(true).count(), 1);
             assert!(of(true).all(|fact| fact.value == "HUNTER"));
