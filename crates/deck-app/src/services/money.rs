@@ -93,8 +93,7 @@ impl Section for CurrencySettings {
         vec![
             new("show_in_palette", "Convert amounts in palette", SettingKind::Toggle)
                 .with_description(
-                    "Type an amount with a currency, such as \"10,3 USD\", \"10 btc\" or \"10 canadian \
-                     dollar\". \"10 USD to UAH\" works without this.",
+                    "Type an amount and a currency, by its code, sign or name. Naming the target as well, as in \"USD to UAH\", works without this.",
                 )
                 .with_keywords(["money", "exchange", "convert", "dollar", "euro"]),
             new("currencies", "Convert into", SettingKind::List)
@@ -389,7 +388,7 @@ fn open_source(credit: &RateCredit) -> ItemAction {
 fn icon_of(currency: &Currency) -> Icon {
     match currency.sign().filter(|sign| sign.chars().count() == 1) {
         Some(sign) => Icon::Emoji(sign.to_owned()),
-        None if currency.is_crypto() => Icon::symbol("bitcoin"),
+        None if currency.is_crypto() => Icon::symbol("coins"),
         None => Icon::symbol("banknote"),
     }
 }

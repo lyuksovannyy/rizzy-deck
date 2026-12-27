@@ -753,6 +753,7 @@ impl ExchangeRates {
                     };
                     format!("{what} of {as_of}, fetched {fetched}")
                 }
+                _ if state.failures.contains_key(&source) => "Nothing from it yet".to_owned(),
                 _ if is_fallback => "Not needed so far".to_owned(),
                 _ => "Not fetched yet".to_owned(),
             };

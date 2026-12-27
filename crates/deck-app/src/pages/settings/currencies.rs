@@ -323,7 +323,7 @@ impl CurrencyList {
             .on_click(cx.listener(move |this, _, window, cx| this.select(index, window, cx)));
         let row = match currency.and_then(Currency::sign) {
             Some(sign) if sign.chars().count() == 1 => row.emoji(sign),
-            _ if currency.is_some_and(Currency::is_crypto) => row.icon("bitcoin"),
+            _ if currency.is_some_and(Currency::is_crypto) => row.icon("coins"),
             _ if currency.is_some() => row.icon("banknote"),
             _ => row.icon("triangle-alert").icon_color(Some(tokens.warning)),
         };
