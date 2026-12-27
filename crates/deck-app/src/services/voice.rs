@@ -4,22 +4,22 @@
 //! The mixer saves the chain by itself. What belongs to the voice in it is written down here, in
 //! `voice.json`, so that the voice is still known, and can be taken off, after a restart.
 
-use crate::bridge;
-use crate::services::{
-    Audio, AudioNews, ChainTarget, Diagnostic, Diagnostics, ServiceId, Services,
-};
+use super::audio::{Audio, AudioNews, AudioServiceError, ChainTarget};
+use super::diagnostics::{Diagnostic, Diagnostics};
+use super::state::{ServiceId, lock};
+use super::{Lifecycle, STOP_LIMIT};
 use deck_audio::{ChannelId, SourceConfig};
 use deck_core::bus::Bus;
 use deck_core::command::{Command, CommandError, CommandId, CommandRegistry, Invocation, category};
 use deck_core::flume::{self, Receiver, Sender};
 use deck_core::fs::{load_json, save_json};
+use deck_core::paths::Paths;
 use deck_dsp::{
     ChainHandle, ChainPreset, ChainSlot, EffectKind, MAX_EFFECTS, NodeId, voice_presets,
 };
-use gpui_kit::{App, Global};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::Duration;
 
 /// Why the voice was not changed.
@@ -27,7 +27,7 @@ use std::time::Duration;
 pub enum VoiceError {
     /// The mixer does not run, or refused.
     #[error(transparent)]
-    Audio(#[from] crate::services::AudioServiceError),
+    Audio(#[from] AudioServiceError),
     /// There is no such preset.
     #[error("there is no voice \"{0}\"")]
     Unknown(String),
@@ -80,17 +80,22 @@ enum Write {
 
 struct Inner {
     audio: Audio,
+    diagnostics: Diagnostics,
+    file: PathBuf,
     presets: Vec<ChainPreset>,
-    writer: Sender<Write>,
+    /// Set by [`VoiceChanger::start`].
+    writer: OnceLock<Sender<Write>>,
     state: Mutex<State>,
     changes: Bus<()>,
 }
 
-/// The voice changer. Clones share it; any thread may use it.
+/// The voice changer. Clones share it; any thread may use it. No voice is known, and none is saved,
+/// before [`Services::start`](super::Services::start).
 #[derive(Clone)]
 pub struct VoiceChanger(Arc<Inner>);
 
-impl Global for VoiceChanger {}
+/// The key of the problem that the file cannot be written.
+const NOT_SAVED: &str = "voice";
 
 /// A part of a command's id: "alien-queen".
 pub fn slug(name: &str) -> String {
@@ -160,14 +165,13 @@ fn adopt(state: &mut State, chain: &ChainHandle) -> Vec<NodeId> {
 
 /// Writes the file on a thread of its own, which ends with the voice changer.
 fn spawn_writer(file: PathBuf, can_save: bool, diagnostics: Diagnostics) -> Sender<Write> {
-    const KEY: &str = "voice";
     let report = {
         let diagnostics = diagnostics.clone();
         let file = file.clone();
         move |error: &dyn std::fmt::Display| {
             let problem = format!("the voice will be forgotten when the application ends: {error}");
             let fix = format!("Make sure that {} can be written.", file.display());
-            let found = Diagnostic::warning(ServiceId::Audio, KEY, problem);
+            let found = Diagnostic::warning(ServiceId::Audio, NOT_SAVED, problem);
             diagnostics.report(found.with_fix(fix));
         }
     };
@@ -181,7 +185,7 @@ fn spawn_writer(file: PathBuf, can_save: bool, diagnostics: Diagnostics) -> Send
                     // A damaged file is there that must not be lost.
                     Write::Save(_) if !can_save => {}
                     Write::Save(saved) => match save_json(&file, &saved) {
-                        Ok(()) => diagnostics.clear(ServiceId::Audio, KEY),
+                        Ok(()) => diagnostics.clear(ServiceId::Audio, NOT_SAVED),
                         Err(error) => failed(&error),
                     },
                     // Whoever asked may have given up.
@@ -195,41 +199,79 @@ fn spawn_writer(file: PathBuf, can_save: bool, diagnostics: Diagnostics) -> Send
     writer
 }
 
-impl VoiceChanger {
-    /// The voice changer of the application.
-    pub fn new(services: &Services) -> Self {
-        let file = services.paths.config_dir.join("voice.json");
-        let mut can_save = true;
-        let saved = match load_json::<Saved>(&file) {
-            Ok(saved) => saved,
-            Err(error) => {
-                if !error.is_not_found() {
-                    let lost = "The voice changer started without your voice";
-                    let diagnostics = &services.diagnostics;
-                    can_save = diagnostics.keep_damaged(ServiceId::Audio, &file, &error, lost);
+/// Follows what the user does to the effects of the voice by hand, on a thread that ends with the
+/// voice changer.
+fn spawn_follower(voice: &VoiceChanger) {
+    let news = voice.0.audio.subscribe();
+    let inner = Arc::downgrade(&voice.0);
+    let spawned = std::thread::Builder::new()
+        .name("voice changer".into())
+        .spawn(move || {
+            for news in news {
+                let Some(inner) = Weak::upgrade(&inner) else {
+                    return;
+                };
+                if let AudioNews::ChainChanged(target) = news {
+                    VoiceChanger(inner).follow(target);
                 }
-                Saved::default()
             }
-        };
+        });
+    if let Err(error) = spawned {
+        // The chain is read again before every change, so only the pages are late.
+        log::error!("the voice changer does not follow the effects: {error}");
+    }
+}
+
+impl VoiceChanger {
+    pub(super) fn new(paths: &Paths, audio: &Audio, diagnostics: &Diagnostics) -> Self {
         Self(Arc::new(Inner {
-            audio: services.audio.clone(),
+            audio: audio.clone(),
+            diagnostics: diagnostics.clone(),
+            file: paths.config_dir.join("voice.json"),
             presets: voice_presets(),
-            writer: spawn_writer(file, can_save, services.diagnostics.clone()),
-            state: Mutex::new(State {
-                saved,
-                ..State::default()
-            }),
+            writer: OnceLock::new(),
+            state: Mutex::default(),
             changes: Bus::with_capacity(16),
         }))
     }
 
-    /// The one that [`install`] made.
-    pub fn global(cx: &App) -> Self {
-        cx.global::<Self>().clone()
+    /// Reads the file and registers the commands. Before the mixer starts, so that the voice is known
+    /// when its chains are, and the last change is written after the mixer has ended.
+    pub(super) fn start(&self, commands: &CommandRegistry, lifecycle: &Lifecycle) {
+        let Inner {
+            file, diagnostics, ..
+        } = &*self.0;
+        let mut can_save = true;
+        match load_json::<Saved>(file) {
+            Ok(saved) => self.lock().saved = saved,
+            Err(error) if error.is_not_found() => {}
+            Err(error) => {
+                let lost = "The voice changer started without your voice";
+                can_save = diagnostics.keep_damaged(ServiceId::Audio, file, &error, lost);
+            }
+        }
+        let writer = spawn_writer(file.clone(), can_save, diagnostics.clone());
+        if self.0.writer.set(writer).is_err() {
+            log::warn!("the voice changer was started twice");
+            return;
+        }
+        spawn_follower(self);
+        register(commands, self);
+        let this = self.clone();
+        lifecycle.on_stop(ServiceId::Audio, STOP_LIMIT, move || this.flush());
+    }
+
+    /// Whether this problem is one of the voice changer, and not of the rest of the mixer.
+    pub fn owns(problem: &Diagnostic) -> bool {
+        let is_own_file = || {
+            let name = problem.damaged_file().and_then(|file| file.file_name());
+            name.is_some_and(|name| name.to_string_lossy().starts_with("voice."))
+        };
+        problem.service == ServiceId::Audio && (problem.key == NOT_SAVED || is_own_file())
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
-        self.0.state.lock().unwrap_or_else(PoisonError::into_inner)
+        lock(&self.0.state)
     }
 
     /// Every voice there is.
@@ -490,15 +532,20 @@ impl VoiceChanger {
     }
 
     fn save(&self, state: &State) {
-        // Fails only when the thread could not be started, which was logged.
-        let _ = self.0.writer.send(Write::Save(state.saved.clone()));
+        if let Some(writer) = self.0.writer.get() {
+            // Fails only when the thread could not be started, which was reported.
+            let _ = writer.send(Write::Save(state.saved.clone()));
+        }
         self.0.changes.publish(());
     }
 
     /// Waits until everything is written.
     pub fn flush(&self) {
+        let Some(writer) = self.0.writer.get() else {
+            return;
+        };
         let (done, written) = flume::bounded(1);
-        if self.0.writer.send(Write::Flush(done)).is_ok()
+        if writer.send(Write::Flush(done)).is_ok()
             && written.recv_timeout(Duration::from_secs(2)).is_err()
         {
             log::error!("the voice was not written in time");
@@ -578,13 +625,8 @@ impl VoiceChanger {
     /// Lets the user hear the own voice, or not.
     pub fn set_heard(&self, heard: bool) -> Result<(), VoiceError> {
         let channel = self.channel().ok_or(VoiceError::NoMicrophone)?;
-        let audio = |error| VoiceError::Audio(crate::services::AudioServiceError::Audio(error));
-        let mixer = self
-            .0
-            .audio
-            .mixer()
-            .map_err(crate::services::AudioServiceError::Service)?;
-        mixer.set_hear_in_monitor(channel, heard).map_err(audio)?;
+        let mixer = self.0.audio.mixer().map_err(AudioServiceError::from)?;
+        (mixer.set_hear_in_monitor(channel, heard)).map_err(AudioServiceError::from)?;
         self.0.changes.publish(());
         Ok(())
     }
@@ -600,29 +642,6 @@ impl VoiceChanger {
 struct SetArgs {
     /// "Robot", or "alien-queen".
     name: String,
-}
-
-/// Makes the voice changer and its commands.
-pub fn install(cx: &mut App) {
-    let services = Services::global(cx);
-    let voice = VoiceChanger::new(services);
-    register(&services.commands, &voice);
-    let follower = voice.clone();
-    bridge::deliver_to_app(services.audio.subscribe(), cx, move |news, _| {
-        for news in news {
-            if let AudioNews::ChainChanged(target) = news {
-                follower.follow(target);
-            }
-        }
-    })
-    .detach();
-    let last = voice.clone();
-    cx.on_app_quit(move |_| {
-        last.flush();
-        async {}
-    })
-    .detach();
-    cx.set_global(voice);
 }
 
 /// What a command does.
@@ -722,5 +741,28 @@ mod tests {
         assert_eq!(find_effects(&chain, &[Limiter]), Some(3));
         assert_eq!(find_effects(&chain, &[Gain]), None);
         assert_eq!(find_effects(&chain, &[]), None);
+    }
+
+    #[test]
+    fn its_problems_are_told_from_those_of_the_mixer() {
+        let folder = tempfile::tempdir().unwrap();
+        let diagnostics = Diagnostics::default();
+        for (name, is_own) in [("voice.json", true), ("mixer.json", false)] {
+            let file = folder.path().join(name);
+            std::fs::write(&file, "{").unwrap();
+            // Set aside first, and then it is not there to be renamed.
+            for _ in 0..2 {
+                diagnostics.keep_damaged(ServiceId::Audio, &file, &"no end", "It is new");
+            }
+            let list = diagnostics.list();
+            let found = list
+                .iter()
+                .filter(|found| VoiceChanger::owns(found) == is_own);
+            assert_eq!(found.count(), 2, "{name}: {list:?}");
+        }
+        let of = |service, key: &str| VoiceChanger::owns(&Diagnostic::warning(service, key, "x"));
+        assert!(of(ServiceId::Audio, NOT_SAVED));
+        assert!(!of(ServiceId::Audio, "save"));
+        assert!(!of(ServiceId::Shortcuts, NOT_SAVED));
     }
 }

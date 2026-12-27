@@ -1,12 +1,13 @@
 //! The voices to choose from.
 
 use crate::bridge;
+use crate::pages::Page as _;
+use crate::pages::mixer::MixerPage;
 use crate::pages::mixer::meter::MeterView;
 use crate::pages::mixer::widgets::{picker, report};
-use crate::services::voice::VoiceChanger;
-use crate::services::{AudioNews, Services};
+use crate::services::{Request, Services, VoiceChanger};
 use crate::theme::{ActiveTokens as _, radius, text, u};
-use crate::ui::{EmptyState, ShortcutField, SteadyTooltip as _};
+use crate::ui::{EmptyState, ShortcutField, SteadyTooltip as _, Weight, page_action};
 use deck_audio::ChannelId;
 use deck_core::platform::Platform;
 use deck_core::shortcut::Shortcut;
@@ -26,8 +27,8 @@ const GAP: f32 = 8.0;
 /// The space at the sides, in design pixels.
 const SIDE: f32 = 20.0;
 
-/// The view.
-pub struct VoiceView {
+/// The view. The page tells it when the mixer changes.
+pub struct Voices {
     services: Services,
     voice: VoiceChanger,
     current: Option<String>,
@@ -46,24 +47,16 @@ pub struct VoiceView {
     focus: FocusHandle,
     scroll: ScrollHandle,
     width: f32,
-    _tasks: [Task<()>; 3],
+    _tasks: [Task<()>; 2],
 }
 
-impl VoiceView {
+impl Voices {
     /// The voices there are.
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let services = Services::global(cx).clone();
-        let voice = VoiceChanger::global(cx);
+        let voice = services.voice.clone();
         let tasks = [
             bridge::deliver(voice.subscribe(), cx, |this, _, cx| this.refresh(cx)),
-            bridge::deliver(services.audio.subscribe(), cx, |this, news, cx| {
-                if news
-                    .iter()
-                    .any(|news| !matches!(news, AudioNews::Engine(_)))
-                {
-                    this.refresh(cx);
-                }
-            }),
             bridge::deliver(services.settings.subscribe(), cx, |this, _, cx| {
                 this.refresh(cx);
             }),
@@ -100,6 +93,16 @@ impl VoiceView {
         &self.voice.presets()[self.cursor].name
     }
 
+    /// Whether the voices are there to choose from, which takes a microphone.
+    pub fn has_microphone(&self) -> bool {
+        self.channel.is_some()
+    }
+
+    /// What has the keyboard while a voice is chosen with it.
+    pub fn focus_handle(&self) -> &FocusHandle {
+        &self.focus
+    }
+
     /// The width of the page, in design pixels, which says how many tiles stand in a row.
     pub fn set_width(&mut self, width: f32) {
         self.width = width;
@@ -131,7 +134,8 @@ impl VoiceView {
         presets.position(|preset| preset.name == *current)
     }
 
-    fn refresh(&mut self, cx: &mut Context<Self>) {
+    /// Looks again at the voice, its channel and the shortcuts.
+    pub fn refresh(&mut self, cx: &mut Context<Self>) {
         let current = self.voice.current();
         let channels = self.voice.channels();
         let channel = self.voice.channel();
@@ -439,13 +443,20 @@ impl VoiceView {
     }
 }
 
-impl Render for VoiceView {
+impl Render for Voices {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.channel.is_none() {
             return EmptyState::new(
                 "mic-off",
                 "No channel records a microphone",
-                "Add your microphone under Channels. Its voice can be changed here then.",
+                "Add your microphone in the Mixer. Its voice can be changed here then.",
+            )
+            .action(
+                page_action("open-mixer", "Open Mixer", None, Weight::Main, false, cx).on_click(
+                    |_, _, cx| {
+                        Services::global(cx).request(Request::OpenPage(MixerPage::ID.into()));
+                    },
+                ),
             )
             .into_any_element();
         }

@@ -1,0 +1,197 @@
+{
+  "version": 2,
+  "channels": [
+    {
+      "id": 1,
+      "name": "Microphone",
+      "color": null,
+      "icon": "mic",
+      "source": {
+        "type": "device",
+        "device": "default"
+      },
+      "input_gain_db": 0.0,
+      "muted": false,
+      "solo": false,
+      "linked": false,
+      "monitor": {
+        "gain_db": 0.0,
+        "muted": true
+      },
+      "stream": {
+        "gain_db": 0.0,
+        "muted": false
+      },
+      "to_microphone": true
+    },
+    {
+      "id": 2,
+      "name": "Soundboard",
+      "color": null,
+      "icon": "music",
+      "source": {
+        "type": "push",
+        "key": "soundboard"
+      },
+      "input_gain_db": 0.0,
+      "muted": false,
+      "solo": false,
+      "linked": false,
+      "monitor": {
+        "gain_db": 0.0,
+        "muted": false
+      },
+      "stream": {
+        "gain_db": 0.0,
+        "muted": false
+      },
+      "to_microphone": true
+    },
+    {
+      "id": 3,
+      "name": "Game",
+      "color": null,
+      "icon": "gamepad-2",
+      "source": {
+        "type": "device",
+        "device": {
+          "id": "pulseaudio:rizzy_deck.channel.game.monitor"
+        }
+      },
+      "input_gain_db": 0.0,
+      "muted": false,
+      "solo": false,
+      "linked": false,
+      "monitor": {
+        "gain_db": 0.0,
+        "muted": false
+      },
+      "stream": {
+        "gain_db": 0.0,
+        "muted": false
+      },
+      "to_microphone": false
+    },
+    {
+      "id": 4,
+      "name": "Music",
+      "color": null,
+      "icon": "music",
+      "source": {
+        "type": "device",
+        "device": {
+          "id": "pulseaudio:rizzy_deck.channel.music.monitor"
+        }
+      },
+      "input_gain_db": 0.0,
+      "muted": false,
+      "solo": false,
+      "linked": false,
+      "monitor": {
+        "gain_db": 0.0,
+        "muted": false
+      },
+      "stream": {
+        "gain_db": 0.0,
+        "muted": false
+      },
+      "to_microphone": false
+    },
+    {
+      "id": 5,
+      "name": "Browser",
+      "color": null,
+      "icon": "globe",
+      "source": {
+        "type": "device",
+        "device": {
+          "id": "pulseaudio:rizzy_deck.channel.browser.monitor"
+        }
+      },
+      "input_gain_db": 0.0,
+      "muted": false,
+      "solo": false,
+      "linked": false,
+      "monitor": {
+        "gain_db": 0.0,
+        "muted": false
+      },
+      "stream": {
+        "gain_db": 0.0,
+        "muted": false
+      },
+      "to_microphone": false
+    },
+    {
+      "id": 6,
+      "name": "Voice Chat",
+      "color": null,
+      "icon": "headphones",
+      "source": {
+        "type": "device",
+        "device": {
+          "id": "pulseaudio:rizzy_deck.channel.voice_chat.monitor"
+        }
+      },
+      "input_gain_db": 0.0,
+      "muted": false,
+      "solo": false,
+      "linked": false,
+      "monitor": {
+        "gain_db": 0.0,
+        "muted": false
+      },
+      "stream": {
+        "gain_db": 0.0,
+        "muted": false
+      },
+      "to_microphone": false
+    },
+    {
+      "id": 7,
+      "name": "System",
+      "color": null,
+      "icon": "monitor",
+      "source": {
+        "type": "device",
+        "device": {
+          "id": "pulseaudio:rizzy_deck.channel.system.monitor"
+        }
+      },
+      "input_gain_db": 0.0,
+      "muted": false,
+      "solo": false,
+      "linked": false,
+      "monitor": {
+        "gain_db": 0.0,
+        "muted": false
+      },
+      "stream": {
+        "gain_db": 0.0,
+        "muted": false
+      },
+      "to_microphone": false
+    }
+  ],
+  "next_channel_id": 8,
+  "monitor": {
+    "device": "default",
+    "gain_db": 0.0,
+    "muted": false
+  },
+  "stream": {
+    "device": {
+      "id": "pulseaudio:rizzy_deck.stream"
+    },
+    "gain_db": 0.0,
+    "muted": false
+  },
+  "microphone": {
+    "device": {
+      "id": "pulseaudio:rizzy_deck.microphone_feed"
+    },
+    "gain_db": 0.0,
+    "muted": false
+  },
+  "solo_scope": "monitor"
+}

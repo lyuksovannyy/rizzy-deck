@@ -9,7 +9,8 @@
 //!
 //! 1. [`Emoji`], which needs nothing, then [`Routing`]: the virtual devices, which the mixer plays
 //!    into,
-//! 2. [`Soundboard`], whose player is a source of the mixer, then [`Audio`] and [`Routes`],
+//! 2. [`Soundboard`], whose player is a source of the mixer, then [`Audio`] and [`Routes`]. The
+//!    [`VoiceChanger`], which works in the effects of the mixer, is there before all of them,
 //! 3. [`Media`]: the screens, and Discord if [`ExperimentalSettings`] say so, then [`Recorder`], then
 //!    [`VirtualCamera`]. [`Playback`] has nothing to start,
 //! 4. [`Input`], then [`Macros`], which press keys through it,
@@ -51,7 +52,7 @@ mod shortcuts;
 mod soundboard;
 mod state;
 mod system;
-pub mod voice;
+mod voice;
 
 pub use ai::{Ai, AiNews, AiServiceError, Prompt};
 pub use audio::{
@@ -103,6 +104,7 @@ pub use shortcuts::{
 pub use soundboard::Soundboard;
 pub use state::{ServiceError, ServiceId};
 pub use system::Backends;
+pub use voice::{VoiceChanger, VoiceError};
 
 use crate::cli::RemoteCommand;
 use crate::emoji::EmojiStart;
@@ -187,6 +189,8 @@ pub struct Services {
     pub routing: Routing,
     /// The mixer.
     pub audio: Audio,
+    /// The voice changer, which works in the effects of the mixer.
+    pub voice: VoiceChanger,
     /// Sounds that are sent from one application or device to another.
     pub routes: Routes,
     /// The sound library.
@@ -272,6 +276,7 @@ impl Services {
         );
         let routing = Routing::new(&settings, &diagnostics, &states);
         let audio = Audio::new(&paths, &settings, &diagnostics, &routing, &states);
+        let voice = VoiceChanger::new(&paths, &audio, &diagnostics);
         let routes = Routes::new(&settings, &routing, &audio, &diagnostics);
         let recorder = Recorder::new(&settings, &diagnostics, &states);
         let extensions = Extensions::new(&diagnostics, requests.clone(), &states);
@@ -304,6 +309,7 @@ impl Services {
             shortcuts,
             routing,
             audio,
+            voice,
             routes,
             recorder,
             playback,
@@ -357,6 +363,7 @@ impl Services {
             *starting = Some(running);
         }
         register_microphone(self);
+        self.voice.start(&self.commands, &self.lifecycle);
         // Nothing is opened before a recording is watched, so there is nothing to wait for.
         if let Some(system) = backends.playback.take() {
             self.playback.set(system);

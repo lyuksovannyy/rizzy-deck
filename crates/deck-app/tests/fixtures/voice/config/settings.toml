@@ -1,0 +1,7 @@
+[keybindings.commands]
+"mixer.open" = "Ctrl+Alt+M"
+"voice.hear" = "Ctrl+Alt+H"
+"voice.next" = "Ctrl+Alt+N"
+"voice.off" = "Ctrl+Alt+O"
+"voice.set.ghost" = "Ctrl+Alt+G"
+"voice.toggle" = "Ctrl+Alt+V"

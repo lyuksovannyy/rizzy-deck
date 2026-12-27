@@ -328,7 +328,7 @@ impl Calculator {
 }
 
 /// What the palette offers before anything is typed: what the application is for, then its pages.
-/// The voices are too many to list; the mixer has them, and so has a search.
+/// The voices are too many to list; their page has them, and so has a search.
 fn start() -> Start {
     let commands = |ids: &[&str]| ids.iter().map(|id| format!("command:{id}")).collect();
     let mut suggested: Vec<String> = commands(&[

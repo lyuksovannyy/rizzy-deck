@@ -3,10 +3,12 @@
 
 use crate::bridge;
 use crate::pages;
+use crate::pages::Page as _;
 use crate::pages::shortcuts::{Advice, copy_button, has_commands, home, labeled};
+use crate::pages::voice_changer::VoiceChangerPage;
 use crate::services::{
     Condition, Diagnostic, InputSettings, Request, ServiceError, ServiceId, ServiceReport,
-    Services, Severity,
+    Services, Severity, VoiceChanger,
 };
 use crate::system::permissions;
 use crate::theme::{ActiveTokens as _, text, u};
@@ -55,12 +57,21 @@ pub(crate) fn place(service: ServiceId) -> Option<Place> {
     })
 }
 
+/// Where one problem is shown again: with its service, unless a part of the service has a page of its
+/// own.
+fn place_of(problem: &Diagnostic) -> Option<Place> {
+    match VoiceChanger::owns(problem) {
+        true => Some(Place::Page(VoiceChangerPage::ID)),
+        false => place(problem.service),
+    }
+}
+
 /// What can be done about one problem right here.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Action {
     /// Lead to the row of this command.
     ShowCommand(CommandId),
-    /// Open the page that owns the shortcut.
+    /// Open the page that owns the shortcut, or that the problem is about.
     OpenPage(&'static str),
     /// Open the desktop's list of our shortcuts.
     DesktopSettings,
@@ -75,6 +86,17 @@ pub(super) enum Action {
 impl Action {
     /// The best first. `refused` has the bindings that can be set in the desktop's settings.
     fn of(problem: &Diagnostic, refused: &HashSet<String>) -> Vec<Self> {
+        let mut actions = Self::fixes(problem, refused);
+        // The link of the service leads somewhere else.
+        if let Some(Place::Page(id)) = place_of(problem)
+            && place(problem.service) != Some(Place::Page(id))
+        {
+            actions.push(Self::OpenPage(id));
+        }
+        actions
+    }
+
+    fn fixes(problem: &Diagnostic, refused: &HashSet<String>) -> Vec<Self> {
         if let Some(file) = problem.kept_file() {
             return vec![Self::OpenFile(file.to_owned())];
         }
@@ -118,6 +140,7 @@ impl Action {
     const fn id(&self) -> &'static str {
         match self {
             Self::DesktopSettings => "desktop-settings",
+            Self::OpenPage(_) => "open-page",
             _ => "fix",
         }
     }
@@ -641,8 +664,32 @@ mod tests {
             ]
         );
         assert_eq!(of("binding:macros:abc"), [Action::OpenPage("macros")]);
-        assert_eq!(of("binding:voices:robot"), [Action::OpenPage("mixer")]);
+        assert_eq!(
+            of("binding:voices:robot"),
+            [Action::OpenPage("voice_changer")]
+        );
         assert_eq!(of("slow"), []);
+    }
+
+    #[test]
+    fn a_problem_of_the_voice_leads_to_its_page() {
+        let of = |problem: &Diagnostic| Action::of(problem, &HashSet::new());
+        let voice = Diagnostic::warning(ServiceId::Audio, "voice", "it was not saved");
+        assert_eq!(of(&voice), [Action::OpenPage("voice_changer")]);
+        assert!(pages::find("voice_changer").is_some());
+        let mixer = Diagnostic::warning(ServiceId::Audio, "save", "it was not saved");
+        assert_eq!(of(&mixer), []);
+
+        // The file is the first thing to look at.
+        let kept = PathBuf::from("config").join("voice.broken-1.json");
+        let file = deck_core::fs::SetAside {
+            file: "voice.json".into(),
+            kept: kept.clone(),
+            reason: "no end".into(),
+        };
+        let damaged = Diagnostic::set_aside(ServiceId::Audio, &file, "It is new");
+        let wanted = [Action::OpenFile(kept), Action::OpenPage("voice_changer")];
+        assert_eq!(of(&damaged), wanted);
     }
 
     #[test]

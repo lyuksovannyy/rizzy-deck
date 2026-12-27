@@ -6,7 +6,7 @@ mod menu;
 mod sound;
 
 use deck_audio::{ChannelConfig, ChannelId, MixId};
-use deck_core::command::{Command, CommandError, Invocation};
+use deck_core::command::{CommandError, Invocation};
 use deck_core::serde_json::{Value, json};
 use deck_dsp::{EffectConfig, EffectKind};
 use deck_routing::{DeviceRef, RoutingConfig};
@@ -19,7 +19,6 @@ use menu::Menus;
 use rizzy_deck::pages::mixer::effects::EffectsView;
 use rizzy_deck::pages::mixer::{MixerPage, Tab};
 use rizzy_deck::services::headless::{FakeSound, Headless, settle};
-use rizzy_deck::services::voice::VoiceChanger;
 use rizzy_deck::services::{AudioSettings, Backends, ChainTarget, ServiceId, Services};
 use sound::{FakeAudio, no_audio, tone};
 use std::path::Path;
@@ -116,14 +115,6 @@ fn push(cx: &mut TestAppContext, window: AnyWindowHandle) {
 
 fn run(services: &Services, id: &str) -> Result<(), CommandError> {
     services.commands.invoke(&Invocation::new(id))
-}
-
-/// `voice.set` as a macro calls it.
-fn set_voice(args: &str) -> Invocation {
-    Invocation {
-        command: "voice.set".into(),
-        args: args.parse().unwrap(),
-    }
 }
 
 impl Mixer {
@@ -482,67 +473,6 @@ fn applications_are_moved_and_stay_where_they_were_put(cx: &mut TestAppContext) 
 }
 
 #[gpui_kit::test]
-fn voices_change_by_click_and_by_command_and_survive_a_restart(cx: &mut TestAppContext) {
-    let folder = tempfile::tempdir().unwrap();
-    {
-        let mixer = open(folder.path(), cx);
-        let (window, services) = (mixer.window, mixer.services().clone());
-        (mixer.page).update(cx, |page, cx| page.open_tab(Tab::Voice, cx));
-        let current = |cx: &mut TestAppContext| {
-            cx.run_until_parked();
-            mixer.page.read_with(cx, |page, cx| {
-                page.voice().read(cx).current().map(str::to_owned)
-            })
-        };
-        assert_eq!(current(cx), None);
-        act(cx, window, |window, cx| window.click(("voice", 0usize), cx));
-        assert_eq!(current(cx).as_deref(), Some("Robot"));
-        assert!(!mixer.chain("Microphone").is_empty());
-
-        run(&services, "voice.next").unwrap();
-        settle(cx, "the next voice", |cx| {
-            current(cx).as_deref() == Some("Android")
-        });
-        let shown = (mixer.page).read_with(cx, |page, cx| page.voice().read(cx).shown().to_owned());
-        assert_eq!(shown, "Android", "the details follow the voice");
-        run(&services, "voice.off").unwrap();
-        settle(cx, "the own voice", |cx| current(cx).is_none());
-        assert!(mixer.chain("Microphone").is_empty());
-
-        let set = set_voice(r#"{"name": "ghost"}"#);
-        services.commands.invoke(&set).unwrap();
-        settle(cx, "the voice", |cx| {
-            current(cx).as_deref() == Some("Ghost")
-        });
-        let bad = set_voice(r#"{"name": "nobody"}"#);
-        assert!(services.commands.invoke(&bad).is_err());
-
-        let hears = || !mixer.channel("Microphone").monitor.muted;
-        let before = hears();
-        run(&services, "voice.hear").unwrap();
-        assert_ne!(hears(), before);
-        // With the keyboard: the third voice.
-        act(cx, window, |window, cx| window.click(("voice", 0usize), cx));
-        press(cx, window, &["right", "right", "enter"]);
-        assert_eq!(current(cx).as_deref(), Some("Cyborg"));
-
-        cx.update_window(window, |_, window, _| window.remove_window())
-            .unwrap();
-        cx.update(|cx| VoiceChanger::global(cx).flush());
-        services.shutdown();
-    }
-    let (app, _) = start(folder.path(), true);
-    let voice = VoiceChanger::new(&app.services);
-    let until = Instant::now() + Duration::from_secs(20);
-    while voice.current().as_deref() != Some("Cyborg") {
-        assert!(Instant::now() < until, "{:?}", voice.current());
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    voice.off().unwrap();
-    assert_eq!(voice.current(), None);
-}
-
-#[gpui_kit::test]
 fn effects_are_added_ordered_switched_and_removed_with_the_keyboard(cx: &mut TestAppContext) {
     use EffectKind::{Compressor, Gate, Limiter, Reverb};
     let folder = tempfile::tempdir().unwrap();
@@ -662,7 +592,7 @@ fn a_removed_effect_comes_back_as_it_was(cx: &mut TestAppContext) {
 fn a_removed_effect_of_the_voice_is_one_again(cx: &mut TestAppContext) {
     let folder = tempfile::tempdir().unwrap();
     let mixer = open(folder.path(), cx);
-    let voice = cx.update(|cx| VoiceChanger::global(cx));
+    let voice = mixer.services().voice.clone();
     voice.set("Robot").unwrap();
     let target = ChainTarget::Channel(mixer.id("Microphone"));
     mixer.click(cx, "Microphone", "effects");
@@ -902,24 +832,6 @@ fn meters_do_not_draw_the_page_again(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-fn every_command_of_the_voices_can_have_a_shortcut(cx: &mut TestAppContext) {
-    let folder = tempfile::tempdir().unwrap();
-    let mixer = open(folder.path(), cx);
-    let commands: Vec<Command> = mixer.services().commands.list();
-    for id in [
-        "voice.set",
-        "voice.off",
-        "voice.next",
-        "voice.set.alien-queen",
-    ] {
-        assert!(
-            commands.iter().any(|command| command.id.as_str() == id),
-            "{id}"
-        );
-    }
-}
-
-#[gpui_kit::test]
 fn tab_reaches_every_part(cx: &mut TestAppContext) {
     let folder = tempfile::tempdir().unwrap();
     let mixer = open(folder.path(), cx);
@@ -980,9 +892,6 @@ fn tab_reaches_every_part(cx: &mut TestAppContext) {
             .unwrap()
         })
     };
-    (mixer.page).update(cx, |page, cx| page.open_tab(Tab::Voice, cx));
-    assert!(reaches(cx, "voices"), "the grid of voices");
-    (mixer.page).update(cx, |page, cx| page.open_tab(Tab::Channels, cx));
     mixer.click(cx, "Microphone", "effects");
     mixer.add_effect(cx, "compressor");
     assert!(reaches(cx, "threshold_db"), "a setting");
@@ -1249,7 +1158,7 @@ fn a_voice_with_fewer_effects_ends_in_another_run(cx: &mut TestAppContext) {
     let folder = tempfile::tempdir().unwrap();
     let left = {
         let mixer = open(folder.path(), cx);
-        let voice = cx.update(|cx| VoiceChanger::global(cx));
+        let voice = mixer.services().voice.clone();
         voice.set("Robot").unwrap();
         let target = ChainTarget::Channel(mixer.id("Microphone"));
         mixer.click(cx, "Microphone", "effects");
@@ -1267,7 +1176,7 @@ fn a_voice_with_fewer_effects_ends_in_another_run(cx: &mut TestAppContext) {
         left
     };
     let (app, _) = start(folder.path(), true);
-    let voice = VoiceChanger::new(&app.services);
+    let voice = app.services.voice.clone();
     let until = Instant::now() + Duration::from_secs(20);
     while voice.current().is_none() {
         assert!(Instant::now() < until, "the voice is found again");
@@ -1288,7 +1197,7 @@ fn the_voice_stays_with_its_microphone(cx: &mut TestAppContext) {
     let folder = tempfile::tempdir().unwrap();
     let mixer = open(folder.path(), cx);
     let audio = mixer.services().audio.mixer().unwrap();
-    let voice = cx.update(|cx| VoiceChanger::global(cx));
+    let voice = mixer.services().voice.clone();
     let first = mixer.id("Microphone");
     let source = deck_audio::SourceConfig::default_input();
     let second = (audio.add_channel(ChannelConfig::new("Guitar", source))).unwrap();
@@ -1308,7 +1217,7 @@ fn a_voice_leaves_effects_that_were_off_alone(cx: &mut TestAppContext) {
     use EffectKind::{Gate, Reverb};
     let folder = tempfile::tempdir().unwrap();
     let mixer = open(folder.path(), cx);
-    let voice = cx.update(|cx| VoiceChanger::global(cx));
+    let voice = mixer.services().voice.clone();
     let target = ChainTarget::Channel(mixer.id("Microphone"));
     let audio = &mixer.services().audio;
     let is_enabled = || {
@@ -2351,35 +2260,6 @@ fn a_new_mixer_that_was_only_switched_off_is_still_new() {
     assert!(channels.iter().any(|channel| channel.name == "Microphone"));
     let count = |chain: &mut deck_dsp::ChainHandle| chain.nodes().len();
     assert_eq!(app.services.audio.with_chain(mix, count).unwrap(), 1);
-}
-
-#[gpui_kit::test]
-fn a_damaged_voice_file_is_kept_and_a_failed_write_is_told(cx: &mut TestAppContext) {
-    let folder = tempfile::tempdir().unwrap();
-    let (app, _sound) = start(folder.path(), true);
-    let config = app.services.paths.config_dir.clone();
-    let file = config.join("voice.json");
-    std::fs::write(&file, "{ nonsense").unwrap();
-    let mixer = show((app, _sound), cx);
-    let found = |key: &str| {
-        let all = mixer.services().diagnostics.of(ServiceId::Audio);
-        all.into_iter().find(|found| found.key == key)
-    };
-    let all = mixer.services().diagnostics.of(ServiceId::Audio);
-    let damaged = all.iter().find(|found| found.kept_file().is_some());
-    let damaged = damaged.unwrap_or_else(|| panic!("{all:?}"));
-    assert!(damaged.problem.contains("voice changer"));
-    let kept = std::fs::read_to_string(damaged.kept_file().unwrap()).unwrap();
-    assert_eq!(kept, "{ nonsense");
-
-    // Nothing can be put in the place of a folder that is not empty.
-    std::fs::create_dir_all(file.join("in the way")).unwrap();
-    let voice = cx.update(|cx| VoiceChanger::global(cx));
-    voice.set("robot").unwrap();
-    settle(cx, "the failure", |_| found("voice").is_some());
-    std::fs::remove_dir_all(&file).unwrap();
-    voice.off().unwrap();
-    settle(cx, "a write that works", |_| found("voice").is_none());
 }
 
 /// What the line about the system microphone says.

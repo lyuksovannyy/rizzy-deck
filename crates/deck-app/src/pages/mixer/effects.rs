@@ -4,8 +4,7 @@ use super::catalog_view::{CatalogEvent, CatalogView};
 use super::graph::{EqCurve, Graph, GraphEvent, has_gain};
 use super::reduction::{Reduction, has_reading};
 use super::widgets::{IconToggle, Typing, ask_name, note, report, text_button};
-use crate::services::voice::VoiceChanger;
-use crate::services::{AudioNews, ChainTarget, Services, Spectrum};
+use crate::services::{AudioNews, ChainTarget, Services, Spectrum, VoiceChanger};
 use crate::theme::{ActiveTokens as _, radius, text, u};
 use crate::ui::{
     EmptyState, EntryMenu as _, EntryMenus as _, Removed, UndoBar, confirm, does, icon,
@@ -179,7 +178,7 @@ impl EffectsView {
         cx: &mut Context<Self>,
     ) -> Self {
         let services = Services::global(cx).clone();
-        let voice = VoiceChanger::global(cx);
+        let voice = services.voice.clone();
         let tasks = [
             bridge::deliver(
                 services.audio.subscribe(),

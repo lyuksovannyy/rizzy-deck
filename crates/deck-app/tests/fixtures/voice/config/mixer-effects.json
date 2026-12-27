@@ -1,0 +1,59 @@
+{
+  "routes": {
+    "browser": 5,
+    "game": 3,
+    "music": 4,
+    "system": 7,
+    "voice-chat": 6
+  },
+  "microphone_connected": true,
+  "stream_connected": true,
+  "channels": {
+    "1": {
+      "enabled": true,
+      "effects": [
+        {
+          "effect": {
+            "type": "robot",
+            "mode": "fixed_pitch",
+            "freq_hz": 110.0,
+            "mix": 100.0
+          },
+          "bypassed": false
+        },
+        {
+          "effect": {
+            "type": "robot",
+            "mode": "ring_modulation",
+            "freq_hz": 55.0,
+            "mix": 25.0
+          },
+          "bypassed": false
+        },
+        {
+          "effect": {
+            "type": "limiter",
+            "gain_db": 0.0,
+            "ceiling_db": -1.0,
+            "lookahead_ms": 3.0,
+            "release_ms": 80.0,
+            "true_peak": true
+          },
+          "bypassed": false
+        }
+      ]
+    }
+  },
+  "monitor": {
+    "enabled": true,
+    "effects": []
+  },
+  "stream": {
+    "enabled": true,
+    "effects": []
+  },
+  "microphone": {
+    "enabled": true,
+    "effects": []
+  }
+}

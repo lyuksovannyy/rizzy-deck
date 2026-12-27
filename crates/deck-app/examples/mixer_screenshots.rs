@@ -1,4 +1,4 @@
-//! Renders the states of the Mixer page to PNG files without opening a window.
+//! Renders the states of the pages Mixer and Voice Changer to PNG files without opening a window.
 //!
 //! ```sh
 //! cargo run -p rizzy-deck --example mixer_screenshots -- docs/screenshots
@@ -27,14 +27,14 @@ use gpui_kit::{
     AnyWindowHandle, AppContext as _, Entity, HeadlessAppContext, Pixels, Size, px, size,
 };
 use rizzy_deck::assets::Assets;
-use rizzy_deck::pages;
 use rizzy_deck::pages::mixer::effects::EffectsView;
 use rizzy_deck::pages::mixer::route_editor::End;
 use rizzy_deck::pages::mixer::{MixerPage, Tab};
+use rizzy_deck::pages::voice_changer::VoiceChangerPage;
+use rizzy_deck::pages::{self, Page};
 use rizzy_deck::services::headless::{FakeSound, Headless};
-use rizzy_deck::services::voice::VoiceChanger;
 use rizzy_deck::services::{
-    AudioSettings, Backends, ChainTarget, OnConflict, ServiceError, Services,
+    AudioSettings, Backends, ChainTarget, OnConflict, ServiceError, Services, VoiceChanger,
 };
 use rizzy_deck::shell::MainWindow;
 use sound::{FakeAudio, RoutesAudio, fill_mixer};
@@ -124,7 +124,12 @@ impl Studio {
     }
 
     fn window(&mut self, size: Size<Pixels>) -> Result<(Entity<MixerPage>, AnyWindowHandle)> {
-        let entry = pages::find("mixer").ok_or("no mixer page")?;
+        self.window_at(size)
+    }
+
+    /// The main window at a page.
+    fn window_at<P: Page>(&mut self, size: Size<Pixels>) -> Result<(Entity<P>, AnyWindowHandle)> {
+        let entry = pages::find(P::ID).ok_or("no such page")?;
         let mut main = None;
         let window = self.cx.open_window(size, |window, cx| {
             let view = cx.new(|cx| MainWindow::new(entry, window, cx));
@@ -133,14 +138,17 @@ impl Studio {
         })?;
         let main = main.ok_or("the window has no view")?;
         let page = self.cx.update(|cx| main.read(cx).current_view());
-        let page = page.ok_or("no page")?.downcast::<MixerPage>();
+        let page = page.ok_or("no page")?.downcast::<P>();
         Ok((page.map_err(|_| "another page")?, window.into()))
     }
 
     fn shoot(&mut self, window: AnyWindowHandle, name: &str) -> Result<()> {
         self.wait(Duration::from_millis(700));
         let image = self.cx.capture_screenshot(window)?;
-        let path = self.out.join(format!("mixer-{name}.png"));
+        let path = self.out.join(match name.strip_prefix("voice-changer") {
+            Some(_) => format!("{name}.png"),
+            None => format!("mixer-{name}.png"),
+        });
         image::DynamicImage::ImageRgba8(
             image::RgbaImage::from_raw(image.width(), image.height(), image.into_raw())
                 .ok_or("not an image")?,
@@ -264,13 +272,7 @@ fn main() -> Result<()> {
         page.open_tab(Tab::Applications, cx)
     });
     studio.shoot(window, "apps")?;
-    page.update(&mut studio.cx, |page, cx| {
-        page.open_tab(Tab::Voice, cx);
-        page.voice().update(cx, |voice, cx| voice.apply(10, cx));
-    });
-    studio.shoot(window, "voice")?;
-    bind_voices(&studio.app.services)?;
-    studio.shoot(window, "voice-shortcuts")?;
+    voice_changer(&mut studio)?;
     fill_chain(&studio.app.services)?;
     let microphone = find_channel(&studio.app.services, "Microphone")?;
     let effects = studio.open_effects(&page, window, microphone)?;
@@ -315,8 +317,6 @@ fn main() -> Result<()> {
         page.open_tab(Tab::Applications, cx)
     });
     studio.shoot(window, "narrow-apps")?;
-    page.update(&mut studio.cx, |page, cx| page.open_tab(Tab::Voice, cx));
-    studio.shoot(window, "narrow-voice")?;
     let effects = studio.open_effects(&page, window, microphone)?;
     effects.update(&mut studio.cx, |effects, cx| effects.select(second, cx));
     studio.shoot(window, "narrow-effects")?;
@@ -360,12 +360,29 @@ fn main() -> Result<()> {
     let (_page, window) = studio.window(WINDOW)?;
     studio.shoot(window, "empty")?;
     studio.close(window)?;
+    let (_page, window) = studio.window_at::<VoiceChangerPage>(WINDOW)?;
+    studio.shoot(window, "voice-changer-empty")?;
+    studio.close(window)?;
 
     let (mut studio, _) = Studio::open(&folder.path().join("broken"), &out, false)?;
     let (_page, window) = studio.window(WINDOW)?;
     studio.shoot(window, "unavailable")?;
     studio.close(window)?;
     Ok(())
+}
+
+/// The page Voice Changer: with a voice, with shortcuts, and narrow.
+fn voice_changer(studio: &mut Studio) -> Result<()> {
+    // Before the page is there, as its switch would be seen halfway.
+    studio.app.services.voice.set("Demon")?;
+    let (_page, window) = studio.window_at::<VoiceChangerPage>(WINDOW)?;
+    studio.shoot(window, "voice-changer")?;
+    bind_voices(&studio.app.services)?;
+    studio.shoot(window, "voice-changer-shortcuts")?;
+    studio.close(window)?;
+    let (_page, window) = studio.window_at::<VoiceChangerPage>(size(px(406.0), px(720.0)))?;
+    studio.shoot(window, "voice-changer-narrow")?;
+    studio.close(window)
 }
 
 /// The view of the routes: empty, while a route is made, and with one in each state.

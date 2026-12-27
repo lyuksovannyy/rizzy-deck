@@ -15,6 +15,7 @@ use menu::Menus;
 use rizzy_deck::pages;
 use rizzy_deck::pages::diagnostics::{DiagnosticsPage, open_diagnostics};
 use rizzy_deck::pages::shortcuts::{ShortcutsPage, WelcomeSettings, greet};
+use rizzy_deck::pages::voice_changer::VoiceChangerPage;
 use rizzy_deck::services::headless::{Headless, settle};
 use rizzy_deck::services::{
     Backends, BindingId, Diagnostic, Request, ServiceError, ServiceId, ShortcutOwner,
@@ -198,13 +199,13 @@ fn taken_keys_are_replaced_only_when_the_user_says_so(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-fn keys_of_a_voice_lead_to_the_mixer(cx: &mut TestAppContext) {
+fn keys_of_a_voice_lead_to_its_page(cx: &mut TestAppContext) {
     let folder = tempfile::tempdir().unwrap();
-    let (app, _owner, page, window) = open(cx, folder.path());
+    let (app, _owner, _page, window) = open(cx, folder.path());
     assert!(find(cx, window, "owned-voices-robot", None).is_some());
     record(cx, &app, window, "command-aaa.three", "F13");
     settle(cx, "the question", |cx| {
-        label(cx, window, "command-aaa.three", "conflict").contains("Mixer")
+        label(cx, window, "command-aaa.three", "conflict").contains("Voice Changer")
     });
     let row = "command-aaa.three";
     act(cx, window, |window, _| {
@@ -212,9 +213,9 @@ fn keys_of_a_voice_lead_to_the_mixer(cx: &mut TestAppContext) {
     });
     click(cx, window, row, "open-owner");
     let main = main_window(cx, window);
-    settle(cx, "the mixer", |cx| {
+    settle(cx, "the voices", |cx| {
         let shown = main.read_with(cx, |main, _| main.current_view());
-        shown.is_some_and(|shown| shown.entity_id() != page.entity_id())
+        shown.is_some_and(|shown| shown.downcast::<VoiceChangerPage>().is_ok())
     });
     assert_eq!(bound(&app, "aaa.three"), None);
 }

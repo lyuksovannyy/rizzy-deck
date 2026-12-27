@@ -115,6 +115,7 @@ pub fn all() -> &'static [PageEntry] {
     const PAGES: &[PageEntry] = &[
         PageEntry::of::<recorder::RecorderPage>(),
         PageEntry::of::<mixer::MixerPage>(),
+        PageEntry::of::<voice_changer::VoiceChangerPage>(),
         PageEntry::of::<soundboard::SoundboardPage>(),
         PageEntry::of::<macros::MacrosPage>(),
         PageEntry::of::<radial::RadialPage>(),

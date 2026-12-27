@@ -1,0 +1,48 @@
+{
+  "version": 1,
+  "menus": [
+    {
+      "id": "5f833c5e9d733404",
+      "name": "Voices",
+      "shortcut": "",
+      "activation": "hold",
+      "pages": [
+        {
+          "id": "1053bb4d95aef729",
+          "name": "",
+          "slots": [
+            {
+              "id": "e8652676010b1026",
+              "label": "Robot",
+              "action": {
+                "command": "voice.set.robot"
+              },
+              "enabled": true
+            },
+            {
+              "id": "6b43b521b8a60697",
+              "label": "Mixer",
+              "action": {
+                "command": "mixer.open"
+              },
+              "enabled": true
+            },
+            null,
+            null,
+            null,
+            null,
+            null,
+            null
+          ]
+        }
+      ],
+      "initial_page": "1053bb4d95aef729",
+      "paging": "wrap",
+      "appearance": {
+        "radius": 132.0,
+        "item_size": 60.0,
+        "labels": true
+      }
+    }
+  ]
+}
