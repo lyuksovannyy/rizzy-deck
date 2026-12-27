@@ -2022,6 +2022,8 @@ name = "deck-input"
 version = "0.1.0"
 dependencies = [
  "deck-core",
+ "deck-layout",
+ "dispatch2",
  "env_logger",
  "evdev",
  "flume",
@@ -2046,7 +2048,17 @@ dependencies = [
  "wayland-scanner",
  "windows-sys 0.61.2",
  "x11rb",
+ "xkbcommon 0.9.0",
  "zbus 5.19.0",
+]
+
+[[package]]
+name = "deck-layout"
+version = "0.1.0"
+dependencies = [
+ "deck-core",
+ "unicode-normalization",
+ "zeroize",
 ]
 
 [[package]]
@@ -2090,6 +2102,7 @@ name = "deck-palette"
 version = "0.1.0"
 dependencies = [
  "deck-core",
+ "deck-layout",
  "log",
  "parking_lot",
  "percent-encoding",
@@ -2226,6 +2239,26 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+]
+
+[[package]]
+name = "deck-typing"
+version = "0.1.0"
+dependencies = [
+ "deck-core",
+ "deck-input",
+ "deck-layout",
+ "deck-macos",
+ "flume",
+ "libc",
+ "log",
+ "parking_lot",
+ "serde",
+ "tempfile",
+ "windows 0.62.2",
+ "windows-sys 0.61.2",
+ "zbus 5.19.0",
+ "zeroize",
 ]
 
 [[package]]
@@ -8639,6 +8672,7 @@ dependencies = [
  "deck-ext",
  "deck-hotkeys",
  "deck-input",
+ "deck-layout",
  "deck-macos",
  "deck-macros",
  "deck-math",
@@ -8648,6 +8682,7 @@ dependencies = [
  "deck-routing",
  "deck-soundboard",
  "deck-sunbird",
+ "deck-typing",
  "deck-vcam",
  "gpui-kit",
  "image",
