@@ -133,3 +133,6 @@ One pass on Windows 10 and one on Windows 11, as unit tests cannot tell:
     taken. A picked emoji arrives in the app that was in front, and what was on the clipboard is as before.
     Windows has no flags, so those show as letters.
 13. A macro that runs a script (`.cmd`), a document and a shortcut, without a console window.
+14. Ctrl and the wheel over a fader: one notch is one decibel, also after another number of lines, or "One screen
+    at a time", was chosen for the wheel under Settings > Mouse, and with a touchpad. With Shift as well it is a
+    tenth, also after the characters of a sideways turn were changed.

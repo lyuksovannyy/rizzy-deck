@@ -71,6 +71,9 @@ Arch does not start on Debian 13 or Ubuntu 24.04. The script says so, and instal
 - **Actions on a right click**: a macro, an action in it, a sound, a board, a channel, a route, a scene, a
   source, a chat, an extension or anything else with actions of its own opens them at the pointer. For what is
   selected, Shift+F10 and the Menu key do the same.
+- **Ctrl and the wheel** (or Cmd on macOS) over a slider change it by 1 of what it shows: a decibel on a fader, a
+  percent on a volume, a hertz or a millisecond in an effect, a second in a recording. With Shift as well they go
+  in tenths. The sliders of colors and of extensions do not do this.
 - **Global shortcuts** for every command, sound, voice and macro. On Linux they come from the
   desktop's shortcut portal on Wayland, which takes keys only, and from the X11 server, which also takes mouse
   buttons. One on F13 can also work while a game holds Ctrl, Shift or Alt; see
@@ -148,6 +151,7 @@ Arch does not start on Debian 13 or Ubuntu 24.04. The script says so, and instal
 | Clipboard history: actions on right click, hidden passwords and sensitive text | Partly: tested with a pretended clipboard and looked at in pictures without a window; not tried with a real password manager | Not run | Not run |
 | Clipboard history: pasting into the app in front | Works on KDE (Wayland), run once into Kate through the command, with Copy, Paste and Copy and paste; needs access to `/dev/uinput` | Not run | Not run, needs Accessibility |
 | Mixer and soundboard | Works on PipeWire | Not run | Not run |
+| Sliders with Ctrl and the wheel | Not run with a real mouse or touchpad; tested without a display | Not run | Not run |
 | Being the system microphone: calls hear effects and sounds with nothing to choose [5] | Works on PipeWire, tested in a session of its own | Not run, needs a driver such as VB-CABLE | Not run, needs a driver such as BlackHole |
 | Muting the microphone mutes the voice, and calls still hear sounds [8] | Works on PipeWire, tested in a session of its own; not yet tried with the microphone key of a desktop or in a call | Not run; only with the mute of Rizzy Deck | Not run; only with the mute of Rizzy Deck |
 | Virtual microphone, output for streaming software | Works on PipeWire | Not run, needs a driver such as VB-CABLE | Not run, needs a driver such as BlackHole |
