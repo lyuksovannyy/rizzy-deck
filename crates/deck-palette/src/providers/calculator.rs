@@ -1,6 +1,6 @@
 use crate::item::{Accessory, Action, Icon, Item, ItemAction, Section};
 use crate::provider::{Provider, Sink};
-use crate::query::{Query, Route, with_prefix};
+use crate::query::{Query, Route};
 use std::sync::Arc;
 
 /// The answer to a calculation.
@@ -130,15 +130,9 @@ impl Provider for CalculatorProvider {
         if !result.note.is_empty() {
             item = item.with_accessory(Accessory::Text(result.note));
         }
-        let next = match query.route() {
-            Route::Calculator => {
-                with_prefix(&query.config().settings.calculator_prefix, &result.copy)
-            }
-            _ => result.copy,
-        };
         item = item.with_action(ItemAction::new(
             "Continue with Result",
-            Action::SetQuery(next),
+            Action::SetQuery(query.edited(&result.copy)),
         ));
         for (what, value) in result.alternatives {
             item = item.with_action(copy(format!("Copy {what} ({value})"), value));

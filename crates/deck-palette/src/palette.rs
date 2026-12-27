@@ -251,6 +251,11 @@ impl Palette {
         palette
     }
 
+    /// Adds a provider that answers at once, after those there are.
+    pub fn add_provider(&self, provider: Arc<dyn Provider>) {
+        self.shared.providers.write().push(provider);
+    }
+
     /// Adds a slow provider and starts its threads.
     pub fn add_stream_provider(&self, provider: Arc<dyn StreamProvider>) {
         self.shared.workers.write().push(Worker::start(provider));
