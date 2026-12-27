@@ -1,0 +1,555 @@
+//! Shazam, over the interface that its own apps use. Apple does not offer it to others.
+//!
+//! There is one route, `match/v1`. What is sent is in [`Request`], and nothing else goes out: no
+//! location, no name of a source or application, and nothing about the computer but the version of this
+//! app. The path has the name of a phone system in it, as no route without one is known.
+//!
+//! The form of the answer is known from a description only (see `data/NOTICE.txt`). So whatever is not
+//! as described is [`ServiceError::Changed`], and never "not found".
+
+use crate::fingerprint::Signature;
+use crate::limits::LONGEST_PAUSE;
+use crate::service::{Answer, CancelToken, Ids, RecognitionService, ServiceError};
+use crate::song::Song;
+use deck_core::serde_json::{self, Value, json};
+use std::collections::BTreeMap;
+use std::io::{ErrorKind, Read as _};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use ureq::Agent;
+use ureq::http::HeaderMap;
+use ureq::tls::TlsConfig;
+
+/// Where the requests go.
+const HOST: &str = "https://amp.shazam.com";
+/// The longest answer that is read.
+const LONGEST_ANSWER: u64 = 1024 * 1024;
+
+/// Asks Shazam.
+#[derive(Debug)]
+pub struct Shazam {
+    base: String,
+    connect: Duration,
+    whole: Duration,
+}
+
+/// A request, with everything that is sent, apart from the `host` and `content-length` that belong to
+/// every request.
+///
+/// It tells which song was heard, so it has no `Debug` and must not be logged.
+#[derive(Clone)]
+pub struct Request {
+    /// The address, for a `POST`.
+    pub url: String,
+    /// The headers.
+    pub headers: Vec<(&'static str, String)>,
+    /// The body, which is JSON.
+    pub body: String,
+}
+
+/// What came back. Not to be logged, either.
+#[derive(Clone)]
+pub struct Reply {
+    /// The HTTP status.
+    pub status: u16,
+    /// How long to wait, if the server says so.
+    pub retry_after: Option<Duration>,
+    /// The content.
+    pub body: Vec<u8>,
+}
+
+impl Default for Shazam {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Shazam {
+    /// The real one. It sends nothing before it is asked.
+    pub fn new() -> Self {
+        Self::at(HOST)
+    }
+
+    fn at(base: &str) -> Self {
+        // No test may ever send anything to the service.
+        #[cfg(test)]
+        assert!(base.starts_with("http://127.0.0.1:"), "a real address");
+        Self {
+            base: base.to_owned(),
+            connect: Duration::from_secs(5),
+            whole: Duration::from_secs(10),
+        }
+    }
+
+    /// Makes the request for a signature.
+    pub fn request(&self, ids: &Ids, signature: &Signature) -> Request {
+        let Ids { installation, tag } = ids;
+        let body = json!({
+            "signatures": [{ "uri": signature.uri(), "samplems": signature.milliseconds() }],
+            "timezone": "GMT",
+        });
+        let agent = concat!("RizzyDeck/", env!("CARGO_PKG_VERSION"));
+        Request {
+            url: format!("{}/match/v1/en/US/android/{installation}/{tag}", self.base),
+            headers: vec![
+                ("accept", "*/*".to_owned()),
+                ("content-type", "application/json".to_owned()),
+                ("user-agent", agent.to_owned()),
+            ],
+            body: body.to_string(),
+        }
+    }
+
+    /// Sends a request once, and waits for the answer.
+    pub fn send(&self, request: &Request, cancel: &CancelToken) -> Result<Reply, ServiceError> {
+        let agent = self.agent();
+        let to_stop = agent.clone();
+        // This closes the connection, which ends the waiting.
+        cancel.on_cancel(move || to_stop.shutdown());
+        let started = Instant::now();
+        let result = exchange(&agent, request);
+        let took = started.elapsed().as_millis();
+        match &result {
+            Ok(reply) => log::info!("Shazam answered {} after {took} ms", reply.status),
+            Err(_) if cancel.is_cancelled() => {}
+            Err(ServiceError::Offline(reason)) => log::warn!("Shazam cannot be reached: {reason}"),
+            Err(error) => log::warn!("{error} (after {took} ms)"),
+        }
+        result
+    }
+
+    fn agent(&self) -> Agent {
+        // See deck-ai's `http.rs` for the choice of `ring`.
+        #[allow(deprecated)]
+        let crypto = rustls::crypto::ring::default_provider();
+        let tls = TlsConfig::builder()
+            .unversioned_rustls_crypto_provider(Arc::new(crypto))
+            .build();
+        // One agent for each request, as `shutdown` is for good.
+        Agent::config_builder()
+            .http_status_as_error(false)
+            .https_only(self.base.starts_with("https:"))
+            .max_redirects(0)
+            .max_redirects_will_error(false)
+            .tls_config(tls)
+            .timeout_resolve(Some(self.connect))
+            .timeout_connect(Some(self.connect))
+            .timeout_global(Some(self.whole))
+            .build()
+            .new_agent()
+    }
+}
+
+impl RecognitionService for Shazam {
+    fn recognize(
+        &self,
+        ids: &Ids,
+        signature: &Signature,
+        cancel: &CancelToken,
+    ) -> Result<Answer, ServiceError> {
+        self.send(&self.request(ids, signature), cancel)?.read()
+    }
+}
+
+fn exchange(agent: &Agent, request: &Request) -> Result<Reply, ServiceError> {
+    let mut call = agent.post(&request.url);
+    for (name, value) in &request.headers {
+        call = call.header(*name, value);
+    }
+    let response = call.send(&request.body).map_err(failure)?;
+    let status = response.status().as_u16();
+    let retry_after = retry_after(response.headers());
+    let mut body = Vec::new();
+    let read = response
+        .into_body()
+        .into_reader()
+        .take(LONGEST_ANSWER + 1)
+        .read_to_end(&mut body);
+    // The page that comes with an error is of no interest, so it does not matter if it breaks off.
+    if let Err(error) = read
+        && status == 200
+    {
+        return Err(failure(error.into()));
+    }
+    Ok(Reply {
+        status,
+        retry_after,
+        body,
+    })
+}
+
+/// The reasons never have the address in them.
+fn failure(error: ureq::Error) -> ServiceError {
+    use ureq::Error;
+    match error {
+        Error::Timeout(_) => ServiceError::Timeout,
+        Error::Protocol(_) => ServiceError::Lost,
+        Error::Io(error) => match error.kind() {
+            ErrorKind::ConnectionReset
+            | ErrorKind::ConnectionAborted
+            | ErrorKind::BrokenPipe
+            | ErrorKind::NotConnected
+            | ErrorKind::UnexpectedEof => ServiceError::Lost,
+            _ => ServiceError::Offline(error.to_string()),
+        },
+        Error::HostNotFound => ServiceError::Offline("its name is not known".to_owned()),
+        Error::Tls(reason) => ServiceError::Offline(reason.to_owned()),
+        Error::Rustls(error) => ServiceError::Offline(error.to_string()),
+        Error::ConnectProxyFailed(_) => ServiceError::Offline("the proxy refused".to_owned()),
+        _ => ServiceError::Offline("no connection".to_owned()),
+    }
+}
+
+/// The header as seconds. A date, or anything else, counts as the longest pause of our own: that is on
+/// the careful side.
+fn retry_after(headers: &HeaderMap) -> Option<Duration> {
+    let value = headers.get("retry-after")?;
+    let seconds = value
+        .to_str()
+        .ok()
+        .and_then(|text| text.trim().parse().ok());
+    Some(seconds.map_or(LONGEST_PAUSE, Duration::from_secs))
+}
+
+impl Reply {
+    /// What the reply means.
+    pub fn read(&self) -> Result<Answer, ServiceError> {
+        match self.status {
+            200..=299 => self.read_answer(),
+            429 => Err(ServiceError::TooMany {
+                retry_after: self.retry_after,
+            }),
+            // It has moved or is gone.
+            300..=399 | 404 | 410 => Err(changed(&format!("status {}", self.status))),
+            500..=599 => Err(ServiceError::Trouble {
+                status: self.status,
+            }),
+            status => Err(ServiceError::Refused { status }),
+        }
+    }
+
+    fn read_answer(&self) -> Result<Answer, ServiceError> {
+        if self.body.len() as u64 > LONGEST_ANSWER {
+            return Err(changed("it is too long"));
+        }
+        // The parser's own words may quote the answer.
+        let answer: Value =
+            serde_json::from_slice(&self.body).map_err(|_| changed("it is not JSON"))?;
+        let results = answer.get("results").filter(|results| results.is_object());
+        let results = results.ok_or_else(|| changed("it has no results"))?;
+        let matches = match results.get("matches") {
+            None | Some(Value::Null) => &[][..],
+            Some(Value::Array(matches)) => matches,
+            Some(_) => return Err(changed("the matches are not a list")),
+        };
+        let Some(first) = matches.first() else {
+            let hint = results.pointer("/retry/retryInMilliseconds");
+            let listen_more = hint.and_then(Value::as_u64).map(Duration::from_millis);
+            return Ok(Answer::NoMatch { listen_more });
+        };
+        let id = text(first, "/id").ok_or_else(|| changed("a match has no id"))?;
+        let song = answer
+            .pointer("/resources/shazam-songs")
+            .and_then(|songs| songs.get(id))
+            .ok_or_else(|| changed("the song of the match is missing"))?;
+        let owned = |pointer| text(song, pointer).map(str::to_owned);
+        let apple = owned("/relationships/songs/data/0/id");
+        let song = Song {
+            title: owned("/attributes/title").unwrap_or_default(),
+            artist: owned("/attributes/artist").unwrap_or_default(),
+            // Nobody knows where they are, or whether they are there at all.
+            album: None,
+            year: None,
+            ids: BTreeMap::from_iter(apple.map(|id| ("apple-music".to_owned(), id))),
+            page: owned("/attributes/webUrl"),
+        };
+        let song = song.cleaned();
+        let song = song.ok_or_else(|| changed("the song has no title or no artist"))?;
+        Ok(Answer::Song(Box::new(song)))
+    }
+}
+
+fn text<'a>(value: &'a Value, pointer: &str) -> Option<&'a str> {
+    value.pointer(pointer)?.as_str()
+}
+
+fn changed(reason: &str) -> ServiceError {
+    ServiceError::Changed(reason.to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fake;
+    use std::io::{BufRead as _, BufReader, Write as _};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::mpsc;
+
+    /// Written after the description, with an invented song. Not a recorded answer.
+    const MATCH: &str = r#"{
+        "results": { "matches": [{ "id": "11", "offset": 1.5 }, { "id": "12" }] },
+        "resources": { "shazam-songs": {
+            "12": { "attributes": { "title": "Other", "artist": "Other" } },
+            "11": {
+                "attributes": {
+                    "title": "Paper Boats (feat. Nobody)",
+                    "artist": "The Example",
+                    "webUrl": "https://www.shazam.com/track/11/paper-boats"
+                },
+                "relationships": { "songs": { "data": [{ "id": "900", "type": "songs" }] } }
+            }
+        } }
+    }"#;
+
+    fn read(status: u16, body: &str) -> Result<Answer, ServiceError> {
+        let body = body.as_bytes().to_vec();
+        let retry_after = None;
+        Reply {
+            status,
+            retry_after,
+            body,
+        }
+        .read()
+    }
+
+    fn no_match(milliseconds: Option<u64>) -> Result<Answer, ServiceError> {
+        let listen_more = milliseconds.map(Duration::from_millis);
+        Ok(Answer::NoMatch { listen_more })
+    }
+
+    /// Serves one request, and hands over its lines and its body.
+    fn server(
+        respond: impl FnOnce(&mut TcpStream) + Send + 'static,
+    ) -> (Shazam, mpsc::Receiver<(Vec<String>, String)>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let shazam = Shazam::at(&format!("http://{}", listener.local_addr().unwrap()));
+        let (sender, received) = mpsc::channel();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut lines = Vec::new();
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                match line.trim_end() {
+                    "" => break,
+                    line => lines.push(line.to_owned()),
+                }
+            }
+            let length = lines
+                .iter()
+                .find_map(|l| l.strip_prefix("content-length: "));
+            let mut body = vec![0; length.unwrap().parse().unwrap()];
+            reader.read_exact(&mut body).unwrap();
+            sender
+                .send((lines, String::from_utf8(body).unwrap()))
+                .unwrap();
+            respond(&mut stream);
+        });
+        (shazam, received)
+    }
+
+    fn replies(text: String) -> (Shazam, mpsc::Receiver<(Vec<String>, String)>) {
+        server(move |stream| {
+            // The client may have had enough before the end.
+            let _ = stream.write_all(text.as_bytes());
+        })
+    }
+
+    fn http(status: &str, headers: &str, body: &str) -> String {
+        let length = body.len();
+        format!("HTTP/1.1 {status}\r\n{headers}content-length: {length}\r\n\r\n{body}")
+    }
+
+    fn ask(shazam: &Shazam) -> Result<Answer, ServiceError> {
+        let cancel = CancelToken::default();
+        shazam.recognize(&Ids::random(), &fake::signature(), &cancel)
+    }
+
+    #[test]
+    fn no_test_can_reach_the_service() {
+        assert_eq!(HOST, "https://amp.shazam.com");
+        assert!(std::panic::catch_unwind(Shazam::new).is_err());
+    }
+
+    #[test]
+    fn a_match_is_a_song() {
+        let Ok(Answer::Song(song)) = read(200, MATCH) else {
+            panic!("no song");
+        };
+        assert_eq!(song.label(), "The Example - Paper Boats (feat. Nobody)");
+        assert_eq!(song.ids["apple-music"], "900");
+        assert_eq!(
+            song.page.as_deref(),
+            Some("https://www.shazam.com/track/11/paper-boats")
+        );
+    }
+
+    #[test]
+    fn only_title_and_artist_are_needed() {
+        let answer = r#"{"results": {"matches": [{"id": "1"}]}, "resources": {"shazam-songs":
+            {"1": {"attributes": {"title": "a", "artist": "b", "webUrl": 5}}}}}"#;
+        let expected = Answer::Song(Box::new(Song::new("a", "b")));
+        assert_eq!(read(200, answer), Ok(expected));
+    }
+
+    #[test]
+    fn no_match_is_told_from_an_unknown_answer() {
+        for (answer, hint) in [
+            (r#"{"results": {}}"#, None),
+            (r#"{"results": {"matches": []}}"#, None),
+            (r#"{"results": {"matches": null, "retry": null}}"#, None),
+            (
+                r#"{"results": {"retry": {"retryInMilliseconds": 8000}}}"#,
+                Some(8000),
+            ),
+        ] {
+            assert_eq!(read(200, answer), no_match(hint), "{answer}");
+        }
+        for answer in [
+            "",
+            "{}",
+            "[]",
+            "<html>SECRET</html>",
+            r#"{"results": []}"#,
+            r#"{"results": {"matches": {}}}"#,
+            r#"{"results": {"matches": [{}]}}"#,
+            r#"{"results": {"matches": [{"id": "SECRET"}]}}"#,
+            r#"{"results": {"matches": [{"id": "1"}]}, "resources": {"shazam-songs":
+                {"1": {"attributes": {"title": "SECRET"}}}}}"#,
+        ] {
+            let Err(ServiceError::Changed(reason)) = read(200, answer) else {
+                panic!("{answer}");
+            };
+            assert!(!reason.contains("SECRET"), "{reason}");
+        }
+    }
+
+    #[test]
+    fn a_status_is_an_error_of_its_own() {
+        for status in [400, 401, 403, 451] {
+            assert_eq!(read(status, MATCH), Err(ServiceError::Refused { status }));
+        }
+        for status in [301, 302, 404, 410] {
+            let changed = matches!(read(status, MATCH), Err(ServiceError::Changed(_)));
+            assert!(changed, "{status}");
+        }
+        let status = 503;
+        assert_eq!(read(status, ""), Err(ServiceError::Trouble { status }));
+    }
+
+    #[test]
+    fn exactly_this_is_sent() {
+        let (shazam, received) = replies(http("200 OK", "", MATCH));
+        let ids = Ids::random();
+        let signature = fake::signature();
+        let answer = shazam.recognize(&ids, &signature, &CancelToken::default());
+        assert!(matches!(answer, Ok(Answer::Song(_))));
+
+        let (mut lines, body) = received.recv().unwrap();
+        let path = format!("/match/v1/en/US/android/{}/{}", ids.installation, ids.tag);
+        assert_eq!(lines.remove(0), format!("POST {path} HTTP/1.1"));
+        lines.sort();
+        let host = shazam.base.strip_prefix("http://").unwrap();
+        let version = env!("CARGO_PKG_VERSION");
+        assert_eq!(
+            lines,
+            [
+                "accept: */*".to_owned(),
+                format!("content-length: {}", body.len()),
+                "content-type: application/json".to_owned(),
+                format!("host: {host}"),
+                format!("user-agent: RizzyDeck/{version}"),
+            ]
+        );
+        let uri = signature.uri();
+        let expected = json!({
+            "signatures": [{ "uri": uri, "samplems": 5000 }],
+            "timezone": "GMT",
+        });
+        assert_eq!(serde_json::from_str::<Value>(&body).unwrap(), expected);
+    }
+
+    #[test]
+    fn too_many_requests() {
+        for (header, retry_after) in [
+            ("", None),
+            ("retry-after: 90\r\n", Some(Duration::from_secs(90))),
+            (
+                "retry-after: Thu, 24 Dec 2026 21:00:00 GMT\r\n",
+                Some(LONGEST_PAUSE),
+            ),
+            ("retry-after: -1\r\n", Some(LONGEST_PAUSE)),
+        ] {
+            let (shazam, _received) = replies(http("429 Too Many Requests", header, "wait"));
+            assert_eq!(ask(&shazam), Err(ServiceError::TooMany { retry_after }));
+        }
+    }
+
+    #[test]
+    fn a_redirect_is_not_followed() {
+        // It would lead back to the same server, which serves only once.
+        let header = "location: /elsewhere\r\n";
+        let (shazam, _received) = replies(http("302 Found", header, ""));
+        let changed = ServiceError::Changed("status 302".into());
+        assert_eq!(ask(&shazam), Err(changed));
+    }
+
+    #[test]
+    fn an_endless_answer_is_not_read() {
+        let (shazam, _received) = replies(http("200 OK", "", &" ".repeat(1024 * 1024 + 1)));
+        let changed = ServiceError::Changed("it is too long".into());
+        assert_eq!(ask(&shazam), Err(changed));
+    }
+
+    #[test]
+    fn a_slow_answer_is_given_up() {
+        let (done, wait) = mpsc::channel::<()>();
+        let (mut shazam, _received) = server(move |_| {
+            let _ = wait.recv();
+        });
+        shazam.whole = Duration::from_millis(300);
+        assert_eq!(ask(&shazam), Err(ServiceError::Timeout));
+        drop(done);
+    }
+
+    #[test]
+    fn a_broken_connection_is_told_from_none() {
+        let (shazam, _received) = server(|_| {});
+        assert_eq!(ask(&shazam), Err(ServiceError::Lost));
+        let whole = http("200 OK", "", MATCH);
+        let (shazam, _received) = replies(whole[..whole.len() / 2].to_owned());
+        assert_eq!(ask(&shazam), Err(ServiceError::Lost));
+
+        // Nobody listens there any more.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let shazam = Shazam::at(&format!("http://{}", listener.local_addr().unwrap()));
+        drop(listener);
+        assert!(matches!(ask(&shazam), Err(ServiceError::Offline(_))));
+    }
+
+    #[test]
+    fn cancelling_ends_the_waiting() {
+        let (done, wait) = mpsc::channel::<()>();
+        let (shazam, received) = server(move |_| {
+            let _ = wait.recv();
+        });
+        let cancel = CancelToken::default();
+        let started = Instant::now();
+        std::thread::scope(|scope| {
+            let asking =
+                scope.spawn(|| shazam.recognize(&Ids::random(), &fake::signature(), &cancel));
+            received.recv().unwrap();
+            cancel.cancel();
+            assert!(asking.join().unwrap().is_err());
+        });
+        assert!(started.elapsed() < Duration::from_secs(8));
+        // And nothing is sent after it.
+        assert!(ask_cancelled(&shazam, &cancel).is_err());
+        drop(done);
+    }
+
+    fn ask_cancelled(shazam: &Shazam, cancel: &CancelToken) -> Result<Answer, ServiceError> {
+        shazam.recognize(&Ids::random(), &fake::signature(), cancel)
+    }
+}

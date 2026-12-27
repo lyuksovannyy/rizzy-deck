@@ -5,6 +5,11 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = ["shazam"]
+# Asks Shazam. Without it, nothing in this crate can reach the network.
+shazam = ["dep:rustls", "dep:ureq"]
+
 [dependencies]
 base64 = "0.22"
 crc32fast = "1.5"
@@ -12,9 +17,18 @@ deck-core = { path = "../deck-core" }
 deck-dsp = { path = "../deck-dsp" }
 log = "0.4"
 percent-encoding = "2.3"
+# With `ring`, like deck-ai.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"], optional = true }
 serde = { version = "1.0", features = ["derive"] }
 thiserror = "2.0"
+# 3.5 is the first release with `Agent::shutdown`, which cancelling needs.
+ureq = { version = "3.5.2", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"], optional = true }
 uuid = { version = "1", features = ["serde", "v4"] }
 
 [dev-dependencies]
 tempfile = "3.27"
+
+[[example]]
+name = "recognize_file"
+required-features = ["shazam"]
+test = true

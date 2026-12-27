@@ -7,6 +7,7 @@
 //! | [`service`] | Who is asked for the song, and what can go wrong |
 //! | [`limits`] | How often that may be asked |
 //! | [`session`] | One recognition, from listening to the answer |
+//! | [`shazam`] | The requests to Shazam and the reading of its answers. Only with the feature `shazam` |
 //! | [`fake`] | Stands in for the service, the sound and the time in tests |
 //! | [`song`] | What is known about a recognized song |
 //! | [`providers`] | The sites a song can be opened on: the built-in ones, the user's, and the addresses they make |
@@ -29,6 +30,8 @@ pub mod sample;
 pub mod service;
 pub mod session;
 pub mod settings;
+#[cfg(feature = "shazam")]
+pub mod shazam;
 pub mod song;
 
 pub use fingerprint::Signature;
@@ -42,4 +45,6 @@ pub use session::{
     Stage,
 };
 pub use settings::{RemovedProvider, SongSettings, WHAT_I_HEAR, register};
+#[cfg(feature = "shazam")]
+pub use shazam::Shazam;
 pub use song::Song;
