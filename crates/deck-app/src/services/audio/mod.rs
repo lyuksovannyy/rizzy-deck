@@ -520,6 +520,14 @@ impl Audio {
         }
     }
 
+    /// The mixer as the last [`AudioNews::MixerChanged`] told of it. What is read again only at that news
+    /// has to show this one and not [`Self::config`]: that may hold a change which is taken back before the
+    /// service looks at it, and then there is no news of either.
+    pub fn told_config(&self) -> Result<MixerConfig, ServiceError> {
+        let told = lock(&self.0.known).clone();
+        told.map_or_else(|| self.config(), Ok)
+    }
+
     /// What happens in the mixer.
     pub fn subscribe(&self) -> Receiver<AudioNews> {
         self.0.news.subscribe()
@@ -1088,7 +1096,7 @@ impl Audio {
 
     /// The real microphones that whoever records the deck's microphone hears.
     pub fn microphones(&self) -> Vec<MixMicrophone> {
-        let config = self.config().unwrap_or_default();
+        let config = self.told_config().unwrap_or_default();
         let devices = (self.mixer().map(|mixer| mixer.devices())).unwrap_or_default();
         let graph = self.0.routing.graph().ok();
         // Then none of them is in the mix, whichever device was muted.

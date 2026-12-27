@@ -35,7 +35,7 @@ struct Now {
 
 impl Now {
     fn read(services: &Services) -> Self {
-        let config = services.audio.config();
+        let config = services.audio.told_config();
         let mute = services.routing.microphone_mute();
         let has_sounds = config.as_ref().is_ok_and(Audio::sends_sounds);
         Self {

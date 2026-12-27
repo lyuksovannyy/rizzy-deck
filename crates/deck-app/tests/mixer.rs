@@ -1033,14 +1033,14 @@ const ABOUT: Pixels = px(1.5);
 fn the_mixes_stand_left_of_the_channels_and_stay_there(cx: &mut TestAppContext) {
     let folder = tempfile::tempdir().unwrap();
     let mixer = open(folder.path(), cx);
-    // The line above the strips takes one row or two, depending on what it says.
-    settle(cx, "the last word about the microphone", |cx| {
-        let line = microphone_line(&mixer, cx);
-        line.ends_with("is the system microphone, with Test Microphone")
-    });
     // The first size of the window, and the smallest.
     for (width, height) in [(1080.0, 720.0), (820.0, 520.0)] {
         mixer.resize(cx, width, height);
+        // The line above the strips takes one row or two, depending on what it says.
+        settle(cx, "the last word about the microphone", |cx| {
+            let line = microphone_line(&mixer, cx);
+            line.ends_with("is the system microphone, with Test Microphone")
+        });
         mixer.scroll(cx, point(px(9000.0), px(0.0)));
         let before = mixer.places(cx);
         assert!(
