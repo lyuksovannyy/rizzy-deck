@@ -569,7 +569,7 @@ mod tests {
         );
         assert_eq!(
             text("Mod+N", None).as_deref(),
-            Some("Replaces New macro, New chat and Add board in this app.")
+            Some("Replaces New macro, New chat, Add board and 1 more in this app.")
         );
         assert_eq!(text("F9", None), None);
         let more = describe_more(keys::parse("Shift+F6").unwrap(), None, ALL).unwrap();

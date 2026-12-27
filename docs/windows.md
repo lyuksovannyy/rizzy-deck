@@ -50,8 +50,8 @@ that is muted in the stream mix. Otherwise everything is in the video twice, and
 ## Routes
 
 A route on the page App Router sends the sound of a program, a microphone or a device somewhere else. Windows has
-no way to connect programs directly, so the deck records the source (process loopback for a program) and plays it to the
-destination, which adds some tens of milliseconds, and only while the deck runs.
+no way to connect programs directly, so the deck records the source (process loopback for a program) and plays it
+to the destination, which adds some tens of milliseconds, and only while the deck runs.
 
 - To an output: works without a driver.
 - Into the microphone of a program, or as a microphone of its own: needs a virtual cable that nothing else uses,
@@ -115,11 +115,11 @@ One pass on Windows 10 and one on Windows 11, as unit tests cannot tell:
    the cable is the default again. After quitting, and after ending the program in the Task Manager and starting
    it again with the switch off, the real microphone is back. Muted with Rizzy Deck's shortcut, the voice is
    gone and a sound is still heard; muted in Settings, both are gone and the Soundboard page offers "Unmute".
-7. Routes, on the page App Router: a program to a second output, heard on both; the same with "Keep it audible" off, for
-   which the program is moved to a spare cable. A program to the microphone of another one with VB-CABLE: the
-   other program is moved to the cable's input, hears the first, and has its own microphone again when the route
-   is off or the deck quits. Each route's meter, and what it says without a cable. The delay between the
-   original and the copy, which should be some tens of milliseconds.
+7. Routes, on the page App Router: a program to a second output, heard on both; the same with "Keep it audible"
+   off, for which the program is moved to a spare cable. A program to the microphone of another one with
+   VB-CABLE: the other program is moved to the cable's input, hears the first, and has its own microphone again
+   when the route is off or the deck quits. Each route's meter, and what it says without a cable. The delay
+   between the original and the copy, which should be some tens of milliseconds.
 8. The camera in the Camera app, a browser and Discord; in the picker of a 32-bit program, too.
 9. Capturing displays, windows and a camera, with two displays of the same model. Windows does not ask for each
    source, so "Not shared" in the recorder means that Settings > Privacy & security does not allow it: turn off
