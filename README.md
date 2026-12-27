@@ -95,13 +95,15 @@ Arch does not start on Debian 13 or Ubuntu 24.04. The script says so, and instal
   FLAC, Ogg Vorbis, Opus, ALAC and AAC-LC. The page says who hears sounds, and repairs what keeps somebody
   from hearing them. Its volumes for you and for others come before its channel in the Mixer, where the
   soundboard has two faders like everything else.
-- **Mixer**: channels from devices, applications and the soundboard, with separate volumes for what
-  you hear and what others hear. Rules send applications to channels by their name or their program, with
-  or without ".exe", so a rule for "PEAK" also finds the "PEAK.exe" of Wine. Effects include equalizers, dynamics, noise removal (RNNoise), reverb,
-  delay and voice changers. While it runs, its microphone can be the one of the system, so that calls hear your
-  voice with its effects and the soundboard without choosing anything. Muting your microphone in the system
-  mutes your voice, while sounds and routes stay on; a setting silences them with it [8]. The mute button of the
-  call itself always silences everything: the deck cannot get around that.
+- **Mixer**: channels from devices, applications and the soundboard, with separate volumes for what you hear
+  and what others hear. What you hear, what the stream gets and what calls get stand at the left of the
+  channels and stay there while those scroll; in a narrow window they are above them. Rules send applications
+  to channels by their name or their program, with or without ".exe", so a rule for "PEAK" also finds the
+  "PEAK.exe" of Wine. Effects include equalizers, dynamics, noise removal (RNNoise), reverb, delay and voice
+  changers. While it runs, its microphone can be the one of the system, so that calls hear your voice with its
+  effects and the soundboard without choosing anything. Muting your microphone in the system mutes your voice,
+  while sounds and routes stay on; a setting silences them with it [8]. The mute button of the call itself
+  always silences everything: the deck cannot get around that.
 - **Routes**: the sound of an application, a microphone or a device sent live to another output, into the
   microphone of another application, or to a virtual microphone with a name of your choice.
 - **Recorder**: scenes of displays, windows, cameras and images. It records the scene, each
