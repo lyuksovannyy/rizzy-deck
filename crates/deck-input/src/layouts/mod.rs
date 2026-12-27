@@ -6,13 +6,14 @@
 //! | Windows | `GetKeyboardLayoutList` | that of the focused window | a request to that window | not run on this OS yet |
 //! | macOS | the enabled input sources | the selected one | `TISSelectInputSource` | not run on this OS yet |
 //!
-//! Nothing here reads what is typed. [`FakeLayouts`] is for tests.
+//! Nothing here reads what is typed. The feature `testing` has layouts for tests.
 //!
 //! With the environment variable `RIZZY_DECK_NO_INPUT_DEVICES=1`,
 //! [`activate`](LayoutBackend::activate) refuses, so that the app does not switch the layout under
 //! somebody who works next to it.
 
 mod dead;
+#[cfg(any(test, feature = "testing"))]
 mod fake;
 #[cfg(target_os = "linux")]
 pub mod linux;
@@ -22,6 +23,7 @@ mod macos;
 #[cfg(target_os = "windows")]
 mod windows;
 
+#[cfg(any(test, feature = "testing"))]
 pub use fake::FakeLayouts;
 
 use crate::error::{InputError, Result};

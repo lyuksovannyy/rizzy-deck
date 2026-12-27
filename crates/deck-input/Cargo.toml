@@ -95,6 +95,11 @@ objc2-foundation = { version = "0.3", default-features = false, features = [
     "NSValue",
 ] }
 
+[features]
+# `FakeLayouts` and `Recorder`, and other simulators than those of this crate. What is typed again goes
+# through a simulator, so this is never in a build for users.
+testing = []
+
 [dev-dependencies]
 deck-layout = { path = "../deck-layout", features = ["testing"] }
 env_logger = { version = "0.11", default-features = false }

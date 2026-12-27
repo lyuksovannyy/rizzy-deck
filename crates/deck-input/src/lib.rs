@@ -86,11 +86,15 @@ mod x11;
 
 pub use display::{Display, DisplaySelector, Point, Position, Rect, displays, pointer_position};
 pub use error::{InputError, Result};
-pub use layouts::{FakeLayouts, LayoutBackend, LayoutEvent, LayoutEvents};
+#[cfg(any(test, feature = "testing"))]
+pub use layouts::FakeLayouts;
+pub use layouts::{LayoutBackend, LayoutEvent, LayoutEvents};
 pub use simulate::{
-    Backend, BackendChoice, InputSimulator, Recorder, SimulatedEvent, Simulator, SimulatorOptions,
-    Stroke, Strokes, StrokesEnd, TextMethod, TextOptions, open as open_simulator, own_input,
+    Backend, BackendChoice, InputSimulator, Simulator, SimulatorOptions, Stroke, Strokes,
+    StrokesEnd, TextMethod, TextOptions, open as open_simulator, own_input,
 };
+#[cfg(any(test, feature = "testing"))]
+pub use simulate::{Recorder, SimulatedEvent};
 pub use window::{FocusedWindow, WindowEvents, WindowKey, WindowWatcher, open as open_watcher};
 
 /// Copies text from a process that has no focused window, which Wayland refuses to an ordinary

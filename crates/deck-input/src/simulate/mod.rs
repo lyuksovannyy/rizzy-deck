@@ -28,11 +28,39 @@ use std::time::{Duration, Instant};
 pub mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
+#[cfg(any(test, feature = "testing"))]
 mod recorder;
 #[cfg(target_os = "windows")]
 mod windows;
 
+#[cfg(any(test, feature = "testing"))]
 pub use recorder::{Recorder, SimulatedEvent};
+
+/// Whoever simulates input is handed what somebody has typed, to type it again. So in a build for users
+/// nobody but this crate can be the one: what it gets goes to the system and nowhere else. Tests may
+/// make their own with the feature `testing`.
+mod sealed {
+    pub trait OfThisCrate {}
+
+    #[cfg(any(test, feature = "testing"))]
+    impl<T: ?Sized> OfThisCrate for T {}
+
+    #[cfg(not(any(test, feature = "testing")))]
+    mod real {
+        use super::super::{Backend, Simulator};
+        use super::OfThisCrate;
+
+        impl<B: Backend> OfThisCrate for Simulator<B> {}
+        #[cfg(target_os = "linux")]
+        impl OfThisCrate for super::super::linux::uinput::UinputBackend {}
+        #[cfg(target_os = "linux")]
+        impl OfThisCrate for super::super::linux::x11::XtestBackend {}
+        #[cfg(target_os = "macos")]
+        impl OfThisCrate for super::super::macos::CgEventBackend {}
+        #[cfg(target_os = "windows")]
+        impl OfThisCrate for super::super::windows::SendInputBackend {}
+    }
+}
 
 /// How long the list of displays is used before it is read again.
 const DISPLAYS_TTL: Duration = Duration::from_secs(2);
@@ -83,7 +111,9 @@ pub enum StrokesEnd {
 ///
 /// Keys are positions, as everywhere in `deck-core`: `key_tap(Key::Q)` types "a" on an AZERTY
 /// layout. To type a certain text use [`type_text`](Self::type_text).
-pub trait InputSimulator: Send {
+///
+/// Only this crate can implement it, except for tests with the feature `testing`.
+pub trait InputSimulator: Send + sealed::OfThisCrate {
     /// The name of the backend, for logs and the settings page.
     fn backend(&self) -> &'static str;
 
@@ -163,7 +193,9 @@ pub trait InputSimulator: Send {
 }
 
 /// Sends raw input events. [`Simulator`] turns it into an [`InputSimulator`].
-pub trait Backend: Send {
+///
+/// Only this crate can implement it, except for tests with the feature `testing`.
+pub trait Backend: Send + sealed::OfThisCrate {
     /// The name, for logs and errors.
     fn name(&self) -> &'static str;
     /// See [`InputSimulator::prepare`]. Nothing to do where keys need no device.
@@ -499,6 +531,17 @@ impl Drop for Burst {
     }
 }
 
+/// Takes a key out of a list and leaves no trace of it in the memory.
+fn forget(keys: &mut Vec<Key>, key: Key) {
+    if let Some(at) = keys.iter().position(|held| *held == key) {
+        // To the end first, as taking it out of the middle would leave a copy there.
+        keys[at..].rotate_left(1);
+        let last = keys.len() - 1;
+        wipe(&mut keys[last..], Key::ShiftLeft);
+        keys.truncate(last);
+    }
+}
+
 /// Overwrites values that nobody reads again.
 fn wipe<T: Clone>(values: &mut [T], blank: T) {
     values.fill(blank);
@@ -550,7 +593,9 @@ impl<B: Backend> Simulator<B> {
         };
         // A key that was held and could only be let go does not count as held any more.
         let released = burst.left(sent, false);
-        self.keys.retain(|key| !released.contains(key));
+        for key in released {
+            forget(&mut self.keys, key);
+        }
         for key in burst.left(sent, true).into_iter().rev() {
             if !self.keys.contains(&key) {
                 // Once more if it fails: a key that stays down repeats itself.
@@ -617,7 +662,7 @@ impl<B: Backend> InputSimulator for Simulator<B> {
 
     fn key_up(&mut self, key: Key) -> Result<()> {
         self.backend.key(key, false)?;
-        self.keys.retain(|held| *held != key);
+        forget(&mut self.keys, key);
         Ok(())
     }
 
@@ -867,6 +912,17 @@ mod tests {
             s.backend_ref().events(),
             [K(Key::A, true), K(Key::A, false)]
         );
+    }
+
+    #[test]
+    fn a_key_that_is_let_go_is_taken_out_and_the_others_keep_their_order() {
+        let mut keys = vec![Key::A, Key::B, Key::C];
+        forget(&mut keys, Key::B);
+        assert_eq!(keys, [Key::A, Key::C]);
+        forget(&mut keys, Key::B);
+        forget(&mut keys, Key::C);
+        forget(&mut keys, Key::A);
+        assert_eq!(keys, []);
     }
 
     #[test]

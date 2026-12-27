@@ -10,10 +10,12 @@
 //! | Other Wayland desktops | keymap | only if there is one layout | none | none | |
 //!
 //! The keymap is what the compositor gives every window, so the tables have the options of the user
-//! and layouts that are not among those of the system.
+//! and layouts that are not among those of the system. Programs that compose text from the keys of a layout
+//! are not in it; [`InputMethods`] asks them.
 
 mod gnome;
 mod hyprland;
+mod input_method;
 mod kde;
 mod keymap;
 mod other;
@@ -21,6 +23,7 @@ mod state;
 mod sway;
 mod x11;
 
+pub use input_method::InputMethods;
 pub use state::{KeyState, Press};
 
 use super::LayoutBackend;
