@@ -1,12 +1,16 @@
 //! The control for one setting.
 
 use super::appearance;
+use super::currencies::CurrencyList;
 use super::entries::{EntryKind, EntryList};
 use super::layout;
 use super::linked::{self, DeviceSetting, Owner};
+use super::rates::RateSources;
 use super::typing::{self, TypingSetup};
 use crate::commands::TOGGLE_PALETTE;
-use crate::services::{BindError, BindingId, FIX, OnConflict, Services};
+use crate::services::{
+    BindError, BindingId, CURRENCIES, DOWNLOAD_RATES, FIX, OnConflict, Services,
+};
 use crate::theme::{self, ActiveTokens as _, text, u};
 use crate::ui::list_field::place_of;
 use crate::ui::{
@@ -134,6 +138,8 @@ pub struct SettingControl {
     layouts: Option<SharedString>,
     /// Whether the switch works, for the one that needs a setup.
     setup: Option<Entity<TypingSetup>>,
+    /// Where the exchange rates come from, for the switch that allows them.
+    rates: Option<Entity<RateSources>>,
 }
 
 /// See [`SettingControl::shown`].
@@ -161,6 +167,8 @@ enum Kind {
         list: Entity<ListField>,
         is_open: bool,
     },
+    /// Currencies in their order.
+    Currencies(Entity<CurrencyList>),
     /// The entries of a table, below the text of the setting.
     Entries(Entity<EntryList>),
     /// Another page has the editor.
@@ -229,6 +237,7 @@ impl SettingControl {
             cx.observe(&setup, |_, _, cx| cx.notify()).detach();
             setup
         });
+        let rates = (setting.id == DOWNLOAD_RATES).then(|| cx.new(RateSources::new));
         Self {
             setting,
             values,
@@ -240,6 +249,7 @@ impl SettingControl {
             typing: None,
             layouts: None,
             setup,
+            rates,
         }
     }
 
@@ -257,6 +267,7 @@ impl SettingControl {
                 let field = ShortcutField::for_command(title, FIX.into(), window, cx);
                 return Kind::Command(field);
             }
+            CURRENCIES => return Kind::Currencies(cx.new(CurrencyList::new)),
             layout::APPS => {
                 let (title, apps) = (setting.title.clone(), texts(value));
                 let list =
@@ -521,12 +532,15 @@ impl SettingControl {
     pub fn is_wide(&self) -> bool {
         matches!(
             self.kind,
-            Kind::Entries(_) | Kind::Apps { is_open: true, .. }
+            Kind::Entries(_) | Kind::Currencies(_) | Kind::Apps { is_open: true, .. }
         )
     }
 
     /// What to show below the setting, over the whole width.
     pub(super) fn below(&self, cx: &App) -> Option<AnyView> {
+        if let Some(rates) = &self.rates {
+            return Some(rates.clone().into());
+        }
         let setup = self.setup.as_ref()?;
         (!setup.read(cx).is_empty()).then(|| setup.clone().into())
     }
@@ -573,6 +587,7 @@ impl SettingControl {
             }
             Kind::Color(picker) => picker.focus_handle(cx).focus(window, cx),
             Kind::Entries(list) => list.update(cx, |list, cx| list.focus(window, cx)),
+            Kind::Currencies(list) => list.update(cx, |list, cx| list.focus(window, cx)),
             Kind::Unknown => {}
             // Each of these is drawn with this handle.
             Kind::Toggle
@@ -631,6 +646,7 @@ impl SettingControl {
             | Kind::Apps { .. }
             | Kind::List(_)
             | Kind::Entries(_)
+            | Kind::Currencies(_)
             | Kind::Linked(_)
             | Kind::Device(_)
             | Kind::Unknown
@@ -839,6 +855,7 @@ impl SettingControl {
             }
             // It draws what the store has, too.
             Kind::Entries(list) => list.update(cx, |_, cx| cx.notify()),
+            Kind::Currencies(list) => list.update(cx, |_, cx| cx.notify()),
             Kind::Apps { list, .. } => {
                 let apps = texts(value.as_ref());
                 list.update(cx, |list, cx| list.set_entries(apps, cx));
@@ -1092,6 +1109,11 @@ impl SettingControl {
                 .min_w_0()
                 .child(list.clone())
                 .into_any_element(),
+            Kind::Currencies(list) => div()
+                .flex_1()
+                .min_w_0()
+                .child(list.clone())
+                .into_any_element(),
             Kind::Linked(owner) => {
                 let owner = *owner;
                 self.focus_scope(false)
@@ -1218,7 +1240,7 @@ impl SettingControl {
         // Its own page resets a linked one, and to lose a list takes more than a click.
         let can_reset = !matches!(
             self.kind,
-            Kind::Linked(_) | Kind::Entries(_) | Kind::Command(_)
+            Kind::Linked(_) | Kind::Entries(_) | Kind::Currencies(_) | Kind::Command(_)
         );
         let changed = can_reset && self.values.is_default(&self.setting.id) == Some(false);
         changed || self.draft && self.error.is_some()
@@ -1229,6 +1251,7 @@ impl SettingControl {
     pub(crate) fn menu(this: &Entity<Self>, menu: PopupMenu, cx: &App) -> PopupMenu {
         let menu = match &this.read(cx).kind {
             Kind::Shortcut(field) | Kind::Command(field) => ShortcutField::menu(field, menu, cx),
+            Kind::Currencies(list) => CurrencyList::menu(list, menu, cx),
             _ => menu,
         };
         if !this.read(cx).can_reset() {
