@@ -939,7 +939,7 @@ step_ffmpeg() {
 step_ocr() {
   local packages
   STEP="installing tesseract"
-  title "tesseract, for reading text in pictures"
+  title "tesseract, for reading text on the screen"
   # shellcheck disable=SC2046 # a list of names
   packages="$(missing_packages $(ocr_packages))"
   if [[ -z "$packages" ]]; then
@@ -951,13 +951,17 @@ step_ocr() {
       say "  It is there already, but not from Homebrew. \"tesseract --list-langs\" shows its languages."
       return
     elif ! has_brew; then
-      say "  This version of Rizzy Deck does not read text yet; it is for a coming one."
+      say "  This version of Rizzy Deck reads text on Linux only; on macOS it is for a coming one."
       needs_brew "tesseract: not needed yet"
       return
     fi
   fi
-  say "  This version of Rizzy Deck does not read text yet; it is for a coming one. The languages are"
-  say "  those of your system and English: $(ocr_languages)."
+  if [[ "$OS" == macos ]]; then
+    say "  This version of Rizzy Deck reads text on Linux only; on macOS it is for a coming one."
+  else
+    say "  Rizzy Deck reads text on the screen with it, on this computer. QR codes and barcodes need nothing."
+  fi
+  say "  The languages are those of your system and English: $(ocr_languages)."
   say "  It installs: $packages"
   if ask "Install tesseract now?" n; then
     # shellcheck disable=SC2086 # a list of names
@@ -965,7 +969,11 @@ step_ocr() {
     # shellcheck disable=SC2086 # a list of names
     undo "tesseract:" "$(removal $packages)"
   else
-    skipped "tesseract: not needed yet"
+    if [[ "$OS" == macos ]]; then
+      skipped "tesseract: not needed yet"
+    else
+      skipped "tesseract: text on the screen is not read; the page Scan shows the command"
+    fi
   fi
 }
 
