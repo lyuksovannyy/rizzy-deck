@@ -10,13 +10,18 @@ use super::Page;
 use super::settings::SettingControl;
 use crate::bridge;
 use crate::scan;
-use crate::services::{Delivery, Request, ScanJob, ScanSettings, ServiceId, Services};
+use crate::services::{
+    Delivery, MediaError, Request, ScanJob, ScanSettings, ServiceId, Services, sentence,
+};
 use crate::shell::Wanted;
 use crate::theme::{ActiveTokens as _, text, u};
-use crate::ui::{Named as _, PageScaffold, SettingRow, ShortcutField, icon, setting_group};
+use crate::ui::{
+    ICON_GAP, Named as _, PageScaffold, ROW_INSET, SettingRow, ShortcutField, icon, setting_group,
+};
 use deck_core::command::{Command, CommandError, Invocation};
 use deck_core::settings::Section as _;
 use deck_vision::language::Tag;
+use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::Button;
 use gpui_kit::component::scroll::ScrollableElement as _;
@@ -219,6 +224,31 @@ impl Render for ScanPage {
                     .render(control.clone(), cx)
             })
             .collect();
+        let services = Services::global(cx);
+        let problem = match services.media.can_take_still() {
+            Err(MediaError::Capture(error)) => Some(sentence(&error.to_string())),
+            _ => None,
+        };
+        let tokens = cx.tokens();
+        let problem = problem.map(|problem| {
+            div()
+                .id("scan-no-screen")
+                .role(Role::Alert)
+                .aria_label(problem.clone())
+                .test_support()
+                .flex()
+                .items_start()
+                .gap(u(ICON_GAP))
+                .px(u(ROW_INSET))
+                .py(u(8.0))
+                .line_height(u(20.0))
+                .child(div().h(u(20.0)).flex().items_center().child(icon(
+                    "triangle-alert",
+                    16.0,
+                    tokens.warning,
+                )))
+                .child(div().flex_1().min_w_0().child(problem))
+        });
         let content = div()
             .size_full()
             .relative()
@@ -232,6 +262,7 @@ impl Render for ScanPage {
                     .track_scroll(&self.scroll)
                     .px(u(8.0))
                     .pt(u(4.0))
+                    .children(problem)
                     .child(setting_group("From the screen", commands, cx))
                     .child(self.languages.clone())
                     .child(setting_group("Text that was read", settings, cx)),

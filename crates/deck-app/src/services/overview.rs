@@ -3,7 +3,7 @@
 
 use super::scan::names_of;
 use super::state::{ServiceError, ServiceId};
-use super::{Services, Severity, sentence};
+use super::{MediaError, Services, Severity, sentence};
 use deck_ai::Readiness;
 use deck_radial::RadialSettings;
 use deck_sunbird::Status;
@@ -269,7 +269,11 @@ impl Services {
                 self.emoji.status()?;
                 working("Emojis and symbols can be picked.")
             }
-            ServiceId::Scan => scan_state(self.scan.status()?, &self.scan.languages()),
+            ServiceId::Scan => match self.media.can_take_still() {
+                Err(MediaError::Capture(error)) => needs(&error.to_string()),
+                // The rest is on the line of the screens.
+                _ => scan_state(self.scan.status()?, &self.scan.languages()),
+            },
             ServiceId::Extensions => {
                 self.extensions.host()?;
                 working("Extensions can be installed and run.")

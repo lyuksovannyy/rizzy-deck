@@ -238,6 +238,8 @@ pub trait CaptureBackend: Send + Sync {
         spec: &CaptureSpec,
         options: &CaptureOptions,
     ) -> Result<CaptureStream, CaptureError>;
+    /// [`Capture::can_take_still`]
+    fn can_take_still(&self) -> Result<(), CaptureError>;
     /// [`Capture::still`]
     fn still(&self, request: &StillRequest, timeout: Duration) -> Result<Still, CaptureError>;
     /// [`Capture::forget`]
@@ -271,6 +273,10 @@ impl CaptureBackend for Capture {
         options: &CaptureOptions,
     ) -> Result<CaptureStream, CaptureError> {
         self.open(spec, options)
+    }
+
+    fn can_take_still(&self) -> Result<(), CaptureError> {
+        self.can_take_still()
     }
 
     fn still(&self, request: &StillRequest, timeout: Duration) -> Result<Still, CaptureError> {
@@ -617,6 +623,11 @@ impl Media {
     /// Whether [`StillRequest::hide_own_windows`] works on this desktop, which only KDE's does.
     pub fn can_hide_own_windows(&self) -> bool {
         self.0.keeps_rate.load(Ordering::Acquire)
+    }
+
+    /// Whether [`Self::still`] is there for this system at all. Quick, and asks nobody.
+    pub fn can_take_still(&self) -> Result<(), MediaError> {
+        Ok(self.0.capture.get()?.can_take_still()?)
     }
 
     /// A picture of the screen that the user is at, to read something in it. Blocks, as the desktop may ask

@@ -57,6 +57,10 @@ async fn run(job: ScanJob, cx: &mut AsyncApp) {
     if let Err(error) = services.scan.check() {
         return services.notify.error(failed, error);
     }
+    // Nobody should install a language for nothing.
+    if let Err(error) = services.media.can_take_still() {
+        return services.notify.error(failed, error);
+    }
     let languages = languages.unwrap_or_else(|| services.scan.languages());
     if wanted == Wanted::Text {
         // Before the user selects something for nothing.

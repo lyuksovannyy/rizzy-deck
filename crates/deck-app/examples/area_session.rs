@@ -1,6 +1,7 @@
-//! Selects a part of the screen of a real KWin that nobody sees, with the real window of the application.
-//! The rest of the application is made up, and so is all that is on the screen. It says what happened and
-//! writes pictures of it to a folder.
+//! Selects a part of the screen of a real KWin that nobody sees, with the real window of the application,
+//! and reads the text and the code in it. The rest of the application is made up, and so is all that is on
+//! the screen. It says what happened and writes pictures of it to a folder. The text is read with Tesseract,
+//! in the first language that is installed.
 //!
 //! ```sh
 //! cargo build -p rizzy-deck --example area_session
@@ -26,13 +27,17 @@ fn main() {
 #[cfg(target_os = "linux")]
 mod session {
     use deck_capture::{Capture, ScreenPlace, StillRequest};
+    use deck_core::command::Invocation;
     use deck_core::media::VideoFrame;
     use deck_core::paths::Paths;
+    use deck_vision::ocr::Tesseract;
     use gpui_kit::test::TestWindowExt as _;
     use gpui_kit::*;
     use rizzy_deck::assets::Assets;
+    use rizzy_deck::pages::scan::{SCAN_CODE, SCAN_TEXT};
+    use rizzy_deck::scan::ScanView;
     use rizzy_deck::services::headless::Headless;
-    use rizzy_deck::services::{Request, Services};
+    use rizzy_deck::services::{Request, ScanSettings, Services};
     use rizzy_deck::shell::{self, AreaPicker, Wanted};
     use std::path::{Path, PathBuf};
     use std::process::{Child, Command};
@@ -91,12 +96,36 @@ mod session {
             });
             div()
                 .size_full()
+                .relative()
                 .flex()
                 .flex_col()
                 .text_color(white())
                 .text_size(px(28.0))
                 .children(stripes)
+                .child(code())
         }
+    }
+
+    /// A code at the right edge.
+    fn code() -> Div {
+        let code = qrcode::QrCode::new("https://example.org/menu").unwrap();
+        let colors = code.to_colors();
+        let rows = colors.chunks(code.width()).map(|row| {
+            let squares = row.iter().map(|color| {
+                let is_dark = *color == qrcode::Color::Dark;
+                div()
+                    .size(px(6.0))
+                    .bg(if is_dark { black() } else { white() })
+            });
+            div().flex().children(squares)
+        });
+        div()
+            .absolute()
+            .top(px(60.0))
+            .right(px(60.0))
+            .p(px(24.0))
+            .bg(white())
+            .children(rows)
     }
 
     fn backdrop() {
@@ -154,6 +183,7 @@ mod session {
         let mut app = Headless::prepare(&folder.path().join("deck")).unwrap();
         let capture = Arc::new(Capture::new(&app.services.paths));
         let mut backends = app.backends();
+        backends.text_reader = Some(Arc::new(|| Ok(Arc::new(Tesseract::new()))));
         if let Some(name) = std::env::args().nth(2) {
             let mut still = capture.still(&StillRequest::default(), LIMIT).unwrap();
             still.screen = Some(ScreenPlace { name, corner: None });
@@ -279,5 +309,74 @@ mod session {
             .unwrap();
         let picture = picked.await.unwrap().expect("the whole screen");
         save(picture.frame(), &out.join("7-without-the-palette.png"));
+
+        let engine = services.scan.status().unwrap();
+        println!("the engine: {engine:?}");
+        let ready = engine.map(|engine| engine.ready).unwrap_or_default();
+        if let Some(language) = ready.first() {
+            let languages = vec![language.as_str().to_owned()];
+            (services.settings)
+                .update::<ScanSettings>(|scan| scan.languages = languages)
+                .unwrap();
+            scan(services, SCAN_TEXT, out.join("8-text.png"), capture, cx).await;
+        }
+        scan(services, SCAN_CODE, out.join("9-code.png"), capture, cx).await;
+    }
+
+    fn result(cx: &mut AsyncApp) -> Option<(Entity<ScanView>, AnyWindowHandle)> {
+        cx.update(|cx| {
+            cx.windows().into_iter().find_map(|window| {
+                let root = window.downcast::<gpui_kit::base::Root>()?;
+                let view = root.read(cx).ok()?.view().clone();
+                Some((view.downcast::<ScanView>().ok()?, window))
+            })
+        })
+    }
+
+    /// Runs a command, reads the whole screen, and looks whether the result stays there and has the
+    /// keyboard. Enter copies it, to a clipboard that is made up.
+    async fn scan(
+        services: &Services,
+        command: &str,
+        file: PathBuf,
+        capture: &Arc<Capture>,
+        cx: &mut AsyncApp,
+    ) {
+        services.commands.invoke(&Invocation::new(command)).unwrap();
+        let window = picker(cx).await;
+        cx.background_executor().timer(SETTLE).await;
+        window
+            .update(cx, |_, window, cx| window.press("enter", cx))
+            .unwrap();
+        let end = Instant::now() + LIMIT;
+        let (view, window) = loop {
+            if let Some((view, window)) = result(cx)
+                && cx.update(|cx| !view.read(cx).is_reading() && !view.read(cx).is_looking())
+            {
+                break (view, window);
+            }
+            assert!(Instant::now() < end, "{command} has no result");
+            cx.background_executor()
+                .timer(Duration::from_millis(20))
+                .await;
+        };
+        look(capture, file, cx).await;
+        assert!(result(cx).is_some(), "the result has gone by itself");
+        let is_active = window
+            .update(cx, |_, window, _| window.is_window_active())
+            .unwrap();
+        cx.update(|cx| {
+            let view = view.read(cx);
+            println!(
+                "{command}: active: {is_active}, {:?} codes, {:?}",
+                view.selected_code().0,
+                view.text()
+            );
+        });
+        window
+            .update(cx, |_, window, cx| window.press("enter", cx))
+            .unwrap();
+        cx.background_executor().timer(SETTLE).await;
+        assert!(result(cx).is_none(), "Enter closes the result");
     }
 }

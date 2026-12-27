@@ -370,6 +370,13 @@ impl CaptureBackend for FakeScreens {
         Ok(stream)
     }
 
+    fn can_take_still(&self) -> Result<(), CaptureError> {
+        match &lock(&self.state).still {
+            Err(error @ CaptureError::Unsupported(_)) => Err(error.clone()),
+            _ => Ok(()),
+        }
+    }
+
     fn still(&self, request: &StillRequest, _: Duration) -> Result<Still, CaptureError> {
         let mut state = lock(&self.state);
         state.stills.push(*request);

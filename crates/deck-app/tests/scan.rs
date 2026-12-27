@@ -365,6 +365,27 @@ fn without_a_language_the_page_opens_and_no_picture_is_taken(cx: &mut TestAppCon
 }
 
 #[gpui_kit::test]
+fn a_system_without_pictures_of_the_screen_says_so_first(cx: &mut TestAppContext) {
+    let mut stage = Stage::new(cx);
+    stage.set(|scan| scan.languages.clear());
+    let why = deck_core::platform::PlatformError::unsupported("A picture", "not here");
+    let said = format!("{why}.");
+    (stage.app.screens).put_still(Err(why.into()));
+    // It does not send anybody to choose or install languages that are of no use.
+    stage.run(SCAN_TEXT, json!(null));
+    stage.told("The text was not read");
+    stage.run(SCAN_CODE, json!(null));
+    stage.told("The code was not read");
+    assert!(stage.cx.windows().is_empty());
+    assert_eq!(stage.stills(), 0);
+    let report = stage.app.services.report(ServiceId::Scan);
+    assert_eq!(report.condition, Condition::NeedsSetup);
+    assert_eq!(report.detail, said);
+    let (_, window) = stage.app.open_page::<ScanPage>(stage.cx);
+    assert_eq!(stage.label(window, "scan-no-screen"), Some(said));
+}
+
+#[gpui_kit::test]
 fn a_text_can_be_copied_at_once(cx: &mut TestAppContext) {
     let mut stage = Stage::new(cx);
     stage.set(|scan| {

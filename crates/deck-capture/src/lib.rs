@@ -133,13 +133,18 @@ trait Platform {
         spec: &SourceSpec,
         options: &CaptureOptions,
     ) -> Result<FfmpegInput, CaptureError>;
-    /// See [`Capture::still`]. Not written for Windows and macOS yet.
-    fn still(&self, _: &StillRequest, _: Duration) -> Result<Still, CaptureError> {
+    /// See [`Capture::can_take_still`]. Not written for Windows and macOS yet.
+    fn can_take_still(&self) -> Result<(), CaptureError> {
         Err(deck_core::platform::PlatformError::unsupported(
             "Taking a picture of the screen",
-            "it is not made for this system yet; use a picture that you have copied or saved",
+            "this version can do it on Linux only",
         )
         .into())
+    }
+    /// See [`Capture::still`].
+    fn still(&self, _: &StillRequest, _: Duration) -> Result<Still, CaptureError> {
+        self.can_take_still()?;
+        Err(CaptureError::NotFound("a screen".into()))
     }
     /// See [`Capture::without_question`].
     fn without_question(&self, _: PickTarget) -> Option<SourceSpec> {
@@ -274,6 +279,12 @@ impl Capture {
                 })
             }
         }
+    }
+
+    /// Whether [`Self::still`] is there for this system at all. It asks nobody and nothing, so it can
+    /// still fail later. If not, that is [`CaptureError::Unsupported`].
+    pub fn can_take_still(&self) -> Result<(), CaptureError> {
+        self.platform().can_take_still()
     }
 
     /// One picture of the screen the user is at, without the mouse pointer. Blocks, for at most `timeout`:

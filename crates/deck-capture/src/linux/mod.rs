@@ -239,6 +239,10 @@ impl Platform for LinuxPlatform {
         }
     }
 
+    fn can_take_still(&self) -> Result<(), CaptureError> {
+        Ok(())
+    }
+
     fn still(&self, request: &StillRequest, timeout: Duration) -> Result<Still, CaptureError> {
         if !self.wayland {
             return x11::still(timeout);
