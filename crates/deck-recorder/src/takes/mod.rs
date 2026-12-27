@@ -89,7 +89,7 @@ mod write;
 pub use decode::FfmpegMedia;
 pub use draw::{DrawAsk, TextBox, VideoDrawer};
 pub use edit::{
-    Edit, EditedVideo, Look, MAX_DB, MIN_LENGTH, NEW_TEXT, SILENT_DB, SoundEdit, TextLayer,
+    Edit, EditedVideo, KeptPart, Look, MAX_DB, MIN_LENGTH, NEW_TEXT, SILENT_DB, SoundEdit, TextLayer,
     TrackEdit, gain,
 };
 pub use export::{SaveEnd, SaveJob, SaveNews, SaveProgress, SaveTo, Saved, save};
@@ -119,6 +119,6 @@ pub use strip::KeyPictures;
 pub use take::{ALL_VOICES, MAX_SOUNDS, PROGRAM, Part, Sound, Take, TakeKind, Tile, inside};
 pub use view::{CustomLayout, CustomPlace, TakeView, TrackView, arrange};
 pub use write::{
-    FfmpegWriter, FileSettings, FileWriter, SoundSettings, VideoSettings, Way, WriteAsk, Written,
+    FfmpegWriter, FileSettings, FileWriter, KeptSound, SoundSettings, VideoSettings, Way, WriteAsk, Written,
     extension_for, write_file,
 };

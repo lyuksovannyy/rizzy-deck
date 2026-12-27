@@ -263,6 +263,11 @@ fn program(files: &mut Files<'_>, manifest: &Manifest) -> Option<(Tile, Vec<Soun
     Some((tile, sounds))
 }
 
+/// What the `n`th sound in the files of a video is called in an edit.
+pub(super) fn sound_id(tile: &str, n: usize) -> String {
+    format!("{tile}/{n}")
+}
+
 /// The `n`th sound in the files of a video.
 fn embedded(tile: &Tile, n: usize) -> Sound {
     let is_program = tile.id == PROGRAM;
@@ -272,7 +277,7 @@ fn embedded(tile: &Tile, n: usize) -> Sound {
         ..part
     });
     Sound {
-        id: format!("{}/{n}", tile.id),
+        id: sound_id(&tile.id, n),
         label: match n {
             0 if is_program => "Whole mix".to_owned(),
             0 => tile.label.clone(),

@@ -1,12 +1,13 @@
 //! Writing one file with the edits applied: [`write_file`]. It knows nothing of recordings, versions and
 //! folders; [`save`](super::save) goes around it.
 //!
-//! # What is drawn on the pictures
+//! # What is changed in pictures and sounds
 //!
 //! A [`VideoDrawer`](super::VideoDrawer) draws it, as it does for the player. So the pictures go through this
 //! program: one ffmpeg decodes those that are kept, and another one encodes what was made of them, together with the
-//! sound of the file (`write/drawn.rs`). A file on which nothing is drawn takes the shorter way through one ffmpeg,
-//! or none.
+//! sound of the file (`write/feed.rs`). A sound with effects goes the same way through a
+//! [`SoundChain`](super::SoundChain). A file in which neither is changed takes the shorter way through one ffmpeg, or
+//! none.
 //!
 //! # When a file is encoded again
 //!
@@ -18,6 +19,7 @@
 //! - What is not cut, does not move and has nothing drawn on it is copied byte by byte. Nothing is lost.
 //! - What is likewise and only begins at another time, because it came later than the start, is copied packet by
 //!   packet into a new file. Nothing is lost.
+//! - Of a video of which only a sound is changed the pictures are copied, and so are its other sounds.
 //! - Everything else is decoded and encoded again. Then a cut is exact: a video begins with the picture that
 //!   was on at that time, and has none from the end on; a sound is cut at the sample. It costs time, and a
 //!   little quality unless the format has no loss, as FLAC and WAV.
@@ -32,7 +34,7 @@
 //!
 //! Cuts were measured on Linux with x264, NVENC and VAAPI. The same code is not run on Windows and macOS yet.
 
-use self::drawn::Drawing;
+use self::feed::Feed;
 use super::decode::{Input, Running, StopSwitch, TOLERANCE, input, on_time, seconds, seek_args};
 use super::edit::{Edit, EditedVideo};
 use super::media::{Halt, Media, PictureInfo, Probe};
@@ -45,16 +47,16 @@ use crate::pacing::FrameRate;
 use crate::pipeline::even_blocks;
 use crate::scene::CanvasSize;
 use crate::settings::RecorderSettings;
-use parking_lot::Mutex;
 use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-mod drawn;
+mod feed;
 
 /// Decoders of compressed sound need some of it before the first sample is right.
 const WARM_UP: Duration = Duration::from_secs(1);
@@ -75,7 +77,7 @@ pub struct VideoSettings {
     pub encoder: EncoderPreference,
     /// How good they are.
     pub quality: Quality,
-    /// The size; `None` for that of the file. It is made even.
+    /// The size; `None` for that of the file, after cropping. It is made even.
     pub size: Option<CanvasSize>,
     /// The most pictures per second; `None` for as many as the file has.
     pub rate: Option<FrameRate>,
@@ -124,6 +126,15 @@ impl From<&RecorderSettings> for FileSettings {
     }
 }
 
+/// A sound of a file that is kept.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeptSound {
+    /// Its place among the audio streams of the file.
+    pub stream: usize,
+    /// What the changes call it, in [`Edit::tracks`].
+    pub id: String,
+}
+
 /// One file to write, with the changes to it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct WriteAsk {
@@ -135,8 +146,8 @@ pub struct WriteAsk {
     pub file_end: Option<Duration>,
     /// Its pictures, if there are some.
     pub picture: Option<PictureInfo>,
-    /// Its sounds to keep, by their place among its audio streams.
-    pub sounds: Vec<usize>,
+    /// Its sounds to keep.
+    pub sounds: Vec<KeptSound>,
     /// Whether that is all it has.
     pub has_all_sounds: bool,
     /// The changes. Its times are on the clock of the file.
@@ -158,6 +169,8 @@ pub enum Way {
     Keep,
     /// Its packets get other times.
     Move,
+    /// The same, but for sounds in it that are changed: these are decoded and encoded again.
+    EncodeSounds,
     /// It is decoded and encoded again.
     Encode,
 }
@@ -173,6 +186,15 @@ impl WriteAsk {
     /// The first moment of the file that is kept.
     fn origin(&self) -> Duration {
         self.range().start.max(self.file_start)
+    }
+
+    /// The first moment of its sounds that is kept.
+    fn sound_origin(&self) -> Duration {
+        match self.picture {
+            // In a video, the sound begins with the pictures.
+            Some(_) => self.origin(),
+            None => self.range().start,
+        }
     }
 
     /// When the new file begins, on its own clock.
@@ -198,9 +220,15 @@ impl WriteAsk {
         })
     }
 
-    /// Whether something is drawn on its pictures.
+    /// Whether its pictures look different: something is drawn on them, or cut off.
     pub fn is_drawn_on(&self) -> bool {
-        self.picture.is_some() && self.edit.is_drawn_on(&self.video, &self.range())
+        let range = self.range();
+        self.picture.is_some() && self.edit.is_drawn_on(&self.video, &range, self.length)
+    }
+
+    /// Whether this sound of it sounds different.
+    pub fn is_changed(&self, sound: &KeptSound) -> bool {
+        (self.edit).is_sound_changed(&sound.id, &self.range(), self.length)
     }
 
     /// What has to be done.
@@ -212,8 +240,11 @@ impl WriteAsk {
         let video = &self.settings.video;
         let is_changed = self.picture.is_some() && (video.size.is_some() || video.rate.is_some());
         let is_changed = is_changed || self.is_drawn_on();
+        let has_new_sound = self.sounds.iter().any(|sound| self.is_changed(sound));
         match (is_cut || is_changed, start.is_zero()) {
             (true, _) => Way::Encode,
+            _ if has_new_sound && self.picture.is_some() => Way::EncodeSounds,
+            _ if has_new_sound => Way::Encode,
             (false, true) if self.has_all_sounds => Way::Keep,
             (false, true) => Way::Move,
             // A file with only sound gets less silence at its start, and that is a part of the sound.
@@ -228,8 +259,8 @@ impl WriteAsk {
         if self.way() != Way::Encode {
             return Some(CanvasSize::new(picture.width, picture.height));
         }
-        let wanted = self.settings.video.size;
-        let size = wanted.unwrap_or(CanvasSize::new(picture.width, picture.height));
+        let own = self.edited()?.canvas(&self.edit);
+        let size = self.settings.video.size.unwrap_or(own);
         let even = |side: u32| (side / 2).max(1) * 2;
         Some(CanvasSize::new(even(size.width), even(size.height)))
     }
@@ -296,9 +327,6 @@ pub fn write_file(
     halt: &Halt,
     progress: &mut dyn FnMut(f32),
 ) -> Result<Written, RecorderError> {
-    if let Some(what) = ask.edit.not_yet_saved() {
-        return Err(RecorderError::NotYet(what));
-    }
     let extension = to.extension().unwrap_or_default().to_string_lossy();
     let part = reserve(to, &extension)?;
     let result = (|| {
@@ -307,7 +335,7 @@ pub fn write_file(
                 copy(&ask.file, &part, halt, progress)?;
                 Written::default()
             }
-            Way::Move | Way::Encode => {
+            Way::Move | Way::EncodeSounds | Way::Encode => {
                 let written = writer.write(ask, &part, halt, progress)?;
                 let found = media.probe(&part, halt)?;
                 check(ask, &part, &found, written.damage.is_some())?;
@@ -453,7 +481,7 @@ impl FfmpegWriter {
         &self,
         ask: &WriteAsk,
         mut args: Vec<OsString>,
-        drawing: Option<&Drawing<'_>>,
+        feed: Option<&Feed<'_>>,
         halt: &Halt,
         progress: &mut dyn FnMut(f32),
     ) -> Result<Written, RecorderError> {
@@ -461,7 +489,7 @@ impl FfmpegWriter {
             what: format!("saving {}", ask.file.display()),
             message: "ffmpeg did not get any further".to_owned(),
         };
-        if let Some(written) = self.run_once(ask, args.clone(), drawing, halt, progress)? {
+        if let Some(written) = self.run_once(ask, args.clone(), feed, halt, progress)? {
             return Ok(written);
         }
         let Some(at) = args.iter().position(|arg| arg == "aac") else {
@@ -469,7 +497,7 @@ impl FfmpegWriter {
         };
         log::warn!("{}", hung());
         args.splice(at + 1..at + 1, ["-aac_coder", "fast"].map(OsString::from));
-        self.run_once(ask, args, drawing, halt, progress)?
+        self.run_once(ask, args, feed, halt, progress)?
             .ok_or_else(hung)
     }
 
@@ -478,7 +506,7 @@ impl FfmpegWriter {
         &self,
         ask: &WriteAsk,
         args: Vec<OsString>,
-        drawing: Option<&Drawing<'_>>,
+        feed: Option<&Feed<'_>>,
         halt: &Halt,
         progress: &mut dyn FnMut(f32),
     ) -> Result<Option<Written>, RecorderError> {
@@ -486,7 +514,7 @@ impl FfmpegWriter {
         command.args(["-nostats", "-stats_period", "0.25"]);
         command.args(["-progress", "pipe:1"]).args(args);
         let what = format!("saving {}", ask.file.display());
-        let input = match (drawing, &ask.chapters) {
+        let input = match (feed, &ask.chapters) {
             (Some(_), _) => Input::Pipe,
             (None, Some(chapters)) => Input::Text(chapters.clone()),
             (None, None) => Input::Nothing,
@@ -495,48 +523,42 @@ impl FfmpegWriter {
         let stop = StopSwitch::default();
         stop.watch(&running.tree);
         halt.watch(stop.stopper());
-        let Some(drawing) = drawing else {
+        let Some(feed) = feed else {
             let is_through = self.follow(ask, &mut running, progress);
             return finished(ask, running, is_through, halt);
         };
-        let pictures = drawing.start(self.encoders.ffmpeg())?;
-        let pipe = running.pipe.take();
-        let (encoder, decoder) = (running.tree.clone(), pictures.tree.clone());
-        // Why there are no more pictures, if something is wrong with them.
-        let reason = Mutex::new(None);
+        let sources = feed.start(self.encoders.ffmpeg())?;
+        sources.watched_by(halt);
+        let (pipe, decoders) = (running.pipe.take(), sources.stoppers());
+        let encoder = running.tree.clone();
+        let is_over = AtomicBool::new(false);
         std::thread::scope(|scope| {
-            let drawn = scope.spawn(|| match drawing.feed(pictures, pipe) {
-                Ok(damage) => Some(damage),
-                Err(error) => {
-                    *reason.lock() = Some(error);
-                    // Otherwise it would complete a file that ends too early.
-                    encoder.kill();
-                    None
-                }
-            });
+            let made = scope.spawn(|| feed.run(sources, pipe, &is_over, || encoder.kill()));
             let is_through = self.follow(ask, &mut running, progress);
             if !is_through {
                 running.tree.kill();
             }
-            let reason = reason.lock().take();
-            // Nobody needs any more pictures.
-            decoder.kill();
-            let drawn = drawn.join().ok().flatten();
-            let written = finished(ask, running, is_through, halt);
-            if let Some(reason) = reason.filter(|_| !halt.is_set()) {
-                return Err(reason);
+            // Nobody needs any more of it.
+            is_over.store(true, Ordering::Release);
+            for decoder in decoders {
+                decoder.stop();
             }
-            let Some(mut written) = written? else {
-                return Ok(None);
-            };
-            let Some(damage) = drawn else {
-                return Err(RecorderError::Ffmpeg {
+            let made = made.join();
+            let written = finished(ask, running, is_through, halt);
+            if halt.is_set() {
+                return Err(RecorderError::Closed);
+            }
+            let damage = made.unwrap_or_else(|_| {
+                Err(RecorderError::Ffmpeg {
                     what: format!("saving {}", ask.file.display()),
-                    message: "nothing was drawn on the pictures".to_owned(),
-                });
-            };
-            written.damage = written.damage.or(damage);
-            Ok(Some(written))
+                    message: "the changes could not be made".to_owned(),
+                })
+            })?;
+            let mut written = written?;
+            if let Some(written) = &mut written {
+                written.damage = written.damage.take().or(damage);
+            }
+            Ok(written)
         })
     }
 
@@ -641,31 +663,33 @@ impl FileWriter for FfmpegWriter {
         halt: &Halt,
         progress: &mut dyn FnMut(f32),
     ) -> Result<Written, RecorderError> {
-        if ask.way() != Way::Encode {
-            return self.run(ask, move_args(ask, to), None, halt, progress);
+        let way = ask.way();
+        if !matches!(way, Way::Encode | Way::EncodeSounds) {
+            return self.run(ask, move_args(ask, None, to), None, halt, progress);
         }
         let mut ask = ask.clone();
         self.adapt_sound(&mut ask, to)?;
         let ask = &ask;
+        let feed = Feed::new(ask, ask.new_size().filter(|_| way == Way::Encode), to)?;
+        let feed = feed.as_ref();
+        if way == Way::EncodeSounds {
+            return self.run(ask, move_args(ask, feed, to), feed, halt, progress);
+        }
         let Some(size) = ask.new_size() else {
             let is_wav = extension_of(to) == "wav" && ask.settings.sound.depth.is_none();
             let pcm = is_wav.then(|| self.pcm(&ask.file)).flatten();
-            let args = encode_args(ask, None, pcm.as_deref(), None, to);
-            return self.run(ask, args, None, halt, progress);
+            let args = encode_args(ask, None, pcm.as_deref(), feed, to);
+            return self.run(ask, args, feed, halt, progress);
         };
         let VideoSettings { codec, encoder, .. } = ask.settings.video;
         let encoders = (self.encoders).pick(codec, encoder, (size.width, size.height))?;
-        let drawing = ask.edited().filter(|_| ask.is_drawn_on());
-        let drawing = drawing.map(|video| Drawing::new(ask, video, size, to));
-        let drawing = drawing.transpose()?;
-        let drawing = drawing.as_ref();
         let mut last = RecorderError::Closed;
         for encoder in encoders {
             if halt.is_set() {
                 return Err(RecorderError::Closed);
             }
-            let args = encode_args(ask, Some(&encoder), None, drawing, to);
-            match self.run(ask, args, drawing, halt, progress) {
+            let args = encode_args(ask, Some(&encoder), None, feed, to);
+            match self.run(ask, args, feed, halt, progress) {
                 Ok(written) => return Ok(written),
                 Err(error) => {
                     // It may have no room for another video at the moment.
@@ -692,7 +716,7 @@ fn add(args: &mut Vec<OsString>, text: &str) {
 fn names(ask: &WriteAsk) -> String {
     let chapters = if ask.chapters.is_some() { 1 } else { -1 };
     let mut args = format!("-map_metadata 0 -map_chapters {chapters}");
-    for (n, stream) in ask.sounds.iter().enumerate() {
+    for (n, KeptSound { stream, .. }) in ask.sounds.iter().enumerate() {
         args += &format!(" -map_metadata:s:a:{n} 0:s:a:{stream}");
         let is_first = if n == 0 { "default" } else { "0" };
         args += &format!(" -disposition:a:{n} {is_first}");
@@ -718,8 +742,8 @@ fn container(to: &Path, codec: Option<VideoCodec>) -> &'static str {
     }
 }
 
-/// The same packets at other times.
-fn move_args(ask: &WriteAsk, to: &Path) -> Vec<OsString> {
+/// The same packets at other times, but for the sounds that come from `feed`.
+fn move_args(ask: &WriteAsk, feed: Option<&Feed<'_>>, to: &Path) -> Vec<OsString> {
     let start = ask.range().start;
     let mut args = Vec::new();
     if !start.is_zero() {
@@ -727,15 +751,47 @@ fn move_args(ask: &WriteAsk, to: &Path) -> Vec<OsString> {
     }
     add(&mut args, "-copyts -i");
     args.push(input(&ask.file));
-    chapters_input(ask, &mut args);
+    match feed {
+        Some(feed) => feed.add_inputs(&mut args),
+        None => chapters_input(ask, &mut args),
+    }
+    let inputs = |sound: &KeptSound| feed.and_then(|feed| feed.sound_input(sound.stream));
+    let inputs: Vec<_> = ask.sounds.iter().map(inputs).collect();
+    let made = inputs.iter().enumerate();
+    let chains = made.filter_map(|(n, input)| {
+        let rate = ask.settings.sound.rate;
+        let rate = rate.map(|rate| ask.settings.sound.codec.rate(rate));
+        let chain = sound_chain(ask, rate, 1024, true);
+        Some(format!("[{}]{chain}[a{n}]", input.as_ref()?))
+    });
+    let chains: Vec<_> = chains.collect();
+    if !chains.is_empty() {
+        args.push("-filter_complex".into());
+        args.push(chains.join(";").into());
+    }
     if ask.picture.is_some() {
         add(&mut args, "-map 0:V:0");
     }
-    for stream in &ask.sounds {
-        add(&mut args, &format!("-map 0:a:{stream}"));
+    for (n, (input, KeptSound { stream, .. })) in inputs.iter().zip(&ask.sounds).enumerate() {
+        add(
+            &mut args,
+            &match input {
+                Some(_) => format!("-map [a{n}]"),
+                None => format!("-map 0:a:{stream}"),
+            },
+        );
     }
     add(&mut args, &names(ask));
-    add(&mut args, "-c copy");
+    if chains.is_empty() {
+        add(&mut args, "-c copy");
+    } else {
+        add(&mut args, "-c:v copy");
+        args.extend(sound_args(&ask.settings.sound, None, None));
+        for (n, _) in inputs.iter().enumerate().filter(|(_, made)| made.is_none()) {
+            add(&mut args, &format!("-c:a:{n} copy"));
+        }
+        add(&mut args, "-max_muxing_queue_size 4096");
+    }
     match ask.picture {
         Some(_) => add(&mut args, container(to, None)),
         None => {
@@ -747,12 +803,12 @@ fn move_args(ask: &WriteAsk, to: &Path) -> Vec<OsString> {
     args
 }
 
-/// Decodes from before the start on, cuts exactly, and encodes. The pictures come from `drawing` if there is one.
+/// Decodes from before the start on, cuts exactly, and encodes. What is changed comes from `feed`.
 fn encode_args(
     ask: &WriteAsk,
     encoder: Option<&Encoder>,
     pcm: Option<&str>,
-    drawing: Option<&Drawing<'_>>,
+    feed: Option<&Feed<'_>>,
     to: &Path,
 ) -> Vec<OsString> {
     let settings = &ask.settings;
@@ -767,8 +823,8 @@ fn encode_args(
     args.extend(seek_args(begin, ask.file_start));
     add(&mut args, "-copyts -i");
     args.push(input(&ask.file));
-    match drawing {
-        Some(drawing) => drawing.add_inputs(&mut args),
+    match feed {
+        Some(feed) => feed.add_inputs(&mut args),
         None => chapters_input(ask, &mut args),
     }
 
@@ -778,10 +834,9 @@ fn encode_args(
         let rate = ask.rate();
         let mut video =
             encoder.output_args(settings.video.quality, (size.width, size.height), rate);
-        let (from, mut chain) = match drawing {
-            Some(drawing) => (drawing.input(), drawing.chain()),
-            None => ("0:V:0".to_owned(), picture_chain(ask, size)),
-        };
+        let made = feed.and_then(Feed::picture_chain);
+        let (from, mut chain) =
+            made.unwrap_or_else(|| ("0:V:0".to_owned(), picture_chain(ask, size)));
         // There is one filter per stream, and this encoder has one of its own.
         if let Some(at) = video.iter().position(|arg| arg == "-vf") {
             let filter: Vec<String> = video.drain(at..(at + 2).min(video.len())).collect();
@@ -807,9 +862,12 @@ fn encode_args(
             .map(|rate| settings.sound.codec.rate(rate)),
         None => settings.sound.rate.map(|rate| format.rate(rate)),
     };
-    for (n, stream) in ask.sounds.iter().enumerate() {
-        let chain = sound_chain(ask, rate, if encoder.is_some() { 1024 } else { 4096 });
-        chains.push(format!("[0:a:{stream}]{chain}[a{n}]"));
+    for (n, KeptSound { stream, .. }) in ask.sounds.iter().enumerate() {
+        let made = feed.and_then(|feed| feed.sound_input(*stream));
+        let block = if encoder.is_some() { 1024 } else { 4096 };
+        let chain = sound_chain(ask, rate, block, made.is_some());
+        let from = made.unwrap_or_else(|| format!("0:a:{stream}"));
+        chains.push(format!("[{from}]{chain}[a{n}]"));
         add(&mut output, &format!("-map [a{n}]"));
     }
     args.push("-filter_complex".into());
@@ -899,27 +957,32 @@ fn picture_chain(ask: &WriteAsk, size: CanvasSize) -> String {
     format!("{kept},{times},{}", picture_format(size))
 }
 
-/// A sound of the range, with what is missing in it silent.
-fn sound_chain(ask: &WriteAsk, rate: Option<SampleRate>, block: u32) -> String {
+/// A sound of the range, with what is missing in it silent. One that `is_made` here has the times of the new file, and
+/// only what is kept.
+fn sound_chain(ask: &WriteAsk, rate: Option<SampleRate>, block: u32, is_made: bool) -> String {
     let Range { start, end } = ask.range();
-    // In a video, the sound begins with the pictures.
-    let origin = match ask.picture {
-        Some(_) => ask.origin(),
-        None => start,
-    };
+    let origin = ask.sound_origin();
     let rate = rate.map(|rate| format!(",aresample={}", rate.hertz()));
-    let late = match (origin - start).is_zero() {
+    let is_late = !(origin - start).is_zero();
+    let late = seconds(origin - start);
+    let cut = match is_made {
+        true if is_late => format!("asetpts=PTS-{late}/TB,"),
         true => String::new(),
-        false => format!(",asetpts=PTS+{}/TB", seconds(origin - start)),
+        false => format!(
+            "{2}atrim=start={0}:end={1},asetpts=PTS-{0}/TB,",
+            seconds(origin),
+            seconds(end),
+            on_time(&ask.file),
+        ),
+    };
+    let back = match is_late {
+        true => format!(",asetpts=PTS+{late}/TB"),
+        false => String::new(),
     };
     format!(
-        "{4}atrim=start={0}:end={1},asetpts=PTS-{0}/TB,\
-         aresample=async=1:min_hard_comp=0.01:first_pts=0{2},{3}{late}",
-        seconds(origin),
-        seconds(end),
+        "{cut}aresample=async=1:min_hard_comp=0.01:first_pts=0{},{}{back}",
         rate.unwrap_or_default(),
         even_blocks(block),
-        on_time(&ask.file),
     )
 }
 

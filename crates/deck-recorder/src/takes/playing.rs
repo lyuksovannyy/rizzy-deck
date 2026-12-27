@@ -13,14 +13,15 @@
 //! When nothing plays and every picture is there, the thread waits for a command.
 
 use super::draw::{DrawAsk, TextBox, VideoDrawer};
-use super::edit::{Edit, gain, picture_within};
+use super::edit::{Edit, SoundEdit, gain, picture_within};
 use super::feeds::{PICTURES_BEHIND, PictureFeed, PictureSetup, SoundFeed, Wake};
 use super::media::{Halt, Media};
 use super::player::{
     OnPictures, PlayView, PlayerEvent, PlayerProblem, PlayerState, ProblemWith, Seek, Shown,
 };
 use super::sound::{
-    Limiter, Ramp, SOUND_RATE, SoundChain, SoundMaker, SoundOut, frame_at, time_of,
+    CHAIN_BLOCK, Limiter, RAMP, Ramp, SOUND_RATE, SoundChain, SoundMaker, SoundOut, fade_sound,
+    frame_at, run_in_from, time_of,
 };
 use super::strip::KeyPictures;
 use super::take::{MAX_SOUNDS, Take};
@@ -189,13 +190,108 @@ impl Count {
     }
 }
 
+/// A chain of effects, and where it is.
+struct Running {
+    chain: SoundChain,
+    /// The frame that it takes next. After any other one it has to be run in again.
+    next: Option<u64>,
+}
+
+impl Running {
+    fn new(edit: SoundEdit) -> Self {
+        Self {
+            chain: SoundChain::new(edit),
+            next: None,
+        }
+    }
+
+    /// The sound at this place of the feed with its effects, from the cursor on.
+    fn read(&mut self, edit: SoundEdit, feed: &SoundFeed, place: usize, out: &mut [f32]) {
+        let start = feed.cursor + self.chain.latency() as u64;
+        let run_in = SoundChain::run_in(edit);
+        if self.next != Some(start) && run_in > 0 {
+            if self.next.is_some() {
+                self.chain = SoundChain::new(edit);
+            }
+            // What is no longer there cannot be heard; the blocks stay the same ones.
+            let mut at = run_in_from(start, run_in).max(feed.first());
+            let mut unheard = [0.0; 2 * CHAIN_BLOCK];
+            while at < start {
+                let to_block = CHAIN_BLOCK as u64 - at % CHAIN_BLOCK as u64;
+                let frames = to_block.min(start - at);
+                let part = &mut unheard[..2 * frames as usize];
+                feed.copy(place, at, part);
+                self.chain.process(part);
+                at += frames;
+            }
+        }
+        feed.copy(place, start, out);
+        self.chain.process(out);
+        self.next = Some(start + (out.len() / 2) as u64);
+    }
+}
+
+/// One of the sounds that are mixed.
+struct Voice {
+    now: Running,
+    edit: SoundEdit,
+    /// The chain before the last change, with its changes, and how many frames it is still heard. Going from one to
+    /// the other at once would click.
+    before: Option<(Running, SoundEdit, u32)>,
+    /// The volume of the view.
+    volume: Ramp,
+}
+
+impl Voice {
+    fn new(edit: SoundEdit) -> Self {
+        Self {
+            now: Running::new(edit),
+            edit,
+            before: None,
+            volume: Ramp::new(0.0),
+        }
+    }
+
+    fn read(
+        &mut self,
+        edit: SoundEdit,
+        feed: &SoundFeed,
+        place: usize,
+        out: &mut [f32],
+        spare: &mut Vec<f32>,
+    ) {
+        if !self.now.chain.set(edit) {
+            let old = std::mem::replace(&mut self.now, Running::new(edit));
+            let is_going_on = old.next == Some(feed.cursor + old.chain.latency() as u64);
+            self.before = is_going_on.then_some((old, self.edit, RAMP));
+        }
+        self.edit = edit;
+        self.now.read(edit, feed, place, out);
+        if let Some((old, edit, left)) = &mut self.before {
+            spare.resize(out.len(), 0.0);
+            old.read(*edit, feed, place, spare);
+            for (out, old) in out.chunks_mut(2).zip(spare.chunks(2)) {
+                let share = *left as f32 / RAMP as f32;
+                *left = left.saturating_sub(1);
+                for (out, old) in out.iter_mut().zip(old) {
+                    *out += (old - *out) * share;
+                }
+            }
+            if *left == 0 {
+                self.before = None;
+            }
+        }
+    }
+}
+
 /// What is mixed into the output.
 struct Mixer {
-    /// By place in [`Take::sounds`]: what the edit does, and the volume of the view.
-    sounds: BTreeMap<usize, (SoundChain, Ramp)>,
+    /// By place in [`Take::sounds`].
+    sounds: BTreeMap<usize, Voice>,
     all: Ramp,
     limiter: Limiter,
     one: Vec<f32>,
+    spare: Vec<f32>,
     out: Vec<f32>,
 }
 
@@ -292,6 +388,7 @@ impl Worker {
                 all: Ramp::new(0.0),
                 limiter: Limiter::default(),
                 one: Vec::new(),
+                spare: Vec::new(),
                 out: Vec::new(),
             },
             clock: None,
@@ -790,7 +887,9 @@ impl Worker {
         let tile = self.take.tiles.get(screen.tile)?;
         let video = tile.video_at(at)?;
         let (width, height) = (f64::from(picture.width()), f64::from(picture.height()));
-        let (kept_x, kept_y) = kept(self.edit.track(&tile.id).crop);
+        let (whole, left) = (video.whole(), video.kept(&self.edit).size);
+        let kept_x = f64::from(left.width) / f64::from(whole.width);
+        let kept_y = f64::from(left.height) / f64::from(whole.height);
         let side = |len: f64| (len.round() as u32).max(1);
         let mut size = CanvasSize::new(side(width * kept_x), side(height * kept_y));
         let shape = |(width, height): (u32, u32)| f64::from(width) / f64::from(height);
@@ -917,7 +1016,23 @@ impl Worker {
 
     fn open_sound(&self, sounds: Vec<usize>, start: u64) -> SoundFeed {
         let media = self.media.clone();
-        SoundFeed::open(media, &self.take.sounds, sounds, start, self.wake())
+        let run_in = self.run_in(&sounds);
+        SoundFeed::open(
+            media,
+            &self.take.sounds,
+            sounds,
+            (start, run_in),
+            self.wake(),
+        )
+    }
+
+    /// How much the effects on these sounds have to hear before they are right.
+    fn run_in(&self, sounds: &[usize]) -> u64 {
+        let of = |index: &usize| {
+            let id = &self.take.sounds[*index].id;
+            SoundChain::run_in(self.edit.track(id).sound)
+        };
+        sounds.iter().map(of).max().unwrap_or(0)
     }
 
     /// Has the sounds that are wanted from the present time on, or soon.
@@ -925,14 +1040,23 @@ impl Worker {
         let wanted = self.wanted_sounds();
         let is_running = self.clock.is_some();
         let start = frame_at(self.position);
+        let run_in = self.run_in(&wanted);
+        let ahead = self.mixer.latency(&self.take, &self.edit, &wanted);
+        for feed in [&mut self.sound, &mut self.next_sound].into_iter().flatten() {
+            feed.ahead = ahead;
+        }
         if let Some(sound) = &mut self.sound
             && !is_running
-            && (sound.sounds != wanted || !sound.go_to(start))
+            && (sound.sounds != wanted
+                || !sound.go_to(start)
+                || !sound.reaches_back(start, run_in))
         {
             self.drop_sound();
         }
         let Some(sound) = &self.sound else {
-            self.sound = Some(self.open_sound(wanted, start));
+            let mut sound = self.open_sound(wanted, start);
+            sound.ahead = ahead;
+            self.sound = Some(sound);
             return;
         };
         let latest = self.next_sound.as_ref().unwrap_or(sound);
@@ -1198,6 +1322,18 @@ impl Worker {
 }
 
 impl Mixer {
+    /// How much further than the others the sound is read that is ahead most. A chain that is about to change counts
+    /// with what it will be.
+    fn latency(&mut self, take: &Take, edit: &Edit, sounds: &[usize]) -> u64 {
+        let of = |index: &usize| {
+            let edited = edit.track(&take.sounds[*index].id).sound;
+            let known = self.sounds.get(index).filter(|voice| voice.edit == edited);
+            let now = known.map(|voice| voice.now.chain.latency());
+            now.unwrap_or_else(|| SoundChain::latency_of(edited)) as u64
+        };
+        sounds.iter().map(of).max().unwrap_or(0)
+    }
+
     /// The next frames, into [`Self::out`].
     fn mix(&mut self, take: &Take, edit: &Edit, view: &PlayView, feed: &SoundFeed, frames: usize) {
         self.out.clear();
@@ -1206,18 +1342,17 @@ impl Mixer {
         for (place, index) in feed.sounds.iter().enumerate() {
             let sound = &take.sounds[*index];
             let edited = edit.track(&sound.id).sound;
-            let (chain, volume) = self
+            let voice = self
                 .sounds
                 .entry(*index)
-                .or_insert_with(|| (SoundChain::new(edited), Ramp::new(0.0)));
-            chain.set(edited);
+                .or_insert_with(|| Voice::new(edited));
             let track = view.tracks.get(&sound.id).copied().unwrap_or_default();
             let is_on = track.is_shown.unwrap_or(sound.is_on) && !track.is_muted;
-            volume.set(if is_on { gain(track.volume_db) } else { 0.0 });
-            feed.copy(place, &mut self.one);
-            chain.process(&mut self.one);
+            let volume = if is_on { gain(track.volume_db) } else { 0.0 };
+            voice.volume.set(volume);
+            voice.read(edited, feed, place, &mut self.one, &mut self.spare);
             for (out, one) in self.out.chunks_mut(2).zip(self.one.chunks(2)) {
-                let volume = volume.next();
+                let volume = voice.volume.next();
                 for (out, one) in out.iter_mut().zip(one) {
                     *out += one * volume;
                 }
@@ -1229,11 +1364,9 @@ impl Mixer {
         } else {
             0.0
         });
-        let fade = |frame: u64| edit.fade(take.length, time_of(frame));
-        let from = fade(feed.cursor);
-        let by = (fade(feed.cursor + frames as u64) - from) / frames as f32;
-        for (n, frame) in self.out.chunks_mut(2).enumerate() {
-            let volume = self.all.next() * (from + by * n as f32);
+        fade_sound(edit.fades(take.length), feed.cursor, &mut self.out);
+        for frame in self.out.chunks_mut(2) {
+            let volume = self.all.next();
             for sample in frame {
                 *sample *= volume;
             }

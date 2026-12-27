@@ -222,13 +222,7 @@ impl Media for FfmpegMedia {
             return Err(RecorderError::NothingToPlay);
         };
         let running = self.start(&first.file, sound_args(ask))?;
-        let stop = StopSwitch::default();
-        stop.watch(&running.tree);
-        Ok(Box::new(FfmpegSounds {
-            running,
-            stop,
-            bytes: Vec::new(),
-        }))
+        Ok(Box::new(FfmpegSounds::new(running)))
     }
 }
 
@@ -342,7 +336,7 @@ pub(super) fn on_time(file: &Path) -> &'static str {
     }
 }
 
-fn sound_args(ask: &SoundAsk) -> Vec<OsString> {
+pub(super) fn sound_args(ask: &SoundAsk) -> Vec<OsString> {
     let mut args: Vec<OsString> = Vec::new();
     let mut filter = String::new();
     let first = frame_at(ask.at);
@@ -943,14 +937,38 @@ impl PictureStream for FfmpegKeys {
     }
 }
 
-struct FfmpegSounds {
+pub(super) struct FfmpegSounds {
     running: Running,
     stop: StopSwitch,
     bytes: Vec<u8>,
 }
 
-impl SoundStream for FfmpegSounds {
-    fn read(&mut self, out: &mut [f32]) -> Result<(), RecorderError> {
+impl FfmpegSounds {
+    /// What comes out of an ffmpeg with [`sound_args`].
+    pub(super) fn new(running: Running) -> Self {
+        let stop = StopSwitch::default();
+        stop.watch(&running.tree);
+        Self {
+            running,
+            stop,
+            bytes: Vec::new(),
+        }
+    }
+
+    pub(super) fn tree(&self) -> Arc<Tree> {
+        self.running.tree.clone()
+    }
+
+    /// Ends it, and says what it could not read so far.
+    pub(super) fn finish(mut self) -> Option<String> {
+        self.running.tree.kill();
+        // Why it ended is known, but only then everything that it said was heard.
+        let _ = self.running.failure();
+        self.running.complaint()
+    }
+
+    /// [`SoundStream::read`].
+    pub(super) fn fill(&mut self, out: &mut [f32]) -> Result<(), RecorderError> {
         self.bytes.resize(size_of_val(out), 0);
         let len = self.running.read(&mut self.bytes)?;
         if len < self.bytes.len() {
@@ -968,6 +986,12 @@ impl SoundStream for FfmpegSounds {
             *sample = f32::from_le_bytes(*bytes);
         }
         Ok(())
+    }
+}
+
+impl SoundStream for FfmpegSounds {
+    fn read(&mut self, out: &mut [f32]) -> Result<(), RecorderError> {
+        self.fill(out)
     }
 
     fn stopper(&self) -> Stopper {

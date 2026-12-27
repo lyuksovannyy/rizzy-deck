@@ -128,6 +128,13 @@ pub struct Crop {
     pub bottom: f32,
 }
 
+impl Crop {
+    /// Whether nothing is cut off.
+    pub fn is_none(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 /// A clockwise turn in steps of 90 degrees.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(try_from = "u16", into = "u16")]

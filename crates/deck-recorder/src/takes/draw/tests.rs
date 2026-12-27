@@ -202,10 +202,9 @@ fn an_encoder_gets_every_pixel_beside_a_text_as_it_was() {
         video: video(size),
         ..ask(&edit, size, at)
     };
-    let mut out = Vec::new();
-    drawer.draw_nv12(&at(Duration::ZERO), &noise, &mut out);
+    let out = drawer.draw_nv12(&at(Duration::ZERO), &noise);
     assert!(out == *noise.data(), "there is no text yet");
-    drawer.draw_nv12(&at(SECOND), &noise, &mut out);
+    let out = drawer.draw_nv12(&at(SECOND), &noise);
     assert_eq!(out.len(), noise.data().len());
     let changed: Vec<usize> = (0..640 * 360)
         .filter(|n| out[*n] != noise.data()[*n])
@@ -217,4 +216,112 @@ fn an_encoder_gets_every_pixel_beside_a_text_as_it_was() {
     let is_in = |n: &usize| ((n % 640) as f32 - 320.0).abs() <= place.width / 2.0 + 3.0;
     assert!(changed.iter().all(is_in));
     assert!(changed.len() as f32 > place.width * place.height * 0.5);
+}
+
+/// Every value is another one, and all are those of a video.
+fn noise(size: CanvasSize) -> VideoFrame {
+    let CanvasSize { width, height } = size;
+    let mut seed = 7_u32;
+    let mut data = Vec::new();
+    data.resize_with((width * height * 3 / 2) as usize, || {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        16 + (seed >> 24) as u8 % 200
+    });
+    VideoFrame::packed(width, height, PixelFormat::Nv12, data, Duration::ZERO).unwrap()
+}
+
+#[test]
+fn a_cropped_video_keeps_its_pixels() {
+    let own = CanvasSize::new(640, 360);
+    let picture = noise(own);
+    let mut edit = Edit::default();
+    let crop = crate::scene::Crop {
+        left: 0.1001,
+        top: 0.25,
+        right: 0.3,
+        bottom: 0.05,
+    };
+    edit.change_track("Game", |track| track.crop = crop);
+    let ask = DrawAsk {
+        video: video(own),
+        ..ask(&edit, CanvasSize::new(384, 252), SECOND)
+    };
+    assert_eq!(ask.video.canvas(&edit), ask.size);
+    let out = VideoDrawer::new().draw_nv12(&ask, &picture);
+    assert_eq!(out.len(), 384 * 252 * 3 / 2);
+    let at = |x: usize, y: usize| picture.data()[y * 640 + x];
+    assert_eq!((out[0], out[384 * 252 - 1]), (at(64, 90), at(447, 341)));
+    // The colors of the same place.
+    assert_eq!(out[384 * 252], at(64, 360 + 45));
+    // The player shows the same, also without a pixel between two others.
+    let shown = VideoDrawer::new().draw(&ask, &picture).unwrap();
+    let saved = VideoFrame::packed(384, 252, PixelFormat::Nv12, out, SECOND).unwrap();
+    let (_, mean) = difference(&shown, &saved);
+    // But for the colors at the edges, which are between those of two pixels.
+    assert!(mean < 0.5, "{mean}");
+}
+
+#[test]
+fn a_fade_goes_over_everything_in_both() {
+    let own = CanvasSize::new(640, 360);
+    let picture = noise(own);
+    let mut edit = Edit {
+        fade_in_ms: 2000,
+        fade_out_ms: 1000,
+        ..Edit::default()
+    };
+    edit.change_track("Game", |track| track.look.saturation = -0.5);
+    let ask = |at| DrawAsk {
+        video: video(own),
+        ..ask(&edit, own, at)
+    };
+    let mut drawer = VideoDrawer::new();
+    let black = drawer.draw(&ask(Duration::ZERO), &picture).unwrap();
+    assert!(black.data().as_chunks::<4>().0.iter().all(|p| *p == [0, 0, 0, 255]));
+    let out = drawer.draw_nv12(&ask(Duration::ZERO), &picture);
+    assert!(out[..640 * 360].iter().all(|v| *v == 16) && out[640 * 360..].iter().all(|v| *v == 128));
+    for at in [SECOND / 2, SECOND, 3 * SECOND, 9 * SECOND + SECOND / 2] {
+        let shown = drawer.draw(&ask(at), &picture).unwrap();
+        let saved = drawer.draw_nv12(&ask(at), &picture);
+        let saved = VideoFrame::packed(640, 360, PixelFormat::Nv12, saved, at).unwrap();
+        let (_, mean) = difference(&shown, &saved);
+        assert!(mean < 1.0, "at {at:?}: {mean}");
+    }
+    // With every picture it is another one, also if the video stands still, and then no more.
+    let next = 3 * SECOND + SECOND / 60;
+    assert!(drawer.draw(&ask(next), &picture).is_some());
+    assert!(drawer.draw(&ask(next + SECOND), &picture).is_none());
+    let same = drawer.draw_nv12(&ask(next), &picture);
+    assert_eq!(drawer.draw_nv12(&ask(next + SECOND), &picture).as_ptr(), same.as_ptr());
+}
+
+#[test]
+fn a_look_changes_a_small_picture_as_a_large_one() {
+    let mut edit = Edit::default();
+    edit.change_track("Game", |track| {
+        track.look = Look {
+            brightness: 0.1,
+            contrast: 0.3,
+            saturation: 0.5,
+            blur: 0.3,
+        };
+    });
+    // A bright field with an edge on a dark ground.
+    let field = |size: CanvasSize| {
+        let CanvasSize { width, height } = size;
+        let is_in = |x: u32, y: u32| x * 3 > width && y * 3 > height;
+        let luma = (0..height).flat_map(|y| (0..width).map(move |x| if is_in(x, y) { 170 } else { 60 }));
+        let mut data: Vec<u8> = luma.collect();
+        for y in 0..height / 2 {
+            data.extend((0..width / 2).flat_map(|x| if is_in(2 * x, 2 * y) { [110, 150] } else { [128; 2] }));
+        }
+        VideoFrame::packed(width, height, PixelFormat::Nv12, data, Duration::ZERO).unwrap()
+    };
+    let (large, small) = (LARGE, CanvasSize::new(320, 180));
+    let of = |size| {
+        let drawn = VideoDrawer::new().draw(&ask(&edit, small, SECOND), &field(size));
+        drawn.unwrap()
+    };
+    let (_, mean) = difference(&of(large), &of(small));
+    assert!(mean < 1.0, "{mean}");
 }
