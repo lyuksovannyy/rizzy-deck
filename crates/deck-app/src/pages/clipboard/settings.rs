@@ -180,7 +180,7 @@ impl ClipboardSettingsView {
         let (setting, control) = self.control(key)?;
         let state = control.read(cx);
         let description = match state.note(cx) {
-            Some(note) => note.to_owned(),
+            Some(note) => note.to_string(),
             None => setting.description.clone(),
         };
         let clipboard = &Services::global(cx).clipboard;

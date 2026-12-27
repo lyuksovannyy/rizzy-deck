@@ -12,8 +12,8 @@
 
 use super::{APP_ID, Shell, Slot, clipboard_window, emoji_window};
 use crate::palette::{self, After, PaletteEvent, PaletteView, SubView};
-use crate::services::Services;
 use crate::services::input::{HAND_OVER, LOOK, LOOKS};
+use crate::services::{Services, TextToFix};
 use crate::system::{foreground, native_window};
 use crate::theme::{self, radius};
 use deck_ext::{ExtensionSurface, Target};
@@ -164,7 +164,7 @@ pub(super) fn show_panel(target: Target, cx: &mut App) {
 
 /// Shows the view that fixes the keyboard layout of this text in the palette, which opens if it has
 /// to.
-pub(super) fn fix_text(text: String, cx: &mut App) {
+pub(super) fn fix_text(text: TextToFix, cx: &mut App) {
     cx.global_mut::<Shell>().fix = Some(text);
     show_with(open_fix, cx);
 }
@@ -185,7 +185,7 @@ fn show_with(act: fn(&mut PaletteView, &mut Window, &mut Context<PaletteView>), 
 /// Shows the view for the text that waits, if any.
 fn open_fix(view: &mut PaletteView, window: &mut Window, cx: &mut Context<PaletteView>) {
     if let Some(text) = cx.global_mut::<Shell>().fix.take() {
-        view.open_search(palette::fix_layout(&text), window, cx);
+        view.open_search(palette::fix_layout(text), window, cx);
     }
 }
 

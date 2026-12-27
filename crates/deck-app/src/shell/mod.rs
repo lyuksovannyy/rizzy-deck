@@ -17,7 +17,7 @@ use crate::bridge;
 use crate::cli::RemoteCommand;
 use crate::emoji::EmojiStart;
 use crate::pages::{self, settings};
-use crate::services::{Request, Services, deliver_place};
+use crate::services::{Request, Services, TextToFix, deliver_place, fix_layout};
 use crate::system::tray::{Status, Tray};
 use crate::theme::{self, ActiveTokens as _, Tokens};
 use deck_core::command::Invocation;
@@ -61,7 +61,7 @@ struct Shell {
     /// A panel of an extension for the palette that is opening.
     panel: Option<deck_ext::Target>,
     /// A text whose keyboard layout the palette that is opening is to fix.
-    fix: Option<String>,
+    fix: Option<TextToFix>,
     /// Where the main window was.
     bounds: Option<WindowBounds>,
     tray: Option<Tray>,
@@ -158,6 +158,7 @@ fn handle(request: Request, cx: &mut App) {
             _ => emoji_window::hide(cx),
         },
         Request::FixText(text) => palette_window::fix_text(text, cx),
+        Request::FixLayout => fix_layout(cx),
         Request::ShowWindow => main_window::show(cx),
         Request::HideAll => {
             palette_window::hide(cx);

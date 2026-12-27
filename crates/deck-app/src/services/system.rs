@@ -6,8 +6,8 @@ use super::input::input_error;
 use super::macros::ThisComputer;
 use super::radial::RadialSystem;
 use super::{
-    CameraBackend, CaptureBackend, Copier, Factory, GlobalKeys, InputSettings, MacroSystem,
-    PlaybackSystem, PluginKit, ServiceError, ServiceId, Services,
+    CameraBackend, CaptureBackend, Copier, Factory, GlobalKeys, HeldModifiers, InputSettings,
+    MacroSystem, PlaybackSystem, PluginKit, ServiceError, ServiceId, Services,
 };
 use crate::shell::APP_ID;
 use deck_capture::CaptureError;
@@ -59,6 +59,8 @@ pub struct Backends {
     pub clipboard_history: Option<Factory<Arc<dyn ClipboardBackend>>>,
     /// The keyboard layouts of the system.
     pub layouts: Option<Factory<Arc<dyn LayoutBackend>>>,
+    /// Which modifiers the user holds. Without it nobody knows.
+    pub held_modifiers: Option<HeldModifiers>,
     /// The macro engine, and what it needs besides simulated keys.
     pub macros: Option<Arc<dyn MacroSystem>>,
     /// Radial menus, and what takes the mouse for them.
@@ -90,6 +92,7 @@ impl Backends {
             clipboard: None,
             clipboard_history: None,
             layouts: None,
+            held_modifiers: None,
             macros: None,
             radial: None,
             ai: None,
@@ -173,6 +176,7 @@ impl Backends {
                 let backend = deck_input::layouts::open();
                 (backend.map(Arc::from)).map_err(|error| input_error(ServiceId::Input, &error))
             })),
+            held_modifiers: Some(Arc::new(deck_input::layouts::held_modifiers)),
             macros: Some(Arc::new(ThisComputer)),
             radial: Some(RadialSystem::system()),
             ai: Some(Arc::new(move || {

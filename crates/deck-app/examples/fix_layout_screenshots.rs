@@ -1,4 +1,4 @@
-//! Renders "Fix Keyboard Layout of a Text" to PNG files without opening a window.
+//! Renders "Fix Keyboard Layout of a Text" and the settings of it to PNG files without opening a window.
 //!
 //! ```sh
 //! cargo run -p rizzy-deck --example fix_layout_screenshots -- docs/screenshots
@@ -10,6 +10,8 @@ use gpui_kit::base::Root;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{App, AppContext as _, HeadlessAppContext, Window, px, size};
 use rizzy_deck::assets::Assets;
+use rizzy_deck::pages::Page as _;
+use rizzy_deck::pages::settings::SettingsPage;
 use rizzy_deck::palette::PaletteView;
 use rizzy_deck::services::headless::Headless;
 use rizzy_deck::{app, mod_key};
@@ -47,7 +49,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         let window = cx.open_window(size(px(750.0), px(480.0)), |window, cx| {
             let view = cx.new(|cx| {
                 let mut view = PaletteView::new(window, cx);
-                view.set_query("fix keyboard layout", window, cx);
+                view.set_query("fix keyboard layout of a text", window, cx);
                 view.focus(window, cx);
                 view
             });
@@ -70,6 +72,30 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
         for key in keys {
             act(&mut cx, &|window, cx| window.press(key, cx))?;
+        }
+        let path = out.join(format!("{name}.png"));
+        cx.capture_screenshot(window.into())?.save(&path)?;
+        println!("{}", path.display());
+        cx.update_window(window.into(), |_, window, _| window.remove_window())?;
+    }
+    for (name, opens_apps) in [("fix-layout-settings", false), ("fix-layout-apps", true)] {
+        let window = cx.open_window(size(px(1000.0), px(760.0)), |window, cx| {
+            let page = cx.new(|cx| SettingsPage::new(window, cx));
+            page.update(cx, |page, cx| {
+                page.show_section("keyboard_layout", window, cx)
+            });
+            cx.new(|cx| Root::new(page, window, cx))
+        })?;
+        for step in 0..3 {
+            cx.update_window(window.into(), |_, window, cx| {
+                window.render_frame(cx);
+                if opens_apps && step == 1 {
+                    window.click("edit-apps", cx);
+                }
+                window.render_frame(cx);
+            })?;
+            std::thread::sleep(Duration::from_millis(200));
+            cx.run_until_parked();
         }
         let path = out.join(format!("{name}.png"));
         cx.capture_screenshot(window.into())?.save(&path)?;

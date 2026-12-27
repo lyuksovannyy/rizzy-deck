@@ -31,6 +31,7 @@ mod emoji;
 mod experimental;
 mod extensions;
 mod finder;
+mod fix_layout;
 pub mod headless;
 pub(crate) mod input;
 mod keybindings;
@@ -76,9 +77,12 @@ pub use experimental::ExperimentalSettings;
 pub use extensions::Extensions;
 pub(crate) use extensions::{Chosen, ROW_PREFIX};
 pub use finder::{Calculator, CalculatorSettings, Finder};
-pub use input::{Copier, Input, InputServiceError, InputSettings};
+pub use fix_layout::TextToFix;
+pub(crate) use fix_layout::{Origin, fix_layout, replace_selection};
+pub use input::{Copier, HeldModifiers, Input, InputServiceError, InputSettings};
 pub use keybindings::{Binding, Bindings, Keybindings};
-pub use layouts::{FIX_TEXT, Layouts, LayoutsError, NotSwitched};
+pub(crate) use layouts::unreadable_languages;
+pub use layouts::{FIX, FIX_TEXT, LayoutSettings, Layouts, LayoutsError, NotSwitched};
 pub use lifecycle::Stopped;
 pub(crate) use lifecycle::{Lifecycle, STOP_LIMIT};
 pub use macros::{MacroServiceError, MacroSystem, Macros, Trial, raw_input};
@@ -145,7 +149,10 @@ pub enum Request {
     /// Open the emoji picker, or close it if it is open and nothing special was asked for.
     ToggleEmoji(EmojiStart),
     /// Open the palette with the view that fixes the keyboard layout of a text, and this text in it.
-    FixText(String),
+    FixText(TextToFix),
+    /// Fix the text that is selected in the focused window, which was typed in the wrong keyboard
+    /// layout.
+    FixLayout,
     /// Open the main window or bring it to the front.
     ShowWindow,
     /// Close every window and keep running.
@@ -303,7 +310,7 @@ impl Services {
                 &own_input,
             ),
             clipboard: Clipboard::new(&settings, &diagnostics, &states),
-            layouts: Layouts::default(),
+            layouts: Layouts::new(&settings, &diagnostics),
             macros: Macros::new(&diagnostics, &states),
             radial: Radial::new(&settings, &diagnostics, requests.clone(), &states),
             emoji: Emoji::new(&settings, &diagnostics, &states),
@@ -347,6 +354,7 @@ impl Services {
     /// Makes these the services of the application and starts saving the settings.
     pub fn install(self, cx: &mut App) {
         saving::follow(&self, cx);
+        self.layouts.follow_settings(cx);
         cx.set_global(self);
     }
 
@@ -403,6 +411,7 @@ impl Services {
             clipboard,
             clipboard_history,
             layouts,
+            held_modifiers,
             macros,
             radial,
             ai,
@@ -416,6 +425,9 @@ impl Services {
         );
         if let Some(copier) = clipboard {
             self.input.set_copier(copier);
+        }
+        if let Some(held) = held_modifiers {
+            self.input.set_held_modifiers(held);
         }
         // Opened with the first use.
         if let Some(open) = layouts {
@@ -670,6 +682,7 @@ fn register_sections(settings: &SettingsStore, defaults: &SettingsStore) {
         store.register::<CameraSettings>();
         store.register::<InputSettings>();
         store.register::<ClipboardSettings>();
+        store.register::<LayoutSettings>();
         store.register::<deck_radial::RadialSettings>();
         store.register::<deck_ai::AiSettings>();
         store.register::<EmojiSettings>();

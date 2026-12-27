@@ -44,6 +44,9 @@
 //! | The clipboard, for texts copied by [`Input::copy`](super::Input::copy) | [`Headless::copied`] |
 //! | The clipboard, for its history and for pasting | [`Headless::clipboard`] |
 //! | The keyboard layouts | [`Headless::layouts`], none until a test sets them up |
+//! | The modifiers that the user holds | [`Headless::held`], none |
+//! | The focused window | Off, or [`Headless::desktop`] |
+//! | An application that copies and pastes | [`FakeEditor`] |
 //! | Opening addresses, files and programs, also from macros | [`Headless::opened`] |
 //! | The installed programs | None, or those of [`Headless::install_apps`] |
 //! | Screens, windows and cameras | [`FakeScreens`]: one of each, with a test pattern |
@@ -61,11 +64,13 @@
 //! [`Backends::discord`] a [`deck_sunbird::Receiver`] whose
 //! [`ReceiverConfig::endpoint`](deck_sunbird::ReceiverConfig::endpoint) is that address.
 
+mod editor;
 mod fakes;
 mod radial;
 #[cfg(any(test, feature = "test-support"))]
 mod window;
 
+pub use editor::{FakeDesktop, FakeEditor};
 pub use fakes::{Answer, FakeCamera, FakeScreens, FakeSound};
 pub use radial::FakeRadial;
 #[cfg(any(test, feature = "test-support"))]
@@ -138,6 +143,10 @@ pub struct Headless {
     pub clipboard: FakeClipboard,
     /// The keyboard layouts. None is set up until a test does it.
     pub layouts: FakeLayouts,
+    /// The modifiers that the user holds; `None` for a system that does not tell.
+    pub held: Arc<Mutex<Option<Modifiers>>>,
+    /// The focused window, for [`Backends::windows`], which is off otherwise.
+    pub desktop: FakeDesktop,
     /// The screens, windows and cameras.
     pub screens: FakeScreens,
     /// The files of recordings, as the player reads them.
@@ -195,6 +204,8 @@ impl Headless {
             copied: Copied::default(),
             clipboard: FakeClipboard::new(),
             layouts: FakeLayouts::new(Vec::new()),
+            held: Arc::new(Mutex::new(Some(Modifiers::NONE))),
+            desktop: FakeDesktop::default(),
             screens,
             media: FakeMedia::default(),
             speaker: takes::fake::FakeSound::default(),
@@ -225,6 +236,7 @@ impl Headless {
         let settings = self.services.settings.clone();
         let clipboard = self.clipboard.clone();
         let layouts = self.layouts.clone();
+        let held = self.held.clone();
         let (copied, screens) = (self.copied.clone(), self.screens.clone());
         let media = self.media.clone();
         Backends {
@@ -251,6 +263,7 @@ impl Headless {
             })),
             clipboard_history: Some(Arc::new(move || Ok(Arc::new(clipboard.clone())))),
             layouts: Some(Arc::new(move || Ok(Arc::new(layouts.clone())))),
+            held_modifiers: Some(Arc::new(move || Ok(*lock(&held)))),
             macros: Some(Arc::new(fakes::FakeComputer(self.opened.clone()))),
             radial: Some(self.radial.system()),
             ai: Some(Arc::new(move || {

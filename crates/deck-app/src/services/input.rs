@@ -7,6 +7,7 @@ use crate::shell::APP_ID;
 use deck_core::bus::Bus;
 use deck_core::flume::{self, Receiver, Selector, Sender};
 use deck_core::injected::OwnInput;
+use deck_core::keys::Modifiers;
 use deck_core::settings::{Section, SettingDescriptor, SettingKind, SettingsStore};
 use deck_input::{DisplaySelector, FocusedWindow, InputError, InputSimulator, WindowWatcher};
 use deck_macos::{Access, Permission};
@@ -71,6 +72,9 @@ pub enum InputServiceError {
 /// Copies a text without a focused window. [`InputError::Unsupported`] leaves it to the toolkit.
 pub type Copier = Arc<dyn Fn(&str) -> Result<(), InputError> + Send + Sync>;
 
+/// Tells which modifiers are held on the keyboard; `None` if the system does not say.
+pub type HeldModifiers = Arc<dyn Fn() -> Result<Option<Modifiers>, InputError> + Send + Sync>;
+
 /// How long the desktop gets to give the focus to another window after one of ours has closed, at
 /// least. Not all watchers notice our windows without a frame, so the window that had the focus before
 /// may be the focused one all the time. That it has the keyboard again takes a moment even so.
@@ -126,6 +130,7 @@ pub struct Input {
     is_reported: Arc<AtomicBool>,
     focus_changes: Bus<Option<FocusedWindow>>,
     copier: Arc<Mutex<Option<Copier>>>,
+    held: Arc<Mutex<Option<HeldModifiers>>>,
     settings: SettingsStore,
     diagnostics: Diagnostics,
     requests: Sender<Request>,
@@ -159,6 +164,7 @@ impl Input {
             is_reported: Arc::default(),
             focus_changes: Bus::new(),
             copier: Arc::default(),
+            held: Arc::default(),
             settings: settings.clone(),
             diagnostics: diagnostics.clone(),
             requests,
@@ -170,6 +176,18 @@ impl Input {
     /// Sets how [`Self::copy`] works.
     pub(super) fn set_copier(&self, copier: Copier) {
         *lock(&self.copier) = Some(copier);
+    }
+
+    /// Sets how [`Self::held_modifiers`] finds out.
+    pub(super) fn set_held_modifiers(&self, held: HeldModifiers) {
+        *lock(&self.held) = Some(held);
+    }
+
+    /// The modifiers that are held on the keyboard now; `None` if the system does not tell. May ask
+    /// the desktop, so not on the main thread.
+    pub fn held_modifiers(&self) -> Result<Option<Modifiers>, InputError> {
+        let held = lock(&self.held).clone();
+        held.map_or(Ok(None), |held| held())
     }
 
     /// Opens the simulator on the thread that uses it. Opening takes a moment, so this returns

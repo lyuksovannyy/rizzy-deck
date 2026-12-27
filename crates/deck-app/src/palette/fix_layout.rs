@@ -6,7 +6,7 @@
 
 use super::engine::{conclude, item_row};
 use super::model::*;
-use crate::services::{Layouts, Services, sentence, spawn};
+use crate::services::{Layouts, Origin, Services, TextToFix, replace_selection, sentence, spawn};
 use deck_palette::item::Section as Group;
 use deck_palette::providers::layout::{Fixes, Layouts as Known, fixes};
 use deck_palette::{Item, Performed};
@@ -18,11 +18,13 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 const QUICK: usize = 1000;
 
 /// The view, with a text in its field.
-pub(crate) fn search(text: &str) -> Search {
-    let query = on_one_line(text);
+pub(crate) fn search(text: TextToFix) -> Search {
+    let TextToFix { text, origin } = text;
+    let query = on_one_line(&text);
     let model = FixLayoutModel {
         shared: Arc::default(),
-        given: (query != text).then(|| (query.clone(), text.to_owned())),
+        given: (query != text).then(|| (query.clone(), text)),
+        origin,
     };
     Search {
         placeholder: "Text typed in the wrong layout".into(),
@@ -43,6 +45,8 @@ struct FixLayoutModel {
     /// What the field shows of the text that the view was opened with, and the text itself, if it does
     /// not fit into the field as it is.
     given: Option<(String, String)>,
+    /// Where the text is from. What the user makes of it in the field still goes there.
+    origin: Origin,
 }
 
 #[derive(Default)]
@@ -164,7 +168,8 @@ impl PaletteModel for FixLayoutModel {
         };
         let mut state = lock(&self.shared);
         text.clone_into(&mut state.text);
-        state.presses_keys = services.input.status().is_ok();
+        // In a terminal the user pastes: what is selected there cannot be replaced.
+        state.presses_keys = self.origin != Origin::Terminal && services.input.status().is_ok();
         state.updates = Some(updates);
         if let Some(results) = state.quick() {
             return results;
@@ -195,6 +200,10 @@ impl PaletteModel for FixLayoutModel {
         drop(state);
         use deck_palette::Action;
         let performed = match action {
+            Some(Action::PasteText(fixed)) if let Origin::Selection(selection) = &self.origin => {
+                replace_selection(selection.clone(), fixed, cx);
+                return Outcome::Hide;
+            }
             Some(Action::PasteText(fixed)) => Performed::PasteText(fixed),
             Some(Action::CopyAndSwitch(fixed)) => Performed::CopyAndSwitch(fixed),
             Some(Action::CopyText(text)) => Performed::CopyText(text),
@@ -207,6 +216,7 @@ impl PaletteModel for FixLayoutModel {
         // A thread may still hold it.
         *lock(&self.shared) = State::default();
         self.given = None;
+        self.origin = Origin::default();
     }
 }
 

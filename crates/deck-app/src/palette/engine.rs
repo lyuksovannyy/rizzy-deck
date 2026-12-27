@@ -7,7 +7,8 @@ use crate::builtin_keys;
 use crate::commands::TOGGLE_PALETTE;
 use crate::pages::settings::{EntryForm, EntryFormEvent};
 use crate::services::{
-    Chosen, Delivery, FIX_TEXT, Finder, Prompt, ROW_PREFIX, Request, Services, deliver_fixed, spawn,
+    Chosen, Delivery, FIX_TEXT, Finder, Prompt, ROW_PREFIX, Request, Services, TextToFix,
+    deliver_fixed, spawn,
 };
 use deck_core::command::CommandId;
 use deck_core::flume;
@@ -230,7 +231,7 @@ impl PaletteModel for EngineModel {
             self.0.finder.engine().record_use(&item);
             if invocation.command.as_str() == FIX_TEXT {
                 // It is a part of the palette, which is open already.
-                return Outcome::Search(fix_layout::search(""));
+                return Outcome::Search(fix_layout::search(TextToFix::default()));
             }
             let needs_focus = types(&invocation.command);
             let run = move |cx: &mut App| {

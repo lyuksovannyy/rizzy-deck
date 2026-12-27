@@ -9,9 +9,10 @@ use deck_layout::testing::{ru, us};
 use gpui_kit::base::Root;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AnyWindowHandle, App, AppContext as _, Entity, TestAppContext, Window};
+use rizzy_deck::pages::settings::SettingsPage;
 use rizzy_deck::palette::{Accessory, PaletteView, Row};
-use rizzy_deck::services::headless::{Headless, settle};
-use rizzy_deck::services::{Backends, FIX_TEXT, Request};
+use rizzy_deck::services::headless::{FakeDesktop, FakeEditor, Headless, settle};
+use rizzy_deck::services::{Backends, FIX, FIX_TEXT, LayoutSettings, Request, ServiceId};
 use tempfile::TempDir;
 
 struct Test {
@@ -184,8 +185,8 @@ fn escape_goes_back_to_the_usual_search(cx: &mut TestAppContext) {
     let test = start(cx, |backends| backends);
     test.app.services.request(Request::ShowPalette);
     let (view, window) = wait_for_palette(cx);
-    type_text(cx, window, "wrong layout");
-    assert!(title(cx, &view).starts_with("Fix Keyboard Layout"));
+    type_text(cx, window, "keyboard layout of a text");
+    assert!(title(cx, &view).starts_with("Fix Keyboard Layout of a Text"));
     press(cx, window, "enter");
     settle(cx, "opening the view", |cx| {
         has_text(cx, window, "What came out wrong?")
@@ -195,7 +196,7 @@ fn escape_goes_back_to_the_usual_search(cx: &mut TestAppContext) {
     type_text(cx, window, "ghbdtn");
     assert_eq!(title(cx, &view), "привет");
     press(cx, window, "escape");
-    assert!(title(cx, &view).starts_with("Fix Keyboard Layout"));
+    assert!(title(cx, &view).starts_with("Fix Keyboard Layout of a Text"));
     // The text of the view is gone.
     press(cx, window, "enter");
     settle(cx, "opening the view again", |cx| {
@@ -204,7 +205,7 @@ fn escape_goes_back_to_the_usual_search(cx: &mut TestAppContext) {
     act(cx, window, |window, cx| {
         window.click("palette-back-icon", cx)
     });
-    assert!(title(cx, &view).starts_with("Fix Keyboard Layout"));
+    assert!(title(cx, &view).starts_with("Fix Keyboard Layout of a Text"));
     press(cx, window, "escape");
     settle(cx, "closing", |cx| palette(cx).is_none());
 }
@@ -259,14 +260,18 @@ fn it_says_why_there_is_nothing_to_choose(cx: &mut TestAppContext) {
     assert!(has_text(cx, window, "Only one keyboard layout is set up"));
     press(cx, window, "escape");
     test.app.layouts.refuse_list(true);
-    test.app.services.request(Request::FixText("ghbdtn".into()));
+    test.app
+        .services
+        .request(Request::FixText("ghbdtn".to_owned().into()));
     settle(cx, "failing", |cx| {
         has_text(cx, window, "The keyboard layouts cannot be read")
     });
     // Once they can be read, the next time works, with the text that came along.
     test.app.layouts.refuse_list(false);
     test.app.layouts.set_up(vec![us(), ru()]);
-    test.app.services.request(Request::FixText("ghbdtn".into()));
+    test.app
+        .services
+        .request(Request::FixText("ghbdtn".to_owned().into()));
     let (view, _) = palette(cx).unwrap();
     settle(cx, "finding it", |cx| title(cx, &view) == "привет");
 }
@@ -275,7 +280,7 @@ fn it_says_why_there_is_nothing_to_choose(cx: &mut TestAppContext) {
 fn a_text_that_came_along_keeps_its_lines_and_may_be_long(cx: &mut TestAppContext) {
     let test = start(cx, |backends| backends);
     let text = "ghbdtn\nvbh ".repeat(200);
-    test.app.services.request(Request::FixText(text));
+    test.app.services.request(Request::FixText(text.into()));
     let (view, window) = wait_for_palette(cx);
     settle(cx, "finding it", |cx| {
         title(cx, &view).starts_with("привет мир")
@@ -283,4 +288,206 @@ fn a_text_that_came_along_keeps_its_lines_and_may_be_long(cx: &mut TestAppContex
     let application = application(&test);
     press(cx, window, "enter");
     assert_eq!(application.join().unwrap(), "привет\nмир ".repeat(200));
+}
+
+/// The application with an editor in front that has a text in it.
+fn start_with_editor(cx: &mut TestAppContext) -> (Test, FakeEditor) {
+    let desktop = FakeDesktop::default();
+    desktop.focus_app("org.kde.kate");
+    let mut test = start(cx, |backends| Backends {
+        windows: Some(desktop.opener()),
+        ..backends
+    });
+    test.app.desktop = desktop;
+    let input = test.app.services.input.clone();
+    settle(cx, "the focused window", |_| {
+        input.focused_window().is_ok_and(|window| window.is_some())
+    });
+    test.app.clipboard.copy(Content::text("mine"));
+    let editor = FakeEditor::open(&test.app.typed, &test.app.clipboard);
+    (test, editor)
+}
+
+fn invoke(test: &Test, command: &str) {
+    let commands = &test.app.services.commands;
+    commands.invoke(&Invocation::new(command)).unwrap();
+}
+
+#[gpui_kit::test]
+fn the_command_fixes_the_selection(cx: &mut TestAppContext) {
+    let (test, editor) = start_with_editor(cx);
+    editor.select("ghbdtn vbh");
+    // A key that is held repeats the shortcut.
+    for _ in 0..3 {
+        invoke(&test, FIX);
+    }
+    settle(cx, "switching", |_| test.app.layouts.switches() == [1]);
+    assert_eq!(editor.pasted(), ["привет мир"]);
+    assert_eq!(editor.copies(), 1);
+    assert_eq!(test.app.clipboard.paste(), Content::text("mine"));
+    assert!(palette(cx).is_none());
+}
+
+#[gpui_kit::test]
+fn the_command_fixes_the_selection_from_the_palette_too(cx: &mut TestAppContext) {
+    let (test, editor) = start_with_editor(cx);
+    editor.select("ghbdtn vbh");
+    test.app.services.request(Request::ShowPalette);
+    let (view, window) = wait_for_palette(cx);
+    type_text(cx, window, "Fix Keyboard Layout");
+    assert_eq!(title(cx, &view), "Fix Keyboard Layout");
+    press(cx, window, "enter");
+    settle(cx, "closing the palette", |cx| palette(cx).is_none());
+    settle(cx, "switching", |_| test.app.layouts.switches() == [1]);
+    assert_eq!(editor.pasted(), ["привет мир"]);
+}
+
+#[gpui_kit::test]
+fn a_selection_that_is_not_clear_is_asked_and_replaced(cx: &mut TestAppContext) {
+    let (test, editor) = start_with_editor(cx);
+    editor.select("ghbdtn2");
+    invoke(&test, FIX);
+    let (view, window) = wait_for_palette(cx);
+    settle(cx, "finding it", |cx| title(cx, &view) == "привет2");
+    // The clipboard is the user's again while they choose.
+    assert_eq!(test.app.clipboard.paste(), Content::text("mine"));
+    press(cx, window, "enter");
+    settle(cx, "closing the palette", |cx| palette(cx).is_none());
+    settle(cx, "switching", |_| test.app.layouts.switches() == [1]);
+    assert_eq!(editor.pasted(), ["привет2"]);
+    assert_eq!(editor.copies(), 2, "it looks whether it is still selected");
+    assert_eq!(test.app.clipboard.paste(), Content::text("mine"));
+
+    // Now nothing is selected any more when the user has chosen.
+    editor.select("hello world");
+    invoke(&test, FIX);
+    let (view, window) = wait_for_palette(cx);
+    settle(cx, "finding it", |cx| title(cx, &view) == "hello world");
+    editor.deselect();
+    press(cx, window, "down");
+    let chosen = title(cx, &view);
+    press(cx, window, "enter");
+    settle(cx, "copying", |_| {
+        test.app.clipboard.paste() == Content::text(&*chosen)
+    });
+    assert_eq!(editor.pasted().len(), 1);
+}
+
+#[cfg(target_os = "linux")]
+#[gpui_kit::test]
+fn what_is_selected_in_a_terminal_is_only_copied(cx: &mut TestAppContext) {
+    let (test, _editor) = start_with_editor(cx);
+    test.app.desktop.focus_app("org.kde.konsole");
+    let input = test.app.services.input.clone();
+    settle(cx, "the terminal", |_| {
+        input.focused_window().unwrap().unwrap().app_id == "org.kde.konsole"
+    });
+    test.app.clipboard.select(Some("ghbdtn vbh"));
+    invoke(&test, FIX);
+    let (view, window) = wait_for_palette(cx);
+    settle(cx, "finding it", |cx| title(cx, &view) == "привет мир");
+    let actions = row(cx, &view).unwrap().actions;
+    assert_eq!(actions[0].title, "Copy and Switch");
+    press(cx, window, "enter");
+    settle(cx, "switching", |_| test.app.layouts.switches() == [1]);
+    assert_eq!(test.app.clipboard.paste(), Content::text("привет мир"));
+    assert!(test.app.typed.events().is_empty());
+}
+
+fn in_row(cx: &mut TestAppContext, window: AnyWindowHandle, key: &str) -> Vec<String> {
+    let row = gpui_kit::SharedString::from(format!("setting-keyboard_layout.{key}"));
+    let row = gpui_kit::ElementId::from(row);
+    let mut found = Vec::new();
+    act(cx, window, |window, _| {
+        found = gpui_kit::base::test_support::snapshots(window)
+            .iter()
+            .filter(|element| element.path().contains(&row))
+            .filter_map(|element| element.label().map(ToString::to_string))
+            .collect();
+    });
+    found
+}
+
+#[gpui_kit::test]
+fn the_settings_have_a_section_with_the_shortcut_and_the_apps(cx: &mut TestAppContext) {
+    let (test, _editor) = start_with_editor(cx);
+    let services = test.app.services.clone();
+    let settings = || services.settings.get::<LayoutSettings>();
+    let (page, window) = test.app.open_page::<SettingsPage>(cx);
+    act(cx, window, |window, cx| {
+        page.update(cx, |page, cx| {
+            page.show_section("keyboard_layout", window, cx)
+        });
+    });
+    assert!(has_text(cx, window, "Keyboard layout fixing"));
+    let says = |cx: &mut TestAppContext, key: &str, part: &str| {
+        in_row(cx, window, key)
+            .iter()
+            .any(|text| text.contains(part))
+    };
+    assert!(says(cx, "shortcut", "Pause is a good key"));
+    // No back end tells it so far.
+    assert!(says(cx, "skip_fullscreen", "does not say"));
+    settle(cx, "the names of the layouts", |cx| {
+        says(cx, "languages", &format!("us ({})", us().name))
+    });
+
+    // A line that cannot be read is told at once, and in the diagnostics.
+    let wrong = vec!["us = en".to_owned()];
+    (services.settings)
+        .update::<LayoutSettings>(|it| it.languages = wrong)
+        .unwrap();
+    settle(cx, "the problem", |cx| {
+        says(cx, "languages", "is not a layout")
+    });
+    settle(cx, "the diagnostic", |_| {
+        !services.diagnostics.of(ServiceId::Settings).is_empty()
+    });
+
+    // The list opens, and an entry has a menu on a right click and on the keyboard.
+    let count = settings().ignored_apps.len();
+    let first = settings().ignored_apps[0].clone();
+    act(cx, window, |window, cx| window.click("edit-apps", cx));
+    assert!(says(cx, "ignored_apps", &first));
+    act(cx, window, |window, cx| {
+        window.right_click(("entry", 0usize), cx)
+    });
+    press(cx, window, "down");
+    press(cx, window, "enter");
+    settle(cx, "removing it", |_| {
+        settings().ignored_apps.len() == count - 1
+    });
+    assert!(!settings().ignored_apps.contains(&first));
+    act(cx, window, |window, cx| window.click("edit-apps", cx));
+    act(cx, window, |window, _| {
+        assert!(window.try_find(("entry", 0usize)).is_none())
+    });
+}
+
+#[gpui_kit::test]
+fn the_search_of_the_settings_finds_them(cx: &mut TestAppContext) {
+    let (test, _editor) = start_with_editor(cx);
+    let (_, window) = test.app.open_page::<SettingsPage>(cx);
+    for (text, key) in [
+        ("punto shortcut", "shortcut"),
+        ("ghbdtn", "shortcut"),
+        ("leave alone", "ignored_apps"),
+        ("full-screen apps", "skip_fullscreen"),
+        ("switch the keyboard layout", "switch_after"),
+        ("languages of your layouts", "languages"),
+        ("layouts to leave out", "skipped_layouts"),
+    ] {
+        press(cx, window, rizzy_deck::mod_key!("f"));
+        press(cx, window, rizzy_deck::mod_key!("a"));
+        type_text(cx, window, text);
+        assert!(!in_row(cx, window, key).is_empty(), "{text}");
+    }
+    // A setting that the palette leads to is shown there.
+    rizzy_deck::services::Services::request(
+        &test.app.services,
+        Request::OpenSetting(Some("keyboard_layout.ignored_apps".into())),
+    );
+    settle(cx, "opening it", |cx| {
+        !in_row(cx, window, "switch_after").is_empty()
+    });
 }

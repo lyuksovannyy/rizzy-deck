@@ -28,6 +28,11 @@ impl Layouts {
         self.all.iter().filter(is_usable)
     }
 
+    /// Whether a text can have been typed in another one than it was meant for.
+    pub fn has_choice(&self) -> bool {
+        self.usable().nth(1).is_some()
+    }
+
     fn get(&self, id: &LayoutId) -> Option<&Layout> {
         self.all.iter().find(|layout| layout.id == *id)
     }
@@ -80,7 +85,7 @@ pub fn fixes(text: &str, layouts: &Layouts, presses_keys: bool) -> Fixes {
             detail: "Up to 10,000 characters can be fixed at once.",
         };
     }
-    if layouts.usable().nth(1).is_none() {
+    if !layouts.has_choice() {
         return Fixes::None {
             title: "Only one keyboard layout is set up",
             detail: "Add another one in the system settings.",
