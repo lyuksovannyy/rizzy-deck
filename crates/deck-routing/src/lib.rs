@@ -126,5 +126,5 @@ pub use router::{
 };
 pub use rules::{
     ActiveRule, Decision, DeviceRef, MatchField, ParseDeviceError, PlannedRoute, RouteMode,
-    RoutingRule, RuleKind, RuleOwner, Subject, decide, is_routable, matches_pattern,
+    RoutingRule, RuleKind, RuleOwner, Subject, decide, is_routable, matches_pattern, strip_exe,
 };

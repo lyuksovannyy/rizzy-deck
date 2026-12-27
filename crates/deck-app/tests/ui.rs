@@ -1022,7 +1022,7 @@ fn settings_that_other_pages_edit_lead_there(cx: &mut TestAppContext) {
     assert!(
         asked
             .iter()
-            .any(|ask| matches!(ask, Request::OpenPage(page) if page == "mixer")),
+            .any(|ask| matches!(ask, Request::OpenAt { page, part } if page == "app_router" && part == "apps")),
         "{asked:?}"
     );
     // A device that is not there now is shown by its name.

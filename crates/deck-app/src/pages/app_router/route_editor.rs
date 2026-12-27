@@ -163,6 +163,13 @@ impl RouteEditor {
         &self.focus
     }
 
+    /// Gives it the keyboard after the user was somewhere else, and closes a list that was left open.
+    pub fn come_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.picker = None;
+        cx.defer_in(window, |this, window, cx| this.focus.focus(window, cx));
+        cx.notify();
+    }
+
     /// What is good to know about it.
     pub fn remarks(&self) -> Vec<SharedString> {
         match &self.verdict {

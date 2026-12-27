@@ -208,6 +208,11 @@ impl Drop for SoundCopy {
 }
 
 impl Routing {
+    /// Whether a problem says why calls do not get the deck as the microphone of the system.
+    pub(crate) fn is_about_system_microphone(problem: &Diagnostic) -> bool {
+        problem.service == ServiceId::Routing && problem.key == OBSTACLE
+    }
+
     pub(super) fn new(
         settings: &SettingsStore,
         diagnostics: &Diagnostics,

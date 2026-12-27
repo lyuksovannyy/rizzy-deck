@@ -15,7 +15,7 @@ use deck_audio::{ChannelId, DeviceSelection, MixId};
 use deck_routing::{
     Capabilities, DEFAULT_NAMESPACE, DeckDevice, DeviceRef, Direction, Graph, MatchField, Node,
     NodeId, RouteMode, RoutingConfig, RoutingRule, RuleKind, StreamFamilies, Subject, VirtualCable,
-    detect_cables, is_routable,
+    detect_cables, is_routable, strip_exe,
 };
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
@@ -152,6 +152,8 @@ pub struct Apps {
     /// A rule that was removed a moment ago, and its place.
     removed: Option<Removed<(usize, RoutingRule)>>,
     scroll: ScrollHandle,
+    /// The device whose row is scrolled to as soon as it is there.
+    wanted: Option<DeckDevice>,
     _tasks: [Task<()>; 5],
 }
 
@@ -163,6 +165,11 @@ fn app_name(node: &Node) -> &str {
     }
 }
 
+/// The name of an application as rules compare it, without ".exe".
+fn program_name(name: &str) -> &str {
+    strip_exe(name).unwrap_or(name.trim())
+}
+
 /// Whether a rule is about this one application and nothing else, as the pin makes it. One for a launcher
 /// and its games is not.
 fn is_pin(rule: &RoutingRule, name: &str, direction: Direction) -> bool {
@@ -170,7 +177,7 @@ fn is_pin(rule: &RoutingRule, name: &str, direction: Direction) -> bool {
         && rule.field == MatchField::App
         && rule.mode == RouteMode::Move
         && !rule.with_children
-        && rule.pattern.eq_ignore_ascii_case(name)
+        && program_name(&rule.pattern).eq_ignore_ascii_case(program_name(name))
 }
 
 /// The streams of the applications in this graph, by application.
@@ -350,6 +357,7 @@ impl Apps {
             streams: Vec::new(),
             removed: None,
             scroll: ScrollHandle::new(),
+            wanted: None,
             _tasks: tasks,
         };
         this.refresh(cx);
@@ -367,6 +375,19 @@ impl Apps {
         if live && self.stale {
             self.refresh(cx);
         }
+    }
+
+    /// Scrolls to the row of a device, once it is known. A device that is not the deck's has none.
+    pub fn go_to(&mut self, device: DeviceRef, cx: &mut Context<Self>) {
+        self.wanted = match device {
+            DeviceRef::Channel(id) => Some(DeckDevice::Channel(id)),
+            DeviceRef::Stream => Some(DeckDevice::Stream),
+            DeviceRef::Microphone => Some(DeckDevice::Microphone),
+            DeviceRef::Default | DeviceRef::Desktop | DeviceRef::App(_) | DeviceRef::Device(_) => {
+                None
+            }
+        };
+        cx.notify();
     }
 
     /// Lays the rows out for the width there is.
@@ -525,7 +546,9 @@ impl Apps {
         self.configure("The rule was not added", cx, |config| {
             let target = config.channels.first();
             let target = target.map_or(DeviceRef::Default, |c| DeviceRef::Channel(c.id.clone()));
-            config.rules.push(RoutingRule::playback(pattern, target));
+            let rule = RoutingRule::playback(pattern, target);
+            // Behind one for more applications it would never decide.
+            config.rules.insert(rule.place_in(&config.rules), rule);
         });
     }
 
@@ -1363,7 +1386,9 @@ impl Apps {
         Some(row.into_any_element())
     }
 
-    fn render_devices(&self, cx: &Context<Self>) -> Vec<AnyElement> {
+    /// The rows of the devices, and which of them is for which device of the deck.
+    fn render_devices(&self, cx: &Context<Self>) -> (Vec<AnyElement>, Vec<(DeckDevice, usize)>) {
+        let mut places = Vec::new();
         let prefix = self.config.device_prefix.trim();
         let enabled = self.config.enabled;
         let mut rows = vec![SectionHeader::new("Devices that applications see").into_any_element()];
@@ -1403,9 +1428,10 @@ impl Apps {
                 }),
         );
         if !enabled {
-            return rows;
+            return (rows, places);
         }
         rows.extend(self.render_catch_all(cx));
+        places.push((DeckDevice::Microphone, rows.len()));
         rows.push(self.render_device(
             &DeckDevice::Microphone,
             format!("{prefix} Microphone"),
@@ -1416,6 +1442,7 @@ impl Apps {
         if self.config.microphone_device {
             rows.extend(self.render_feed(cx));
         }
+        places.push((DeckDevice::Stream, rows.len()));
         rows.push(self.render_device(
             &DeckDevice::Stream,
             format!("{prefix} Stream"),
@@ -1424,8 +1451,10 @@ impl Apps {
             cx,
         ));
         for channel in &self.config.channels {
+            let device = DeckDevice::Channel(channel.id.clone());
+            places.push((device.clone(), rows.len()));
             rows.push(self.render_device(
-                &DeckDevice::Channel(channel.id.clone()),
+                &device,
                 format!("{prefix}: {}", channel.name),
                 "",
                 channel.enabled,
@@ -1440,7 +1469,7 @@ impl Apps {
                     .into_any_element()
             }));
         }
-        rows
+        (rows, places)
     }
 }
 
@@ -1488,7 +1517,7 @@ fn name_in(config: &RoutingConfig, graph: &Graph, device: &DeviceRef) -> SharedS
 }
 
 /// Whether a problem belongs to a route and not to an application or a device in this view.
-fn is_of_route(problem: &Diagnostic, config: &RoutingConfig) -> bool {
+pub(crate) fn is_of_route(problem: &Diagnostic, config: &RoutingConfig) -> bool {
     let action = problem.key.strip_prefix("failed:").unwrap_or_default();
     let device = about(problem, config);
     action.contains("audio route")
@@ -1530,8 +1559,11 @@ fn about(problem: &Diagnostic, config: &RoutingConfig) -> Option<DeckDevice> {
 /// with the numbers of nodes and ports.
 fn explain(problem: &Diagnostic, config: &RoutingConfig) -> (String, String) {
     const AGAIN: &str = "Turn Virtual audio devices off and on again.";
-    let action = problem.key.strip_prefix("failed:").unwrap_or_default();
     let fix = problem.fix.clone();
+    let Some(action) = problem.key.strip_prefix("failed:") else {
+        // It is no step of the router that failed, and says itself what it is about.
+        return (problem.problem.clone(), fix.unwrap_or_default());
+    };
     let text = match (action, about(problem, config)) {
         ("connect the virtual microphone", _) => "The virtual microphone is not connected.".into(),
         (action, Some(device)) if action.starts_with("use ") => {
@@ -1625,12 +1657,16 @@ impl Render for Apps {
             };
             return EmptyState::new("app-window", title, text).into_any_element();
         }
-        let rows = [
-            self.render_streams(Direction::Playback, cx),
-            self.render_streams(Direction::Recording, cx),
-            self.render_rules(cx),
-            self.render_devices(cx),
-        ];
+        let mut rows = self.render_streams(Direction::Playback, cx);
+        rows.extend(self.render_streams(Direction::Recording, cx));
+        rows.extend(self.render_rules(cx));
+        let (devices, places) = self.render_devices(cx);
+        if let Some(wanted) = self.wanted.take()
+            && let Some((_, at)) = places.iter().find(|(device, _)| *device == wanted)
+        {
+            self.scroll.scroll_to_item(rows.len() + at);
+        }
+        rows.extend(devices);
         div()
             .size_full()
             .relative()
@@ -1639,13 +1675,14 @@ impl Render for Apps {
                     .id("apps-list")
                     .role(Role::List)
                     .aria_label("Applications and devices")
+                    .test_support()
                     .size_full()
                     .overflow_y_scroll()
                     .track_scroll(&self.scroll)
                     .px(u(8.0))
                     .pt(u(4.0))
                     .pb(u(16.0))
-                    .children(rows.into_iter().flatten()),
+                    .children(rows),
             )
             .vertical_scrollbar(&self.scroll)
             .children(self.render_undo(cx))
@@ -1805,6 +1842,13 @@ mod tests {
             assert!(!text.contains("57") && text.ends_with('.'), "{text}");
             assert!(fix.ends_with('.'), "{fix}");
         }
+        // One that is not of the router says what it is about.
+        let words = "Rizzy Deck is not the system microphone";
+        let other = Diagnostic::warning(ServiceId::Routing, "system-microphone", words);
+        let other = other.with_fix("Clear Default input in the settings.");
+        let (text, fix) = explain(&other, &config);
+        assert!(text.contains("system microphone"), "{text}");
+        assert_eq!(fix, "Clear Default input in the settings.");
     }
 
     #[test]
@@ -1835,6 +1879,11 @@ mod tests {
             "Spotify",
             Direction::Playback
         ));
+        // A game in Wine, and the name as its user types it.
+        let game = RoutingRule::playback("PEAK", music.clone());
+        assert!(is_pin(&game, "PEAK.exe", Direction::Playback));
+        let game = RoutingRule::playback("peak.EXE", music.clone());
+        assert!(is_pin(&game, "PEAK", Direction::Playback));
         let launcher = rule.with_children();
         assert!(!is_pin(&launcher, "Spotify", Direction::Playback));
         assert_eq!(title_of(&launcher), "Spotify and what it starts");

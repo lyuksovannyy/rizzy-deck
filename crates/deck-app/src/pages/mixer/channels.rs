@@ -123,6 +123,18 @@ impl Channels {
         cx.notify();
     }
 
+    /// Gives the keyboard to the first channel or to the last one, if there is any.
+    pub fn enter(&mut self, at_last: bool, cx: &mut Context<Self>) {
+        let strip = match at_last {
+            true => self.strips.last(),
+            false => self.strips.first(),
+        };
+        if let Some(strip) = strip {
+            self.wanted_focus = Some(strip.read(cx).id());
+            cx.notify();
+        }
+    }
+
     /// Reads the levels from now on, or stops.
     pub fn set_live(&mut self, live: bool, cx: &mut Context<Self>) {
         if !live {

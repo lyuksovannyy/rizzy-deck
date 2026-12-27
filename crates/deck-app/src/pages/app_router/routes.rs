@@ -240,8 +240,22 @@ impl RoutesView {
         .detach();
     }
 
-    /// Opens the editor for a new route.
+    /// Leads to the editor for a new route, or to the one that is open.
+    pub fn go_to_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match &self.editor {
+            Some(editor) => {
+                self.scroll.scroll_to_item(0);
+                editor.update(cx, |editor, cx| editor.come_back(window, cx));
+            }
+            None => self.add(window, cx),
+        }
+    }
+
+    /// Opens the editor for a new route, unless there is one already or there can be no routes.
     pub fn add(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.can_add() {
+            return;
+        }
         self.open_editor(None, window, cx);
         if let Some(editor) = self.editor.clone() {
             cx.defer_in(window, move |_, window, cx| {
@@ -249,6 +263,30 @@ impl RoutesView {
                     editor.open_picker(End::Source, true, window, cx);
                 });
             });
+        }
+    }
+
+    fn can_add(&self) -> bool {
+        self.down.is_none() && self.editor.is_none()
+    }
+
+    /// Gives the keyboard to a route, by its id, if it is there.
+    pub fn go_to(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(focus) = self.rows.get(id).cloned() else {
+            return;
+        };
+        self.reveal(id);
+        cx.defer_in(window, move |_, window, cx| focus.focus(window, cx));
+        cx.notify();
+    }
+
+    /// Scrolls to a route.
+    fn reveal(&self, id: &str) {
+        let index = self.routes.iter().position(|info| info.route.id == id);
+        if let Some(index) = index {
+            // Those that stand above the routes in the same list.
+            let above = usize::from(self.editor.is_some()) + usize::from(self.pause.is_some());
+            self.scroll.scroll_to_item(above + index);
         }
     }
 
@@ -263,9 +301,8 @@ impl RoutesView {
             let row = made.as_ref().or(changed.as_ref());
             let at = row.and_then(|id| this.rows.get(id));
             let focus = at.unwrap_or(&this.add_focus).clone();
-            let index = |id: &String| this.routes.iter().position(|info| info.route.id == *id);
-            if let Some(index) = made.as_ref().and_then(index) {
-                this.scroll.scroll_to_item(index);
+            if let Some(made) = made {
+                this.reveal(made);
             }
             cx.defer_in(window, move |_, window, cx| focus.focus(window, cx));
             cx.notify();
@@ -888,7 +925,7 @@ impl RoutesView {
     /// The button for the head of the page.
     pub fn header_button(this: &Entity<Self>, compact: bool, cx: &mut App) -> Option<Button> {
         this.update(cx, |this, cx| {
-            let is_open = this.down.is_none() && this.editor.is_none();
+            let is_open = this.can_add();
             let weight = Weight::beside_empty(this.routes.is_empty());
             let focus = this.add_focus.clone();
             is_open.then(|| Self::add_button("add-route", weight, compact, cx).track_focus(&focus))
@@ -978,6 +1015,7 @@ impl Render for RoutesView {
                     .id("routes-list")
                     .role(Role::List)
                     .aria_label("Routes")
+                    .test_support()
                     .size_full()
                     .overflow_y_scroll()
                     .track_scroll(&self.scroll)

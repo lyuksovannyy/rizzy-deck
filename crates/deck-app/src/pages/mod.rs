@@ -58,6 +58,13 @@ pub trait Page: Render + Sized {
         let _ = (visible, window, cx);
     }
 
+    /// Shows a part of the page: "channel/3/effects". The page is on the screen and has the keyboard
+    /// already. The page says which parts it has, and does nothing about others.
+    fn go_to(&mut self, part: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let _ = (window, cx);
+        log::debug!("the page {} has no part {part:?}", Self::ID);
+    }
+
     /// What gets the keyboard when the page opens. A page with key bindings of its own needs this,
     /// as an element inside its key context.
     fn initial_focus(&self) -> Option<FocusHandle> {
@@ -71,9 +78,12 @@ pub(crate) struct OpenedPage {
     pub focus: Option<FocusHandle>,
     /// [`Page::shown`]
     pub shown: ShownHook,
+    /// [`Page::go_to`]
+    pub go_to: PartHook,
 }
 
 type ShownHook = Rc<dyn Fn(bool, &mut Window, &mut App)>;
+type PartHook = Rc<dyn Fn(&str, &mut Window, &mut App)>;
 
 /// A page as the shell knows it.
 #[derive(Clone, Copy)]
@@ -101,8 +111,14 @@ impl PageEntry {
                 OpenedPage {
                     focus: page.read(cx).initial_focus(),
                     view: page.clone().into(),
-                    shown: Rc::new(move |visible, window, cx| {
-                        page.update(cx, |page, cx| page.shown(visible, window, cx));
+                    shown: Rc::new({
+                        let page = page.clone();
+                        move |visible, window, cx| {
+                            page.update(cx, |page, cx| page.shown(visible, window, cx));
+                        }
+                    }),
+                    go_to: Rc::new(move |part, window, cx| {
+                        page.update(cx, |page, cx| page.go_to(part, window, cx));
                     }),
                 }
             },
@@ -118,6 +134,7 @@ pub fn all() -> &'static [PageEntry] {
         PageEntry::of::<mixer::MixerPage>(),
         PageEntry::of::<voice_changer::VoiceChangerPage>(),
         PageEntry::of::<soundboard::SoundboardPage>(),
+        PageEntry::of::<app_router::AppRouterPage>(),
         PageEntry::of::<macros::MacrosPage>(),
         PageEntry::of::<radial::RadialPage>(),
         PageEntry::of::<clipboard::ClipboardPage>(),

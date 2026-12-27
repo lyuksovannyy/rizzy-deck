@@ -23,11 +23,12 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 /// The page where the shortcuts of an owner are set. Owners are named after their page, except for
-/// the voices, what belongs to the mixer, and radial menus.
+/// the voices, what belongs to the mixer or to the App Router, and radial menus.
 pub(crate) fn home(owner: &str) -> Option<&'static PageEntry> {
     pages::find(owner).or_else(|| match owner {
         "voices" | "voice" => pages::find("voice_changer"),
-        "effects" | "audio" | "routing" => pages::find("mixer"),
+        "routing" => pages::find("app_router"),
+        "effects" | "audio" => pages::find("mixer"),
         "radial" => pages::find("radial_menus"),
         _ => None,
     })

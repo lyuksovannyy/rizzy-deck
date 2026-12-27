@@ -1035,6 +1035,7 @@ impl SettingControl {
                 .into_any_element(),
             Kind::Linked(owner) => {
                 let owner = *owner;
+                let id = self.setting.id.clone();
                 self.focus_scope(false)
                     .flex()
                     .items_center()
@@ -1052,7 +1053,7 @@ impl SettingControl {
                             .small()
                             .accessibility_label(format!("{title}: {}", owner.button()))
                             .child(div().text_size(u(text::BODY)).child(owner.button()))
-                            .on_click(move |_, _, cx| owner.open(cx)),
+                            .on_click(move |_, _, cx| owner.open(&id, cx)),
                     )
                     .into_any_element()
             }

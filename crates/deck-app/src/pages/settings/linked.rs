@@ -1,5 +1,7 @@
 //! Settings that another page edits, and those that are a device of this computer.
 
+use crate::pages::Page as _;
+use crate::pages::app_router::{AppRouterPage, View};
 use crate::services::{Request, Services};
 use deck_ai::AiSettings;
 use deck_core::command::Invocation;
@@ -11,7 +13,7 @@ use gpui_kit::{App, SharedString};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Owner {
     AiProviders,
-    Mixer,
+    AppRouter,
 }
 
 impl Owner {
@@ -21,7 +23,7 @@ impl Owner {
             "ai.providers" | "ai.default_provider" | "ai.default_model" | "ai.system_prompt" => {
                 Self::AiProviders
             }
-            "routing.channels" | "routing.rules" => Self::Mixer,
+            "routing.channels" | "routing.rules" | "routing.routes" => Self::AppRouter,
             _ => return None,
         })
     }
@@ -29,14 +31,21 @@ impl Owner {
     pub const fn button(self) -> &'static str {
         match self {
             Self::AiProviders => "Edit in AI Providers",
-            Self::Mixer => "Edit in Mixer",
+            Self::AppRouter => "Edit in App Router",
         }
     }
 
-    pub fn open(self, cx: &App) {
+    /// Opens its editor, at the part with this setting.
+    pub fn open(self, setting: &str, cx: &App) {
         Services::global(cx).request(match self {
             Self::AiProviders => Request::Invoke(Invocation::new("ai.providers")),
-            Self::Mixer => Request::OpenPage("mixer".into()),
+            Self::AppRouter => Request::OpenAt {
+                page: AppRouterPage::ID.into(),
+                part: match setting {
+                    "routing.routes" => View::Routes.part().into(),
+                    _ => View::Apps.part().into(),
+                },
+            },
         });
     }
 }
@@ -75,6 +84,7 @@ pub(super) fn summary(setting: &str, cx: &App) -> SharedString {
         "ai.default_model" => or(ai().default_model, "Provider's default"),
         "ai.system_prompt" => or(ai().system_prompt, "None"),
         "routing.channels" => count(routing().channels.len(), "channel"),
+        "routing.routes" => count(routing().routes.len(), "route"),
         "routing.rules" => count(routing().rules.len(), "rule"),
         _ => String::new(),
     }

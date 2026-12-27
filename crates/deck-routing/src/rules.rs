@@ -300,7 +300,7 @@ impl RoutingRule {
 }
 
 /// The name of a program without ".exe", if it has that.
-pub(crate) fn strip_exe(name: &str) -> Option<&str> {
+pub fn strip_exe(name: &str) -> Option<&str> {
     let name = name.trim();
     let at = name.len().checked_sub(4)?;
     let suffix = name.get(at..)?;

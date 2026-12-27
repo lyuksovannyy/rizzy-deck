@@ -150,6 +150,14 @@ pub enum Request {
     HideAll,
     /// Open the main window at a page, by [`crate::pages::Page::ID`].
     OpenPage(String),
+    /// The same, at a part of the page, as [`crate::pages::Page::go_to`] of the page knows it. A part
+    /// that the page does not know opens the page alone.
+    OpenAt {
+        /// [`crate::pages::Page::ID`]
+        page: String,
+        /// Such as "channel/3/effects".
+        part: String,
+    },
     /// Open the settings, at a setting if one is given.
     OpenSetting(Option<String>),
     /// Show a panel of an extension in the palette.

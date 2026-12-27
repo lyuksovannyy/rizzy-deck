@@ -30,6 +30,8 @@ pub enum Where {
     Mixer,
     /// On the page Soundboard.
     Soundboard,
+    /// On the page App Router.
+    AppRouter,
     /// On the page Macros.
     Macros,
     /// In the list of macros.
@@ -70,6 +72,7 @@ impl Where {
             Self::MainWindow => "main window",
             Self::Mixer => "Mixer",
             Self::Soundboard => "Soundboard",
+            Self::AppRouter => "App Router",
             Self::Macros | Self::MacroList | Self::MacroActions => "Macros",
             Self::Recorder | Self::Recordings | Self::Player | Self::Arranging => "Recorder",
             Self::Radial => "Radial Menus",
@@ -88,6 +91,7 @@ impl Where {
     pub(crate) fn of_context(context: &str) -> Option<Self> {
         match context {
             "Ai" => Some(Self::Ai),
+            "AppRouter" => Some(Self::AppRouter),
             "Extensions" => Some(Self::Extensions),
             _ => None,
         }
@@ -238,6 +242,8 @@ builtin_keys! {
     MOVE_SOUND_RIGHT: Soundboard, "Alt+Right", "Move";
     MOVE_SOUND_UP: Soundboard, "Alt+Up", "Move";
     MOVE_SOUND_DOWN: Soundboard, "Alt+Down", "Move";
+
+    ADD_ROUTE: AppRouter, "Mod+N", "Add route";
 
     TOGGLE_RECORDING: Recorder, "Mod+R", "Record", "recorder.toggle";
     TOGGLE_PAUSE: Recorder, "Mod+P", "Pause", "recorder.pause";

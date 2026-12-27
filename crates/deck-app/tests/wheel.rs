@@ -21,7 +21,8 @@ use gpui_kit::{
 };
 use playing::Made;
 use rizzy_deck::pages::Page;
-use rizzy_deck::pages::mixer::{MixerPage, Tab};
+use rizzy_deck::pages::app_router::AppRouterPage;
+use rizzy_deck::pages::mixer::MixerPage;
 use rizzy_deck::pages::radial::RadialPage;
 use rizzy_deck::pages::recorder::{RecorderPage, Tab as Panel, View};
 use rizzy_deck::pages::settings::SettingsPage;
@@ -393,9 +394,7 @@ fn routes_go_by_a_percent(cx: &mut TestAppContext) {
         },
     );
     let id = app.services.routes.save(route).unwrap();
-    let mut hand = Hand::<MixerPage>::open(&app, cx);
-    let page = hand.page.clone();
-    page.update(hand.cx, |page, cx| page.open_tab(Tab::Routes, cx));
+    let mut hand = Hand::<AppRouterPage>::open(&app, cx);
     hand.act(|_, _| {});
     let label = "Volume of Music channel to Default output";
     hand.check(label, 1.0);

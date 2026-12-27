@@ -1,4 +1,4 @@
-//! The audio mixer: channels with two faders each, the applications that play into them, and effects.
+//! The audio mixer: channels with two faders each, the mixes that they are in, and effects.
 
 mod catalog;
 mod catalog_view;
@@ -18,22 +18,22 @@ mod values;
 pub(super) mod widgets;
 
 use super::Page;
-use super::app_router::apps::Apps;
-use super::app_router::routes::RoutesView;
 use crate::bridge;
 use crate::services::{
     AudioNews, ChainTarget, Diagnostic, ServiceError, ServiceId, Services, VoiceChanger,
 };
 use crate::shell::page_width;
-use crate::ui::{PageScaffold, Segmented};
+use crate::theme::ActiveTokens as _;
+use crate::ui::PageScaffold;
 
 use channels::{Channels, ShowEffects};
-use deck_audio::AudioEvent;
+use deck_audio::{AudioEvent, ChannelId};
 use deck_core::settings::Section as _;
 use deck_soundboard::SoundboardSettings;
 use deck_sunbird::Event;
 use down::render_down;
 use effects::EffectsView;
+use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -43,36 +43,10 @@ use widgets::{problems_list, problems_toggle};
 /// Below this width of the page, in design pixels, the strips lie on their side.
 const NARROW: f32 = 560.0;
 
-/// The parts of the page.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Tab {
-    /// Faders.
-    Channels,
-    /// Which application plays where.
-    Applications,
-    /// Which sound is sent to whom, next to the channels.
-    Routes,
-}
-
-impl Tab {
-    const ALL: [Self; 3] = [Self::Channels, Self::Applications, Self::Routes];
-
-    const fn title(self) -> &'static str {
-        match self {
-            Self::Channels => "Channels",
-            Self::Applications => "Apps",
-            Self::Routes => "Routes",
-        }
-    }
-}
-
 /// The page's view.
 pub struct MixerPage {
     services: Services,
-    tab: Tab,
     channels: Entity<Channels>,
-    apps: Entity<Apps>,
-    routes: Entity<RoutesView>,
     system_microphone: Entity<SystemMicrophoneView>,
     /// Shown instead of the channels.
     effects: Option<Entity<EffectsView>>,
@@ -83,6 +57,7 @@ pub struct MixerPage {
     problems: Vec<Diagnostic>,
     shows_problems: bool,
     visible: bool,
+    /// That of everything below the header.
     focus: FocusHandle,
     _tasks: [Task<()>; 5],
     /// How often it was drawn, for tests and measurements.
@@ -93,16 +68,6 @@ impl MixerPage {
     /// The channels.
     pub fn channels(&self) -> &Entity<Channels> {
         &self.channels
-    }
-
-    /// The applications.
-    pub fn apps(&self) -> &Entity<Apps> {
-        &self.apps
-    }
-
-    /// The routes.
-    pub fn routes(&self) -> &Entity<RoutesView> {
-        &self.routes
     }
 
     /// The line about the microphone of the system.
@@ -135,7 +100,8 @@ impl MixerPage {
         )
         .detach();
         self.effects = Some(view);
-        self.open_tab(Tab::Channels, cx);
+        self.update_life(cx);
+        cx.notify();
     }
 
     /// Goes back to the channels.
@@ -151,29 +117,16 @@ impl MixerPage {
         cx.notify();
     }
 
-    /// Shows another part of the page.
-    pub fn open_tab(&mut self, tab: Tab, cx: &mut Context<Self>) {
-        self.tab = tab;
-        self.update_life(cx);
-        cx.notify();
-    }
-
     /// Starts and stops what costs something, depending on what is on the screen.
     fn update_life(&mut self, cx: &mut Context<Self>) {
-        let live = self.visible && self.tab == Tab::Channels;
         self.channels.update(cx, |channels, cx| {
-            channels.set_live(live && self.effects.is_none(), cx);
+            channels.set_live(self.visible && self.effects.is_none(), cx);
         });
         if let Some(effects) = &self.effects {
             effects.update(cx, |effects, cx| {
-                effects.set_live(live && self.down.is_none(), cx);
+                effects.set_live(self.visible && self.down.is_none(), cx);
             });
         }
-        let live = self.visible && self.tab == Tab::Applications;
-        self.apps.update(cx, |apps, cx| apps.set_live(live, cx));
-        let live = self.visible && self.tab == Tab::Routes;
-        self.routes
-            .update(cx, |routes, cx| routes.set_live(live, cx));
     }
 
     /// Looks again at whether the mixer runs.
@@ -205,19 +158,25 @@ impl MixerPage {
         }
     }
 
-    fn tabs(&self, cx: &Context<Self>) -> Segmented {
-        let this = cx.weak_entity();
-        Segmented::new(
-            "tabs",
-            "Part of the mixer",
-            Tab::ALL.iter().map(|tab| tab.title().into()).collect(),
-            Tab::ALL.iter().position(|tab| *tab == self.tab),
-        )
-        .track_focus(&self.focus)
-        .on_change(move |index, _, cx| {
-            // Fails only while the window is being closed.
-            let _ = this.update(cx, |this, cx| this.open_tab(Tab::ALL[index], cx));
-        })
+    /// The keys of the group itself, while nothing in it has the keyboard: into the channels, and back
+    /// from the effects.
+    fn on_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.focus.is_focused(window) || event.keystroke.modifiers.modified() {
+            return;
+        }
+        let is_narrow = self.channels.read(cx).is_narrow();
+        let is_open = self.effects.is_some();
+        let last = match (event.keystroke.key.as_str(), is_narrow) {
+            ("escape", _) if is_open => {
+                cx.stop_propagation();
+                return self.close_effects(window, cx);
+            }
+            ("right", false) | ("down", true) if !is_open => false,
+            ("left", false) | ("up", true) if !is_open => true,
+            _ => return,
+        };
+        (self.channels).update(cx, |channels, cx| channels.enter(last, cx));
+        cx.stop_propagation();
     }
 }
 
@@ -265,10 +224,7 @@ impl Page for MixerPage {
         let mut this = Self {
             down: services.audio.mixer().err(),
             services,
-            tab: Tab::Channels,
             channels,
-            apps: cx.new(Apps::new),
-            routes: cx.new(RoutesView::new),
             system_microphone: cx.new(SystemMicrophoneView::new),
             effects: None,
             undo: effects::Undo::default(),
@@ -288,6 +244,28 @@ impl Page for MixerPage {
         self.update_life(cx);
     }
 
+    /// Its parts are `channel/<id>` and `channel/<id>/effects`.
+    fn go_to(&mut self, part: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let rest = part.strip_prefix("channel/");
+        let (id, with_effects) = match rest.map(|rest| (rest, rest.strip_suffix("/effects"))) {
+            Some((_, Some(id))) => (id, true),
+            Some((id, None)) => (id, false),
+            None => ("", false),
+        };
+        let config = self.services.audio.config().unwrap_or_default();
+        let id = id.parse().map(ChannelId).ok();
+        let Some(id) = id.filter(|id| config.channel(*id).is_some()) else {
+            log::debug!("the mixer has no part {part:?}");
+            return;
+        };
+        let target = ChainTarget::Channel(id);
+        if with_effects {
+            return self.open_effects(target, window, cx);
+        }
+        self.close_effects(window, cx);
+        (self.channels).update(cx, |channels, cx| channels.focus_on(target, window, cx));
+    }
+
     fn initial_focus(&self) -> Option<FocusHandle> {
         Some(self.focus.clone())
     }
@@ -300,27 +278,18 @@ impl Render for MixerPage {
         let narrow = width < NARROW;
         self.channels
             .update(cx, |channels, cx| channels.set_layout(narrow, width, cx));
-        self.apps.update(cx, |apps, cx| apps.set_narrow(narrow, cx));
-        self.routes
-            .update(cx, |routes, cx| routes.set_narrow(narrow, cx));
         if let Some(effects) = &self.effects {
             effects.update(cx, |effects, _| effects.set_width(width));
         }
-        let shows_channels =
-            self.tab == Tab::Channels && self.down.is_none() && self.effects.is_none();
-        let content = match (&self.down, self.tab) {
-            (Some(error), Tab::Channels) => render_down(error, cx),
-            (None, Tab::Channels) => match &self.effects {
-                Some(effects) => effects.clone().into_any_element(),
-                None => self.channels.clone().into_any_element(),
-            },
-            (_, Tab::Applications) => self.apps.clone().into_any_element(),
-            (_, Tab::Routes) => self.routes.clone().into_any_element(),
+        let shows_channels = self.down.is_none() && self.effects.is_none();
+        let (label, content) = match (&self.down, &self.effects) {
+            (Some(error), _) => (Self::TITLE, render_down(error, cx)),
+            (None, Some(effects)) => ("Effects", effects.clone().into_any_element()),
+            (None, None) => ("Channels", self.channels.clone().into_any_element()),
         };
-        let add_route = match self.tab {
-            Tab::Routes => RoutesView::header_button(&self.routes, narrow, cx),
-            _ => None,
-        };
+        // Only for who got here with the keys.
+        let ring = (self.focus.is_focused(window) && window.last_input_was_keyboard())
+            .then(|| cx.tokens().accent);
         let problems = self.problems.len();
         let shows_problems = self.shows_problems && problems > 0;
         PageScaffold::new(Self::TITLE)
@@ -334,8 +303,6 @@ impl Render for MixerPage {
             .when(shows_channels, |this| {
                 this.action(Channels::header_button(&self.channels, narrow, cx))
             })
-            .when_some(add_route, |this, button| this.action(button))
-            .views(self.tabs(cx))
             .content(
                 div()
                     .size_full()
@@ -347,7 +314,22 @@ impl Render for MixerPage {
                     .when(shows_channels, |this| {
                         this.child(self.system_microphone.clone())
                     })
-                    .child(div().flex_1().min_h_0().child(content)),
+                    .child(
+                        div()
+                            .id("mixer")
+                            .role(Role::Group)
+                            .aria_label(label)
+                            .test_support()
+                            .track_focus(&self.focus)
+                            .on_key_down(cx.listener(Self::on_key))
+                            .relative()
+                            .flex_1()
+                            .min_h_0()
+                            .child(content)
+                            .children(ring.map(|color| {
+                                (div().absolute().inset_0().border_1()).border_color(color)
+                            })),
+                    ),
             )
     }
 }

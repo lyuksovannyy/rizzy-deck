@@ -16,7 +16,7 @@ pub use main_window::{MainWindow, page_width};
 use crate::bridge;
 use crate::cli::RemoteCommand;
 use crate::emoji::EmojiStart;
-use crate::pages::{self, settings};
+use crate::pages::{self, PageEntry, settings};
 use crate::services::{Request, Services, deliver_place};
 use crate::system::tray::{Status, Tray};
 use crate::theme::{self, ActiveTokens as _, Tokens};
@@ -52,6 +52,8 @@ struct Shell {
     emoji: Slot,
     /// The page the main window shows, or shows next.
     page: &'static str,
+    /// The part of that page that was asked for, until it is shown.
+    part: Option<String>,
     /// Whether the main window that is opening was asked to show that page, and not just to open.
     direct: bool,
     /// Whether the user has seen the welcome in this run.
@@ -80,6 +82,7 @@ pub fn install(requests: Receiver<Request>, cx: &mut App) {
         clipboard: Slot::Closed,
         emoji: Slot::Closed,
         page: pages::all()[0].id,
+        part: None,
         direct: false,
         greeted: false,
         start: None,
@@ -161,12 +164,13 @@ fn handle(request: Request, cx: &mut App) {
             emoji_window::hide(cx);
             main_window::hide(cx);
         }
-        Request::OpenPage(page) => open_page(&page, cx),
+        Request::OpenPage(page) => open_page(&page, None, cx),
+        Request::OpenAt { page, part } => open_page(&page, Some(part), cx),
         Request::OpenSetting(id) => {
             if let Some(id) = id {
                 settings::set_target(renamed::current(&id).into_owned(), cx);
             }
-            open_page(<settings::SettingsPage as pages::Page>::ID, cx);
+            open_page(<settings::SettingsPage as pages::Page>::ID, None, cx);
         }
         Request::ShowPanel(target) => palette_window::show_panel(target, cx),
         Request::Invoke(invocation) => {
@@ -216,28 +220,41 @@ fn carry_out(command: RemoteCommand, cx: &mut App) -> Result<(), String> {
     Ok(())
 }
 
-fn open_page(id: &str, cx: &mut App) {
+fn open_page(id: &str, part: Option<String>, cx: &mut App) {
     let Some(page) = pages::find(id) else {
         log::warn!("there is no page {id:?}");
         return;
     };
     let shell = cx.global_mut::<Shell>();
     shell.page = page.id;
+    shell.part = part;
     shell.direct = !matches!(shell.main, Slot::Open(_));
     if let Slot::Open(window) = cx.global::<Shell>().main {
-        // Fails when the window is closing, and then the next one opens at the page.
-        let _ = window.update(cx, |root, window, cx| {
-            if let Ok(view) = root.view().clone().downcast::<MainWindow>() {
-                view.update(cx, |view, cx| view.open(page, window, cx));
-            }
-        });
+        open_in(window, page, cx);
     }
     main_window::show(cx);
+}
+
+fn open_in(window: WindowHandle<Root>, page: &'static PageEntry, cx: &mut App) {
+    // Fails when the window is closing, and then the next one opens at the page.
+    let _ = window.update(cx, |root, window, cx| {
+        if let Ok(view) = root.view().clone().downcast::<MainWindow>() {
+            view.update(cx, |view, cx| view.open(page, window, cx));
+        }
+    });
 }
 
 /// Whether the window that is being made was asked to show a page. That counts once.
 fn take_direct(cx: &mut App) -> bool {
     cx.has_global::<Shell>() && std::mem::take(&mut cx.global_mut::<Shell>().direct)
+}
+
+/// The part to show of the page that opens. That counts once, too.
+fn take_part(cx: &mut App) -> Option<String> {
+    match cx.has_global::<Shell>() {
+        true => cx.global_mut::<Shell>().part.take(),
+        false => None,
+    }
 }
 
 /// Ends the application, or keeps it running in the tray, after the main window was closed.

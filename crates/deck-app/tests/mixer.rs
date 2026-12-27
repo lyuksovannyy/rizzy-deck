@@ -16,10 +16,11 @@ use gpui_kit::{
     Pixels, Point, TestAppContext, Window, point, px, size,
 };
 use menu::Menus;
+use rizzy_deck::pages::Page as _;
+use rizzy_deck::pages::mixer::MixerPage;
 use rizzy_deck::pages::mixer::effects::EffectsView;
-use rizzy_deck::pages::mixer::{MixerPage, Tab};
 use rizzy_deck::services::headless::{FakeSound, Headless, settle};
-use rizzy_deck::services::{AudioSettings, Backends, ChainTarget, ServiceId, Services};
+use rizzy_deck::services::{AudioSettings, Backends, ChainTarget, Request, ServiceId, Services};
 use sound::{FakeAudio, no_audio, tone};
 use std::path::Path;
 use std::sync::Arc;
@@ -168,10 +169,16 @@ impl Mixer {
         read.unwrap()
     }
 
-    fn show_applications(&self, cx: &mut TestAppContext) {
-        self.page.update(cx, |page, cx| {
-            page.open_tab(Tab::Applications, cx);
+    /// Opens the applications on the page App Router, in the same window.
+    fn open_apps(&self) {
+        self.services().request(Request::OpenAt {
+            page: "app_router".into(),
+            part: "apps".into(),
         });
+    }
+
+    fn show_applications(&self, cx: &mut TestAppContext) {
+        self.open_apps();
         settle(cx, "the application", |cx| {
             cx.update_window(self.window, |_, window, cx| {
                 window.render_frame(cx);
@@ -997,6 +1004,14 @@ impl Mixer {
         });
     }
 
+    /// Gives the keyboard to what has it when the page opens.
+    fn focus_group(&self, cx: &mut TestAppContext) {
+        let focus = self.page.read_with(cx, |page, _| page.initial_focus());
+        act(cx, self.window, |window, cx| {
+            focus.expect("the page has one").focus(window, cx);
+        });
+    }
+
     /// Which of the mixes or channels has the keyboard, by its place in the order of the page.
     fn place_of_focus(&self, cx: &mut TestAppContext) -> Option<usize> {
         let channels = self.page.read_with(cx, |page, _| page.channels().clone());
@@ -1095,9 +1110,8 @@ fn tab_goes_from_the_mixes_to_the_channels(cx: &mut TestAppContext) {
     let last = MixId::COUNT + mixer.names().len() - 1;
     for (width, height) in [(1080.0, 720.0), (600.0, 900.0), (600.0, 500.0)] {
         mixer.resize(cx, width, height);
-        // From the control in the header, which has the keyboard first.
-        act(cx, mixer.window, |window, cx| window.click("tabs", cx));
-        (mixer.page).update(cx, |page, cx| page.open_tab(Tab::Channels, cx));
+        // From the group around them, which has the keyboard first.
+        mixer.focus_group(cx);
         let seen = follow_focus(&mixer, cx, "tab", last);
         assert_eq!(seen, (0..=last).collect::<Vec<_>>(), "{width} by {height}");
         // What has the keyboard is in sight.
@@ -1114,6 +1128,92 @@ fn tab_goes_from_the_mixes_to_the_channels(cx: &mut TestAppContext) {
         };
         assert!(places.masters[0].top() >= top, "{width} by {height}");
     }
+}
+
+#[gpui_kit::test]
+fn the_arrows_lead_into_the_channels(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let mixer = open(folder.path(), cx);
+    let group = |cx: &mut TestAppContext| {
+        let found = |window: &mut Window| {
+            let group = window.find("mixer");
+            (
+                group.label().map(str::to_owned),
+                group.focused() == Some(true),
+            )
+        };
+        cx.update_window(mixer.window, |_, window, cx| {
+            window.render_frame(cx);
+            found(window)
+        })
+        .unwrap()
+    };
+    assert_eq!(
+        group(cx),
+        (Some("Channels".into()), true),
+        "it has the keyboard first"
+    );
+    act(cx, mixer.window, |window, _| {
+        assert!(window.try_find("tabs").is_none(), "one page, one view");
+    });
+    let (first, last) = (MixId::COUNT, MixId::COUNT + mixer.names().len() - 1);
+    for (width, keys) in [(1080.0, ["right", "left"]), (600.0, ["down", "up"])] {
+        mixer.resize(cx, width, 720.0);
+        for (key, end) in keys.into_iter().zip([first, last]) {
+            mixer.focus_group(cx);
+            press(cx, mixer.window, &[key]);
+            act(cx, mixer.window, |_, _| {});
+            assert_eq!(mixer.place_of_focus(cx), Some(end), "{key} at {width}");
+        }
+    }
+
+    // The effects take its place, and Escape leads back from there, too.
+    mixer.resize(cx, 1080.0, 720.0);
+    mixer.click(cx, "Music", "effects");
+    assert_eq!(group(cx).0.as_deref(), Some("Effects"));
+    mixer.focus_group(cx);
+    press(cx, mixer.window, &["right"]);
+    assert!(mixer.effects(cx).is_some());
+    press(cx, mixer.window, &["escape"]);
+    assert!(mixer.effects(cx).is_none());
+}
+
+#[gpui_kit::test]
+fn a_link_leads_to_a_channel_and_its_effects(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let mixer = open(folder.path(), cx);
+    let music = mixer.id("Music");
+    let place = MixId::COUNT + mixer.names().iter().position(|n| n == "Music").unwrap();
+    let ask = |cx: &mut TestAppContext, part: String| {
+        let page = "mixer".to_owned();
+        mixer.services().request(Request::OpenAt { page, part });
+        cx.run_until_parked();
+        act(cx, mixer.window, |_, _| {});
+    };
+    ask(cx, format!("channel/{music}"));
+    assert_eq!(mixer.place_of_focus(cx), Some(place));
+    mixer.open_apps();
+    cx.run_until_parked();
+    ask(cx, format!("channel/{music}/effects"));
+    let open = |cx: &mut TestAppContext| {
+        let effects = mixer.effects(cx)?;
+        Some(effects.read_with(cx, |effects, _| effects.target()))
+    };
+    assert_eq!(open(cx), Some(ChainTarget::Channel(music)));
+    // What is not there changes nothing.
+    for part in [
+        "",
+        "channel",
+        "channel/",
+        "channel/999/effects",
+        "channel/x",
+    ] {
+        ask(cx, part.into());
+        assert_eq!(open(cx), Some(ChainTarget::Channel(music)), "{part}");
+    }
+    ask(cx, format!("channel/{music}"));
+    assert_eq!(open(cx), None);
+    assert_eq!(mixer.place_of_focus(cx), Some(place));
 }
 
 #[gpui_kit::test]
@@ -2051,9 +2151,7 @@ fn applications_play_on_when_the_mixer_cannot_start() {
 fn everything_is_sent_through_the_mixer_with_one_click(cx: &mut TestAppContext) {
     let folder = tempfile::tempdir().unwrap();
     let mixer = open(folder.path(), cx);
-    mixer
-        .page
-        .update(cx, |page, cx| page.open_tab(Tab::Applications, cx));
+    mixer.open_apps();
     settle(cx, "the switch", |cx| {
         cx.update_window(mixer.window, |_, window, cx| {
             window.render_frame(cx);

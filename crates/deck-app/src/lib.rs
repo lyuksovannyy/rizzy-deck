@@ -26,7 +26,7 @@
 //! | `diagnostics` | [`Diagnostics`](services::Diagnostics) | What is missing, and how to fix it | every page |
 //! | `notify` | [`Notifier`](services::Notifier) | Toasts and notifications of the system | every page |
 //! | `shortcuts` | [`Shortcuts`](services::Shortcuts) | Global shortcuts, their recording and their state | Shortcuts, Macros, Soundboard, settings |
-//! | `routing` | [`Routing`](services::Routing) | Virtual devices, routes of applications, the graph of who plays where, the microphone switch | Mixer |
+//! | `routing` | [`Routing`](services::Routing) | Virtual devices, routes of applications, the graph of who plays where, the microphone switch | App Router; Mixer for its outputs and the system microphone |
 //! | `audio` | [`Audio`](services::Audio) | The mixer, effect chains, meters, spectra, taps | Mixer, Voice Changer; Soundboard for its channels |
 //! | `voice` | [`VoiceChanger`](services::VoiceChanger) | The voice that is on, and its effects in the mixer | Voice Changer; Mixer for its effects |
 //! | `soundboard` | [`Soundboard`](services::Soundboard) | The sound library and its voices | Soundboard |

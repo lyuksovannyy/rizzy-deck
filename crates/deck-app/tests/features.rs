@@ -17,9 +17,9 @@ use gpui_kit::{
     Window, div,
 };
 use rizzy_deck::pages::ai::AiPage;
+use rizzy_deck::pages::app_router::AppRouterPage;
 use rizzy_deck::pages::extensions::ExtensionsPage;
 use rizzy_deck::pages::macros::MacrosPage;
-use rizzy_deck::pages::mixer::MixerPage;
 use rizzy_deck::pages::recorder::RecorderPage;
 use rizzy_deck::pages::shortcuts::ShortcutsPage;
 use rizzy_deck::pages::{Page, PageEntry};
@@ -619,7 +619,8 @@ fn the_views_of_a_page_are_always_at_the_same_place(cx: &mut TestAppContext) {
     app.install(cx);
     let at =
         |id: &'static str| move |window: &mut Window, _: &mut App| window.find(id).bounds().origin;
-    let mixer = on_page::<MixerPage, _>(&mut app, "tabs", cx, at("tabs"));
+    let id = "app-router-view";
+    let router = on_page::<AppRouterPage, _>(&mut app, id, cx, at(id));
     let recorder = on_page::<RecorderPage, _>(&mut app, "recorder-view", cx, at("recorder-view"));
-    assert_eq!(mixer, recorder);
+    assert_eq!(router, recorder);
 }
