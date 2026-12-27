@@ -174,6 +174,9 @@ struct Shared {
     config: Mutex<(Arc<Config>, Receiver<SettingsChange>)>,
     generations: Generations,
     current: Mutex<Current>,
+    /// Held from asking the providers again until the answer is stored and sent. Otherwise, of two changes at
+    /// the same time, the answer from before the second one could come last and stay.
+    refreshing: Mutex<()>,
     sender: LossySender<Results>,
 }
 
@@ -227,6 +230,7 @@ impl Palette {
             config: Mutex::new((config, changes)),
             generations: Generations::default(),
             current: Mutex::default(),
+            refreshing: Mutex::default(),
             sender,
         });
         shared.register_settings();
@@ -249,6 +253,11 @@ impl Palette {
         }
         palette.shared.rescan();
         palette
+    }
+
+    /// Adds a provider that answers at once, after those there are.
+    pub fn add_provider(&self, provider: Arc<dyn Provider>) {
+        self.shared.providers.write().push(provider);
     }
 
     /// Adds a slow provider and starts its threads.
@@ -289,6 +298,7 @@ impl Palette {
     /// Asks the instant providers again for the current input, after a change that they show, such
     /// as a flipped setting. The number of the query stays the same. `None` before the first query.
     pub fn refresh(&self) -> Option<Results> {
+        let _refreshing = self.shared.refreshing.lock();
         self.shared.refresh()
     }
 
@@ -502,6 +512,7 @@ impl Shared {
         }
     }
 
+    /// Only with `refreshing` locked.
     fn refresh(&self) -> Option<Results> {
         let old = self.current.lock().query.clone()?;
         let query = Arc::new(Query::with_generation(
@@ -522,6 +533,7 @@ impl Shared {
 
     /// Sends the current results again, from a thread that is not the UI's.
     fn show_again(&self) {
+        let _refreshing = self.refreshing.lock();
         if let Some(results) = self.refresh() {
             // No receiver, no palette on screen.
             let _ = self.sender.send(results);

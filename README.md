@@ -65,6 +65,12 @@ Arch does not start on Debian 13 or Ubuntu 24.04. The script says so, and instal
 
 - **Palette**: a window over any app that runs commands, starts applications, calculates (functions, number
   bases, units, dates), finds settings, searches the web and asks a language model.
+- **Currency conversion** in the palette: an amount and a currency, such as `10,3 USD`, `10 btc` or `10 canadian
+  dollar`, show what that is in the currencies of your list, which is US dollar, euro and bitcoin at first. The
+  start of a code or a name is enough, and Tab completes it. Each result has its rate and how old that is; copying
+  it as a plain number, as shown, with the code or only the rate, and changing the list, are its actions. Where
+  `1.000` could be one or a thousand, the number format in the settings of the calculator decides. It works once
+  you allow it to download [rates](#data-of-others).
 - **Emoji picker**: Super+. opens every emoji and several thousand Unicode symbols over any app, sorted by
   category; Tab goes to the next one. The search knows the names, keywords and shortcodes of Unicode, GitHub,
   Slack and Discord, and writes what it does not find in other letters: 🇭​🇪​🇱​🇱​🇴, 𝓱𝓮𝓵𝓵𝓸, 1️⃣2️⃣3️⃣.
@@ -153,6 +159,8 @@ Arch does not start on Debian 13 or Ubuntu 24.04. The script says so, and instal
 
 ![The effects on one of three videos, another of which is left out](docs/screenshots/player-effects-large.png)
 
+![Ten dollars and thirty cents in the currencies of a list, with the rates and their age](docs/screenshots/currency-results.png)
+
 ![A text that was read on the screen, with a word that may be wrong](docs/screenshots/scan-text.png)
 
 [docs/ROADMAP.md](docs/ROADMAP.md) lists what is planned, Discord sources among it.
@@ -169,6 +177,7 @@ Arch does not start on Debian 13 or Ubuntu 24.04. The script says so, and instal
 | Feature | Linux | Windows | macOS |
 |---|---|---|---|
 | Palette, calculator, application search | Works | Not run | Not run |
+| Currency conversion in the palette | Not run; tested without a display and with made-up rates | Not run | Not run |
 | Emoji picker: the window, finding, copying | Partly: the window works in a nested KDE session (Wayland) [6]; keys and copying are tested without a display | Not run | Not run |
 | Emoji picker: pasting into the app you were in | Partly: the paste itself works on KDE (Wayland), run once into Kate with an emoji and a styled text; picking in the window with Enter is tested with a pretended keyboard only; needs access to `/dev/uinput`, else it copies | Not run | Not run, needs Accessibility |
 | Keyboard shortcuts | Works on KDE (Wayland) [1] | Not run | Not run |
@@ -636,6 +645,20 @@ The emoji picker has names, keywords and shortcodes from [Unicode](https://www.u
 from [gemoji](https://github.com/github/gemoji), [emojibase](https://emojibase.dev),
 [emoji-data](https://github.com/iamcal/emoji-data) and [emojilib](https://github.com/muan/emojilib). Their
 licenses are in [crates/deck-emoji/data](crates/deck-emoji/data), and the packages install them with the program.
+
+Money is converted with rates that are downloaded when a conversion needs them, once you have switched that on in
+the settings under "Currency conversion". Whole tables are asked for, without a key or an account, so what you
+convert stays on your computer; a source only learns, as any website does, that somebody at your address asked, and
+that Rizzy Deck did, which is the name that a request carries.
+Exchange rates are fetched about twice a day, and prices of crypto currencies at most every 15 minutes.
+
+- Exchange rates: [Frankfurter (frankfurter.dev)](https://frankfurter.dev).
+- When that fails, [Rates By Exchange Rate API](https://www.exchangerate-api.com), or else the reference rates of
+  the [European Central Bank](https://www.ecb.europa.eu/stats/policy_and_exchange_rates/euro_reference_exchange_rates/html/index.en.html).
+- Prices of crypto currencies: Data provided by [CoinLore](https://www.coinlore.com/).
+
+These are reference and market rates, not what a bank or an exchange gives you. Every result says how old its
+rate is.
 
 Which language a text is in comes from the frequencies of words and letters in the sentences of
 [Tatoeba](https://tatoeba.org) (CC BY 2.0 FR), and the names and languages of keyboard layouts from

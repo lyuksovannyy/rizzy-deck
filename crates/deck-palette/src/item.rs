@@ -265,6 +265,10 @@ pub struct Item {
     pub title: String,
     /// Quieter text after it; may be empty.
     pub subtitle: String,
+    /// A second line, such as how old something is; may be empty.
+    pub detail: String,
+    /// What Tab puts into the input, if the row completes what was typed.
+    pub completion: Option<String>,
     /// The picture.
     pub icon: Option<Icon>,
     /// What stands at the right end, from left to right.
@@ -293,7 +297,11 @@ pub struct Item {
 impl fmt::Debug for Item {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut item = f.debug_struct("Item");
-        item.field("id", &self.id).field("section", &self.section);
+        item.field("id", &self.id);
+        // The title of a section of another provider may be made of it, too.
+        if self.tracked || !matches!(self.section, Section::Custom(_)) {
+            item.field("section", &self.section);
+        }
         if self.tracked {
             item.field("title", &self.title)
                 .field("subtitle", &self.subtitle)
@@ -317,6 +325,8 @@ impl Item {
             id: id.into(),
             title: title.into(),
             subtitle: String::new(),
+            detail: String::new(),
+            completion: None,
             icon: None,
             accessories: Vec::new(),
             section,
@@ -333,6 +343,20 @@ impl Item {
     #[must_use]
     pub fn with_subtitle(mut self, subtitle: impl Into<String>) -> Self {
         self.subtitle = subtitle.into();
+        self
+    }
+
+    /// Sets the second line.
+    #[must_use]
+    pub fn with_detail(mut self, detail: impl Into<String>) -> Self {
+        self.detail = detail.into();
+        self
+    }
+
+    /// Lets Tab replace the input by this.
+    #[must_use]
+    pub fn completing(mut self, input: impl Into<Option<String>>) -> Self {
+        self.completion = input.into();
         self
     }
 

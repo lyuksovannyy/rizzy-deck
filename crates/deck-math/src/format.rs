@@ -1,5 +1,6 @@
 //! Numbers to text.
 
+use crate::currency::Currency;
 use crate::number::{Number, clean};
 use crate::units::{Quantity, Unit};
 use crate::value::Value;
@@ -22,10 +23,15 @@ impl Default for NumberFormat {
     }
 }
 
-const PLAIN: NumberFormat = NumberFormat {
-    group_separator: None,
-    decimal_separator: '.',
-};
+impl NumberFormat {
+    /// No grouping and a decimal point, which other programs can read.
+    pub const PLAIN: Self = Self {
+        group_separator: None,
+        decimal_separator: '.',
+    };
+}
+
+const PLAIN: NumberFormat = NumberFormat::PLAIN;
 
 /// More digits than this carry binary representation noise.
 const MAX_DIGITS: i32 = 15;
@@ -93,15 +99,15 @@ fn quantity(quantity: &Quantity, style: &Style, format: NumberFormat) -> (String
             format!("{number} {label}")
         }
     };
-    if let Some(decimals) = unit.as_currency().and_then(|currency| currency.decimals) {
-        // A fraction of a cent keeps its significant digits.
-        let smallest = 0.5 * 10_f64.powi(-(decimals as i32));
-        if value == 0.0 || (value.abs() >= smallest && value.abs() < 1e15) {
-            return (
-                with_label(fixed(value, decimals, format)),
-                with_label(fixed(value, decimals, PLAIN)),
-            );
-        }
+    if let Some(decimals) = unit.as_currency().and_then(Currency::decimals)
+        && value.abs() < 1e15
+    {
+        // A small amount keeps digits that count.
+        let write = |format| match fits(value, decimals) {
+            true => fixed(value, decimals, format),
+            false => small(value, format),
+        };
+        return (with_label(write(format)), with_label(write(PLAIN)));
     }
     let shown = match style {
         Style::Split(units) => split(quantity, units, format),
@@ -111,6 +117,62 @@ fn quantity(quantity: &Quantity, style: &Style, format: NumberFormat) -> (String
         shown.unwrap_or_else(|| with_label(float(value, QUANTITY_DIGITS, format))),
         with_label(float(value, MAX_DIGITS, PLAIN)),
     )
+}
+
+/// Whether an amount can be rounded to so many decimals without becoming a noticeably different one: 1.234
+/// dollars can, 0.0064 cannot, which would be a cent.
+fn fits(amount: f64, decimals: usize) -> bool {
+    let scaled = clean(amount * 10_f64.powi(decimals as i32)).abs();
+    scaled >= 100.0 || (scaled.round() - scaled).abs() <= 0.005 * scaled
+}
+
+/// A small amount with three digits that count, and without an exponent down to a trillionth.
+fn small(amount: f64, format: NumberFormat) -> String {
+    let (digits, exponent) = significant(amount, 3);
+    if !(-12..-6).contains(&exponent) {
+        return rounded(amount, 3, format);
+    }
+    let sign = if amount < 0.0 { "-" } else { "" };
+    let zeros = "0".repeat((-exponent - 1) as usize);
+    format!("{sign}0{}{zeros}{digits}", format.decimal_separator)
+}
+
+/// An amount that somebody typed, without the code: with the digits of the currency, and more if there were
+/// more.
+pub(crate) fn typed(amount: f64, currency: &Currency, format: NumberFormat) -> String {
+    let scaled = amount * 10_f64.powi(currency.digits() as i32);
+    match amount < 1e15 && clean(scaled).fract() == 0.0 {
+        true => money(amount, currency, format),
+        false => float(amount, MAX_DIGITS, format),
+    }
+}
+
+/// An amount of a currency without its code. It is rounded to the digits of the currency, and one that this
+/// would change noticeably keeps three digits that count: `0.0064` and `0.0000321` dollars.
+pub(crate) fn money(amount: f64, currency: &Currency, format: NumberFormat) -> String {
+    let digits = currency.digits();
+    let amount = clean(amount);
+    if !fits(amount, digits) {
+        return small(amount, format);
+    }
+    if amount.abs() >= 1e15 {
+        return float(amount, QUANTITY_DIGITS, format);
+    }
+    let text = fixed(amount, digits, format);
+    if currency.is_padded() || digits == 0 {
+        return text;
+    }
+    let text = text.trim_end_matches('0');
+    text.trim_end_matches(format.decimal_separator).to_owned()
+}
+
+/// `value` with so many digits that count at most, but all of its whole ones.
+pub(crate) fn rounded(value: f64, digits: i32, format: NumberFormat) -> String {
+    let (_, exponent) = significant(value, digits);
+    let digits = digits.max(exponent + 1).min(MAX_DIGITS);
+    // Reading the text back gives the nearest number to it, which is written with these digits again.
+    let text = format!("{value:.*e}", digits.max(1) as usize - 1);
+    float(text.parse().unwrap_or(value), MAX_DIGITS, format)
 }
 
 /// Spreads a quantity over units, largest first, all but the last in whole numbers.
@@ -344,6 +406,60 @@ mod tests {
             in_radix(i128::MIN, 16, format, false),
             format!("-0x8{}", "0".repeat(31))
         );
+    }
+
+    #[test]
+    fn amounts_of_money() {
+        for (code, amount, expected) in [
+            ("USD", 1234.5, "1,234.50"),
+            ("USD", 0.005, "0.005"),
+            ("USD", 0.0064, "0.0064"),
+            ("USD", 0.0122, "0.0122"),
+            ("USD", 0.0149, "0.0149"),
+            ("USD", 0.25, "0.25"),
+            ("USD", 0.1267, "0.127"),
+            ("USD", 0.1 + 0.2, "0.30"),
+            ("USD", 0.999, "1.00"),
+            ("USD", 1.234, "1.23"),
+            ("JPY", 1.5, "1.5"),
+            ("JPY", 64.2, "64"),
+            ("USD", 0.000_032_054_7, "0.0000321"),
+            ("USD", 0.0, "0.00"),
+            ("JPY", 1619.72, "1,620"),
+            ("KWD", 3.1, "3.100"),
+            ("BTC", 0.000_200_323, "0.00020032"),
+            ("BTC", 0.5, "0.5"),
+            ("BTC", 20.0, "20"),
+            ("BTC", 0.000_000_445_73, "0.000000446"),
+            ("BTC", 0.000_000_001_234, "0.00000000123"),
+            ("BTC", 1.234e-14, "1.23e-14"),
+            ("USDT", 10.0, "10.00"),
+            ("SHIB", 3_119_669.4, "3,119,669"),
+            ("SHIB", 100.0, "100"),
+        ] {
+            let currency = Currency::find(code).unwrap();
+            let text = money(amount, currency, NumberFormat::default());
+            assert_eq!(text, expected, "{amount} {code}");
+        }
+        for (code, amount, expected) in [
+            ("JPY", 0.5, "0.5"),
+            ("JPY", 1234.5, "1,234.5"),
+            ("JPY", 1234.0, "1,234"),
+            ("USD", 0.015, "0.015"),
+            ("USD", 10.3, "10.30"),
+            ("USD", 1234.5678, "1,234.5678"),
+            ("USD", 0.29, "0.29"),
+            ("BTC", 0.5, "0.5"),
+        ] {
+            let currency = Currency::find(code).unwrap();
+            let text = typed(amount, currency, NumberFormat::default());
+            assert_eq!(text, expected, "{amount} {code}");
+        }
+        let rate = |value| rounded(value, 5, NumberFormat::default());
+        assert_eq!(rate(44.944_366), "44.944");
+        assert_eq!(rate(0.000_020_032_321), "0.000020032");
+        assert_eq!(rate(1_234_567.8), "1,234,568");
+        assert_eq!(rate(1.0), "1");
     }
 
     #[test]

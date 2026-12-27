@@ -245,6 +245,9 @@ fn mutated_inputs_never_panic() {
         "5 ft 3 1/2 in to cm",
         "2w 3d + 1/2 day in w",
         "months since feb 29 at 9:00",
+        "10,3 canadian dollars",
+        "US$1 000.50",
+        "0,5 \u{20bf}",
     ];
     let session = session();
     let mut random = Random(3);
@@ -267,7 +270,14 @@ fn mutated_inputs_never_panic() {
                 break;
             }
         }
-        exercise(&session, &chars.into_iter().collect::<String>());
+        let input = chars.into_iter().collect::<String>();
+        exercise(&session, &input);
+        if let Some(money) = MoneyInput::parse(&input, &[], NumberFormat::default()) {
+            assert!(
+                money.amount >= 0.0 && !money.currencies.is_empty(),
+                "{input}"
+            );
+        }
     }
 }
 

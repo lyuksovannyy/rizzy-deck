@@ -51,6 +51,12 @@
 //! * `log` is the decimal logarithm; `log(x, b)` has the base `b`.
 //! * A missing `)` at the end is supplied, as the user is still typing.
 //!
+//! # An amount of money and nothing else
+//!
+//! `10,3 USD` is not a calculation, so [`is_math_like`] says no to it. [`MoneyInput::parse`] reads it instead:
+//! the amount, and the currencies that the text after it can mean, also when it is not finished (`10 us`,
+//! `10 canadian d`). [`convert_all`] turns the amount into a list of currencies.
+//!
 //! # Design
 //!
 //! Text becomes tokens (`lexer`), then a flat tree whose nodes follow their children (`parser`), which is
@@ -91,6 +97,7 @@ mod format;
 mod functions;
 mod lexer;
 mod local_time;
+mod money;
 mod number;
 mod parser;
 mod session;
@@ -98,11 +105,15 @@ mod units;
 mod value;
 
 pub use clock::{Clock, FixedClock, SystemClock};
-pub use currency::{RateProvider, RateTable};
+pub use currency::{AsOf, Currency, Quote, RateProvider, RateTable};
 pub use date::{Date, DateTime};
 pub use error::{MathError, MathErrorKind, Span};
 pub use format::NumberFormat;
 pub use functions::AngleMode;
+pub use money::{
+    Conversion, Converted, MoneyInput, amount_text, complete_currency, convert_all, money_text,
+    rate_text, typed_text,
+};
 pub use number::Number;
 pub use session::Session;
 pub use units::{Category, Quantity, Unit};

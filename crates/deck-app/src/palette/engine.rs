@@ -429,6 +429,8 @@ pub(super) fn item_row(section: &Group, item: &Item) -> Row {
                 _ => "Result".into(),
             },
         }
+    } else if !item.detail.is_empty() {
+        RowKind::Detailed(item.detail.clone().into())
     } else {
         RowKind::Item
     };
@@ -439,6 +441,7 @@ pub(super) fn item_row(section: &Group, item: &Item) -> Row {
         matches: item.title_matches.clone(),
         subtitle: item.subtitle.clone().into(),
         accessory: accessory(&item.accessories),
+        completion: item.completion.clone().map(Into::into),
         actions,
         kind,
     }
