@@ -63,6 +63,7 @@ use deck_macos::{Access, Permission};
 use parking_lot::Mutex;
 use std::ffi::c_void;
 use std::mem::{MaybeUninit, size_of};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -863,7 +864,8 @@ fn owner_of(uid: &str) -> Option<OwnerTag> {
 fn process_nodes(process: ObjectId, pid: u32) -> Vec<Node> {
     let bundle = get_string(process, PROCESS_BUNDLE).unwrap_or_default();
     let binary = process_name(pid).unwrap_or_default();
-    let app = process_path(pid).and_then(|path| app_in(&path).map(str::to_owned));
+    let path = process_path(pid);
+    let app = path.as_deref().and_then(app_in).map(str::to_owned);
     let directions = [
         (
             NodeClass::PlaybackStream,
@@ -885,6 +887,8 @@ fn process_nodes(process: ObjectId, pid: u32) -> Vec<Node> {
             node.name = format!("{bundle}:{pid}");
             node.app.process_id = Some(pid);
             node.app.binary.clone_from(&binary);
+            node.app.app_id = Some(bundle.clone()).filter(|bundle| !bundle.is_empty());
+            node.app.program = path.as_ref().map(PathBuf::from);
             node.app.name = match &app {
                 Some(app) => app.clone(),
                 None if binary.is_empty() => bundle.clone(),

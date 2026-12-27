@@ -496,10 +496,8 @@ impl Planner<'_> {
                 RouteDestination::App { app: chosen, .. } if chosen.is_same(&app) => chosen.label(),
                 _ => app.label(),
             };
-            let process = listener.app.process_id;
-            let is_same = |stream: &Node| {
-                app.matches(stream) || (process.is_some() && stream.app.process_id == process)
-            };
+            let is_same =
+                |stream: &Node| app.matches(stream) || stream.app.is_same_process(&listener.app);
             let own = source.nodes.iter().filter_map(|id| graph.node(*id));
             if matches!(route.source, RouteSource::App { title: None, .. })
                 && own.into_iter().any(is_same)
