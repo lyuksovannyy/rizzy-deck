@@ -3,6 +3,7 @@
 //! These cover what GPUI Kit has no component for. Buttons, inputs, switches, sliders and the like
 //! come from the Kit, whose theme follows the same settings.
 
+mod ask_name;
 mod confirm;
 mod empty_state;
 mod entry_menu;
@@ -24,7 +25,9 @@ mod switch;
 pub(crate) mod tooltip;
 mod unavailable;
 mod undo_bar;
+mod unsaved;
 
+pub use ask_name::ask_name;
 pub use confirm::confirm;
 pub use empty_state::EmptyState;
 pub(crate) use entry_menu::bind_keys;
@@ -48,6 +51,7 @@ pub use switch::Switch;
 pub use tooltip::{ActionTooltip, SteadyTooltip};
 pub use unavailable::Unavailable;
 pub use undo_bar::{Removed, UndoBar};
+pub use unsaved::{Act, Left, Unsaved, choose};
 
 use crate::assets::icon_path;
 use crate::theme::{text, u};

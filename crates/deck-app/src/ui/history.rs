@@ -45,6 +45,11 @@ impl<T: Clone> History<T> {
         self.past.push(before);
     }
 
+    /// Lets the next change be a step of its own, whatever its kind.
+    pub fn end_step(&mut self) {
+        self.last = None;
+    }
+
     /// The state before the last change; `now` is the one that redo returns to.
     pub fn undo(&mut self, now: &T) -> Option<T> {
         let earlier = self.past.pop()?;
@@ -102,5 +107,13 @@ mod tests {
         assert!(history.can_redo());
         history.record(named("abc"), "", later(9000));
         assert!(!history.can_redo() && history.can_undo());
+
+        // Two drags of the same thing.
+        let mut history = History::default();
+        history.record(named(""), "drag", later(0));
+        history.end_step();
+        history.record(named("a"), "drag", later(10));
+        assert_eq!(history.undo(&named("ab")).unwrap(), "a");
+        assert_eq!(history.undo(&named("a")).unwrap(), "");
     }
 }
