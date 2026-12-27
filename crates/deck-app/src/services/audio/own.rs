@@ -78,7 +78,8 @@ impl OwnInputs {
         lock(&self.0).microphone.iter().any(|own| own == name) || is_made()
     }
 
-    fn is_own(&self, device: &DeviceInfo) -> bool {
+    /// Whether this is one of the deck's devices.
+    pub fn is_own(&self, device: &DeviceInfo) -> bool {
         let prefix = RoutingConfig::default().device_specs(DEFAULT_NAMESPACE);
         let mut made = prefix
             .iter()

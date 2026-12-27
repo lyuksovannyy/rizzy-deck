@@ -69,6 +69,9 @@ pub enum SoundError {
     /// The system does not allow it.
     #[error("{0}")]
     NoPermission(String),
+    /// This system cannot record this source, whoever asks. Another source may work.
+    #[error("{0}")]
+    Unsupported(String),
 }
 
 /// Why a recognition did not come to an answer. The texts are written to be shown through

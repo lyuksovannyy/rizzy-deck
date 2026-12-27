@@ -35,6 +35,7 @@
 mod chain;
 mod commands;
 mod layout;
+mod listen;
 mod own;
 
 pub use chain::ChainTarget;
@@ -202,6 +203,8 @@ impl Extras {
 
 struct Inner {
     slot: Slot<MixerHandle>,
+    /// Makes the audio system, for as long as the service runs. See [`Audio::open_listener`].
+    open: Mutex<Option<Factory<Box<dyn deck_audio::Backend>>>>,
     chains: Mutex<BTreeMap<ChainTarget, Entry>>,
     extras: Mutex<Extras>,
     /// Something in `chains` or `extras` is not in the file yet.
@@ -274,6 +277,7 @@ impl Audio {
     ) -> Self {
         Self(Arc::new(Inner {
             slot: Slot::new(ServiceId::Audio, states.clone()),
+            open: Mutex::default(),
             chains: Mutex::default(),
             extras: Mutex::default(),
             dirty: AtomicBool::new(false),
@@ -306,6 +310,7 @@ impl Audio {
         notifier: &Notifier,
         lifecycle: &Lifecycle,
     ) {
+        *lock(&self.0.open) = Some(open.clone());
         let changes = self.0.settings.subscribe();
         let routing = self.0.routing.subscribe();
         let graph = self.0.routing.subscribe_graph();
@@ -393,6 +398,7 @@ impl Audio {
             .spawn(move || keeper.run(&changes, &routing, &graph, &ended));
         let this = self.clone();
         lifecycle.on_stop(ServiceId::Audio, STOP_LIMIT, move || {
+            lock(&this.0.open).take();
             drop(quit);
             match worker {
                 // The engine goes with the thread.
@@ -1191,6 +1197,13 @@ impl Audio {
         (inputs, apart)
     }
 
+    /// Keeps this audio system from recording the deck's microphone.
+    fn guarded(&self, backend: Box<dyn deck_audio::Backend>) -> Guarded {
+        let service = self.clone();
+        let hears = Box::new(move |input: &str| service.hears_itself(input));
+        Guarded::new(backend, self.0.inputs.clone(), hears)
+    }
+
     /// Whether the deck's microphone is heard in an input, through a filter for example.
     fn hears_itself(&self, input: &str) -> bool {
         let Ok(graph) = self.0.routing.graph() else {
@@ -1535,9 +1548,7 @@ impl Keeper {
         inner.slot.starting();
         self.follow_microphone();
         let engine = (self.open)().and_then(|backend| {
-            let service = self.service.clone();
-            let hears = Box::new(move |input: &str| service.hears_itself(input));
-            let backend = Box::new(Guarded::new(backend, inner.inputs.clone(), hears));
+            let backend = Box::new(self.service.guarded(backend));
             let engine = AudioEngine::start_with(EngineConfig::default(), backend);
             let engine = engine.map_err(AudioServiceError::from);
             let ready = engine.and_then(|engine| {

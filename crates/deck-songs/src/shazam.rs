@@ -17,6 +17,7 @@ use std::io::{ErrorKind, Read as _};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use ureq::Agent;
+use ureq::config::AutoHeaderValue;
 use ureq::http::HeaderMap;
 use ureq::tls::TlsConfig;
 
@@ -131,6 +132,9 @@ impl Shazam {
             .https_only(self.base.starts_with("https:"))
             .max_redirects(0)
             .max_redirects_will_error(false)
+            // Other crates of the app switch on a feature that adds this header, and the probe is built
+            // without them. Both have to send the same.
+            .accept_encoding(AutoHeaderValue::None)
             .tls_config(tls)
             .timeout_resolve(Some(self.connect))
             .timeout_connect(Some(self.connect))
