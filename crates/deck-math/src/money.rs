@@ -14,19 +14,32 @@ const TRADED: &[&str] = &[
     "MXN", "NZD", "NOK", "TWD", "BRL", "ZAR", "PLN", "BTC", "ETH", "USDT",
 ];
 
-/// What people type for a currency although it is something else, or the start of several codes. These also
-/// win over units: `us` is a microsecond, and a pound a weight.
-const SHORT: &[(&str, &str)] = &[
-    ("us", "USD"),
-    ("tr", "TRY"),
-    ("pound", "GBP"),
-    ("pounds", "GBP"),
+/// What people type for a currency although it is something else, or the start of several codes, and what it
+/// can stand for. These also win over units: `us` is a microsecond, and a pound a weight.
+const SHORT: &[(&str, &[&str])] = &[
+    ("us", &["USD"]),
+    ("tr", &["TRY"]),
+    ("tl", &["TRY"]),
+    ("pound", &["GBP"]),
+    ("pounds", &["GBP"]),
+    ("kr", &["SEK", "NOK", "DKK", "ISK"]),
+    ("rs", &["INR", "PKR", "LKR", "NPR", "MUR", "SCR"]),
+];
+
+/// The ones of [`SHORT`] that are also on the way to something longer, or stand for several.
+const OPEN: &[&str] = &["us", "tr", "kr", "rs"];
+
+/// Codes that are words or names with a number after them, such as `try 10` and `php 8`. Before an amount they
+/// count only in capitals.
+const WORDS_BEFORE_NUMBERS: &[&str] = &[
+    "ada", "apt", "atom", "bob", "cop", "dash", "dot", "gel", "hype", "link", "mad", "mana",
+    "near", "php", "render", "ron", "try", "uni", "vet",
 ];
 
 /// Words that follow a number without being the start of a currency.
 const OTHER_WORDS: &[&str] = &[
-    "am", "an", "at", "be", "by", "do", "for", "from", "it", "no", "on", "pm", "so", "the", "time",
-    "times", "with",
+    "am", "an", "at", "be", "by", "cent", "cents", "do", "for", "from", "it", "no", "on", "pm",
+    "so", "the", "time", "times", "with",
 ];
 
 /// An amount of money as it was typed, with the currencies it can mean.
@@ -35,7 +48,9 @@ const OTHER_WORDS: &[&str] = &[
 ///
 /// * A comma is a decimal sign, `10,3` and `0,125`, unless it can group thousands: it does when exactly three
 ///   digits follow it and one to three stand before it, the first of which is not 0. So `1,234` is a thousand.
-/// * A single point is always a decimal sign, also in `1.000`.
+/// * A single point is a decimal sign, also in `1.000`.
+/// * These two follow the number format of the user where it says something else: with `1.234,5`, `1.000` is a
+///   thousand and `1,234` a little more than one. So a result that is typed again means the same.
 /// * With both, the last one is the decimal sign: `1.000,50` and `1,000.50` are the same.
 /// * A space, `'` or `_` groups too: `1 000 000`.
 #[derive(Clone, Debug, PartialEq)]
@@ -57,19 +72,23 @@ impl MoneyInput {
     /// Reads `input`, or returns `None` if it is not an amount with a currency and nothing else.
     ///
     /// The currency follows the amount, with or without a space. A sign and a code may also come first:
-    /// `$5`, `EUR 10`; there a code counts in lower case only if it is one of the most traded. A number
-    /// alone, a sum, a conversion (`10 usd to uah`) and a unit of measure (`10 min`) are for the calculator.
+    /// `$5`, `EUR 10`; there a code counts in lower case only if it is one of the most traded or of
+    /// `preferred`, and no word such as `try`. A number alone, a sum, a conversion (`10 usd to uah`) and a unit of measure (`10 min`) are for the calculator.
     ///
-    /// `preferred` has the currencies that the user converts into, which come first among equals. This is
-    /// fast enough for every keystroke.
+    /// `preferred` has the currencies that the user converts into, which come first among equals, and
+    /// `format` is how they write numbers. This is fast enough for every keystroke.
     #[must_use]
-    pub fn parse(input: &str, preferred: &[&'static Currency]) -> Option<Self> {
+    pub fn parse(
+        input: &str,
+        preferred: &[&'static Currency],
+        format: NumberFormat,
+    ) -> Option<Self> {
         let input = input.trim();
         if input.len() > MAX_INPUT_LEN {
             return None;
         }
-        let Some((amount, len)) = lexer::leading_number(input) else {
-            return Self::after_currency(input);
+        let Some((amount, len)) = lexer::leading_number(input, format) else {
+            return Self::after_currency(input, preferred, format);
         };
         let typed = input[len..].trim_start();
         if !means_money(typed) {
@@ -86,19 +105,27 @@ impl MoneyInput {
     }
 
     /// `$5` and `EUR 10`.
-    fn after_currency(input: &str) -> Option<Self> {
+    fn after_currency(
+        input: &str,
+        preferred: &[&'static Currency],
+        format: NumberFormat,
+    ) -> Option<Self> {
         let number_at = input.find(|c: char| c.is_ascii_digit())?;
         // `.5`
         let number_at = number_at - usize::from(input[..number_at].ends_with('.'));
         let (typed, number) = (input[..number_at].trim_end(), &input[number_at..]);
-        let (amount, len) = lexer::leading_number(number)?;
+        let (amount, len) = lexer::leading_number(number, format)?;
         if len != number.len() {
             return None;
         }
-        let is_sign = |c: &&Currency| c.signs().contains(&typed);
+        let lower = typed.to_lowercase();
+        let is_word =
+            WORDS_BEFORE_NUMBERS.contains(&lower.as_str()) || currency::is_only_a_word(typed);
         let is_code = |c: &&Currency| {
-            c.code() == typed || (c.code().eq_ignore_ascii_case(typed) && is_traded(c))
+            let is_meant = !is_word && (is_traded(c) || preferred.contains(c));
+            c.code() == typed || (is_meant && c.code().eq_ignore_ascii_case(typed))
         };
+        let is_sign = |c: &&Currency| has_sign(c, &lower);
         let currency = Currency::all().iter().find(|c| is_sign(c) || is_code(c))?;
         Some(Self {
             amount,
@@ -148,8 +175,9 @@ fn means_money(typed: &str) -> bool {
 /// The currencies that a text can mean, best first; none if there is no such currency. Case does not matter.
 ///
 /// 1. The code or a sign: `usd`, `€`.
-/// 2. A whole name, also in the plural: `dollars`, `canadian dollar`; and `us`, `tr` and `pound`, which are
-///    the dollar, the Turkish lira and the pound sterling.
+/// 2. A whole name, also in the plural: `dollars`, `canadian dollar`; and the short forms `us`, `tr`, `tl` and
+///    `pound`, which are the dollar, the Turkish lira and the pound sterling, `kr`, which is any krona or
+///    krone, and `rs`, which is any rupee.
 /// 3. The start of a code: `us`, `uz`.
 /// 4. The start of a name or of words in it, in their order: `rup`, `canad`, `hong dol`, `dollar`.
 ///
@@ -159,6 +187,12 @@ fn means_money(typed: &str) -> bool {
 #[must_use]
 pub fn complete_currency(typed: &str, preferred: &[&'static Currency]) -> Vec<&'static Currency> {
     complete(typed, preferred).0
+}
+
+/// Whether this is a sign of the currency; give it in lower case.
+fn has_sign(currency: &Currency, lower: &str) -> bool {
+    let mut signs = currency.signs().iter();
+    signs.any(|sign| sign.to_lowercase() == lower)
 }
 
 fn is_traded(currency: &Currency) -> bool {
@@ -188,8 +222,7 @@ fn complete(typed: &str, preferred: &[&'static Currency]) -> (Vec<&'static Curre
     found.sort_unstable_by_key(|(key, _)| *key);
     let best = found.first().map(|((likeness, ..), _)| *likeness);
     let is_exact = best.is_some_and(|likeness| likeness < 2);
-    // Short forms are complete as they are, but `us` and `tr` are also on the way to something longer.
-    let is_exact = is_exact && !matches!(text.as_str(), "us" | "tr");
+    let is_exact = is_exact && !OPEN.contains(&text.as_str());
     (
         found.into_iter().map(|(_, currency)| currency).collect(),
         is_exact,
@@ -203,12 +236,7 @@ fn likeness(currency: &Currency, text: &str, words: &[&str]) -> Option<u8> {
         return None;
     }
     let code = currency.code();
-    if code.eq_ignore_ascii_case(text)
-        || currency
-            .signs()
-            .iter()
-            .any(|sign| sign.to_lowercase() == text)
-    {
+    if code.eq_ignore_ascii_case(text) || has_sign(currency, text) {
         return Some(0);
     }
     if text.chars().count() < 2 {
@@ -217,7 +245,7 @@ fn likeness(currency: &Currency, text: &str, words: &[&str]) -> Option<u8> {
     let singular = text.strip_suffix('s').unwrap_or(text);
     let is_short = SHORT
         .iter()
-        .any(|(short, means)| *short == text && *means == code);
+        .any(|(short, means)| *short == text && means.contains(&code));
     if is_short
         || currency
             .names()
@@ -301,7 +329,7 @@ pub fn amount_text(amount: f64, currency: &Currency, format: NumberFormat) -> St
 }
 
 /// An amount with its code, such as "1,234.50 USD" or "0.00020032 BTC", rounded to the digits of the currency.
-/// Smaller amounts keep three digits that count. For the clipboard use [`NumberFormat::PLAIN`].
+/// Amounts that this would change noticeably keep three digits that count. For the clipboard use [`NumberFormat::PLAIN`].
 #[must_use]
 pub fn money_text(amount: f64, currency: &Currency, format: NumberFormat) -> String {
     format!(
@@ -311,9 +339,21 @@ pub fn money_text(amount: f64, currency: &Currency, format: NumberFormat) -> Str
     )
 }
 
-/// A rate as a sentence, such as "1 USD = 44.944 UAH". Five digits are more than the sources agree on.
+/// An amount as somebody typed it, with its code: "10.30 USD", but "0.015 USD" and "0.5 JPY", because this is for
+/// checking how it was read.
+#[must_use]
+pub fn typed_text(amount: f64, currency: &Currency, format: NumberFormat) -> String {
+    let amount = format::typed(amount, currency, format);
+    format!("{amount} {}", currency.code())
+}
+
+/// A rate as a sentence, such as "1 USD = 44.944 UAH". Five digits are more than the sources agree on. A small
+/// one is told the other way around, as such prices are: "1 BTC = 2,243,600 UAH".
 #[must_use]
 pub fn rate_text(from: &Currency, to: &Currency, rate: f64, format: NumberFormat) -> String {
+    if rate < 0.001 && (1.0 / rate).is_finite() {
+        return rate_text(to, from, 1.0 / rate, format);
+    }
     let rate = format::rounded(rate, 5, format);
     format!("1 {} = {rate} {}", from.code(), to.code())
 }
@@ -335,10 +375,26 @@ mod tests {
     }
 
     fn read(input: &str) -> Option<(f64, &'static str, bool)> {
-        let defaults = currencies(&["USD", "EUR", "BTC"]);
-        let input = MoneyInput::parse(input, &defaults)?;
+        read_as(input, &["USD", "EUR", "BTC"], NumberFormat::default())
+    }
+
+    fn read_as(
+        input: &str,
+        preferred: &[&str],
+        format: NumberFormat,
+    ) -> Option<(f64, &'static str, bool)> {
+        let input = MoneyInput::parse(input, &currencies(preferred), format)?;
         Some((input.amount, input.currency().code(), input.is_exact))
     }
+
+    const POINT_COMMA: NumberFormat = NumberFormat {
+        group_separator: Some('.'),
+        decimal_separator: ',',
+    };
+    const SPACE_COMMA: NumberFormat = NumberFormat {
+        group_separator: Some('\u{a0}'),
+        decimal_separator: ',',
+    };
 
     #[test]
     fn what_users_type() {
@@ -356,6 +412,14 @@ mod tests {
             ("10 RUP", 10.0, "INR", false),
             ("10 tr", 10.0, "TRY", false),
             ("10 TR", 10.0, "TRY", false),
+            ("10 tl", 10.0, "TRY", true),
+            ("10 TL", 10.0, "TRY", true),
+            ("10 kr", 10.0, "SEK", false),
+            ("10kr", 10.0, "SEK", false),
+            ("10 rs", 10.0, "INR", false),
+            ("10 Rs", 10.0, "INR", false),
+            ("10 krw", 10.0, "KRW", true),
+            ("10 rsd", 10.0, "RSD", true),
             ("10 dollar", 10.0, "USD", true),
             ("10 dollars", 10.0, "USD", true),
             ("10 dol", 10.0, "USD", false),
@@ -380,7 +444,9 @@ mod tests {
             ("$ 10", 10.0, "USD", true),
             ("$.5", 0.5, "USD", true),
             ("US$10", 10.0, "USD", true),
+            ("us$10", 10.0, "USD", true),
             ("R$10", 10.0, "BRL", true),
+            ("r$ 10", 10.0, "BRL", true),
             ("5 zł", 5.0, "PLN", true),
             ("EUR 10", 10.0, "EUR", true),
             ("usd 1,5", 1.5, "USD", true),
@@ -395,6 +461,63 @@ mod tests {
     }
 
     #[test]
+    fn a_code_of_the_user_may_come_first_in_any_case() {
+        let list = ["UAH", "RUB", "TRY", "PHP", "LINK", "TOP"];
+        for (input, code) in [("uah 10", "UAH"), ("Rub 10", "RUB"), ("TRY 10", "TRY")] {
+            let read = read_as(input, &list, NumberFormat::default());
+            assert_eq!(read, Some((10.0, code, true)), "{input}");
+        }
+        assert_eq!(read("uah 10"), None, "not one of the list");
+        for word in ["try 10", "Try 10", "php 8", "link 2", "top 10"] {
+            assert_eq!(read_as(word, &list, NumberFormat::default()), None);
+        }
+    }
+
+    #[test]
+    fn the_number_format_decides_what_could_be_either() {
+        let formats = [
+            NumberFormat::default(),
+            POINT_COMMA,
+            SPACE_COMMA,
+            NumberFormat::PLAIN,
+        ];
+        for (number, expected) in [
+            ("1.000", [1.0, 1000.0, 1.0, 1.0]),
+            ("1,234", [1234.0, 1.234, 1.234, 1234.0]),
+            ("0.125", [0.125; 4]),
+            ("0,125", [0.125; 4]),
+            ("10,3", [10.3; 4]),
+            ("10.3", [10.3; 4]),
+            ("1.000,50", [1000.5; 4]),
+            ("1,000.50", [1000.5; 4]),
+            ("1 000", [1000.0; 4]),
+            ("1.000.000", [1e6; 4]),
+        ] {
+            for (format, amount) in formats.into_iter().zip(expected) {
+                for input in [format!("{number} btc"), format!("BTC {number}")] {
+                    let read = read_as(&input, &[], format);
+                    assert_eq!(read, Some((amount, "BTC", true)), "{input} {format:?}");
+                }
+            }
+        }
+        // What is shown is read as the same amount.
+        for format in formats {
+            for (code, amount) in [
+                ("JPY", 1234.0),
+                ("KWD", 1.234),
+                ("BTC", 1.234),
+                ("USD", 1234.5),
+                ("USD", 1_234_567.0),
+                ("BTC", 0.000_000_446),
+            ] {
+                let text = money_text(amount, Currency::find(code).unwrap(), format);
+                let read = read_as(&text, &[], format);
+                assert_eq!(read, Some((amount, code, true)), "{text} {format:?}");
+            }
+        }
+    }
+
+    #[test]
     fn another_currency_takes_the_place_of_the_typed_one() {
         let cad = Currency::find("CAD").unwrap();
         for (input, is_code, expected) in [
@@ -403,10 +526,10 @@ mod tests {
             ("1 000 usd", true, "1 000 CAD"),
             ("$ .5", true, ".5 CAD"),
         ] {
-            let input = MoneyInput::parse(input, &[]).unwrap();
+            let input = MoneyInput::parse(input, &[], NumberFormat::default()).unwrap();
             assert_eq!(input.is_code, is_code);
             assert_eq!(input.typed_in(cad), expected);
-            let again = MoneyInput::parse(expected, &[]).unwrap();
+            let again = MoneyInput::parse(expected, &[], NumberFormat::default()).unwrap();
             assert_eq!((again.amount, again.currency()), (input.amount, cad));
         }
     }
@@ -438,6 +561,9 @@ mod tests {
             "10 lb",
             "10 cup",
             "10 cups",
+            "10 cent",
+            "50 Cent",
+            "50 cents",
             "10 all",
             "10 top",
             "10 to",
@@ -489,7 +615,16 @@ mod tests {
         ] {
             assert_eq!(read(input), None, "{input}");
         }
-        for input in ["10 usd", "10us", "$5", "10 canadian dollar", "10 rup"] {
+        for input in [
+            "10 usd",
+            "10us",
+            "$5",
+            "10 canadian dollar",
+            "10 rup",
+            "10 tl",
+            "10 kr",
+            "10 rs",
+        ] {
             assert!(!crate::is_math_like(input), "{input}");
         }
     }
@@ -510,6 +645,13 @@ mod tests {
         // Even those who only convert into Tether mean dollars.
         assert_eq!(first("us", &["USDT", "TRX"], 2), ["USD", "USDT"]);
         assert_eq!(first("tr", &["TRX"], 2), ["TRY", "TRX"]);
+        // Short forms of several, of which the user has one.
+        assert_eq!(first("kr", &[], 5), ["SEK", "NOK", "DKK", "ISK", "KRW"]);
+        assert_eq!(first("kr", &["DKK"], 2), ["DKK", "SEK"]);
+        assert_eq!(first("kr", &["KRW"], 1), ["SEK"]);
+        assert_eq!(first("rs", &[], 3), ["INR", "PKR", "LKR"]);
+        assert_eq!(first("rs", &["NPR"], 2), ["NPR", "INR"]);
+        assert_eq!(first("tl", &[], 9), ["TRY"]);
         // Names.
         assert_eq!(
             first("dollar", &[], 6),
@@ -587,5 +729,16 @@ mod tests {
         let (usd, uah) = (targets[0], Currency::find("UAH").unwrap());
         let rate = rate_text(usd, uah, 44.944_366, NumberFormat::default());
         assert_eq!(rate, "1 USD = 44.944 UAH");
+        // The other way around where nobody could read it.
+        let find = |code| Currency::find(code).unwrap();
+        for (from, to, rate, expected) in [
+            ("UAH", "BTC", 1.0 / 2_243_600.0, "1 BTC = 2,243,600 UAH"),
+            ("RUB", "BTC", 2.44e-7, "1 BTC = 4,098,361 RUB"),
+            ("USD", "BTC", 0.000_02, "1 BTC = 50,000 USD"),
+            ("JPY", "USD", 0.0064, "1 JPY = 0.0064 USD"),
+        ] {
+            let text = rate_text(find(from), find(to), rate, NumberFormat::default());
+            assert_eq!(text, expected);
+        }
     }
 }

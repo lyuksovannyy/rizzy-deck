@@ -112,7 +112,7 @@ pub use format::NumberFormat;
 pub use functions::AngleMode;
 pub use money::{
     Conversion, Converted, MoneyInput, amount_text, complete_currency, convert_all, money_text,
-    rate_text,
+    rate_text, typed_text,
 };
 pub use number::Number;
 pub use session::Session;

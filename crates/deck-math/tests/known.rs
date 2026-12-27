@@ -903,6 +903,10 @@ fn separators_are_configurable() {
             ("1234,5 * 2", "2.469"),
             ("1234,5 / 10", "123,45"),
             ("$1.234,5 * 1", "1.234,50 USD"),
+            // Read as it is written, but only where it is about money.
+            ("1.000 eur to usd", "1.250,00 USD"),
+            ("1,234 eur to eur", "1,23 EUR"),
+            ("1.500 * 2", "3"),
         ],
     );
 }

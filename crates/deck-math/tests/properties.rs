@@ -272,7 +272,7 @@ fn mutated_inputs_never_panic() {
         }
         let input = chars.into_iter().collect::<String>();
         exercise(&session, &input);
-        if let Some(money) = MoneyInput::parse(&input, &[]) {
+        if let Some(money) = MoneyInput::parse(&input, &[], NumberFormat::default()) {
             assert!(
                 money.amount >= 0.0 && !money.currencies.is_empty(),
                 "{input}"

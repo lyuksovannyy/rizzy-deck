@@ -4,6 +4,7 @@
 use crate::currency;
 use crate::date::Date;
 use crate::error::{MathError, MathErrorKind, Span};
+use crate::format::NumberFormat;
 use crate::functions;
 use crate::number::Number;
 
@@ -49,14 +50,22 @@ pub(crate) struct Token {
 }
 
 /// Splits the input into tokens, the last of which is [`Tok::End`].
-pub(crate) fn lex(input: &str) -> Result<Vec<Token>, MathError> {
-    let mut lexer = Lexer {
-        input,
-        chars: input.char_indices().collect(),
-        pos: 0,
-        tokens: Vec::new(),
-        parens: Vec::new(),
-    };
+///
+/// Where money is in the input, `1.000` and `1,000` are read as `format` writes them, so that `1.000 EUR to USD`
+/// is the same amount as `1.000 EUR` alone, see [`crate::MoneyInput`]. Elsewhere a point stays a decimal one.
+pub(crate) fn lex(input: &str, format: NumberFormat) -> Result<Vec<Token>, MathError> {
+    let usual = NumberFormat::default();
+    let tokens = lex_as(input, usual)?;
+    let is_money =
+        |token: &Token| matches!(&token.tok, Tok::Ident(name) if currency::lookup(name).is_some());
+    match format != usual && tokens.iter().any(is_money) {
+        true => lex_as(input, format),
+        false => Ok(tokens),
+    }
+}
+
+fn lex_as(input: &str, format: NumberFormat) -> Result<Vec<Token>, MathError> {
+    let mut lexer = Lexer::new(input, format);
     lexer.run()?;
     let end = input.trim_end().len();
     lexer.tokens.push(Token {
@@ -68,14 +77,8 @@ pub(crate) fn lex(input: &str) -> Result<Vec<Token>, MathError> {
 
 /// Reads the number at the start of the input, by the rules of [`split_decimal`], and returns it with the
 /// length of its text.
-pub(crate) fn leading_number(input: &str) -> Option<(f64, usize)> {
-    let mut lexer = Lexer {
-        input,
-        chars: input.char_indices().collect(),
-        pos: 0,
-        tokens: Vec::new(),
-        parens: Vec::new(),
-    };
+pub(crate) fn leading_number(input: &str, format: NumberFormat) -> Option<(f64, usize)> {
+    let mut lexer = Lexer::new(input, format);
     let starts = lexer.digit_at(0) || (lexer.peek() == Some('.') && lexer.digit_at(1));
     match starts.then(|| lexer.decimal())?.ok()? {
         Tok::Num { value, .. } => Some((value.to_f64(), lexer.offset(lexer.pos))),
@@ -92,6 +95,21 @@ struct Lexer<'a> {
     tokens: Vec<Token>,
     /// For each open parenthesis, whether a comma directly inside it separates arguments.
     parens: Vec<bool>,
+    /// Decides what a single separator before three digits is.
+    format: NumberFormat,
+}
+
+impl<'a> Lexer<'a> {
+    fn new(input: &'a str, format: NumberFormat) -> Self {
+        Self {
+            input,
+            chars: input.char_indices().collect(),
+            pos: 0,
+            tokens: Vec::new(),
+            parens: Vec::new(),
+            format,
+        }
+    }
 }
 
 impl Lexer<'_> {
@@ -489,7 +507,7 @@ impl Lexer<'_> {
             }
             self.pos += 1;
         }
-        let Some((whole, fraction)) = split_decimal(&text) else {
+        let Some((whole, fraction)) = split_decimal(&text, self.format) else {
             return Err(self.error(start, "the separators in this number are ambiguous"));
         };
 
@@ -560,20 +578,23 @@ fn exact(whole: &str, fraction: &str, exponent: i32) -> Option<i128> {
 /// * One kind, several times: it groups.
 /// * A single comma groups if exactly three digits follow one to three others (`1,234`), otherwise it is a
 ///   decimal comma (`3,14`).
-/// * A single point is always decimal.
-fn split_decimal(text: &str) -> Option<(String, &str)> {
+/// * A single point is decimal.
+///
+/// The last two follow `format` where it says something else about a separator that could group: with
+/// `1.234,5` a single point groups in `1.234`, and the comma in `1,234` is decimal.
+fn split_decimal(text: &str, format: NumberFormat) -> Option<(String, &str)> {
+    let could_group = |separator: char| {
+        text.split_once(separator).is_some_and(|(before, after)| {
+            after.len() == 3 && (1..=3).contains(&before.len()) && !before.starts_with('0')
+        })
+    };
     let points = text.matches('.').count();
     let commas = text.matches(',').count();
     let decimal = match (points, commas) {
         (0, 0) => None,
-        (1, 0) => Some('.'),
+        (1, 0) => (format.group_separator != Some('.') || !could_group('.')).then_some('.'),
         (_, 0) => None,
-        (0, 1) => {
-            let (before, after) = text.split_once(',')?;
-            let groups =
-                after.len() == 3 && (1..=3).contains(&before.len()) && !before.starts_with('0');
-            (!groups).then_some(',')
-        }
+        (0, 1) => (format.decimal_separator == ',' || !could_group(',')).then_some(','),
         (0, _) => None,
         _ => {
             let last = text.chars().rfind(|c| matches!(c, '.' | ','))?;
@@ -610,6 +631,10 @@ fn split_decimal(text: &str) -> Option<(String, &str)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn lex(input: &str) -> Result<Vec<Token>, MathError> {
+        super::lex(input, NumberFormat::default())
+    }
 
     fn number(input: &str) -> Option<f64> {
         match lex(input).ok()?.as_slice() {

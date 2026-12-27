@@ -131,7 +131,7 @@ pub(crate) struct Ast {
 
 /// Parses an input. With `units_first`, a name that is both a variable and a unit means the unit.
 pub(crate) fn parse(input: &str, session: &Session, units_first: bool) -> Result<Ast, MathError> {
-    let tokens = lex(input)?;
+    let tokens = lex(input, session.number_format())?;
     let mut parser = Parser {
         tokens,
         pos: 0,
