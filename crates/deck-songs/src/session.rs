@@ -414,6 +414,7 @@ impl Job {
         let mut point = FIRST;
         let mut sent = Duration::ZERO;
         let mut asking: Option<Receiver<Asked>> = None;
+        let mut first: Option<Asked> = None;
         loop {
             if self.cancel.is_cancelled() {
                 return failed(RecognizeError::Cancelled, None);
@@ -431,8 +432,13 @@ impl Job {
                 Some(Err(TryRecvError::Disconnected)) => {
                     return failed(stopped("a bug in this app"), None);
                 }
-                Some(Ok(Asked { signature, result })) => {
+                Some(Ok(asked)) => {
                     asking = None;
+                    let Asked { signature, result } = match first.take() {
+                        // Nothing was sent this time, so what the first request came to stands.
+                        Some(first) if asked.result == Err(RecognizeError::NoMusic) => first,
+                        _ => asked,
+                    };
                     let hint = match &result {
                         Ok(Answer::NoMatch { listen_more }) => *listen_more,
                         Err(
@@ -446,6 +452,7 @@ impl Job {
                         return outcome(result, signature);
                     }
                     point = second_point(sent, heard, hint);
+                    first = Some(Asked { signature, result });
                     self.send(Event::Stage(Stage::ListeningOn));
                 }
             }
@@ -842,6 +849,30 @@ mod tests {
         assert!(asked.len() == 1 && near(asked[0], 5.0), "{asked:?}");
         let time = setup.clock.steady().as_secs_f64();
         assert!(near(time, 7.0), "{time}");
+    }
+
+    #[test]
+    fn a_second_sound_without_music_does_not_hide_the_first_request() {
+        for answer in [no_match(None), Err(ServiceError::Lost)] {
+            let setup = setup(vec![answer.clone()]);
+            // After the first request the other tap is louder, with something that has no peaks.
+            let mut late = vec![0.0; 88_000];
+            late.resize(320_000, 0.9);
+            let sound = setup.sound(vec![music(20 * SECOND), late]);
+            let (stages, outcome) = finish(setup.start(sound).unwrap());
+            assert_eq!(stages[3..], [Stage::ListeningOn, Stage::Asking]);
+            assert_eq!(setup.asked().len(), 1);
+            match answer {
+                Ok(_) => assert_eq!(outcome, Outcome::NotFound),
+                Err(lost) => {
+                    let Outcome::Failed { error, again } = outcome else {
+                        panic!("{outcome:?}");
+                    };
+                    assert_eq!(error, lost.into());
+                    assert!(again.is_some());
+                }
+            }
+        }
     }
 
     #[test]

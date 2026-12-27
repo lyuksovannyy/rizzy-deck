@@ -15,7 +15,7 @@ use deck_core::serde_json::{self, Value, json};
 use std::collections::BTreeMap;
 use std::io::{ErrorKind, Read as _};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use ureq::Agent;
 use ureq::config::AutoHeaderValue;
 use ureq::http::HeaderMap;
@@ -162,7 +162,7 @@ fn exchange(agent: &Agent, request: &Request) -> Result<Reply, ServiceError> {
     }
     let response = call.send(&request.body).map_err(failure)?;
     let status = response.status().as_u16();
-    let retry_after = retry_after(response.headers());
+    let retry_after = retry_after(response.headers(), SystemTime::now());
     let mut body = Vec::new();
     let read = response
         .into_body()
@@ -204,15 +204,59 @@ fn failure(error: ureq::Error) -> ServiceError {
     }
 }
 
-/// The header as seconds. A date, or anything else, counts as the longest pause of our own: that is on
-/// the careful side.
-fn retry_after(headers: &HeaderMap) -> Option<Duration> {
-    let value = headers.get("retry-after")?;
-    let seconds = value
-        .to_str()
-        .ok()
-        .and_then(|text| text.trim().parse().ok());
-    Some(seconds.map_or(LONGEST_PAUSE, Duration::from_secs))
+/// How long the server wants to be left alone: it says that in seconds or as a date. What cannot be read
+/// counts as the longest pause of our own.
+fn retry_after(headers: &HeaderMap, now: SystemTime) -> Option<Duration> {
+    let text = |name| headers.get(name).map(|value| value.to_str().unwrap_or(""));
+    let wait = text("retry-after")?.trim();
+    if let Ok(seconds) = wait.parse() {
+        return Some(Duration::from_secs(seconds));
+    }
+    let Some(until) = date(wait) else {
+        return Some(LONGEST_PAUSE);
+    };
+    // By the server's own clock, if it tells the time: the one here may be wrong.
+    let now = text("date").and_then(date).unwrap_or(now);
+    // A time that is over names no pause.
+    Some(until.duration_since(now).unwrap_or_default())
+}
+
+/// Reads a date as HTTP writes it: "Thu, 24 Dec 2026 21:00:00 GMT". There are two older forms, which
+/// servers must not send any more.
+fn date(text: &str) -> Option<SystemTime> {
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let (_, text) = text.trim().split_once(", ")?;
+    let words: Vec<_> = text.split(' ').collect();
+    let [day, month, year, time, "GMT"] = words[..] else {
+        return None;
+    };
+    let number = |text: &str, most: u64| {
+        let number: Option<u64> = text.parse().ok();
+        number.filter(|number| *number <= most)
+    };
+    let day = number(day, 31).filter(|day| *day > 0)?;
+    let month = MONTHS.iter().position(|name| *name == month)? as u64;
+    let year = number(year, 9999).filter(|year| *year >= 1970)?;
+    let time: Vec<_> = time.split(':').collect();
+    let [hours, minutes, seconds] = time[..] else {
+        return None;
+    };
+    let (hours, minutes) = (number(hours, 23)?, number(minutes, 59)?);
+    // 60 is a leap second.
+    let seconds = number(seconds, 60)?;
+
+    // Counted from March, so that the day that some years have more comes last.
+    let (year, month) = match month {
+        0 | 1 => (year - 1, month + 10),
+        _ => (year, month - 2),
+    };
+    let leap_days = year / 4 - year / 100 + year / 400;
+    // From 1 March of the year 0 to 1970.
+    let days = (365 * year + leap_days + (153 * month + 2) / 5 + day - 1).checked_sub(719_468)?;
+    let seconds = ((days * 24 + hours) * 60 + minutes) * 60 + seconds;
+    UNIX_EPOCH.checked_add(Duration::from_secs(seconds))
 }
 
 impl Reply {
@@ -479,14 +523,57 @@ mod tests {
         for (header, retry_after) in [
             ("", None),
             ("retry-after: 90\r\n", Some(Duration::from_secs(90))),
+            // As a date, three hours after the time of the server.
             (
-                "retry-after: Thu, 24 Dec 2026 21:00:00 GMT\r\n",
-                Some(LONGEST_PAUSE),
+                "date: Thu, 24 Dec 2026 21:00:00 GMT\r\nretry-after: Fri, 25 Dec 2026 00:00:00 GMT\r\n",
+                Some(Duration::from_secs(3 * 3600)),
             ),
             ("retry-after: -1\r\n", Some(LONGEST_PAUSE)),
         ] {
             let (shazam, _received) = replies(http("429 Too Many Requests", header, "wait"));
             assert_eq!(ask(&shazam), Err(ServiceError::TooMany { retry_after }));
+        }
+    }
+
+    #[test]
+    fn a_pause_until_a_date() {
+        let now = date("Thu, 24 Dec 2026 21:00:00 GMT").unwrap();
+        let wait = |value: &str| {
+            let mut headers = HeaderMap::new();
+            let value = ureq::http::HeaderValue::from_bytes(value.as_bytes());
+            headers.insert("retry-after", value.unwrap());
+            retry_after(&headers, now)
+        };
+        let seconds = |seconds| Some(Duration::from_secs(seconds));
+        assert_eq!(wait("Thu, 24 Dec 2026 21:00:07 GMT"), seconds(7));
+        assert_eq!(wait("Sat, 26 Dec 2026 21:00:00 GMT"), seconds(48 * 3600));
+        assert_eq!(wait("Thu, 24 Dec 2026 20:59:59 GMT"), seconds(0));
+        for unreadable in ["soon", "", "é", "Thu, 24 Dec 2026", "1.5"] {
+            assert_eq!(wait(unreadable), Some(LONGEST_PAUSE), "{unreadable}");
+        }
+    }
+
+    #[test]
+    fn dates() {
+        let seconds = |text| Some(date(text)?.duration_since(UNIX_EPOCH).unwrap().as_secs());
+        for (text, expected) in [
+            ("Thu, 01 Jan 1970 00:00:00 GMT", 0),
+            ("Tue, 29 Feb 2000 23:59:59 GMT", 951_868_799),
+            ("Wed, 01 Mar 2000 00:00:00 GMT", 951_868_800),
+            ("Fri, 01 Jan 2027 00:00:00 GMT", 20_819 * 86_400),
+        ] {
+            assert_eq!(seconds(text), Some(expected), "{text}");
+        }
+        for text in [
+            "Thu, 24 Dec 2026 21:00:00 CET",
+            "Thu, 24 Dec 2026 24:00:00 GMT",
+            "Thu, 24 Dez 2026 21:00:00 GMT",
+            "Thu, 00 Dec 2026 21:00:00 GMT",
+            "Thu, 24 Dec 1969 21:00:00 GMT",
+            "Thu, 24 Dec 99999999999999999999 21:00:00 GMT",
+            "Thursday, 24-Dec-26 21:00:00 GMT",
+        ] {
+            assert_eq!(seconds(text), None, "{text}");
         }
     }
 
