@@ -1,6 +1,10 @@
 //! Fixes texts in real editors on a real KDE Plasma, with the palette's real window. Everything else of
 //! the application is made up, so no device is opened. It switches the keyboard layout, presses keys and
-//! uses the clipboard, so it runs only inside of `nested.sh`, and presses keys only through XTEST:
+//! uses the clipboard, so it runs only inside of `nested.sh`, and presses keys only through XTEST.
+//!
+//! No keyboard is read: the reader of typed text gets a pretended one, on which each key is pressed that
+//! goes to the editor.
+//!
 //!
 //! ```sh
 //! cargo build -p rizzy-deck --example fix_layout_session
@@ -28,12 +32,13 @@ mod session {
     use deck_core::keys::Key;
     use deck_input::layouts::LayoutBackend;
     use deck_input::{
-        BackendChoice, FocusedWindow, SimulatorOptions, Stroke, StrokesEnd, open_simulator,
-        open_watcher, own_input,
+        BackendChoice, FocusedWindow, InputSimulator, SimulatorOptions, Stroke, StrokesEnd,
+        open_simulator, open_watcher, own_input,
     };
+    use deck_typing::{FakeSource, Status};
     use rizzy_deck::assets::Assets;
     use rizzy_deck::services::headless::Headless;
-    use rizzy_deck::services::{Backends, FIX, Services};
+    use rizzy_deck::services::{Backends, FIX, LayoutSettings, Request, Services};
     use std::io::{BufRead as _, BufReader};
     use std::path::Path;
     use std::process::{Child, Command, Stdio};
@@ -61,6 +66,15 @@ mod session {
         fn flush(&self) {}
     }
 
+    /// Never uinput: such a device would act on the desktop outside.
+    fn simulator() -> Box<dyn InputSimulator> {
+        let options = SimulatorOptions {
+            backend: BackendChoice::X11,
+            ..SimulatorOptions::default()
+        };
+        open_simulator(options, own_input()).unwrap()
+    }
+
     pub fn main() {
         let is = |name: &str, wanted: &str| std::env::var(name).is_ok_and(|value| value == wanted);
         assert!(
@@ -73,14 +87,7 @@ mod session {
         let folder = tempfile::tempdir().unwrap();
         let app = Headless::prepare(&folder.path().join("deck")).unwrap();
         let backends = Backends {
-            // Never uinput: such a device would act on the desktop outside.
-            input: Some(Arc::new(|| {
-                let options = SimulatorOptions {
-                    backend: BackendChoice::X11,
-                    ..SimulatorOptions::default()
-                };
-                Ok(open_simulator(options, own_input()).unwrap())
-            })),
+            input: Some(Arc::new(|| Ok(simulator()))),
             windows: Some(Arc::new(|| Ok(open_watcher().unwrap()))),
             clipboard_history: Some(Arc::new(|| {
                 Ok(Arc::from(deck_clipboard::backend::open().unwrap()))
@@ -94,6 +101,7 @@ mod session {
         let mut app = app;
         app.run(backends).unwrap();
         let (services, requests) = (app.services.clone(), app.requests.clone());
+        let keyboard = app.keyboard.clone();
         let windows = Arc::new(AtomicUsize::new(0));
         let count = windows.clone();
         gpui_kit::application()
@@ -116,6 +124,8 @@ mod session {
                         let layouts = deck_input::layouts::open().unwrap();
                         Try {
                             services,
+                            keyboard,
+                            user: Mutex::new(simulator()),
                             layouts,
                             window,
                             windows,
@@ -208,8 +218,39 @@ mod session {
         }
     }
 
+    /// One more window, which takes the keyboard while it is there.
+    struct Other(Child);
+
+    impl Other {
+        fn open() -> Self {
+            // With an id of its own, or GTK would open the window in the first process.
+            let script = "import gi\n\
+                gi.require_version('Gtk', '4.0')\n\
+                from gi.repository import Gtk\n\
+                app = Gtk.Application(application_id='org.rizzydeck.Other')\n\
+                open = lambda app: Gtk.ApplicationWindow(application=app).present()\n\
+                app.connect('activate', open)\n\
+                app.run()\n";
+            let mut command = Command::new("python3");
+            command.args(["-c", script]).stdin(Stdio::null());
+            command.stdout(Stdio::null()).stderr(Stdio::null());
+            Self(command.spawn().unwrap())
+        }
+    }
+
+    impl Drop for Other {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
     struct Try {
         services: Services,
+        /// What the reader of typed text reads.
+        keyboard: FakeSource,
+        /// Presses what the user presses, of which the services know nothing.
+        user: Mutex<Box<dyn InputSimulator>>,
         layouts: Box<dyn LayoutBackend>,
         window: Editor,
         windows: Arc<AtomicUsize>,
@@ -286,7 +327,138 @@ mod session {
             let engine = self.services.clipboard.engine().unwrap();
             let kept = engine.snapshot().len();
             assert_eq!(kept, 0, "the history has only what others copied");
+            self.typed();
+            self.until("the clipboard is back", is_mine);
             println!("== all of it works");
+        }
+
+        /// What was just typed.
+        fn typed(&self) {
+            use Key::{A, B, D, Enter, F, G, H, I, K, L, N, O, R, Space, T, U, V, X, Y};
+            const GREETING: [Key; 10] = [G, H, B, D, T, N, Space, V, B, H];
+            println!("== what was just typed is fixed without a selection");
+            self.empty(0);
+            let typing = &self.services.typing;
+            (self.services.settings)
+                .update::<LayoutSettings>(|it| it.fix_typed = true)
+                .unwrap();
+            self.is_read();
+            self.type_as_user(&GREETING);
+            self.command();
+            self.until("the layout", || self.layouts.active().unwrap() == Some(1));
+            self.is_there("привет мир");
+
+            println!("== what is typed next comes out right, and is typed text again");
+            self.is_read();
+            self.type_as_user(&[Space, V, B, H]);
+            self.is_there("привет мир мир");
+
+            println!("== pressing again takes it back");
+            self.empty(0);
+            self.is_read();
+            self.type_as_user(&GREETING);
+            for layout in [1, 0, 1, 0] {
+                self.command();
+                self.until("the layout", || {
+                    self.layouts.active().unwrap() == Some(layout)
+                });
+                std::thread::sleep(Duration::from_secs(1));
+            }
+            self.is_there("ghbdtn vbh");
+
+            println!("== from the palette, which is above the editor");
+            self.empty(0);
+            self.is_read();
+            self.type_as_user(&GREETING);
+            self.services.request(Request::ShowPalette);
+            self.until("the palette opens", || self.open_windows() == 1);
+            std::thread::sleep(Duration::from_secs(1));
+            assert!(!self.keyboard.is_read());
+            let name = [
+                F,
+                I,
+                X,
+                Space,
+                K,
+                Key::E,
+                Y,
+                B,
+                O,
+                A,
+                R,
+                D,
+                Space,
+                L,
+                A,
+                Y,
+                O,
+                U,
+                T,
+            ];
+            self.type_as_user(&name);
+            std::thread::sleep(SETTLE);
+            self.type_as_user(&[Enter]);
+            self.until("the palette closes", || self.open_windows() == 0);
+            self.is_there("привет мир");
+            self.until("the layout", || self.layouts.active().unwrap() == Some(1));
+
+            println!("== another window in front ends the reading, and the text is forgotten");
+            self.empty(0);
+            self.is_read();
+            self.type_as_user(&GREETING);
+            {
+                let _other = Other::open();
+                self.until("the other window", || {
+                    typing.settle();
+                    self.focused()
+                        .is_none_or(|it| it.pid != Some(self.window.child.id()))
+                });
+            }
+            self.until("the editor again", || {
+                self.focused()
+                    .is_some_and(|it| it.pid == Some(self.window.child.id()))
+            });
+            self.is_read();
+            self.command();
+            std::thread::sleep(Duration::from_secs(2));
+            self.is_there("ghbdtn vbh");
+        }
+
+        /// Waits until what is typed is read. The clock of the reader only moves by hand.
+        fn is_read(&self) {
+            let typing = &self.services.typing;
+            self.until("the reader reads", || {
+                typing.settle();
+                self.keyboard.advance(Duration::from_millis(100));
+                typing.settle();
+                typing.status() == Status::Reading && self.keyboard.is_read()
+            });
+            // For so long a key may be an echo of ours.
+            std::thread::sleep(Duration::from_millis(150));
+        }
+
+        /// Types in the editor and on the keyboard that is read.
+        fn type_as_user(&self, keys: &[Key]) {
+            for key in keys {
+                let stroke = Stroke {
+                    key: *key,
+                    shift: false,
+                    alt_gr: false,
+                };
+                let pressed = self.user.lock().unwrap().strokes(&[stroke], &mut || true);
+                assert!(matches!(pressed.end, StrokesEnd::Done));
+                self.keyboard.tap(*key);
+                self.services.typing.settle();
+                self.keyboard.advance(Duration::from_millis(100));
+                self.services.typing.settle();
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            std::thread::sleep(SETTLE);
+        }
+
+        fn command(&self) {
+            let command = Invocation::new(FIX);
+            self.services.commands.invoke(&command).unwrap();
         }
 
         fn open_windows(&self) -> usize {
@@ -308,8 +480,7 @@ mod session {
         /// Selects with these keys, and runs the command.
         fn fix(&self, keys: &str) {
             self.keys(keys);
-            let command = Invocation::new(FIX);
-            self.services.commands.invoke(&command).unwrap();
+            self.command();
         }
 
         fn keys(&self, keys: &str) {
