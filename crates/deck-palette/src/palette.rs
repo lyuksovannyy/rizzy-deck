@@ -2,7 +2,7 @@
 
 use crate::apps::{self, AppCatalog};
 use crate::browsers::{self, BrowserCatalog, BrowserId};
-use crate::item::{Action, Item, Section, View};
+use crate::item::{Action, FixedText, Item, Section, View};
 use crate::open::{OpenError, Opener, SystemOpener};
 use crate::provider::{Cancelled, Deliver, Provider, Sink, StreamProvider, StreamSink, Worker};
 use crate::providers::{
@@ -122,6 +122,11 @@ pub enum Performed {
     Changed,
     /// Put this on the clipboard and close the palette.
     CopyText(String),
+    /// Close the palette, paste this into the window that has the keyboard then, and switch the
+    /// keyboard layout if it names one.
+    PasteText(FixedText),
+    /// Put this on the clipboard, close the palette, and switch the keyboard layout.
+    CopyAndSwitch(FixedText),
     /// Replace the text of the input, with the cursor at the end.
     SetQuery(String),
     /// Go to this screen.
@@ -347,6 +352,8 @@ impl Palette {
                 Performed::Changed
             }
             Action::CopyText(text) => Performed::CopyText(text.clone()),
+            Action::PasteText(fixed) => Performed::PasteText(fixed.clone()),
+            Action::CopyAndSwitch(fixed) => Performed::CopyAndSwitch(fixed.clone()),
             Action::SetQuery(text) => Performed::SetQuery(text.clone()),
             Action::PushView(view) => Performed::PushView(view.clone()),
         })
