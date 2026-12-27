@@ -567,11 +567,14 @@ impl RecorderPage {
             div()
                 .w(u(if is_wide { 116.0 } else { 152.0 }))
                 .when(is_locked, |this| this.opacity(DISABLED))
-                .child(
+                .child(crate::ui::wheel_slider(
+                    &fields.opacity,
+                    (!is_locked).then_some(1.0),
                     Slider::new(&fields.opacity)
                         .disabled(is_locked)
                         .accessibility_label("Opacity"),
-                )
+                    cx,
+                ))
                 .into_any_element(),
             // As wide as "100 %", so that nothing moves with the number.
             div()

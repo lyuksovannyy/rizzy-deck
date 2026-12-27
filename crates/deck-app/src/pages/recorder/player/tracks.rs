@@ -255,31 +255,30 @@ impl RecordingPlayer {
         let offer = self.sound_switch(at, sound);
         let switch = self.render_switch(index, state, &name, offer, cx);
         let with = ProblemWith::Sound(sound.id.clone());
-        let middle =
-            if let Some(problem) = self.problem_with(&with) {
-                self.render_problem(index, "Can\u{2019}t play this sound", problem, cx)
-            } else {
-                let slider = self.volume_of(sound, track.volume_db, window, cx);
-                let size = (!is_narrow).then(|| {
-                    let size = match sound.in_tile {
-                        Some(_) => String::new(),
-                        None => bytes(sound.bytes),
-                    };
-                    about(size, cx).w(u(56.0)).text_right()
-                });
-                let width = if is_narrow { 64.0 } else { 104.0 };
-                div()
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .gap(u(8.0))
-                    .child(div().w(u(width)).flex_none().child(
-                        Slider::new(&slider).accessibility_label(format!("Volume of {name}")),
-                    ))
-                    .child(about(decibels(track.volume_db), cx).w(u(56.0)).text_right())
-                    .children(size)
-                    .into_any_element()
-            };
+        let middle = if let Some(problem) = self.problem_with(&with) {
+            self.render_problem(index, "Can\u{2019}t play this sound", problem, cx)
+        } else {
+            let slider = self.volume_of(sound, track.volume_db, window, cx);
+            let look = Slider::new(&slider).accessibility_label(format!("Volume of {name}"));
+            let slider = crate::ui::wheel_slider(&slider, 1.0, look, cx);
+            let size = (!is_narrow).then(|| {
+                let size = match sound.in_tile {
+                    Some(_) => String::new(),
+                    None => bytes(sound.bytes),
+                };
+                about(size, cx).w(u(56.0)).text_right()
+            });
+            let width = if is_narrow { 64.0 } else { 104.0 };
+            div()
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap(u(8.0))
+                .child(div().w(u(width)).flex_none().child(slider))
+                .child(about(decibels(track.volume_db), cx).w(u(56.0)).text_right())
+                .children(size)
+                .into_any_element()
+        };
         let what = (sign, &*sound.label, is_heard);
         self.render_row(
             (index, Entry::Sound(at)),

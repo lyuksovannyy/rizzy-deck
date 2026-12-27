@@ -1042,7 +1042,7 @@ impl RadialPage {
     fn size_menu(&mut self, size: f64, cx: &mut Context<Self>) {
         // The slider also reports what it was given.
         let current = self.menu().map(|menu| size_of(&menu.appearance));
-        if current.is_none_or(|current| (current - size).abs() < 0.01) {
+        if current.is_none_or(|current| (current - size).abs() < 1e-4) {
             self.sizing = None;
             return;
         }

@@ -145,13 +145,14 @@ impl RecordingPlayer {
                     .gap(u(4.0))
                     .children(self.render_layouts(cx))
                     .child(mute)
-                    .child(
-                        div()
-                            .w(u(VOLUME))
-                            .flex_none()
-                            .px(u(4.0))
-                            .child(Slider::new(&self.volume).accessibility_label(volume_name)),
-                    )
+                    .child(div().w(u(VOLUME)).flex_none().px(u(4.0)).child(
+                        crate::ui::wheel_slider(
+                            &self.volume,
+                            0.01,
+                            Slider::new(&self.volume).accessibility_label(volume_name),
+                            cx,
+                        ),
+                    ))
                     .children(full),
             );
         div()
@@ -209,6 +210,26 @@ impl RecordingPlayer {
                 .into_any_element()
         });
         arrange.into_iter().chain([pick]).collect()
+    }
+
+    /// Lets Ctrl and the wheel go through the recording by the second.
+    fn turning(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let (shown, turned) = (cx.weak_entity(), cx.weak_entity());
+        let position = |player: &Self| player.position.as_secs_f64();
+        crate::ui::wheel::Turning::new(
+            cx.entity_id(),
+            0,
+            move |cx| (shown.upgrade()).map_or(0.0, |player| position(player.read(cx))),
+            0.0..=self.length().as_secs_f64(),
+            1.0,
+            move |to, _, cx| {
+                // Fails when the player is gone.
+                let _ = turned.update(cx, |player, cx| {
+                    player.seek(Duration::from_secs_f64(to), Seek::Exact, cx);
+                });
+            },
+        )
+        .layer()
     }
 
     /// The bar that shows the time and changes it.
@@ -332,6 +353,7 @@ impl RecordingPlayer {
                         .inset_0(),
                     ),
             )
+            .child(self.turning(cx))
             .into_any_element()
     }
 

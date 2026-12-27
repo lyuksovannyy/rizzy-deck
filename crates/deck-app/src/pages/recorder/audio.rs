@@ -287,9 +287,12 @@ impl RecorderPage {
                     .flex()
                     .items_center()
                     .gap(u(12.0))
-                    .child(div().flex_1().min_w_0().child(
+                    .child(div().flex_1().min_w_0().child(crate::ui::wheel_slider(
+                        &slider,
+                        1.0,
                         Slider::new(&slider).accessibility_label(format!("Volume of {name}")),
-                    ))
+                        cx,
+                    )))
                     .child(
                         div()
                             .w(u(VALUE))
