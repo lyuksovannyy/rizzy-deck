@@ -133,6 +133,7 @@ done
 
 # The names and aliases in the emoji picker are under these, which ask to come along.
 NOTICES="$APPDIR/usr/share/licenses/rizzy-deck"
+install -Dm644 "$ROOT/LICENSE" "$NOTICES/LICENSE"
 install -Dm644 "$ROOT/crates/deck-emoji/data/LICENSE-UNICODE.txt" "$NOTICES/emoji-unicode.txt"
 install -Dm644 "$ROOT/crates/deck-emoji/data/LICENSE-ALIASES.txt" "$NOTICES/emoji-aliases.txt"
 
