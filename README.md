@@ -121,10 +121,13 @@ Arch does not start on Debian 13 or Ubuntu 24.04. The script says so, and instal
 - **Texts on recordings**: press T while editing to put a text on a video, from the picture that is shown. Move
   it on the video, pull its corners and sides, and drag its bar on the timeline. It is saved into the file of the
   video it is on, looking as it does in the player; that video is encoded again, the others are not.
+  A right click on a text, in the video, the list or the timeline, or Shift+F10 opens what can be done with it.
 - **Effects on recordings**: under Effects, each video has brightness, contrast, saturation, blur and a crop, and
   each sound a volume, "Reduce noise" and "Even out volume", also a sound inside a video. The whole recording can
   fade in and out, and a video or a sound can be left out of what is saved. You see and hear every change at once,
-  and the saved files look and sound the same. Blurred text can sometimes still be read: crop away what is secret.
+  and the saved files look and sound the same. A changed sound keeps its sample rate, and mono stays mono. A file
+  that ends before its time is not saved as if it were whole. Blurred text can sometimes still be read: crop away
+  what is secret.
 - **Virtual camera**: other programs see the scene, or another one of your scenes, as a webcam.
 - **AI**: the Anthropic API, any OpenAI-compatible server (OpenAI, OpenRouter, Ollama, LM Studio and others),
   and command line tools such as `claude` and `codex`.
