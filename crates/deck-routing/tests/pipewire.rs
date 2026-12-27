@@ -266,7 +266,6 @@ fn a_rule_moves_a_stream_when_it_appears() {
     eventually("the move back", || on(&ruled, &game));
 }
 
-/// Leaves devices behind. Only does so for the test below.
 /// A script stands in for the launcher, and its child for the game.
 #[test]
 #[ignore = "needs the session of private-pipewire.sh"]
@@ -329,6 +328,7 @@ fn private_a_rule_for_a_launcher_moves_what_it_starts() {
     backend.remove_device(&hardware).unwrap();
 }
 
+/// Leaves devices behind. Only does so for the test below.
 #[test]
 #[ignore = "a helper of another test"]
 fn crash() {

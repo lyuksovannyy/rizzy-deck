@@ -130,6 +130,21 @@ fn a_game_is_below_its_launcher() {
     assert_eq!(launcher(&processes, 21), None);
 }
 
+/// Heroic was added to Steam, and has started a game. A rule for either finds it, so the list decides.
+#[test]
+fn the_nearest_of_two_launchers_has_started_a_game() {
+    let processes = with_steam();
+    processes.start(20, 10, 200, "heroic", &["/opt/Heroic/heroic"]);
+    processes.start(21, 20, 201, "game", &["/opt/game"]);
+    // Heroic has it from Steam, and hands it on.
+    processes.mark(21, "SteamAppId", "0");
+    processes.mark(21, "SteamGameId", "1234567890");
+    assert_eq!(kin(&processes, 21, "Heroic"), Some(Kinship::Parent(1)));
+    assert_eq!(kin(&processes, 21, "Steam"), Some(Kinship::Parent(2)));
+    assert_eq!(launcher(&processes, 21), Some("Heroic Games Launcher"));
+    assert_eq!(launcher(&processes, 20), Some("Steam"));
+}
+
 #[test]
 fn a_launcher_is_found_by_the_name_it_shows() {
     let processes = Arc::new(FakeProcesses::default());
