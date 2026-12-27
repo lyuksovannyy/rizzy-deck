@@ -5,6 +5,7 @@
 //! holds up the mix.
 
 use crate::config::{ChannelId, MixId};
+use crate::handle::Endpoint;
 use deck_core::flume;
 use deck_core::media::{AudioChunk, AudioFormat, AudioRx, AudioTx, audio_channel};
 use std::sync::Arc;
@@ -60,6 +61,7 @@ impl TapPoint {
 #[derive(Debug)]
 pub struct Tap {
     receiver: AudioRx,
+    point: TapPoint,
     dropped: Arc<AtomicU64>,
 }
 
@@ -72,6 +74,14 @@ impl Tap {
     /// Only the receiver, for code that takes an [`AudioRx`].
     pub fn into_receiver(self) -> AudioRx {
         self.receiver
+    }
+
+    /// What to ask [`MixerHandle::stream_status`](crate::MixerHandle::stream_status) for: the device
+    /// behind this sound. The chunks do not tell whether it is open, as they are silent until then.
+    ///
+    /// `None` for a mix. A channel that uses no device is [`Idle`](crate::StreamState::Idle) for ever.
+    pub fn endpoint(&self) -> Option<Endpoint> {
+        self.point.channel().map(Endpoint::Channel)
     }
 
     /// Frames lost so far because the receiver was not read fast enough.
@@ -192,7 +202,12 @@ pub(crate) fn tap(
         chunk_frames: format.frames_in(CHUNK).max(1),
         dropped: dropped.clone(),
     };
-    (writer, reader, Tap { receiver, dropped })
+    let tap = Tap {
+        receiver,
+        point,
+        dropped,
+    };
+    (writer, reader, tap)
 }
 
 impl TapReader {

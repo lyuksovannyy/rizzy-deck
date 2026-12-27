@@ -11,6 +11,7 @@
 //! - [`Chain`] runs effects in a row in the audio callback, and [`ChainHandle`] edits it from any
 //!   other thread without locks and without clicks. See [`chain`] for how.
 //! - [`meter`] and [`mod@spectrum`] measure levels, EBU R128 loudness and the spectrum for the UI.
+//! - [`analysis`] looks at a recorded sound as a whole, for recognizing songs.
 //! - [`presets`] holds the built-in microphone and voice-changer chains, and loads and saves the
 //!   user's own.
 //!
@@ -48,6 +49,7 @@
 #[macro_use]
 mod params;
 
+pub mod analysis;
 pub mod chain;
 mod config;
 mod effect;

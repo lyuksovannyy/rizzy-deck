@@ -743,6 +743,32 @@ mod tests {
         assert!(matches!(state, StreamState::Running { name, .. } if name == "speakers"));
     }
 
+    /// A tap is silent until its device is open, so whoever has it asks for the state.
+    #[test]
+    fn a_tap_tells_which_device_it_waits_for() {
+        let mut rig = Rig::new();
+        rig.world.plug("laptop", Direction::Input, true);
+        let tap = (rig.handle)
+            .capture_device(DeviceSelection::Id(id("usb")))
+            .unwrap();
+        let handle = rig.handle.clone();
+        let state = |tap: &crate::Tap| handle.stream_status(tap.endpoint().unwrap()).state;
+        assert_eq!(state(&tap), StreamState::Idle);
+        rig.after(0.0);
+        assert!(matches!(state(&tap), StreamState::Waiting(reason) if reason.contains("usb")));
+        rig.world.plug("usb", Direction::Input, false);
+        rig.after(1.1);
+        assert!(matches!(state(&tap), StreamState::Running { name, .. } if name == "usb"));
+
+        let mic = rig.mic(DeviceSelection::Id(id("laptop")));
+        rig.after(0.1);
+        let channel = rig.handle.tap(TapPoint::ChannelPreFader(mic)).unwrap();
+        assert_eq!(channel.endpoint(), Some(Endpoint::Channel(mic)));
+        assert!(matches!(state(&channel), StreamState::Running { name, .. } if name == "laptop"));
+        let mix = rig.handle.tap(TapPoint::Mix(MixId::Monitor)).unwrap();
+        assert_eq!(mix.endpoint(), None);
+    }
+
     #[test]
     fn a_chosen_device_is_waited_for_and_never_replaced() {
         let mut rig = Rig::new();

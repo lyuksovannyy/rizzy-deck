@@ -46,6 +46,7 @@ GPUI. Every other crate is UI-free, so it builds and tests in seconds.
 | `deck-audio` | Devices, streams, resampling, the mixer graph (channels; monitor, stream and microphone mixes), meters |
 | `deck-routing` | Virtual audio devices, per-app stream routing, microphone rules per OS |
 | `deck-soundboard` | Sound library, decoding, playback voices |
+| `deck-songs` | Song recognition: the signature of a sound (`data/NOTICE.txt` says what it was written from: keep to that, and never look at SongRec's code), the request to Shazam with its limits (no test, script or agent ever sends one: use `deck_songs::fake`), songs, music providers and the addresses they make, the history of recognized songs |
 | `deck-capture` | Screen, window, camera and audio capture per OS, and single pictures of the screen |
 | `deck-recorder` | Scenes, compositor, encoders, per-source recording, instant replay, playing and editing recordings (`takes`) |
 | `deck-vcam` | Virtual camera output |
