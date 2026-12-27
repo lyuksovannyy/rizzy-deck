@@ -2,8 +2,11 @@ use super::*;
 use crate::ffmpeg::Ffmpeg;
 use crate::manifest::{MANIFEST_FILE, ManifestTrack, TrackKind};
 use crate::settings::RecorderSettings;
+use crate::takes::draw::difference;
 use crate::takes::fake::{FakeFile, FakeMedia, FakeWriter};
-use crate::takes::{EDITS_FILE, FfmpegMedia, FfmpegWriter, OpenedTake};
+use crate::takes::{
+    DrawAsk, EDITS_FILE, FfmpegMedia, FfmpegWriter, OpenedTake, PictureAsk, TextLayer, VideoDrawer,
+};
 use crate::{EncoderCatalog, EncoderPreference, VideoCodec};
 use std::cell::Cell;
 use std::collections::BTreeMap;
@@ -302,6 +305,36 @@ fn only_what_changes_is_replaced() {
     assert_eq!(rig.text(FILES[1]), "nothing");
     let manifest = Manifest::load(&rig.folder).unwrap();
     assert_eq!((manifest.duration_ms, manifest.tracks.len()), (10_000, 3));
+}
+
+#[test]
+fn a_text_changes_only_the_file_of_its_video() {
+    let rig = Rig::new();
+    let mut edit = Edit::default();
+    let text = TextLayer::new("Screen 2", SECOND, 10 * SECOND);
+    edit.texts.push(text.clone());
+    // On a video that is gone, or left out, it is in no file.
+    edit.texts.push(TextLayer {
+        tile: "Screen 3".into(),
+        ..text
+    });
+    let saved = rig.save(edit.clone(), SaveTo::NewVersion);
+    let asked = rig.writer.asked();
+    assert_eq!(asked.len(), 1);
+    assert_eq!(asked[0].0.file, rig.folder.join(FILES[1]));
+    assert_eq!(asked[0].0.video, "Screen 2");
+    let read = |file: &PathBuf| fs::read_to_string(file).unwrap();
+    assert_eq!(read(&saved.files[0]), "original 0");
+    assert_ne!(read(&saved.files[1]), "original 1");
+    // The version knows its texts, so it can be edited again.
+    let opened = rig.open();
+    assert_eq!(opened.edits.versions[0].edit.as_ref(), Some(&edit));
+
+    // In place the file with the text is another one, and what is drawn is no change any more.
+    rig.save(edit, SaveTo::InPlace { version: None });
+    assert_eq!(rig.text(FILES[0]), "original 0");
+    assert_ne!(rig.text(FILES[1]), "original 1");
+    assert!(rig.open().edits.draft.is_empty());
 }
 
 /// The whole folder is the same afterwards, whichever file fails or is the one at which the user gives up.
@@ -633,7 +666,7 @@ fn real(folder: &Path) -> (FfmpegMedia, FfmpegWriter) {
 
 /// When the first flash or click in each file of a take begins, in seconds, by reading it from its start.
 fn first_events(media: &FfmpegMedia, take: &Take) -> Vec<f64> {
-    use crate::takes::{PictureAsk, SoundAsk, SoundInput};
+    use crate::takes::{SoundAsk, SoundInput};
     let mut found = Vec::new();
     for tile in &take.tiles {
         let part = &tile.parts[0];
@@ -794,6 +827,77 @@ fn saved_for_real(encoder: EncoderPreference, codec: VideoCodec) {
         &mut |_| {},
     );
     assert_eq!(Manifest::load(&folder).unwrap().duration_ms, 3500);
+}
+
+/// A text on the second video is in its file as the player shows it, and in no other.
+#[test]
+#[ignore = "needs ffmpeg and a font on the system; private: only files it makes itself"]
+fn a_text_is_only_in_the_file_of_its_video_for_real() {
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path().join("take");
+    let (media, writer) = real(&folder);
+    let halt = Halt::default();
+    let mut take = Take::load(&folder, &Manifest::load(&folder).unwrap()).unwrap();
+    assert!(take.measure(&media, &halt).is_empty());
+    let mut edit = trim(1500, 9000);
+    let mut text = TextLayer::new("Screen 2", 2 * SECOND, take.length);
+    (text.text, text.end_ms) = ("Only here".into(), 4000);
+    edit.texts.push(text);
+    let job = SaveJob {
+        store: TakeStore::open(&folder, false).store,
+        take: Arc::new(take.clone()),
+        copied: None,
+        edit: Arc::new(edit.clone()),
+        to: SaveTo::NewVersion,
+    };
+    let settings = FileSettings::from(&RecorderSettings {
+        encoder: EncoderPreference::Software,
+        ..RecorderSettings::default()
+    });
+    let end = save(&media, &writer, &settings, &job, &halt, &mut |_| {}).unwrap();
+    assert!(matches!(end, SaveEnd::Saved(Saved { damage: None, .. })));
+    let opened = TakeStore::open(&folder, false);
+    let (place, manifest) = opened.store.version(&opened.edits.versions[0]).unwrap();
+    let mut new = Take::load(&place, &manifest).unwrap();
+    assert!(new.measure(&media, &halt).is_empty());
+
+    let look = |take: &Take, tile: usize, edit: &Edit, millis: u64| {
+        let at = Duration::from_millis(millis);
+        let video = take.tiles[tile].video_at(at).unwrap();
+        let size = video.canvas(edit);
+        let part = &take.tiles[tile].parts[0];
+        let ask = PictureAsk {
+            file: part.file.clone(),
+            file_start: part.file_start,
+            at,
+            rate: crate::FrameRate::FPS_30,
+            size,
+            use_hardware: false,
+        };
+        let picture = media.pictures(&ask).unwrap().next().unwrap().unwrap();
+        let length = take.length;
+        let ask = DrawAsk {
+            edit,
+            video,
+            size,
+            length,
+            at,
+        };
+        VideoDrawer::new().draw(&ask, &picture).unwrap()
+    };
+    let nothing = Edit::default();
+    for (at, has_text) in [(1700, false), (2500, true), (3900, true), (4500, false)] {
+        for tile in 0..2 {
+            let shown = look(&take, tile, &edit, at);
+            let saved = look(&new, tile, &nothing, at - 1500);
+            let (_, mean) = difference(&shown, &saved);
+            assert!(mean < 1.0, "video {tile} at {at}: {mean}");
+            // Everything but the text is black then.
+            let bright = saved.data().as_chunks::<4>().0.iter();
+            let bright = bright.filter(|pixel| pixel[1] > 200).count();
+            assert_eq!(bright > 100, has_text && tile == 1, "video {tile} at {at}");
+        }
+    }
 }
 
 /// In each of these files a part is overwritten, or the end is missing. ffmpeg calls all of that a success.

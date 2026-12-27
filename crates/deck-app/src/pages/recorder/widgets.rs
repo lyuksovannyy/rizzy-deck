@@ -274,7 +274,8 @@ pub fn slim_note(
 ) -> AnyElement {
     let tokens = cx.tokens();
     let matter = matter.into();
-    let whole = SharedString::from(format!("{matter} {}", fix.into()));
+    let whole = format!("{matter} {}", fix.into());
+    let whole = SharedString::from(whole.trim_end().to_owned());
     let (sign, role) = match tone {
         Tone::Problem => (icon("triangle-alert", 14.0, tokens.danger), Role::Alert),
         Tone::Info => (icon("info", 14.0, tokens.text_secondary), Role::Note),

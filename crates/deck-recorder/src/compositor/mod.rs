@@ -79,12 +79,12 @@ fn step_back() {
     }
 }
 
-/// Calls `work(first row, rows)` for all bands of a picture whose rows have `row_len` bytes.
-fn parallel_bands(
+/// Calls `work(first row, rows)` for all bands of a picture whose rows have `row_len` bytes, or other values.
+pub(crate) fn parallel_bands<T: Send>(
     purpose: Purpose,
-    out: &mut [u8],
+    out: &mut [T],
     row_len: usize,
-    work: impl Fn(usize, &mut [u8]) + Sync,
+    work: impl Fn(usize, &mut [T]) + Sync,
 ) {
     let bands = out.len() / row_len.max(1) / BAND;
     let pool = match purpose {
@@ -136,7 +136,7 @@ impl BufferPool {
     }
 
     /// Takes a buffer back that was not shared.
-    fn give(&self, data: Vec<u8>) {
+    pub fn give(&self, data: Vec<u8>) {
         let mut free = self.free.lock();
         if data.capacity() > 0 && free.len() < Self::KEEP {
             free.push(data);

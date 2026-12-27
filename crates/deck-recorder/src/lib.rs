@@ -164,7 +164,7 @@ pub mod takes;
 mod timeline;
 mod track;
 
-pub use builtin::BuiltinSources;
+pub use builtin::{BuiltinSources, font_families};
 pub use compositor::Compositor;
 pub use encoder::{
     AUDIO_BITRATES, AudioCodec, AudioFileFormat, AudioSupport, Backend, BitDepth, Encoder,

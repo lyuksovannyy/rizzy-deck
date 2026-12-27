@@ -1,4 +1,5 @@
-//! A strip of time with small pictures and sounds, and an edge at either end that is dragged to cut something off.
+//! A strip of time with small pictures and sounds, an edge at either end that is dragged to cut something off, and
+//! bars for what is there only for a while.
 //!
 //! It knows times, pictures and sounds, and nothing about recordings or players: whoever has one tells it what to
 //! show and does what its [`TimelineEvent`]s ask for. All times count from the start of what is shown, uncut.
@@ -6,12 +7,13 @@
 use super::text::clock;
 use crate::builtin_keys::{self as all, BuiltinKey};
 use crate::theme::{ActiveTokens as _, radius, text, to_px, u};
-use crate::ui::{DISABLED, SteadyTooltip as _};
+use crate::ui::{DISABLED, EntryMenu as _, SteadyTooltip as _};
 use deck_recorder::FrameRate;
 use deck_recorder::takes::{KeyPictures, MIN_LENGTH};
 use deck_soundboard::Waveform;
 use gpui_kit::accesskit::ActionData;
 use gpui_kit::base::TestSupportExt as _;
+use gpui_kit::component::menu::PopupMenu;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -26,6 +28,18 @@ use std::time::Duration;
 const RULER: f32 = 20.0;
 const STRIP: f32 = 44.0;
 const SOUND: f32 = 20.0;
+/// The height of each where there are more than [`MANY`].
+const LOW_SOUND: f32 = 13.0;
+const MANY: usize = 3;
+/// The height of a row of bars, and of a bar in it.
+const BARS: f32 = 20.0;
+const BAR_HEIGHT: f32 = 16.0;
+/// How many rows there are at most. More bars at the same time lie on each other.
+const BAR_ROWS: usize = 3;
+/// How much of either end of a bar moves only that end, unless the bar is too short for it.
+const BAR_END: f32 = 6.0;
+/// How far the pointer goes before a click on a bar becomes a drag, in pixels.
+const SHAKE: f32 = 3.0;
 /// The space at the left and right. The edges reach into it.
 const INSET: f32 = 8.0;
 /// The width of what the pointer can take hold of.
@@ -82,8 +96,50 @@ pub enum TimelineEvent {
         at: Duration,
         is_held: bool,
     },
+    /// This bar was clicked.
+    Pick { bar: usize },
+    /// Let a bar go from here to there.
+    Bar {
+        bar: usize,
+        from: Duration,
+        to: Duration,
+        is_held: bool,
+    },
     /// The pointer or the key was let go of.
     Released,
+}
+
+/// Something that is there from one time to another. It is called by its place in the list of them.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Bar {
+    pub title: SharedString,
+    pub time: Range<Duration>,
+    pub is_selected: bool,
+}
+
+/// Adds what can be done with a bar to a menu.
+pub type BarMenu = Rc<dyn Fn(usize, PopupMenu, &mut App) -> PopupMenu>;
+
+/// The row of every bar: the first one that is free then.
+fn rows(bars: &[Bar]) -> Vec<usize> {
+    let mut ends: Vec<Duration> = Vec::new();
+    let mut found = vec![0; bars.len()];
+    let mut order: Vec<usize> = (0..bars.len()).collect();
+    order.sort_by_key(|bar| bars[*bar].time.start);
+    for bar in order {
+        let Range { start, end } = bars[bar].time;
+        let row = match ends.iter().position(|taken| *taken <= start) {
+            Some(row) => row,
+            None if ends.len() < BAR_ROWS => {
+                ends.push(Duration::ZERO);
+                ends.len() - 1
+            }
+            None => BAR_ROWS - 1,
+        };
+        ends[row] = ends[row].max(end);
+        found[bar] = row;
+    }
+    found
 }
 
 /// The times it shows.
@@ -228,11 +284,47 @@ fn stepped(at: Duration, by: i64, rate: Option<FrameRate>, length: Duration) -> 
     time_of(index).min(length)
 }
 
+/// What moves with the pointer that holds a bar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum End {
+    First,
+    Last,
+    Both,
+}
+
+/// Where a bar goes that is moved to `at`: that end, or its start if all of it moves. It keeps the times of pictures,
+/// and a shortest length.
+fn moved_bar(
+    time: &Range<Duration>,
+    end: End,
+    at: Duration,
+    rate: Option<FrameRate>,
+    length: Duration,
+) -> Range<Duration> {
+    let long = time.end.saturating_sub(time.start);
+    match end {
+        End::First => {
+            let last = time.end.saturating_sub(MIN_LENGTH);
+            to_picture(at, rate, length).min(last)..time.end
+        }
+        End::Last => {
+            let first = time.start + MIN_LENGTH;
+            time.start..to_picture(at, rate, length).max(first).min(length)
+        }
+        End::Both => {
+            let last = length.saturating_sub(long);
+            let start = to_picture(at.min(last), rate, length).min(last);
+            start..start + long
+        }
+    }
+}
+
 /// What the pointer holds.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Grab {
     Time,
     Edge(Edge),
+    Bar(usize, End),
 }
 
 struct Held {
@@ -241,6 +333,8 @@ struct Held {
     off: Pixels,
     /// What an edge jumps to.
     snaps: Vec<Duration>,
+    pressed: Pixels,
+    has_moved: bool,
 }
 
 /// See the [module](self).
@@ -252,6 +346,10 @@ pub struct Timeline {
     /// Whether there are pictures, or will be.
     has_pictures: bool,
     sounds: Vec<Sound>,
+    bars: Vec<Bar>,
+    bar_menu: Option<BarMenu>,
+    /// Where the menu of the selected bar opens for a key. It never has the keyboard.
+    bar_mark: FocusHandle,
     span: Span,
     held: Option<Held>,
     /// Where the time was drawn last.
@@ -277,6 +375,9 @@ impl Timeline {
             pictures: None,
             has_pictures,
             sounds: Vec::new(),
+            bars: Vec::new(),
+            bar_menu: None,
+            bar_mark: cx.focus_handle(),
             span: Span::whole(Duration::ZERO),
             held: None,
             area: Rc::default(),
@@ -347,6 +448,29 @@ impl Timeline {
         }
     }
 
+    pub fn set_bars(&mut self, bars: Vec<Bar>, cx: &mut Context<Self>) {
+        if self.bars != bars {
+            if self.bars.len() != bars.len()
+                && matches!(&self.held, Some(held) if matches!(held.grab, Grab::Bar(..)))
+            {
+                // It may be another one now.
+                self.held = None;
+            }
+            self.bars = bars;
+            cx.notify();
+        }
+    }
+
+    /// What a right click on a bar offers.
+    pub fn set_bar_menu(&mut self, menu: BarMenu) {
+        self.bar_menu = Some(menu);
+    }
+
+    /// What opens the menu of the selected bar with `ShowContextMenu`, if that is in view.
+    pub fn bar_mark(&self) -> &FocusHandle {
+        &self.bar_mark
+    }
+
     /// Whether one of its edges has the keyboard.
     pub fn has_keyboard(&self, window: &Window) -> bool {
         self.edges.iter().any(|edge| edge.is_focused(window))
@@ -376,7 +500,19 @@ impl Timeline {
         let strip = if self.has_pictures { STRIP } else { 0.0 };
         // Without anything below the numbers there would be nothing to hold.
         let sounds = self.sounds.len().max(usize::from(!self.has_pictures));
-        RULER + strip + SOUND * sounds as f32
+        RULER + strip + self.bars_height() + self.sound_height() * sounds as f32
+    }
+
+    fn sound_height(&self) -> f32 {
+        match self.sounds.len() > MANY {
+            true => LOW_SOUND,
+            false => SOUND,
+        }
+    }
+
+    fn bars_height(&self) -> f32 {
+        let last = rows(&self.bars).into_iter().max();
+        last.map_or(0.0, |last| (last + 1) as f32 * BARS)
     }
 
     // What the user does
@@ -418,13 +554,32 @@ impl Timeline {
         let middle = match grab {
             Grab::Time => x,
             Grab::Edge(edge) => area.left() + area.size.width * self.span.share(self.edge(edge)),
+            Grab::Bar(bar, end) => {
+                let Some(bar) = self.bars.get(bar) else {
+                    return;
+                };
+                let at = match end {
+                    End::Last => bar.time.end,
+                    End::First | End::Both => bar.time.start,
+                };
+                area.left() + area.size.width * self.span.share(at)
+            }
         };
         let marks = self.marks.iter().map(|(at, _)| *at);
         let others = [Duration::ZERO, self.times.now, self.times.length];
+        let mut snaps: Vec<Duration> = marks.chain(others).collect();
+        if let Grab::Bar(own, _) = grab {
+            snaps.extend([self.times.kept.start, self.times.kept.end]);
+            let bars = self.bars.iter().enumerate();
+            let others = bars.filter(|(bar, _)| *bar != own);
+            snaps.extend(others.flat_map(|(_, bar)| [bar.time.start, bar.time.end]));
+        }
         self.held = Some(Held {
             grab,
             off: x - middle,
-            snaps: marks.chain(others).collect(),
+            snaps,
+            pressed: x,
+            has_moved: false,
         });
         if grab == Grab::Time {
             self.drag(x, true, 0.0, cx);
@@ -434,15 +589,41 @@ impl Timeline {
 
     /// Follows the pointer. `reach` is how far an edge jumps, in pixels.
     fn drag(&mut self, x: Pixels, is_held: bool, reach: f32, cx: &mut Context<Self>) {
-        let Some(held) = &self.held else { return };
+        let Some(held) = &mut self.held else { return };
+        let is_bar = matches!(held.grab, Grab::Bar(..));
+        if is_bar && !held.has_moved && (x - held.pressed).abs() < px(SHAKE) {
+            return;
+        }
+        held.has_moved = true;
         let area = self.area.get();
         let width = area.size.width.max(px(1.0));
         let at = self.span.at((x - held.off - area.left()) / width);
+        let reach = f64::from(reach / f32::from(width)) * self.span.across;
+        let reach = Duration::from_secs_f64(reach.max(0.0));
         match held.grab {
             Grab::Time => cx.emit(TimelineEvent::Seek { at, is_held }),
+            Grab::Bar(index, end) => {
+                let Some(bar) = self.bars.get(index) else {
+                    return;
+                };
+                let mut to = snapped(at, &held.snaps, reach);
+                if end == End::Both && to == at {
+                    // Its end can be what jumps.
+                    let long = bar.time.end.saturating_sub(bar.time.start);
+                    to = snapped(at + long, &held.snaps, reach).saturating_sub(long);
+                }
+                let time = moved_bar(&bar.time, end, to, self.rate, self.times.length);
+                if time != bar.time {
+                    cx.emit(TimelineEvent::Bar {
+                        bar: index,
+                        from: time.start,
+                        to: time.end,
+                        is_held,
+                    });
+                }
+            }
             Grab::Edge(edge) => {
-                let reach = f64::from(reach / f32::from(width)) * self.span.across;
-                let at = snapped(at, &held.snaps, Duration::from_secs_f64(reach.max(0.0)));
+                let at = snapped(at, &held.snaps, reach);
                 let at = to_picture(at, self.rate, self.times.length);
                 if self.limited(edge, at) != self.edge(edge) {
                     self.trim(edge, at, is_held, cx);
@@ -647,6 +828,115 @@ impl Timeline {
         Some(element.into_any_element())
     }
 
+    fn render_bars(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let tokens = cx.tokens().clone();
+        let above = RULER + if self.has_pictures { STRIP } else { 0.0 };
+        let timeline = cx.weak_entity();
+        let bars = self.bars.iter().zip(rows(&self.bars)).enumerate();
+        let seen = bars.filter_map(|(index, (bar, row))| {
+            let (from, to) = (
+                self.span.share(bar.time.start),
+                self.span.share(bar.time.end),
+            );
+            // The ends out of view are cut off.
+            let (left, right) = (from.max(0.0), to.min(1.0));
+            (left < right).then(|| {
+                let title = bar.title.clone();
+                let said = SharedString::from(format!(
+                    "{title}, {} to {}",
+                    clock(bar.time.start),
+                    clock(bar.time.end)
+                ));
+                let (ground, ink) = match bar.is_selected {
+                    true => (tokens.accent, tokens.on_accent),
+                    false => (tokens.selected, tokens.text),
+                };
+                let ring = tokens.accent;
+                let grab = |end: End| {
+                    cx.listener(move |this: &mut Self, event: &MouseDownEvent, _, cx| {
+                        // Or the time would be taken as well.
+                        cx.stop_propagation();
+                        cx.emit(TimelineEvent::Pick { bar: index });
+                        this.take(Grab::Bar(index, end), event.position.x, cx);
+                    })
+                };
+                let cursor = match self.is_fixed {
+                    true => CursorStyle::Arrow,
+                    false => CursorStyle::ResizeLeftRight,
+                };
+                let end = |id: &'static str, which: End| {
+                    div()
+                        .id((id, index))
+                        .test_support()
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        // Of a short one a third is left to hold all of it.
+                        .w(u(BAR_END))
+                        .max_w(relative(1.0 / 3.0))
+                        .cursor(cursor)
+                        .on_mouse_down(MouseButton::Left, grab(which))
+                };
+                let menu = self.bar_menu.clone();
+                let picked = timeline.clone();
+                div()
+                    .id(("timeline-bar", index))
+                    .role(Role::Button)
+                    .aria_label(said.clone())
+                    .aria_selected(bar.is_selected)
+                    .test_support()
+                    .absolute()
+                    .left(relative(left))
+                    .w(relative(right - left))
+                    .min_w(px(4.0))
+                    .top(u(above + BARS * row as f32 + (BARS - BAR_HEIGHT) / 2.0))
+                    .h(u(BAR_HEIGHT))
+                    .rounded(px(radius::SMALL))
+                    .border_1()
+                    .border_color(if bar.is_selected {
+                        ring
+                    } else {
+                        tokens.outline
+                    })
+                    .bg(ground)
+                    .hover(move |style| style.border_color(ring))
+                    .overflow_hidden()
+                    .cursor(match self.is_fixed {
+                        true => CursorStyle::Arrow,
+                        false => CursorStyle::OpenHand,
+                    })
+                    .child(
+                        div()
+                            .px(u(BAR_END))
+                            .truncate()
+                            .text_size(u(text::SMALL))
+                            .line_height(u(BAR_HEIGHT - 2.0))
+                            .text_color(ink)
+                            .child(title),
+                    )
+                    .steady_tooltip(move |window, cx| Tooltip::new(said.clone()).build(window, cx))
+                    .on_mouse_down(MouseButton::Left, grab(End::Both))
+                    .children((from >= 0.0).then(|| end("bar-start", End::First).left_0()))
+                    .children((to <= 1.0).then(|| end("bar-end", End::Last).right_0()))
+                    .entry_menu(
+                        bar.is_selected.then_some(&self.bar_mark),
+                        move |_, cx| {
+                            // Fails when it is gone.
+                            let _ = picked.update(cx, |_, cx| {
+                                cx.emit(TimelineEvent::Pick { bar: index });
+                            });
+                        },
+                        move |popup, _, cx| match &menu {
+                            Some(menu) => menu(index, popup, cx),
+                            None => popup,
+                        },
+                    )
+                    .into_any_element()
+            })
+        });
+        seen.collect()
+    }
+
     fn render_marks(&self, cx: &Context<Self>) -> Vec<AnyElement> {
         let color = cx.tokens().text_secondary;
         let marks = self.marks.iter().enumerate();
@@ -802,6 +1092,7 @@ impl Render for Timeline {
         let unit = to_px(u(1.0), window);
         let has_strip = self.has_pictures;
         let (sounds, span) = (self.sounds.clone(), self.span);
+        let (bars_height, sound_height) = (self.bars_height(), self.sound_height());
         let is_held = self.held.is_some();
         let measured = timeline.clone();
         let painted = canvas(
@@ -828,11 +1119,11 @@ impl Render for Timeline {
                         log::debug!("a small picture was not drawn: {error}");
                     }
                 }
-                let row = unit * SOUND;
+                let row = unit * sound_height;
                 paint_sounds(
                     &sounds,
                     span,
-                    strip.bottom(),
+                    strip.bottom() + unit * bars_height,
                     row,
                     area,
                     sound_color,
@@ -844,7 +1135,8 @@ impl Render for Timeline {
             },
         );
         let names = self.sounds.iter().enumerate().map(|(index, sound)| {
-            let top = RULER + if has_strip { STRIP } else { 0.0 } + SOUND * index as f32;
+            let above = RULER + if has_strip { STRIP } else { 0.0 } + bars_height;
+            let top = above + sound_height * index as f32;
             div()
                 .id(("timeline-sound", index))
                 .role(Role::Image)
@@ -854,7 +1146,7 @@ impl Render for Timeline {
                 .top(u(top))
                 .left_0()
                 .size_full()
-                .h(u(SOUND))
+                .h(u(sound_height))
         });
         let names: Vec<_> = names.collect();
         let now = self.times.now.as_secs_f64();
@@ -915,6 +1207,7 @@ impl Render for Timeline {
                     .child(painted.absolute().inset_0())
                     .children(names)
                     .children(self.render_numbers(window, cx))
+                    .children(self.render_bars(cx))
                     .children(self.render_veils(cx))
                     .children(self.render_marks(cx))
                     .children(self.render_now(cx))
@@ -1054,6 +1347,44 @@ mod tests {
             FrameRate::FPS_60.time_of(599)
         );
         assert_eq!(stepped(SECOND, 1, None, length), ms(1010));
+    }
+
+    #[test]
+    fn bars_at_the_same_time_are_below_each_other() {
+        let bar = |from: u64, to: u64| Bar {
+            title: "".into(),
+            time: ms(from)..ms(to),
+            is_selected: false,
+        };
+        let found = |all: &[(u64, u64)]| {
+            let bars: Vec<Bar> = all.iter().map(|(from, to)| bar(*from, *to)).collect();
+            rows(&bars)
+        };
+        assert_eq!(found(&[]), Vec::<usize>::new());
+        assert_eq!(found(&[(0, 5), (5, 9), (12, 15)]), [0, 0, 0]);
+        // Whatever their order in the list is.
+        assert_eq!(found(&[(4, 9), (0, 5), (5, 8)]), [1, 0, 0]);
+        assert_eq!(
+            found(&[(0, 9), (1, 9), (2, 9), (3, 9), (4, 9)]),
+            [0, 1, 2, 2, 2]
+        );
+    }
+
+    #[test]
+    fn a_bar_stays_in_the_time_and_keeps_its_length() {
+        let length = 10 * SECOND;
+        let bar = 2 * SECOND..4 * SECOND;
+        let to = |end, at| moved_bar(&bar, end, at, FPS, length);
+        assert_eq!(to(End::Both, 5 * SECOND), 5 * SECOND..7 * SECOND);
+        assert_eq!(to(End::Both, 9 * SECOND), 8 * SECOND..length);
+        assert_eq!(to(End::Both, Duration::ZERO), Duration::ZERO..2 * SECOND);
+        assert_eq!(to(End::First, SECOND), SECOND..4 * SECOND);
+        assert_eq!(to(End::First, 9 * SECOND), ms(3900)..4 * SECOND);
+        assert_eq!(to(End::Last, 20 * SECOND), 2 * SECOND..length);
+        assert_eq!(to(End::Last, SECOND), 2 * SECOND..ms(2100));
+        // Its ends are where pictures begin.
+        let start = to(End::First, ms(1010)).start;
+        assert_eq!(start, FrameRate::FPS_60.time_of(61));
     }
 
     #[test]

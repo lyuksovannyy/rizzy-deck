@@ -5,8 +5,8 @@
 
 use super::edit::Edit;
 use super::media::{Halt, Media, PictureInfo};
-use super::take::{ALL_VOICES, PROGRAM, Part, Take};
-use super::write::{FileSettings, Way, WriteAsk, extension_for};
+use super::take::{ALL_VOICES, PROGRAM, Part, Take, sound_id};
+use super::write::{FileSettings, KeptSound, Way, WriteAsk, extension_for};
 use crate::error::RecorderError;
 use crate::manifest::{
     Manifest, ManifestTrack, Mark, MarkEvent, Participant, ProgramFile, Span, TrackSource, chapters,
@@ -69,12 +69,15 @@ impl Plan {
         let marks = kept_marks(&take.marks, &plan.millis());
         let length = plan.length_ms();
         for tile in &take.tiles {
-            let left_out = |stream: usize| edit.track(&format!("{}/{stream}", tile.id)).is_left_out;
+            let kept = |stream: usize| {
+                let id = sound_id(&tile.id, stream);
+                (!edit.track(&id).is_left_out).then_some(KeptSound { stream, id })
+            };
             let chapters = chapters(&marks, length).filter(|_| tile.id == PROGRAM);
             let ask = |part: &Part| -> Result<(WriteAsk, Option<String>), RecorderError> {
                 let probe = media.probe(&part.file, halt)?;
                 let own = part.picture.or(probe.picture);
-                let sounds: Vec<usize> = (0..probe.sounds).filter(|n| !left_out(*n)).collect();
+                let sounds: Vec<_> = (0..probe.sounds).filter_map(kept).collect();
                 let ask = WriteAsk {
                     file: part.file.clone(),
                     file_start: part.file_start,
@@ -87,6 +90,7 @@ impl Plan {
                     has_all_sounds: sounds.len() == probe.sounds,
                     sounds,
                     edit: edit.clone(),
+                    video: tile.id.clone(),
                     length: take.length,
                     chapters: chapters.clone(),
                     settings: settings.clone(),
@@ -104,9 +108,13 @@ impl Plan {
                     file_start: part.file_start,
                     file_end: probe.end,
                     picture: None,
-                    sounds: vec![part.stream],
+                    sounds: vec![KeptSound {
+                        stream: part.stream,
+                        id: sound.id.clone(),
+                    }],
                     has_all_sounds: probe.sounds == 1,
                     edit: edit.clone(),
+                    video: String::new(),
                     length: take.length,
                     chapters: None,
                     settings: settings.clone(),
@@ -207,7 +215,7 @@ impl Plan {
     pub fn estimate(&self) -> u64 {
         let of = |file: &Planned| {
             let size = file.ask.file.metadata().map_or(0, |data| data.len());
-            if file.ask.way() != Way::Encode {
+            if !matches!(file.ask.way(), Way::Encode | Way::EncodeSounds) {
                 return size;
             }
             let whole = file.ask.file_end.unwrap_or(file.ask.length).as_secs_f64();
@@ -227,6 +235,7 @@ impl Plan {
             });
             match file.ask.way() {
                 Way::Encode => seconds * (pixels / 1e6 + 0.02),
+                Way::EncodeSounds => seconds * 0.03,
                 Way::Keep | Way::Move => seconds * 0.01,
             }
         };
@@ -284,7 +293,7 @@ impl Plan {
         let more: Vec<_> = files.collect();
         let size = first.ask.new_size();
         let names = old.audio_streams.iter().enumerate();
-        let names = names.filter(|(n, _)| first.ask.sounds.contains(n));
+        let names = names.filter(|(n, _)| first.ask.sounds.iter().any(|sound| sound.stream == *n));
         Some(ProgramFile {
             file: first.new.clone(),
             audio_streams: names.map(|(_, name)| name.clone()).collect(),
@@ -529,6 +538,10 @@ mod tests {
         }
     }
 
+    fn streams(ask: &WriteAsk) -> Vec<usize> {
+        ask.sounds.iter().map(|sound| sound.stream).collect()
+    }
+
     fn trim(start_ms: u64, end_ms: u64) -> Edit {
         Edit {
             start_ms,
@@ -578,7 +591,7 @@ mod tests {
         // It was over before the start.
         assert_eq!(plan.gone, ["Music/file.flac"]);
         assert_eq!(
-            plan.files[0].ask.sounds,
+            streams(&plan.files[0].ask),
             [0],
             "the sound stays with its video"
         );
@@ -636,7 +649,7 @@ mod tests {
         let plan = made.plan(edit.clone()).unwrap();
         assert_eq!(names(&plan), ["program.mkv", "Ann/file.flac"]);
         assert_eq!(plan.gone, ["Screen/file.mkv"]);
-        assert_eq!(plan.files[0].ask.sounds, [0, 2]);
+        assert_eq!(streams(&plan.files[0].ask), [0, 2]);
         let program = plan.manifest(&made.manifest, |_| 0).program.unwrap();
         assert_eq!(program.audio_streams, ["Mix", "Voice"]);
 

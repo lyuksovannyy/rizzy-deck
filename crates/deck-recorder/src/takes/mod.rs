@@ -9,8 +9,8 @@
 //! - **The layout is only for watching.** It is kept in the [`TakeView`] beside the recording and is
 //!   never part of a saved file.
 //! - **Editing.** An [`Edit`] holds what is changed: the trim, which is the same for all files so that
-//!   they stay in sync, and per video or sound the rest. [`scene`] draws one video with its texts and
-//!   effects, for the player and for saving alike.
+//!   they stay in sync, and per video or sound the rest. A [`VideoDrawer`] draws one video with its texts
+//!   and effects, for the player and for saving alike.
 //! - **Saving.** Every video and sound becomes a file of its own again, and a sound in the file of a video stays
 //!   there. A [`Version`] is a folder with these files and a [`VERSION_FILE`], which is a manifest, so it is
 //!   played like the recording. [`save`] makes one, replaces one or the recording itself, or writes the files
@@ -66,6 +66,7 @@
 //! [`fake`] has files and a sound output that a test makes up, and moves by hand.
 
 mod decode;
+mod draw;
 mod edit;
 mod export;
 pub mod fake;
@@ -86,9 +87,10 @@ mod view;
 mod write;
 
 pub use decode::FfmpegMedia;
+pub use draw::{DrawAsk, TextBox, VideoDrawer};
 pub use edit::{
-    Edit, Look, MAX_DB, MIN_LENGTH, NEW_TEXT, SILENT_DB, SoundEdit, TextLayer, TrackEdit, canvas,
-    gain, scene, tile_source,
+    Edit, EditedVideo, KeptPart, Look, MAX_DB, MIN_LENGTH, NEW_TEXT, SILENT_DB, SoundEdit,
+    TextLayer, TrackEdit, gain,
 };
 pub use export::{SaveEnd, SaveJob, SaveNews, SaveProgress, SaveTo, Saved, save};
 pub use look::apply_look;
@@ -115,8 +117,8 @@ pub use store::{
 };
 pub use strip::KeyPictures;
 pub use take::{ALL_VOICES, MAX_SOUNDS, PROGRAM, Part, Sound, Take, TakeKind, Tile, inside};
-pub use view::{CustomLayout, CustomPlace, TakeView, TrackView, arrange};
+pub use view::{CustomLayout, CustomPlace, TakeView, TrackView, arrange, arrange_edited};
 pub use write::{
-    FfmpegWriter, FileSettings, FileWriter, SoundSettings, VideoSettings, Way, WriteAsk, Written,
-    extension_for, write_file,
+    FfmpegWriter, FileSettings, FileWriter, KeptSound, SoundSettings, VideoSettings, Way, WriteAsk,
+    Written, extension_for, write_file,
 };

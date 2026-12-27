@@ -554,7 +554,7 @@ impl RecorderPage {
             let player = self.recordings.player.clone();
             if let Some(player) = &player {
                 player.update(cx, |player, cx| {
-                    player.set_standing(Standing::Beside, cx);
+                    player.set_standing(Standing::Beside, None, cx);
                 });
             }
             div()
@@ -859,6 +859,7 @@ impl RecorderPage {
         let most = (self.room.get() * 0.7).max(160.0);
         let height = (across * 9.0 / 16.0).clamp(120.0, most.max(120.0));
         let player = self.recordings.player.clone();
+        let page = self.recordings.scroll.clone();
         let is_editing = (player.as_ref()).is_some_and(|player| player.read(cx).is_editing());
         let height = match is_editing {
             // The videos and the timeline are seen together, if the window is not too low for that.
@@ -867,7 +868,7 @@ impl RecorderPage {
         };
         if let Some(player) = &player {
             player.update(cx, |player, cx| {
-                player.set_standing(Standing::Row(height), cx);
+                player.set_standing(Standing::Row(height), Some(&page), cx);
             });
         }
         div()

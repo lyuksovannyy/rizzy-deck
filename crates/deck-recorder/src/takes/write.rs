@@ -1,6 +1,14 @@
 //! Writing one file with the edits applied: [`write_file`]. It knows nothing of recordings, versions and
 //! folders; [`save`](super::save) goes around it.
 //!
+//! # What is changed in pictures and sounds
+//!
+//! A [`VideoDrawer`](super::VideoDrawer) draws it, as it does for the player. So the pictures go through this
+//! program: one ffmpeg decodes those that are kept, and another one encodes what was made of them, together with the
+//! sound of the file (`write/feed.rs`). A sound with effects goes the same way through a
+//! [`SoundChain`](super::SoundChain). A file in which neither is changed takes the shorter way through one ffmpeg, or
+//! none.
+//!
 //! # When a file is encoded again
 //!
 //! Between two key frames, which are up to two seconds apart, a video can only be decoded from the one before,
@@ -8,9 +16,10 @@
 //! only cut at certain places: it would begin too early, or leave pictures in the file that the user cut off,
 //! which may be what the cut is for. Therefore ([`Way`]):
 //!
-//! - What is not cut and does not move is copied byte by byte. Nothing is lost.
-//! - What is not cut and only begins at another time, because it came later than the start, is copied packet by
+//! - What is not cut, does not move and has nothing drawn on it is copied byte by byte. Nothing is lost.
+//! - What is likewise and only begins at another time, because it came later than the start, is copied packet by
 //!   packet into a new file. Nothing is lost.
+//! - Of a video of which only a sound is changed the pictures are copied, and so are its other sounds.
 //! - Everything else is decoded and encoded again. Then a cut is exact: a video begins with the picture that
 //!   was on at that time, and has none from the end on; a sound is cut at the sample. It costs time, and a
 //!   little quality unless the format has no loss, as FLAC and WAV.
@@ -25,9 +34,13 @@
 //!
 //! Cuts were measured on Linux with x264, NVENC and VAAPI. The same code is not run on Windows and macOS yet.
 
-use super::decode::{Running, StopSwitch, TOLERANCE, input, on_time, seconds, seek_args};
-use super::edit::Edit;
+use self::feed::Feed;
+use super::decode::{
+    Input, Running, SoundFormat, StopSwitch, TOLERANCE, WARM_UP, input, on_time, seconds, seek_args,
+};
+use super::edit::{Edit, EditedVideo};
 use super::media::{Halt, Media, PictureInfo, Probe};
+use super::sound::SOUND_RATE;
 use crate::encoder::{
     AudioCodec, AudioFileFormat, BitDepth, Encoder, EncoderCatalog, EncoderPreference, Quality,
     SampleRate, VideoCodec,
@@ -43,10 +56,11 @@ use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-/// Decoders of compressed sound need some of it before the first sample is right.
-const WARM_UP: Duration = Duration::from_secs(1);
+mod feed;
+
 /// How far from its length a file may end: the formats of sound fill up their last block.
 const SLACK: Duration = Duration::from_millis(150);
 /// How long ffmpeg may work without getting any further. Its encoder for AAC was seen in an endless loop, with a
@@ -64,7 +78,7 @@ pub struct VideoSettings {
     pub encoder: EncoderPreference,
     /// How good they are.
     pub quality: Quality,
-    /// The size; `None` for that of the file. It is made even.
+    /// The size; `None` for that of the file, after cropping. It is made even.
     pub size: Option<CanvasSize>,
     /// The most pictures per second; `None` for as many as the file has.
     pub rate: Option<FrameRate>,
@@ -113,6 +127,15 @@ impl From<&RecorderSettings> for FileSettings {
     }
 }
 
+/// A sound of a file that is kept.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeptSound {
+    /// Its place among the audio streams of the file.
+    pub stream: usize,
+    /// What the changes call it, in [`Edit::tracks`].
+    pub id: String,
+}
+
 /// One file to write, with the changes to it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct WriteAsk {
@@ -124,12 +147,14 @@ pub struct WriteAsk {
     pub file_end: Option<Duration>,
     /// Its pictures, if there are some.
     pub picture: Option<PictureInfo>,
-    /// Its sounds to keep, by their place among its audio streams.
-    pub sounds: Vec<usize>,
+    /// Its sounds to keep.
+    pub sounds: Vec<KeptSound>,
     /// Whether that is all it has.
     pub has_all_sounds: bool,
     /// The changes. Its times are on the clock of the file.
     pub edit: Arc<Edit>,
+    /// What the changes call the video in it: [`TextLayer::tile`](super::TextLayer::tile). Empty without pictures.
+    pub video: String,
     /// The length of the take, from which the end of the edit follows.
     pub length: Duration,
     /// The chapters of the new file, in ffmpeg's format for metadata.
@@ -145,6 +170,8 @@ pub enum Way {
     Keep,
     /// Its packets get other times.
     Move,
+    /// The same, but for sounds in it that are changed: these are decoded and encoded again.
+    EncodeSounds,
     /// It is decoded and encoded again.
     Encode,
 }
@@ -162,6 +189,15 @@ impl WriteAsk {
         self.range().start.max(self.file_start)
     }
 
+    /// The first moment of its sounds that is kept.
+    fn sound_origin(&self) -> Duration {
+        match self.picture {
+            // In a video, the sound begins with the pictures.
+            Some(_) => self.origin(),
+            None => self.range().start,
+        }
+    }
+
     /// When the new file begins, on its own clock.
     pub fn new_start(&self) -> Duration {
         match self.picture {
@@ -177,6 +213,25 @@ impl WriteAsk {
         end - start
     }
 
+    /// The video in it as the edit knows it.
+    fn edited(&self) -> Option<EditedVideo<'_>> {
+        Some(EditedVideo {
+            id: &self.video,
+            picture: self.picture?,
+        })
+    }
+
+    /// Whether its pictures look different: something is drawn on them, or cut off.
+    pub fn is_drawn_on(&self) -> bool {
+        let range = self.range();
+        self.picture.is_some() && self.edit.is_drawn_on(&self.video, &range, self.length)
+    }
+
+    /// Whether this sound of it sounds different.
+    pub fn is_changed(&self, sound: &KeptSound) -> bool {
+        (self.edit).is_sound_changed(&sound.id, &self.range(), self.length)
+    }
+
     /// What has to be done.
     pub fn way(&self) -> Way {
         let Range { start, end } = self.edit.range(self.length);
@@ -185,8 +240,12 @@ impl WriteAsk {
         let is_cut = is_cut && self.edit.is_trimmed(self.length);
         let video = &self.settings.video;
         let is_changed = self.picture.is_some() && (video.size.is_some() || video.rate.is_some());
+        let is_changed = is_changed || self.is_drawn_on();
+        let has_new_sound = self.sounds.iter().any(|sound| self.is_changed(sound));
         match (is_cut || is_changed, start.is_zero()) {
             (true, _) => Way::Encode,
+            _ if has_new_sound && self.picture.is_some() => Way::EncodeSounds,
+            _ if has_new_sound => Way::Encode,
             (false, true) if self.has_all_sounds => Way::Keep,
             (false, true) => Way::Move,
             // A file with only sound gets less silence at its start, and that is a part of the sound.
@@ -201,8 +260,8 @@ impl WriteAsk {
         if self.way() != Way::Encode {
             return Some(CanvasSize::new(picture.width, picture.height));
         }
-        let wanted = self.settings.video.size;
-        let size = wanted.unwrap_or(CanvasSize::new(picture.width, picture.height));
+        let own = self.edited()?.canvas(&self.edit);
+        let size = self.settings.video.size.unwrap_or(own);
         let even = |side: u32| (side / 2).max(1) * 2;
         Some(CanvasSize::new(even(size.width), even(size.height)))
     }
@@ -269,17 +328,15 @@ pub fn write_file(
     halt: &Halt,
     progress: &mut dyn FnMut(f32),
 ) -> Result<Written, RecorderError> {
-    if let Some(what) = ask.edit.not_yet_saved() {
-        return Err(RecorderError::NotYet(what));
-    }
-    let part = reserve_part(to)?;
+    let extension = to.extension().unwrap_or_default().to_string_lossy();
+    let part = reserve(to, &extension)?;
     let result = (|| {
         let written = match ask.way() {
             Way::Keep => {
                 copy(&ask.file, &part, halt, progress)?;
                 Written::default()
             }
-            Way::Move | Way::Encode => {
+            Way::Move | Way::EncodeSounds | Way::Encode => {
                 let written = writer.write(ask, &part, halt, progress)?;
                 let found = media.probe(&part, halt)?;
                 check(ask, &part, &found, written.damage.is_some())?;
@@ -306,10 +363,9 @@ pub fn write_file(
     }
 }
 
-/// Makes an empty file beside this one, to be filled and then renamed. Only one that is made here may be written
-/// over, and deleted after an error: the folder may be one of the user.
-fn reserve_part(to: &Path) -> Result<PathBuf, RecorderError> {
-    let extension = to.extension().unwrap_or_default().to_string_lossy();
+/// Makes an empty file beside this one, to be filled and then renamed or deleted. Only one that is made here may be
+/// written over, and deleted: the folder may be one of the user.
+fn reserve(to: &Path, extension: &str) -> Result<PathBuf, RecorderError> {
     let mut names = (1_u32..).map(|n| match n {
         1 => to.with_extension(format!("part.{extension}")),
         n => to.with_extension(format!("part{n}.{extension}")),
@@ -426,6 +482,7 @@ impl FfmpegWriter {
         &self,
         ask: &WriteAsk,
         mut args: Vec<OsString>,
+        feed: Option<&Feed<'_>>,
         halt: &Halt,
         progress: &mut dyn FnMut(f32),
     ) -> Result<Written, RecorderError> {
@@ -433,7 +490,7 @@ impl FfmpegWriter {
             what: format!("saving {}", ask.file.display()),
             message: "ffmpeg did not get any further".to_owned(),
         };
-        if let Some(written) = self.run_once(ask, args.clone(), halt, progress)? {
+        if let Some(written) = self.run_once(ask, args.clone(), feed, halt, progress)? {
             return Ok(written);
         }
         let Some(at) = args.iter().position(|arg| arg == "aac") else {
@@ -441,7 +498,8 @@ impl FfmpegWriter {
         };
         log::warn!("{}", hung());
         args.splice(at + 1..at + 1, ["-aac_coder", "fast"].map(OsString::from));
-        self.run_once(ask, args, halt, progress)?.ok_or_else(hung)
+        self.run_once(ask, args, feed, halt, progress)?
+            .ok_or_else(hung)
     }
 
     /// `None` if it hangs.
@@ -449,6 +507,7 @@ impl FfmpegWriter {
         &self,
         ask: &WriteAsk,
         args: Vec<OsString>,
+        feed: Option<&Feed<'_>>,
         halt: &Halt,
         progress: &mut dyn FnMut(f32),
     ) -> Result<Option<Written>, RecorderError> {
@@ -456,10 +515,56 @@ impl FfmpegWriter {
         command.args(["-nostats", "-stats_period", "0.25"]);
         command.args(["-progress", "pipe:1"]).args(args);
         let what = format!("saving {}", ask.file.display());
-        let mut running = Running::start_with(&mut command, what, ask.chapters.clone())?;
+        let input = match (feed, &ask.chapters) {
+            (Some(_), _) => Input::Pipe,
+            (None, Some(chapters)) => Input::Text(chapters.clone()),
+            (None, None) => Input::Nothing,
+        };
+        let mut running = Running::start_with(&mut command, what, input)?;
         let stop = StopSwitch::default();
         stop.watch(&running.tree);
         halt.watch(stop.stopper());
+        let Some(feed) = feed else {
+            let is_through = self.follow(ask, &mut running, progress);
+            return finished(ask, running, is_through, halt);
+        };
+        let sources = feed.start(self.encoders.ffmpeg())?;
+        sources.watched_by(halt);
+        let (pipe, decoders) = (running.pipe.take(), sources.stoppers());
+        let encoder = running.tree.clone();
+        let is_over = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let made = scope.spawn(|| feed.run(sources, pipe, &is_over, || encoder.kill()));
+            let is_through = self.follow(ask, &mut running, progress);
+            if !is_through {
+                running.tree.kill();
+            }
+            // Nobody needs any more of it.
+            is_over.store(true, Ordering::Release);
+            for decoder in decoders {
+                decoder.stop();
+            }
+            let made = made.join();
+            let written = finished(ask, running, is_through, halt);
+            if halt.is_set() {
+                return Err(RecorderError::Closed);
+            }
+            let damage = made.unwrap_or_else(|_| {
+                Err(RecorderError::Ffmpeg {
+                    what: format!("saving {}", ask.file.display()),
+                    message: "the changes could not be made".to_owned(),
+                })
+            })?;
+            let mut written = written?;
+            if let Some(written) = &mut written {
+                written.damage = written.damage.take().or(damage);
+            }
+            Ok(written)
+        })
+    }
+
+    /// Tells how far it is until it ends. False if it does not get any further.
+    fn follow(&self, ask: &WriteAsk, running: &mut Running, progress: &mut dyn FnMut(f32)) -> bool {
         let length = ask.new_length().as_secs_f64().max(0.001);
         // It goes on telling the same while an encoder hangs.
         let (mut last, mut since) = (f64::NEG_INFINITY, Instant::now());
@@ -476,20 +581,10 @@ impl FfmpegWriter {
                 (last, since) = (time, Instant::now());
                 progress((time / 1e6 / length).clamp(0.0, 1.0) as f32);
             } else if since.elapsed() > self.patience {
-                return Ok(None);
+                return false;
             }
         }
-        let failure = running.failure();
-        if halt.is_set() {
-            return Err(RecorderError::Closed);
-        }
-        // It leaves out what it cannot read, and the last picture before it is held: such a file is as long as it
-        // should be, and nothing but these words tells it from a good one.
-        let damage = running.complaint();
-        if let Some(damage) = &damage {
-            log::warn!("{} cannot all be read: {damage}", ask.file.display());
-        }
-        failure.map_or(Ok(Some(Written { damage })), Err)
+        true
     }
 
     /// Takes another format for the sound in a video if ffmpeg cannot make the one that is wanted, as the recorder
@@ -516,8 +611,8 @@ impl FfmpegWriter {
         })
     }
 
-    /// The codec of an uncompressed sound, such as `pcm_s24le`.
-    fn pcm(&self, file: &Path) -> Option<String> {
+    /// What ffmpeg says about a file.
+    fn describe(&self, file: &Path) -> Option<String> {
         let args = ["-loglevel", "info", "-i"].map(OsString::from);
         let args = args.into_iter().chain([input(file)]);
         let limit = Duration::from_secs(20);
@@ -526,11 +621,44 @@ impl FfmpegWriter {
             .encoders
             .ffmpeg()
             .ask("reading a sound", args, limit, |_| {});
-        let said = said.ok()?.stderr;
+        Some(said.ok()?.stderr)
+    }
+
+    /// The codec of an uncompressed sound, such as `pcm_s24le`.
+    fn pcm(&self, file: &Path) -> Option<String> {
+        let said = self.describe(file)?;
         let codec = said.split_once("Audio: pcm_")?.1;
         let codec = codec.split(|c: char| !c.is_ascii_alphanumeric()).next()?;
         Some(format!("pcm_{codec}"))
     }
+}
+
+/// What became of an ffmpeg that has ended, or does not get any further.
+fn finished(
+    ask: &WriteAsk,
+    mut running: Running,
+    is_through: bool,
+    halt: &Halt,
+) -> Result<Option<Written>, RecorderError> {
+    if !is_through {
+        return Ok(None);
+    }
+    let failure = running.failure();
+    if halt.is_set() {
+        return Err(RecorderError::Closed);
+    }
+    let damage = damage(ask, &running);
+    failure.map_or(Ok(Some(Written { damage })), Err)
+}
+
+/// It leaves out what it cannot read, and the last picture before it is held: such a file is as long as it should be,
+/// and nothing but these words tells it from a good one.
+fn damage(ask: &WriteAsk, running: &Running) -> Option<String> {
+    let damage = running.complaint();
+    if let Some(damage) = &damage {
+        log::warn!("{} cannot all be read: {damage}", ask.file.display());
+    }
+    damage
 }
 
 impl FileWriter for FfmpegWriter {
@@ -541,17 +669,27 @@ impl FileWriter for FfmpegWriter {
         halt: &Halt,
         progress: &mut dyn FnMut(f32),
     ) -> Result<Written, RecorderError> {
-        if ask.way() != Way::Encode {
-            return self.run(ask, move_args(ask, to), halt, progress);
+        let way = ask.way();
+        if !matches!(way, Way::Encode | Way::EncodeSounds) {
+            return self.run(ask, move_args(ask, None, to), None, halt, progress);
         }
         let mut ask = ask.clone();
         self.adapt_sound(&mut ask, to)?;
         let ask = &ask;
+        let has_new_sound = ask.sounds.iter().any(|sound| ask.is_changed(sound));
+        let said = has_new_sound.then(|| self.describe(&ask.file)).flatten();
+        let formats = said.map_or_else(Vec::new, |said| SoundFormat::all(&said));
+        let size = ask.new_size().filter(|_| way == Way::Encode);
+        let feed = Feed::new(ask, size, &formats, to)?;
+        let feed = feed.as_ref();
+        if way == Way::EncodeSounds {
+            return self.run(ask, move_args(ask, feed, to), feed, halt, progress);
+        }
         let Some(size) = ask.new_size() else {
             let is_wav = extension_of(to) == "wav" && ask.settings.sound.depth.is_none();
             let pcm = is_wav.then(|| self.pcm(&ask.file)).flatten();
-            let args = encode_args(ask, None, pcm.as_deref(), to);
-            return self.run(ask, args, halt, progress);
+            let args = encode_args(ask, None, pcm.as_deref(), feed, to);
+            return self.run(ask, args, feed, halt, progress);
         };
         let VideoSettings { codec, encoder, .. } = ask.settings.video;
         let encoders = (self.encoders).pick(codec, encoder, (size.width, size.height))?;
@@ -560,8 +698,8 @@ impl FileWriter for FfmpegWriter {
             if halt.is_set() {
                 return Err(RecorderError::Closed);
             }
-            let args = encode_args(ask, Some(&encoder), None, to);
-            match self.run(ask, args, halt, progress) {
+            let args = encode_args(ask, Some(&encoder), None, feed, to);
+            match self.run(ask, args, feed, halt, progress) {
                 Ok(written) => return Ok(written),
                 Err(error) => {
                     // It may have no room for another video at the moment.
@@ -588,7 +726,7 @@ fn add(args: &mut Vec<OsString>, text: &str) {
 fn names(ask: &WriteAsk) -> String {
     let chapters = if ask.chapters.is_some() { 1 } else { -1 };
     let mut args = format!("-map_metadata 0 -map_chapters {chapters}");
-    for (n, stream) in ask.sounds.iter().enumerate() {
+    for (n, KeptSound { stream, .. }) in ask.sounds.iter().enumerate() {
         args += &format!(" -map_metadata:s:a:{n} 0:s:a:{stream}");
         let is_first = if n == 0 { "default" } else { "0" };
         args += &format!(" -disposition:a:{n} {is_first}");
@@ -614,8 +752,8 @@ fn container(to: &Path, codec: Option<VideoCodec>) -> &'static str {
     }
 }
 
-/// The same packets at other times.
-fn move_args(ask: &WriteAsk, to: &Path) -> Vec<OsString> {
+/// The same packets at other times, but for the sounds that come from `feed`.
+fn move_args(ask: &WriteAsk, feed: Option<&Feed<'_>>, to: &Path) -> Vec<OsString> {
     let start = ask.range().start;
     let mut args = Vec::new();
     if !start.is_zero() {
@@ -623,15 +761,49 @@ fn move_args(ask: &WriteAsk, to: &Path) -> Vec<OsString> {
     }
     add(&mut args, "-copyts -i");
     args.push(input(&ask.file));
-    chapters_input(ask, &mut args);
+    match feed {
+        Some(feed) => feed.add_inputs(&mut args),
+        None => chapters_input(ask, &mut args),
+    }
+    let inputs = |sound: &KeptSound| feed.and_then(|feed| feed.sound_input(sound.stream));
+    let inputs: Vec<_> = ask.sounds.iter().map(inputs).collect();
+    let made = inputs.iter().enumerate();
+    let codec = ask.settings.sound.codec;
+    let chains = made.filter_map(|(n, input)| {
+        let rate = ask.settings.sound.rate.map(|rate| codec.rate(rate));
+        let format = feed.and_then(|feed| feed.sound_format(ask.sounds[n].stream));
+        let made = made_format(format, codec == AudioCodec::Opus);
+        let chain = sound_chain(ask, rate, 1024, Some(made));
+        Some(format!("[{}]{chain}[a{n}]", input.as_ref()?))
+    });
+    let chains: Vec<_> = chains.collect();
+    if !chains.is_empty() {
+        args.push("-filter_complex".into());
+        args.push(chains.join(";").into());
+    }
     if ask.picture.is_some() {
         add(&mut args, "-map 0:V:0");
     }
-    for stream in &ask.sounds {
-        add(&mut args, &format!("-map 0:a:{stream}"));
+    for (n, (input, KeptSound { stream, .. })) in inputs.iter().zip(&ask.sounds).enumerate() {
+        add(
+            &mut args,
+            &match input {
+                Some(_) => format!("-map [a{n}]"),
+                None => format!("-map 0:a:{stream}"),
+            },
+        );
     }
     add(&mut args, &names(ask));
-    add(&mut args, "-c copy");
+    if chains.is_empty() {
+        add(&mut args, "-c copy");
+    } else {
+        add(&mut args, "-c:v copy");
+        args.extend(sound_args(&ask.settings.sound, None, None));
+        for (n, _) in inputs.iter().enumerate().filter(|(_, made)| made.is_none()) {
+            add(&mut args, &format!("-c:a:{n} copy"));
+        }
+        add(&mut args, "-max_muxing_queue_size 4096");
+    }
     match ask.picture {
         Some(_) => add(&mut args, container(to, None)),
         None => {
@@ -643,11 +815,12 @@ fn move_args(ask: &WriteAsk, to: &Path) -> Vec<OsString> {
     args
 }
 
-/// Decodes from before the start on, cuts exactly, and encodes.
+/// Decodes from before the start on, cuts exactly, and encodes. What is changed comes from `feed`.
 fn encode_args(
     ask: &WriteAsk,
     encoder: Option<&Encoder>,
     pcm: Option<&str>,
+    feed: Option<&Feed<'_>>,
     to: &Path,
 ) -> Vec<OsString> {
     let settings = &ask.settings;
@@ -662,7 +835,10 @@ fn encode_args(
     args.extend(seek_args(begin, ask.file_start));
     add(&mut args, "-copyts -i");
     args.push(input(&ask.file));
-    chapters_input(ask, &mut args);
+    match feed {
+        Some(feed) => feed.add_inputs(&mut args),
+        None => chapters_input(ask, &mut args),
+    }
 
     let mut chains = Vec::new();
     let mut output = Vec::new();
@@ -670,7 +846,9 @@ fn encode_args(
         let rate = ask.rate();
         let mut video =
             encoder.output_args(settings.video.quality, (size.width, size.height), rate);
-        let mut chain = picture_chain(ask, size);
+        let made = feed.and_then(Feed::picture_chain);
+        let (from, mut chain) =
+            made.unwrap_or_else(|| ("0:V:0".to_owned(), picture_chain(ask, size)));
         // There is one filter per stream, and this encoder has one of its own.
         if let Some(at) = video.iter().position(|arg| arg == "-vf") {
             let filter: Vec<String> = video.drain(at..(at + 2).min(video.len())).collect();
@@ -682,7 +860,7 @@ fn encode_args(
         {
             "passthrough".clone_into(mode);
         }
-        chains.push(format!("[0:V:0]{chain}[v]"));
+        chains.push(format!("[{from}]{chain}[v]"));
         add(&mut output, "-map [v]");
         output.extend(video.into_iter().map(OsString::from));
         // Otherwise times are rounded to the rate of the pictures.
@@ -696,9 +874,18 @@ fn encode_args(
             .map(|rate| settings.sound.codec.rate(rate)),
         None => settings.sound.rate.map(|rate| format.rate(rate)),
     };
-    for (n, stream) in ask.sounds.iter().enumerate() {
-        let chain = sound_chain(ask, rate, if encoder.is_some() { 1024 } else { 4096 });
-        chains.push(format!("[0:a:{stream}]{chain}[a{n}]"));
+    let is_opus = match encoder {
+        Some(_) => settings.sound.codec == AudioCodec::Opus,
+        None => matches!(format, AudioFileFormat::Ogg | AudioFileFormat::Opus),
+    };
+    for (n, KeptSound { stream, .. }) in ask.sounds.iter().enumerate() {
+        let input = feed.and_then(|feed| feed.sound_input(*stream));
+        let own = feed.and_then(|feed| feed.sound_format(*stream));
+        let made = input.is_some().then(|| made_format(own, is_opus));
+        let block = if encoder.is_some() { 1024 } else { 4096 };
+        let chain = sound_chain(ask, rate, block, made);
+        let from = input.unwrap_or_else(|| format!("0:a:{stream}"));
+        chains.push(format!("[{from}]{chain}[a{n}]"));
         add(&mut output, &format!("-map [a{n}]"));
     }
     args.push("-filter_complex".into());
@@ -721,59 +908,123 @@ fn encode_args(
     args
 }
 
-/// The pictures of the range. The places of `fps` are those of the player, so that the same pictures are seen,
-/// and only then they get the times of the new file.
-fn picture_chain(ask: &WriteAsk, size: CanvasSize) -> String {
-    let (rate, start) = (ask.rate(), ask.range().start);
-    let tolerance = Duration::from_micros(TOLERANCE.into());
-    // A time in milliseconds is that of the picture that begins within it.
-    let first = rate.index_at(ask.origin() + tolerance);
-    let end = ask.range().end.saturating_sub(tolerance);
-    let mut last = rate.index_at(end);
-    if rate.time_of(last) >= end {
-        last = last.saturating_sub(1);
+/// Which pictures of a file are kept, on the grid of its rate.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Kept {
+    rate: FrameRate,
+    /// The number of the first one.
+    first: u64,
+    count: u64,
+}
+
+impl Kept {
+    fn of(ask: &WriteAsk) -> Self {
+        let rate = ask.rate();
+        let tolerance = Duration::from_micros(TOLERANCE.into());
+        // A time in milliseconds is that of the picture that begins within it.
+        let first = rate.index_at(ask.origin() + tolerance);
+        let end = ask.range().end.saturating_sub(tolerance);
+        let mut last = rate.index_at(end);
+        if rate.time_of(last) >= end {
+            last = last.saturating_sub(1);
+        }
+        Self {
+            rate,
+            first,
+            count: last.saturating_sub(first) + 1,
+        }
     }
-    let count = last.saturating_sub(first) + 1;
-    let at = rate.time_of(first);
-    let floor = i64::try_from(at.as_micros()).unwrap_or(i64::MAX) - i64::from(TOLERANCE / 2);
-    // Where the source stood still at the end there are no more pictures, but the last one is still on.
-    let hold = match ask.file_end {
-        Some(_) => "tpad=stop=-1:stop_mode=clone,",
-        None => "",
-    };
+
+    /// The filter that lets only these through. Its places of `fps` are those of the player, so that the same
+    /// pictures are seen.
+    fn chain(self, ask: &WriteAsk) -> String {
+        let at = self.rate.time_of(self.first);
+        let floor = i64::try_from(at.as_micros()).unwrap_or(i64::MAX) - i64::from(TOLERANCE / 2);
+        // Where the source stood still at the end there are no more pictures, but the last one is still on.
+        let hold = match ask.file_end {
+            Some(_) => "tpad=stop=-1:stop_mode=clone,",
+            None => "",
+        };
+        format!(
+            "settb=AVTB,setpts='max(PTS-{TOLERANCE},{floor})',\
+             fps={}:start_time={}:round=up,{hold}trim=end_frame={}",
+            self.rate,
+            seconds(at),
+            self.count
+        )
+    }
+}
+
+/// Gives pictures with the times of the old file those of the new one.
+fn new_times(ask: &WriteAsk) -> String {
+    let start = ask.range().start.as_micros();
+    format!("settb=AVTB,setpts='max(PTS-{start},0)'")
+}
+
+/// The size, and the colors as the encoders are told that they are.
+fn picture_format(size: CanvasSize) -> String {
     format!(
-        "settb=AVTB,setpts='max(PTS-{TOLERANCE},{floor})',\
-         fps={rate}:start_time={}:round=up,{hold}trim=end_frame={count},\
-         settb=AVTB,setpts='max(PTS-{},0)',\
-         scale={}:{}:out_color_matrix=bt709:out_range=tv,format=nv12",
-        seconds(at),
-        start.as_micros(),
-        size.width,
-        size.height,
+        "scale={}:{}:out_color_matrix=bt709:out_range=tv,format=nv12",
+        size.width, size.height
     )
 }
 
-/// A sound of the range, with what is missing in it silent.
-fn sound_chain(ask: &WriteAsk, rate: Option<SampleRate>, block: u32) -> String {
+/// The pictures of the range.
+fn picture_chain(ask: &WriteAsk, size: CanvasSize) -> String {
+    let (kept, times) = (Kept::of(ask).chain(ask), new_times(ask));
+    format!("{kept},{times},{}", picture_format(size))
+}
+
+/// What a sound that is made here is brought back to: what it is in the file.
+fn made_format(own: Option<SoundFormat>, is_opus: bool) -> SoundFormat {
+    let own = own.unwrap_or(SoundFormat {
+        rate: SOUND_RATE,
+        channels: 2,
+    });
+    SoundFormat {
+        // Opus does not know most others, and it would be converted twice.
+        rate: if is_opus { SOUND_RATE } else { own.rate },
+        ..own
+    }
+}
+
+/// A sound of the range, with what is missing in it silent. One that is `made` here has the times of the new file, and
+/// only what is kept.
+fn sound_chain(
+    ask: &WriteAsk,
+    rate: Option<SampleRate>,
+    block: u32,
+    made: Option<SoundFormat>,
+) -> String {
     let Range { start, end } = ask.range();
-    // In a video, the sound begins with the pictures.
-    let origin = match ask.picture {
-        Some(_) => ask.origin(),
-        None => start,
+    let origin = ask.sound_origin();
+    let own = made.map(|made| made.rate).filter(|own| *own != SOUND_RATE);
+    let rate = rate.map(SampleRate::hertz).or(own);
+    let rate = rate.map(|rate| format!(",aresample={rate}"));
+    let single = match made {
+        Some(SoundFormat { channels: 1, .. }) => ",pan=mono|c0=c0",
+        _ => "",
     };
-    let rate = rate.map(|rate| format!(",aresample={}", rate.hertz()));
-    let late = match (origin - start).is_zero() {
+    let is_late = !(origin - start).is_zero();
+    let late = seconds(origin - start);
+    let cut = match made.is_some() {
+        true if is_late => format!("asetpts=PTS-{late}/TB,"),
         true => String::new(),
-        false => format!(",asetpts=PTS+{}/TB", seconds(origin - start)),
+        false => format!(
+            "{2}atrim=start={0}:end={1},asetpts=PTS-{0}/TB,",
+            seconds(origin),
+            seconds(end),
+            on_time(&ask.file),
+        ),
+    };
+    let back = match is_late {
+        true => format!(",asetpts=PTS+{late}/TB"),
+        false => String::new(),
     };
     format!(
-        "{4}atrim=start={0}:end={1},asetpts=PTS-{0}/TB,\
-         aresample=async=1:min_hard_comp=0.01:first_pts=0{2},{3}{late}",
-        seconds(origin),
-        seconds(end),
+        "{cut}aresample=async=1:min_hard_comp=0.01:first_pts=0{}{single},{}{back}",
         rate.unwrap_or_default(),
         even_blocks(block),
-        on_time(&ask.file),
     )
 }
 

@@ -46,6 +46,8 @@ pub enum Where {
     Arranging,
     /// There, while the recording is edited.
     Editing,
+    /// There, while a text on the recording is selected.
+    OnText,
     /// On the start or the end of what is kept, in the timeline.
     TimelineEdge,
     /// On the page Radial Menus.
@@ -80,6 +82,7 @@ impl Where {
             | Self::Player
             | Self::Arranging
             | Self::Editing
+            | Self::OnText
             | Self::TimelineEdge => "Recorder",
             Self::Radial => "Radial Menus",
             Self::Ai => "AI",
@@ -318,6 +321,23 @@ builtin_keys! {
     ZOOM_IN: Editing, "Equal", "Zoom in";
     ZOOM_IN_TOO: Editing, "Shift+Equal", "Zoom in";
     ZOOM_OUT: Editing, "Minus", "Zoom out";
+    ADD_TEXT: Editing, "T", "Add text";
+    TYPE_TEXT: OnText, "Enter", "Edit";
+    MOVE_TEXT_LEFT: OnText, "Left", "Move";
+    MOVE_TEXT_RIGHT: OnText, "Right", "Move";
+    MOVE_TEXT_UP: OnText, "Up", "Move";
+    MOVE_TEXT_DOWN: OnText, "Down", "Move";
+    MOVE_TEXT_FAR_LEFT: OnText, "Shift+Left", "Move farther";
+    MOVE_TEXT_FAR_RIGHT: OnText, "Shift+Right", "Move farther";
+    MOVE_TEXT_FAR_UP: OnText, "Shift+Up", "Move farther";
+    MOVE_TEXT_FAR_DOWN: OnText, "Shift+Down", "Move farther";
+    START_TEXT: OnText, "Shift+I", "Show the text from here";
+    END_TEXT: OnText, "Shift+O", "Show the text up to here";
+    RAISE_TEXT: OnText, "Alt+Up", "Move";
+    LOWER_TEXT: OnText, "Alt+Down", "Move";
+    DUPLICATE_TEXT: OnText, "Mod+D", "Duplicate";
+    DELETE_TEXT: OnText, "Delete", "Delete";
+    DELETE_TEXT_TOO: OnText, "Backspace", "Delete";
     EDGE_BACK: TimelineEdge, "Left", "Move by one picture";
     EDGE_FORWARD: TimelineEdge, "Right", "Move by one picture";
     EDGE_FAR_BACK: TimelineEdge, "Shift+Left", "Move by one second";

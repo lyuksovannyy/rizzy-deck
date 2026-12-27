@@ -132,9 +132,6 @@ pub enum RecorderError {
         /// What ffmpeg said about it.
         problem: String,
     },
-    /// A part of the application that is still to be written.
-    #[error("{0} is not possible in this version yet")]
-    NotYet(&'static str),
     /// The recorder has shut down.
     #[error("the recorder is not running")]
     Closed,

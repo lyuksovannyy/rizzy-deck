@@ -1,6 +1,7 @@
 //! What a manifest holds, for the player: videos and sounds, each made of the files that follow one
 //! another.
 
+use super::edit::{Edit, EditedVideo};
 use super::media::{Halt, Media, PictureInfo, Probe};
 use super::view::TakeView;
 use crate::error::RecorderError;
@@ -262,6 +263,11 @@ fn program(files: &mut Files<'_>, manifest: &Manifest) -> Option<(Tile, Vec<Soun
     Some((tile, sounds))
 }
 
+/// What the `n`th sound in the files of a video is called in an edit.
+pub(super) fn sound_id(tile: &str, n: usize) -> String {
+    format!("{tile}/{n}")
+}
+
 /// The `n`th sound in the files of a video.
 fn embedded(tile: &Tile, n: usize) -> Sound {
     let is_program = tile.id == PROGRAM;
@@ -271,7 +277,7 @@ fn embedded(tile: &Tile, n: usize) -> Sound {
         ..part
     });
     Sound {
-        id: format!("{}/{n}", tile.id),
+        id: sound_id(&tile.id, n),
         label: match n {
             0 if is_program => "Whole mix".to_owned(),
             0 => tile.label.clone(),
@@ -612,11 +618,42 @@ impl Tile {
         part_at(&self.parts, at)
     }
 
+    /// The video that is edited at this time: one of its files. `None` if its size is not known.
+    pub fn video_at(&self, at: Duration) -> Option<EditedVideo<'_>> {
+        let part = self.parts.get(self.part_at(at).unwrap_or(0))?;
+        let mut others = self.parts.iter();
+        let picture = part
+            .picture
+            .or_else(|| others.find_map(|part| part.picture));
+        Some(EditedVideo {
+            id: &self.id,
+            picture: picture?,
+        })
+    }
+
     /// The size of its largest part, by which it is laid out. `None` if none is known.
     pub fn size(&self) -> Option<(u32, u32)> {
         let sizes = self.parts.iter().filter_map(|part| part.picture);
         let sizes = sizes.map(|picture| (picture.width, picture.height));
         sizes.max_by_key(|(width, height)| u64::from(*width) * u64::from(*height))
+    }
+
+    /// The same after cropping.
+    pub fn size_with(&self, edit: &Edit) -> Option<(u32, u32)> {
+        let (width, height) = self.size()?;
+        if edit.track(&self.id).crop.is_none() {
+            return Some((width, height));
+        }
+        let video = EditedVideo {
+            id: &self.id,
+            picture: PictureInfo {
+                width,
+                height,
+                fps: None,
+            },
+        };
+        let left = video.canvas(edit);
+        Some((left.width, left.height))
     }
 }
 

@@ -3,6 +3,7 @@
 use super::super::picture::filled;
 use super::super::widgets::Titled as _;
 use super::actions::Entry;
+use super::effects::Target;
 use super::keys::{self, Press};
 use super::transport::TRANSPORT;
 use super::{FullScreen, RecordingPlayer, Status};
@@ -11,8 +12,8 @@ use crate::theme::{ActiveTokens as _, radius, text, to_px, u};
 use crate::ui::{Keycaps, SteadyTooltip as _, icon};
 use deck_recorder::CanvasSize;
 use deck_recorder::takes::{
-    CustomLayout, LayoutMode, PlaceHandle, Placed, ProblemWith, SNAP_REACH, SnapGuides, SnapLines,
-    StageRect, StageSize, arrange, grow_place, move_place, resize_place,
+    CustomLayout, Edit, LayoutMode, PlaceHandle, Placed, ProblemWith, SNAP_REACH, SnapGuides,
+    SnapLines, StageRect, StageSize, arrange_edited, grow_place, move_place, resize_place,
 };
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::Sizable as _;
@@ -26,9 +27,9 @@ use std::time::Duration;
 /// How near the pointer has to be to a handle, in the units of the stage.
 const REACH: f32 = 8.0;
 /// How far the pointer goes before a click becomes a drag.
-const SHAKE: f32 = 3.0;
+pub(super) const SHAKE: f32 = 3.0;
 /// The side of a handle.
-const HANDLE: f32 = 8.0;
+pub(super) const HANDLE: f32 = 8.0;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Drag {
@@ -65,13 +66,15 @@ impl RecordingPlayer {
         };
         if let Some(tile) = self.solo {
             let whole = StageRect::new(0.0, 0.0, stage.width, stage.height);
-            let size = take.tiles.get(tile).and_then(|tile| tile.size());
+            let size = take.tiles.get(tile).map(|tile| self.shape_of(tile));
             let rect = whole.fitted(size.unwrap_or((1280, 720)));
             return (vec![tile], vec![Placed { input: 0, rect }]);
         }
         let videos = self.videos();
         let (usual, custom) = (self.settings.layout, self.settings.custom.as_ref());
-        let places = arrange(take, &videos, &self.view, usual, custom, stage);
+        let none = Edit::default();
+        let edit = if self.is_editing() { &self.edit } else { &none };
+        let places = arrange_edited(take, &videos, &self.view, (usual, custom), edit, stage);
         (videos, places)
     }
 
@@ -176,7 +179,7 @@ impl RecordingPlayer {
         true
     }
 
-    fn on_stage(&self, at: Point<Pixels>) -> (f32, f32) {
+    pub(super) fn on_stage(&self, at: Point<Pixels>) -> (f32, f32) {
         let (origin, unit) = self.place;
         let from = at - origin;
         (f32::from(from.x) / unit, f32::from(from.y) / unit)
@@ -344,7 +347,7 @@ impl RecordingPlayer {
                 .child(render_message(sign, title, about, cx))
                 .into_any_element();
         }
-        let follow = is_arranging.then(|| follow(cx.entity()));
+        let follow = (is_arranging || self.is_editing()).then(|| follow(cx.entity()));
         stage
             .child(filled(move |bounds, window, cx| {
                 this.update(cx, |this, cx| this.render_videos(bounds, window, cx))
@@ -444,7 +447,7 @@ impl RecordingPlayer {
         let scale = window.scale_factor() * unit;
         let rooms = places.iter().filter_map(|place| {
             let tile = videos[place.input];
-            let size = take.tiles.get(tile)?.size().unwrap_or((1280, 720));
+            let size = self.shape_of(take.tiles.get(tile)?);
             let room = place.rect.fitted(size);
             let side = |length: f32| (length * scale).round().max(1.0) as u32;
             Some((tile, CanvasSize::new(side(room.width), side(room.height))))
@@ -455,16 +458,22 @@ impl RecordingPlayer {
         let is_arranging = self.arranging.is_some();
         let count = places.len();
         let mut parts: Vec<AnyElement> = Vec::with_capacity(count + 1);
+        let mut above = Vec::new();
         for place in &places {
             parts.push(self.render_video(videos[place.input], place.rect, count, cx));
             if is_arranging {
                 // Right above its video, so that one that lies on top of it covers both.
                 parts.push(self.render_outline(videos[place.input], place.rect, cx));
+            } else {
+                let [boxes, handles] = self.render_texts(videos[place.input], place.rect, cx);
+                parts.extend(boxes);
+                above.extend(handles);
             }
         }
         if is_arranging {
             parts.extend(self.render_selection(&videos, &places, cx));
         }
+        parts.extend(above);
         ground.children(parts).into_any_element()
     }
 
@@ -505,6 +514,7 @@ impl RecordingPlayer {
                 .child(words)
         };
         let is_empty = picture.is_none() && problem.is_none();
+        let is_left_out = self.is_editing() && !self.is_kept(Target::Video(tile));
         let focus = self.tile_focus(tile, can_choose, cx);
         let player = cx.weak_entity();
         div()
@@ -533,8 +543,20 @@ impl RecordingPlayer {
                 img(picture)
                     .size_full()
                     .rounded(px(radius::SMALL))
+                    .when(is_left_out, |this| this.opacity(0.35))
                     .object_fit(ObjectFit::Contain)
             }))
+            .when(is_left_out, |this| {
+                this.child(
+                    div()
+                        .absolute()
+                        .left(u(4.0))
+                        .bottom(u(4.0))
+                        .right(u(4.0))
+                        .flex()
+                        .child(caption("Not saved".into())),
+                )
+            })
             .when_some(problem, |this, problem| {
                 let why = SharedString::from(problem);
                 this.flex()
@@ -614,7 +636,7 @@ impl RecordingPlayer {
         focus.clone().tab_index(0).tab_stop(is_stop)
     }
 
-    /// Opens the menu of the video that is selected, or that is the only one on the stage, while the player
+    /// Opens the menu of the text or the video that is selected, or of the only video on the stage, while the player
     /// itself has the keyboard. The menu of a video or a row with the keyboard goes first.
     pub(super) fn open_menu(
         &mut self,
@@ -622,6 +644,9 @@ impl RecordingPlayer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.are_keys_for_text(window, cx) && self.open_text_menu(window, cx) {
+            return;
+        }
         let (videos, places) = self.places(self.size);
         let only = match &places[..] {
             [place] => Some(videos[place.input]),
@@ -753,15 +778,23 @@ fn follow(player: Entity<RecordingPlayer>) -> impl IntoElement {
         move |_, (), window, _| {
             let on_move = player.clone();
             window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
+                if phase != DispatchPhase::Capture {
+                    return;
+                }
                 let is_held = (on_move.read(cx).arranging.as_ref())
                     .is_some_and(|arranging| arranging.gesture.is_some());
-                if phase == DispatchPhase::Capture && is_held {
+                if is_held {
                     on_move.update(cx, |player, cx| player.stage_move(event, cx));
+                } else if on_move.read(cx).holds_text() {
+                    on_move.update(cx, |player, cx| player.drag_text(event, cx));
                 }
             });
             window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
                 if phase == DispatchPhase::Capture && event.button == MouseButton::Left {
-                    player.update(cx, |player, cx| player.stage_up(cx));
+                    player.update(cx, |player, cx| {
+                        player.stage_up(cx);
+                        player.drop_text(cx);
+                    });
                 }
             });
         },

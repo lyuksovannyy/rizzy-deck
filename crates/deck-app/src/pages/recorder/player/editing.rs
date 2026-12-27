@@ -1,4 +1,5 @@
-//! Changing a recording: where it begins and ends, undoing that, and the way in and out.
+//! Changing a recording: where it begins and ends, undoing that, and the way in and out. The [texts](super::texts) on
+//! it have a file of their own.
 //!
 //! What is changed is an [`Edit`], which always counts from the files of the recording, also while a version is
 //! edited. So those files are played here, and never a version. The edit is kept beside the recording as its draft
@@ -7,7 +8,9 @@
 use super::super::text::{clock, sentence};
 use super::super::timeline::{Edge, Sound, Timeline, TimelineEvent, Times};
 use super::super::widgets::{Titled as _, icon_button};
+use super::effects::{Effects, Tab};
 use super::keys::{Press, hint};
+use super::texts::Texts;
 use super::transport::precise;
 use super::{PlayerRequest, RecordingPlayer, Status};
 use crate::theme::{ActiveTokens as _, text, u};
@@ -23,14 +26,21 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 /// How many sounds are drawn below the pictures. More would leave no room for the videos.
-const SOUNDS: usize = 3;
+const SOUNDS: usize = 6;
 
 /// While the recording is edited.
 pub(super) struct Editing {
-    history: History<Edit>,
+    pub history: History<Edit>,
     pub timeline: Entity<Timeline>,
+    pub texts: Texts,
+    pub effects: Effects,
+    /// What is shown below the videos.
+    pub tab: Tab,
     /// The edge that is being moved. Meanwhile all of the recording can be seen.
     moved: Option<Edge>,
+    /// Whether what is held or dragged now has a step in the history. Not every drag does: one that snaps to where it
+    /// began has changed nothing yet.
+    has_step: bool,
     /// Ends reading the sounds.
     halt: Halt,
     _sounds: Option<Task<()>>,
@@ -47,6 +57,20 @@ impl Editing {
     /// The pointer or the keyboard is gone, and with it what they held.
     pub fn let_go(&mut self) {
         self.moved = None;
+        self.has_step = false;
+        self.texts.let_go();
+        self.effects.let_go();
+    }
+
+    /// A drag begins, which has no step yet.
+    pub fn begin_drag(&mut self) {
+        self.has_step = false;
+    }
+
+    /// The state before the drag that goes on, which is given up; `None` if it has changed nothing.
+    pub fn give_up_drag(&mut self) -> Option<Edit> {
+        let has_step = std::mem::take(&mut self.has_step);
+        has_step.then(|| self.history.give_up()).flatten()
     }
 }
 
@@ -169,11 +193,17 @@ impl RecordingPlayer {
         let has_video = (self.original.as_ref()).is_some_and(|take| !take.tiles.is_empty());
         let timeline = cx.new(|cx| Timeline::new(has_video, cx));
         let _events = cx.subscribe(&timeline, |this, _, event, cx| this.on_timeline(*event, cx));
+        let menu = Self::bar_menu(cx);
+        timeline.update(cx, |timeline, _| timeline.set_bar_menu(menu));
         self.arranging = None;
         self.editing = Some(Editing {
             history: History::default(),
             timeline,
+            texts: Texts::new(cx),
+            effects: Effects::new(cx),
+            tab: Tab::default(),
             moved: None,
+            has_step: false,
             halt: Halt::default(),
             _sounds: None,
             _events,
@@ -297,27 +327,30 @@ impl RecordingPlayer {
         editing.timeline.update(cx, |timeline, cx| {
             timeline.set_rate(take.picture_rate());
             timeline.set_marks(marks, cx);
-            let rows = sounds.iter().map(|(title, part)| Sound {
+            let rows = sounds.iter().map(|(title, part, _)| Sound {
                 title: title.clone(),
                 from: part.file_start,
                 waveform: None,
             });
             timeline.set_sounds(rows.collect(), cx);
         });
-        let playback = self.services.playback.clone();
+        let (playback, length) = (self.services.playback.clone(), take.length);
         let (folder, halt) = (self.session.folder.clone(), editing.halt.clone());
         let timeline = editing.timeline.downgrade();
         editing._sounds = Some(cx.spawn(async move |_, cx| {
             let mut rows: Vec<Sound> = Vec::new();
-            let all = sounds.iter().map(|(title, part)| Sound {
+            let all = sounds.iter().map(|(title, part, _)| Sound {
                 title: title.clone(),
                 from: part.file_start,
                 waveform: None,
             });
             rows.extend(all);
-            for (index, (_, part)) in sounds.into_iter().enumerate() {
+            for (index, (_, part, is_own)) in sounds.into_iter().enumerate() {
                 let (playback, folder, halt) = (playback.clone(), folder.clone(), halt.clone());
-                let read = move || playback.waveform(&folder, &part.file, &halt);
+                let read = move || match is_own {
+                    true => playback.waveform(&folder, &part.file, &halt),
+                    false => playback.waveform_in_video(&folder, &part, length, &halt),
+                };
                 let waveform = cx.background_spawn(async move { read() }).await;
                 rows[index].waveform = waveform.map(Arc::new);
                 let rows = rows.clone();
@@ -332,16 +365,22 @@ impl RecordingPlayer {
         self.sync_timeline(cx);
     }
 
-    /// The sounds that are drawn: those that are heard and have one file of their own. Reading the sound of a long
-    /// video would take minutes.
-    fn drawn_sounds(&self) -> Vec<(SharedString, Part)> {
+    /// The sounds that are drawn, and whether each has a file of its own: those that are heard, the ones with a file
+    /// first, as the others take longer to read.
+    fn drawn_sounds(&self) -> Vec<(SharedString, Part, bool)> {
         let sounds = self.take.iter().flat_map(|take| &take.sounds);
-        let own = sounds.filter(|sound| sound.in_tile.is_none() && self.is_heard(sound));
-        let own = own.filter_map(|sound| match &sound.parts[..] {
-            [part] => Some((SharedString::from(sound.label.clone()), part.clone())),
+        let heard = sounds.filter(|sound| self.is_heard(sound));
+        let drawn = heard.filter_map(|sound| match &sound.parts[..] {
+            [part] => {
+                let title = SharedString::from(sound.label.clone());
+                Some((title, part.clone(), sound.in_tile.is_none()))
+            }
             _ => None,
         });
-        own.take(SOUNDS).collect()
+        let mut drawn: Vec<_> = drawn.collect();
+        drawn.sort_by_key(|(.., is_own)| !is_own);
+        drawn.truncate(SOUNDS);
+        drawn
     }
 
     /// Shows the present times and the pictures of the video that is watched.
@@ -354,8 +393,10 @@ impl RecordingPlayer {
             kept: self.edit.range(self.length()),
             now: self.position,
         };
+        let bars = self.text_bars();
         editing.timeline.update(cx, |timeline, cx| {
             timeline.set_times(times, cx);
+            timeline.set_bars(bars, cx);
             if pictures.is_some() {
                 timeline.set_pictures(pictures, cx);
             }
@@ -370,9 +411,17 @@ impl RecordingPlayer {
                 self.seek(at, how, cx);
             }
             TimelineEvent::Trim { edge, at, is_held } => self.trim(edge, at, is_held, cx),
+            TimelineEvent::Pick { bar } => self.pick_text(bar, cx),
+            TimelineEvent::Bar {
+                bar,
+                from,
+                to,
+                is_held,
+            } => self.move_bar(bar, from..to, is_held, cx),
             TimelineEvent::Released => {
                 let moved = self.editing.as_mut().and_then(|editing| {
                     editing.history.end_step();
+                    editing.texts.let_go();
                     editing.moved.take()
                 });
                 if let Some(edge) = moved {
@@ -403,12 +452,7 @@ impl RecordingPlayer {
                 .editing
                 .as_mut()
                 .is_some_and(|editing| editing.moved.replace(edge) == Some(edge));
-        if goes_on {
-            self.edit = edit;
-            self.edited(cx);
-        } else {
-            self.change_edit(edit, edge.title(), cx);
-        }
+        self.change_on(edit, (edge.title(), goes_on), cx);
         if is_held {
             self.is_seeking = true;
             // The end is where the first picture is that is cut off, and the one before is the last to be seen.
@@ -468,20 +512,43 @@ impl RecordingPlayer {
         self.change_edit(edit, "", cx);
     }
 
-    /// Changes the edit in a step that can be undone. `kind` is that of [`History::record`].
-    fn change_edit(&mut self, edit: Edit, kind: &str, cx: &mut Context<Self>) {
+    /// Changes the edit in a step that can be undone. `kind` is that of [`History::record`]. False if there was nothing
+    /// to change, and so is no step.
+    pub(super) fn change_edit(&mut self, edit: Edit, kind: &str, cx: &mut Context<Self>) -> bool {
         if self.is_locked() {
-            return;
+            return false;
         }
         let Some(editing) = &mut self.editing else {
-            return;
+            return false;
         };
+        // If something is dragged meanwhile, that goes on with a step after this one.
+        editing.has_step = false;
         if edit == self.edit {
-            return;
+            return false;
         }
         let before = std::mem::replace(&mut self.edit, edit);
         editing.history.record(before, kind, Instant::now());
         self.edited(cx);
+        true
+    }
+
+    /// The same, unless it goes on with a drag that has a step. All of a drag is one.
+    pub(super) fn change_on(
+        &mut self,
+        edit: Edit,
+        (kind, goes_on): (&str, bool),
+        cx: &mut Context<Self>,
+    ) {
+        let has_step = (self.editing.as_ref()).is_some_and(|editing| editing.has_step);
+        if !(goes_on && has_step) {
+            let has_step = self.change_edit(edit, kind, cx);
+            if let Some(editing) = &mut self.editing {
+                editing.has_step = has_step;
+            }
+        } else if edit != self.edit && !self.is_locked() {
+            self.edit = edit;
+            self.edited(cx);
+        }
     }
 
     pub(super) fn undo(&mut self, is_redo: bool, cx: &mut Context<Self>) {
@@ -491,6 +558,12 @@ impl RecordingPlayer {
         let Some(editing) = &mut self.editing else {
             return;
         };
+        // What is still held has no step any more: an edge, a bar or a slider begins a new one, and a text on the stage
+        // is dropped.
+        editing.let_go();
+        // The fields show what is there now, also the one that is being typed into.
+        editing.texts.outdate();
+        editing.effects.outdate();
         let other = match is_redo {
             true => editing.history.redo(&self.edit),
             false => editing.history.undo(&self.edit),
@@ -501,7 +574,7 @@ impl RecordingPlayer {
         }
     }
 
-    fn edited(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn edited(&mut self, cx: &mut Context<Self>) {
         self.unsaved.draft = true;
         self.tell_edit();
         self.sync_timeline(cx);
