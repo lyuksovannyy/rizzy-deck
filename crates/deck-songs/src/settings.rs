@@ -17,7 +17,7 @@ pub const WHAT_I_HEAR: &str = "";
 #[serde(default)]
 pub struct SongSettings {
     /// The version of the question about sending fingerprints to Shazam that the user said yes to.
-    /// See [`Self::is_accepted`].
+    /// See [`Self::is_accepted`] and [`crate::service::QUESTION_VERSION`].
     #[serde(skip_serializing_if = "Option::is_none")]
     pub accepted: Option<u32>,
     /// What is listened to: [`WHAT_I_HEAR`], or the id of a source.

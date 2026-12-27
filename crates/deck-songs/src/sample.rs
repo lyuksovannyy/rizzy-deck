@@ -8,7 +8,7 @@ use std::fmt;
 use std::time::Duration;
 
 /// The most sound that is kept. Shazam does not answer to 15 s and more.
-const LONGEST: Duration = Duration::from_secs(12);
+pub(crate) const LONGEST: Duration = Duration::from_secs(12);
 
 /// Anything quieter, -60 dBFS, is silence.
 const QUIET: f32 = 0.001;
@@ -28,6 +28,8 @@ pub struct Sample {
     /// When the next chunk should begin.
     next: Duration,
     level: f32,
+    /// The sum of the squares of the sound.
+    energy: f64,
 }
 
 impl Default for Sample {
@@ -52,6 +54,7 @@ impl Sample {
             rate: SAMPLE_RATE,
             next: Duration::ZERO,
             level: gain_to_db(0.0),
+            energy: 0.0,
         }
     }
 
@@ -78,6 +81,7 @@ impl Sample {
         } else {
             if self.rate != format.sample_rate {
                 self.sound = resample_all(&self.sound, self.rate, format.sample_rate);
+                self.energy *= f64::from(format.sample_rate) / f64::from(self.rate);
                 self.rate = format.sample_rate;
             }
             let gap = chunk.pts().saturating_sub(self.next);
@@ -94,7 +98,15 @@ impl Sample {
     fn keep(&mut self, sound: impl Iterator<Item = f32>) {
         let most = self.format().frames_in(LONGEST);
         let room = most.saturating_sub(self.sound.len());
+        let before = self.sound.len();
         self.sound.extend(sound.take(room));
+        let new = self.sound[before..].iter();
+        self.energy += new.map(|x| f64::from(*x).powi(2)).sum::<f64>();
+    }
+
+    /// How loud and long the sound is, to choose between two samples of the same time.
+    pub(crate) fn loudness(&self) -> f64 {
+        self.energy / f64::from(self.rate)
     }
 
     fn format(&self) -> AudioFormat {
@@ -208,6 +220,7 @@ mod tests {
         sample.push(&chunk(other, vec![0.5; 8820], 100 * MS));
         assert_eq!(sample.duration(), 200 * MS);
         assert_eq!(sample.sound.len(), 8820);
+        assert!((sample.loudness() - 0.2 * 0.25).abs() < 1e-3);
     }
 
     #[test]

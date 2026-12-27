@@ -4,6 +4,10 @@
 //! |---|---|
 //! | [`sample`] | Collects the sound that a song is recognized by |
 //! | [`fingerprint`] | Makes the signature of a sound, which is all that is sent |
+//! | [`service`] | Who is asked for the song, and what can go wrong |
+//! | [`limits`] | How often that may be asked |
+//! | [`session`] | One recognition, from listening to the answer |
+//! | [`fake`] | Stands in for the service, the sound and the time in tests |
 //! | [`song`] | What is known about a recognized song |
 //! | [`providers`] | The sites a song can be opened on: the built-in ones, the user's, and the addresses they make |
 //! | [`history`] | The recognized songs, in memory and on the disk |
@@ -16,16 +20,26 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+pub mod fake;
 pub mod fingerprint;
 pub mod history;
+pub mod limits;
 pub mod providers;
 pub mod sample;
+pub mod service;
+pub mod session;
 pub mod settings;
 pub mod song;
 
 pub use fingerprint::Signature;
 pub use history::{EntryId, History, HistoryEntry, HistoryError, Opened, RemovedEntry};
+pub use limits::Limits;
 pub use providers::{Listed, MusicProvider, Origin, ProviderError};
 pub use sample::Sample;
+pub use service::{Answer, CancelToken, Ids, RecognitionService, ServiceError};
+pub use session::{
+    Clock, Event, Outcome, Recognition, RecognizeError, Recognizer, Sound, SoundError, SoundStatus,
+    Stage,
+};
 pub use settings::{RemovedProvider, SongSettings, WHAT_I_HEAR, register};
 pub use song::Song;
