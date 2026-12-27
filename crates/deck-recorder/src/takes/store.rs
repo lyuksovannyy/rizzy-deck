@@ -12,6 +12,9 @@
 //!   error on the way puts all of them back. If the program ends on the way, [`TakeStore::open`] goes on to
 //!   the end: the new files are complete.
 //!
+//! On Windows an open file cannot be renamed. Then nothing is changed, and the error names the file. That is not
+//! run on Windows yet.
+//!
 //! Every version has a [`Version`] in its folder as well ([`RECORD_FILE`]), from which the list is made again if
 //! [`EDITS_FILE`] is damaged.
 
@@ -214,7 +217,7 @@ impl TakeStore {
         let mut edits = edits.value;
         let mut was_completed = false;
         if store.keeps_edits {
-            match store.recover(&edits) {
+            match store.recover() {
                 Ok(Some(found)) => {
                     was_completed = found.replaced != edits.replaced;
                     store.replaced = found.replaced;
@@ -614,16 +617,17 @@ impl TakeStore {
         found.collect()
     }
 
-    /// Finishes or clears away what was interrupted, and finds versions that are not in the list. Returns the
-    /// new contents of the file, if there are some.
-    fn recover(&self, edits: &EditsFile) -> Result<Option<EditsFile>, RecorderError> {
+    /// Finishes or clears away what was interrupted, and finds versions that are not in the list. Returns what
+    /// the file holds then, or `None` if the recording is being saved.
+    fn recover(&self) -> Result<Option<EditsFile>, RecorderError> {
         // Held to the end, so that nobody begins to save meanwhile.
         let saving = SAVING.lock();
         if saving.contains(&self.folder) {
             return Ok(None);
         }
         let _turn = EDITS.lock();
-        let mut edits = edits.clone();
+        // It may have been changed since it was read.
+        let mut edits = self.edits_now()?;
         let mut has_changed = false;
         let exchange = self.folder.join(EXCHANGE);
         match fs::load_json(exchange.join(REPLACING_FILE)) {
@@ -670,7 +674,7 @@ impl TakeStore {
         if has_changed {
             self.write_edits(&edits)?;
         }
-        Ok(has_changed.then_some(edits))
+        Ok(Some(edits))
     }
 
     /// Corrects what the list says about a version that is there. True if something changed.

@@ -20,6 +20,10 @@
 //! The time zero of the new file is the start of the trim, whatever the file. Pictures keep their distance to
 //! it: they are not moved to a grid that begins there, or the files of a recording would be up to a picture
 //! apart. The first one is at zero, also if it came earlier and was still on.
+//!
+//! # Platforms
+//!
+//! Cuts were measured on Linux with x264, NVENC and VAAPI. The same code is not run on Windows and macOS yet.
 
 use super::decode::{Running, StopSwitch, TOLERANCE, input, on_time, seconds, seek_args};
 use super::edit::Edit;
@@ -444,6 +448,30 @@ impl FfmpegWriter {
         failure.map_or(Ok(true), Err)
     }
 
+    /// Takes another format for the sound in a video if ffmpeg cannot make the one that is wanted, as the recorder
+    /// does. A file with only sound keeps its format, or it would need another name.
+    fn adapt_sound(&self, ask: &mut WriteAsk, to: &Path) -> Result<(), RecorderError> {
+        if ask.sounds.is_empty() {
+            return Ok(());
+        }
+        let support = self.encoders.audio()?;
+        if ask.picture.is_some() {
+            let codec = &mut ask.settings.sound.codec;
+            *codec = support.codec(*codec);
+            return Ok(());
+        }
+        let format = sound_format(&extension_of(to));
+        support.format_lacks(format).map_or(Ok(()), |encoder| {
+            Err(RecorderError::NoEncoder {
+                codec: format.name().to_owned(),
+                reason: format!(
+                    "ffmpeg {} was built without {encoder}",
+                    self.encoders.ffmpeg().version()
+                ),
+            })
+        })
+    }
+
     /// The codec of an uncompressed sound, such as `pcm_s24le`.
     fn pcm(&self, file: &Path) -> Option<String> {
         let args = ["-loglevel", "info", "-i"].map(OsString::from);
@@ -472,6 +500,9 @@ impl FileWriter for FfmpegWriter {
         if ask.way() != Way::Encode {
             return self.run(ask, move_args(ask, to), halt, progress);
         }
+        let mut ask = ask.clone();
+        self.adapt_sound(&mut ask, to)?;
+        let ask = &ask;
         let Some(size) = ask.new_size() else {
             let is_wav = extension_of(to) == "wav" && ask.settings.sound.depth.is_none();
             let pcm = is_wav.then(|| self.pcm(&ask.file)).flatten();

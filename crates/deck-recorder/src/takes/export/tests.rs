@@ -4,7 +4,7 @@ use crate::manifest::{MANIFEST_FILE, ManifestTrack, TrackKind};
 use crate::settings::RecorderSettings;
 use crate::takes::fake::{FakeFile, FakeMedia, FakeWriter};
 use crate::takes::{EDITS_FILE, FfmpegMedia, FfmpegWriter, OpenedTake};
-use crate::{EncoderCatalog, EncoderPreference};
+use crate::{EncoderCatalog, EncoderPreference, VideoCodec};
 use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::fs;
@@ -559,14 +559,27 @@ fn first_events(media: &FfmpegMedia, take: &Take) -> Vec<f64> {
     found
 }
 
+/// With the processor, and with every graphics card there is. Where there is none, it is the processor again.
 #[test]
 #[ignore = "needs ffmpeg; private: only files it makes itself"]
 fn a_split_recording_is_saved_replaced_and_stopped_for_real() {
+    use EncoderPreference::{Nvenc, Software, Vaapi};
+    for (encoder, codec) in [
+        (Software, VideoCodec::H264),
+        (Nvenc, VideoCodec::Hevc),
+        (Vaapi, VideoCodec::H264),
+    ] {
+        saved_for_real(encoder, codec);
+    }
+}
+
+fn saved_for_real(encoder: EncoderPreference, codec: VideoCodec) {
     let dir = tempfile::tempdir().unwrap();
     let folder = dir.path().join("take");
     let (media, writer) = real(&folder);
     let settings = FileSettings::from(&RecorderSettings {
-        encoder: EncoderPreference::Software,
+        encoder,
+        codec,
         ..RecorderSettings::default()
     });
     let job = |edit: &Edit, to: SaveTo| SaveJob {
@@ -582,6 +595,18 @@ fn a_split_recording_is_saved_replaced_and_stopped_for_real() {
     let check = |take: &Take| {
         assert_eq!(take.length, 5150 * SECOND / 1000);
         for file in take.tiles.iter().flat_map(|tile| &tile.parts) {
+            let args = ["-loglevel", "info", "-i"].map(std::ffi::OsString::from);
+            let args = args.into_iter().chain([file.file.clone().into_os_string()]);
+            let said = media
+                .ffmpeg()
+                .ask("looking", args, 9 * SECOND, |_| {})
+                .unwrap();
+            let said = said
+                .stderr
+                .lines()
+                .find(|line| line.contains("Lavc"))
+                .map(str::to_owned);
+            println!("{encoder:?} {codec}: {}", said.unwrap_or_default().trim());
             let end = media
                 .probe(&file.file, &Halt::default())
                 .unwrap()
