@@ -574,6 +574,8 @@ const ENDS: &str = "On KDE, holding F13 ends when this macro presses F13. Use an
 const KEPT_AND_ENDS: &str = "F13 also starts this macro, so the desktop keeps it: the app in front \
                              does not get it, and holding F13 ends. Use another key for the \
                              shortcut.";
+const OWN_PASSES: &str = "F13 also starts this macro. The app in front gets the key, and the macro does \
+                          not start again.";
 const OWN_KEPT: &str = "F13 also starts this macro, so the desktop keeps it: the app in front does \
                         not get it. Choose another shortcut, such as Super+F13.";
 
@@ -581,15 +583,18 @@ const OWN_KEPT: &str = "F13 also starts this macro, so the desktop keeps it: the
 fn on_kde_the_editor_says_that_holding_ends(cx: &mut gpui_kit::TestAppContext) {
     let (_stage, editor) = edited(cx, Profile::Kde, |_| ());
     says(cx, &editor, [&[ENDS], &[PASSES], &[]]);
-    // The release actions run after the hold.
+    // The release actions run after the hold, so nothing ends there.
     let release = ActionPath::top(Phase::Release, 0);
-    assert!(editor.read_with(cx, |editor, _| editor.problems(&release).is_empty()));
+    let said = editor.read_with(cx, |editor, _| editor.problems(&release));
+    assert_eq!(said, [OWN_PASSES]);
 }
 
 #[gpui_kit::test]
-fn on_x11_the_editor_has_nothing_to_say_about_the_own_key(cx: &mut gpui_kit::TestAppContext) {
+fn on_x11_the_editor_says_that_the_own_key_passes_and_starts_nothing(
+    cx: &mut gpui_kit::TestAppContext,
+) {
     let (_stage, editor) = edited(cx, Profile::X11, |_| ());
-    says(cx, &editor, [&[], &[PASSES], &[]]);
+    says(cx, &editor, [&[OWN_PASSES], &[PASSES], &[]]);
 }
 
 #[gpui_kit::test]
@@ -646,7 +651,7 @@ fn the_editor_goes_by_the_keys_that_the_desktop_really_has(cx: &mut gpui_kit::Te
         desktop.assign(f14, &[f15, f16]);
     });
     let other = PASSES.replace("F14", "F15");
-    says(cx, &editor, [&[], &[], &[&other]]);
+    says(cx, &editor, [&[OWN_PASSES], &[], &[&other]]);
 }
 
 #[gpui_kit::test]
@@ -663,15 +668,15 @@ fn once_kwin_took_no_key_the_editor_says_that_it_is_kept(cx: &mut gpui_kit::Test
 #[gpui_kit::test]
 fn the_editor_follows_the_shortcuts_while_it_is_open(cx: &mut gpui_kit::TestAppContext) {
     let (stage, editor) = edited(cx, Profile::X11, |_| ());
-    says(cx, &editor, [&[], &[PASSES], &[]]);
+    says(cx, &editor, [&[OWN_PASSES], &[PASSES], &[]]);
     let talk = stage.app.services.shortcuts.owner("talk");
     talk.register("talk", "F15".parse().unwrap(), "Push to talk")
         .unwrap();
     let text = "F15 is your shortcut for “Push to talk”. The app in front gets the key, but “Push to \
                 talk” does not run. To run it, add Run command.";
-    says(cx, &editor, [&[], &[PASSES], &[text]]);
+    says(cx, &editor, [&[OWN_PASSES], &[PASSES], &[text]]);
     talk.unregister("talk");
-    says(cx, &editor, [&[], &[PASSES], &[]]);
+    says(cx, &editor, [&[OWN_PASSES], &[PASSES], &[]]);
 }
 
 /// Recording a shortcut in a window, which cannot tell the keyboards apart.

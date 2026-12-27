@@ -350,7 +350,8 @@ impl MacroEditor {
         if let Some(action) = form.update(cx, |form, cx| form.commit(window, cx)) {
             self.change("", cx, |makro| {
                 // The form goes with its action, so this is always there.
-                let _ = edit::replace(makro, &path, with_lists_of(makro, &path, action));
+                let action = with_lists_of(makro, &path, action);
+                let _ = edit::replace_with_release(makro, &path, action);
             });
         }
     }
@@ -528,7 +529,8 @@ impl MacroEditor {
                 let place = place.clone();
                 this.change(&kind, cx, |makro| {
                     // The form goes with its action, so this is always there.
-                    let _ = edit::replace(makro, &place, with_lists_of(makro, &place, action));
+                    let action = with_lists_of(makro, &place, action);
+                    let _ = edit::replace_with_release(makro, &place, action);
                 });
             })
             .detach();
@@ -579,7 +581,13 @@ impl MacroEditor {
                 if let PickerEvent::Chosen(id) = event
                     && let Some(kind) = ActionKind::all().find(|kind| kind.info().id == id)
                 {
-                    this.add(&list, index, vec![kind.template()], window, cx);
+                    this.add(
+                        &list,
+                        index,
+                        edit::with_release(kind.template()),
+                        window,
+                        cx,
+                    );
                 }
                 cx.notify();
             })
@@ -589,7 +597,7 @@ impl MacroEditor {
         cx.notify();
     }
 
-    /// Adds actions, and opens the first if it is the only one.
+    /// Adds what was chosen, and opens the first of it.
     fn add(
         &mut self,
         list: &ActionPath,
@@ -599,12 +607,11 @@ impl MacroEditor {
         cx: &mut Context<Self>,
     ) {
         self.commit_form(window, cx);
-        let is_one = actions.len() == 1;
         let mut added = None;
         self.change("", cx, |makro| {
             added = edit::insert(makro, list, index, actions);
         });
-        self.select(added, is_one, window, cx);
+        self.select(added, true, window, cx);
         self.actions_focus.focus(window, cx);
     }
 
@@ -1510,7 +1517,9 @@ impl MacroEditor {
                 let text = look::issue_text(&issue.kind);
                 let color = match (&issue.kind, issue.severity()) {
                     (_, Severity::Error) => tokens.danger,
-                    (IssueKind::OwnShortcut(found), _) if found.effect != OwnKeys::Pass => {
+                    (IssueKind::OwnShortcut(found), _)
+                        if !matches!(found.effect, OwnKeys::Pass | OwnKeys::TriggerPass) =>
+                    {
                         tokens.warning
                     }
                     (_, Severity::Warning) => tokens.text_secondary,
@@ -2192,6 +2201,7 @@ fn shortcuts_on(keys: Shortcut, draft: &Macro, shortcuts: &Shortcuts) -> Vec<Sho
             (true, true) => Some(OwnKeys::TriggerEndsHold),
             (false, true) => Some(OwnKeys::TriggerKeptEndsHold),
             (false, false) if is_exact => Some(OwnKeys::TriggerKept),
+            (true, false) if is_exact => Some(OwnKeys::TriggerPass),
             _ => None,
         };
         found.extend(effect.map(|effect| ShortcutUse {
