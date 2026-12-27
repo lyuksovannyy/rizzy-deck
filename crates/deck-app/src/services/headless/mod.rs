@@ -52,6 +52,7 @@
 //! | The installed programs | None, or those of [`Headless::install_apps`] |
 //! | Screens, windows and cameras | [`FakeScreens`]: one of each, with a test pattern |
 //! | A picture of the screen, to select an area in | [`FakeScreens::put_still`], of 640x360 pixels at first |
+//! | Reading text in pictures | [`FakeReader`], not installed until a test does it. Codes are really read |
 //! | The virtual camera | [`FakeCamera`] |
 //! | The mouse of radial menus, and where it is | [`FakeRadial`] |
 //! | Audio devices | None: the mixer runs without any |
@@ -70,11 +71,13 @@
 mod editor;
 mod fakes;
 mod radial;
+mod reader;
 mod window;
 
 pub use editor::{FakeDesktop, FakeEditor};
 pub use fakes::{Answer, FakeCamera, FakeScreens, FakeSound};
 pub use radial::FakeRadial;
+pub use reader::FakeReader;
 pub use window::settle;
 
 use super::nothing::palette;
@@ -166,6 +169,8 @@ pub struct Headless {
     pub camera: FakeCamera,
     /// The mouse, as radial menus take it.
     pub radial: FakeRadial,
+    /// What reads text in pictures.
+    pub reader: FakeReader,
     installed: Arc<Mutex<Vec<App>>>,
 }
 
@@ -223,6 +228,7 @@ impl Headless {
             speaker: takes::fake::FakeSound::default(),
             camera: FakeCamera::default(),
             radial: FakeRadial::default(),
+            reader: FakeReader::default(),
             installed,
         })
     }
@@ -251,6 +257,7 @@ impl Headless {
         let held = self.held.clone();
         let (copied, screens) = (self.copied.clone(), self.screens.clone());
         let (media, writer) = (self.media.clone(), self.writer.clone());
+        let reader = self.reader.clone();
         Backends {
             soundboard: true,
             audio: Some(Arc::new(|| Ok(Box::new(deck_audio::NullBackend)))),
@@ -277,9 +284,10 @@ impl Headless {
             clipboard_history: Some(Arc::new(move || Ok(Arc::new(clipboard.clone())))),
             layouts: Some(Arc::new(move || Ok(Arc::new(layouts.clone())))),
             held_modifiers: Some(Arc::new(move || Ok(*lock(&held)))),
-            typing: self.reader(),
+            typing: self.typing_reader(),
             macros: Some(Arc::new(fakes::FakeComputer(self.opened.clone()))),
             radial: Some(self.radial.system()),
+            text_reader: Some(Arc::new(move || Ok(Arc::new(reader.clone())))),
             ai: Some(Arc::new(move || {
                 // No environment, so no keys, and no folders, so no command line tools.
                 let secrets = deck_ai::Secrets::with_env(&paths, |_| None);
@@ -298,7 +306,7 @@ impl Headless {
     }
 
     /// Never the real one: a test does not read the keyboard of whoever runs it.
-    fn reader(&self) -> Option<ReaderMaker> {
+    fn typing_reader(&self) -> Option<ReaderMaker> {
         let keyboard = self.keyboard.clone();
         Some(Arc::new(move |layouts, own, shortcuts| {
             deck_typing::Typing::with_fake(keyboard.clone(), Some(layouts), own, shortcuts)

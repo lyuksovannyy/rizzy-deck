@@ -134,6 +134,8 @@ objc2-quartz-core = { version = "0.3", features = ["CALayer"] }
 deck-layout = { path = "../deck-layout", features = ["testing"] }
 serde_json = "1"
 gpui-kit = { workspace = true, features = ["test-support"] }
+# Makes the codes that the tests of scanning put on the made-up screen.
+qrcode = { version = "0.15", default-features = false, features = ["std"] }
 # Turns the feature on for the tests in tests/ and the examples.
 rizzy-deck = { path = ".", default-features = false, features = ["test-support"] }
 tempfile = "3.27"

@@ -66,6 +66,10 @@ pub enum Where {
     Emoji,
     /// Where an area of the screen is selected.
     AreaPicker,
+    /// In the window with what was read in a picture.
+    ScanResult,
+    /// In the list of languages on the page Scan.
+    ScanLanguages,
 }
 
 impl Where {
@@ -92,6 +96,8 @@ impl Where {
             Self::Clipboard => "Clipboard",
             Self::Emoji => "emoji picker",
             Self::AreaPicker => "area selection",
+            Self::ScanResult => "scan result",
+            Self::ScanLanguages => "Scan",
         }
     }
 
@@ -395,6 +401,23 @@ builtin_keys! {
 
     WHOLE_SCREEN: AreaPicker, "Enter", "Take the whole screen";
     CANCEL_AREA: AreaPicker, "Escape", "Cancel";
+
+    ACCEPT_SCAN: ScanResult, "Enter", "Copy or paste";
+    ACCEPT_SCAN_OTHERWISE: ScanResult, "Shift+Enter", "Copy or paste instead";
+    COPY_SCAN_REST: ScanResult, "Mod+Shift+C", "Copy the network name or the whole link";
+    OPEN_SCANNED_LINK: ScanResult, "Mod+O", "Open in browser";
+    SHOW_SCANNED_SECRET: ScanResult, "Mod+R", "Show or hide the password";
+    SHOW_RAW: ScanResult, "Mod+U", "Show what is in the code as it is";
+    EDIT_SCAN: ScanResult, "Mod+E", "Edit text";
+    DELIVER_EDITED: ScanResult, "Mod+Enter", "Copy or paste";
+    JOIN_LINES: ScanResult, "Mod+J", "Join lines or keep them";
+    READ_AGAIN: ScanResult, "Mod+L", "Read again in another language";
+    SAVE_SCAN: ScanResult, "Mod+S", "Save as";
+    SCAN_ACTIONS: ScanResult, "Mod+K", "Show actions";
+    CLOSE_SCAN: ScanResult, "Escape", "Close";
+    MOVE_LANGUAGE_UP: ScanLanguages, "Alt+Up", "Move";
+    MOVE_LANGUAGE_DOWN: ScanLanguages, "Alt+Down", "Move";
+    REMOVE_LANGUAGE: ScanLanguages, "Delete", "Remove";
 }
 
 /// Lets the shortcuts of the user go first, in every window that is open now or later.

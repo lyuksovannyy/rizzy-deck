@@ -1,0 +1,931 @@
+//! Reading text and codes on the screen, from the command to the clipboard, and the page Scan. The screen
+//! is a made-up picture, the text comes from a pretended reader, and the codes are really read.
+
+#[path = "support/menu.rs"]
+mod menu;
+#[path = "support/screens.rs"]
+mod screens;
+
+use deck_clipboard::content::Content;
+use deck_core::command::Invocation;
+use deck_vision::language::Tag;
+use deck_vision::ocr::OcrError;
+use gpui_kit::base::Root;
+use gpui_kit::test::{TestEventExt as _, TestQueryExt as _, TestWindowExt as _};
+use gpui_kit::{
+    AnyWindowHandle, App, AppContext as _, Entity, Modifiers, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, TestAppContext, VisualTestContext, Window, point, px, size,
+};
+use menu::Menus;
+use rizzy_deck::pages::scan::{SCAN_CODE, SCAN_TEXT, ScanPage};
+use rizzy_deck::pages::settings::SettingsPage;
+use rizzy_deck::scan::ScanView;
+use rizzy_deck::services::headless::{Headless, settle};
+use rizzy_deck::services::{Backends, Condition, Delivery, Request, ScanSettings, ServiceId};
+use rizzy_deck::shell::AreaPicker;
+use serde_json::json;
+use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+
+/// Only two pictures are looked through for codes at a time in a process, and each has five seconds, which
+/// a development build needs. So one test runs after the other.
+static ONE_BY_ONE: Mutex<()> = Mutex::new(());
+
+const TEXT: &str = "First line\nsecond wrod?\n\nAnother paragraph";
+const READ: &str = "First line\nsecond wrod\n\nAnother paragraph";
+
+struct Stage<'a> {
+    cx: &'a mut TestAppContext,
+    app: Headless,
+    folder: tempfile::TempDir,
+    _turn: MutexGuard<'static, ()>,
+}
+
+type Shown = (Entity<ScanView>, AnyWindowHandle);
+
+impl<'a> Stage<'a> {
+    /// English is chosen and installed, and there is a text on the screen.
+    fn new(cx: &'a mut TestAppContext) -> Self {
+        Self::with(cx, |_, backends| backends)
+    }
+
+    fn with(
+        cx: &'a mut TestAppContext,
+        change: impl FnOnce(&Headless, Backends) -> Backends,
+    ) -> Self {
+        let turn = ONE_BY_ONE.lock().unwrap_or_else(PoisonError::into_inner);
+        let folder = tempfile::tempdir().unwrap();
+        let mut app = Headless::prepare(folder.path()).unwrap();
+        let backends = change(&app, app.backends());
+        app.run(backends).unwrap();
+        app.reader.install(&["en", "de"]);
+        app.reader.put_text(TEXT);
+        app.screens.put_still(Ok(screens::selected(&[])));
+        app.install(cx);
+        let stage = Self {
+            cx,
+            app,
+            folder,
+            _turn: turn,
+        };
+        stage.set(|scan| scan.languages = vec!["en".into()]);
+        stage
+    }
+
+    fn set(&self, change: impl FnOnce(&mut ScanSettings)) {
+        let settings = &self.app.services.settings;
+        settings.update::<ScanSettings>(change).unwrap();
+    }
+
+    /// Runs a command, as the palette, a shortcut and a macro do.
+    fn run(&self, id: &str, args: serde_json::Value) {
+        let commands = &self.app.services.commands;
+        commands.invoke(&Invocation::with_args(id, args)).unwrap();
+    }
+
+    fn until(&mut self, what: &str, mut done: impl FnMut(&mut TestAppContext) -> bool) {
+        settle(self.cx, what, |cx| {
+            cx.executor().advance_clock(Duration::from_millis(50));
+            cx.run_until_parked();
+            done(cx)
+        });
+    }
+
+    fn result(&mut self) -> Shown {
+        self.until("the result", |cx| result(cx).is_some());
+        let (view, window) = result(self.cx).unwrap();
+        // The first change is that it gets the keyboard.
+        self.act(window, |window, _| window.activate_window());
+        (view, window)
+    }
+
+    /// The result once it was read, and looked through for codes.
+    fn read(&mut self) -> Shown {
+        let (view, window) = self.result();
+        self.until("reading", |cx| {
+            view.read_with(cx, |view, _| !view.is_reading() && !view.is_looking())
+        });
+        (view, window)
+    }
+
+    /// Reads the text on the screen and shows it.
+    fn text(&mut self) -> Shown {
+        self.run(SCAN_TEXT, json!(null));
+        self.read()
+    }
+
+    /// Reads these codes on the screen and shows them.
+    fn codes(&mut self, texts: &[&str]) -> Shown {
+        (self.app.screens).put_still(Ok(screens::selected(texts)));
+        self.run(SCAN_CODE, json!(null));
+        self.read()
+    }
+
+    fn act<T>(
+        &mut self,
+        window: AnyWindowHandle,
+        act: impl FnOnce(&mut Window, &mut App) -> T,
+    ) -> T {
+        let result = self.cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            act(window, cx)
+        });
+        // It may have closed.
+        let _ = (self.cx).update_window(window, |_, window, cx| window.render_frame(cx));
+        self.cx.run_until_parked();
+        result.unwrap()
+    }
+
+    fn press(&mut self, window: AnyWindowHandle, key: &str) {
+        self.act(window, |window, cx| window.press(key, cx));
+    }
+
+    /// What an element says.
+    fn label(&mut self, window: AnyWindowHandle, id: &'static str) -> Option<String> {
+        self.act(window, |window, _| {
+            let found = window.try_find(id)?;
+            found.label().map(str::to_owned)
+        })
+    }
+
+    /// Waits until the clipboard has this. The answer is whether it is marked as no text to keep, which
+    /// the pretended clipboard has for the mark of a secret.
+    fn arrives(&mut self, text: &str) -> bool {
+        let clipboard = self.app.clipboard.clone();
+        self.until("the text arriving", |_| {
+            clipboard.paste().plain_text().as_deref() == Some(text)
+        });
+        self.until("the window closing", |cx| result(cx).is_none());
+        clipboard.puts().last().is_some_and(|put| put.passing)
+    }
+
+    /// The texts in the clipboard history.
+    fn history(&self) -> Vec<String> {
+        let engine = self.app.services.clipboard.engine().unwrap();
+        let entries = engine.snapshot().entries;
+        entries.iter().map(|entry| entry.text.clone()).collect()
+    }
+
+    /// Waits for a notice. The system shows it, as no window of the app has the focus.
+    fn told(&mut self, title: &str) {
+        self.until(title, |cx| {
+            let shown = cx.shown_system_notifications();
+            shown.iter().any(|notice| notice.title == title)
+        });
+    }
+
+    /// What is said where there is nothing to show.
+    fn nothing(&mut self, window: AnyWindowHandle) -> String {
+        self.label(window, "empty-state").unwrap()
+    }
+
+    fn stills(&self) -> usize {
+        self.app.screens.stills().len()
+    }
+}
+
+fn result(cx: &mut TestAppContext) -> Option<Shown> {
+    cx.windows().into_iter().find_map(|window| {
+        let root = window.downcast::<Root>()?;
+        let view = root.read_with(cx, |root, _| root.view().clone()).ok()?;
+        Some((view.downcast::<ScanView>().ok()?, window))
+    })
+}
+
+#[gpui_kit::test]
+fn a_text_is_selected_shown_and_copied(cx: &mut TestAppContext) {
+    let mut stage = Stage::new(cx);
+    // The desktop has no tool of its own, so a rectangle is dragged.
+    (stage.app.screens).put_still(Ok(screens::with_codes(&[])));
+    stage.run(SCAN_TEXT, json!(null));
+    let picker = |cx: &TestAppContext| {
+        (cx.windows().into_iter()).find(|window| window.downcast::<AreaPicker>().is_some())
+    };
+    stage.until("the selection", |cx| picker(cx).is_some());
+    let window = picker(stage.cx).unwrap();
+    (stage.cx).simulate_window_resize(window, size(px(160.0), px(120.0)));
+    let (from, to) = (point(px(10.0), px(20.0)), point(px(110.0), px(80.0)));
+    let (button, modifiers) = (MouseButton::Left, Modifiers::default());
+    stage.act(window, |window, cx| {
+        use gpui_kit::InputEvent as _;
+        window.activate_window();
+        let down = MouseDownEvent {
+            button,
+            position: from,
+            modifiers,
+            click_count: 1,
+            first_mouse: false,
+        };
+        window.dispatch_event(down.to_platform_input(), cx);
+        let moved = MouseMoveEvent {
+            position: to,
+            pressed_button: Some(button),
+            modifiers,
+        };
+        window.dispatch_event(moved.to_platform_input(), cx);
+        let up = MouseUpEvent {
+            button,
+            position: to,
+            modifiers,
+            click_count: 1,
+        };
+        window.dispatch_event(up.to_platform_input(), cx);
+    });
+
+    let (view, window) = stage.read();
+    assert_eq!(stage.app.reader.read(), [((100, 60), vec![Tag::new("en")])]);
+    assert_eq!(
+        view.read_with(stage.cx, |view, _| view.text().to_owned()),
+        READ
+    );
+    let about = stage.label(window, "scan-about");
+    assert_eq!(about.as_deref(), Some("English \u{b7} Tesseract"));
+    let message = stage.label(window, "scan-message").unwrap();
+    assert_eq!(message, "3 lines. Underlined words may be wrong.");
+    assert_eq!(stage.app.clipboard.puts(), [], "nothing is copied yet");
+    stage.press(window, "enter");
+    assert!(!stage.arrives(READ));
+    assert_eq!(
+        stage.history(),
+        [READ],
+        "once, as if another app had copied it"
+    );
+    assert!(stage.app.typed.events().is_empty());
+}
+
+#[gpui_kit::test]
+fn shift_enter_pastes_and_the_setting_decides(cx: &mut TestAppContext) {
+    let mut stage = Stage::new(cx);
+    let (_, window) = stage.text();
+    stage.press(window, "shift-enter");
+    stage.arrives(READ);
+    let typed = stage.app.typed.clone();
+    stage.until("the paste", |_| !typed.take().is_empty());
+
+    stage.set(|scan| scan.delivery = Delivery::Paste);
+    stage.app.clipboard.copy(Content::text("mine"));
+    let (_, window) = stage.text();
+    stage.press(window, "enter");
+    stage.until("the paste", |_| !typed.take().is_empty());
+    stage.arrives("mine");
+    // What only passed through the clipboard is not in the history.
+    assert_eq!(stage.history(), ["mine", READ]);
+}
+
+#[gpui_kit::test]
+fn a_pause_of_the_history_counts_here_too(cx: &mut TestAppContext) {
+    let mut stage = Stage::new(cx);
+    let engine = stage.app.services.clipboard.engine().unwrap();
+    engine.pause(None).unwrap();
+    let (_, window) = stage.text();
+    stage.press(window, "enter");
+    stage.arrives(READ);
+    assert!(stage.history().is_empty());
+}
+
+#[gpui_kit::test]
+fn changing_ones_mind_copies_nothing(cx: &mut TestAppContext) {
+    let mut stage = Stage::new(cx);
+    let (_, window) = stage.text();
+    stage.press(window, "escape");
+    stage.until("closing", |cx| result(cx).is_none());
+
+    // While it still reads: the reader stops, or the next picture would wait for it.
+    for how in ["escape", "button", "focus", "hide", "again"] {
+        stage.app.reader.hold(true);
+        let before = stage.app.reader.read().len();
+        stage.run(SCAN_TEXT, json!(null));
+        let (_, window) = stage.result();
+        let reader = stage.app.reader.clone();
+        stage.until("reading", |_| reader.read().len() > before);
+        assert!(stage.label(window, "scan-waiting").is_some());
+        match how {
+            "escape" => stage.press(window, "escape"),
+            "button" => stage.act(window, |window, cx| window.click("cancel-scan", cx)),
+            "focus" => VisualTestContext::from_window(window, stage.cx).deactivate_window(),
+            "hide" => stage.app.services.request(Request::HideAll),
+            _ => {
+                (stage.app.screens).put_still(Err(deck_capture::CaptureError::Cancelled));
+                stage.run(SCAN_TEXT, json!(null));
+            }
+        }
+        stage.until(how, |cx| result(cx).is_none());
+        // It is still held, so this comes through only if the last one was given up.
+        let scan = stage.app.services.scan.clone();
+        let picture = deck_vision::picture::Picture::from_frame(&screens::selected(&[]).frame);
+        let reading = scan.read_codes(picture.unwrap(), |_, codes| codes.len());
+        let (sender, done) = deck_core::flume::bounded(1);
+        stage.cx.update(|cx| {
+            cx.spawn(async move |_| sender.send(reading.unwrap().wait().await.unwrap()))
+                .detach();
+        });
+        stage.until("the reader being free", |_| done.try_recv().is_ok());
+        stage.app.reader.hold(false);
+    }
+    assert_eq!(stage.app.clipboard.puts(), []);
+    assert!(stage.history().is_empty());
+}
+
+#[gpui_kit::test]
+fn without_a_language_the_page_opens_and_no_picture_is_taken(cx: &mut TestAppContext) {
+    let mut stage = Stage::new(cx);
+    // Nothing chosen, something that is not installed, and no program at all.
+    for (chosen, installed) in [
+        (vec![], Some(["en"])),
+        (vec!["uk".to_owned()], Some(["en"])),
+        (vec!["en".to_owned()], None),
+    ] {
+        if let Some(installed) = installed {
+            stage.app.reader.install(&installed);
+        } else {
+            stage.app.reader.uninstall();
+        }
+        let expected = match (chosen.is_empty(), installed) {
+            (true, _) => "Choose the languages to read first.",
+            (_, Some(_)) => "The data to read Ukrainian is not installed.",
+            (_, None) => "Reading text needs Tesseract, a free program. It is not installed.",
+        };
+        stage.set(|scan| scan.languages = chosen);
+        stage.run(SCAN_TEXT, json!(null));
+        stage.until("the page", |cx| !cx.windows().is_empty());
+        let (page, window) = stage.app.open_page::<ScanPage>(stage.cx);
+        let list = page.read_with(stage.cx, |page, _| page.languages().clone());
+        stage.until("the look at the engine", |cx| {
+            list.read_with(cx, |list, _| list.is_checked())
+        });
+        let missing = stage.label(window, "scan-missing");
+        assert_eq!(missing.as_deref(), Some(expected));
+        assert!(result(stage.cx).is_none());
+        stage.app.services.request(Request::HideAll);
+        stage.until("closing", |cx| cx.windows().is_empty());
+    }
+    assert_eq!(stage.stills(), 0);
+    // A code needs no language.
+    stage.codes(&["plain"]);
+}
+
+#[gpui_kit::test]
+fn a_text_can_be_copied_at_once(cx: &mut TestAppContext) {
+    let mut stage = Stage::new(cx);
+    stage.set(|scan| {
+        scan.show_first = false;
+        scan.keep_lines = false;
+        scan.languages.push("uk".into());
+    });
+    stage.run(SCAN_TEXT, json!(null));
+    let joined = "First line second wrod\nAnother paragraph";
+    stage.arrives(joined);
+    stage.told("Copied 2 lines");
+    assert_eq!(stage.history().len(), 1);
+    assert_eq!(stage.stills(), 1);
+
+    // The languages of a macro take the place of those in the settings.
+    let args = json!({"languages": ["de"], "delivery": "copy"});
+    let clipboard = stage.app.clipboard.clone();
+    stage.set(|scan| scan.show_first = true);
+    stage.run(SCAN_TEXT, args);
+    let reader = stage.app.reader.clone();
+    stage.until("reading", |_| reader.read().len() == 2);
+    assert_eq!(reader.read()[1].1, [Tag::new("de")]);
+    stage.until("copying", |_| clipboard.puts().len() == 2);
+    assert!(result(stage.cx).is_none());
+
+    // Nothing is copied where there is nothing.
+    stage.app.reader.put_text("");
+    let puts = stage.app.clipboard.puts().len();
+    stage.run(SCAN_TEXT, json!({"delivery": "copy"}));
+    stage.told("No text found");
+    stage.app.reader.fail(Some(OcrError::TimedOut));
+    stage.run(SCAN_TEXT, json!({"delivery": "copy"}));
+    stage.told("The text was not read");
+    assert_eq!(stage.app.clipboard.puts().len(), puts);
+}
+
+#[gpui_kit::test]
+fn a_text_is_pasted_only_where_the_user_was(cx: &mut TestAppContext) {
+    let mut stage = Stage::with(cx, |app, backends| {
+        app.desktop.focus_app("org.kde.kate");
+        Backends {
+            windows: Some(app.desktop.opener()),
+            ..backends
+        }
+    });
+    let input = stage.app.services.input.clone();
+    stage.until("the focused window", |_| {
+        input.focused_window().is_ok_and(|window| window.is_some())
+    });
+    let typed = stage.app.typed.clone();
+    let paste = json!({"delivery": "copy_and_paste"});
+    stage.run(SCAN_TEXT, paste.clone());
+    stage.arrives(READ);
+    stage.until("the paste", |_| !typed.take().is_empty());
+
+    // The user goes on in another window while it reads.
+    stage.app.reader.hold(true);
+    stage.app.reader.put_text("Another text");
+    let reader = stage.app.reader.clone();
+    stage.run(SCAN_TEXT, paste);
+    stage.until("reading", |_| reader.read().len() == 2);
+    stage.app.desktop.focus_app("org.mozilla.firefox");
+    stage.until("the other window", |_| {
+        let window = input.focused_window().unwrap().unwrap();
+        window.app_id == "org.mozilla.firefox"
+    });
+    stage.app.reader.hold(false);
+    stage.arrives("Another text");
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(typed.take().is_empty(), "it was typed into another window");
+}
+
+#[gpui_kit::test]
+fn a_text_can_be_changed_joined_and_read_again(cx: &mut TestAppContext) {
+    let mut stage = Stage::new(cx);
+    let (view, window) = stage.text();
+    let text = |stage: &Stage| view.read_with(stage.cx, |view, _| view.text().to_owned());
+    stage.press(window, rizzy_deck::mod_key!("j"));
+    assert_eq!(text(&stage), "First line second wrod\nAnother paragraph");
+    stage.press(window, rizzy_deck::mod_key!("j"));
+    assert_eq!(text(&stage), READ);
+
+    stage.press(window, rizzy_deck::mod_key!("e"));
+    let all = rizzy_deck::mod_key!("a");
+    stage.press(window, all);
+    stage.act(window, |window, cx| window.input("Mine", cx));
+    // Enter makes a line there, and Escape keeps what was typed.
+    stage.press(window, "enter");
+    stage.act(window, |window, cx| window.input("two", cx));
+    stage.press(window, "escape");
+    assert_eq!(text(&stage), "Mine\ntwo");
+    assert!(result(stage.cx).is_some());
+    stage.press(window, rizzy_deck::mod_key!("j"));
+    assert_eq!(text(&stage), "Mine two");
+
+    // Another language, and one more.
+    let (view, window) = {
+        let (view, window) = result(stage.cx).unwrap();
+        stage.press(window, rizzy_deck::mod_key!("l"));
+        stage.until("the languages", |cx| {
+            let shown = cx.update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                window.try_find(("choice", 1usize)).is_some()
+            });
+            shown.unwrap()
+        });
+        (view, window)
+    };
+    stage.act(window, |window, cx| window.input("german", cx));
+    stage.press(window, "enter");
+    stage.until("reading again", |cx| {
+        view.read_with(cx, |view, _| !view.is_reading() && !view.is_looking())
+    });
+    let read = stage.app.reader.read();
+    assert_eq!(read.last().unwrap().1, [Tag::new("de")]);
+    let languages = stage.app.services.settings.get::<ScanSettings>().languages;
+    assert_eq!(languages, ["en"], "only this time");
+
+    stage.press(window, rizzy_deck::mod_key!("e"));
+    stage.act(window, |window, cx| window.input("!", cx));
+    stage.press(window, rizzy_deck::mod_key!("enter"));
+    let now = stage.app.clipboard.clone();
+    stage.until("the changed text", |_| {
+        now.paste()
+            .plain_text()
+            .is_some_and(|text| text.contains('!'))
+    });
+}
+
+#[gpui_kit::test]
+fn a_text_is_saved_and_comes_back_if_not(cx: &mut TestAppContext) {
+    let mut stage = Stage::new(cx);
+    let (_, window) = stage.text();
+    stage.press(window, rizzy_deck::mod_key!("s"));
+    stage.until("the dialog", |cx| cx.did_prompt_for_new_path());
+    assert!(result(stage.cx).is_none(), "no window that loses the focus");
+    stage.cx.simulate_new_path_selection(|_| None);
+    let (view, window) = stage.result();
+    assert_eq!(
+        view.read_with(stage.cx, |view, _| view.text().to_owned()),
+        READ
+    );
+    assert_eq!(stage.app.reader.read().len(), 1, "it is not read again");
+
+    // A file in a folder that is a file.
+    std::fs::write(stage.folder.path().join("file"), "").unwrap();
+    let wrong = stage.folder.path().join("file/text.txt");
+    stage.press(window, rizzy_deck::mod_key!("s"));
+    stage.until("the dialog", |cx| cx.did_prompt_for_new_path());
+    stage
+        .cx
+        .simulate_new_path_selection(|_| Some(wrong.clone()));
+    let (_, window) = stage.result();
+    let message = stage.label(window, "scan-message").unwrap();
+    assert!(message.starts_with("Not saved:"), "{message}");
+
+    let file = stage.folder.path().join("text.txt");
+    stage.press(window, rizzy_deck::mod_key!("s"));
+    stage.until("the dialog", |cx| cx.did_prompt_for_new_path());
+    stage.cx.simulate_new_path_selection(|_| Some(file.clone()));
+    stage.until("the file", |_| file.exists());
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), READ);
+    assert!(result(stage.cx).is_none());
+    assert_eq!(stage.app.clipboard.puts(), []);
+}
+
+#[gpui_kit::test]
+fn what_cannot_be_read_says_why(cx: &mut TestAppContext) {
+    let mut stage = Stage::new(cx);
+    stage.app.reader.put_text("");
+    let (_, window) = stage.text();
+    assert!(stage.nothing(window).starts_with("No text found"));
+    // There is nothing to copy.
+    stage.press(window, "enter");
+    assert!(result(stage.cx).is_some());
+    assert_eq!(stage.app.clipboard.puts(), []);
+
+    stage.app.reader.fail(Some(OcrError::TimedOut));
+    let (_, window) = stage.text();
+    assert!(stage.nothing(window).starts_with("The text was not read"));
+    assert!(
+        stage.label(window, "scan-setup").is_none(),
+        "nothing is missing"
+    );
+    stage.app.reader.fail(None);
+
+    // A language that is not installed is left out, and the page is a click away.
+    stage.app.reader.put_text(TEXT);
+    stage.set(|scan| scan.languages = vec!["en".into(), "uk".into()]);
+    let (_, window) = stage.text();
+    let left_out = stage.label(window, "scan-left-out").unwrap();
+    assert_eq!(
+        left_out,
+        "Ukrainian was not used: its data is not installed."
+    );
+    stage.act(window, |window, cx| window.click("scan-setup", cx));
+    stage.until("the page", |cx| {
+        result(cx).is_none() && !cx.windows().is_empty()
+    });
+
+    let (_, window) = stage.codes(&[]);
+    assert!(stage.nothing(window).starts_with("No code found"));
+}
+
+#[gpui_kit::test]
+fn a_link_is_copied_or_opened_and_warned_of(cx: &mut TestAppContext) {
+    let mut stage = Stage::new(cx);
+    let link = "http://bank.example@evil.example/login?a=b";
+    let (_, window) = stage.codes(&[link]);
+    assert_eq!(stage.label(window, "scan-host").unwrap(), "evil.example");
+    assert_eq!(stage.label(window, "scan-address").unwrap(), link);
+    stage.act(window, |window, _| {
+        for (index, words) in ["The link leads to evil.example.", "not encrypted"]
+            .into_iter()
+            .enumerate()
+        {
+            let warning = window.within(("scan-warning", index)).find("words");
+            assert!(warning.label().unwrap().contains(words), "{words}");
+        }
+    });
+    assert!(stage.app.opened.list().is_empty(), "never by itself");
+    stage.press(window, "enter");
+    stage.arrives(link);
+    assert_eq!(stage.history(), [link]);
+
+    let (_, window) = stage.codes(&[link]);
+    stage.press(window, rizzy_deck::mod_key!("o"));
+    stage.until("closing", |cx| result(cx).is_none());
+    assert_eq!(stage.app.opened.list(), [link]);
+
+    stage.app.opened.refuse();
+    let (_, window) = stage.codes(&[link]);
+    stage.press(window, rizzy_deck::mod_key!("o"));
+    let message = stage.label(window, "scan-message").unwrap();
+    assert!(message.starts_with("The link could not be opened"));
+    assert!(!message.contains("evil.example"));
+}
+
+#[gpui_kit::test]
+fn a_password_is_hidden_marked_and_in_no_history(cx: &mut TestAppContext) {
+    let mut stage = Stage::new(cx);
+    for (code, field, secret, rest) in [
+        (
+            "WIFI:T:WPA;S:Home;P:hunter2;;",
+            "Password",
+            "hunter2",
+            "Home",
+        ),
+        (
+            "otpauth://totp/Example:me?secret=JBSWY3DPEHPK3PXP&issuer=Example",
+            "Setup key",
+            "JBSWY3DPEHPK3PXP",
+            "otpauth://totp/Example:me?secret=JBSWY3DPEHPK3PXP&issuer=Example",
+        ),
+    ] {
+        let (_, window) = stage.codes(&[code]);
+        let hidden = format!("{field}: hidden");
+        assert_eq!(stage.label(window, field), Some(hidden.clone()));
+        let is_shown = |stage: &mut Stage| {
+            stage.act(window, |window, _| {
+                let labels = window.elements().into_iter();
+                (labels.filter_map(|it| it.label().map(str::to_owned)))
+                    .any(|label| label.contains(secret))
+            })
+        };
+        assert!(!is_shown(&mut stage));
+        stage.press(window, rizzy_deck::mod_key!("r"));
+        assert_eq!(
+            stage.label(window, field),
+            Some(format!("{field}: {secret}"))
+        );
+        stage.press(window, rizzy_deck::mod_key!("r"));
+        assert_eq!(stage.label(window, field), Some(hidden));
+        stage.press(window, rizzy_deck::mod_key!("u"));
+        assert_eq!(stage.label(window, "scan-raw").as_deref(), Some(code));
+        stage.press(window, rizzy_deck::mod_key!("u"));
+
+        stage.press(window, "enter");
+        assert!(stage.arrives(secret), "{field}");
+        let (_, window) = stage.codes(&[code]);
+        stage.press(window, rizzy_deck::mod_key!("shift-c"));
+        let is_marked = stage.arrives(rest);
+        // The whole link has the key in it, and the name of a network is no secret.
+        assert_eq!(is_marked, rest.contains(secret));
+    }
+    assert_eq!(stage.history(), ["Home"]);
+}
+
+#[gpui_kit::test]
+fn a_text_with_lines_is_not_pasted_without_a_question(cx: &mut TestAppContext) {
+    let mut stage = Stage::new(cx);
+    stage.set(|scan| scan.delivery = Delivery::CopyAndPaste);
+    let text = "echo one\necho two";
+    let typed = stage.app.typed.clone();
+    let (_, window) = stage.codes(&[text]);
+    stage.press(window, "enter");
+    let message = stage.label(window, "scan-message").unwrap();
+    assert!(message.contains("terminal"), "{message}");
+    assert_eq!(stage.app.clipboard.puts(), []);
+    // Escape is about the question, and Enter once more is the safe answer.
+    stage.press(window, "escape");
+    assert!(result(stage.cx).is_some());
+    stage.press(window, "enter");
+    stage.press(window, "enter");
+    stage.arrives(text);
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(typed.take().is_empty());
+
+    let (_, window) = stage.codes(&[text]);
+    stage.press(window, "enter");
+    stage.press(window, "shift-enter");
+    stage.until("the paste", |_| !typed.take().is_empty());
+
+    // One line is no question.
+    let (_, window) = stage.codes(&["one line"]);
+    stage.press(window, "enter");
+    stage.until("the paste", |_| !typed.take().is_empty());
+}
+
+#[gpui_kit::test]
+fn several_codes_are_numbered_and_have_menus(cx: &mut TestAppContext) {
+    let mut stage = Stage::new(cx);
+    let (view, window) = stage.codes(&["https://one.example", "WIFI:T:WPA;S:Two;P:x;;"]);
+    let selected = |stage: &Stage| view.read_with(stage.cx, |view, _| view.selected_code());
+    assert_eq!(selected(&stage), (2, 0));
+    let rows = |stage: &mut Stage| -> Vec<String> {
+        stage.act(window, |window, _| {
+            let label = |index: usize| window.find(("code", index)).label().unwrap().to_owned();
+            vec![label(0), label(1)]
+        })
+    };
+    let labels = rows(&mut stage);
+    // Beside each other, so either may come first.
+    let link = labels
+        .iter()
+        .position(|label| label.contains("one.example"))
+        .unwrap();
+    let wifi = 1 - link;
+    assert_eq!(labels[wifi], format!("{}, Wi-Fi network, Two", wifi + 1));
+
+    let menus = Menus(window);
+    let of_link = ["Copy", "Open in Browser", "Show Raw"];
+    let of_wifi = [
+        "Copy Password",
+        "Copy Network Name",
+        "Show Password",
+        "Show Raw",
+    ];
+    menus.check(stage.cx, ("scan-code-row", link), &of_link);
+    assert_eq!(selected(&stage), (2, link), "a right click selects");
+    menus.check(stage.cx, ("scan-code-row", wifi), &of_wifi);
+    menus.check_keys(stage.cx, &of_wifi);
+    menus.right_click(stage.cx, "scan-details");
+    assert_eq!(menus.items(stage.cx), of_wifi);
+    menus.press(stage.cx, "escape");
+
+    // The arrows go through the codes, and what was shown is hidden again.
+    menus.take(stage.cx, ("scan-code-row", wifi), "Show Password");
+    assert_eq!(
+        stage.label(window, "Password").as_deref(),
+        Some("Password: x")
+    );
+    let (away, back) = match wifi {
+        0 => ("down", "up"),
+        _ => ("up", "down"),
+    };
+    stage.press(window, away);
+    assert_eq!(selected(&stage), (2, link));
+    stage.press(window, back);
+    let hidden = stage.label(window, "Password");
+    assert_eq!(hidden.as_deref(), Some("Password: hidden"));
+    // The last one closes the window.
+    menus.right_click(stage.cx, ("scan-code-row", link));
+    stage.act(window, |window, cx| {
+        let items = window.find_all_by_role(gpui_kit::Role::MenuItem);
+        let copy = (items.iter())
+            .find(|item| item.label() == Some("Copy"))
+            .unwrap();
+        let (at, button) = (copy.bounds().center(), MouseButton::Left);
+        window.pointer_move(at, None, cx);
+        window.pointer_down(at, button, cx);
+        window.pointer_up(at, button, cx);
+    });
+    stage.arrives("https://one.example");
+}
+
+#[gpui_kit::test]
+fn a_code_beside_a_text_is_offered(cx: &mut TestAppContext) {
+    let mut stage = Stage::new(cx);
+    (stage.app.screens).put_still(Ok(screens::selected(&["https://example.org"])));
+    let (_, window) = stage.text();
+    let note = stage.label(window, "scan-code").unwrap();
+    assert_eq!(note, "There is a QR code in this area.");
+    let menus = Menus(window);
+    let of_text = [
+        "Copy",
+        "Copy and Paste",
+        "Edit Text",
+        "Join Lines",
+        "Save as File\u{2026}",
+        "Read Again in\u{2026}",
+        "Show the Code",
+    ];
+    menus.right_click(stage.cx, "scan-text");
+    assert_eq!(menus.items(stage.cx), of_text);
+    menus.press(stage.cx, "escape");
+    menus.check_keys(stage.cx, &of_text);
+    menus.press(stage.cx, rizzy_deck::mod_key!("k"));
+    assert_eq!(menus.items(stage.cx), of_text);
+    menus.choose(stage.cx, "Show the Code");
+    assert_eq!(stage.label(window, "scan-host").unwrap(), "example.org");
+    menus.take(stage.cx, "scan-details", "Back to the Text");
+    stage.press(window, "enter");
+    stage.arrives(READ);
+}
+
+#[gpui_kit::test]
+fn where_only_a_window_may_copy_the_result_is_always_shown(cx: &mut TestAppContext) {
+    let mut stage = Stage::with(cx, |_, backends| Backends {
+        clipboard_history: None,
+        ..backends
+    });
+    stage.set(|scan| scan.show_first = false);
+    let (_, window) = stage.text();
+    stage.press(window, "enter");
+    let copied = |cx: &mut TestAppContext| cx.read_from_clipboard().and_then(|it| it.text());
+    stage.until("copying", |cx| copied(cx).as_deref() == Some(READ));
+
+    // Nobody can be told there that it is a password.
+    let (_, window) = stage.codes(&["WIFI:T:WPA;S:Home;P:hunter2;;"]);
+    stage.press(window, "enter");
+    let message = stage.label(window, "scan-message").unwrap();
+    assert!(message.contains("clipboard managers"), "{message}");
+    assert_eq!(copied(stage.cx).as_deref(), Some(READ));
+    stage.press(window, "enter");
+    stage.until("copying", |cx| copied(cx).as_deref() == Some("hunter2"));
+}
+
+#[gpui_kit::test]
+fn a_shortcut_of_the_user_takes_a_key_of_the_result(cx: &mut TestAppContext) {
+    let mut stage = Stage::new(cx);
+    let (_, window) = stage.text();
+    let owner = stage.app.services.shortcuts.owner("test");
+    let shortcut = rizzy_deck::keys::parse("Mod+J").unwrap();
+    owner.register("one", shortcut, "Something else").unwrap();
+    let shortcuts = stage.app.services.shortcuts.clone();
+    stage.until("the shortcut", |_| shortcuts.is_in_force(shortcut));
+    let (view, _) = result(stage.cx).unwrap();
+    stage.press(window, rizzy_deck::mod_key!("j"));
+    assert_eq!(
+        view.read_with(stage.cx, |view, _| view.text().to_owned()),
+        READ
+    );
+}
+
+#[gpui_kit::test]
+fn the_page_has_the_languages_in_their_order(cx: &mut TestAppContext) {
+    let mut stage = Stage::new(cx);
+    stage.set(|scan| scan.languages.clear());
+    let (page, window) = stage.app.open_page::<ScanPage>(stage.cx);
+    stage.act(window, |window, _| window.activate_window());
+    let list = page.read_with(stage.cx, |page, _| page.languages().clone());
+    let chosen = |stage: &Stage| -> Vec<String> {
+        stage.app.services.settings.get::<ScanSettings>().languages
+    };
+    stage.until("the look at the engine", |cx| {
+        list.read_with(cx, |list, _| list.is_checked())
+    });
+    assert!(
+        stage.label(window, "scan-missing").is_none(),
+        "nobody asked"
+    );
+    list.update(stage.cx, |list, cx| {
+        list.suggest(["en", "uk"].map(Tag::new).into(), cx);
+    });
+    stage.act(window, |window, cx| window.click("take-suggestion", cx));
+    assert_eq!(chosen(&stage), ["en", "uk"]);
+    let row = |stage: &mut Stage, index: usize| {
+        stage.act(window, |window, _| {
+            window.find(("language", index)).label().unwrap().to_owned()
+        })
+    };
+    assert_eq!(row(&mut stage, 0), "English: Ready");
+    assert_eq!(row(&mut stage, 1), "Ukrainian: Not installed");
+    let missing = stage.label(window, "scan-missing").unwrap();
+    assert_eq!(missing, "The data to read Ukrainian is not installed.");
+
+    let menus = Menus(window);
+    menus.right_click(stage.cx, ("language-row", 0usize));
+    assert_eq!(menus.items(stage.cx), ["Move Down", "Remove"]);
+    menus.press(stage.cx, "escape");
+    let command = deck_vision::ocr::advice(&[Tag::new("uk")], true).command;
+    let of_missing: &[&str] = match command {
+        Some(_) => &["Copy Install Command", "Move Up", "Remove"],
+        None => &["Move Up", "Remove"],
+    };
+    menus.check(stage.cx, ("language-row", 1usize), of_missing);
+    menus.check_keys(stage.cx, of_missing);
+    menus.take(stage.cx, ("language-row", 1usize), "Move Up");
+    assert_eq!(chosen(&stage), ["uk", "en"]);
+    // The selection goes with it.
+    stage.press(window, "alt-down");
+    assert_eq!(chosen(&stage), ["en", "uk"]);
+    stage.press(window, "up");
+    stage.press(window, "delete");
+    assert_eq!(chosen(&stage), ["uk"]);
+
+    stage.act(window, |window, cx| window.click("add-language", cx));
+    stage.act(window, |window, cx| window.input("japan", cx));
+    stage.press(window, "enter");
+    assert_eq!(chosen(&stage), ["uk", "ja"]);
+    // Installing something and coming back is enough.
+    stage.app.reader.install(&["uk", "ja"]);
+    stage.act(window, |window, cx| window.click("check-languages", cx));
+    let mut is_ready = false;
+    stage.until("the new languages", |cx| {
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            is_ready = window.find(("language", 1usize)).label() == Some("Japanese: Ready");
+        })
+        .unwrap();
+        is_ready
+    });
+    assert!(stage.label(window, "scan-missing").is_none());
+}
+
+#[gpui_kit::test]
+fn the_feature_says_how_it_is_doing(cx: &mut TestAppContext) {
+    let mut stage = Stage::new(cx);
+    let report = |stage: &Stage| stage.app.services.report(ServiceId::Scan);
+    let found = report(&stage);
+    assert_eq!(found.condition, Condition::Working, "{found:?}");
+    assert!(found.detail.contains("English"), "{found:?}");
+    stage.set(|scan| scan.languages.push("uk".into()));
+    let found = report(&stage);
+    assert_eq!(found.condition, Condition::Limited, "{found:?}");
+    assert!(found.detail.contains("Ukrainian"), "{found:?}");
+    stage.set(|scan| scan.languages.clear());
+    assert_eq!(report(&stage).condition, Condition::NeedsSetup);
+    stage.app.reader.uninstall();
+    let found = report(&stage);
+    assert_eq!(found.condition, Condition::NeedsSetup);
+    assert!(found.detail.contains("Tesseract"), "{found:?}");
+
+    // The settings lead to the page, and have the rest themselves.
+    let (page, window) = stage.app.open_page::<SettingsPage>(stage.cx);
+    stage.act(window, |window, cx| {
+        page.update(cx, |page, cx| page.show_section("scan", window, cx));
+    });
+    let labels = stage.act(window, |window, _| {
+        let labels = window.elements().into_iter();
+        let labels = labels.filter_map(|it| it.label().map(str::to_owned));
+        labels.collect::<Vec<_>>()
+    });
+    assert!(
+        labels.contains(&"Languages to read: Edit in Scan".to_owned()),
+        "{labels:?}"
+    );
+    // And the palette finds them, and the commands.
+    let commands = stage.app.services.commands.list();
+    for id in [SCAN_TEXT, SCAN_CODE, "scan.open"] {
+        assert!(commands.iter().any(|command| command.id.as_str() == id));
+    }
+}

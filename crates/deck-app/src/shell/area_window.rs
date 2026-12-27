@@ -15,7 +15,8 @@
 //! drawn. So neither the scale of the screen matters, nor whether the picture is of several screens.
 
 use super::{
-    APP_ID, Shell, Slot, clipboard_window, emoji_window, give_back, palette_window, screen_window,
+    APP_ID, Shell, Slot, clipboard_window, emoji_window, give_back, palette_window, scan_window,
+    screen_window,
 };
 use crate::builtin_keys::{BuiltinKey, CANCEL_AREA, WHOLE_SCREEN, Where};
 use crate::services::input::HAND_OVER;
@@ -96,6 +97,7 @@ pub fn pick(wanted: Wanted, cx: &mut App) -> Task<Result<Option<Picture>, PickEr
     palette_window::hide(cx);
     clipboard_window::hide(cx);
     emoji_window::hide(cx);
+    scan_window::hide(cx);
     let services = Services::global(cx).clone();
     let shell = cx.global_mut::<Shell>();
     shell.selections += 1;

@@ -1,6 +1,6 @@
 //! Settings that another page edits, and those that are a device of this computer.
 
-use crate::services::{Request, Services};
+use crate::services::{Request, Services, names_of};
 use deck_ai::AiSettings;
 use deck_core::command::Invocation;
 use deck_core::toml::Value;
@@ -12,6 +12,7 @@ use gpui_kit::{App, SharedString};
 pub(super) enum Owner {
     AiProviders,
     Mixer,
+    Scan,
 }
 
 impl Owner {
@@ -22,6 +23,7 @@ impl Owner {
                 Self::AiProviders
             }
             "routing.channels" | "routing.rules" => Self::Mixer,
+            "scan.languages" => Self::Scan,
             _ => return None,
         })
     }
@@ -30,6 +32,7 @@ impl Owner {
         match self {
             Self::AiProviders => "Edit in AI Providers",
             Self::Mixer => "Edit in Mixer",
+            Self::Scan => "Edit in Scan",
         }
     }
 
@@ -37,6 +40,7 @@ impl Owner {
         Services::global(cx).request(match self {
             Self::AiProviders => Request::Invoke(Invocation::new("ai.providers")),
             Self::Mixer => Request::OpenPage("mixer".into()),
+            Self::Scan => Request::OpenPage("scan".into()),
         });
     }
 }
@@ -76,6 +80,10 @@ pub(super) fn summary(setting: &str, cx: &App) -> SharedString {
         "ai.system_prompt" => or(ai().system_prompt, "None"),
         "routing.channels" => count(routing().channels.len(), "channel"),
         "routing.rules" => count(routing().rules.len(), "rule"),
+        "scan.languages" => match &Services::global(cx).scan.languages()[..] {
+            [] => "None chosen".to_owned(),
+            chosen => names_of(chosen),
+        },
         _ => String::new(),
     }
     .into()

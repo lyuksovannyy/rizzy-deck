@@ -12,6 +12,7 @@ pub mod macros;
 pub mod mixer;
 pub mod radial;
 pub mod recorder;
+pub mod scan;
 pub mod settings;
 pub mod shortcuts;
 pub mod soundboard;
@@ -132,6 +133,7 @@ pub fn all() -> &'static [PageEntry] {
         PageEntry::of::<radial::RadialPage>(),
         PageEntry::of::<clipboard::ClipboardPage>(),
         PageEntry::of::<emoji::EmojiPage>(),
+        PageEntry::of::<scan::ScanPage>(),
         PageEntry::of::<ai::AiPage>(),
         PageEntry::of::<extensions::ExtensionsPage>(),
         PageEntry::of::<shortcuts::ShortcutsPage>(),

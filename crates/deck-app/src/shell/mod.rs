@@ -12,15 +12,18 @@ mod main_window;
 mod menu;
 mod notices;
 mod palette_window;
+mod scan_window;
 pub(crate) mod screen_window;
 
 pub use area_window::{AreaPicker, PickError, Wanted, pick};
 pub use main_window::{MainWindow, page_width};
+pub use scan_window::show_scan;
 
 use crate::bridge;
 use crate::cli::RemoteCommand;
 use crate::emoji::EmojiStart;
 use crate::pages::{self, settings};
+use crate::scan;
 use crate::services::input::{HAND_OVER, LOOK, LOOKS};
 use crate::services::{OwnWindow, Request, Services, TextToFix, deliver_place, fix_layout};
 use crate::system::tray::{Status, Tray};
@@ -55,6 +58,9 @@ struct Shell {
     palette: Slot,
     clipboard: Slot,
     emoji: Slot,
+    scan: Slot,
+    /// What the window with a scan result that is opening shows.
+    session: Option<scan_window::Waiting>,
     /// The selection of a part of the screen that the user is asked for.
     area: Option<area_window::Picking>,
     /// How many there were.
@@ -94,6 +100,8 @@ pub fn install(requests: Receiver<Request>, cx: &mut App) {
         palette: Slot::Closed,
         clipboard: Slot::Closed,
         emoji: Slot::Closed,
+        scan: Slot::Closed,
+        session: None,
         area: None,
         selections: 0,
         unread: Vec::new(),
@@ -144,8 +152,10 @@ pub fn open_without_tray(cx: &mut App) {
         cx.background_executor().timer(TRAY_PATIENCE).await;
         cx.update(|cx| {
             let shell = cx.global::<Shell>();
-            let windows = [&shell.main, &shell.palette, &shell.clipboard, &shell.emoji];
-            let hidden = windows.iter().all(|slot| matches!(slot, Slot::Closed))
+            let popups = [&shell.palette, &shell.clipboard, &shell.emoji, &shell.scan];
+            let is_closed = |slot: &Slot| matches!(slot, Slot::Closed);
+            let hidden = is_closed(&shell.main)
+                && popups.into_iter().all(is_closed)
                 && !area_window::is_open(shell);
             if hidden && tray_status(cx) != Status::Shown {
                 log::warn!("there is no tray icon, so the window opens");
@@ -184,6 +194,7 @@ fn handle(request: Request, cx: &mut App) {
             palette_window::hide(cx);
             clipboard_window::hide(cx);
             emoji_window::hide(cx);
+            scan_window::hide(cx);
             main_window::hide(cx);
         }
         Request::OpenPage(page) => open_page(&page, cx),
@@ -193,6 +204,7 @@ fn handle(request: Request, cx: &mut App) {
             }
             open_page(<settings::SettingsPage as pages::Page>::ID, cx);
         }
+        Request::Scan(job) => scan::begin(job, cx),
         Request::ShowPanel(target) => palette_window::show_panel(target, cx),
         Request::Invoke(invocation) => {
             let services = Services::global(cx).clone();
@@ -310,6 +322,7 @@ fn end(cx: &mut App, how: fn(&mut App)) {
     palette_window::hide(cx);
     clipboard_window::hide(cx);
     emoji_window::hide(cx);
+    scan_window::hide(cx);
     main_window::hide(cx);
     // Fails when it does not run, and then no menu is open.
     let _ = Services::global(cx).radial.cancel();

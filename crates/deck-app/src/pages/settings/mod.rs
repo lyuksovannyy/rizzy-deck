@@ -41,7 +41,7 @@ const HIGHLIGHT: Duration = Duration::from_secs(2);
 const STACKED_BELOW: f32 = 560.0;
 
 /// The sections in the order of the page: the application, then the features as in the sidebar.
-const SECTIONS: [&str; 17] = [
+const SECTIONS: [&str; 18] = [
     "general",
     "appearance",
     "palette",
@@ -57,6 +57,7 @@ const SECTIONS: [&str; 17] = [
     "clipboard",
     "keyboard_layout",
     "emoji",
+    "scan",
     "input",
     "ai",
 ];

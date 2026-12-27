@@ -10,7 +10,7 @@
 //! Closing a window gives the focus back to the previous one on every system, so nothing has to be
 //! remembered for that.
 
-use super::{APP_ID, Shell, Slot, area_window, clipboard_window, emoji_window};
+use super::{APP_ID, Shell, Slot, area_window, clipboard_window, emoji_window, scan_window};
 use crate::palette::{self, After, PaletteEvent, PaletteView, SubView};
 use crate::services::input::{HAND_OVER, LOOK, LOOKS};
 use crate::services::{Services, TextToFix};
@@ -59,7 +59,12 @@ impl Popup {
 }
 
 /// All of them. Only one is open at a time, as two would take the focus from each other.
-const POPUPS: [Popup; 3] = [PALETTE, clipboard_window::POPUP, emoji_window::POPUP];
+const POPUPS: [Popup; 4] = [
+    PALETTE,
+    clipboard_window::POPUP,
+    emoji_window::POPUP,
+    scan_window::POPUP,
+];
 
 const PALETTE: Popup = Popup {
     name: "the palette",
