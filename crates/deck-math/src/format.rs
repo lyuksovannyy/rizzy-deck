@@ -99,15 +99,15 @@ fn quantity(quantity: &Quantity, style: &Style, format: NumberFormat) -> (String
             format!("{number} {label}")
         }
     };
-    if let Some(decimals) = unit.as_currency().and_then(Currency::decimals) {
-        if value.abs() < 1e15 {
-            // A small amount keeps digits that count.
-            let write = |format| match fits(value, decimals) {
-                true => fixed(value, decimals, format),
-                false => small(value, format),
-            };
-            return (with_label(write(format)), with_label(write(PLAIN)));
-        }
+    if let Some(decimals) = unit.as_currency().and_then(Currency::decimals)
+        && value.abs() < 1e15
+    {
+        // A small amount keeps digits that count.
+        let write = |format| match fits(value, decimals) {
+            true => fixed(value, decimals, format),
+            false => small(value, format),
+        };
+        return (with_label(write(format)), with_label(write(PLAIN)));
     }
     let shown = match style {
         Style::Split(units) => split(quantity, units, format),
