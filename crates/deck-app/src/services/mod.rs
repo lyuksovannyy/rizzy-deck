@@ -436,6 +436,10 @@ impl Services {
                     linger: copy_linger,
                     ..deck_routing::RouterOptions::for_app(&all.paths)
                 };
+                // The router makes the routes before the mixer runs, and a muted one must not be heard
+                // until then.
+                let master = all.audio.saved_route_master();
+                all.routing.set_route_master(|| master);
                 all.routing.start(&open, options, &all.lifecycle);
             });
         }

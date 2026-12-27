@@ -10,6 +10,10 @@
 //! The routes belong to the mixer all the same: they stop with it, and with the virtual audio
 //! devices, because those are what they are made of.
 //!
+//! Besides the volume of each there is one level and one mute for all of them: those of the mixer channel
+//! that is [outside](deck_audio::SourceConfig::is_outside) of the mixes. [`Audio::tell_route_master`] hands
+//! them to the router.
+//!
 //! | Command | Does |
 //! |---|---|
 //! | `mixer.route.<id>.toggle` | Switches a route on or off |
@@ -132,6 +136,7 @@ struct Inner {
     diagnostics: Diagnostics,
     news: Bus<()>,
     meters: Bus<Arc<RouteMeters>>,
+    strip: Bus<Meter>,
     /// What does not work with a sound that this service carries, by the id of the route.
     problems: Mutex<BTreeMap<String, RouteHealth>>,
 }
@@ -155,6 +160,7 @@ impl Routes {
             // One message says it all, however many changes it stands for.
             news: Bus::with_capacity(1),
             meters: Bus::with_capacity(4),
+            strip: Bus::with_capacity(4),
             problems: Mutex::default(),
         }))
     }
@@ -210,7 +216,8 @@ impl Routes {
         }
         let mut relays = Relays::new(open);
         loop {
-            let watched = self.0.meters.subscriber_count() > 0;
+            let (meters, strip) = (&self.0.meters, &self.0.strip);
+            let watched = meters.subscriber_count() + strip.subscriber_count() > 0;
             let pause = if watched { METER_INTERVAL } else { TICK };
             let next = Selector::new()
                 .recv(ended, |_| Next::End)
@@ -256,7 +263,9 @@ impl Routes {
                 self.0.news.publish(());
             }
             if watched {
-                self.0.meters.publish(Arc::new(relays.meters()));
+                let levels = relays.meters();
+                strip.publish(together(&levels));
+                meters.publish(Arc::new(levels));
             }
         }
     }
@@ -300,6 +309,15 @@ impl Routes {
     /// they are measured.
     pub fn subscribe_meters(&self) -> Receiver<Arc<RouteMeters>> {
         self.0.meters.subscribe()
+    }
+
+    /// The level of everything that the routes carry together, behind the fader of the channel for them in the
+    /// mixer, 30 times per second for as long as the receiver exists.
+    ///
+    /// On Linux each route is measured by a small audio engine of its own meanwhile, so have the receiver only
+    /// while somebody looks at the meter and at least one route is on.
+    pub fn subscribe_strip_meter(&self) -> Receiver<Meter> {
+        self.0.strip.subscribe()
     }
 
     /// What would become of a route. An error says why it cannot be, a loop above all. Blocks while
@@ -434,6 +452,19 @@ impl Routes {
     }
 }
 
+/// One level for all routes: the loudest peak on each side, and the power of all of them.
+fn together(meters: &RouteMeters) -> Meter {
+    let mut all = Meter::default();
+    for one in meters.values() {
+        for side in 0..2 {
+            all.peak[side] = all.peak[side].max(one.peak[side]);
+            all.rms[side] = all.rms[side].hypot(one.rms[side]);
+        }
+        all.clipped += one.clipped;
+    }
+    all
+}
+
 /// How a route is doing, from what the router says and what is wrong with the part of it that this
 /// service does.
 fn health(route: &AudioRoute, status: &RouteStatus, carried: Option<&RouteHealth>) -> RouteHealth {
@@ -496,6 +527,18 @@ mod tests {
         assert_eq!(free_id(&config, "音"), "route");
         config.routes = vec![route("a-to-b"), route("a-to-b-2")];
         assert_eq!(free_id(&config, "A to B"), "a-to-b-3");
+    }
+
+    #[test]
+    fn the_routes_have_one_level_together() {
+        let meter = |peak, rms, clipped| Meter { peak, rms, clipped };
+        assert_eq!(together(&RouteMeters::new()), Meter::default());
+        let all = together(&RouteMeters::from([
+            ("a".into(), meter([0.5, 0.25], [0.3, 0.0], 1)),
+            ("b".into(), meter([0.1, 0.75], [0.4, 0.2], 2)),
+        ]));
+        assert_eq!((all.peak, all.clipped), ([0.5, 0.75], 3));
+        assert!((all.rms[0] - 0.5).abs() < 1e-6 && (all.rms[1] - 0.2).abs() < 1e-6);
     }
 
     #[test]

@@ -194,7 +194,10 @@ impl Channels {
 
     fn refresh_strips(&mut self, config: &MixerConfig, cx: &mut Context<Self>) {
         let mixer = self.services.audio.mixer().ok();
-        let count = config.channels.len();
+        // The one of the routes has no faders for the mixes, so it is not a strip like these.
+        let channels = config.channels.iter();
+        let channels: Vec<&ChannelConfig> = channels.filter(|c| !c.source.is_outside()).collect();
+        let count = channels.len();
         let order: Vec<ChannelId> = self
             .strips
             .iter()
@@ -205,7 +208,7 @@ impl Channels {
         let volumes = [sounds.monitor_volume, sounds.microphone_volume];
         let volumes = volumes.map(|volume| volume * sounds.volume);
         let mut strips = Vec::with_capacity(count);
-        for (index, channel) in config.channels.iter().enumerate() {
+        for (index, channel) in channels.iter().copied().enumerate() {
             let route = self.services.audio.app_channel(channel.id);
             let stream = mixer
                 .as_ref()
@@ -241,7 +244,7 @@ impl Channels {
             });
         }
         let changed = order.len() != count
-            || (order.iter().zip(&config.channels)).any(|(id, channel)| *id != channel.id);
+            || (order.iter().zip(&channels)).any(|(id, channel)| *id != channel.id);
         self.strips = strips;
         if changed {
             cx.notify();

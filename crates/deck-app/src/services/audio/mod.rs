@@ -17,6 +17,13 @@
 //! - Shortcuts, the palette and macros reach every channel and mix through commands, see
 //!   `audio/commands.rs`.
 //!
+//! # The channel of the routes
+//!
+//! The level and the mute of all [routes](super::Routes) together are a channel, too, so that they have its
+//! place, name and commands. Its sound never enters the mixer
+//! ([outside](SourceConfig::is_outside)): it has no processor, no tap and no part in a mix. Whoever moves
+//! its fader or mutes it calls [`Audio::tell_route_master`] right after that.
+//!
 //! # For the Soundboard page
 //!
 //! [`super::Soundboard`] is all it needs. The player has two outputs, with a volume for each: what the
@@ -44,6 +51,7 @@ use super::routing::{Copied, MicrophoneInputs, SoundCopy};
 use super::state::{ServiceError, ServiceId, Slot, lock};
 use super::{DiscordChannels, Factory, Lifecycle, Notifier, Routing, STOP_LIMIT};
 use chain::{Entry, SharedAnalyzer, StoredChain};
+use deck_audio::gain::MIN_DB;
 use deck_audio::{
     AudioEngine, AudioError, AudioEvent, ChannelId, DeviceId, DeviceSelection, Endpoint,
     EngineConfig, MeterPoint, Meters, MixId, MixerConfig, MixerHandle, SPLIT_KEY, Side,
@@ -57,7 +65,9 @@ use deck_core::media::{AudioRx, SourceId, SourceInfo, SourceKind};
 use deck_core::paths::Paths;
 use deck_core::settings::{Section, SettingDescriptor, SettingKind, SettingsStore};
 use deck_dsp::{ChainHandle, ChainPreset, ProcessSpec, SpectrumAnalyzer};
-use deck_routing::{DeckDevice, DeckSound, DeviceRef, Direction, RouterEvent, RoutingConfig};
+use deck_routing::{
+    DeckDevice, DeckSound, DeviceRef, Direction, RouteMaster, RouterEvent, RoutingConfig,
+};
 use deck_soundboard::{Player, Target};
 use layout::FeedbackGuard;
 use own::{Guarded, OwnInputs};
@@ -222,6 +232,8 @@ struct Inner {
     extras_file: PathBuf,
     /// One of the two is damaged and could not be renamed, so nothing may be saved over it.
     is_locked: AtomicBool,
+    /// See [`Audio::offer_routes`].
+    offers_routes: AtomicBool,
     /// The mixer is new and gets a channel with the desktop once it runs.
     awaits_desktop: AtomicBool,
     presets: PathBuf,
@@ -289,6 +301,7 @@ impl Audio {
             mixer_file: MixerConfig::file(paths),
             extras_file: paths.config_dir.join("mixer-effects.json"),
             is_locked: AtomicBool::new(false),
+            offers_routes: AtomicBool::new(false),
             awaits_desktop: AtomicBool::new(false),
             presets: paths.data_dir.join("effect-presets"),
         }))
@@ -297,6 +310,31 @@ impl Audio {
     /// Where the player's sounds go from the next start of the engine on.
     pub(super) fn set_player(&self, player: Player) {
         *lock(&self.0.player) = Some(player);
+    }
+
+    /// Gives the mixer the channel of the routes, from the next start of the engine on. Tests ask for it;
+    /// the application does once the Mixer page has a strip for it.
+    pub fn offer_routes(&self) {
+        self.0.offers_routes.store(true, Ordering::Release);
+    }
+
+    /// The mixer channel of the routes.
+    pub fn routes_channel(&self) -> Option<ChannelId> {
+        Some(outside_channel(&self.config().ok()?)?.id)
+    }
+
+    /// Lets the routes sound as their channel says now. The service does so by itself a moment after every
+    /// change; a fader that moves should not wait for that.
+    pub fn tell_route_master(&self) {
+        let read = || Some(route_master(&self.config().ok()?));
+        self.0.routing.set_route_master(read);
+    }
+
+    /// The level and mute of the routes in the file, for the time before the mixer runs. What is wrong with
+    /// the file is told when it is loaded.
+    pub(super) fn saved_route_master(&self) -> Option<RouteMaster> {
+        let config = MixerConfig::load(&self.0.mixer_file).ok()?;
+        Some(route_master(&config))
     }
 
     pub(super) fn start(
@@ -605,6 +643,8 @@ impl Audio {
         let entry = self.entry(chains, target, spec);
         if !entry.attached {
             match target {
+                // It would only work on silence.
+                ChainTarget::Channel(id) if is_outside(mixer, id) => {}
                 ChainTarget::Channel(id) if is_soundboard(mixer, id) => {
                     let others = entry.processor(spec, self.renderer(Target::Microphone));
                     let user = entry.twin_processor(spec, self.renderer(Target::Monitor));
@@ -809,7 +849,9 @@ impl Audio {
             SourceInfo::new(DESKTOP, SourceKind::SystemAudio, "Desktop Audio")
                 .with_detail("What applications play outside of the mixer"),
         ];
-        sources.extend(config.channels.iter().map(|channel| {
+        let channels = config.channels.iter();
+        let channels = channels.filter(|channel| !channel.source.is_outside());
+        sources.extend(channels.map(|channel| {
             let kind = match &channel.source {
                 SourceConfig::Push { key } if key.starts_with("soundboard") => {
                     SourceKind::Soundboard
@@ -1338,6 +1380,30 @@ fn is_soundboard(mixer: &MixerHandle, id: ChannelId) -> bool {
         .is_some_and(|channel| channel.source.is_split())
 }
 
+/// Whether a channel stands for sound that does not pass the mixer.
+fn is_outside(mixer: &MixerHandle, id: ChannelId) -> bool {
+    let channel = mixer.channel(id);
+    channel.is_some_and(|channel| channel.source.is_outside())
+}
+
+/// The channel of the routes.
+fn outside_channel(config: &MixerConfig) -> Option<&deck_audio::ChannelConfig> {
+    let mut channels = config.channels.iter();
+    channels.find(|channel| channel.source.is_outside())
+}
+
+/// The level and mute of all routes. Without a channel for them each has its own alone.
+fn route_master(config: &MixerConfig) -> RouteMaster {
+    let master = outside_channel(config).map(|channel| {
+        let gain_db = match channel.monitor.gain_db {
+            db if db <= MIN_DB => f32::NEG_INFINITY,
+            db => db,
+        };
+        RouteMaster::new(gain_db, channel.muted)
+    });
+    master.unwrap_or_default()
+}
+
 /// The channel that has what the channel `id` was before; see
 /// [`joined`](deck_audio::ChannelConfig::joined).
 fn joined_into(config: &MixerConfig, id: ChannelId) -> Option<ChannelId> {
@@ -1556,6 +1622,9 @@ impl Keeper {
                 }
                 mixer.apply_config(self.config.clone())?;
                 layout::furnish(&mixer, self.is_new)?;
+                if inner.offers_routes.load(Ordering::Acquire) {
+                    layout::furnish_routes(&mixer)?;
+                }
                 if layout::HAS_DESKTOP && self.is_new {
                     layout::furnish_desktop(&mixer)?;
                 }
@@ -1574,9 +1643,11 @@ impl Keeper {
         };
         self.is_new = false;
         self.is_metering = true;
+        let mixer = engine.handle();
+        // Before there are routes.
+        (inner.routing).set_route_master(|| Some(route_master(&mixer.config())));
         inner.routing.follow_mixer(true);
         inner.diagnostics.clear_failure(ServiceId::Audio);
-        let mixer = engine.handle();
         self.events = Some(mixer.subscribe());
         self.engine = Some(engine);
         self.arrange();
@@ -1892,6 +1963,7 @@ impl Keeper {
         if config == self.config {
             return;
         }
+        self.service.tell_route_master();
         let channels = |config: &MixerConfig| -> Vec<ChannelId> {
             config.channels.iter().map(|channel| channel.id).collect()
         };
@@ -1926,10 +1998,12 @@ impl Keeper {
         self.service.0.news.publish(AudioNews::MixerChanged);
     }
 
-    /// Gives every channel and mix its chain.
+    /// Gives every channel in the mixes and every mix its chain.
     fn attach_chains(&self, mixer: &MixerHandle) {
         let config = mixer.config();
-        let channels = config.channels.iter().map(|c| ChainTarget::Channel(c.id));
+        let channels = config.channels.iter();
+        let channels = channels.filter(|channel| !channel.source.is_outside());
+        let channels = channels.map(|c| ChainTarget::Channel(c.id));
         let mut chains = lock(&self.service.0.chains);
         for target in channels.chain(MixId::ALL.map(ChainTarget::Mix)) {
             if let Err(error) = self.service.attached(&mut chains, mixer, target) {

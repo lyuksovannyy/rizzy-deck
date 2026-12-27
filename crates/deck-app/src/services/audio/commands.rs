@@ -17,12 +17,17 @@
 //! The soundboard is one channel with two sides. Its `<id>` is `soundboard`: the numbers of the two
 //! channels it had before still work, as do their names, and are each about its own side.
 //!
+//! The channel of the routes has neither solo nor a part in a mix, and no effects yet. Its `<id>` is
+//! `app-router`, by which the commands with arguments find it, too, whatever the user calls it.
+//!
 //! The commands of the channels follow the mixer: [`Commands::sync`] is called when it changed.
 
 use super::{Audio, AudioServiceError, ChainTarget};
 use crate::services::notify::{Level, Notice, Notifier};
 use deck_audio::gain::{MAX_DB, MIN_DB};
-use deck_audio::{ChannelConfig, ChannelId, MixId, MixerConfig, MixerHandle, SPLIT_KEY, Side};
+use deck_audio::{
+    ChannelConfig, ChannelId, MixId, MixerConfig, MixerHandle, ROUTES_KEY, SPLIT_KEY, Side,
+};
 use deck_core::command::{Command, CommandError, CommandId, CommandRegistry, Invocation, category};
 use deck_core::renamed;
 use serde::Deserialize;
@@ -140,8 +145,8 @@ impl Commands {
                 let change = read(&args).ok_or_else(|| refuse("something is missing"))?;
                 let config = audio.config().map_err(CommandError::failed)?;
                 let place = place(&args, &config).map_err(|problem| refuse(&problem))?;
-                if matches!((change, place), (Change::Solo(_), Place::Mix(_))) {
-                    return Err(refuse("a mix has no solo"));
+                if let Some(problem) = impossible(&config, place, change) {
+                    return Err(refuse(problem));
                 }
                 run(&audio, &notifier, place, change)
             };
@@ -297,15 +302,32 @@ fn wanted(config: &MixerConfig) -> Vec<(Command, Place, Change)> {
         );
     }
     all.extend(former(config));
+    all.retain(|(_, place, change)| impossible(config, *place, *change).is_none());
     all
+}
+
+/// Why something cannot be done there at all.
+fn impossible(config: &MixerConfig, place: Place, change: Change) -> Option<&'static str> {
+    let is_outside = |id| (config.channel(id)).is_some_and(|channel| channel.source.is_outside());
+    match (place, change) {
+        (Place::Mix(_), Change::Solo(_)) => Some("a mix has no solo"),
+        (Place::Channel(id, mix), change) if is_outside(id) => match change {
+            Change::Solo(_) => Some("the App Router has no solo"),
+            Change::Effects(_) => Some("the App Router has no effects yet"),
+            _ if mix.is_some() => Some("the App Router is in no mix"),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 /// What the ids of the commands of a channel start with.
 fn command_id(channel: &ChannelConfig) -> String {
-    match channel.source.is_split() {
+    match &channel.source {
         // Its number stands for one of its sides, see `former`.
-        true => format!("mixer.channel.{SPLIT_KEY}"),
-        false => format!("mixer.channel.{}", channel.id),
+        source if source.is_split() => format!("mixer.channel.{SPLIT_KEY}"),
+        source if source.is_outside() => format!("mixer.channel.{ROUTES_KEY}"),
+        _ => format!("mixer.channel.{}", channel.id),
     }
 }
 
@@ -371,8 +393,14 @@ fn place(args: &Args, config: &MixerConfig) -> Result<Place, String> {
     let channels = &config.channels;
     // A name that one side had means that side, also where the whole channel has it now.
     let others = || channels.iter().filter(|channel| channel.joined.is_none());
+    // The user may have had a channel of this name before there was one for the routes.
+    let is_routes = |channel: &&ChannelConfig| channel.source.is_outside();
     let found = (others().find(|channel| is_id(channel.id)))
-        .or_else(|| others().find(|channel| is_name(&channel.name)));
+        .or_else(|| others().find(|channel| !is_routes(channel) && is_name(&channel.name)))
+        .or_else(|| {
+            let mut routes = others().filter(is_routes);
+            routes.find(|channel| is_name(&channel.name) || is_name(ROUTES_KEY))
+        });
     if let Some(channel) = found {
         return Ok(Place::Channel(channel.id, args.mix));
     }
@@ -444,7 +472,7 @@ fn apply(audio: &Audio, place: Place, change: Change) -> Result<Option<String>, 
         }
     };
     let on_or_off = |on: bool| if on { "on" } else { "off" };
-    Ok(match change {
+    let news = match change {
         Change::Mute(muted) => {
             let muted = muted.unwrap_or_else(|| !is_muted(&config, place));
             match place {
@@ -496,7 +524,10 @@ fn apply(audio: &Audio, place: Place, change: Change) -> Result<Option<String>, 
             move_fader(&mixer, &config, place, |db| db + by)?;
             None
         }
-    })
+    };
+    // It may have been about the routes, which should not wait until the service notices.
+    audio.tell_route_master();
+    Ok(news)
 }
 
 fn is_muted(config: &MixerConfig, place: Place) -> bool {
