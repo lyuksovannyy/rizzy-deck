@@ -1,5 +1,6 @@
 //! The whole way of a sound, through a real PipeWire: the soundboard plays it, and whoever records
-//! from the default microphone of the system hears it.
+//! from the default microphone of the system hears it. And the other way: what an application plays
+//! into a channel of the mixer is heard in the user's headphones.
 //!
 //! It changes the default devices, so it runs only in a session of its own:
 //!
@@ -9,10 +10,12 @@
 //! ```
 #![cfg(target_os = "linux")]
 
-use deck_audio::{DeviceId, DeviceSelection, Endpoint, SourceConfig, StreamState};
-use deck_routing::MicrophoneState;
+use deck_audio::{
+    ChannelId, DeviceId, DeviceSelection, Endpoint, MixId, SourceConfig, StreamState,
+};
+use deck_routing::{DeviceRef, MicrophoneState, RoutingConfig, RoutingRule};
 use rizzy_deck::services::headless::Headless;
-use rizzy_deck::services::{Backends, ServiceId};
+use rizzy_deck::services::{AudioSettings, Backends, ServiceId};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
@@ -422,4 +425,179 @@ fn private_a_filter_in_the_mixer_makes_no_echo() {
     assert!(level < 0.001, "{frequency} Hz at {level}");
     services.shutdown();
     assert_eq!(default_source(), "test.mic");
+}
+
+/// How long PipeWire waits for a recording to run before it drops it without a word, and some more.
+const FORGOTTEN: Duration = Duration::from_secs(40);
+
+/// An application that plays a tone of 440 Hz to the default output, or wherever it is sent.
+fn application(folder: &Path, name: &str) -> Recorder {
+    let tone = folder.join("application.wav");
+    if !tone.exists() {
+        write_tone(&tone, 440.0, 60);
+    }
+    let client = Command::new("paplay")
+        .arg(format!("--client-name={name}"))
+        .arg(&tone)
+        .stdin(Stdio::null())
+        .spawn();
+    Recorder(client.unwrap())
+}
+
+/// The channel of the mixer for the applications that are sent to this one of the routing.
+fn channel_of(app: &Headless, id: &str) -> Option<ChannelId> {
+    let mixer = app.services.audio.mixer().ok()?;
+    let mut channels = mixer.config().channels.into_iter().map(|c| c.id);
+    channels.find(|channel| app.services.audio.app_channel(*channel).as_deref() == Some(id))
+}
+
+/// Starts an application that a rule sends to a channel, and asserts that the channel measures it and
+/// that it comes out of the headphones.
+#[track_caller]
+fn assert_is_heard(app: &Headless, folder: &Path, client: &str, channel: &str, when: &str) {
+    let id = channel_of(app, channel).unwrap();
+    let playing = application(folder, client);
+    std::thread::sleep(Duration::from_secs(2));
+    let file = folder.join("headphones.raw");
+    let recorder = Command::new("parec")
+        .args(["-d", "test.out.monitor", "--raw", "--format=float32le"])
+        .args(["--rate=48000", "--channels=2", "--latency-msec=20"])
+        .stdin(Stdio::null())
+        .stdout(std::fs::File::create(&file).unwrap())
+        .spawn();
+    let recorder = Recorder(recorder.unwrap());
+    std::thread::sleep(Duration::from_secs(2));
+    let mixer = app.services.audio.mixer().unwrap();
+    let meters = mixer.meters().channels;
+    let meter = meters.iter().find(|(known, _)| *known == id);
+    let peak = meter.map_or(0.0, |(_, meter)| meter.peak[0]);
+    let state = mixer.stream_status(Endpoint::Channel(id)).state;
+    drop((recorder, playing));
+    let (frequency, level) = analyze(&file);
+    println!(
+        "{when}: {channel} measures {peak:.3}, the headphones play {frequency} Hz at {level:.3}"
+    );
+    assert!(
+        peak > 0.3 && level > 0.3 && (frequency - 440.0).abs() <= 6.0,
+        "{when}: {channel} measures {peak}, the headphones play {frequency} Hz at \
+         {level}, {state:?}"
+    );
+}
+
+/// An application that a rule sends to a channel is heard, however late it begins to play and
+/// whatever happened to the mixer and to the sound servers before.
+#[test]
+#[ignore = "needs the session of private-pipewire.sh, and takes some minutes"]
+fn private_an_application_in_a_channel_is_heard() {
+    let _devices = Devices::new();
+    let folder = tempfile::tempdir().unwrap();
+    let folder = folder.path();
+    let app = start(folder);
+    let services = &app.services;
+    let settings = &services.settings;
+    settings
+        .update::<RoutingConfig>(|routing| {
+            for (client, channel) in [("Talk", "voice-chat"), ("Late", "late")] {
+                let target = DeviceRef::Channel(channel.into());
+                routing.rules.push(RoutingRule::playback(client, target));
+            }
+        })
+        .unwrap();
+    let is_open = |channel: &str| {
+        let Some(id) = channel_of(&app, channel) else {
+            return false;
+        };
+        let mixer = services.audio.mixer().unwrap();
+        let state = mixer.stream_status(Endpoint::Channel(id)).state;
+        matches!(state, StreamState::Running { .. })
+    };
+    let hear = |when: &str| assert_is_heard(&app, folder, "Talk", "voice-chat", when);
+    let meters = services.audio.subscribe_meters();
+    eventually("the channel", || is_open("voice-chat"));
+    std::thread::sleep(FORGOTTEN);
+    hear("long after the start");
+    std::thread::sleep(Duration::from_secs(12));
+    hear("after the devices have gone to sleep");
+    drop(meters);
+    std::thread::sleep(Duration::from_secs(12));
+    let _meters = services.audio.subscribe_meters();
+    hear("after the mixer page was closed and opened");
+
+    // Another output, and back.
+    let mixer = services.audio.mixer().unwrap();
+    let to = |device| mixer.select_output(MixId::Monitor, device).unwrap();
+    to(DeviceSelection::Id(DeviceId::new("pulseaudio:test.out")));
+    hear("with a chosen output");
+    to(DeviceSelection::Default);
+
+    // A new engine, and a new channel in it.
+    let enable = |on| settings.update::<AudioSettings>(|audio| audio.enabled = on);
+    enable(false).unwrap();
+    eventually("the end of the mixer", || services.audio.mixer().is_err());
+    enable(true).unwrap();
+    eventually("the next mixer", || services.audio.mixer().is_ok());
+    assert_eq!(services.audio.add_app_channel("Late").unwrap(), "late");
+    eventually("the channels", || is_open("voice-chat") && is_open("late"));
+    std::thread::sleep(FORGOTTEN);
+    hear("after the mixer was started again");
+    assert_is_heard(&app, folder, "Late", "late", "in a channel that is new");
+    let late = channel_of(&app, "late").unwrap();
+    services.audio.remove_channel(late).unwrap();
+    eventually("the end of the channel", || {
+        !run("pactl", &["list", "short", "sinks"]).contains("channel.late")
+    });
+    hear("after another channel was removed");
+
+    // Servers that end and come back.
+    let control = std::env::var("RIZZY_PRIVATE_CONTROL").unwrap();
+    for server in ["wireplumber", "pipewire-pulse"] {
+        run(&control, &["stop", server]);
+        std::thread::sleep(Duration::from_secs(2));
+        // It leaves the server running, whose output must not be waited for.
+        let status = Command::new(&control).args(["start", server]).status();
+        assert!(status.unwrap().success());
+        std::thread::sleep(Duration::from_secs(5));
+        run("pactl", &["set-default-sink", "test.out"]);
+        eventually("the channel again", || is_open("voice-chat"));
+        std::thread::sleep(FORGOTTEN);
+        hear(&format!("after {server} was started again"));
+    }
+    app.services.shutdown();
+}
+
+/// The first start with a mixer from before the two channels of the soundboard became one.
+#[test]
+#[ignore = "needs the session of private-pipewire.sh, and takes a minute"]
+fn private_an_application_is_heard_in_a_mixer_from_before() {
+    let _devices = Devices::new();
+    let folder = tempfile::tempdir().unwrap();
+    let folder = folder.path();
+    let paths = deck_core::paths::Paths::with_root(folder);
+    paths.create_all().unwrap();
+    let old = r#"{ "version": 2, "next_channel_id": 4, "channels": [
+        { "id": 1, "name": "Microphone", "source": { "type": "device", "device": "default" },
+          "to_microphone": true },
+        { "id": 2, "name": "Soundboard (Me)",
+          "source": { "type": "push", "key": "soundboard.monitor" } },
+        { "id": 3, "name": "Soundboard (Microphone)", "to_microphone": true,
+          "source": { "type": "push", "key": "soundboard.stream" } } ] }"#;
+    std::fs::write(paths.config_dir.join("mixer.json"), old).unwrap();
+    let app = start(folder);
+    let rule = RoutingRule::playback("Talk", DeviceRef::Channel("voice-chat".into()));
+    let settings = &app.services.settings;
+    settings
+        .update::<RoutingConfig>(|routing| routing.rules.push(rule))
+        .unwrap();
+    let _meters = app.services.audio.subscribe_meters();
+    let mixer = app.services.audio.mixer().unwrap();
+    // The other outputs are found by themselves; this one was not chosen in the old file.
+    mixer
+        .select_output(MixId::Monitor, DeviceSelection::Default)
+        .unwrap();
+    eventually("the channel", || channel_of(&app, "voice-chat").is_some());
+    let names = mixer.config().channels.into_iter().map(|c| c.name);
+    assert_eq!(names.filter(|n| n.starts_with("Soundboard")).count(), 1);
+    std::thread::sleep(FORGOTTEN);
+    assert_is_heard(&app, folder, "Talk", "voice-chat", "with an old mixer");
+    app.services.shutdown();
 }
