@@ -14,6 +14,7 @@ mod spoiler;
 mod view;
 
 pub(crate) use look::bytes;
+pub(crate) use view::unopened;
 pub use view::{HistoryEvent, HistoryView, Mode};
 
 /// Registers the keys of the list. After the Kit's, which they take precedence over in the search
