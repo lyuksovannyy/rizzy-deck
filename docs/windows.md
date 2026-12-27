@@ -136,3 +136,33 @@ One pass on Windows 10 and one on Windows 11, as unit tests cannot tell:
     selection; a program that runs as administrator is told as such. Nothing happens in a game that has the
     display for itself, in one with a borderless window and in a browser after F11, within a second of the
     change; a maximized window, also with a taskbar that hides itself, and the desktop are not full screen.
+15. Fixing what you just typed, after switching it on under Settings, Keyboard layout fixing; see
+    [below](#fixing-what-you-just-typed).
+
+## Fixing what you just typed
+
+There is nothing to set up. The keyboard is read through raw input, which is a copy of what the devices send:
+there is no keyboard hook, so no key can be held back or come late. It is off until the user switches it on. The
+README has what is kept and for how long, and the limits.
+
+What is known not to work:
+
+- The keys of programs that run as administrator do not come, and such a program takes no change of the layout.
+- Password fields are recognized by their style or through UI Automation. An app that draws its own fields and
+  tells neither is read. One that does not answer within a second is not read, and shows as "a password field, or
+  an app that protects the keyboard".
+- Tools that send keys of their own, such as AutoHotkey or the remapping of PowerToys, make it forget what was
+  typed.
+- In a console window the active layout may not be known. Then nothing is read there.
+
+To try:
+
+- `ghbdtn vbh` and the shortcut in the Notepad, a browser, Word and the Windows Terminal; the same again to take it
+  back; with Shift, with Caps Lock on from before the start, and with AltGr.
+- Whether pressing again works at all: Windows has to hand on the mark that the deck gives its own keys. If it does
+  not, each press starts anew.
+- The settings say "Paused: a password field…" in the password field of a browser, of the Windows settings and of
+  a classic dialog, and "Paused: the screen is locked" is in the log (with `RIZZY_DECK_LOG=debug`) before the first
+  key of the unlock password.
+- Whether anything is read while the question of the user account control is shown.
+- An app on the list, a full-screen game, and another window in the middle of a fix.

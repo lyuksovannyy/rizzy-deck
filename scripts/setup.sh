@@ -1142,7 +1142,7 @@ step_input() {
   local user
   user="$(id -un)"
   STEP="adding you to the group input"
-  title "The group input, for radial menus over games"
+  title "The group input, for radial menus over games and for fixing what you just typed"
   case " $(id -nG "$user") " in
     *" input "*)
       say "  You are in it already. If it is new, log out and in again."
@@ -1155,8 +1155,9 @@ step_input() {
     skipped "the group input: there is none"
     return
   fi
-  say "  With it, an open radial menu keeps the mouse from a game that has locked the pointer. A coming"
-  say "  feature that fixes what you just typed in the wrong layout needs it, too. Nothing else does."
+  say "  With it, an open radial menu keeps the mouse from a game that has locked the pointer. Fixing what you"
+  say "  just typed in the wrong keyboard layout needs it, too, and is off until you switch it on in the"
+  say "  settings. Selected text is fixed without it."
   say "  CAREFUL: every program that you run can then read everything typed on the keyboard, passwords"
   say "  included. It applies after you log out and in again."
   if ask "Add $user to the group input?" n; then
@@ -1164,7 +1165,7 @@ step_input() {
     undo_input
     note "Log out and in again, so that the group input applies."
   else
-    skipped "the group input: a game that locked the pointer still sees the mouse behind a radial menu"
+    skipped "the group input: a game that locked the pointer still sees the mouse behind a radial menu, and only selected text can be fixed"
   fi
 }
 
