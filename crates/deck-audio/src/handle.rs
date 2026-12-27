@@ -422,9 +422,20 @@ impl MixerHandle {
         self.edit(id, |channel| channel.icon = icon)
     }
 
-    /// Whether moving one of the channel's faders moves the other by the same amount.
+    /// Whether moving one of the channel's faders moves the other by the same amount. Those of a channel
+    /// [outside](SourceConfig::is_outside) of the mixes always do.
     pub fn set_linked(&self, id: ChannelId, linked: bool) -> Result<(), AudioError> {
-        self.edit(id, |channel| channel.linked = linked)
+        self.edit(id, |channel| {
+            channel.linked = linked || channel.source.is_outside();
+        })
+    }
+
+    /// Hides a channel [outside](SourceConfig::is_outside) of the mixes, or shows it again. In any other
+    /// channel it does nothing.
+    pub fn set_hidden(&self, id: ChannelId, hidden: bool) -> Result<(), AudioError> {
+        self.edit(id, |channel| {
+            channel.hidden = hidden && channel.source.is_outside();
+        })
     }
 
     /// The gain in front of the channel's processor, in decibels.
@@ -442,8 +453,9 @@ impl MixerHandle {
         })
     }
 
-    /// Solos a channel.
+    /// Solos a channel. One that is [outside](SourceConfig::is_outside) of the mixes has no solo.
     pub fn set_solo(&self, id: ChannelId, solo: bool) -> Result<(), AudioError> {
+        let solo = solo && !self.is_outside(id);
         self.set(id, ChannelParam::Solo(solo), |channel| channel.solo = solo)
     }
 
@@ -458,8 +470,13 @@ impl MixerHandle {
             .ok_or(AudioError::UnknownChannel(id))?;
         let (old, other) = (channel.send(mix), channel.send(mix.other()));
         control.set_fader(id, mix.fader(), db)?;
-        if control.config.channel(id).is_some_and(|c| c.linked) {
-            let db = check_db(other.gain_db + db - old.gain_db)?;
+        if let Some(channel) = control.config.channel(id)
+            && channel.linked
+        {
+            let db = match channel.source.is_outside() {
+                true => db,
+                false => check_db(other.gain_db + db - old.gain_db)?,
+            };
             control.set_fader(id, mix.other(), db)?;
         }
         Ok(())
@@ -467,8 +484,13 @@ impl MixerHandle {
 
     /// Takes the channel out of one mix and leaves the others alone. A [side](Self::set_side_muted)
     /// that comes back into a mix this way is not muted any more, and stays out of its other mixes.
+    ///
+    /// For a channel that is [outside](SourceConfig::is_outside) of the mixes it does nothing.
     pub fn set_send_muted(&self, id: ChannelId, mix: MixId, muted: bool) -> Result<(), AudioError> {
         let mut control = self.shared.control.lock();
+        if control.config_mut(id)?.source.is_outside() {
+            return Ok(());
+        }
         control.set(id, ChannelParam::SendMuted(mix, muted), |channel| {
             channel.set_send_muted(mix, muted);
         })?;
@@ -851,6 +873,11 @@ impl MixerHandle {
     ) -> Result<(), AudioError> {
         change(self.shared.control.lock().config_mut(id)?);
         Ok(())
+    }
+
+    fn is_outside(&self, id: ChannelId) -> bool {
+        let channel = self.channel(id);
+        channel.is_some_and(|channel| channel.source.is_outside())
     }
 
     fn wake(&self) {

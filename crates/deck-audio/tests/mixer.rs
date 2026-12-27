@@ -766,6 +766,38 @@ impl Processor for Plays {
     }
 }
 
+/// The channel for the routes keeps a level and a mute, and nothing done to it touches the mixes.
+#[test]
+fn the_channel_of_the_routes_changes_no_mix() {
+    use deck_audio::ROUTES_KEY;
+    let mut rig = Rig::new();
+    rig.constant(0.5, 0.5);
+    let id = (rig.handle)
+        .add_channel(ChannelConfig::new("Routes", SourceConfig::push(ROUTES_KEY)))
+        .unwrap();
+    rig.handle.set_solo(id, true).unwrap();
+    rig.handle.set_linked(id, false).unwrap();
+    rig.handle
+        .set_send_muted(id, MixId::Microphone, false)
+        .unwrap();
+    rig.handle.set_send_muted(id, MONITOR, true).unwrap();
+    rig.handle.set_muted(id, true).unwrap();
+    for (mix, db) in [(STREAM, -3.3), (MONITOR, 0.7)] {
+        rig.handle.set_fader(id, mix, db).unwrap();
+        let channel = rig.handle.channel(id).unwrap();
+        assert_eq!((channel.monitor.gain_db, channel.stream.gain_db), (db, db));
+        assert!(channel.muted && !channel.solo && channel.linked && !channel.to_microphone);
+        assert!(!channel.monitor.muted && !channel.stream.muted);
+    }
+    rig.expect([0.5; 2], [0.5; 2]);
+
+    rig.handle.set_hidden(id, true).unwrap();
+    let config = rig.handle.config();
+    assert!(config.channel(id).unwrap().hidden);
+    // What is saved is what is there.
+    assert_eq!(config.clone().sanitized(), config);
+}
+
 /// Whatever is set, the user never hears what is for others, nor the other way round.
 #[test]
 fn a_split_channel_has_one_sound_for_the_user_and_one_for_others() {

@@ -14,6 +14,10 @@ use std::path::{Path, PathBuf};
 /// The key of the push source that comes in two versions, see [`SourceConfig::is_split`].
 pub const SPLIT_KEY: &str = "soundboard";
 
+/// The key of the push source that stands for the routes beside the mixer, see
+/// [`SourceConfig::is_outside`].
+pub const ROUTES_KEY: &str = "app-router";
+
 /// The most channels a mixer can have.
 pub const MAX_CHANNELS: usize = 64;
 
@@ -183,6 +187,16 @@ impl SourceConfig {
         matches!(self, Self::Push { key } if key == SPLIT_KEY)
     }
 
+    /// Whether the channel is only the place of a level and a mute for sound that never enters the mixer:
+    /// the routes that carry applications and devices past it. It is in no mix, so it has no solo and no
+    /// second fader: both show the same level, which whoever carries that sound applies, as well as
+    /// [`ChannelConfig::muted`].
+    ///
+    /// The key says it, as for [`Self::is_split`].
+    pub fn is_outside(&self) -> bool {
+        matches!(self, Self::Push { key } if key == ROUTES_KEY)
+    }
+
     /// A push source with this key.
     pub fn push(key: impl Into<String>) -> Self {
         Self::Push { key: key.into() }
@@ -241,6 +255,10 @@ pub struct ChannelConfig {
     /// it is muted in each of its mixes.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub muted_sides: BTreeMap<Side, Vec<MixId>>,
+    /// Whether the channel is not shown in the mixer. It works all the same, so only one
+    /// [outside](SourceConfig::is_outside) of the mixes can be.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub hidden: bool,
 }
 
 impl ChannelConfig {
@@ -454,7 +472,8 @@ impl MixerConfig {
         self.next_channel_id = self.next_channel_id.max(id.0.saturating_add(1));
     }
 
-    /// The same mixer with levels in range, at most [`MAX_CHANNELS`] channels, and unique ids.
+    /// The same mixer with levels in range, at most [`MAX_CHANNELS`] channels, unique ids, and one channel
+    /// for the routes at most.
     #[must_use]
     pub fn sanitized(mut self) -> Self {
         self.version = Self::VERSION;
@@ -465,6 +484,10 @@ impl MixerConfig {
                 self.reserve_id(joined);
             }
         }
+        let mut has_routes = false;
+        self.channels.retain(|channel| {
+            !channel.source.is_outside() || !std::mem::replace(&mut has_routes, true)
+        });
         self.channels.truncate(MAX_CHANNELS);
         let mut seen = HashSet::new();
         for i in 0..self.channels.len() {
@@ -500,6 +523,17 @@ pub(crate) fn sanitize_channel(channel: &mut ChannelConfig) {
     sanitize_db(&mut channel.input_gain_db);
     sanitize_db(&mut channel.monitor.gain_db);
     sanitize_db(&mut channel.stream.gain_db);
+    if channel.source.is_outside() {
+        // It is in no mix. A solo would silence every other channel, and nothing would say why.
+        channel.solo = false;
+        channel.to_microphone = false;
+        channel.linked = true;
+        channel.monitor.muted = false;
+        channel.stream = channel.monitor;
+    } else {
+        // Nobody would find what is heard and has no strip.
+        channel.hidden = false;
+    }
     if let SourceConfig::Tone {
         frequency,
         level_db,
@@ -709,6 +743,39 @@ mod tests {
         channel.source = SourceConfig::push("other");
         sanitize_channel(&mut channel);
         assert!(channel.muted_sides.is_empty());
+    }
+
+    #[test]
+    fn the_channel_of_the_routes_is_in_no_mix() {
+        let edited = r#"{ "version": 2, "channels": [
+            { "id": 1, "name": "Pads", "source": { "type": "push", "key": "soundboard" },
+              "hidden": true },
+            { "id": 2, "name": "App Router", "source": { "type": "push", "key": "app-router" },
+              "muted": true, "solo": true, "to_microphone": true, "hidden": true,
+              "monitor": { "gain_db": -6, "muted": true }, "stream": { "gain_db": 3 } },
+            { "id": 3, "name": "Again", "source": { "type": "push", "key": "app-router" } }
+        ] }"#;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mixer.json");
+        std::fs::write(&path, edited).unwrap();
+        let config = MixerConfig::load(&path).unwrap();
+        assert_eq!(config.channels.len(), 2);
+        assert!(!config.channels[0].hidden, "its sounds are heard");
+        let routes = &config.channels[1];
+        let level = SendConfig {
+            gain_db: -6.0,
+            muted: false,
+        };
+        assert!(routes.source.is_outside() && !routes.source.is_split());
+        assert_eq!((routes.monitor, routes.stream), (level, level));
+        assert!(routes.muted && routes.linked && routes.hidden);
+        assert!(!routes.solo && !routes.to_microphone);
+        assert_eq!(config.next_channel_id, 4);
+
+        config.save(&path).unwrap();
+        assert_eq!(MixerConfig::load(&path).unwrap(), config);
+        let shown = serde_json::to_string(&ChannelConfig::default()).unwrap();
+        assert!(!shown.contains("hidden"), "only where it is true: {shown}");
     }
 
     #[test]

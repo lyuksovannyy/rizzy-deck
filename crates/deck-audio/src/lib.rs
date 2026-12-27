@@ -125,8 +125,8 @@ mod tap;
 
 pub use channel_map::ChannelMap;
 pub use config::{
-    ChannelConfig, ChannelId, MAX_CHANNELS, MixConfig, MixId, MixerConfig, SPLIT_KEY, SendConfig,
-    Side, SoloScope, SourceConfig,
+    ChannelConfig, ChannelId, MAX_CHANNELS, MixConfig, MixId, MixerConfig, ROUTES_KEY, SPLIT_KEY,
+    SendConfig, Side, SoloScope, SourceConfig,
 };
 pub use cpal_backend::CpalBackend;
 pub use device::{

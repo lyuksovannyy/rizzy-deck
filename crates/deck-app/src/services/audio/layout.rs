@@ -480,6 +480,7 @@ fn joined(
         joined: others.and(user).map(|user| user.id),
         former_names,
         muted_sides,
+        hidden: false,
     })
 }
 
