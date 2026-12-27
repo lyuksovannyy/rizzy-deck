@@ -218,7 +218,7 @@ fn from_kwin(
         .map_err(|_| failed("the picture was not read".into()))?
         .map_err(|error| failed(error.to_string()))?;
     let frame = kwin_frame(&about, &data)?;
-    let screen = text(&about, "screen").map(|name| ScreenPlace::named(name));
+    let screen = text(&about, "screen").map(ScreenPlace::named);
     Ok(Still::of_screen(frame, screen))
 }
 
