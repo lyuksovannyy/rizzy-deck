@@ -7,6 +7,7 @@
 //!   play: ffmpeg is missing, the files are gone, or they are still being written.
 //! - [`Playback::open`] plays it.
 //! - [`Playback::preview`] makes the small moving pictures of the list, a few at a time.
+//! - [`Playback::save`] writes an edited recording, as one of the [`Exports`].
 
 mod output;
 mod previews;
@@ -17,15 +18,16 @@ pub use output::{EngineOutput, SilentOutput};
 pub use previews::PreviewTask;
 
 use super::state::{ServiceError, ServiceId, lock};
-use super::{Notifier, Recorder, Services};
+use super::{ExportId, ExportWork, Exports, Notifier, Recorder, Services};
 use deck_core::flume::Sender;
 use deck_core::paths::Paths;
-use deck_core::settings::{Section, SettingDescriptor};
+use deck_core::settings::{Section, SettingDescriptor, SettingsStore};
 use deck_recorder::takes::{
-    Arrangement, FfmpegMedia, Halt, LayoutMode, Media, OnPictures, Player, SoundMaker, Take,
-    TakeStore, TakeView,
+    Arrangement, EditsFile, FfmpegMedia, FfmpegWriter, FileSettings, FileWriter, Halt, LayoutMode,
+    Media, OnPictures, Player, SaveJob, SaveNews, SaveProgress, SaveTo, SoundMaker, Take,
+    TakeStore, TakeView, VERSIONS_FOLDER, save,
 };
-use deck_recorder::{Ffmpeg, Manifest, RecorderError, RecorderSettings};
+use deck_recorder::{EncoderCatalog, Ffmpeg, Manifest, RecorderError, RecorderSettings};
 use previews::Previews;
 use reading::Reading;
 use serde::{Deserialize, Serialize};
@@ -38,11 +40,19 @@ use views::Views;
 /// recording, as the user may have installed it meanwhile.
 pub type MediaMaker = Arc<dyn Fn() -> Result<Arc<dyn Media>, RecorderError> + Send + Sync>;
 
-/// What playing needs from the system.
+/// Gives what writes files, likewise.
+pub type WriterMaker = Arc<dyn Fn() -> Result<Arc<dyn FileWriter>, RecorderError> + Send + Sync>;
+
+/// How long files may take to be closed before others take their places.
+const CLOSE_LIMIT: Duration = Duration::from_secs(10);
+
+/// What playing and saving need from the system.
 #[derive(Clone)]
 pub struct PlaybackSystem {
     /// Reads the files.
     pub media: MediaMaker,
+    /// Writes others.
+    pub writer: WriterMaker,
     /// Opens the sound output.
     pub sound: SoundMaker,
 }
@@ -52,30 +62,35 @@ impl PlaybackSystem {
     pub fn system(services: &Services) -> Self {
         let settings = services.settings.clone();
         // The one that was found, and the path in the settings with which it was.
-        let found: Mutex<Option<(Option<PathBuf>, FfmpegMedia)>> = Mutex::default();
-        let media = move || {
+        let found: Mutex<Option<(Option<PathBuf>, FfmpegMedia, FfmpegWriter)>> = Mutex::default();
+        let find = move || {
             let settings: RecorderSettings = settings.get();
             let wanted = settings.ffmpeg().map(ToOwned::to_owned);
             let mut found = lock(&found);
             let known = found.as_ref();
             let known =
-                known.filter(|(path, media)| *path == wanted && media.ffmpeg().path().exists());
-            // The same one every time, as it remembers what it knows about files.
-            let media = match known {
-                Some((_, media)) => media.clone(),
+                known.filter(|(path, media, _)| *path == wanted && media.ffmpeg().path().exists());
+            // The same ones every time, as they remember what they know about files and encoders.
+            Ok::<_, RecorderError>(match known {
+                Some((_, media, writer)) => (media.clone(), writer.clone()),
                 None => {
-                    let media = FfmpegMedia::new(Ffmpeg::locate(wanted.as_deref())?);
-                    *found = Some((wanted, media.clone()));
-                    media
+                    let ffmpeg = Ffmpeg::locate(wanted.as_deref())?;
+                    let media = FfmpegMedia::new(ffmpeg.clone());
+                    let writer = FfmpegWriter::new(EncoderCatalog::new(ffmpeg));
+                    *found = Some((wanted, media.clone(), writer.clone()));
+                    (media, writer)
                 }
-            };
-            let media: Arc<dyn Media> = Arc::new(media);
-            Ok(media)
+            })
         };
+        let find = Arc::new(find);
+        let finds = find.clone();
+        let media = move || find().map(|(media, _)| Arc::new(media) as Arc<dyn Media>);
+        let writer = move || finds().map(|(_, writer)| Arc::new(writer) as Arc<dyn FileWriter>);
         let audio = services.audio.clone();
         let device: output::ChooseDevice = Arc::new(move |devices| audio.output_beside(devices));
         Self {
             media: Arc::new(media),
+            writer: Arc::new(writer),
             sound: Arc::new(move || {
                 let backend = Box::new(deck_audio::SystemBackend::new());
                 output::open(backend, device.clone())
@@ -116,16 +131,26 @@ pub struct Playback(Arc<Inner>);
 struct Inner {
     system: Mutex<Option<PlaybackSystem>>,
     recorder: Recorder,
+    settings: SettingsStore,
+    exports: Exports,
     previews: Previews,
     views: Views,
     reading: Reading,
 }
 
 impl Playback {
-    pub(super) fn new(paths: &Paths, recorder: &Recorder, notify: &Notifier) -> Self {
+    pub(super) fn new(
+        paths: &Paths,
+        settings: &SettingsStore,
+        recorder: &Recorder,
+        exports: &Exports,
+        notify: &Notifier,
+    ) -> Self {
         Self(Arc::new(Inner {
             system: Mutex::default(),
             recorder: recorder.clone(),
+            settings: settings.clone(),
+            exports: exports.clone(),
             previews: Previews::new(paths.cache_dir.join("recording-previews")),
             views: Views::new(notify),
             reading: Reading::default(),
@@ -180,7 +205,11 @@ impl Playback {
             return Err(PlaybackError::StillWritten);
         }
         // Dropped last, when the files are closed.
-        let _reads = self.0.reading.begin(halt).ok_or(RecorderError::Closed)?;
+        let _reads = self
+            .0
+            .reading
+            .begin(folder, halt)
+            .ok_or(RecorderError::Closed)?;
         let media = self.media()?;
         let mut take = Take::load(folder, manifest)?;
         let unreadable = take.measure(&*media, halt);
@@ -236,6 +265,66 @@ impl Playback {
         Ok((system.media)()?)
     }
 
+    /// Closes all files of a recording and its versions that are read here, by players as well, which end for good.
+    /// Not for the main thread. False if one is still open after ten seconds.
+    pub fn close_files(&self, folder: &Path) -> bool {
+        let is_closed = (self.0.reading).close(folder, Instant::now() + CLOSE_LIMIT);
+        if !is_closed {
+            log::warn!("files in {} are still open", folder.display());
+        }
+        is_closed
+    }
+
+    /// Saves an edited recording in the background, with the formats and qualities that are set for recording.
+    /// `title` says what it is, for the user. See [`Exports`] for how it goes on.
+    ///
+    /// Before the new files of a [`SaveTo::InPlace`] take their places, all that has files of the recording open
+    /// is ended ([`Self::close_files`]). So open the recording again when the save is over, however it ended:
+    /// its [`TakeStore`], its manifest and its player.
+    pub fn save(&self, title: impl Into<String>, job: SaveJob) -> ExportId {
+        let folder = job.store.folder().to_owned();
+        let settings: RecorderSettings = self.0.settings.get();
+        let settings = FileSettings::from(&settings);
+        // It is in the queue that this has, so it must not keep it.
+        let this = Arc::downgrade(&self.0);
+        let work: ExportWork =
+            Arc::new(move |halt: &Halt, progress: &mut dyn FnMut(SaveProgress)| {
+                let this = Self(this.upgrade().ok_or(RecorderError::Closed)?);
+                let folder = job.store.folder();
+                if this.is_written(folder) {
+                    return Err(PlaybackError::StillWritten);
+                }
+                let system = this.system()?;
+                let (media, writer) = ((system.media)()?, (system.writer)()?);
+                let mut news = |news| match news {
+                    SaveNews::Progress(now) => progress(now),
+                    SaveNews::Replacing => {
+                        let changed = match job.to {
+                            SaveTo::InPlace {
+                                version: Some(number),
+                            } => folder.join(VERSIONS_FOLDER).join(format!("v{number}")),
+                            _ => folder.to_owned(),
+                        };
+                        this.close_files(&changed);
+                    }
+                };
+                Ok(save(&*media, &*writer, &settings, &job, halt, &mut news)?)
+            });
+        self.0.exports.add(title, folder, work)
+    }
+
+    /// Deletes a version for good, after closing its files. Returns the edits of the recording as they are then.
+    /// Not for the main thread.
+    pub fn delete_version(
+        &self,
+        store: &TakeStore,
+        number: u32,
+    ) -> Result<Option<EditsFile>, PlaybackError> {
+        let versions = store.folder().join(VERSIONS_FOLDER);
+        self.close_files(&versions.join(format!("v{number}")));
+        Ok(store.delete_version(number)?)
+    }
+
     /// Opens a player with the files of `media` and the sound output of this system. It does not block. When
     /// the application quits, the player ends by itself.
     pub fn open(
@@ -245,8 +334,13 @@ impl Playback {
         on_pictures: OnPictures,
     ) -> Result<Player, PlaybackError> {
         let system = self.system()?;
+        let folder = take.folder.clone();
         let player = Player::open(media, take, system.sound, on_pictures)?;
-        if !self.0.reading.add(player.stopper(), player.ended()) {
+        if !self
+            .0
+            .reading
+            .add(&folder, player.stopper(), player.ended())
+        {
             return Err(RecorderError::Closed.into());
         }
         Ok(player)
@@ -292,8 +386,9 @@ impl Section for PlaybackSettings {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::services::ExportState;
     use crate::services::headless::Headless;
-    use deck_core::settings::SettingsStore;
+    use deck_recorder::takes::Edit;
     use deck_recorder::takes::fake::{FakeFile, take};
     use deck_recorder::takes::{Placed, StageRect, StageSize};
 
@@ -437,6 +532,108 @@ mod tests {
         ));
     }
 
+    /// A recording with this trim, to be saved.
+    fn job(folder: &Path, end_ms: u64, to: SaveTo) -> SaveJob {
+        let manifest = Manifest::load(folder).unwrap();
+        SaveJob {
+            store: TakeStore::open(folder, false).store,
+            take: Arc::new(Take::load(folder, &manifest).unwrap()),
+            edit: Arc::new(Edit {
+                end_ms: Some(end_ms),
+                ..Edit::default()
+            }),
+            to,
+        }
+    }
+
+    fn over(app: &Headless, id: ExportId) -> ExportState {
+        let end = Instant::now() + Duration::from_secs(30);
+        loop {
+            let export = app.services.exports.get(id).unwrap();
+            if export.state.is_over() {
+                return export.state;
+            }
+            assert!(Instant::now() < end, "it takes too long: {export:?}");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn an_edited_recording_is_saved_in_the_background() {
+        let folder = tempfile::tempdir().unwrap();
+        let app = Headless::start(folder.path()).unwrap();
+        let recording = folder.path().join("take");
+        write_recording(&recording);
+        app.media.set_others(FakeFile {
+            sounds: 1,
+            end: Duration::from_secs(65),
+            ..FakeFile::video(1920, 1080)
+        });
+        let playback = &app.services.playback;
+        let id = playback.save("Version 2", job(&recording, 9000, SaveTo::NewVersion));
+        let state = over(&app, id);
+        assert!(matches!(&state, ExportState::Saved(saved) if saved.version == Some(2)));
+
+        // A version is loaded and played like the recording.
+        let opened = TakeStore::open(&recording, false);
+        let (place, manifest) = opened.store.version(&opened.edits.versions[0]).unwrap();
+        let play = |folder: &Path, manifest: &Manifest| {
+            let loaded = playback.load(folder, manifest, &Halt::default()).unwrap();
+            let take = Arc::new(loaded.take);
+            assert!(take.length <= Duration::from_secs(65));
+            playback.open(loaded.media, take, Box::new(|_| {})).unwrap()
+        };
+        let version = play(&place, &manifest);
+        let original = play(&recording, &Manifest::load(&recording).unwrap());
+
+        // Only what is replaced is closed.
+        let to = SaveTo::InPlace { version: Some(2) };
+        let id = playback.save("Version 2", job(&recording, 8000, to));
+        assert!(matches!(over(&app, id), ExportState::Saved(_)));
+        assert!(version.ended().is_disconnected() && !original.ended().is_disconnected());
+        let to = SaveTo::InPlace { version: None };
+        let id = playback.save("The recording", job(&recording, 7000, to));
+        assert!(matches!(over(&app, id), ExportState::Saved(_)));
+        assert!(original.ended().is_disconnected());
+        assert_eq!(Manifest::load(&recording).unwrap().duration_ms, 7000);
+
+        let store = TakeStore::open(&recording, false).store;
+        let edits = playback.delete_version(&store, 2).unwrap().unwrap();
+        assert!(edits.versions.is_empty() && !recording.join(VERSIONS_FOLDER).exists());
+    }
+
+    #[test]
+    fn quitting_leaves_nothing_of_what_is_being_saved() {
+        let folder = tempfile::tempdir().unwrap();
+        let app = Headless::start(folder.path()).unwrap();
+        let recording = folder.path().join("take");
+        write_recording(&recording);
+        app.media.set_others(FakeFile {
+            end: Duration::from_secs(65),
+            ..FakeFile::video(1920, 1080)
+        });
+        app.writer.take_time(Duration::from_secs(600));
+        let services = &app.services;
+        let to = SaveTo::InPlace { version: None };
+        let id = services.playback.save("It", job(&recording, 9000, to));
+        let end = Instant::now() + Duration::from_secs(30);
+        while app.writer.asked().is_empty() {
+            assert!(Instant::now() < end, "nothing is saved");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(services.exports.is_saving(&recording) && services.exports.is_busy());
+        services.shutdown();
+        assert!(matches!(over(&app, id), ExportState::Cancelled));
+        let left = std::fs::read_dir(&recording).unwrap();
+        let mut left: Vec<_> = left.map(|entry| entry.unwrap().file_name()).collect();
+        left.sort();
+        assert_eq!(left, ["manifest.json", "program.mkv"]);
+        assert_eq!(
+            std::fs::read(recording.join("program.mkv")).unwrap(),
+            [0; 100]
+        );
+    }
+
     #[test]
     fn a_missing_ffmpeg_says_how_to_get_it() {
         let folder = tempfile::tempdir().unwrap();
@@ -445,7 +642,8 @@ mod tests {
         let nowhere = |recorder: &mut RecorderSettings| recorder.ffmpeg_path = "/nowhere".into();
         settings.update(nowhere).unwrap();
         let system = PlaybackSystem::system(&app.services);
-        let missing = (system.media)().map(drop);
-        assert!(matches!(missing, Err(RecorderError::FfmpegMissing { .. })));
+        for missing in [(system.media)().map(drop), (system.writer)().map(drop)] {
+            assert!(matches!(missing, Err(RecorderError::FfmpegMissing { .. })));
+        }
     }
 }

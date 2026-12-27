@@ -225,10 +225,12 @@ fn main() -> Result<()> {
         end: Duration::from_secs(3725),
         ..FakeFile::video(1920, 1080)
     });
-    let (media, sound) = (app.media.clone(), app.speaker.maker());
+    let (media, writer) = (app.media.clone(), app.writer.clone());
+    let sound = app.speaker.maker();
     let backends = Backends {
         playback: Some(PlaybackSystem {
             media: Arc::new(move || Ok(Arc::new(Drawn(media.clone())))),
+            writer: Arc::new(move || Ok(Arc::new(writer.clone()))),
             sound,
         }),
         ..app.backends()
@@ -334,6 +336,7 @@ fn main() -> Result<()> {
     let backends = Backends {
         playback: Some(PlaybackSystem {
             media: Arc::new(move || Err(missing())),
+            writer: Arc::new(move || Err(missing())),
             sound: Arc::new(|| Box::new(SilentOutput::new("Nothing is played here."))),
         }),
         ..app.backends()

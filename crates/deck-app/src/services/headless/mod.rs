@@ -51,6 +51,7 @@
 //! | Audio devices | None: the mixer runs without any |
 //! | Recordings | Go to "recordings" in the folder of the test. They need ffmpeg |
 //! | Playing recordings | [`Headless::media`], files that the test makes up, and [`Headless::speaker`], whose time it moves. Neither ffmpeg nor a device |
+//! | Saving edited recordings | [`Headless::writer`]. The folders, manifests and names are the real ones |
 //! | Language models | No keys and no programs, so none is available |
 //!
 //! The virtual audio devices, Discord and the focused window are off, and their handles return
@@ -93,7 +94,10 @@ use deck_palette::cache::Catalog;
 use deck_palette::open::{CommandLine, OpenError, Opener};
 use deck_palette::{PaletteDeps, Start};
 use deck_recorder::RecorderSettings;
-use deck_recorder::takes::{self, fake::FakeMedia};
+use deck_recorder::takes::{
+    self,
+    fake::{FakeMedia, FakeWriter},
+};
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -138,6 +142,8 @@ pub struct Headless {
     pub screens: FakeScreens,
     /// The files of recordings, as the player reads them.
     pub media: FakeMedia,
+    /// Writes edited recordings: small files with a text in them.
+    pub writer: FakeWriter,
     /// What the player of recordings plays into.
     pub speaker: takes::fake::FakeSound,
     /// The virtual camera.
@@ -182,6 +188,7 @@ impl Headless {
             });
         // The same answers on every desktop that runs the tests.
         services.media.set_desktop("");
+        let media = FakeMedia::default();
         Ok(Self {
             services,
             requests,
@@ -191,7 +198,8 @@ impl Headless {
             copied: Copied::default(),
             clipboard: FakeClipboard::new(),
             screens,
-            media: FakeMedia::default(),
+            writer: FakeWriter::new(&media),
+            media,
             speaker: takes::fake::FakeSound::default(),
             camera: FakeCamera::default(),
             radial: FakeRadial::default(),
@@ -220,7 +228,7 @@ impl Headless {
         let settings = self.services.settings.clone();
         let clipboard = self.clipboard.clone();
         let (copied, screens) = (self.copied.clone(), self.screens.clone());
-        let media = self.media.clone();
+        let (media, writer) = (self.media.clone(), self.writer.clone());
         Backends {
             soundboard: true,
             audio: Some(Arc::new(|| Ok(Box::new(deck_audio::NullBackend)))),
@@ -233,6 +241,7 @@ impl Headless {
             recorder: true,
             playback: Some(PlaybackSystem {
                 media: Arc::new(move || Ok(Arc::new(media.clone()))),
+                writer: Arc::new(move || Ok(Arc::new(writer.clone()))),
                 sound: self.speaker.maker(),
             }),
             camera: Some(Arc::new(self.camera.clone())),

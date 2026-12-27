@@ -1007,6 +1007,7 @@ fn without_ffmpeg_it_says_so_until_there_is_one(cx: &mut TestAppContext) {
         Backends {
             playback: Some(PlaybackSystem {
                 media: Arc::new(media),
+                writer: usual.writer,
                 sound: Arc::new(|| Box::new(SilentOutput::new("A test."))),
             }),
             ..backends
