@@ -1,12 +1,13 @@
 //! The list of extensions.
 
+use super::detail::extension_menu;
 use super::{
     Choice, ExtensionsPage, LIST_CONTEXT, LIST_WIDTH, Listed, OpenSelected, ToggleSelected,
 };
 use crate::assets::{Assets, icon_path};
 use crate::services::sentence;
 use crate::theme::{ActiveTokens as _, Tokens, text, u};
-use crate::ui::{ICON_GAP, ListRow, ROW_INSET, SectionHeader, icon, row_frame};
+use crate::ui::{EntryMenu as _, ICON_GAP, ListRow, ROW_INSET, SectionHeader, icon, row_frame};
 use deck_ext::{ExtensionInfo, ExtensionState};
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::Icon;
@@ -283,6 +284,8 @@ impl ExtensionsPage {
             Choice::Developer => "developer".to_owned(),
         };
         let selected = self.selected == choice;
+        let (on_right, of) = (choice.clone(), choice.extension().map(str::to_owned));
+        let on_focus = focus.clone();
         let tokens = cx.tokens();
         // Alone on the page, nothing beside the list shows which row is the selected one.
         row_frame(div().id(SharedString::from(id)), selected && !full, tokens)
@@ -310,6 +313,22 @@ impl ExtensionsPage {
                     this.focus.focus(window, cx);
                 }
             }))
+            .entry_menu_of(
+                cx.weak_entity(),
+                None,
+                move |this, window, cx| {
+                    if this.selected != on_right || this.review.is_some() {
+                        this.choose(on_right.clone(), cx);
+                    }
+                    // The row stays below the pointer.
+                    this.reveal = false;
+                    on_focus.focus(window, cx);
+                },
+                move |this, menu, _, cx| match &of {
+                    Some(id) => extension_menu(menu, this, id, cx),
+                    None => menu,
+                },
+            )
             .into_any_element()
     }
 }

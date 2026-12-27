@@ -1,5 +1,7 @@
 //! Drives the Mixer page the way a user does, over devices and applications that are made up.
 
+#[path = "support/menu.rs"]
+mod menu;
 #[path = "support/sound.rs"]
 mod sound;
 
@@ -13,6 +15,7 @@ use gpui_kit::{
     AnyWindowHandle, App, AppContext as _, Entity, Focusable as _, Modifiers, MouseButton, Pixels,
     Point, TestAppContext, Window, point, px, size,
 };
+use menu::Menus;
 use rizzy_deck::pages::mixer::effects::EffectsView;
 use rizzy_deck::pages::mixer::voice::VoiceChanger;
 use rizzy_deck::pages::mixer::{MixerPage, Tab};
@@ -2492,4 +2495,318 @@ fn a_takeover_that_cannot_be_is_reported() {
     app.services.settings.update(off).unwrap();
     until("the end", &|| !is_ours());
     assert_eq!(obstacle(&app), None);
+}
+
+#[gpui_kit::test]
+fn a_right_click_opens_what_can_be_done_with_a_channel(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let mixer = open(folder.path(), cx);
+    let (window, menus) = (mixer.window, Menus(mixer.window));
+    let game = ("strip", mixer.id("Game").0);
+    // The button says what there is.
+    mixer.click(cx, "Game", "channel-menu");
+    let items = menus.items(cx);
+    press(cx, window, &["escape"]);
+    let items: Vec<_> = items.iter().map(String::as_str).collect();
+    assert_eq!(items[0], "Rename\u{2026}");
+    assert_eq!(items.last(), Some(&"Remove\u{2026}"));
+
+    menus.check(cx, game, &items);
+    act(cx, window, |window, _| {
+        assert_eq!(window.find(game).focused(), Some(true), "it is selected");
+    });
+    menus.check_keys(cx, &items);
+    menus.take(cx, game, "Mute everywhere");
+    assert!(mixer.channel("Game").muted);
+    let place = |mixer: &Mixer| mixer.names().iter().position(|name| name == "Game");
+    let before = place(&mixer).unwrap();
+    menus.take(cx, game, "Move right");
+    assert_eq!(place(&mixer), Some(before + 1));
+    // The question is that of the button.
+    let count = mixer.names().len();
+    menus.take(cx, game, "Remove\u{2026}");
+    assert_eq!(mixer.names().len(), count);
+    act(cx, window, |window, cx| click_label(window, "Remove", cx));
+    settle(cx, "the end of the channel", |_| place(&mixer).is_none());
+
+    // The mixes. Only that of the monitor has more than its buttons.
+    let of_monitor = ["Effects", "Mute", "Solo silences the stream, too"];
+    menus.check(cx, "master-monitor", &of_monitor);
+    for (id, mix) in [
+        ("master-stream", MixId::Stream),
+        ("master-microphone", MixId::Microphone),
+    ] {
+        menus.check(cx, id, &of_monitor[..2]);
+        let muted = || mixer.services().audio.config().unwrap().mix(mix).muted;
+        for expected in [true, false] {
+            menus.take(cx, id, "Mute");
+            assert_eq!(muted(), expected, "{id}");
+        }
+    }
+    let scope = || mixer.services().audio.config().unwrap().solo_scope;
+    let first = scope();
+    menus.take(cx, "master-monitor", of_monitor[2]);
+    assert_ne!(scope(), first);
+    menus.take(cx, "master-monitor", of_monitor[2]);
+    assert_eq!(scope(), first);
+    menus.take(cx, "master-stream", "Effects");
+    assert!(mixer.effects(cx).is_some());
+}
+
+/// Everything that a strip does with a button or a key is in its menu, too.
+#[gpui_kit::test]
+fn the_menu_of_a_channel_does_what_its_buttons_do(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let mixer = open(folder.path(), cx);
+    let menus = Menus(mixer.window);
+    let game = ("strip", mixer.id("Game").0);
+    let state = || {
+        let channel = mixer.channel("Game");
+        [
+            channel.solo,
+            channel.monitor.muted,
+            channel.stream.muted,
+            channel.to_microphone,
+            channel.linked,
+        ]
+    };
+    let before = state();
+    let items = [
+        "Solo",
+        "Mute for you",
+        "Mute for the stream",
+        "Heard in calls",
+        "Move both faders together",
+    ];
+    for (index, item) in items.into_iter().enumerate() {
+        let mut then = before;
+        then[index] = !then[index];
+        menus.take(cx, game, item);
+        assert_eq!(state(), then, "{item}");
+        menus.take(cx, game, item);
+        assert_eq!(state(), before, "{item} again");
+    }
+    assert!(mixer.effects(cx).is_none());
+    menus.take(cx, game, "Effects");
+    assert!(mixer.effects(cx).is_some());
+}
+
+/// The field of a level has a menu of its own, to paste with.
+#[gpui_kit::test]
+fn a_right_click_on_a_level_that_is_typed_is_for_the_field(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let mixer = open(folder.path(), cx);
+    let (window, menus) = (mixer.window, Menus(mixer.window));
+    mixer.click(cx, "Music", "stream-level");
+    menus.check_field(cx, "level-input");
+    press(cx, window, &["secondary-a"]);
+    act(cx, window, |window, cx| window.input("-7.5", cx));
+    press(cx, window, &["enter"]);
+    assert_eq!(mixer.channel("Music").stream.gain_db, -7.5);
+
+    act(cx, window, |window, cx| {
+        click_label(window, "Stream mix level: 0.0 dB. Type a value", cx);
+    });
+    menus.check_field(cx, "level-input");
+}
+
+/// The picture above the list is higher for an equalizer, and must not change below the pointer.
+#[gpui_kit::test]
+fn a_second_right_click_on_an_effect_replaces_the_first_menu(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let mixer = open(folder.path(), cx);
+    let (window, menus) = (mixer.window, Menus(mixer.window));
+    mixer.click(cx, "Microphone", "effects");
+    for name in ["gate", "equalizer", "compressor"] {
+        mixer.add_effect(cx, name);
+    }
+    act(cx, window, |window, cx| window.click(("node", 1_usize), cx));
+    let place = |cx: &mut TestAppContext, index: usize| {
+        let mut bounds = None;
+        act(cx, window, |window, _| {
+            bounds = Some(window.find(("node", index)).bounds());
+        });
+        bounds.unwrap()
+    };
+    let before = place(cx, 2);
+    menus.right_click(cx, ("node", 0_usize));
+    assert_eq!(menus.items(cx).len(), 4);
+    // The first menu covers the middle of the row.
+    let at = before.origin + point(px(8.0), before.size.height / 2.0);
+    for _ in 0..2 {
+        menus.right_click_at(cx, at);
+        assert_eq!(place(cx, 2), before, "it stays where it was");
+        assert_eq!(menus.items(cx).len(), 4, "its menu is there");
+    }
+    menus.choose(cx, "Remove");
+    let kinds: Vec<_> = (mixer.chain("Microphone").into_iter())
+        .map(|(kind, _)| kind)
+        .collect();
+    assert_eq!(kinds, [EffectKind::Gate, EffectKind::ParametricEq]);
+    // Without a menu the picture is as high as the selected effect needs.
+    act(cx, window, |window, cx| window.click(("node", 1_usize), cx));
+    let high = place(cx, 0);
+    menus.right_click(cx, ("node", 0_usize));
+    assert_eq!(place(cx, 0), high);
+    press(cx, window, &["escape"]);
+    assert!(place(cx, 0).top() < high.top());
+}
+
+#[gpui_kit::test]
+fn a_right_click_opens_what_can_be_done_with_an_effect(cx: &mut TestAppContext) {
+    use EffectKind::{Compressor, Gate, ParametricEq};
+    let folder = tempfile::tempdir().unwrap();
+    let mixer = open(folder.path(), cx);
+    let (window, menus) = (mixer.window, Menus(mixer.window));
+    mixer.click(cx, "Microphone", "effects");
+    for name in ["gate", "equalizer", "compressor"] {
+        mixer.add_effect(cx, name);
+    }
+    let kinds = || -> Vec<EffectKind> {
+        let chain = mixer.chain("Microphone");
+        chain.into_iter().map(|(kind, _)| kind).collect()
+    };
+    let of_effect = ["Switch off", "Move up", "Move down", "Remove"];
+    // The picture of an equalizer is higher than the others, and above the list.
+    for index in [1_usize, 0, 1, 2] {
+        menus.check(cx, ("node", index), &of_effect);
+        menus.check_keys(cx, &of_effect);
+    }
+    menus.take(cx, ("node", 1_usize), "Switch off");
+    assert_eq!(mixer.chain("Microphone")[1], (ParametricEq, true));
+    menus.right_click(cx, ("node", 1_usize));
+    assert_eq!(menus.items(cx)[0], "Switch on");
+    menus.choose(cx, "Switch on");
+    assert_eq!(mixer.chain("Microphone")[1], (ParametricEq, false));
+    menus.take(cx, ("node", 0_usize), "Move down");
+    assert_eq!(kinds(), [ParametricEq, Gate, Compressor]);
+    menus.take(cx, ("node", 2_usize), "Move up");
+    assert_eq!(kinds(), [ParametricEq, Compressor, Gate]);
+    menus.take(cx, ("node", 2_usize), "Remove");
+    assert_eq!(kinds(), [ParametricEq, Compressor]);
+    act(cx, window, |window, cx| window.click("undo-removal", cx));
+    assert_eq!(kinds().len(), 3);
+}
+
+#[gpui_kit::test]
+fn a_right_click_opens_what_can_be_done_with_a_band(cx: &mut TestAppContext) {
+    use deck_dsp::BandShape;
+    let folder = tempfile::tempdir().unwrap();
+    let mixer = open(folder.path(), cx);
+    let (window, menus) = (mixer.window, Menus(mixer.window));
+    mixer.click(cx, "Microphone", "effects");
+    mixer.add_effect(cx, "equalizer");
+    let bands = || match mixer.config("Microphone", 0) {
+        EffectConfig::ParametricEq(params) => params.bands,
+        other => panic!("{other:?}"),
+    };
+    let shapes = BandShape::ALL.iter().map(|shape| shape.label());
+    let items: Vec<_> = (["Switch off"].into_iter())
+        .chain(shapes)
+        .chain(["Remove band"])
+        .collect();
+    let before = bands();
+    // By its number, and by its handle in the picture.
+    for entry in ["chip", "band"] {
+        menus.check(cx, (entry, 1_usize), &items);
+    }
+    act(cx, window, |window, cx| window.click(("chip", 2_usize), cx));
+    menus.check_keys(cx, &items);
+    assert_eq!(bands(), before);
+
+    menus.take(cx, ("chip", 1_usize), "Switch off");
+    assert!(!bands()[1].enabled && bands()[0].enabled);
+    menus.right_click(cx, ("band", 1_usize));
+    assert_eq!(menus.items(cx)[0], "Switch on");
+    menus.choose(cx, "Switch on");
+    assert_eq!(bands(), before);
+    let shape = (BandShape::ALL.iter()).find(|shape| **shape != before[2].shape);
+    let shape = *shape.unwrap();
+    menus.take(cx, ("band", 2_usize), shape.label());
+    assert_eq!(bands()[2].shape, shape);
+    menus.take(cx, ("chip", 0_usize), "Remove band");
+    assert_eq!(bands().len(), before.len() - 1);
+    assert_eq!(bands()[0], before[1]);
+}
+
+#[gpui_kit::test]
+fn a_right_click_opens_what_can_be_done_with_an_application_and_its_rule(cx: &mut TestAppContext) {
+    use deck_routing::RoutingRule;
+    let folder = tempfile::tempdir().unwrap();
+    let mixer = open(folder.path(), cx);
+    let (window, menus) = (mixer.window, Menus(mixer.window));
+    let settings = &mixer.services().settings;
+    let rules: Vec<_> = ["Zoom", "Firefox"]
+        .map(|name| RoutingRule::playback(name, DeviceRef::Channel("game".into())))
+        .into();
+    settings
+        .update(|config: &mut RoutingConfig| config.rules = rules.clone())
+        .unwrap();
+    mixer.sound.play("Spotify");
+    mixer.show_applications(cx);
+    cx.simulate_window_resize(window, size(px(1080.0), px(1800.0)));
+
+    // What the buttons of the application say.
+    menus.right_click(cx, ("app", 0_usize));
+    let of_app = menus.items(cx);
+    press(cx, window, &["escape"]);
+    assert_eq!(of_app.len(), 2, "{of_app:?}");
+    let of_app: Vec<_> = of_app.iter().map(String::as_str).collect();
+    menus.check(cx, ("app", 0_usize), &of_app);
+
+    let of_rule = ["Use the rule", "Device", "Remove the rule"];
+    menus.check(cx, ("rule", 1_usize), &of_rule);
+    let config = || settings.get::<RoutingConfig>();
+    for _ in 0..2 {
+        act(cx, window, |window, cx| {
+            window.within(("rule", 1_usize)).click("enabled", cx);
+        });
+    }
+    menus.check_keys(cx, &of_rule);
+    menus.take(cx, ("rule", 1_usize), "Use the rule");
+    assert!(!config().rules[1].enabled && config().rules[0].enabled);
+    menus.take(cx, ("rule", 1_usize), "Use the rule");
+    assert_eq!(config().rules, rules);
+    menus.right_click(cx, ("rule", 0_usize));
+    press(cx, window, &["down", "down", "right"]);
+    let devices = menus.items(cx);
+    assert!(
+        devices.iter().any(|name| name.contains("Music")),
+        "{devices:?}"
+    );
+    let music = devices.iter().find(|name| name.contains("Music")).unwrap();
+    menus.choose(cx, music);
+    assert_eq!(config().rules[0].target, DeviceRef::Channel("music".into()));
+    menus.take(cx, ("rule", 0_usize), "Remove the rule");
+    assert_eq!(config().rules, rules[1..]);
+    act(cx, window, |window, cx| window.click("undo-removal", cx));
+    assert_eq!(config().rules.len(), 2);
+
+    // The devices. An output goes with its channel, so there is a question.
+    settle_quietly(cx, Duration::from_millis(300));
+    menus.right_click(cx, "device-music");
+    let of_output = menus.items(cx);
+    press(cx, window, &["escape"]);
+    assert_eq!(of_output.last().unwrap(), "Remove\u{2026}");
+    let of_output: Vec<_> = of_output.iter().map(String::as_str).collect();
+    menus.check(cx, "device-music", &of_output);
+    let count = mixer.names().len();
+    menus.take(cx, "device-music", "Remove\u{2026}");
+    assert_eq!(mixer.names().len(), count);
+    act(cx, window, |window, cx| click_label(window, "Remove", cx));
+    settle(cx, "the end of the output", |_| mixer.names().len() < count);
+    // The rows below it move up when the page has heard of it.
+    settle(cx, "the end of its row", |cx| {
+        let mut is_gone = false;
+        act(cx, window, |window, _| {
+            is_gone = window.try_find("device-music").is_none();
+        });
+        is_gone
+    });
+    settle_quietly(cx, Duration::from_millis(300));
+
+    let was_on = config().stream_device;
+    let label = if was_on { "Turn off" } else { "Turn on" };
+    menus.take(cx, "device-stream", label);
+    assert_eq!(config().stream_device, !was_on);
 }

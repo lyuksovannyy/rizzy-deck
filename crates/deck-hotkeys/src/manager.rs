@@ -2,7 +2,7 @@
 
 use crate::hub::Hub;
 use crate::types::{BindingStatus, HotkeyEvent, HotkeyStatus, KeyUse, RawEvent, is_observed_only};
-use crate::{BackendKind, CaptureOptions, HotkeyConfig, HotkeyError, HotkeySpec};
+use crate::{BackendKind, CaptureOptions, HotkeyConfig, HotkeyError, HotkeySpec, MoreModifiers};
 use deck_core::keys::Modifiers;
 use deck_core::platform::{NO_INPUT_DEVICES_ENV, PlatformError, input_devices_allowed};
 use deck_core::shortcut::Shortcut;
@@ -18,6 +18,8 @@ use std::time::Duration;
 pub struct HotkeyManager {
     hub: Arc<Hub>,
     config: HotkeyConfig,
+    /// See [`Self::more_modifiers`].
+    pub(crate) how_more: MoreModifiers,
 }
 
 impl HotkeyManager {
@@ -43,7 +45,11 @@ impl HotkeyManager {
         let hub = Arc::new(Hub::with_own_input(config.own_input.clone()));
         let backends = open(&hub, &config);
         hub.set_backends(backends);
-        Self { hub, config }
+        Self {
+            hub,
+            config,
+            how_more: crate::more_modifiers(),
+        }
     }
 
     /// Registers a shortcut, or changes the one with this id.
@@ -90,7 +96,11 @@ impl HotkeyManager {
         let update = self.hub.update(true, |router, backends| {
             // Changed ones go first, so that two bindings can trade their shortcuts.
             let unchanged = |status: &BindingStatus| {
-                (specs.iter()).any(|spec| spec.id == status.id && spec.shortcut == status.shortcut)
+                (specs.iter()).any(|spec| {
+                    spec.id == status.id
+                        && spec.shortcut == status.shortcut
+                        && spec.also == status.also
+                })
             };
             let statuses = router.status();
             let keep = statuses.into_iter().filter(unchanged);
@@ -138,6 +148,13 @@ impl HotkeyManager {
     /// with other modifiers. It does not ask the system.
     pub fn uses_of(&self, shortcut: Shortcut) -> Vec<KeyUse> {
         self.hub.uses_of(shortcut)
+    }
+
+    /// The name by which the desktop knows the binding with this id, for the configuration of a desktop
+    /// where the user assigns the keys there. It is the former one for a binding that was renamed since
+    /// it was registered first. `None` where no desktop has a say. Cheap.
+    pub fn desktop_id(&self, id: &str) -> Option<String> {
+        self.hub.desktop_id(id)
     }
 
     /// The new status of each binding that changes, such as when the user edits its keys in the
@@ -196,6 +213,11 @@ impl HotkeyManager {
     /// desktops have that (portal version 2).
     pub fn open_desktop_settings(&self) -> Result<(), HotkeyError> {
         self.hub.open_settings()
+    }
+
+    /// How shortcuts get [further keys](HotkeySpec::also) here.
+    pub fn more_modifiers(&self) -> MoreModifiers {
+        self.how_more
     }
 
     /// The configuration it was made with.

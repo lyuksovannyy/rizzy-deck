@@ -61,6 +61,11 @@ pub(crate) trait Backend: Send {
         Ok(())
     }
 
+    /// The name by which the desktop knows the binding with this id. `None` if no desktop does.
+    fn desktop_id(&self, _id: &str) -> Option<String> {
+        None
+    }
+
     /// Opens the desktop's settings for these shortcuts. `None` if it has none.
     fn open_settings(&mut self) -> Option<Receiver<Result<(), HotkeyError>>> {
         None
@@ -167,12 +172,12 @@ impl Hub {
     /// See [`HotkeyManager::uses_of`](crate::HotkeyManager::uses_of).
     pub fn uses_of(&self, shortcut: Shortcut) -> Vec<KeyUse> {
         let bindings = self.inner.lock().router.tokens();
-        let use_of = |(id, token, keys): (String, u64, Option<Shortcut>)| {
+        let use_of = |(id, token, keys): (String, u64, Vec<Shortcut>)| {
             let known = match self.own.keys_of(token) {
                 Some(Keys::Known(known)) => known,
                 Some(Keys::Unknown) => return None,
                 // Watched rather than registered.
-                None => vec![keys?],
+                None => keys,
             };
             if !known.iter().any(|it| it.trigger == shortcut.trigger) {
                 return None;
@@ -184,6 +189,12 @@ impl Hub {
             })
         };
         bindings.into_iter().filter_map(use_of).collect()
+    }
+
+    /// See [`HotkeyManager::desktop_id`](crate::HotkeyManager::desktop_id).
+    pub fn desktop_id(&self, id: &str) -> Option<String> {
+        let inner = self.inner.lock();
+        (inner.backends.iter()).find_map(|backend| backend.desktop_id(id))
     }
 
     #[cfg(test)]

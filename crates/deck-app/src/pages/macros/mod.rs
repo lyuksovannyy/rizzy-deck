@@ -703,7 +703,6 @@ impl MacrosPage {
         spoken.extend((!makro.enabled).then(|| "off".to_owned()));
         let (click, switch) = (id.clone(), id.clone());
         let (pressed, menu_of) = (id.clone(), id.clone());
-        let (page, page_of_menu) = (cx.weak_entity(), cx.weak_entity());
         let label = name.clone();
         let can_move = position.1 == self.macros.len();
         let drop = position.0;
@@ -826,16 +825,11 @@ impl MacrosPage {
                         cx.new(|_| DragLabel(label.clone().into()))
                     })
                 })
-                .entry_menu(
+                .entry_menu_of(
+                    cx.weak_entity(),
                     is_current.then_some(&self.current_row),
-                    move |window, cx| {
-                        // Fails when the page is gone.
-                        let _ = page.update(cx, |page, cx| page.right_click(&pressed, window, cx));
-                    },
-                    move |menu, _, cx| match page_of_menu.upgrade() {
-                        Some(page) => page.read(cx).row_menu(menu, &menu_of, cx),
-                        None => menu,
-                    },
+                    move |page, window, cx| page.right_click(&pressed, window, cx),
+                    move |page, menu, _, cx| page.read(cx).row_menu(menu, &menu_of, cx),
                 ),
             )
             .child(drop_mark::<Dragged>(group, 0.0, tokens.accent))

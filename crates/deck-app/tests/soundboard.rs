@@ -3,6 +3,9 @@
 #[path = "support/sound.rs"]
 mod sound;
 
+#[path = "support/menu.rs"]
+mod menu;
+
 use deck_audio::{ChannelConfig, MixId, MixerConfig, SPLIT_KEY, SoloScope, SourceConfig, TapPoint};
 use deck_core::command::{CommandId, Invocation};
 use deck_core::settings::SettingsStore;
@@ -17,6 +20,7 @@ use gpui_kit::{
     MouseDownEvent, MouseUpEvent, PlatformInput, SharedString, TestAppContext, VisualTestContext,
     Window,
 };
+use menu::Menus;
 use rizzy_deck::mod_key;
 use rizzy_deck::pages::soundboard::SoundboardPage;
 use rizzy_deck::palette::PaletteView;
@@ -625,7 +629,16 @@ fn a_shortcut_that_is_recorded_holds_a_sound(cx: &mut TestAppContext) {
         pad.library(|library| library.current_board().sounds[0].shortcut.is_some())
     });
     let id = format!("soundboard:sound.{}", test.id("Drums"));
-    assert!(keys.wait_for(|bound| bound.iter().any(|spec| spec.id == id)));
+    // A lone F13 works with more modifiers held from the start.
+    let has = |count: usize| {
+        keys.wait_for(|bound| {
+            bound
+                .iter()
+                .any(|spec| spec.id == id && spec.also.len() == count)
+        })
+    };
+    assert!(has(7));
+    assert!(test.shows("more-modifiers"));
     keys.press(&id);
     test.wait("playing", |pad| pad.player().voices().len() == 1);
     keys.release(&id);
@@ -1612,4 +1625,129 @@ fn a_pad_is_heard_by_whom_it_is_for(cx: &mut TestAppContext) {
         (audio.with_chain(target, |chain| chain.set_enabled(false))).unwrap();
         assert_eq!(hear(&mut test, Targets::Both), [true; 3]);
     }
+}
+
+const OF_BOARD: [&str; 8] = [
+    "Rename board",
+    "Move left",
+    "Move right",
+    "Pads per row",
+    "Add a folder of sounds\u{2026}",
+    "Import a board\u{2026}",
+    "Export this board\u{2026}",
+    "Delete board",
+];
+
+#[gpui_kit::test]
+fn a_right_click_opens_what_can_be_done_with_a_board(cx: &mut TestAppContext) {
+    let mut test = Test::with(cx, &["Horn"]);
+    let menus = Menus(test.window);
+    test.click("add-board");
+    test.wait_to_see("board-name");
+    test.type_text("Games");
+    test.press(&["enter"]);
+    test.wait("the name", |pad| {
+        pad.library(|library| library.current_board().name == "Games")
+    });
+    let tabs: Vec<SharedString> = test.pad.library(|library| {
+        let boards = library.boards().iter();
+        boards
+            .map(|board| format!("board-{}", board.id).into())
+            .collect()
+    });
+
+    menus.check(test.cx, tabs[0].clone(), &OF_BOARD);
+    // It is the open one.
+    test.wait_for_names(&["Horn"]);
+    menus.check_keys(test.cx, &OF_BOARD);
+    test.click("board-menu");
+    assert_eq!(menus.items(test.cx), OF_BOARD);
+    test.press(&["escape"]);
+
+    menus.take(test.cx, tabs[0].clone(), "Move right");
+    test.wait("the move", |pad| pad.boards()[1].name == "Sounds");
+    menus.take(test.cx, tabs[1].clone(), "Rename board");
+    test.wait_to_see("board-name");
+    test.type_text("Quiet");
+    test.press(&["enter"]);
+    test.wait("the name", |pad| pad.boards()[0].name == "Quiet");
+    // Nothing is lost with an empty board, so there is no question.
+    menus.take(test.cx, tabs[1].clone(), "Delete board");
+    test.wait("the deletion", |pad| pad.boards().len() == 1);
+    assert_eq!(test.boards(), ["Sounds"]);
+}
+
+#[gpui_kit::test]
+fn a_right_click_selects_the_pad_that_it_is_about(cx: &mut TestAppContext) {
+    let mut test = Test::with(cx, &["Applause", "Drum", "Horn"]);
+    let menus = Menus(test.window);
+    let pads = ["Applause", "Drum", "Horn"].map(|name| test.pad_of(name));
+    let of_pad = [
+        "Play",
+        "Edit",
+        "Rename",
+        "Duplicate",
+        "Move left",
+        "Move right",
+        "Delete",
+    ];
+    menus.check(test.cx, pads[1].clone(), &of_pad);
+    menus.check_keys(test.cx, &of_pad);
+    // It is selected.
+    test.press(&["e"]);
+    assert_eq!(test.edited(), "Drum");
+    test.press(&["escape"]);
+
+    menus.take(test.cx, pads[2].clone(), "Play");
+    test.wait("a voice", |pad| pad.player().voices().len() == 1);
+    menus.right_click(test.cx, pads[2].clone());
+    assert_eq!(menus.items(test.cx)[0], "Stop");
+    menus.choose(test.cx, "Stop");
+    test.wait("silence", |pad| pad.player().voices().is_empty());
+    menus.take(test.cx, pads[0].clone(), "Move right");
+    test.wait_for_names(&["Drum", "Applause", "Horn"]);
+    menus.take(test.cx, pads[2].clone(), "Move left");
+    test.wait_for_names(&["Drum", "Horn", "Applause"]);
+    // The last one goes no further.
+    menus.right_click(test.cx, pads[0].clone());
+    menus.choose(test.cx, "Move right");
+    test.press(&["escape"]);
+    test.wait_for_names(&["Drum", "Horn", "Applause"]);
+
+    menus.take(test.cx, pads[0].clone(), "Edit");
+    test.wait_for_page("the panel", |page| page.details().is_some());
+    assert_eq!(test.edited(), "Applause");
+    test.press(&["escape"]);
+    menus.take(test.cx, pads[1].clone(), "Rename");
+    test.wait_for_page("the panel", |page| page.details().is_some());
+    // The name has the keyboard.
+    test.press(&["secondary-a"]);
+    test.type_text("Snare");
+    test.press(&["enter"]);
+    test.wait_for_names(&["Snare", "Horn", "Applause"]);
+}
+
+#[gpui_kit::test]
+fn a_tag_is_removed_with_a_right_click(cx: &mut TestAppContext) {
+    let mut test = Test::with(cx, &["Horn"]);
+    let id = test.id("Horn");
+    test.pad
+        .edit_library(|library| {
+            library.update_sound(&id, |sound| {
+                sound.tags = vec!["loud".into(), "brass".into()];
+            })
+        })
+        .unwrap();
+    let menus = Menus(test.window);
+    let pad = test.pad_of("Horn");
+    menus.take(test.cx, pad, "Edit");
+    test.wait_for_page("the panel", |page| page.details().is_some());
+    // So high that the panel does not have to be scrolled.
+    let size = gpui_kit::size(gpui_kit::px(1080.0), gpui_kit::px(1800.0));
+    test.cx.simulate_window_resize(test.window, size);
+    menus.check(test.cx, "tag-entry-brass", &["Remove"]);
+    menus.take(test.cx, "tag-entry-loud", "Remove");
+    test.wait("the tag", |pad| {
+        pad.library(|library| library.sounds().all(|(_, sound)| sound.tags == ["brass"]))
+    });
 }

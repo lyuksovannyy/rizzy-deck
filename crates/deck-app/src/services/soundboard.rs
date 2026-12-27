@@ -157,12 +157,16 @@ fn bindings(pad: &Pad) -> BTreeMap<String, (Shortcut, SoundId)> {
 fn owned(pad: &Pad, bound: &BTreeMap<String, (Shortcut, SoundId)>) -> Vec<OwnedShortcut> {
     let bound = bound.iter();
     pad.library(|library| {
-        let name = |id| library.sound(id).map(|sound| sound.name.as_str());
         bound
-            .map(|(id, (shortcut, sound))| OwnedShortcut {
-                id: id.clone(),
-                shortcut: *shortcut,
-                description: format!("Play {}", name(sound).unwrap_or("a sound")),
+            .map(|(id, (shortcut, sound))| {
+                let sound = library.sound(sound);
+                let name = sound.map_or("a sound", |sound| sound.name.as_str());
+                OwnedShortcut {
+                    id: id.clone(),
+                    shortcut: *shortcut,
+                    more_modifiers: sound.is_some_and(|sound| sound.more_modifiers),
+                    description: format!("Play {name}"),
+                }
             })
             .collect()
     })

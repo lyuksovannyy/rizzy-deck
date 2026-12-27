@@ -426,6 +426,7 @@ fn triggers(macros: &[Arc<Macro>]) -> Vec<OwnedShortcut> {
             Some(OwnedShortcut {
                 id: found.id.to_string(),
                 shortcut: found.trigger.shortcut?,
+                more_modifiers: found.trigger.more_modifiers,
                 description: format!("Macro: {}", found.name),
             })
         })

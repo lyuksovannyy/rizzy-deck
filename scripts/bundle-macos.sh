@@ -111,6 +111,7 @@ cp "$PACKAGING/Info.plist" "$APP/Contents/Info.plist"
 cp "$PACKAGING/AppIcon.icns" "$APP/Contents/Resources/AppIcon.icns"
 # The names and aliases in the emoji picker are under these, which ask to come along.
 mkdir -p "$APP/Contents/Resources/licenses"
+cp "$ROOT/LICENSE" "$APP/Contents/Resources/licenses/rizzy-deck.txt"
 cp "$ROOT/crates/deck-emoji/data/LICENSE-UNICODE.txt" "$APP/Contents/Resources/licenses/emoji-unicode.txt"
 cp "$ROOT/crates/deck-emoji/data/LICENSE-ALIASES.txt" "$APP/Contents/Resources/licenses/emoji-aliases.txt"
 cp "$BUILT/rizzy-deck" "$APP/Contents/MacOS/rizzy-deck"

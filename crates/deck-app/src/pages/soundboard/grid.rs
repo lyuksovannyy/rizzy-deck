@@ -5,14 +5,17 @@ use super::look::{length, pad_paint, picture, stop_mark};
 use super::{Playing, SoundboardPage};
 use crate::builtin_keys;
 use crate::theme::{ActiveTokens as _, radius, text, u};
-use crate::ui::{DISABLED, Keycaps, SteadyTooltip as _, confirm, icon};
+use crate::ui::{
+    DISABLED, EntryMenu as _, EntryMenus as _, Keycaps, SteadyTooltip as _, confirm, icon,
+    keyed_danger, keyed_item,
+};
 use deck_core::platform::Platform;
 use deck_core::shortcut::Shortcut;
 use deck_soundboard::{BoardId, PlayMode, Sound, SoundId, Soundboard, SoundboardError};
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem};
+use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -257,6 +260,14 @@ impl SoundboardPage {
         .detach();
     }
 
+    /// Opens the panel of a sound at its name.
+    fn rename_sound(&mut self, id: &SoundId, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_details(id, window, cx);
+        if let Some(details) = self.details.clone() {
+            details.update(cx, |details, cx| details.focus_name(window, cx));
+        }
+    }
+
     pub(super) fn delete_sound(
         &mut self,
         id: &SoundId,
@@ -365,10 +376,7 @@ impl SoundboardPage {
                 self.open_details(&id, window, cx)
             }
             _ if builtin_keys::RENAME_SOUND.pressed(&event.keystroke) => {
-                self.open_details(&id, window, cx);
-                if let Some(details) = self.details.clone() {
-                    details.update(cx, |details, cx| details.focus_name(window, cx));
-                }
+                self.rename_sound(&id, window, cx);
             }
             "delete" => self.delete_sound(&id, window, cx),
             _ => return,
@@ -415,8 +423,8 @@ impl SoundboardPage {
         let group = SharedString::from(format!("pad-{id}"));
         let is_hold = sound.mode == PlayMode::Hold;
         let (pressed, clicked, stopped, edited) = (id.clone(), id.clone(), id.clone(), id.clone());
-        let page = cx.weak_entity();
         let menu_of = id.clone();
+        let is_cursor = self.cursor() == Some(index);
         let hovered = tokens.hovered;
         let dragged = DraggedPad {
             id: id.clone(),
@@ -654,10 +662,15 @@ impl SoundboardPage {
                     }))
                 }
             })
-            .context_menu(move |menu, window, cx| match page.upgrade() {
-                Some(page) => sound_menu(menu, &page, &menu_of, window, cx),
-                None => menu,
-            });
+            .entry_menu_of(
+                cx.weak_entity(),
+                is_cursor.then_some(&self.current_pad),
+                move |this, window, cx| {
+                    this.focus.focus(window, cx);
+                    this.select(&id, window, cx);
+                },
+                move |page, menu, window, cx| sound_menu(menu, page, &menu_of, window, cx),
+            );
         pad.into_any_element()
     }
 
@@ -765,6 +778,7 @@ impl SoundboardPage {
             .aria_label("Sounds")
             .test_support()
             .track_focus(&self.focus)
+            .entry_menus(&self.current_pad)
             .size_full()
             .on_key_down(cx.listener(Self::on_grid_key))
             .on_drag_move(
@@ -838,6 +852,8 @@ fn keys(shortcut: Shortcut, color: Hsla, room: f32, window: &Window) -> Option<A
     })
 }
 
+const DELETE: &str = "Delete";
+
 /// What can be done to a sound, for its pad and for the panel.
 pub(super) fn sound_menu(
     menu: PopupMenu,
@@ -856,6 +872,7 @@ pub(super) fn sound_menu(
         .map(|board| (board.id.clone(), board.name.clone().into()))
         .collect();
     let item = |label: &'static str,
+                key: Option<&'static str>,
                 act: fn(
         &mut SoundboardPage,
         &SoundId,
@@ -863,21 +880,56 @@ pub(super) fn sound_menu(
         &mut Context<SoundboardPage>,
     )| {
         let (page, id) = (page.clone(), id.clone());
-        PopupMenuItem::new(label).on_click(move |_, window, cx| {
+        let item = match label {
+            DELETE => keyed_danger(label, key),
+            _ => keyed_item(label, key),
+        };
+        item.on_click(move |_, window, cx| {
             page.update(cx, |page, cx| act(page, &id, window, cx));
         })
     };
     let first = if is_playing {
-        item("Stop", |page, id, _, _| page.stop_sound(id))
+        item("Stop", None, |page, id, _, _| page.stop_sound(id))
     } else {
-        item("Play", |page, id, _, cx| page.press_pad(id, None, cx))
+        let key = builtin_keys::PLAY_SOUND.shown(cx);
+        item("Play", key, |page, id, _, cx| page.press_pad(id, None, cx))
     };
+    // As with the keys, not among what a search found.
+    let place = (this.items.iter())
+        .position(|item| item.sound.id == *id)
+        .filter(|_| this.query.is_empty());
+    let last = this.items.len().saturating_sub(1);
+    let (left, right) = (
+        builtin_keys::MOVE_SOUND_LEFT.shown(cx),
+        builtin_keys::MOVE_SOUND_RIGHT.shown(cx),
+    );
+    let (edit, rename) = (
+        builtin_keys::EDIT_SOUND.shown(cx),
+        builtin_keys::RENAME_SOUND.shown(cx),
+    );
     let (to_page, moved) = (page.clone(), id.clone());
     menu.item(first)
-        .item(item("Edit", |page, id, window, cx| {
+        .item(item("Edit", edit, |page, id, window, cx| {
             page.open_details(id, window, cx);
         }))
-        .item(item("Duplicate", |page, id, _, cx| page.duplicate(id, cx)))
+        .item(item("Rename", rename, |_, id, window, cx| {
+            // The menu that is closing would take the keyboard from the field.
+            let (id, page) = (id.clone(), cx.entity());
+            window.defer(cx, move |window, cx| {
+                page.update(cx, |page, cx| page.rename_sound(&id, window, cx));
+            });
+        }))
+        .item(item("Duplicate", None, |page, id, _, cx| {
+            page.duplicate(id, cx)
+        }))
+        .item(
+            item("Move left", left, |page, id, _, _| page.shift_pad(id, -1))
+                .disabled(place.is_none_or(|place| place == 0)),
+        )
+        .item(
+            item("Move right", right, |page, id, _, _| page.shift_pad(id, 1))
+                .disabled(place.is_none_or(|place| place == last)),
+        )
         .when(!others.is_empty(), |menu| {
             menu.submenu("Move to board", window, cx, move |menu, _, _| {
                 others.iter().fold(menu, |menu, (board, name)| {
@@ -889,12 +941,9 @@ pub(super) fn sound_menu(
             })
         })
         .separator()
-        .item(
-            item("Delete", |page, id, window, cx| {
-                page.delete_sound(id, window, cx)
-            })
-            .danger(),
-        )
+        .item(item(DELETE, Some("Delete"), |page, id, window, cx| {
+            page.delete_sound(id, window, cx)
+        }))
 }
 
 #[cfg(test)]

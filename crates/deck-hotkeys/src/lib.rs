@@ -22,9 +22,11 @@
 //!   see the same press are filtered out.
 //! - What is held is released when its binding is removed or changed, when its device or backend
 //!   goes away, when a recording starts, and when the manager is dropped.
-//! - Keys need exactly the modifiers of the shortcut. Mouse buttons and lone modifiers also work
-//!   with more held, so that Mouse4 still works while Shift is held to run in a game, unless
-//!   another binding fits better.
+//! - Keys need exactly the modifiers of the shortcut, or those of one of the further combinations that
+//!   a binding can have ([`HotkeySpec::also`]). All of them are one binding: the first press of any
+//!   counts, and it is held until the key goes up, whatever happens to the modifiers.
+//! - Mouse buttons and lone modifiers also work with more held, so that Mouse4 still works while Shift
+//!   is held to run in a game, unless another binding fits better.
 //!
 //! # Design
 //!
@@ -74,12 +76,31 @@
 //! | Windows | not registered for the moment of the press | yes |
 //! | macOS | moves to [`MacEventTap`] with the first press | yes, with Accessibility |
 //!
+//! # The same shortcut with more modifiers
+//!
+//! A game holds Ctrl, and F13 should work all the same. No system but Hyprland has a shortcut that ignores
+//! modifiers, so each combination is registered. The focused program goes on to get the modifiers.
+//! [`more_modifiers`] says how it is here.
+//!
+//! | System | How | What the user sees |
+//! |---|---|---|
+//! | KDE | several keys on the one entry, through KDE's shortcut service | a list of keys in KDE's settings, no question |
+//! | GNOME | one portal shortcut for each | a question about each, and an entry for each |
+//! | Hyprland | `ignore_mods` in the user's configuration | nothing here |
+//! | X11 | one grab for each | nothing |
+//! | Windows | one `RegisterHotKey` for each | nothing |
+//! | macOS | one `RegisterEventHotKey` for each | nothing |
+//!
+//! One that another program has is left out and named in [`BindingStatus::missing`]. GNOME may not
+//! report the release of a key if a modifier was pressed or let go of while it was held. The next press
+//! ends the hold then.
+//!
 //! # What the systems need
 //!
 //! - **Linux, portal**: an installed desktop entry `<app_id>.desktop`
 //!   ([`HotkeyConfig::desktop_entry`] can create it), and the user's yes in a dialog of the
 //!   desktop, once per shortcut. The desktop then lists the shortcuts in its settings, and keys
-//!   changed there are taken over ([`BindingStatus::effective`]).
+//!   changed there are taken over ([`BindingStatus::keys`]).
 //! - **Linux, X11**: nothing.
 //! - **Windows**: nothing.
 //! - **macOS**: nothing for keys, as long as the app runs an event loop on its main thread. The
@@ -133,7 +154,7 @@ pub use manager::HotkeyManager;
 pub use types::{
     BackendAttempt, BackendKind, BackendStatus, BindingState, BindingStatus, CaptureOptions,
     DesktopEntry, HotkeyConfig, HotkeyEvent, HotkeySpec, HotkeyState, HotkeyStatus, KeyUse,
-    RawEvent,
+    MoreModifiers, RawEvent,
 };
 
 /// Marks simulated input that must not trigger shortcuts, or macros could trigger each other.
@@ -151,4 +172,16 @@ pub fn only_the_desktop() -> bool {
     return platform::only_the_desktop();
     #[cfg(not(target_os = "linux"))]
     false
+}
+
+/// How shortcuts get [further keys](HotkeySpec::also) in this session.
+pub fn more_modifiers() -> MoreModifiers {
+    #[cfg(target_os = "linux")]
+    return platform::more_modifiers();
+    #[cfg(not(target_os = "linux"))]
+    if cfg!(any(windows, target_os = "macos")) {
+        MoreModifiers::Quiet
+    } else {
+        MoreModifiers::No
+    }
 }

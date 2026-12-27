@@ -3,7 +3,7 @@
 
 use crate::services::{Services, sentence};
 use crate::theme::{ActiveTokens as _, radius, text, u};
-use crate::ui::icon;
+use crate::ui::{EntryMenu as _, does, icon};
 use deck_core::fuzzy::fuzzy_match;
 use deck_palette::PaletteSettings;
 use deck_palette::engines::{self, SearchEngine};
@@ -12,6 +12,7 @@ use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::menu::PopupMenuItem;
 use gpui_kit::component::searchable_list::{SearchableListItem, SearchableVec};
 use gpui_kit::component::select::{Select, SelectState};
 use gpui_kit::component::switch::Switch;
@@ -864,7 +865,16 @@ impl EntryList {
                         .on_click(cx.listener(move |this, _, _, cx| this.remove(&removed, cx))),
                 )
         });
+        let (of, engine) = (
+            entry.clone(),
+            match entry {
+                Entry::Engine(engine) => Some((engine.id.clone(), is_on(engine, settings))),
+                _ => None,
+            },
+        );
         div()
+            .id(SharedString::from(format!("entry-{title}")))
+            .test_support()
             .min_h(u(36.0))
             .flex()
             .items_center()
@@ -897,6 +907,35 @@ impl EntryList {
             )
             .children(buttons)
             .children(switch)
+            .entry_menu_of(
+                cx.weak_entity(),
+                None,
+                |_, _, _| {},
+                move |list, menu, _, _| {
+                    let menu = match engine.clone() {
+                        Some((id, on)) => {
+                            let item = PopupMenuItem::new(if on { "Turn off" } else { "Turn on" });
+                            menu.item(does(list, item, move |this, _, cx| {
+                                this.switch(&id, !on, cx);
+                            }))
+                        }
+                        None => menu,
+                    };
+                    if !own {
+                        return menu;
+                    }
+                    let (edited, removed) = (of.clone(), of.clone());
+                    let edit = PopupMenuItem::new("Edit");
+                    let remove = PopupMenuItem::new("Remove").danger();
+                    menu.item(does(list, edit, move |this, window, cx| {
+                        this.edit(Some(edited.clone()), window, cx);
+                    }))
+                    .separator()
+                    .item(does(list, remove, move |this, _, cx| {
+                        this.remove(&removed, cx)
+                    }))
+                },
+            )
             .into_any_element()
     }
 

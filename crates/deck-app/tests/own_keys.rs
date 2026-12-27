@@ -387,7 +387,12 @@ fn several_macros_at_once_give_everything_back() {
         };
         let macros = (keys.iter().zip(traces).enumerate())
             .map(|(index, (key, trace))| {
-                makro(&format!("m{index}"), &key.to_string(), trace, press(*key))
+                let id = format!("m{index}");
+                let mut makro = makro(&id, &key.to_string(), trace, press(*key));
+                // Until the user has tapped all three: a tap at the very moment at which the deck presses
+                // a key that may be the same can be lost, and that is not what this is about.
+                makro.press.insert(0, wait(300));
+                makro
             })
             .collect();
         let stage = Stage::new(profile, macros);
@@ -739,4 +744,54 @@ fn watchers_know_while_a_macro_holds_a_key() {
     stage.rest();
     assert!(!own.is_busy(Duration::ZERO));
     stage.is_tidy("held");
+}
+
+/// The user holds Ctrl in a game and presses F13, whose macro presses F13 or Ctrl+F13 itself.
+#[test]
+fn a_macro_with_more_modifiers_does_not_run_itself() {
+    let every = [
+        Modifiers::NONE,
+        Modifiers::CTRL,
+        Modifiers::SHIFT | Modifiers::ALT,
+    ];
+    for profile in ALL.into_iter().filter(|it| *it != Profile::Hyprland) {
+        for modifiers in every {
+            let about = format!("{profile:?} {modifiers}");
+            let own = Action::KeyTap {
+                key: Key::F13,
+                modifiers,
+                hold_ms: None,
+            };
+            let mut one = makro("one", "F13", Key::A, vec![wait(5), own, wait(5)]);
+            one.trigger.more_modifiers = true;
+            let stage = Stage::new(profile, vec![one]);
+            stage.desktop.user(Key::ControlLeft, true);
+            for run in 1..=2 {
+                stage.desktop.tap(Key::F13);
+                stage.wait_for("the run", || stage.count(Key::A) == run);
+                stage.rest();
+                assert_eq!(stage.count(Key::A), run, "{about}");
+                let through = if gets_through(profile) { run } else { 0 };
+                assert_eq!(stage.count(Key::F13), through, "{about}");
+            }
+            stage.desktop.user(Key::ControlLeft, false);
+            // Without Ctrl it is the same shortcut.
+            stage.desktop.tap(Key::F13);
+            stage.wait_for("the last run", || stage.count(Key::A) == 3);
+            stage.rest();
+            assert_eq!(stage.count(Key::A), 3, "{about}");
+            assert_eq!(stage.desktop.away(), 0, "{about}");
+            assert!(stage.desktop.down().is_empty(), "{about}");
+        }
+    }
+}
+
+#[test]
+fn without_the_option_a_macro_does_not_start_while_ctrl_is_held() {
+    let one = makro("one", "F13", Key::A, Vec::new());
+    let stage = Stage::new(Profile::Kde, vec![one]);
+    stage.desktop.user(Key::ControlLeft, true);
+    stage.desktop.tap(Key::F13);
+    stage.rest();
+    assert_eq!((stage.count(Key::A), stage.count(Key::F13)), (0, 1));
 }

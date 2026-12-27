@@ -670,7 +670,7 @@ fn the_keys_of_the_player_give_way(cx: &mut TestAppContext) {
     let m = keys::parse("M").unwrap();
     stage.report(move |status| {
         for binding in &mut status.bindings {
-            binding.effective = Some(m);
+            binding.keys = vec![m];
         }
     });
     stage.wait_for_keys(keys::parse("F9").unwrap(), false);
@@ -720,7 +720,7 @@ fn the_keys_of_a_strip_give_way(cx: &mut TestAppContext) {
     let _owner = stage.bind("F9");
     stage.report(move |status| {
         for binding in &mut status.bindings {
-            binding.effective = Some(v);
+            binding.keys = vec![v];
         }
     });
     stage.wait_for_keys(keys::parse("F9").unwrap(), false);
@@ -909,7 +909,7 @@ fn a_key_counts_only_while_the_shortcut_works(cx: &mut TestAppContext) {
             for binding in &mut status.bindings {
                 if binding.id == "test:one" {
                     binding.state = state;
-                    binding.effective = effective;
+                    binding.keys = effective.into_iter().collect();
                 }
             }
         }

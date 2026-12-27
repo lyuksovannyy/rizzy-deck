@@ -8,6 +8,7 @@
 
 use crate::types::{BackendAttempt, BindingState, BindingStatus, HotkeyEvent, HotkeyState};
 use crate::{BackendKind, HotkeyError, HotkeySpec};
+use deck_core::platform::Platform;
 use deck_core::shortcut::Shortcut;
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
@@ -19,6 +20,8 @@ pub(crate) struct Binding {
     pub token: u64,
     pub id: String,
     pub shortcut: Shortcut,
+    /// Further keys that do the same. They share the token and what is held.
+    pub also: Vec<Shortcut>,
     /// Whether the focused program should get the keys, too. Only set if one of the backends can
     /// do that, so that switching it does not make the desktop bind everything again for nothing.
     pub pass_through: bool,
@@ -33,11 +36,36 @@ pub(crate) struct Binding {
     pub description: String,
 }
 
-/// The keys the desktop has for a binding.
-#[derive(Debug, Clone, PartialEq, Eq)]
+impl Binding {
+    /// Its own keys, and then the further ones.
+    pub fn all_keys(&self) -> impl Iterator<Item = Shortcut> {
+        std::iter::once(self.shortcut).chain(self.also.iter().copied())
+    }
+}
+
+/// The keys that a binding really has, where they may not be those that were asked for.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Effective {
-    pub text: String,
-    pub shortcut: Option<Shortcut>,
+    /// The desktop's wording of them, if it has one.
+    pub text: Option<String>,
+    /// Empty if they are not known.
+    pub keys: Vec<Shortcut>,
+    /// Which of the further keys it did not get, and why.
+    pub missing: Vec<(Shortcut, String)>,
+}
+
+/// What a backend that registers each combination by itself reports: its own keys work, and `missing`
+/// of the others do not.
+pub(crate) fn active_without(binding: &Binding, missing: Vec<(Shortcut, String)>) -> BackendState {
+    if missing.is_empty() {
+        return BackendState::Active(None);
+    }
+    let has = |keys: &Shortcut| !missing.iter().any(|(gone, _)| gone == keys);
+    BackendState::Active(Some(Effective {
+        text: None,
+        keys: binding.all_keys().filter(has).collect(),
+        missing,
+    }))
 }
 
 /// What a backend reports about a binding.
@@ -79,6 +107,18 @@ impl Entry {
         self.in_order().iter().find(working).copied()
     }
 
+    /// The keys that it has now. `None` while it does not work.
+    fn effective(&self) -> Option<Effective> {
+        match self.states.get(&self.serving()?)? {
+            BackendState::Active(Some(effective)) => Some(effective.clone()),
+            BackendState::Active(None) => Some(Effective {
+                keys: self.binding.all_keys().collect(),
+                ..Effective::default()
+            }),
+            _ => None,
+        }
+    }
+
     /// The candidates, the preferred one first.
     fn in_order(&self) -> Vec<BackendKind> {
         let mut candidates = self.candidates.clone();
@@ -111,7 +151,9 @@ impl Router {
             return Err(HotkeyError::EmptyId);
         }
         let valid = match spec.shortcut.is_valid_global() {
-            Ok(()) if switches_terminal(spec.shortcut) => Err(Reserved(spec.shortcut)),
+            Ok(()) if spec.shortcut.switches_terminal(Platform::current()) => {
+                Err(Reserved(spec.shortcut))
+            }
             valid => valid,
         };
         match valid {
@@ -120,14 +162,14 @@ impl Router {
             Err(_) if allow_any => {}
             Err(problem) => return Err(problem.into()),
         }
-        let taken = self
-            .entries
-            .values()
-            .find(|entry| entry.binding.shortcut == spec.shortcut && entry.binding.id != spec.id);
+        let mut others = (self.entries.values().map(|entry| &entry.binding))
+            .filter(|binding| binding.id != spec.id)
+            .flat_map(|binding| binding.all_keys().map(move |keys| (keys, &binding.id)));
+        let taken = others.find(|(keys, _)| *keys == spec.shortcut || spec.also.contains(keys));
         match taken {
-            Some(entry) => Err(HotkeyError::AlreadyUsed {
-                shortcut: spec.shortcut,
-                id: entry.binding.id.clone(),
+            Some((shortcut, id)) => Err(HotkeyError::AlreadyUsed {
+                shortcut,
+                id: id.clone(),
             }),
             None => Ok(()),
         }
@@ -139,6 +181,7 @@ impl Router {
         let pass_through = spec.pass_through && candidates.iter().any(leaves_keys);
         if let Some(entry) = self.entries.get(&spec.id)
             && entry.binding.shortcut == spec.shortcut
+            && entry.binding.also == spec.also
             && entry.binding.pass_through == pass_through
             && entry.binding.description == spec.description
             && entry.candidates == candidates
@@ -153,6 +196,7 @@ impl Router {
                 token: self.next_token,
                 id: spec.id.clone(),
                 shortcut: spec.shortcut,
+                also: spec.also,
                 pass_through,
                 takes_keys: false,
                 is_handed_over: false,
@@ -317,15 +361,10 @@ impl Router {
 
     /// Every binding by its id, with its token and the keys that run it. No keys while none do, or if
     /// the desktop's wording of them cannot be read.
-    pub fn tokens(&self) -> Vec<(String, u64, Option<Shortcut>)> {
+    pub fn tokens(&self) -> Vec<(String, u64, Vec<Shortcut>)> {
         let of = |(id, entry): (&String, &Entry)| {
-            let state = entry.serving().and_then(|kind| entry.states.get(&kind));
-            let keys = match state {
-                Some(BackendState::Active(None)) => Some(entry.binding.shortcut),
-                Some(BackendState::Active(Some(effective))) => effective.shortcut,
-                _ => None,
-            };
-            (id.clone(), entry.binding.token, keys)
+            let effective = entry.effective().unwrap_or_default();
+            (id.clone(), entry.binding.token, effective.keys)
         };
         self.entries.iter().map(of).collect()
     }
@@ -337,15 +376,6 @@ impl Router {
         };
         !self.entries.values().any(starting)
     }
-}
-
-/// Ctrl+Alt+F1 to F12 on Linux. The display server takes them before any shortcut.
-fn switches_terminal(shortcut: Shortcut) -> bool {
-    use deck_core::keys::{Key, Modifiers};
-    let is_terminal = |key| (Key::F1..=Key::F12).contains(&key);
-    cfg!(target_os = "linux")
-        && shortcut.modifiers == Modifiers::CTRL | Modifiers::ALT
-        && shortcut.key().is_some_and(is_terminal)
 }
 
 fn by_token(entries: &mut BTreeMap<String, Entry>, token: u64) -> Option<&mut Entry> {
@@ -383,7 +413,6 @@ fn offer(entry: &mut Entry, dirty: &mut BTreeSet<BackendKind>) {
 }
 
 fn status_of(entry: &Entry) -> BindingStatus {
-    let shortcut = entry.binding.shortcut;
     let consumes = |kind: BackendKind| entry.consumes(kind);
     let candidates = entry.in_order();
     let attempts: Vec<BackendAttempt> = candidates
@@ -407,10 +436,7 @@ fn status_of(entry: &Entry) -> BindingStatus {
         })
         .collect();
     let backend = entry.serving();
-    let effective = backend.and_then(|kind| match entry.states.get(&kind) {
-        Some(BackendState::Active(effective)) => effective.clone(),
-        _ => None,
-    });
+    let effective = entry.effective().unwrap_or_default();
     let has = |state| attempts.iter().any(|attempt| attempt.state == state);
     let state = [
         BindingState::Active,
@@ -430,12 +456,11 @@ fn status_of(entry: &Entry) -> BindingStatus {
     BindingStatus {
         id: entry.binding.id.clone(),
         description: entry.binding.description.clone(),
-        shortcut,
-        effective: match &effective {
-            Some(effective) => effective.shortcut,
-            None => backend.map(|_| shortcut),
-        },
-        effective_text: effective.map(|effective| effective.text),
+        shortcut: entry.binding.shortcut,
+        also: entry.binding.also.clone(),
+        keys: effective.keys,
+        missing: effective.missing,
+        effective_text: effective.text,
         state,
         backend,
         consumed: backend.is_some_and(consumes),
@@ -675,16 +700,73 @@ mod tests {
         assert_eq!(check("", "F9", false), Err(HotkeyError::EmptyId));
     }
 
+    fn more(id: &str, keys: &str) -> HotkeySpec {
+        let spec = spec(id, keys);
+        let also = spec.shortcut.with_more_modifiers();
+        spec.with_also(also)
+    }
+
+    #[test]
+    fn all_combinations_are_one_binding() {
+        let mut r = Router::default();
+        r.insert(more("a", "F13"), vec![X11]);
+        let t = r.next_token;
+        r.report(X11, t, BackendState::Active(None));
+        assert_eq!(r.status()[0].keys.len(), 8);
+        assert_eq!(r.tokens()[0].2.len(), 8);
+        r.take_dirty();
+        r.insert(more("a", "F13"), vec![X11]);
+        assert!(dirty(&mut r).is_empty(), "nothing is new");
+        // Held through any of them, and let go of when the option goes.
+        press(&mut r, X11, t, true);
+        r.insert(spec("a", "F13"), vec![X11]);
+        assert!(r.next_token > t);
+        assert_eq!(events(&mut r), [("a".into(), true), ("a".into(), false)]);
+    }
+
+    #[test]
+    fn a_combination_that_is_missing_is_named() {
+        let mut r = Router::default();
+        r.insert(more("a", "F13"), vec![X11]);
+        let keys: Shortcut = "Ctrl+F13".parse().unwrap();
+        let state = active_without(&r.bindings_of(X11)[0], vec![(keys, "gone".into())]);
+        r.report(X11, r.next_token, state);
+        let status = &r.status()[0];
+        assert_eq!(status.state, BindingState::Active);
+        assert!(status.keys.len() == 7 && !status.keys.contains(&keys));
+        assert_eq!(status.missing, [(keys, "gone".to_owned())]);
+    }
+
+    #[test]
+    fn a_combination_belongs_to_one_binding() {
+        let mut r = Router::default();
+        r.insert(more("a", "F13"), vec![X11]);
+        let ctrl: Shortcut = "Ctrl+F13".parse().unwrap();
+        let used = |shortcut| {
+            Err(HotkeyError::AlreadyUsed {
+                shortcut,
+                id: "a".into(),
+            })
+        };
+        assert_eq!(r.check(&spec("b", "Ctrl+F13"), false), used(ctrl));
+        let clash = spec("b", "F14").with_also(vec![ctrl]);
+        assert_eq!(r.check(&clash, false), used(ctrl));
+        assert_eq!(r.check(&more("b", "F14"), false), Ok(()));
+        assert_eq!(r.check(&more("a", "F13"), false), Ok(()));
+    }
+
     #[test]
     fn the_desktops_own_keys_show_in_the_status() {
         let (mut r, t) = router(&[Portal]);
+        let keys: Shortcut = "Meta+K".parse().unwrap();
         let effective = Effective {
-            text: "Meta+K".into(),
-            shortcut: "Meta+K".parse().ok(),
+            text: Some("Meta+K".into()),
+            keys: vec![keys],
+            missing: Vec::new(),
         };
         r.report(Portal, t, BackendState::Active(Some(effective)));
         let status = &r.take_changed()[0];
-        assert_eq!(status.effective, "Meta+K".parse().ok());
+        assert_eq!(status.keys, [keys]);
         assert_eq!(status.effective_text.as_deref(), Some("Meta+K"));
         assert!(status.consumed);
         assert!(r.take_changed().is_empty());

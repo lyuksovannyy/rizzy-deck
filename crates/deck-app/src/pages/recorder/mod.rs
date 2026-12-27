@@ -148,6 +148,9 @@ pub struct RecorderPage {
     /// Gets the keyboard as soon as the page is drawn.
     next_focus: Option<FocusHandle>,
     scenes_focus: FocusHandle,
+    /// Where the active scene and the selected source are in their lists, for their menus.
+    current_scene: FocusHandle,
+    current_item: FocusHandle,
     items_focus: FocusHandle,
     adder: Adder,
     /// The selected row, the active scene or the entry to add has to come into view.
@@ -192,7 +195,16 @@ impl Page for RecorderPage {
 
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let services = Services::global(cx).clone();
-        let stage = cx.new(Stage::new);
+        let page = cx.weak_entity();
+        let stage = cx.new(|cx| {
+            Stage::new(
+                move |menu, id, cx| match page.upgrade() {
+                    Some(page) => sources::item_menu(menu, &page, id, cx),
+                    None => menu,
+                },
+                cx,
+            )
+        });
         cx.subscribe(&stage, |this, _, event, cx| this.on_stage(event, cx))
             .detach();
         let scene_name = cx.new(|cx| InputState::new(window, cx));
@@ -325,6 +337,8 @@ impl Page for RecorderPage {
             focus: cx.focus_handle(),
             next_focus: None,
             scenes_focus: widgets::list_focus(cx),
+            current_scene: cx.focus_handle(),
+            current_item: cx.focus_handle(),
             items_focus: widgets::list_focus(cx),
             adder: Adder::new(cx),
             reveal_item: false,

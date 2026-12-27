@@ -85,7 +85,7 @@ use deck_core::settings::{SettingsError, SettingsStore};
 use deck_core::shortcut::{Shortcut, Trigger};
 use deck_hotkeys::{
     BindingState, BindingStatus, CaptureOptions, HotkeyError, HotkeyEvent, HotkeySpec, HotkeyState,
-    HotkeyStatus, RawEvent,
+    HotkeyStatus, MoreModifiers, RawEvent,
 };
 use deck_input::Simulator;
 use deck_palette::apps::App;
@@ -375,6 +375,10 @@ struct Keys {
     /// Why nobody can watch the keyboard, if so.
     blind: Option<HotkeyError>,
     settings_opened: usize,
+    /// How shortcuts get more modifiers, if not by themselves.
+    more_modifiers: Option<MoreModifiers>,
+    /// The names by which the desktop knows some shortcuts.
+    names: std::collections::BTreeMap<String, String>,
 }
 
 type StatusChange = Box<dyn Fn(&mut HotkeyStatus) + Send>;
@@ -427,6 +431,17 @@ impl FakeKeys {
         let any = Shortcut::new(Modifiers::NONE, deck_core::keys::Key::F13);
         self.statuses
             .publish(active(&HotkeySpec::new("any", any, "")));
+    }
+
+    /// Lets more modifiers work in this way. Say it before anything is registered.
+    pub fn set_more_modifiers(&self, how: MoreModifiers) {
+        lock(&self.keys).more_modifiers = Some(how);
+    }
+
+    /// Lets the desktop know a shortcut by another name.
+    pub fn rename(&self, id: &str, name: &str) {
+        let names = &mut lock(&self.keys).names;
+        names.insert(id.to_owned(), name.to_owned());
     }
 
     /// How often the desktop's settings were opened.
@@ -495,7 +510,9 @@ impl GlobalKeys for FakeKeys {
             .into_iter()
             .filter(|old| {
                 let mut bound = keys.bound.iter();
-                !bound.any(|new| new.id == old.id && new.shortcut == old.shortcut)
+                !bound.any(|new| {
+                    (&new.id, new.shortcut, &new.also) == (&old.id, old.shortcut, &old.also)
+                })
             })
             .collect();
         for spec in gone {
@@ -517,7 +534,16 @@ impl GlobalKeys for FakeKeys {
     fn status(&self) -> HotkeyStatus {
         let keys = lock(&self.keys);
         let mut status = HotkeyStatus {
-            bindings: keys.bound.iter().map(active).collect(),
+            bindings: (keys.bound.iter())
+                .map(|spec| {
+                    let mut status = active(spec);
+                    status.keys.retain(|it| !keys.refused.contains(it));
+                    let gone = spec.also.iter().filter(|it| keys.refused.contains(it));
+                    let why = "another program has it";
+                    status.missing = gone.map(|it| (*it, why.to_owned())).collect();
+                    status
+                })
+                .collect(),
             backends: Vec::new(),
             capture_problem: keys.blind.as_ref().map(ToString::to_string),
         };
@@ -525,6 +551,16 @@ impl GlobalKeys for FakeKeys {
             change(&mut status);
         }
         status
+    }
+
+    fn desktop_id(&self, id: &str) -> Option<String> {
+        lock(&self.keys).names.get(id).cloned()
+    }
+
+    fn more_modifiers(&self) -> MoreModifiers {
+        lock(&self.keys)
+            .more_modifiers
+            .unwrap_or(MoreModifiers::Quiet)
     }
 
     fn status_changes(&self) -> Receiver<BindingStatus> {
@@ -568,8 +604,12 @@ fn active(spec: &HotkeySpec) -> BindingStatus {
         id: spec.id.clone(),
         description: spec.description.clone(),
         shortcut: spec.shortcut,
+        also: spec.also.clone(),
         effective_text: None,
-        effective: Some(spec.shortcut),
+        keys: std::iter::once(spec.shortcut)
+            .chain(spec.also.iter().copied())
+            .collect(),
+        missing: Vec::new(),
         state: BindingState::Active,
         backend: None,
         consumed: true,
