@@ -2155,6 +2155,7 @@ dependencies = [
  "bytes",
  "cosmic-text",
  "deck-core",
+ "deck-dsp",
  "deck-process",
  "dirs 6.0.0",
  "flume",
