@@ -201,6 +201,17 @@ impl Services {
                     None => "What you copy is kept.",
                 })
             }
+            ServiceId::Typing => match self.typing.status() {
+                deck_typing::Status::Off => Err(ServiceError::Off(service)),
+                deck_typing::Status::Reading => {
+                    working("The shortcut fixes the last words that you typed.")
+                }
+                deck_typing::Status::Paused(pause) => working(format!("{}.", pause.text())),
+                deck_typing::Status::NeedsSetup(missing) => {
+                    let missing = missing.first();
+                    needs(missing.map_or("a step is missing", deck_typing::Setup::heading))
+                }
+            },
             ServiceId::Radial => {
                 let store = self.radial.store()?;
                 if !self.settings.get::<RadialSettings>().enabled {

@@ -31,12 +31,21 @@ const WINDOWS: &str = "(workspace.windowList ? workspace.windowList() : workspac
         return {
             app_id: String(w.resourceClass || w.desktopFileName || w.resourceName || \"\"),
             title: String(w.caption || \"\"),
-            pid: Number(w.pid || 0)
+            pid: Number(w.pid || 0),
+            id: String(w.internalId || \"\")
         };
     })";
 
 /// How many scripts to load at most to get past the numbers of others.
 const MAX_SPARES: usize = 32;
+
+/// How long to wait before each further try to load the script after KWin has started again.
+const AGAIN: [Duration; 4] = [
+    Duration::from_millis(500),
+    Duration::from_secs(1),
+    Duration::from_secs(2),
+    Duration::from_secs(4),
+];
 
 /// How long KWin gets to load the script and report for the first time.
 const FIRST_REPORT: Duration = Duration::from_secs(3);
@@ -66,6 +75,8 @@ struct State {
     /// `None` until the first report.
     window: Option<Option<FocusedWindow>>,
     listeners: Vec<Publisher>,
+    /// KWin will not report any more.
+    has_ended: bool,
 }
 
 impl Shared {
@@ -77,6 +88,52 @@ impl Shared {
             .retain_mut(|listener| listener.publish(window.clone()));
         self.reported.notify_all();
     }
+
+    /// Nothing will be reported any more. The streams end, so that nobody takes the last window for the
+    /// one that has the keyboard now.
+    fn end(&self) {
+        let mut state = self.state.lock();
+        state.window = Some(None);
+        state.has_ended = true;
+        state.listeners.clear();
+        self.reported.notify_all();
+    }
+
+    /// KWin has gone, or another one is there, which does not know the script. `load` loads it, with a
+    /// new try after each of these pauses. False if nothing will come any more.
+    fn owner_changed(
+        &self,
+        owner: &str,
+        pauses: &[Duration],
+        load: impl Fn() -> zbus::Result<()>,
+    ) -> bool {
+        // Until the script reports, nobody knows which window has the keyboard.
+        self.report(None);
+        if owner.is_empty() {
+            return true;
+        }
+        log::info!("KWin restarted, loading the window script again");
+        let mut pauses = pauses.iter();
+        while let Err(error) = load() {
+            log::warn!("could not load the window script again: {error}");
+            let Some(pause) = pauses.next() else {
+                self.end();
+                return false;
+            };
+            std::thread::sleep(*pause);
+        }
+        true
+    }
+
+    fn check(&self) -> Result<()> {
+        if self.state.lock().has_ended {
+            return Err(InputError::service(
+                SERVICE,
+                "it has stopped telling which window has the keyboard",
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// The D-Bus object that the script calls.
@@ -85,8 +142,24 @@ struct Receiver(Arc<Shared>);
 #[zbus::interface(name = "org.rizzydeck.WindowWatcher")]
 impl Receiver {
     /// Everything is a string, because KWin guesses the D-Bus types of numbers.
-    fn focused(&self, exists: String, app_id: String, title: String, pid: String) {
-        let window = (!exists.is_empty()).then(|| with_process(app_id, title, pid.parse().ok()));
+    fn focused(
+        &self,
+        exists: String,
+        app_id: String,
+        title: String,
+        pid: String,
+        id: String,
+        fullscreen: String,
+    ) {
+        let window = (!exists.is_empty()).then(|| FocusedWindow {
+            id: Some(id).filter(|id| !id.is_empty()),
+            fullscreen: match &*fullscreen {
+                "1" => Some(true),
+                "0" => Some(false),
+                _ => None,
+            },
+            ..with_process(app_id, title, pid.parse().ok())
+        });
         self.0.report(window);
     }
 }
@@ -367,6 +440,7 @@ impl Inner {
             name: self.script.name.clone(),
             path: self.script.path.clone(),
         };
+        let shared = self.shared.clone();
         std::thread::Builder::new()
             .name("deck-kwin-restarts".into())
             .spawn(move || {
@@ -377,14 +451,11 @@ impl Inner {
                     else {
                         continue;
                     };
-                    if owner.is_empty() {
-                        continue;
-                    }
-                    log::info!("KWin restarted, loading the window script again");
-                    if let Err(error) = script.load(&connection) {
-                        log::warn!("could not load the window script again: {error}");
+                    if !shared.owner_changed(&owner, &AGAIN, || script.load(&connection)) {
+                        return;
                     }
                 }
+                shared.end();
             })
             .map_err(|error| InputError::os("starting a thread for KWin", error))?;
         Ok(())
@@ -407,6 +478,7 @@ impl WindowWatcher for KdeWatcher {
     }
 
     fn current(&self) -> Result<Option<FocusedWindow>> {
+        self.0.shared.check()?;
         Ok(self.0.shared.state.lock().window.clone().flatten())
     }
 
@@ -414,6 +486,7 @@ impl WindowWatcher for KdeWatcher {
         // The stream keeps the script alive, even after the watcher is dropped.
         let inner = self.0.clone();
         let (mut publisher, events) = events(move || drop(inner));
+        self.0.shared.check()?;
         let mut state = self.0.shared.state.lock();
         publisher.publish(state.window.clone().flatten());
         state.listeners.push(publisher);
@@ -426,11 +499,15 @@ impl WindowWatcher for KdeWatcher {
             app_id: String,
             title: String,
             pid: u32,
+            id: String,
         }
         let windows: Vec<Window> = ask(WINDOWS)?;
         Ok(windows
             .into_iter()
-            .map(|window| with_process(window.app_id, window.title, Some(window.pid)))
+            .map(|window| FocusedWindow {
+                id: Some(window.id).filter(|id| !id.is_empty()),
+                ..with_process(window.app_id, window.title, Some(window.pid))
+            })
             .collect())
     }
 }
@@ -454,6 +531,27 @@ mod tests {
         assert_eq!(script_owner(file), Some(std::process::id()));
         assert_eq!(script_owner("other.js"), None);
         assert_eq!(script_owner("rizzy-deck-window-watcher-x-1.js"), None);
+    }
+
+    #[test]
+    fn windows_of_one_process_differ() {
+        let shared = Arc::new(Shared::default());
+        let receiver = Receiver(shared.clone());
+        let report = |id: &str, fullscreen: &str| {
+            let [exists, app, title, pid] = ["1", "app", "T", "1"].map(String::from);
+            receiver.focused(exists, app, title, pid, id.into(), fullscreen.into());
+            shared.state.lock().window.clone().flatten().unwrap()
+        };
+        let focused = |id: &str| {
+            let window = report(id, "0");
+            (window.id.clone(), window.key().unwrap())
+        };
+        let (id, one) = focused("{1}");
+        assert_eq!(id.as_deref(), Some("{1}"));
+        assert!(focused("{2}").1 != one && focused("{1}").1 == one);
+        assert_eq!(focused("").0, None);
+        let told = ["1", "0", ""].map(|told| report("{1}", told).fullscreen);
+        assert_eq!(told, [Some(true), Some(false), None]);
     }
 
     #[test]
@@ -482,6 +580,40 @@ mod tests {
         shared.report(None);
         assert!(shared.state.lock().listeners.is_empty());
         assert_eq!(shared.state.lock().window, Some(None));
+    }
+
+    #[test]
+    fn without_kwin_no_window_has_the_keyboard() {
+        let shared = Shared::default();
+        let listen = || {
+            let (publisher, events) = events(|| {});
+            shared.state.lock().listeners.push(publisher);
+            events
+        };
+        let events = listen();
+        let window = with_process("app".into(), "one".into(), None);
+        shared.report(Some(window.clone()));
+        assert_eq!(events.try_recv(), Ok(Some(window.clone())));
+        assert!(shared.owner_changed("", &[], || unreachable!("there is nobody to load it")));
+        assert_eq!(events.try_recv(), Ok(None));
+        assert!(shared.check().is_ok(), "it may come back");
+
+        // The first try is too early.
+        let tries = std::cell::Cell::new(0);
+        let refused = || Err(zbus::Error::Failure("not yet".into()));
+        let again = [Duration::ZERO; 2];
+        assert!(shared.owner_changed(":1.7", &again, || {
+            tries.set(tries.get() + 1);
+            if tries.get() < 3 { refused() } else { Ok(()) }
+        }));
+        shared.report(Some(window.clone()));
+        assert_eq!(events.try_recv(), Ok(Some(window)));
+
+        // It never works again.
+        assert!(!shared.owner_changed(":1.8", &again, refused));
+        assert_eq!(events.recv(), Ok(None));
+        assert!(events.recv().is_err(), "the stream has ended");
+        assert!(shared.check().is_err());
     }
 
     #[test]

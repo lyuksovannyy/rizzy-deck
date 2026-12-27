@@ -88,6 +88,12 @@ Arch does not start on Debian 13 or Ubuntu 24.04. The script says so, and instal
   as secret is shown as dots and forgotten when the app quits, unless you want it saved or not kept at all.
   E-mail addresses, tokens, private keys and card numbers are hidden until you choose Show. Recording can be
   paused, limited, or kept in memory only.
+- **Fix Keyboard Layout**: select a text that was typed in the wrong keyboard layout, such as `ghbdtn vbh` for
+  `привет мир`, and press the shortcut you gave the command. The text is replaced and the layout switched. If it
+  is not clear what was meant, the palette asks. "Fix Keyboard Layout of a Text…" does the same for a text you
+  type or paste there. It knows English, Dutch, German, Russian and Ukrainian. If you switch on "Fix what I just
+  typed", the last words need not be selected. For that the program reads your keyboard, so it is off until you
+  want it; see [Fixing what you just typed](#fixing-what-you-just-typed).
 - **Soundboard**: boards of sounds, played to your headphones, your microphone or both. Reads MP3, WAV, AIFF,
   FLAC, Ogg Vorbis, Opus, ALAC and AAC-LC. The page says who hears sounds, and repairs what keeps somebody
   from hearing them. Its volumes for you and for others come before its channel in the Mixer, where the
@@ -154,6 +160,8 @@ Arch does not start on Debian 13 or Ubuntu 24.04. The script says so, and instal
 | Clipboard history: recording and copying | Works on KDE (Wayland); X11 only under Xwayland [4] | Not run | Not run |
 | Clipboard history: actions on right click, hidden passwords and sensitive text | Partly: tested with a pretended clipboard and looked at in pictures without a window; not tried with a real password manager | Not run | Not run |
 | Clipboard history: pasting into the app in front | Works on KDE (Wayland), run once into Kate through the command, with Copy, Paste and Copy and paste; needs access to `/dev/uinput` | Not run | Not run, needs Accessibility |
+| Fix Keyboard Layout: the selected text, and a text in the palette [9] | Partly: works on KDE (Wayland) in a nested session, with Kate, Firefox and GTK windows (Wayland and Xwayland), where the command was started from code and not with a shortcut; needs access to `/dev/uinput`, without which the palette copies the text. Not run on GNOME, Sway, Hyprland and X.Org | Not run | Not run, needs Accessibility |
+| Fix Keyboard Layout: what you just typed, off by default [10] | Partly: deleting and typing again works on KDE (Wayland) in a nested session, with Kate, Firefox and GTK windows (Wayland and Xwayland), where a pretended keyboard stood in for the real one. Reading a real keyboard, and stopping before the unlock password, were never run. KDE only; needs the group `input` and access to `/dev/uinput` | Not run | Not run, needs Accessibility, maybe Input Monitoring |
 | Mixer and soundboard | Works on PipeWire | Not run | Not run |
 | Being the system microphone: calls hear effects and sounds with nothing to choose [5] | Works on PipeWire, tested in a session of its own | Not run, needs a driver such as VB-CABLE | Not run, needs a driver such as BlackHole |
 | Muting the microphone mutes the voice, and calls still hear sounds [8] | Works on PipeWire, tested in a session of its own; not yet tried with the microphone key of a desktop or in a call | Not run; only with the mute of Rizzy Deck | Not run; only with the mute of Rizzy Deck |
@@ -204,6 +212,24 @@ Arch does not start on Debian 13 or Ubuntu 24.04. The script says so, and instal
    routes stay on when the microphone is muted" in the settings to silence everything with it. The mute button
    of a call, in Discord for example, works on what the call has received already, so it silences sounds, too.
    You stay muted when a microphone is plugged in again or another one takes its place.
+9. It presses the copy and the paste shortcut and brings your clipboard back afterwards. Other clipboard managers
+   may keep the wrong text all the same. It leaves password managers and the other apps on its list alone. Known
+   limits:
+   - A single line that was copied with its end counts as nothing selected, because many editors copy the whole
+     line then. On Linux it is fixed if it is really selected.
+   - In a terminal the copy shortcut can stop a program, so it is not pressed there. On Linux the palette opens
+     with the selected text and copies the result; on Windows and macOS a message says so. A terminal inside of an
+     editor cannot be told from the editor.
+   - GNOME lets no app switch the layout and no app read the selection in the background: use the palette there,
+     and switch by hand.
+   - It is off in full-screen apps, also in games that only have a window without a frame as large as the screen.
+     GNOME does not say which these are, so the size of the window decides, unless a recent version of the
+     extension "Window Calls" is installed. On KDE a borderless X11 window that can be resized counts as
+     maximized and not as full screen: put such games on the list "Apps to leave alone".
+10. On Linux only KDE, because other desktops do not say when the screen is locked, or this was not confirmed yet.
+    On Sway, i3, Hyprland and others the shortcut fixes selected text there. On GNOME with Wayland use the palette
+    [9]. The limits are in
+    [Fixing what you just typed](#fixing-what-you-just-typed).
 
 The Windows code is written for Windows 10 2004 or later, the macOS code for macOS 14.2 or later.
 [docs/windows.md](docs/windows.md) and [docs/macos.md](docs/macos.md) say what each feature needs there and what
@@ -280,6 +306,63 @@ The editor of a macro says next to an action if its keys are one of your shortcu
 gets them. It goes by the keys that the desktop reports, and says nothing where they are not known. That KWin takes
 no simulated keys shows only after a macro has tried.
 
+### Fixing what you just typed
+
+Type `ghbdtn vbh`, press the shortcut, and it is `привет мир`. The program switches the layout, deletes the words
+with Backspace and presses the same keys again. That works in terminals, too, and leaves the clipboard alone.
+Press the shortcut again within 10 seconds to take it back or, with more than two layouts, to try the next one.
+Nothing is ever fixed without the shortcut. `rizzy-deck invoke layout.fix` does the same.
+
+Switch it on in the settings under "Keyboard layout fixing". The page says what is missing on your system and
+shows the command or opens the page of the system's settings; the program never runs such a command itself.
+
+**What it reads.** While the option is on, the program sees what you type in other apps. It only observes: it
+cannot keep a key from an app. No shortcut depends on it.
+
+| Can what you typed reach… | |
+|---|---|
+| the log, a notice, the settings or another file | No |
+| the disk through swap, a crash report or hibernation | It is kept in memory that is locked and left out of crash reports, and overwritten before the computer sleeps. If the system gives no such memory, nothing is read. After a crash, a single key could still be in what the processor was working on |
+| the clipboard, the clipboard history, the AI, extensions, the web search | No |
+| another program | Only as keys that are pressed again, as the first time |
+| memory for long | It is forgotten after 10 seconds without typing, and each key after a minute at most. If a fix stops half way, the rest is kept for a minute |
+
+It is also forgotten when you click, move the cursor, press Enter, Tab or Escape, or go to another window. Nothing
+is read in the windows of Rizzy Deck, on the lock screen, in the apps on the list "Apps to leave alone", in those
+that the clipboard history ignores, and in full-screen apps unless you turn that off. The list has password
+managers, password prompts, games of Steam and virtual machines, and can take the app in front.
+
+**Limits:**
+
+- **Linux does not recognize password fields.** A password that you type into a web page or after `sudo` is in
+  memory until you press Enter or Tab, click, change the window or wait 10 seconds. Add your terminal to the list
+  if you type passwords there. Windows and macOS tell password fields, but not those that an app draws
+  itself.
+- When you change to another window, a few keys can be read before the desktop reports it. They are erased then.
+- On Linux it needs the group `input`. **Every program that you run can then read your keyboard**, whether the
+  option is on or not. If you switch it off, leave the group as well; see [Linux](#linux).
+- On GNOME, Sway, i3, Hyprland and other desktops than KDE nothing is read: there your unlock password would be
+  read, too, or nobody has checked yet that it is not. Selected text can be fixed there, except on GNOME with
+  Wayland: type or paste the text into "Fix Keyboard Layout of a Text…" in the palette.
+- With an input method, such as for Chinese or Japanese, the keys are not what ends up in the text, so nothing is
+  read. On Linux only Fcitx5 and IBus are asked whether one is active; others are not noticed.
+- While the palette or a radial menu opens or closes, a key or click may be for the app below. Which one is not
+  kept, but nothing is fixed then.
+- Autocorrect, completions that react to `.` or `;`, and editors that insert closing brackets change the text
+  without a key. Then too much or too little is deleted. The way back is the undo of the app; a terminal has none.
+- The same goes for text that another program inserts, such as dictation or a password manager, and on Linux for a
+  web page that moves the cursor to another field by itself. Linux may not notice either.
+- An ending that a browser suggests is a selection. The first Backspace deletes only that, so one wrong letter stays.
+- The undo of the app may take several presses. Pressing the shortcut again is the clean way back.
+- A word with a dead key, as on the layout US International, and digits of the numeric keypad are not fixed this
+  way. Select the text.
+- In the normal mode of `vim`, Backspace and letters are commands.
+- What you type yourself while the text is replaced can end up in the middle of it. If another key is held, or
+  another window takes the keyboard, it stops, also when you click, switch the layout or press an editing shortcut.
+  The next press in that window types only what is missing.
+- On Windows, the keys of programs that run as administrator are not seen, and tools that press keys of their own,
+  such as AutoHotkey or the remapping of PowerToys, make it forget what was typed.
+
 ## What it needs at run time
 
 Everything here is optional except where it says so. A feature whose requirement is missing says so and the
@@ -298,6 +381,7 @@ rest keeps working.
 | Simulated keys and mouse, pasting an emoji or an entry of the clipboard history | write access to `/dev/uinput` |
 | Global shortcuts on Wayland | an XDG desktop portal with global shortcuts, such as that of KDE Plasma |
 | Keeping the mouse from games in radial menus | the group `input` |
+| Fixing what you just typed | KDE Plasma, the group `input`, and write access to `/dev/uinput` |
 
 Access to `/dev/uinput` for whoever sits at the computer:
 
@@ -308,11 +392,17 @@ sudo udevadm control --reload
 sudo udevadm trigger --action=add /dev/uinput
 ```
 
-The group `input`, which only radial menus use. Log out and in again afterwards. Every program you run can
-then read your keyboard:
+The group `input`, for radial menus and for fixing what you just typed. Log out and in again afterwards. Every
+program you run can then read your keyboard:
 
 ```sh
 sudo usermod -aG input $USER
+```
+
+To leave it again, which also needs you to log out and in:
+
+```sh
+sudo gpasswd -d $USER input
 ```
 
 ### Windows
@@ -498,6 +588,11 @@ The emoji picker has names, keywords and shortcodes from [Unicode](https://www.u
 from [gemoji](https://github.com/github/gemoji), [emojibase](https://emojibase.dev),
 [emoji-data](https://github.com/iamcal/emoji-data) and [emojilib](https://github.com/muan/emojilib). Their
 licenses are in [crates/deck-emoji/data](crates/deck-emoji/data), and the packages install them with the program.
+
+Which language a text is in comes from the frequencies of words and letters in the sentences of
+[Tatoeba](https://tatoeba.org) (CC BY 2.0 FR), and the names and languages of keyboard layouts from
+[xkeyboard-config](https://www.freedesktop.org/wiki/Software/XKeyboardConfig/). Their licenses are in
+[crates/deck-layout/data](crates/deck-layout/data), and the packages install them, too.
 
 ## License
 

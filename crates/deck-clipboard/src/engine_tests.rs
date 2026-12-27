@@ -1145,3 +1145,133 @@ fn a_backend_can_be_replaced_after_it_was_lost() {
     other.copy(Content::text("seen"));
     assert_eq!(setup.texts(), ["seen"]);
 }
+
+const A_WHILE: Duration = Duration::from_secs(60);
+
+#[test]
+fn only_the_next_copy_is_skipped_and_nobody_is_told() {
+    let setup = Setup::new(Config::default());
+    let events = setup.engine.subscribe();
+    let before = setup.fake.changes();
+    let skip = setup.engine.skip_next(A_WHILE);
+    setup.copy("asked for");
+    // The application fills the clipboard once more, for another format.
+    setup.copy("asked for");
+    assert!(setup.texts().is_empty());
+    assert!(setup.fake.asked().is_empty(), "it is not even read");
+    assert!(setup.fake.changes() > before);
+    assert!(events.is_empty());
+    assert_eq!(setup.engine.status().skipped, None);
+
+    std::thread::sleep(SAME_COPY + Duration::from_millis(20));
+    setup.copy("by the user");
+    drop(skip);
+    assert_eq!(setup.texts(), ["by the user"]);
+}
+
+#[test]
+fn copies_are_kept_after_the_time_to_skip_one() {
+    let setup = Setup::new(Config::default());
+    drop(setup.engine.skip_next(A_WHILE));
+    setup.copy("after it was dropped");
+    let _skip = setup.engine.skip_next(Duration::from_millis(1));
+    std::thread::sleep(Duration::from_millis(5));
+    setup.copy("too late for it");
+    assert_eq!(setup.texts(), ["too late for it", "after it was dropped"]);
+}
+
+#[test]
+fn what_is_told_late_is_skipped_by_when_it_was_copied() {
+    let setup = Setup::new(Config::default());
+    let offer = |at| Offer {
+        selection: Selection::Clipboard,
+        types: vec![TEXT.to_owned()],
+        sensitive: false,
+        source: Focus::default(),
+        at,
+    };
+    let wants = |at| {
+        !Recorder::wants(&setup.engine.shared, &offer(at))
+            .unwrap()
+            .is_empty()
+    };
+    let earlier = Instant::now();
+    let first = setup.engine.skip_next(A_WHILE);
+    let during_first = Instant::now();
+    drop(first);
+    let between = Instant::now();
+    let second = setup.engine.skip_next(A_WHILE);
+    let during_second = Instant::now();
+    assert!(wants(earlier), "the user copied it before");
+    assert!(!wants(during_first));
+    assert!(wants(between) || between == during_second);
+    assert!(!wants(during_second));
+    drop(second);
+}
+
+#[test]
+fn a_selection_is_skipped_as_long_as_a_copy_would_be() {
+    let config = Config {
+        primary: true,
+        ..Config::default()
+    };
+    let setup = Setup::new(config);
+    let skip = setup.engine.skip_next(A_WHILE);
+    setup.fake.select(Some("one"));
+    setup.copy("asked for");
+    setup.fake.select(Some("two"));
+    assert!(setup.texts().is_empty());
+    drop(skip);
+    setup.fake.select(Some("three"));
+    assert_eq!(setup.texts(), ["three"]);
+}
+
+#[test]
+fn a_secret_is_skipped_like_everything_else() {
+    let setup = Setup::new(passwords(Passwords::Always));
+    let _skip = setup.engine.skip_next(A_WHILE);
+    copy_secret(&setup, "hunter2");
+    assert!(setup.list().is_empty());
+}
+
+#[test]
+fn changes_count_what_others_copied() {
+    let setup = Setup::new(Config::default());
+    let fake = &setup.fake;
+    let mut last = fake.changes();
+    let mut has_changed = || std::mem::replace(&mut last, fake.changes()) != fake.changes();
+    setup.copy("one");
+    assert!(has_changed());
+    setup.copy("one");
+    assert!(has_changed(), "the same thing once more");
+    fake.set(&Content::text("ours"), false).unwrap();
+    assert!(!has_changed());
+    fake.copy(Content::text("old").with("application/x-kde-onlyReplaceEmpty", *b"1"));
+    assert!(!has_changed(), "a clipboard manager filled it again");
+    fake.select(Some("selected"));
+    assert!(!has_changed());
+    copy_secret(&setup, "hunter2");
+    assert!(has_changed());
+}
+
+#[test]
+fn the_selected_text_is_read_unless_it_is_a_secret_or_too_long() {
+    let fake = Fake::new();
+    assert_eq!(fake.primary_text().unwrap(), None);
+    fake.select(Some("ghbdtn"));
+    assert_eq!(fake.primary_text().unwrap().as_deref(), Some("ghbdtn"));
+    fake.select(None);
+    assert_eq!(fake.primary_text().unwrap(), None);
+    fake.copy_as(Content::text("hunter2"), true, None, Selection::Primary);
+    let refused = fake.primary_text().unwrap_err();
+    assert!(matches!(
+        refused,
+        ClipboardError::NotKept(Skipped::Sensitive)
+    ));
+    fake.select(Some(&"a".repeat(crate::backend::MAX_SELECTED + 1)));
+    let refused = fake.primary_text().unwrap_err();
+    assert!(matches!(
+        refused,
+        ClipboardError::NotKept(Skipped::TooLarge)
+    ));
+}

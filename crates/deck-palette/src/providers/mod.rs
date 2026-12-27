@@ -4,6 +4,7 @@ mod ai;
 mod applications;
 mod calculator;
 mod commands;
+pub mod layout;
 mod quick_links;
 mod settings;
 mod suggestions;

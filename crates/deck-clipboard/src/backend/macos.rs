@@ -187,10 +187,32 @@ fn mimes(types: &[String]) -> Vec<String> {
     mimes.map(str::to_owned).collect()
 }
 
+/// What is known of the change count.
+struct Count {
+    /// The last one that was seen.
+    seen: isize,
+    /// When that was.
+    at: Instant,
+    /// How often another application changed it.
+    others: u64,
+}
+
+impl Count {
+    /// Notes the change count that the pasteboard has now. Call it with the pasteboard, so that it is
+    /// not older than what was noted already.
+    fn note(&mut self, now: isize, ours: isize) {
+        if std::mem::replace(&mut self.seen, now) != now {
+            self.at = Instant::now();
+            self.others += u64::from(now != ours);
+        }
+    }
+}
+
 /// The pasteboard of macOS.
 pub(super) struct MacOs {
     /// The change count after this process filled the pasteboard.
     ours: Arc<AtomicIsize>,
+    count: Arc<Mutex<Count>>,
     stop: Sender<()>,
     stopped: Receiver<()>,
     thread: Mutex<Option<std::thread::JoinHandle<()>>>,
@@ -215,6 +237,11 @@ impl MacOs {
         let (stop, stopped) = flume::bounded(1);
         Ok(Self {
             ours: Arc::new(AtomicIsize::new(-1)),
+            count: Arc::new(Mutex::new(Count {
+                seen: with_pasteboard(|pasteboard| pasteboard.changeCount()),
+                at: Instant::now(),
+                others: 0,
+            })),
             stop,
             stopped,
             thread: Mutex::default(),
@@ -230,6 +257,7 @@ impl Backend for MacOs {
     fn watch(&self, sink: Arc<dyn Sink>) -> Result<()> {
         let watcher = Watcher {
             ours: self.ours.clone(),
+            count: self.count.clone(),
             stopped: self.stopped.clone(),
             seen: with_pasteboard(|pasteboard| pasteboard.changeCount()),
             sink,
@@ -244,6 +272,9 @@ impl Backend for MacOs {
 
     fn set(&self, content: &Content, passing: bool) -> Result<PutId> {
         let is_set = with_pasteboard(|pasteboard| {
+            // What another application copied since the last look.
+            let ours = self.ours.load(Ordering::Relaxed);
+            self.count.lock().note(pasteboard.changeCount(), ours);
             let count = pasteboard.clearContents();
             // The watcher may look before the content is there.
             self.ours.store(count, Ordering::Relaxed);
@@ -296,6 +327,14 @@ impl Backend for MacOs {
         Ok(with_pasteboard(read_all))
     }
 
+    fn changes(&self) -> u64 {
+        with_pasteboard(|pasteboard| {
+            let mut count = self.count.lock();
+            count.note(pasteboard.changeCount(), self.ours.load(Ordering::Relaxed));
+            count.others
+        })
+    }
+
     fn has(&self, put: PutId) -> bool {
         let count = with_pasteboard(|pasteboard| pasteboard.changeCount());
         count.cast_unsigned() as u64 == put.0
@@ -324,6 +363,7 @@ impl Drop for MacOs {
 /// The thread that looks at the change count.
 struct Watcher {
     ours: Arc<AtomicIsize>,
+    count: Arc<Mutex<Count>>,
     stopped: Receiver<()>,
     seen: isize,
     sink: Arc<dyn Sink>,
@@ -332,18 +372,23 @@ struct Watcher {
 impl Watcher {
     fn run(mut self) {
         while let Err(flume::RecvTimeoutError::Timeout) = self.stopped.recv_timeout(INTERVAL) {
-            let now = with_pasteboard(|pasteboard| pasteboard.changeCount());
+            let (now, at) = with_pasteboard(|pasteboard| {
+                let now = pasteboard.changeCount();
+                let mut count = self.count.lock();
+                count.note(now, self.ours.load(Ordering::Relaxed));
+                (now, count.at)
+            });
             if now == self.seen {
                 continue;
             }
             self.seen = now;
             if now != self.ours.load(Ordering::Relaxed) {
-                self.read(now);
+                self.read(now, at);
             }
         }
     }
 
-    fn read(&self, count: isize) {
+    fn read(&self, count: isize, at: Instant) {
         let focus = self.sink.focus();
         let (types, source) = with_pasteboard(|pasteboard| {
             let types = types_of(pasteboard);
@@ -366,6 +411,7 @@ impl Watcher {
                 }),
                 None => focus,
             },
+            at,
         };
         let wants = self.sink.offered(&offer);
         if wants.is_empty() {
@@ -391,6 +437,25 @@ impl Watcher {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_changes_of_others_count() {
+        let mut count = Count {
+            seen: 5,
+            at: Instant::now(),
+            others: 0,
+        };
+        count.note(5, -1);
+        assert_eq!(count.others, 0);
+        count.note(6, -1);
+        count.note(6, -1);
+        assert_eq!(count.others, 1);
+        // Put there here.
+        count.note(7, 7);
+        assert_eq!(count.others, 1);
+        count.note(9, 7);
+        assert_eq!(count.others, 2);
+    }
 
     #[test]
     fn types_are_translated() {

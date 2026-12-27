@@ -1,4 +1,4 @@
-//! The applications to choose from, by the names that macros know them by.
+//! The applications to choose from, by the names that lists of apps know them by.
 
 use super::picker::Choice;
 use crate::services::Services;
@@ -6,7 +6,7 @@ use crate::shell::APP_ID;
 use deck_input::FocusedWindow;
 use deck_routing::NodeClass;
 
-/// The name of a window's application for a macro: its process, or what the system calls it.
+/// The name of a window's application for a list: its process, or what the system calls it.
 pub fn name_of(window: &FocusedWindow) -> Option<String> {
     let executable = || {
         let name = window.executable.as_ref()?.file_name()?;
@@ -95,6 +95,7 @@ mod tests {
             pid: None,
             process: process.map(Into::into),
             executable: path.map(Into::into),
+            ..FocusedWindow::default()
         };
         let name = |window: FocusedWindow| name_of(&window);
         assert_eq!(

@@ -12,6 +12,9 @@
 //! | Windows | `GetForegroundWindow`, `SetWinEventHook` | events | not run on this OS yet |
 //! | macOS | `NSWorkspace`, Accessibility | every 250 ms | not run on this OS yet |
 //!
+//! All of them tell whether the window is full screen; GNOME guesses, unless a recent version of the
+//! extension "Window Calls" says so.
+//!
 //! GNOME lets only its own programs see windows, so an extension has to help there; the error says
 //! which. Other Wayland desktops have no backend and return an `Unsupported` error.
 
@@ -47,9 +50,42 @@ pub struct FocusedWindow {
     pub process: Option<String>,
     /// The program file. Missing when the system does not let this process see it.
     pub executable: Option<PathBuf>,
+    /// The system's own id of the window, which stays while it is open. `None` where the desktop
+    /// does not tell, and on macOS.
+    pub id: Option<String>,
+    /// Whether it covers the whole screen, like most games, also those that are only a window without a
+    /// frame. `None` where the desktop does not tell, and in most [lists](WindowWatcher::windows).
+    pub fullscreen: Option<bool>,
+}
+
+/// Which window it is, to find out later whether it is still the same one. Two are equal if the
+/// system's ids and the applications are; without ids, all windows of a process are one. A new title
+/// makes no difference.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub struct WindowKey {
+    id: Option<String>,
+    pid: Option<u32>,
+    app_id: String,
+}
+
+/// Without the application, so that a log does not tell what somebody uses.
+impl std::fmt::Debug for WindowKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("WindowKey")
+    }
 }
 
 impl FocusedWindow {
+    /// Which window it is. `None` if nothing tells what application it belongs to.
+    pub fn key(&self) -> Option<WindowKey> {
+        let has_process = self.process.as_deref().is_some_and(|name| !name.is_empty());
+        (has_process || !self.app_id.is_empty()).then(|| WindowKey {
+            id: self.id.clone(),
+            pid: self.pid,
+            app_id: self.app_id.clone(),
+        })
+    }
+
     /// Whether this is a window of the application with that name, for rules like "only in
     /// Firefox". It compares with the app id, its last part (`firefox` for `org.mozilla.firefox`),
     /// the process name and the program file. Case and a final `.exe` do not matter.
@@ -85,6 +121,12 @@ pub trait WindowWatcher: Send + Sync {
     /// Starts to report changes of the focus and of the focused window's title. The first item is
     /// the window that is focused now.
     fn watch(&self) -> Result<WindowEvents>;
+
+    /// Whether [`FocusedWindow::fullscreen`] is a guess from the size of the window. Then a maximized
+    /// window can count as full screen where there is no panel.
+    fn guesses_fullscreen(&self) -> bool {
+        false
+    }
 
     /// The windows that are open now, for a list to choose a program from. On macOS these are the
     /// applications with an icon in the Dock, without titles. A desktop that does not tell returns
@@ -163,7 +205,13 @@ impl WindowEvents {
 }
 
 /// Runs something once when dropped.
-struct StopGuard(Option<Box<dyn FnOnce() + Send + Sync>>);
+pub(crate) struct StopGuard(Option<Box<dyn FnOnce() + Send + Sync>>);
+
+impl StopGuard {
+    pub(crate) fn new(stop: impl FnOnce() + Send + Sync + 'static) -> Self {
+        Self(Some(Box::new(stop)))
+    }
+}
 
 impl Drop for StopGuard {
     fn drop(&mut self) {
@@ -196,7 +244,7 @@ fn events(stop: impl FnOnce() + Send + Sync + 'static) -> (Publisher, WindowEven
     let publisher = Publisher { sender, last: None };
     let events = WindowEvents {
         receiver,
-        _stop: StopGuard(Some(Box::new(stop))),
+        _stop: StopGuard::new(stop),
     };
     (publisher, events)
 }
@@ -217,7 +265,7 @@ fn watch_thread<T: Send + Sync + 'static>(
     let handle = is_ready
         .recv()
         .map_err(|_| crate::InputError::service("the window watcher", "it ended"))??;
-    events._stop = StopGuard(Some(Box::new(move || stop(handle))));
+    events._stop = StopGuard::new(move || stop(handle));
     Ok(events)
 }
 
@@ -290,6 +338,32 @@ mod tests {
             ..FocusedWindow::default()
         };
         assert!(notepad.is_app("notepad"));
+    }
+
+    #[test]
+    fn a_window_stays_the_same_with_a_new_title() {
+        let window = FocusedWindow {
+            app_id: "org.kde.kate".into(),
+            title: "a".into(),
+            pid: Some(1),
+            id: Some("{1}".into()),
+            ..FocusedWindow::default()
+        };
+        let key = |change: fn(&mut FocusedWindow)| {
+            let mut other = window.clone();
+            change(&mut other);
+            other.key()
+        };
+        assert_eq!(key(|it| it.title = "b".into()), window.key());
+        assert_eq!(key(|it| it.fullscreen = Some(true)), window.key());
+        assert_ne!(key(|it| it.id = Some("{2}".into())), window.key());
+        assert_ne!(key(|it| it.pid = Some(2)), window.key());
+        assert_eq!(
+            key(|it| it.app_id.clear()),
+            None,
+            "nobody knows whose it is"
+        );
+        assert_eq!(format!("{:?}", window.key()), "Some(WindowKey)");
     }
 
     #[test]

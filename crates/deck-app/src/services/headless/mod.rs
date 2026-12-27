@@ -13,8 +13,8 @@
 //!
 //! # Testing a page
 //!
-//! The helpers for windows need the feature `test-support`, which the tests of this crate have on
-//! by its own dev-dependency on itself. Tests are written with [`gpui_kit::test`]:
+//! All of this needs the feature `test-support`, which the tests of this crate have on by its own
+//! dev-dependency on itself. Tests are written with [`gpui_kit::test`]:
 //!
 //! ```ignore
 //! use rizzy_deck::pages::mixer::MixerPage;
@@ -43,6 +43,11 @@
 //! | Simulated keys and mouse | [`Headless::typed`] |
 //! | The clipboard, for texts copied by [`Input::copy`](super::Input::copy) | [`Headless::copied`] |
 //! | The clipboard, for its history and for pasting | [`Headless::clipboard`] |
+//! | The keyboard layouts | [`Headless::layouts`], none until a test sets them up |
+//! | The modifiers that the user holds | [`Headless::held`], none |
+//! | The keyboard that is read to fix what was just typed | `Headless::keyboard`, with its own clock, lock screen and password fields |
+//! | The focused window | Off, or [`Headless::desktop`] |
+//! | An application that copies and pastes | [`FakeEditor`] |
 //! | Opening addresses, files and programs, also from macros | [`Headless::opened`] |
 //! | The installed programs | None, or those of [`Headless::install_apps`] |
 //! | Screens, windows and cameras | [`FakeScreens`]: one of each, with a test pattern |
@@ -61,23 +66,24 @@
 //! [`Backends::discord`] a [`deck_sunbird::Receiver`] whose
 //! [`ReceiverConfig::endpoint`](deck_sunbird::ReceiverConfig::endpoint) is that address.
 
+mod editor;
 mod fakes;
 mod radial;
-#[cfg(any(test, feature = "test-support"))]
 mod window;
 
+pub use editor::{FakeDesktop, FakeEditor};
 pub use fakes::{Answer, FakeCamera, FakeScreens, FakeSound};
 pub use radial::FakeRadial;
-#[cfg(any(test, feature = "test-support"))]
 pub use window::settle;
 
+use super::nothing::palette;
 use super::state::lock;
 use super::{
-    Backends, ExperimentalSettings, GlobalKeys, PlaybackSystem, PluginKit, Request, Services,
+    Backends, ExperimentalSettings, GlobalKeys, PlaybackSystem, PluginKit, ReaderMaker, Request,
+    Services,
 };
 use deck_clipboard::backend::fake::Fake as FakeClipboard;
 use deck_core::bus::Bus;
-use deck_core::command::CommandRegistry;
 use deck_core::flume::{self, Receiver, Sender};
 use deck_core::keys::Modifiers;
 use deck_core::paths::{Paths, PathsError};
@@ -89,10 +95,11 @@ use deck_hotkeys::{
     HotkeyStatus, MoreModifiers, RawEvent,
 };
 use deck_input::Simulator;
+use deck_input::layouts::FakeLayouts;
+use deck_palette::PaletteDeps;
 use deck_palette::apps::App;
 use deck_palette::cache::Catalog;
 use deck_palette::open::{CommandLine, OpenError, Opener};
-use deck_palette::{PaletteDeps, Start};
 use deck_recorder::RecorderSettings;
 use deck_recorder::takes::{
     self,
@@ -138,6 +145,14 @@ pub struct Headless {
     pub copied: Copied,
     /// The clipboard.
     pub clipboard: FakeClipboard,
+    /// The keyboard layouts. None is set up until a test does it.
+    pub layouts: FakeLayouts,
+    /// The modifiers that the user holds; `None` for a system that does not tell.
+    pub held: Arc<Mutex<Option<Modifiers>>>,
+    /// The keyboard that the user types on, for fixing what was just typed.
+    pub keyboard: deck_typing::FakeSource,
+    /// The focused window, for [`Backends::windows`], which is off otherwise.
+    pub desktop: FakeDesktop,
     /// The screens, windows and cameras.
     pub screens: FakeScreens,
     /// The files of recordings, as the player reads them.
@@ -197,6 +212,10 @@ impl Headless {
             opened,
             copied: Copied::default(),
             clipboard: FakeClipboard::new(),
+            layouts: FakeLayouts::new(Vec::new()),
+            held: Arc::new(Mutex::new(Some(Modifiers::NONE))),
+            keyboard: deck_typing::FakeSource::new(),
+            desktop: FakeDesktop::default(),
             screens,
             writer: FakeWriter::new(&media),
             media,
@@ -227,6 +246,8 @@ impl Headless {
         let paths = self.services.paths.clone();
         let settings = self.services.settings.clone();
         let clipboard = self.clipboard.clone();
+        let layouts = self.layouts.clone();
+        let held = self.held.clone();
         let (copied, screens) = (self.copied.clone(), self.screens.clone());
         let (media, writer) = (self.media.clone(), self.writer.clone());
         Backends {
@@ -253,6 +274,9 @@ impl Headless {
                 Ok(())
             })),
             clipboard_history: Some(Arc::new(move || Ok(Arc::new(clipboard.clone())))),
+            layouts: Some(Arc::new(move || Ok(Arc::new(layouts.clone())))),
+            held_modifiers: Some(Arc::new(move || Ok(*lock(&held)))),
+            typing: self.reader(),
             macros: Some(Arc::new(fakes::FakeComputer(self.opened.clone()))),
             radial: Some(self.radial.system()),
             ai: Some(Arc::new(move || {
@@ -272,6 +296,14 @@ impl Headless {
         }
     }
 
+    /// Never the real one: a test does not read the keyboard of whoever runs it.
+    fn reader(&self) -> Option<ReaderMaker> {
+        let keyboard = self.keyboard.clone();
+        Some(Arc::new(move |layouts, own, shortcuts| {
+            deck_typing::Typing::with_fake(keyboard.clone(), Some(layouts), own, shortcuts)
+        }))
+    }
+
     /// Starts these back ends and waits for them.
     pub fn run(&mut self, backends: Backends) -> Result<(), HeadlessError> {
         self.services.start(backends);
@@ -286,26 +318,6 @@ impl Headless {
 impl Drop for Headless {
     fn drop(&mut self) {
         self.services.shutdown();
-    }
-}
-
-/// What the palette searches without a system: commands and settings, no programs and no network.
-pub(super) fn palette(
-    settings: SettingsStore,
-    commands: CommandRegistry,
-    _: &Paths,
-) -> PaletteDeps {
-    PaletteDeps {
-        settings,
-        commands,
-        shortcut_of: None,
-        calculator: None,
-        fetch: None,
-        opener: Arc::new(Opened::default()),
-        apps: Catalog::fixed(Vec::new()),
-        browsers: Catalog::fixed(Vec::new()),
-        usage_file: None,
-        start: Start::default(),
     }
 }
 

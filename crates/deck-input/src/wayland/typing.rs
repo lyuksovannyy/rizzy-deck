@@ -105,6 +105,7 @@ impl WaylandTypist {
 
     /// Types the text and returns once the compositor has handled it.
     pub fn type_text(&mut self, text: &str, delay: Duration) -> Result<()> {
+        let _keymap = super::KEYMAP.lock();
         match &self.device {
             Device::Kwin(device) => {
                 for character in text.chars() {

@@ -536,10 +536,12 @@ impl Render for ShortcutField {
 
 /// Records with the shortcuts service, if it can.
 fn record_globally(window: &Window, cx: &mut Context<ShortcutField>) -> Option<Task<()>> {
-    let shortcuts = &Services::global(cx).shortcuts;
+    let services = Services::global(cx);
+    let shortcuts = &services.shortcuts;
     if !shortcuts.can_capture() {
         return None;
     }
+    let unread = services.typing.recording();
     let capture = match shortcuts.start_capture(PATIENCE) {
         Ok(capture) => capture,
         Err(error) => {
@@ -557,6 +559,7 @@ fn record_globally(window: &Window, cx: &mut Context<ShortcutField>) -> Option<T
         };
         // Before another recording starts, which this would cancel otherwise.
         drop(capture);
+        drop(unread);
         // Fails when the window was closed meanwhile.
         let _ = field.update_in(cx, |field, window, cx| {
             field.record_global(result, window, cx);

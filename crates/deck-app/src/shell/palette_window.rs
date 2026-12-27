@@ -11,9 +11,9 @@
 //! remembered for that.
 
 use super::{APP_ID, Shell, Slot, clipboard_window, emoji_window};
-use crate::palette::{After, PaletteEvent, PaletteView, SubView};
-use crate::services::Services;
+use crate::palette::{self, After, PaletteEvent, PaletteView, SubView};
 use crate::services::input::{HAND_OVER, LOOK, LOOKS};
+use crate::services::{Services, TextToFix};
 use crate::system::{foreground, native_window};
 use crate::theme::{self, radius};
 use deck_ext::{ExtensionSurface, Target};
@@ -91,6 +91,8 @@ pub(super) fn show_popup(popup: Popup, cx: &mut App) {
         }
     }
     *popup.slot(cx) = Slot::Opening;
+    let unread = Services::global(cx).typing.popup();
+    (cx.global_mut::<Shell>().unread).push((popup.name, unread));
     cx.spawn(async move |cx| {
         let kinds = cx.update(|cx| window_kinds(cx));
         for kind in kinds {
@@ -113,7 +115,10 @@ pub(super) fn show_popup(popup: Popup, cx: &mut App) {
                 Err(error) => log::warn!("{} did not open as {kind:?}: {error:#}", popup.name),
             }
         }
-        cx.update(|cx| *popup.slot(cx) = Slot::Closed);
+        cx.update(|cx| {
+            *popup.slot(cx) = Slot::Closed;
+            give_back(popup, cx);
+        });
     })
     .detach();
 }
@@ -159,15 +164,34 @@ fn bring_to_front(popup: Popup, window: WindowHandle<Root>, cx: &mut App) {
 /// Shows a panel of an extension in the palette, which opens if it has to.
 pub(super) fn show_panel(target: Target, cx: &mut App) {
     cx.global_mut::<Shell>().panel = Some(target);
+    show_with(push_panel, cx);
+}
+
+/// Shows the view that fixes the keyboard layout of this text in the palette, which opens if it has
+/// to.
+pub(super) fn fix_text(text: TextToFix, cx: &mut App) {
+    cx.global_mut::<Shell>().fix = Some(text);
+    show_with(open_fix, cx);
+}
+
+/// Opens the palette, or does this in the one that is open.
+fn show_with(act: fn(&mut PaletteView, &mut Window, &mut Context<PaletteView>), cx: &mut App) {
     if let Slot::Open(window) = &cx.global::<Shell>().palette {
         // Fails when the window is closing already.
         let _ = window.clone().update(cx, |root, window, cx| {
             if let Ok(view) = root.view().clone().downcast::<PaletteView>() {
-                view.update(cx, |view, cx| push_panel(view, window, cx));
+                view.update(cx, |view, cx| act(view, window, cx));
             }
         });
     }
     show(cx);
+}
+
+/// Shows the view for the text that waits, if any.
+fn open_fix(view: &mut PaletteView, window: &mut Window, cx: &mut Context<PaletteView>) {
+    if let Some(text) = cx.global_mut::<Shell>().fix.take() {
+        view.open_search(palette::fix_layout(text), window, cx);
+    }
 }
 
 /// Shows the panel that waits, if any.
@@ -193,6 +217,8 @@ fn push_panel(view: &mut PaletteView, window: &mut Window, cx: &mut Context<Pale
 
 /// Closes the palette if it is open.
 pub(super) fn hide(cx: &mut App) {
+    // Not for the next time.
+    cx.global_mut::<Shell>().fix = None;
     hide_popup(PALETTE, cx);
 }
 
@@ -201,6 +227,26 @@ pub(super) fn hide_popup(popup: Popup, cx: &mut App) {
     let slot = std::mem::replace(popup.slot(cx), Slot::Closed);
     if let Slot::Open(window) = slot {
         close(window, cx);
+    }
+    give_back(popup, cx);
+}
+
+/// Says whether what is typed from now on is typed in the popup.
+fn keyboard_changed(popup: Popup, has_keyboard: bool, cx: &App) {
+    let unread = &cx.global::<Shell>().unread;
+    if let Some((_, window)) = unread.iter().find(|(name, _)| *name == popup.name) {
+        match has_keyboard {
+            true => window.has_keyboard(),
+            false => window.lost_keyboard(),
+        }
+    }
+}
+
+fn give_back(popup: Popup, cx: &mut App) {
+    let unread = &mut cx.global_mut::<Shell>().unread;
+    if let Some(at) = unread.iter().position(|(name, _)| *name == popup.name) {
+        let (_, window) = unread.remove(at);
+        super::give_back(window, cx);
     }
 }
 
@@ -284,8 +330,12 @@ fn open(popup: Popup, kind: WindowKind, cx: &mut App) -> Task<Result<WindowHandl
             if is_layer {
                 theme::Frame::set_layer(root, cx);
             }
+            if window.is_window_active() {
+                keyboard_changed(popup, true, cx);
+            }
             // The first change is the window getting the focus.
             cx.observe_window_activation(window, move |_, window, cx| {
+                keyboard_changed(popup, window.is_window_active(), cx);
                 if !window.is_window_active() {
                     log::debug!("{} lost the focus", popup.name);
                     cx.defer(move |cx| hide_popup(popup, cx));
@@ -316,6 +366,7 @@ fn build(window: &mut Window, cx: &mut App) -> Entity<Root> {
     view.update(cx, |view, cx| {
         view.focus(window, cx);
         push_panel(view, window, cx);
+        open_fix(view, window, cx);
     });
     cx.new(|cx| Root::new(view, window, cx))
 }

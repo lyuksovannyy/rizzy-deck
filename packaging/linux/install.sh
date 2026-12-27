@@ -16,12 +16,12 @@ if [[ -f "$HERE/rizzy-deck.svg" ]]; then
   # Unpacked from the archive that scripts/build-tarball.sh makes: everything is beside this script.
   PROGRAM="$HERE/rizzy-deck"
   PICTURE="$HERE/rizzy-deck.svg"
-  LICENSES="$HERE/licenses"
+  license() { echo "$HERE/licenses/$2"; } # crate, file
 else
   ROOT="$(cd "$HERE/../.." && pwd)"
   PROGRAM="${CARGO_TARGET_DIR:-$ROOT/target}/release/rizzy-deck"
   PICTURE="$ROOT/packaging/rizzy-deck.svg"
-  LICENSES="$ROOT/crates/deck-emoji/data"
+  license() { echo "$ROOT/crates/$1/data/$2"; }
 fi
 PREFIX="${PREFIX:-$HOME/.local}"
 DEST="${DESTDIR:-}$PREFIX"
@@ -30,8 +30,10 @@ BINARY="$DEST/bin/rizzy-deck"
 ENTRY="$DEST/share/applications/rizzy-deck.desktop"
 ICON="$DEST/share/icons/hicolor/scalable/apps/rizzy-deck.svg"
 
-# The names and aliases in the emoji picker are under these, which ask to come along.
+# The names and aliases in the emoji picker, and what recognizes texts typed in the wrong keyboard layout,
+# are under these, which ask to come along.
 NOTICES="$DEST/share/licenses/rizzy-deck"
+NOTICE_NAMES=(emoji-unicode.txt emoji-aliases.txt layout-tatoeba.txt layout-xkb.txt)
 
 refresh() {
   # Not needed to work, but a running desktop may see the change sooner.
@@ -60,9 +62,11 @@ case "${1:-}" in
     ;;
   --uninstall)
     rm -f "$BINARY" "$ENTRY" "$ICON"
-    rm -f "$NOTICES/emoji-unicode.txt" "$NOTICES/emoji-aliases.txt"
     # Of an installation that was cut off.
-    rm -f "$BINARY.new" "$ENTRY.new" "$ICON.new" "$NOTICES/emoji-unicode.txt.new" "$NOTICES/emoji-aliases.txt.new"
+    rm -f "$BINARY.new" "$ENTRY.new" "$ICON.new"
+    for name in "${NOTICE_NAMES[@]}"; do
+      rm -f "$NOTICES/$name" "$NOTICES/$name.new"
+    done
     # Only if they are empty. The other folders are ordinary ones that programs share.
     rmdir "$NOTICES" "$DEST/share/licenses" 2>/dev/null || true
     refresh
@@ -106,8 +110,10 @@ echo "Files:"
 put 755 "$BUILT" "$BINARY"
 put 644 "$WORK/entry" "$ENTRY"
 put 644 "$PICTURE" "$ICON"
-put 644 "$LICENSES/LICENSE-UNICODE.txt" "$NOTICES/emoji-unicode.txt"
-put 644 "$LICENSES/LICENSE-ALIASES.txt" "$NOTICES/emoji-aliases.txt"
+put 644 "$(license deck-emoji LICENSE-UNICODE.txt)" "$NOTICES/emoji-unicode.txt"
+put 644 "$(license deck-emoji LICENSE-ALIASES.txt)" "$NOTICES/emoji-aliases.txt"
+put 644 "$(license deck-layout LICENSE-TATOEBA.txt)" "$NOTICES/layout-tatoeba.txt"
+put 644 "$(license deck-layout LICENSE-XKB.txt)" "$NOTICES/layout-xkb.txt"
 if [[ "$CHANGED" == yes ]]; then
   refresh
   echo "Installed."

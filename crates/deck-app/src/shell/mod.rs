@@ -18,7 +18,8 @@ use crate::bridge;
 use crate::cli::RemoteCommand;
 use crate::emoji::EmojiStart;
 use crate::pages::{self, settings};
-use crate::services::{Request, Services, deliver_place};
+use crate::services::input::{HAND_OVER, LOOK, LOOKS};
+use crate::services::{OwnWindow, Request, Services, TextToFix, deliver_place, fix_layout};
 use crate::system::tray::{Status, Tray};
 use crate::theme::{self, ActiveTokens as _, Tokens};
 use deck_core::command::Invocation;
@@ -51,6 +52,8 @@ struct Shell {
     palette: Slot,
     clipboard: Slot,
     emoji: Slot,
+    /// For each popup that is open or on its way, by its name: nothing that is typed is read.
+    unread: Vec<(&'static str, OwnWindow)>,
     /// The page the main window shows, or shows next.
     page: &'static str,
     /// Whether the main window that is opening was asked to show that page, and not just to open.
@@ -61,6 +64,8 @@ struct Shell {
     start: Option<EmojiStart>,
     /// A panel of an extension for the palette that is opening.
     panel: Option<deck_ext::Target>,
+    /// A text whose keyboard layout the palette that is opening is to fix.
+    fix: Option<TextToFix>,
     /// Where the main window was.
     bounds: Option<WindowBounds>,
     tray: Option<Tray>,
@@ -82,11 +87,13 @@ pub fn install(requests: Receiver<Request>, cx: &mut App) {
         palette: Slot::Closed,
         clipboard: Slot::Closed,
         emoji: Slot::Closed,
+        unread: Vec::new(),
         page: pages::all()[0].id,
         direct: false,
         greeted: false,
         start: None,
         panel: None,
+        fix: None,
         bounds: None,
         tray: None,
         quits: None,
@@ -158,6 +165,9 @@ fn handle(request: Request, cx: &mut App) {
             _ if start != EmojiStart::default() => emoji_window::show(start, cx),
             _ => emoji_window::hide(cx),
         },
+        Request::FixText(text) => palette_window::fix_text(text, cx),
+        Request::FixLayout => fix_layout(cx),
+        Request::GiveBack(window) => drop(window),
         Request::ShowWindow => main_window::show(cx),
         Request::HideAll => {
             palette_window::hide(cx);
@@ -193,6 +203,24 @@ fn handle(request: Request, cx: &mut App) {
             }
         }
     }
+}
+
+/// Lets what is typed be read again once a window of ours has given the keyboard back. A command that was
+/// run in it comes first.
+pub(crate) fn give_back(window: OwnWindow, cx: &mut App) {
+    // The window goes only after this.
+    window.gives_back();
+    cx.spawn(async move |cx| {
+        cx.background_executor().timer(HAND_OVER).await;
+        for _ in 0..LOOKS {
+            if cx.update(|cx| Services::global(cx).input.focus().is_settled()) {
+                break;
+            }
+            cx.background_executor().timer(LOOK).await;
+        }
+        cx.update(|cx| Services::global(cx).request(Request::GiveBack(window)));
+    })
+    .detach();
 }
 
 fn carry_out(command: RemoteCommand, cx: &mut App) -> Result<(), String> {

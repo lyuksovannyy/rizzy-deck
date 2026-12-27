@@ -5,8 +5,8 @@ use std::ffi::OsStr;
 use std::fmt;
 
 /// The environment variable that keeps the app away from input devices. With any value but an empty
-/// one or `0`, no virtual keyboard or mouse is created, nothing is simulated, no mouse is grabbed
-/// and no hook that swallows input is installed. For running the app next to somebody's work.
+/// one or `0`, no virtual keyboard or mouse is created, nothing is simulated, no mouse is grabbed,
+/// no hook that swallows input is installed, and no key is read. For running the app next to somebody's work.
 pub const NO_INPUT_DEVICES_ENV: &str = "RIZZY_DECK_NO_INPUT_DEVICES";
 
 /// Whether this process may create, grab and simulate input devices; see [`NO_INPUT_DEVICES_ENV`].

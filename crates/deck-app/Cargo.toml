@@ -38,7 +38,7 @@ default = ["tsx", "pipewire"]
 tsx = ["deck-ext/tsx"]
 pipewire = ["deck-capture/pipewire"]
 # Helpers for tests that open windows; see `services::headless`. Never in a build for users.
-test-support = ["gpui-kit/test-support", "deck-hotkeys/testing"]
+test-support = ["gpui-kit/test-support", "deck-hotkeys/testing", "deck-input/testing", "deck-typing/testing"]
 
 [dependencies]
 deck-ai = { path = "../deck-ai" }
@@ -51,6 +51,7 @@ deck-emoji = { path = "../deck-emoji" }
 deck-ext = { path = "../deck-ext" }
 deck-hotkeys = { path = "../deck-hotkeys" }
 deck-input = { path = "../deck-input" }
+deck-layout = { path = "../deck-layout" }
 deck-macos = { path = "../deck-macos" }
 deck-macros = { path = "../deck-macros" }
 deck-math = { path = "../deck-math" }
@@ -60,6 +61,7 @@ deck-recorder = { path = "../deck-recorder" }
 deck-routing = { path = "../deck-routing" }
 deck-soundboard = { path = "../deck-soundboard" }
 deck-sunbird = { path = "../deck-sunbird" }
+deck-typing = { path = "../deck-typing" }
 deck-vcam = { path = "../deck-vcam" }
 gpui-kit.workspace = true
 # Pictures for GPUI: frames of the recorder's preview, and avatars, which are PNG.
@@ -128,6 +130,7 @@ objc2-foundation = "0.3"
 objc2-quartz-core = { version = "0.3", features = ["CALayer"] }
 
 [dev-dependencies]
+deck-layout = { path = "../deck-layout", features = ["testing"] }
 serde_json = "1"
 gpui-kit = { workspace = true, features = ["test-support"] }
 # Turns the feature on for the tests in tests/ and the examples.

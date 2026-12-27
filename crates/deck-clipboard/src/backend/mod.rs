@@ -7,6 +7,7 @@
 use crate::content::{Content, Want};
 use crate::error::{ClipboardError, Result, Skipped};
 use crate::ignore::Focus;
+use crate::role::Role;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -25,6 +26,9 @@ mod x11;
 /// More than this is not kept from a clipboard that is to be put back; the formats that fit are.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 const MAX_SAVED: usize = 64 * 1024 * 1024;
+
+/// The longest text that [`Backend::primary_text`] reads, in bytes.
+pub const MAX_SELECTED: usize = 1024 * 1024;
 
 /// Which of the two clipboards that Linux has.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -61,6 +65,20 @@ pub struct Offer {
     /// The application that did it, as far as the system says so, or else [`Sink::focus`] at the
     /// moment when it happened: reading may take a while, and the user goes on meanwhile.
     pub source: Focus,
+    /// When it was put there, as far as the backend knows. Reading waits for slow applications, so
+    /// this may be a while ago.
+    pub at: Instant,
+}
+
+impl Offer {
+    /// Whether nobody copied this: a program offers again what was there before.
+    pub fn is_reoffer(&self) -> bool {
+        is_reoffer(&self.types)
+    }
+}
+
+fn is_reoffer(types: &[String]) -> bool {
+    types.iter().any(|name| Role::of(name) == Role::Reoffer)
 }
 
 /// What became of one [`Want`].
@@ -155,6 +173,27 @@ pub trait Backend: Send + Sync {
     /// Reads what is on the clipboard.
     fn current(&self) -> Result<Current>;
 
+    /// Counts what other applications copied to the clipboard, from [`Backend::watch`] on. What is
+    /// put there with [`Backend::set`] is not in it, nor what a clipboard manager
+    /// [offers again](Role::Reoffer), nor the primary selection.
+    ///
+    /// Only for telling whether something was copied since the last look, also the same thing once
+    /// more: where the system counts the formats, one copy may be several.
+    fn changes(&self) -> u64;
+
+    /// The text that is selected now, whether or not it was copied: that of
+    /// [`Selection::Primary`]. `None` if nothing is, or something without a text.
+    ///
+    /// A text that its application marks as a secret is not read, and one of more than
+    /// [`MAX_SELECTED`] bytes is not either; both are [`ClipboardError::NotKept`].
+    fn primary_text(&self) -> Result<Option<String>> {
+        Err(deck_core::platform::PlatformError::unsupported(
+            "Reading the selected text",
+            "only Linux hands out the selected text without copying it",
+        )
+        .into())
+    }
+
     /// Whether what this [`Backend::set`] put there is still there.
     fn has(&self, put: PutId) -> bool;
 
@@ -227,10 +266,36 @@ fn offer_of(content: &Content, passing: bool) -> Content {
     offered
 }
 
+/// The format to read a selected text in, and the most of it. `None` if it has no plain text.
+#[cfg(target_os = "linux")]
+fn text_wanted(types: &[String]) -> Option<Want> {
+    let keep = crate::content::Keep {
+        max_text: MAX_SELECTED,
+        ..Default::default()
+    };
+    let mut wants = crate::content::choose(types, &keep).into_iter();
+    wants.find(|want| want.mime == crate::content::TEXT)
+}
+
+/// The text of what was read for [`text_wanted`].
+#[cfg(target_os = "linux")]
+fn selected_text(data: Result<Vec<u8>, Unread>) -> Result<Option<String>> {
+    match data {
+        Ok(data) => {
+            let text = crate::content::decode_text(&data);
+            Ok(Some(text).filter(|text| !text.is_empty()))
+        }
+        Err(Unread::TooLarge) => Err(ClipboardError::NotKept(Skipped::TooLarge)),
+        Err(Unread::Failed) => Err(ClipboardError::Service(
+            "the application did not hand over the selected text".to_owned(),
+        )),
+    }
+}
+
 /// What was read of the clipboard is all of it but the notes.
 #[cfg(target_os = "linux")]
 fn is_content(name: &str) -> bool {
-    crate::role::Role::of(name) == crate::role::Role::Content
+    Role::of(name) == Role::Content
 }
 
 impl From<Unread> for Skipped {
