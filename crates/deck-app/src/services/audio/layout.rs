@@ -2,7 +2,7 @@
 
 use deck_audio::{
     AudioError, ChannelConfig, ChannelId, DeviceId, DeviceList, DeviceSelection, Direction, MixId,
-    MixerConfig, MixerHandle, SPLIT_KEY, SendConfig, Side, SoloScope, SourceConfig,
+    MixerConfig, MixerHandle, ROUTES_KEY, SPLIT_KEY, SendConfig, Side, SoloScope, SourceConfig,
 };
 use deck_core::color::Rgb;
 use deck_core::renamed;
@@ -20,6 +20,10 @@ const FOR_OTHERS: &str = "soundboard.stream";
 
 /// The icon that the application gives it.
 const SOUNDBOARD_ICON: &str = "music";
+
+/// The channel of the [routes](crate::services::Routes), until the user calls it something else.
+const ROUTES: &str = "App Router";
+const ROUTES_ICON: &str = "route";
 
 /// An output of the deck that applications play into, as the mixer sees it.
 #[derive(Debug, Clone, PartialEq)]
@@ -480,6 +484,7 @@ fn joined(
         joined: others.and(user).map(|user| user.id),
         former_names,
         muted_sides,
+        hidden: false,
     })
 }
 
@@ -498,6 +503,30 @@ pub(super) fn furnish(mixer: &MixerHandle, is_new: bool) -> Result<(), AudioErro
         mixer.add_channel(channel)?;
     }
     Ok(())
+}
+
+/// Adds the channel of the routes behind that of the soundboard, unless it is there already, wherever the
+/// user has put it. It is no reason to have no mixer: one that is full goes without.
+pub(super) fn furnish_routes(mixer: &MixerHandle) -> Result<(), AudioError> {
+    if mixer.channel_for_key(ROUTES_KEY).is_some() {
+        return Ok(());
+    }
+    let mut channel = ChannelConfig::new(ROUTES, SourceConfig::push(ROUTES_KEY));
+    channel.icon = Some(ROUTES_ICON.into());
+    let id = match mixer.add_channel(channel) {
+        Ok(id) => id,
+        Err(AudioError::LimitReached { .. }) => {
+            log::warn!("the mixer is full, so the routes have no channel in it");
+            return Ok(());
+        }
+        Err(error) => return Err(error),
+    };
+    let config = mixer.config();
+    let mut channels = config.channels.iter();
+    match channels.position(|channel| channel.source.is_split()) {
+        Some(soundboard) => mixer.move_channel(id, soundboard + 1),
+        None => Ok(()),
+    }
 }
 
 /// What the channel of a well-known route looks like.
@@ -942,6 +971,60 @@ mod tests {
         let cable = Some("{0.0.0.00000000}.{a}");
         let feed = mix_output(&config, &DeckDevice::MicrophoneFeed, cable, &list);
         assert_eq!(feed, Some(DeviceId::new(id)));
+    }
+
+    /// The channel of the routes comes into a mixer from before there was one, behind the soundboard, and
+    /// stays where the user puts it.
+    #[test]
+    fn the_routes_get_a_channel_behind_the_soundboard() {
+        let old = r#"{ "version": 2, "next_channel_id": 9, "channels": [
+            { "id": 2, "name": "Game", "source": { "type": "tone", "frequency": 1, "level_db": 0 } },
+            { "id": 3, "name": "Soundboard", "source": { "type": "push", "key": "soundboard" } },
+            { "id": 8, "name": "App Router", "muted": true,
+              "source": { "type": "tone", "frequency": 1, "level_db": 0 } } ] }"#;
+        let offline = offline();
+        let mixer = offline.handle();
+        let old: MixerConfig = deck_core::serde_json::from_str(old).unwrap();
+        mixer.apply_config(old.clone()).unwrap();
+        furnish(&mixer, false).unwrap();
+        furnish_routes(&mixer).unwrap();
+        let ids = || -> Vec<u64> {
+            let channels = mixer.config().channels;
+            channels.iter().map(|channel| channel.id.0).collect()
+        };
+        assert_eq!(ids(), [2, 3, 9, 8]);
+        let new = mixer.channel(ChannelId(9)).unwrap();
+        assert_eq!((new.name.as_str(), new.muted), (ROUTES, false));
+        assert_eq!((new.monitor.gain_db, new.linked), (0.0, true));
+        let config = mixer.config();
+        for channel in old.sanitized().channels {
+            assert_eq!(config.channel(channel.id), Some(&channel));
+        }
+        // It is on no way that a route could come back by.
+        let ways = mixer_paths(&config, &DeviceList::default(), true, |_| None);
+        let is_soundboard = |way: &MixerPath| way.from == MixerEnd::Sound(DeckSound::Soundboard);
+        assert!(
+            !ways.is_empty() && ways.iter().all(is_soundboard),
+            "{ways:?}"
+        );
+
+        mixer.move_channel(ChannelId(9), 0).unwrap();
+        furnish_routes(&mixer).unwrap();
+        assert_eq!(ids(), [9, 2, 3, 8]);
+    }
+
+    #[test]
+    fn a_full_mixer_goes_without_a_channel_for_the_routes() {
+        let offline = offline();
+        let mixer = offline.handle();
+        furnish(&mixer, true).unwrap();
+        while mixer.config().channels.len() < deck_audio::MAX_CHANNELS {
+            let channel = ChannelConfig::new("Tone", SourceConfig::None);
+            mixer.add_channel(channel).unwrap();
+        }
+        let before = mixer.config();
+        furnish_routes(&mixer).unwrap();
+        assert_eq!(mixer.config(), before);
     }
 
     #[test]

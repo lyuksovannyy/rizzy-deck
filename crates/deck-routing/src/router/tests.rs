@@ -1,9 +1,12 @@
 use super::*;
 use crate::device::{Capabilities, DeviceSpec};
+use crate::family::tests::FakeProcesses;
+use crate::family::{Processes, launcher_of};
 use crate::graph::tests::{add_node, link};
 use crate::graph::{Defaults, NodeClass, Volume};
 use crate::mic::{MicControl, MicRules};
 use crate::ownership::{OwnerTag, stale_devices};
+use crate::rules::RoutingRule;
 
 /// An audio server in memory, whose streams go to the default device by themselves.
 struct Fake {
@@ -12,6 +15,8 @@ struct Fake {
     next: Mutex<u64>,
     owner: OwnerTag,
     capabilities: Capabilities,
+    /// What the streams belong to that have a process id.
+    processes: Arc<FakeProcesses>,
     calls: Mutex<Vec<String>>,
     /// Those that played into a sink when it was removed. WirePlumber asks them to pause.
     paused: Mutex<Vec<String>>,
@@ -66,6 +71,7 @@ impl Fake {
             next: Mutex::new(100),
             owner: OwnerTag::current("test"),
             capabilities,
+            processes: Arc::default(),
             calls: Mutex::default(),
             paused: Mutex::default(),
             gate: Mutex::default(),
@@ -132,6 +138,13 @@ impl Fake {
             settle(g, node);
             node
         })
+    }
+
+    /// A stream of the process with this number.
+    fn add_of(&self, name: &str, class: NodeClass, process: u32) -> NodeId {
+        let id = self.add(name, class);
+        self.change(|g| g.nodes.get_mut(&id).unwrap().app.process_id = Some(process));
+        id
     }
 
     fn device_of(&self, stream: NodeId) -> Vec<String> {
@@ -271,6 +284,9 @@ impl RoutingBackend for Fake {
     }
     fn graph(&self) -> Arc<Graph> {
         self.live.get()
+    }
+    fn processes(&self) -> Arc<dyn Processes> {
+        self.processes.clone()
     }
     fn snapshot(&self) -> Result<Graph> {
         Ok(self.graph.lock().clone())
@@ -565,7 +581,9 @@ fn a_device_that_vanishes_is_created_again() {
     let router = start(&fake, RoutingConfig::default());
     let id = router.devices()[&DeckDevice::Stream].node;
     fake.change(|g| remove_node(g, id));
-    eventually(|| router.devices()[&DeckDevice::Stream].node != id);
+    // For a moment there is none.
+    let now = || Some(router.devices().get(&DeckDevice::Stream)?.node);
+    eventually(|| now().is_some_and(|node| node != id));
 }
 
 #[test]
@@ -613,6 +631,162 @@ fn rules_apply_to_streams_as_they_appear_and_are_undone() {
     config.rules.clear();
     router.set_config(config);
     eventually(|| fake.device_of(third) == ["speakers"]);
+}
+
+#[test]
+fn the_rule_that_moved_a_stream_is_known() {
+    let fake = Fake::new();
+    let off = RoutingRule {
+        enabled: false,
+        ..RoutingRule::playback("Spotify", DeviceRef::Stream)
+    };
+    let router = start(
+        &fake,
+        with_rules(vec![
+            off,
+            RoutingRule::playback("Alarm", DeviceRef::Default),
+            RoutingRule::playback("Spotify", music()),
+            RoutingRule::playback("Other", DeviceRef::Stream).copying(),
+        ]),
+    );
+    let events = router.subscribe();
+    let spotify = fake.add("Spotify", NodeClass::PlaybackStream);
+    let alarm = fake.add("Alarm", NodeClass::PlaybackStream);
+    fake.add("Other", NodeClass::PlaybackStream);
+    let user = RuleOwner::User;
+    let both = Why::from([(spotify, user(2)), (alarm, user(1))]);
+    // The place in the list of the user, also with rules that are off.
+    eventually(|| router.why() == both);
+    assert!(events.try_iter().any(|e| e == RouterEvent::WhyChanged));
+    router.reconcile();
+    router.reconcile();
+    assert!(!events.try_iter().any(|e| e == RouterEvent::WhyChanged));
+
+    // Somebody else has moved it.
+    let speakers = fake.live.get().node_by_name("speakers").unwrap().id;
+    let device = fake
+        .live
+        .get()
+        .node_by_name("test.channel.music")
+        .unwrap()
+        .id;
+    fake.move_stream(spotify, Some(speakers)).unwrap();
+    router.reconcile();
+    assert_eq!(router.why(), [(alarm, user(1))].into());
+    fake.move_stream(spotify, Some(device)).unwrap();
+    router.reconcile();
+    assert_eq!(router.why(), both);
+    // By hand, even to the same device.
+    router.move_stream(spotify, Some(&music())).unwrap();
+    router.reconcile();
+    assert_eq!(router.why(), [(alarm, user(1))].into());
+    router.move_stream(spotify, None).unwrap();
+    router.reconcile();
+    assert_eq!(router.why(), both);
+
+    reconfigure(&router, |config| drop(config.rules.remove(0)));
+    assert_eq!(router.why(), [(spotify, user(1)), (alarm, user(0))].into());
+    // Without a session manager nothing is decided.
+    fake.change(|g| g.has_session_manager = false);
+    eventually(|| router.why().is_empty());
+    fake.change(|g| g.has_session_manager = true);
+    eventually(|| router.why().len() == 2);
+    reconfigure(&router, |config| config.enabled = false);
+    assert!(router.why().is_empty());
+}
+
+/// Steam with one game: 10 and 20. The game plays.
+fn with_a_game(fake: &Fake) -> NodeId {
+    let processes = &fake.processes;
+    processes.start(10, 1, 100, "steam", &["/usr/lib/steam/steam"]);
+    processes.start(20, 10, 200, "peak", &["/opt/peak"]);
+    fake.add_of("PEAK", NodeClass::PlaybackStream, 20)
+}
+
+#[test]
+fn a_rule_for_a_launcher_takes_its_games() {
+    let fake = Fake::new();
+    let first = with_a_game(&fake);
+    let other = fake.add("Spotify", NodeClass::PlaybackStream);
+    let steam = RoutingRule::playback("Steam", music());
+    let router = start(&fake, with_rules(vec![steam.clone()]));
+    assert_eq!(fake.device_of(first), ["speakers"]);
+    assert!(fake.processes.looks.lock().is_empty(), "nobody asks");
+    assert!(!*fake.processes.remembers.lock());
+
+    reconfigure(&router, |config| {
+        config.rules = vec![steam.clone().with_children()];
+    });
+    eventually(|| fake.device_of(first) == ["test.channel.music"]);
+    assert_eq!(fake.device_of(other), ["speakers"]);
+    assert_eq!(router.why(), [(first, RuleOwner::User(0))].into());
+    assert!(*fake.processes.remembers.lock());
+
+    // It opens another stream after Steam has ended.
+    fake.processes.end(10);
+    let second = fake.add_of("PEAK", NodeClass::PlaybackStream, 20);
+    eventually(|| fake.device_of(second) == ["test.channel.music"]);
+    assert_eq!(fake.device_of(first), ["test.channel.music"]);
+
+    reconfigure(&router, |config| config.rules.clear());
+    eventually(|| fake.device_of(first) == ["speakers"] && fake.device_of(second) == ["speakers"]);
+    assert!(!*fake.processes.remembers.lock());
+}
+
+/// The first rule in the list decides, whichever is the narrower one.
+#[test]
+fn launcher_rules_have_their_place_in_the_list() {
+    let fake = Fake::new();
+    let game = with_a_game(&fake);
+    let own = RoutingRule::playback("PEAK", DeviceRef::Channel("system".into()));
+    let steam = RoutingRule::playback("Steam", music()).with_children();
+    let router = start(&fake, with_rules(vec![own.clone(), steam.clone()]));
+    eventually(|| fake.device_of(game) == ["test.channel.system"]);
+    reconfigure(&router, |config| {
+        config.rules = vec![steam.clone(), own.clone()];
+    });
+    eventually(|| fake.device_of(game) == ["test.channel.music"]);
+    // "Leave this game alone" in front of it.
+    let alone = RoutingRule::playback("PEAK", DeviceRef::Default);
+    reconfigure(&router, |config| config.rules = vec![alone, steam.clone()]);
+    eventually(|| fake.device_of(game) == ["speakers"]);
+    assert_eq!(router.why(), [(game, RuleOwner::User(0))].into());
+    // Copies are for what it starts as well.
+    reconfigure(&router, |config| config.rules = vec![steam.copying()]);
+    eventually(|| fake.device_of(game) == ["speakers", "test.channel.music"]);
+}
+
+/// Steam records its games itself. Only a rule for that program may give it a microphone instead.
+#[test]
+fn a_launcher_rule_leaves_recordings_of_an_output_alone() {
+    let fake = Fake::new();
+    with_a_game(&fake);
+    let voice = fake.add_of("Voice", NodeClass::RecordingStream, 20);
+    let video = fake.add_of("Video", NodeClass::RecordingStream, 20);
+    fake.change(|g| g.nodes.get_mut(&video).unwrap().captures_monitor = true);
+    let rule = RoutingRule::recording("Steam", DeviceRef::Microphone).with_children();
+    let config = RoutingConfig {
+        system_microphone: false,
+        ..with_rules(vec![rule])
+    };
+    let router = start(&fake, config);
+    eventually(|| fake.device_of(voice) == ["test.microphone"]);
+    assert_eq!(fake.device_of(video), ["mic"]);
+    assert_eq!(router.why(), [(voice, RuleOwner::User(0))].into());
+}
+
+#[test]
+fn whoever_asks_is_told_what_started_an_application() {
+    let fake = Fake::new();
+    let game = with_a_game(&fake);
+    let other = fake.add("Spotify", NodeClass::PlaybackStream);
+    let router = start(&fake, RoutingConfig::default());
+    let families = router.families();
+    assert!(!families.contains_key(&other));
+    let graph = fake.live.get();
+    let app = &graph.nodes[&game].app;
+    let launcher = launcher_of(app, families.get(&game).map(|f| &**f));
+    assert_eq!(launcher.map(|l| l.name), Some("Steam"));
 }
 
 #[test]
@@ -1078,7 +1252,8 @@ fn a_paused_stream_is_routed_when_it_plays() {
     });
     eventually(|| fake.calls("move App") == 1);
     router.reconcile();
-    assert!(events.is_empty(), "nothing has moved yet");
+    let told: Vec<_> = events.try_iter().collect();
+    assert_eq!(told, [RouterEvent::WhyChanged], "nothing has moved yet");
     fake.change(|g| settle(g, app));
     let event = events.recv_timeout(Duration::from_secs(5)).unwrap();
     assert!(matches!(event, RouterEvent::Routed { app, .. } if app == "App"));

@@ -49,9 +49,9 @@ that is muted in the stream mix. Otherwise everything is in the video twice, and
 
 ## Routes
 
-A route in the mixer sends the sound of a program, a microphone or a device somewhere else. Windows has no way to
-connect programs directly, so the deck records the source (process loopback for a program) and plays it to the
-destination, which adds some tens of milliseconds, and only while the deck runs.
+A route on the page App Router sends the sound of a program, a microphone or a device somewhere else. Windows has
+no way to connect programs directly, so the deck records the source (process loopback for a program) and plays it
+to the destination, which adds some tens of milliseconds, and only while the deck runs.
 
 - To an output: works without a driver.
 - Into the microphone of a program, or as a microphone of its own: needs a virtual cable that nothing else uses,
@@ -115,11 +115,11 @@ One pass on Windows 10 and one on Windows 11, as unit tests cannot tell:
    the cable is the default again. After quitting, and after ending the program in the Task Manager and starting
    it again with the switch off, the real microphone is back. Muted with Rizzy Deck's shortcut, the voice is
    gone and a sound is still heard; muted in Settings, both are gone and the Soundboard page offers "Unmute".
-7. Routes, in the mixer: a program to a second output, heard on both; the same with "Keep it audible" off, for
-   which the program is moved to a spare cable. A program to the microphone of another one with VB-CABLE: the
-   other program is moved to the cable's input, hears the first, and has its own microphone again when the route
-   is off or the deck quits. Each route's meter, and what it says without a cable. The delay between the
-   original and the copy, which should be some tens of milliseconds.
+7. Routes, on the page App Router: a program to a second output, heard on both; the same with "Keep it audible"
+   off, for which the program is moved to a spare cable. A program to the microphone of another one with
+   VB-CABLE: the other program is moved to the cable's input, hears the first, and has its own microphone again
+   when the route is off or the deck quits. Each route's meter, and what it says without a cable. The delay
+   between the original and the copy, which should be some tens of milliseconds.
 8. The camera in the Camera app, a browser and Discord; in the picker of a 32-bit program, too.
 9. Capturing displays, windows and a camera, with two displays of the same model. Windows does not ask for each
    source, so "Not shared" in the recorder means that Settings > Privacy & security does not allow it: turn off
@@ -133,15 +133,23 @@ One pass on Windows 10 and one on Windows 11, as unit tests cannot tell:
     taken. A picked emoji arrives in the app that was in front, and what was on the clipboard is as before.
     Windows has no flags, so those show as letters.
 13. A macro that runs a script (`.cmd`), a document and a shortcut, without a console window.
-14. Fix Keyboard Layout with a US and a Russian layout: `ghbdtn vbh` selected in the Notepad becomes `привет мир`,
+14. Ctrl and the wheel over a fader: one notch is one decibel, also after another number of lines, or "One screen
+    at a time", was chosen for the wheel under Settings > Mouse, and with a touchpad. With Shift as well it is a
+    tenth, also after the characters of a sideways turn were changed.
+15. A rule for "Steam" with `with_children = true`, with a cable for the channel: a game started from Steam goes there,
+    also when Steam is closed before the game plays its first sound, and also one in a second library on another
+    drive. The same with the Epic Games Launcher and GOG Galaxy, whose names and folders were written from memory.
+    While there is such a rule, a thread looks at the list of processes every two seconds: it should not show in
+    the Task Manager.
+16. Fix Keyboard Layout with a US and a Russian layout: `ghbdtn vbh` selected in the Notepad becomes `привет мир`,
     the layout switches and the clipboard is as before; the other way round; a dead key of a layout such as
     US International; nothing is pressed in the Windows Terminal, a console window and mintty, with or without a
     selection; a program that runs as administrator is told as such. Nothing happens in a game that has the
     display for itself, in one with a borderless window and in a browser after F11, within a second of the
     change; a maximized window, also with a taskbar that hides itself, and the desktop are not full screen.
-15. The page Scan says that no picture of the screen can be taken on Windows yet, and "Copy Text from the
+17. The page Scan says that no picture of the screen can be taken on Windows yet, and "Copy Text from the
     Screen" and "Scan a QR Code on the Screen" show a message with the same words.
-16. Fixing what you just typed, after switching it on under Settings, Keyboard layout fixing; see
+18. Fixing what you just typed, after switching it on under Settings, Keyboard layout fixing; see
     [below](#fixing-what-you-just-typed).
 
 ## Fixing what you just typed

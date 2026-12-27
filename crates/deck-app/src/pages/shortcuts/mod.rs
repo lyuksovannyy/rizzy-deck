@@ -902,7 +902,9 @@ mod tests {
     #[test]
     fn owners_lead_to_their_pages() {
         assert_eq!(owner_title("macros"), "Macros");
-        assert_eq!(owner_title("voices"), "Mixer");
+        assert_eq!(owner_title("voices"), "Voice Changer");
+        assert_eq!(owner_title("routing"), "App Router");
+        assert_eq!(owner_title("audio"), "Mixer");
         assert_eq!(owner_title("someone"), "Set by someone");
     }
 }

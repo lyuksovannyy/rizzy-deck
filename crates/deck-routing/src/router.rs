@@ -13,10 +13,11 @@ use crate::backend::{GraphEvent, MoveOutcome, RoutingBackend};
 use crate::config::{DeckDevice, RoutingConfig};
 use crate::device::VirtualDevice;
 use crate::error::{Result, RoutingError};
+use crate::family::{Families, StreamFamilies};
 use crate::graph::{Direction, Graph, Node, NodeId, PortId, pair_ports};
 use crate::ownership::{DEFAULT_NAMESPACE, process_start};
-use crate::route::{AudioRoute, CarryJob, RouteStatus};
-use crate::rules::{DeviceRef, PlannedRoute, RouteMode, RoutingRule, plan_routes};
+use crate::route::{AudioRoute, CarryJob, RouteMaster, RouteStatus};
+use crate::rules::{ActiveRule, DeviceRef, PlannedRoute, RouteMode, RuleKind, RuleOwner, decide};
 use deck_core::bus::Bus;
 use deck_core::fs::Loaded;
 use deck_core::paths::Paths;
@@ -122,6 +123,8 @@ pub enum RouterEvent {
     },
     /// Something is new about the routes: ask [`Router::route_statuses`] and [`Router::carry_jobs`].
     RoutesChanged,
+    /// Something is new about which rules have put streams where they are: ask [`Router::why`].
+    WhyChanged,
     /// [`Router::system_microphone`] is different now.
     SystemMicrophone(SystemMicrophone),
     /// [`Router::microphone_mute`] is different now.
@@ -164,6 +167,11 @@ struct Inner {
     devices: Arc<Mutex<Arc<DeviceMap>>>,
     /// How the routes are doing. Only held for a moment.
     seen: Mutex<Seen>,
+    /// See [`Router::why`]. Only held for a moment.
+    why: Mutex<Why>,
+    /// What the applications were started by. Held for the time it takes to ask the system, which is some
+    /// milliseconds.
+    families: Mutex<Families>,
     events: Bus<RouterEvent>,
     /// Makes the worker look at the graph.
     wake: flume::Sender<()>,
@@ -185,6 +193,7 @@ struct Inner {
 }
 
 type DeviceMap = BTreeMap<DeckDevice, VirtualDevice>;
+type Why = BTreeMap<NodeId, RuleOwner>;
 
 /// The devices that are for use. Every change is there at once for those who do not wait for the
 /// router, so that nobody is given a device which is being removed.
@@ -412,12 +421,14 @@ impl Router {
         let _ = wake.try_send(());
         let state = State::default();
         let inner = Arc::new(Inner {
+            families: Mutex::new(Families::new(backend.processes())),
             backend,
             options,
             config: Mutex::new(config),
             devices: state.devices.shown.clone(),
             state: Mutex::new(state),
             seen: Mutex::default(),
+            why: Mutex::default(),
             events: Bus::new(),
             wake,
             stop: AtomicBool::new(false),
@@ -496,6 +507,42 @@ impl Router {
         }
         drop(config);
         self.inner.wake();
+    }
+
+    /// Changes the level and mute of all routes together, without trying again what failed. To all of them it
+    /// is what [`Self::set_route_level`] is to one. Returns at once.
+    pub fn set_route_master(&self, master: RouteMaster) {
+        let mut config = self.inner.config.lock();
+        if std::mem::replace(&mut config.route_master, master) == master {
+            return;
+        }
+        drop(config);
+        self.inner.wake();
+    }
+
+    /// The rule of [`RoutingConfig::rules`] that has put a stream where it plays or records, or that
+    /// leaves it where the system puts it. Returns at once.
+    ///
+    /// A stream is not in here if no rule is about it, or if something else comes first: an
+    /// [`AudioRoute`], or somebody who has moved it, here or in the mixer of the system. Rules that copy
+    /// are not in here either.
+    ///
+    /// This is as of the last look at the graph and the configuration, which is a moment after either
+    /// has changed. [`RouterEvent::WhyChanged`] says when to ask again.
+    pub fn why(&self) -> BTreeMap<NodeId, RuleOwner> {
+        self.inner.why.lock().clone()
+    }
+
+    /// What the applications that play or record now were started by, for
+    /// [`RoutingRule::matches`](crate::RoutingRule::matches) and [`launcher_of`](crate::launcher_of).
+    /// Streams without a process that is known are not in here.
+    ///
+    /// This asks the system about processes it has not seen, so call it outside of the UI thread. The
+    /// router itself asks only while a rule for a launcher is on.
+    pub fn families(&self) -> StreamFamilies {
+        let graph = self.inner.backend.graph();
+        let mut families = self.inner.families.lock();
+        families.of_streams(&graph, std::process::id())
     }
 
     /// Brings the audio graph in line with the configuration now and returns everything that does
@@ -741,6 +788,7 @@ impl Inner {
             self.note(&mut state.failed, MANAGER, "route audio", error);
             self.tell_resolved(state);
             self.suspend_routes(&config);
+            self.show_why(Why::default());
             return state.errors(Vec::new());
         }
         state.failed.remove(MANAGER);
@@ -1238,18 +1286,21 @@ impl Inner {
         let planned = self.plan_audio_routes(&graph, config, state, false);
         let forced = route_moves(&planned);
         let mut rules = if config.enabled {
-            config.effective_rules()
+            config.active_rules()
         } else {
             Vec::new()
         };
-        rules.retain(|rule| rule.enabled);
+        rules.retain(|active| active.rule.enabled);
         self.check_rules(&graph, config, &mut rules, state);
-        let mut plan = plan_routes(&graph, &rules, std::process::id(), |device, direction| {
+        let own = std::process::id();
+        let families = self.families_for(&graph, &rules);
+        let mut decision = decide(&graph, &families, &rules, own, |device, direction| {
             resolve(&graph, config, state, device, direction)
         });
-        self.plan_direct_recorders(&graph, config, state, &mut plan);
+        self.plan_direct_recorders(&graph, config, state, &mut decision);
+        let planned_moves = decision.planned.into_iter();
         let (mut moves, copies): (Vec<_>, Vec<_>) =
-            plan.into_iter().partition(|r| r.mode == RouteMode::Move);
+            planned_moves.partition(|r| r.mode == RouteMode::Move);
         moves.retain(|rule| !forced.iter().any(|route| route.stream == rule.stream));
         moves.extend(&forced);
         let mut copies = self.wanted_copies(&graph, &moves, &copies, state);
@@ -1275,7 +1326,44 @@ impl Inner {
             && self.make_route_links(&planned, state);
         self.sync_route_copies(&planned, state);
         self.tell_routes(planned, config, state);
+        self.tell_why(decision.why, state);
         finished
+    }
+
+    /// What the applications were started by, if there is a rule that wants to know.
+    fn families_for(&self, graph: &Graph, rules: &[ActiveRule]) -> StreamFamilies {
+        let is_wanted = (rules.iter()).any(|active| active.rule.kind() == RuleKind::Launcher);
+        let mut families = self.families.lock();
+        families.remember(is_wanted);
+        match is_wanted {
+            true => families.of_streams(graph, std::process::id()),
+            false => StreamFamilies::new(),
+        }
+    }
+
+    /// Says which rules have put the streams where they are, without those that something else has
+    /// moved.
+    fn tell_why(&self, mut why: Why, state: &State) {
+        let by_process = self.backend.capabilities().moves_whole_process;
+        let graph = self.backend.graph();
+        why.retain(|stream, _| {
+            // Where a move replaces the streams, there is another look at the new ones.
+            let Some(stream) = graph.node(*stream) else {
+                return false;
+            };
+            let moved = state.moves.get(&self.key_of(stream, by_process));
+            moved.is_none_or(|m| !m.route && m.manual.is_none() && !m.is_overridden(stream))
+        });
+        self.show_why(why);
+    }
+
+    fn show_why(&self, why: Why) {
+        let mut shown = self.why.lock();
+        if *shown != why {
+            *shown = why;
+            drop(shown);
+            self.events.publish(RouterEvent::WhyChanged);
+        }
     }
 
     /// Reports the rules that cannot work, and drops those of a kind this system does not have.
@@ -1283,11 +1371,11 @@ impl Inner {
         &self,
         graph: &Graph,
         config: &RoutingConfig,
-        rules: &mut Vec<RoutingRule>,
+        rules: &mut Vec<ActiveRule>,
         state: &mut State,
     ) {
         let capabilities = self.backend.capabilities();
-        rules.retain(|rule| {
+        rules.retain(|ActiveRule { rule, .. }| {
             let (possible, key, feature, hint) = match (rule.mode, rule.direction) {
                 (RouteMode::Copy, _) => (
                     capabilities.port_links,
@@ -1314,7 +1402,8 @@ impl Inner {
             }
             possible
         });
-        for rule in rules.iter().filter(|r| r.target != DeviceRef::Default) {
+        let rules = rules.iter().map(|active| &active.rule);
+        for rule in rules.filter(|r| r.target != DeviceRef::Default) {
             let key = format!("rule {rule:?}");
             if resolve(graph, config, state, &rule.target, rule.direction).is_some() {
                 state.failed.remove(&key);
@@ -1837,6 +1926,7 @@ impl Inner {
         }
         let graph = self.backend.graph();
         self.show_routes(Seen::default());
+        self.show_why(Why::default());
         if graph.nodes.is_empty() {
             // The server is gone, and so is everything in it.
             return errors;

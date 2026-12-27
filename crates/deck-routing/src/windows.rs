@@ -58,6 +58,7 @@ use crate::error::{Result, RoutingError};
 use crate::graph::{Direction, Graph, Node, NodeClass, NodeId, NodeState, PortId, Volume};
 use crate::live::{LiveGraph, Poller};
 use std::ffi::c_void;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use undocumented::{IPolicyConfig, IPolicyFactory21H2, IPolicyFactoryDownlevel};
@@ -611,7 +612,9 @@ fn session_node(
             .ok()
             .filter(|pid| *pid != 0);
         node.app.process_id = process_id;
-        node.app.binary = process_id.and_then(process_name).unwrap_or_default();
+        node.app.program = process_id.and_then(process_path).map(PathBuf::from);
+        let file = node.app.program.as_deref().and_then(Path::file_name);
+        node.app.binary = file.map_or_else(String::new, |file| file.to_string_lossy().into_owned());
         let binary = &node.app.binary;
         node.app.name = match binary.get(..binary.len().saturating_sub(4)) {
             Some(stem) if binary.to_ascii_lowercase().ends_with(".exe") => stem.to_owned(),
@@ -629,8 +632,8 @@ fn session_node(
     Ok(node)
 }
 
-/// The file name of a process.
-fn process_name(process_id: u32) -> Option<String> {
+/// The file of the program that a process runs.
+pub(crate) fn process_path(process_id: u32) -> Option<String> {
     let mut path = [0u16; 1024];
     let mut len = path.len() as u32;
     // SAFETY: the buffer is as long as `len` says, and the handle is closed right after its use.
@@ -641,8 +644,7 @@ fn process_name(process_id: u32) -> Option<String> {
         let _ = CloseHandle(process);
         result.ok()?;
     }
-    let path = String::from_utf16_lossy(&path[..len as usize]);
-    path.rsplit('\\').next().map(str::to_owned)
+    Some(String::from_utf16_lossy(&path[..len as usize]))
 }
 
 /// When a process started, in units of 100 ns; `Some(0)` if it exists but does not tell.

@@ -1,0 +1,21 @@
+{
+  "id": "macro_7a01",
+  "name": "Quiet route",
+  "enabled": true,
+  "trigger": {
+    "shortcut": "Ctrl+Alt+K",
+    "mode": {
+      "type": "once",
+      "while_running": "ignore"
+    },
+    "pass_through": false
+  },
+  "press": [
+    {
+      "type": "invoke_command",
+      "command": "mixer.route.celeste-to-discord.toggle_mute",
+      "args": null
+    }
+  ],
+  "release": []
+}

@@ -491,6 +491,13 @@ fn applications_with_a_microphone_of_their_own_are_listed_and_moved_on_request()
     eventually(|| fake.device_of(pinned) == ["webcam"]);
     ask(true);
     eventually(|| fake.device_of(pinned) == [OURS]);
+    // A rule that leaves it alone is not what has put it there.
+    let alone = crate::rules::RoutingRule::recording("Pinned", DeviceRef::Default);
+    reconfigure(&router, |config| config.rules = vec![alone]);
+    assert_eq!(fake.device_of(pinned), [OURS]);
+    assert!(router.why().is_empty());
+    reconfigure(&router, |config| config.move_direct_recorders = false);
+    assert_eq!(router.why(), [(pinned, RuleOwner::User(0))].into());
     drop(router);
     assert_eq!(fake.device_of(pinned), ["webcam"], "back at the end");
 }

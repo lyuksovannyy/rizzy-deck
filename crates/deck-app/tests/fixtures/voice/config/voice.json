@@ -1,0 +1,13 @@
+{
+  "voice": "Robot",
+  "last": "Robot",
+  "channel": null,
+  "applied_to": 1,
+  "effects": [
+    "robot",
+    "robot",
+    "limiter"
+  ],
+  "was_off": false,
+  "bypassed": []
+}

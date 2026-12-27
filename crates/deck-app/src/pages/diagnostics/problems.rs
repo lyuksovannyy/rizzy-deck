@@ -3,10 +3,15 @@
 
 use crate::bridge;
 use crate::pages;
+use crate::pages::Page as _;
+use crate::pages::app_router::apps::is_of_route;
+use crate::pages::app_router::{AppRouterPage, View};
+use crate::pages::mixer::MixerPage;
 use crate::pages::shortcuts::{Advice, copy_button, has_commands, home, labeled};
+use crate::pages::voice_changer::VoiceChangerPage;
 use crate::services::{
-    Condition, Diagnostic, InputSettings, LayoutSettings, Request, ServiceError, ServiceId,
-    ServiceReport, Services, Severity,
+    Condition, Diagnostic, InputSettings, LayoutSettings, Request, Routing, ServiceError,
+    ServiceId, ServiceReport, Services, Severity, VoiceChanger,
 };
 use crate::system::permissions;
 use crate::theme::{ActiveTokens as _, text, u};
@@ -14,6 +19,7 @@ use crate::ui::{EntryMenu as _, ICON_GAP, ROW_INSET, SectionHeader, icon};
 use deck_core::command::CommandId;
 use deck_core::settings::Section as _;
 use deck_macos::Permission;
+use deck_routing::RoutingConfig;
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -29,6 +35,8 @@ use std::rc::Rc;
 pub(crate) enum Place {
     /// A page, by its id.
     Page(&'static str),
+    /// A part of a page, as [`Page::go_to`](crate::pages::Page::go_to) of the page knows it.
+    Part(&'static str, &'static str),
     /// A section of the settings, by its name.
     Settings(&'static str),
 }
@@ -39,7 +47,8 @@ pub(crate) fn place(service: ServiceId) -> Option<Place> {
         ServiceId::Settings => return None,
         ServiceId::Shortcuts => Place::Page("shortcuts"),
         ServiceId::Audio => Place::Page("mixer"),
-        ServiceId::Routing => Place::Settings(deck_routing::RoutingConfig::NAME),
+        // What applications see: the devices are there, and the virtual microphone.
+        ServiceId::Routing => Place::Part(AppRouterPage::ID, View::Apps.part()),
         ServiceId::Soundboard => Place::Page("soundboard"),
         ServiceId::Capture | ServiceId::VirtualCamera | ServiceId::Recorder => {
             Place::Page("recorder")
@@ -57,13 +66,31 @@ pub(crate) fn place(service: ServiceId) -> Option<Place> {
     })
 }
 
+/// Where one problem is shown again: with its service, unless a part of the service has a page of its
+/// own.
+fn place_of(problem: &Diagnostic, routing: &RoutingConfig) -> Option<Place> {
+    Some(match problem.service {
+        _ if VoiceChanger::owns(problem) => Place::Page(VoiceChangerPage::ID),
+        // The Mixer has the line about it, with what can be done.
+        ServiceId::Routing if Routing::is_about_system_microphone(problem) => {
+            Place::Page(MixerPage::ID)
+        }
+        ServiceId::Routing if is_of_route(problem, routing) => {
+            Place::Part(AppRouterPage::ID, View::Routes.part())
+        }
+        service => return place(service),
+    })
+}
+
 /// What can be done about one problem right here.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Action {
     /// Lead to the row of this command.
     ShowCommand(CommandId),
-    /// Open the page that owns the shortcut.
+    /// Open the page that owns the shortcut, or that the problem is about.
     OpenPage(&'static str),
+    /// Open that part of the page.
+    OpenPart(&'static str, &'static str),
     /// Open the desktop's list of our shortcuts.
     DesktopSettings,
     /// Turn the virtual camera on again.
@@ -76,7 +103,21 @@ pub(super) enum Action {
 
 impl Action {
     /// The best first. `refused` has the bindings that can be set in the desktop's settings.
-    fn of(problem: &Diagnostic, refused: &HashSet<String>) -> Vec<Self> {
+    fn of(problem: &Diagnostic, refused: &HashSet<String>, routing: &RoutingConfig) -> Vec<Self> {
+        let mut actions = Self::fixes(problem, refused);
+        let place_of = place_of(problem, routing);
+        // The link of the service leads somewhere else.
+        if place_of != place(problem.service) {
+            actions.extend(match place_of {
+                Some(Place::Page(id)) => Some(Self::OpenPage(id)),
+                Some(Place::Part(id, part)) => Some(Self::OpenPart(id, part)),
+                Some(Place::Settings(_)) | None => None,
+            });
+        }
+        actions
+    }
+
+    fn fixes(problem: &Diagnostic, refused: &HashSet<String>) -> Vec<Self> {
         if let Some(file) = problem.kept_file() {
             return vec![Self::OpenFile(file.to_owned())];
         }
@@ -110,6 +151,7 @@ impl Action {
         match self {
             Self::ShowCommand(id) => pages::shortcuts::show_command(id.clone(), cx),
             Self::OpenPage(id) => open(Place::Page(id), cx),
+            Self::OpenPart(id, part) => open(Place::Part(id, part), cx),
             Self::DesktopSettings => open_desktop_settings(cx),
             Self::StartCamera => start_camera(cx),
             Self::OpenFile(path) => open_file(path.clone(), cx),
@@ -120,6 +162,7 @@ impl Action {
     const fn id(&self) -> &'static str {
         match self {
             Self::DesktopSettings => "desktop-settings",
+            Self::OpenPage(_) | Self::OpenPart(..) => "open-page",
             _ => "fix",
         }
     }
@@ -130,6 +173,10 @@ impl Action {
             Self::OpenPage(id) => {
                 let title = pages::find(id).map_or(*id, |page| page.title);
                 format!("Open {title}")
+            }
+            Self::OpenPart(id, _) => {
+                let title = pages::find(id).map_or(*id, |page| page.title);
+                format!("Show in {title}")
             }
             Self::DesktopSettings => "Open desktop shortcut settings".into(),
             Self::StartCamera => "Try again".into(),
@@ -143,7 +190,7 @@ impl Place {
     /// What a link to it says.
     pub fn label(self) -> String {
         match self {
-            Self::Page(id) => {
+            Self::Page(id) | Self::Part(id, _) => {
                 let title = pages::find(id).map_or(id, |page| page.title);
                 format!("Open {title}")
             }
@@ -157,6 +204,10 @@ pub(crate) fn open(place: Place, cx: &App) {
     let services = Services::global(cx);
     services.request(match place {
         Place::Page(id) => Request::OpenPage(id.into()),
+        Place::Part(id, part) => Request::OpenAt {
+            page: id.into(),
+            part: part.into(),
+        },
         Place::Settings(name) => {
             let settings = services.settings.all_descriptors();
             let first = settings.into_iter().find(|setting| setting.section == name);
@@ -262,6 +313,7 @@ pub(super) fn render_list(
     window: &mut Window,
     cx: &mut App,
 ) -> Vec<AnyElement> {
+    let routing: RoutingConfig = Services::global(cx).settings.get();
     let mut rows = Vec::new();
     for (index, (service, problems)) in groups(list).into_iter().enumerate() {
         rows.push(header(service.title(), link_to(service), index > 0).into_any_element());
@@ -276,7 +328,7 @@ pub(super) fn render_list(
                         .into_any_element(),
                 );
             }
-            let actions: Rc<[Action]> = Action::of(&problem, refused).into();
+            let actions: Rc<[Action]> = Action::of(&problem, refused, &routing).into();
             let buttons = actions.iter().cloned().map(|action| {
                 labeled(Button::new(action.id()).outline().small(), action.label())
                     .on_click(move |_, _, cx| action.run(cx))
@@ -614,10 +666,15 @@ mod tests {
         assert_eq!(services, [(ServiceId::Input, 2), (ServiceId::Shortcuts, 2)]);
     }
 
+    fn actions(problem: &Diagnostic, refused: &[&str]) -> Vec<Action> {
+        let refused = refused.iter().map(|id| (*id).to_owned()).collect();
+        Action::of(problem, &refused, &RoutingConfig::default())
+    }
+
     #[test]
     fn a_missing_permission_leads_to_the_settings_of_the_system() {
         let mut problem = Diagnostic::warning(ServiceId::Input, "start", "no permission for keys");
-        let of = |problem: &Diagnostic| Action::of(problem, &HashSet::new());
+        let of = |problem: &Diagnostic| actions(problem, &[]);
         let wanted = [Action::Permission(Permission::Accessibility)];
         assert_ne!(of(&problem), wanted);
         problem.fix = Some(Permission::Accessibility.advice());
@@ -626,10 +683,9 @@ mod tests {
 
     #[test]
     fn a_shortcut_that_does_not_work_leads_to_where_it_is_set() {
-        let refused = HashSet::from(["command:mixer.open".to_owned()]);
         let of = |key: &str| {
             let problem = Diagnostic::warning(ServiceId::Shortcuts, key, "x");
-            Action::of(&problem, &refused)
+            actions(&problem, &["command:mixer.open"])
         };
         assert_eq!(
             of("binding:command:recorder.toggle"),
@@ -643,8 +699,51 @@ mod tests {
             ]
         );
         assert_eq!(of("binding:macros:abc"), [Action::OpenPage("macros")]);
-        assert_eq!(of("binding:voices:robot"), [Action::OpenPage("mixer")]);
+        assert_eq!(
+            of("binding:voices:robot"),
+            [Action::OpenPage("voice_changer")]
+        );
         assert_eq!(of("slow"), []);
+    }
+
+    #[test]
+    fn a_problem_of_the_voice_leads_to_its_page() {
+        let of = |problem: &Diagnostic| actions(problem, &[]);
+        let voice = Diagnostic::warning(ServiceId::Audio, "voice", "it was not saved");
+        assert_eq!(of(&voice), [Action::OpenPage("voice_changer")]);
+        assert!(pages::find("voice_changer").is_some());
+        let mixer = Diagnostic::warning(ServiceId::Audio, "save", "it was not saved");
+        assert_eq!(of(&mixer), []);
+
+        // The file is the first thing to look at.
+        let kept = PathBuf::from("config").join("voice.broken-1.json");
+        let file = deck_core::fs::SetAside {
+            file: "voice.json".into(),
+            kept: kept.clone(),
+            reason: "no end".into(),
+        };
+        let damaged = Diagnostic::set_aside(ServiceId::Audio, &file, "It is new");
+        let wanted = [Action::OpenFile(kept), Action::OpenPage("voice_changer")];
+        assert_eq!(of(&damaged), wanted);
+    }
+
+    #[test]
+    fn a_problem_of_the_routing_leads_to_where_it_is_told() {
+        assert_eq!(
+            place(ServiceId::Routing),
+            Some(Place::Part("app_router", "apps"))
+        );
+        assert!(pages::find("app_router").is_some());
+        let of = |key: &str| actions(&Diagnostic::warning(ServiceId::Routing, key, "x"), &[]);
+        // The link of the group does it.
+        assert_eq!(of("failed:create Rizzy Deck: Music"), []);
+        let routes = [Action::OpenPart("app_router", "routes")];
+        assert_eq!(
+            of("failed:make the audio route \u{201c}Game\u{201d}"),
+            routes
+        );
+        assert_eq!(routes[0].label(), "Show in App Router");
+        assert_eq!(of("system-microphone"), [Action::OpenPage("mixer")]);
     }
 
     #[test]

@@ -361,6 +361,9 @@ impl RecordingPlayer {
             return;
         }
         if export.state.is_over() {
+            if !matches!(export.state, ExportState::Saved(_)) {
+                self.on_its_way = None;
+            }
             self.look_again(cx);
         } else {
             self.follow_lock(cx);

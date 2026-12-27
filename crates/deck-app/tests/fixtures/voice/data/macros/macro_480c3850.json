@@ -1,0 +1,23 @@
+{
+  "id": "macro_480c3850",
+  "name": "Ghost",
+  "enabled": true,
+  "trigger": {
+    "shortcut": "Ctrl+Alt+K",
+    "mode": {
+      "type": "once",
+      "while_running": "ignore"
+    },
+    "pass_through": false
+  },
+  "press": [
+    {
+      "type": "invoke_command",
+      "command": "voice.set",
+      "args": {
+        "name": "ghost"
+      }
+    }
+  ],
+  "release": []
+}

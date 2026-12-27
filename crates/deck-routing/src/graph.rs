@@ -3,6 +3,7 @@
 use crate::ownership::OwnerTag;
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
 
 /// Identifies a node within a [`Graph`].
 ///
@@ -105,10 +106,28 @@ pub struct AppInfo {
     pub name: String,
     /// The name of its executable: "spotify".
     pub binary: String,
-    /// Its process id.
+    /// The id of its process on this computer. `None` where that is not known, such as for most
+    /// applications in a sandbox, which only know the number that they have in there.
     pub process_id: Option<u32>,
+    /// What the system calls it, whatever its name is: the id of a Flatpak ("com.spotify.Client"), the
+    /// `application.id` of other PipeWire clients, the bundle id of the process on macOS, which may be
+    /// that of a helper ("com.google.Chrome.helper"). Windows has none.
+    pub app_id: Option<String>,
+    /// The file of its executable, where the system tells. In a sandbox that is a path in there.
+    pub program: Option<PathBuf>,
     /// A freedesktop icon name.
     pub icon: Option<String>,
+}
+
+impl AppInfo {
+    /// Whether two streams come from the same process, or from the same sandbox where there is no
+    /// telling its processes apart.
+    pub(crate) fn is_same_process(&self, other: &Self) -> bool {
+        match (self.process_id, other.process_id) {
+            (Some(own), Some(other)) => own == other,
+            _ => self.app_id.is_some() && self.app_id == other.app_id,
+        }
+    }
 }
 
 /// A device or an application's stream.
@@ -648,6 +667,25 @@ pub(crate) mod tests {
         assert_eq!(change.added, [NodeId(2)]);
         assert_eq!(change.changed, [NodeId(3)]);
         assert!(!change.links && !change.defaults);
+    }
+
+    #[test]
+    fn a_sandbox_counts_as_one_process() {
+        let app = |process_id, app_id: Option<&str>| AppInfo {
+            process_id,
+            app_id: app_id.map(str::to_owned),
+            ..AppInfo::default()
+        };
+        let spotify = app(None, Some("com.spotify.Client"));
+        assert!(spotify.is_same_process(&spotify));
+        assert!(spotify.is_same_process(&app(Some(5), Some("com.spotify.Client"))));
+        assert!(!spotify.is_same_process(&app(None, Some("com.discordapp.Discord"))));
+        // Nothing is known about either.
+        assert!(!app(None, None).is_same_process(&app(None, None)));
+        // Two programs that use the same library for their sounds.
+        let library = Some("org.freedesktop.libcanberra");
+        assert!(!app(Some(5), library).is_same_process(&app(Some(6), library)));
+        assert!(app(Some(5), None).is_same_process(&app(Some(5), library)));
     }
 
     #[test]

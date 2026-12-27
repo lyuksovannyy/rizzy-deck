@@ -401,7 +401,7 @@ fn channels_are_offered_but_not_the_routes_and_the_desktop() {
     let audio = &app.services.audio;
     let mixer = audio.mixer().unwrap();
     let add = |name: &str, source| mixer.add_channel(ChannelConfig::new(name, source)).unwrap();
-    let routes = add("App Router", SourceConfig::push("app-router"));
+    let routes = add("App Router", SourceConfig::push(deck_audio::ROUTES_KEY));
     let tone = SourceConfig::Tone {
         frequency: 440.0,
         level_db: -20.0,

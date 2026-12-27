@@ -96,6 +96,14 @@ impl Control {
         }
     }
 
+    /// How far Ctrl and a notch of the wheel go: by 1 of what the slider shows. A fade shows tenths of a second.
+    pub const fn notch(self) -> f64 {
+        match self {
+            Self::FadeIn | Self::FadeOut => 0.1,
+            _ => 1.0,
+        }
+    }
+
     /// What it is set to, as the slider counts. What is on is 1.
     pub fn value(self, edit: &Edit, id: &str) -> f32 {
         let track = edit.track(id);
@@ -313,8 +321,8 @@ impl RecordingPlayer {
         by: By,
         cx: &mut Context<Self>,
     ) {
-        // Sliders count in steps, and that is what their values are.
-        if (control.value(&self.edit, id) - value).abs() < 0.01 {
+        // The smallest step of a slider is a hundredth: a fade that is turned with Shift.
+        if (control.value(&self.edit, id) - value).abs() < 0.005 {
             return;
         }
         let mut edit = self.edit.clone();

@@ -30,6 +30,7 @@ pub(crate) mod tooltip;
 mod unavailable;
 mod undo_bar;
 mod unsaved;
+pub(crate) mod wheel;
 
 pub use ask_name::ask_name;
 pub use confirm::confirm;
@@ -57,6 +58,7 @@ pub use tooltip::{ActionTooltip, SteadyTooltip};
 pub use unavailable::Unavailable;
 pub use undo_bar::{Removed, UndoBar};
 pub use unsaved::{Act, Left, Unsaved, choose};
+pub(crate) use wheel::wheel_slider;
 
 use crate::assets::icon_path;
 use crate::theme::{text, u};

@@ -867,7 +867,9 @@ fn tab_reaches_the_list_and_the_actions(cx: &mut TestAppContext) {
             stage.press(cx, "down");
         }
         steps += 1;
-        assert!(steps < 20, "Tab never came to the list");
+        // The pages in the sidebar come first.
+        let most = 20 + rizzy_deck::pages::all().len();
+        assert!(steps < most, "Tab never came to the list");
     }
 
     // A macro without actions has nothing to choose there, so Tab goes to the button.

@@ -115,7 +115,8 @@ impl MainWindow {
         })
         .detach();
         // Whoever asked for a page gets that one, and the welcome another time.
-        if shortcuts::welcome_is_due(cx) && !super::take_direct(cx) {
+        let is_direct = super::take_direct(cx);
+        if shortcuts::welcome_is_due(cx) && !is_direct {
             this.greet(page, window, cx);
         } else {
             this.open(page, window, cx);
@@ -164,6 +165,10 @@ impl MainWindow {
         // window to arrive.
         let focus = opened.focus.as_ref().unwrap_or(&self.focus);
         focus.focus(window, cx);
+        let go_to = opened.go_to.clone();
+        if let Some(part) = super::take_part(cx) {
+            go_to(&part, window, cx);
+        }
         if cx.has_global::<Shell>() {
             cx.global_mut::<Shell>().page = page.id;
         }
@@ -442,6 +447,12 @@ pub(super) fn show(cx: &mut App) {
             match opened {
                 Ok(window) if matches!(slot, Slot::Opening) => {
                     *slot = Slot::Open(window);
+                    // A page that was asked for after the view had been made.
+                    if super::take_direct(cx)
+                        && let Some(page) = pages::find(cx.global::<Shell>().page)
+                    {
+                        super::open_in(window, page, cx);
+                    }
                     cx.activate(true);
                 }
                 // Asked to hide while it was opening, or even to show again, and then another

@@ -4,6 +4,7 @@
 use super::values;
 use crate::theme::{ActiveTokens as _, text, u};
 use crate::ui::EntryMenu as _;
+use crate::ui::wheel::Turning;
 use deck_dsp::{BandShape, EqBand, ParametricEqParams};
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::menu::{PopupMenu, ShowContextMenu};
@@ -221,6 +222,53 @@ impl Graph {
         cx.emit(event);
     }
 
+    /// A box for the handle of a band.
+    fn place(band: EqBand) -> Div {
+        let db = if has_gain(band.shape) {
+            band.gain_db
+        } else {
+            0.0
+        };
+        div()
+            .absolute()
+            .left(relative(x_of(band.freq_hz)))
+            .top(relative(y_of(db)))
+            .ml(u(-HANDLE / 2.0))
+            .mt(u(-HANDLE / 2.0))
+            .size(u(HANDLE))
+    }
+
+    /// Lets Ctrl and the wheel change the gain of a band. One without a gain takes the wheel all the same.
+    fn turning(index: usize, band: EqBand, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let (shown, turned) = (cx.weak_entity(), cx.weak_entity());
+        let layer = Turning::new(
+            cx.entity_id(),
+            index,
+            move |cx| {
+                let band = (shown.upgrade()).and_then(|graph| graph.read(cx).band(index));
+                let band = band.filter(|band| has_gain(band.shape));
+                band.map_or(0.0, |band| band.gain_db.into())
+            },
+            f64::from(-GAIN)..=f64::from(GAIN),
+            1.0,
+            move |db, _, cx| {
+                // Fails when the picture is gone.
+                let _ = turned.update(cx, |this, cx| {
+                    let band = this.band(index).filter(|band| has_gain(band.shape));
+                    if let Some(EqBand { freq_hz: hz, .. }) = band {
+                        cx.emit(GraphEvent::Move {
+                            band: index,
+                            hz,
+                            db: db as f32,
+                        });
+                    }
+                });
+            },
+        )
+        .layer();
+        Self::place(band).child(layer)
+    }
+
     fn render_band(
         &self,
         index: usize,
@@ -247,19 +295,13 @@ impl Graph {
             values::format(band.freq_hz, "Hz"),
             values::format(db, "dB"),
         );
-        div()
+        Self::place(band)
             .id(("band", index))
             .role(Role::Slider)
             .aria_label(label)
             .aria_numeric_value(f64::from(db))
             .test_support()
             .tab_index(0)
-            .absolute()
-            .left(relative(x_of(band.freq_hz)))
-            .top(relative(y_of(db)))
-            .ml(u(-HANDLE / 2.0))
-            .mt(u(-HANDLE / 2.0))
-            .size(u(HANDLE))
             .rounded_full()
             .border_2()
             .border_color(color)
@@ -455,6 +497,12 @@ impl Render for Graph {
             .children(bands.iter().flat_map(|eq| {
                 (eq.params.bands.iter().enumerate())
                     .map(|(index, band)| self.render_band(index, *band, eq, cx))
+                    .collect::<Vec<_>>()
+            }))
+            // The last band is on top of the others.
+            .children(bands.iter().flat_map(|eq| {
+                (eq.params.bands.iter().enumerate().rev())
+                    .map(|(index, band)| Self::turning(index, *band, cx))
                     .collect::<Vec<_>>()
             }))
     }

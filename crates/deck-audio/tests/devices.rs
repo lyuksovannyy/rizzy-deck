@@ -336,7 +336,7 @@ mod pipewire {
         sink("test.to");
         let start = |inputs, output| {
             let backend = Box::new(SystemBackend::new());
-            Relay::start(backend, inputs, Vec::new(), output).unwrap()
+            Relay::start(backend, inputs, Vec::new(), output, 1.0, false).unwrap()
         };
         let (tx, rx) = audio_channel();
         let samples = vec![0.25; 960];

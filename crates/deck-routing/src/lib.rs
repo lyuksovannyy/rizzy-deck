@@ -11,7 +11,10 @@
 //!   [`open_backend`] opens the one for this machine.
 //! - [`Router`] keeps the graph the way a [`RoutingConfig`] (settings section "routing") wants it:
 //!   it creates the devices of the deck, applies [`RoutingRule`]s to streams as they appear, sets
-//!   the default devices, and puts everything back when dropped.
+//!   the default devices, and puts everything back when dropped. [`Router::why`] says which rule has
+//!   put a stream where it is.
+//! - A rule can be about an application and what it starts ([`RoutingRule::with_children`]): a launcher and
+//!   its games. [`Router::families`] and [`launcher_of`] say what an application was started by.
 //! - The router also makes the deck's microphone the default input of the system, and says which
 //!   real microphone the mixer has to record instead ([`Router::system_microphone`]).
 //! - [`MicControl`] and [`MicRules`] are the microphone actions of macros, with pushie's rules.
@@ -40,6 +43,7 @@
 //! | Status | main target, run and tested | written in full, not run on this OS yet | written in full, not run on this OS yet |
 //! | Virtual devices | yes | needs a driver: an installed VB-CABLE, VoiceMeeter or similar is used | mixer channels through process taps (14.6); a microphone or an output for others needs a driver: BlackHole or similar is used; aggregate and multi-output devices can be created |
 //! | Move applications | each stream | each process, through an undocumented interface | each process, into mixer channels (14.6) |
+//! | What an application starts | by its sandbox, parents, environment and folder | by its parents and folder | by its folder, bundle id and parents |
 //! | Links, copies | yes | no | no |
 //! | Routes | links in the audio server | a [`CarryJob`] for the application: it records a program or a device and plays it | a [`CarryJob`], with process taps (14.6) for applications; no other microphone for an application |
 //! | Application volume | 0 to 200 % | 0 to 100 % | with the fader of the mixer channel |
@@ -75,6 +79,7 @@ mod backend;
 mod config;
 mod device;
 mod error;
+mod family;
 mod graph;
 mod live;
 mod mic;
@@ -101,6 +106,10 @@ pub use device::{
     detect_cables, virtual_product,
 };
 pub use error::{Result, RoutingError};
+pub use family::{
+    Family, Kinship, LAUNCHERS, Launcher, Process, Processes, StreamFamilies, launcher_of,
+    system_processes,
+};
 pub use graph::{
     AppInfo, Defaults, Direction, Graph, GraphChange, Link, Node, NodeClass, NodeId, NodeState,
     Port, PortDirection, PortId, Volume, level_to_linear, linear_to_level, pair_ports,
@@ -109,13 +118,14 @@ pub use mic::{MicControl, MicRules};
 pub use ownership::{DEFAULT_NAMESPACE, OwnerTag, ParseOwnerError, stale_devices};
 pub use route::{
     AppRef, AudioRoute, CarryInput, CarryJob, DeckSound, MAX_ROUTE_VOLUME, MixerEnd, MixerPath,
-    ParseSoundError, RouteDestination, RouteDevice, RouteSource, RouteState, RouteStatus,
+    ParseSoundError, RouteDestination, RouteDevice, RouteMaster, RouteSource, RouteState,
+    RouteStatus,
 };
 pub use router::{
     DirectRecorder, MicrophoneMute, MicrophoneState, RealMicrophone, Router, RouterEvent,
     RouterOptions, SystemMicrophone,
 };
 pub use rules::{
-    DeviceRef, MatchField, ParseDeviceError, PlannedRoute, RouteMode, RoutingRule, is_routable,
-    matches_pattern, plan_routes,
+    ActiveRule, Decision, DeviceRef, MatchField, ParseDeviceError, PlannedRoute, RouteMode,
+    RoutingRule, RuleKind, RuleOwner, Subject, decide, is_routable, matches_pattern, strip_exe,
 };

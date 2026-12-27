@@ -593,6 +593,38 @@ pub enum CarryInput {
     },
 }
 
+/// One level and mute for every [`AudioRoute`], on top of the volume that each has of its own.
+///
+/// In whole numbers, because the [`RoutingConfig`](crate::RoutingConfig) that it is in can be compared.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct RouteMaster {
+    /// The gain in tenths of a decibel. [`i32::MIN`] is silence.
+    pub centibels: i32,
+    /// No route is heard.
+    pub muted: bool,
+}
+
+impl RouteMaster {
+    /// This gain, in decibels. [`f32::NEG_INFINITY`] is silence.
+    pub fn new(gain_db: f32, muted: bool) -> Self {
+        Self {
+            // The conversion ends at the smallest number.
+            centibels: (gain_db * 10.0).round() as i32,
+            muted,
+        }
+    }
+
+    /// The level and mute of a route that has these itself. The level is that of a volume slider (see
+    /// [`level_to_linear`](crate::level_to_linear)), and no more than [`MAX_ROUTE_VOLUME`], which is what
+    /// PipeWire does, so that every system sounds the same.
+    pub fn apply(self, level: f32, muted: bool) -> (f32, bool) {
+        // A volume slider is cubic: a third of the decibels.
+        let factor = 10.0_f32.powf(self.centibels as f32 / 600.0);
+        let highest = f32::from(MAX_ROUTE_VOLUME) / 100.0;
+        ((level * factor).min(highest), muted || self.muted)
+    }
+}
+
 /// The part of a route that the audio system cannot do: somebody has to record the inputs and play
 /// them.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -606,12 +638,25 @@ pub struct CarryJob {
     pub besides: Vec<CarryInput>,
     /// The [`Node::name`] of the output to play into.
     pub output: String,
-    /// In percent of a volume slider.
+    /// The volume of the route, in percent of a volume slider. [`Self::level`] is what to play it at.
     pub volume: u16,
-    /// Play silence.
+    /// Whether the route is muted.
     pub muted: bool,
     /// Play the same on both sides.
     pub mono: bool,
+    /// The level of all routes. Where the audio system applies that, this one changes nothing.
+    pub master: RouteMaster,
+}
+
+impl CarryJob {
+    /// The level of a volume slider to play the inputs at; 0 if they are not to be heard.
+    pub fn level(&self) -> f32 {
+        let level = f32::from(self.volume) / 100.0;
+        match self.master.apply(level, self.muted) {
+            (_, true) => 0.0,
+            (level, false) => level,
+        }
+    }
 }
 
 /// One end of a [`MixerPath`].
@@ -666,6 +711,29 @@ mod tests {
             app,
             keep_microphone: false,
         }
+    }
+
+    #[test]
+    fn the_level_of_all_routes_comes_on_top_of_each() {
+        let apply = |db, level| RouteMaster::new(db, false).apply(level, false).0;
+        let is_near = |a: f32, b: f32| (a - b).abs() < 1e-3;
+        for level in [0.0, 0.5, 1.0, 2.0] {
+            assert_eq!(RouteMaster::default().apply(level, false), (level, false));
+            assert_eq!(apply(f32::NEG_INFINITY, level), 0.0);
+        }
+        // Decibels add up, whatever the volume is: half the sound, twice.
+        let gain = |level: f32| 20.0 * crate::level_to_linear(level).log10();
+        for (db, level) in [(-6.0, 1.0), (-0.1, 0.5), (3.5, 0.8), (-40.0, 1.6)] {
+            assert!(is_near(gain(apply(db, level)), gain(level) + db), "{db}");
+        }
+        // A route at 126 % can become 12 dB louder, and none more than one at 200 %.
+        assert!(is_near(apply(12.0, 1.26), 1.997));
+        assert_eq!(apply(12.0, 1.3), 2.0);
+        assert_eq!(apply(12.0, 2.0), 2.0);
+
+        let muted = RouteMaster::new(-6.0, true);
+        assert!(muted.apply(1.0, false).1);
+        assert!(RouteMaster::default().apply(1.0, true).1);
     }
 
     #[test]

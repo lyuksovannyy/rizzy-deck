@@ -11,7 +11,9 @@ use super::actions::Entry;
 use super::effects::{By, Control, Target};
 use crate::builtin_keys as all;
 use crate::theme::{ActiveTokens as _, text, u};
-use crate::ui::{DISABLED, EntryMenu as _, EntryMenus as _, FieldMenu as _, ROW_INSET, Switch};
+use crate::ui::{
+    DISABLED, EntryMenu as _, EntryMenus as _, FieldMenu as _, ROW_INSET, Switch, wheel,
+};
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::scroll::ScrollableElement as _;
@@ -86,7 +88,7 @@ impl EffectFields {
         let (min, max, step) = control.range()?;
         if let Some(slider) = self.sliders.get(&control) {
             let slider = slider.clone();
-            if (slider.read(cx).value().start() - value).abs() > 0.01 {
+            if (slider.read(cx).value().start() - value).abs() > 0.004 {
                 slider.update(cx, |slider, cx| slider.set_value(value, window, cx));
             }
             return Some(slider);
@@ -147,10 +149,9 @@ impl RecordingPlayer {
     ) {
         match event {
             SliderEvent::Change(value) => {
-                let by = match window.last_input_was_keyboard() {
-                    true => By::Key,
-                    false => By::Drag,
-                };
+                // A turn of the wheel is one step back, as a drag is.
+                let is_key = window.last_input_was_keyboard() && !wheel::is_turning(cx);
+                let by = if is_key { By::Key } else { By::Drag };
                 self.set_control(control, id, value.start(), by, cx);
             }
             SliderEvent::Release(_) => {
@@ -457,11 +458,14 @@ impl RecordingPlayer {
             .min_w(u(80.0))
             .max_w(u(SLIDER))
             .when(is_locked, |this| this.opacity(DISABLED))
-            .child(
+            .child(crate::ui::wheel_slider(
+                slider,
+                (!is_locked).then_some(control.notch()),
                 Slider::new(slider)
                     .disabled(is_locked)
                     .accessibility_label(control.title()),
-            );
+                cx,
+            ));
         let words = control.words(value);
         let number = div()
             .id(SharedString::from(

@@ -716,6 +716,11 @@ impl SettingControl {
         let number = match &self.setting.kind {
             // The sliders count in single precision.
             SettingKind::Number { min, max, step, .. } if *step > 0.0 => {
+                // The slider's own steps can be larger than what the wheel does.
+                let step = match (&self.kind, self.notch(whole)) {
+                    (Kind::Slider(_), Some(notch)) => notch.min(*step),
+                    _ => *step,
+                };
                 let stepped = min + ((number - min) / step).round() * step;
                 let clean = (stepped * 1e6).round() / 1e6;
                 if (*min..=*max).contains(&number) {
@@ -731,6 +736,20 @@ impl SettingControl {
             Value::Integer(number.round() as i64)
         } else {
             Value::Float(number)
+        }
+    }
+
+    /// How far Ctrl and a notch of the wheel go: a percent where the number is shown in percent, else a
+    /// step of the setting.
+    fn notch(&self, whole: bool) -> Option<f64> {
+        match &self.setting.kind {
+            SettingKind::Number { min, max, unit, .. }
+                if !whole && crate::ui::is_share(*min, *max, unit) =>
+            {
+                Some(0.01)
+            }
+            SettingKind::Number { step, .. } => Some(*step),
+            _ => None,
         }
     }
 
@@ -952,6 +971,8 @@ impl SettingControl {
             Kind::Slider(slider) => {
                 let shown = f64::from(slider.read(cx).value().start());
                 let disabled = self.unavailable(cx).is_some();
+                let whole = matches!(self.value(cx), Some(Value::Integer(_)));
+                let notch = self.notch(whole).filter(|_| !disabled);
                 self.focus_scope(disabled)
                     .when(disabled, |this| this.opacity(DISABLED))
                     .w(u(WIDTH))
@@ -959,11 +980,14 @@ impl SettingControl {
                     .items_center()
                     .gap(u(12.0))
                     .child(
-                        div().flex_1().child(
+                        div().flex_1().child(crate::ui::wheel_slider(
+                            slider,
+                            notch,
                             Slider::new(slider)
                                 .disabled(disabled)
                                 .accessibility_label(title),
-                        ),
+                            cx,
+                        )),
                     )
                     .child(
                         div()
@@ -1116,6 +1140,7 @@ impl SettingControl {
                 .into_any_element(),
             Kind::Linked(owner) => {
                 let owner = *owner;
+                let id = self.setting.id.clone();
                 self.focus_scope(false)
                     .flex()
                     .items_center()
@@ -1133,7 +1158,7 @@ impl SettingControl {
                             .small()
                             .accessibility_label(format!("{title}: {}", owner.button()))
                             .child(div().text_size(u(text::BODY)).child(owner.button()))
-                            .on_click(move |_, _, cx| owner.open(cx)),
+                            .on_click(move |_, _, cx| owner.open(&id, cx)),
                     )
                     .into_any_element()
             }

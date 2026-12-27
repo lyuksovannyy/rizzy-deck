@@ -4,6 +4,7 @@
 //! already listed in [`all`], so filling one in touches nothing outside its own directory.
 
 pub mod ai;
+pub mod app_router;
 pub mod clipboard;
 pub mod diagnostics;
 pub mod emoji;
@@ -16,6 +17,7 @@ pub mod scan;
 pub mod settings;
 pub mod shortcuts;
 pub mod soundboard;
+pub mod voice_changer;
 
 use crate::ui::Unsaved;
 use gpui_kit::{AnyView, App, AppContext as _, Context, FocusHandle, Render, Window};
@@ -58,6 +60,13 @@ pub trait Page: Render + Sized {
         let _ = (visible, window, cx);
     }
 
+    /// Shows a part of the page: "channel/3/effects". The page is on the screen and has the keyboard
+    /// already. The page says which parts it has, and does nothing about others.
+    fn go_to(&mut self, part: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let _ = (window, cx);
+        log::debug!("the page {} has no part {part:?}", Self::ID);
+    }
+
     /// What gets the keyboard when the page opens. A page with key bindings of its own needs this,
     /// as an element inside its key context.
     fn initial_focus(&self) -> Option<FocusHandle> {
@@ -78,12 +87,15 @@ pub(crate) struct OpenedPage {
     pub focus: Option<FocusHandle>,
     /// [`Page::shown`]
     pub shown: ShownHook,
+    /// [`Page::go_to`]
+    pub go_to: PartHook,
     /// [`Page::unsaved`]
     pub unsaved: UnsavedHook,
 }
 
 type UnsavedHook = Rc<dyn Fn(&mut App) -> Option<Unsaved>>;
 type ShownHook = Rc<dyn Fn(bool, &mut Window, &mut App)>;
+type PartHook = Rc<dyn Fn(&str, &mut Window, &mut App)>;
 
 /// A page as the shell knows it.
 #[derive(Clone, Copy)]
@@ -113,8 +125,14 @@ impl PageEntry {
                     unsaved: Rc::new(move |cx| asked.update(cx, |page, cx| page.unsaved(cx))),
                     focus: page.read(cx).initial_focus(),
                     view: page.clone().into(),
-                    shown: Rc::new(move |visible, window, cx| {
-                        page.update(cx, |page, cx| page.shown(visible, window, cx));
+                    shown: Rc::new({
+                        let page = page.clone();
+                        move |visible, window, cx| {
+                            page.update(cx, |page, cx| page.shown(visible, window, cx));
+                        }
+                    }),
+                    go_to: Rc::new(move |part, window, cx| {
+                        page.update(cx, |page, cx| page.go_to(part, window, cx));
                     }),
                 }
             },
@@ -128,7 +146,9 @@ pub fn all() -> &'static [PageEntry] {
     const PAGES: &[PageEntry] = &[
         PageEntry::of::<recorder::RecorderPage>(),
         PageEntry::of::<mixer::MixerPage>(),
+        PageEntry::of::<voice_changer::VoiceChangerPage>(),
         PageEntry::of::<soundboard::SoundboardPage>(),
+        PageEntry::of::<app_router::AppRouterPage>(),
         PageEntry::of::<macros::MacrosPage>(),
         PageEntry::of::<radial::RadialPage>(),
         PageEntry::of::<clipboard::ClipboardPage>(),
@@ -172,6 +192,29 @@ mod tests {
             let icon = Assets.load(&icon_path(page.icon)).unwrap();
             assert!(icon.is_some(), "{}", page.icon);
         }
+    }
+
+    #[test]
+    fn pages_that_belong_together_are_next_to_each_other() {
+        let ids: Vec<_> = all().iter().map(|page| page.id).collect();
+        let wanted = [
+            "recorder",
+            "mixer",
+            "voice_changer",
+            "soundboard",
+            "app_router",
+            "macros",
+            "radial_menus",
+            "clipboard",
+            "emoji",
+            "scan",
+            "ai",
+            "extensions",
+            "shortcuts",
+            "diagnostics",
+            "settings",
+        ];
+        assert_eq!(ids, wanted);
     }
 
     #[test]

@@ -1,6 +1,7 @@
 //! Sliders for volumes: from silence to twice as loud, with 100 % in the middle.
 
 use crate::theme::{ActiveTokens as _, u};
+use crate::ui::wheel_slider;
 use gpui_kit::component::slider::{Slider, SliderState, ValueMapping};
 use gpui_kit::*;
 
@@ -60,11 +61,14 @@ pub(super) fn slider(
                 .h(u(14.0))
                 .bg(tokens.text_tertiary),
         )
-        .child(
+        .child(wheel_slider(
+            state,
+            0.01,
             Slider::new(state)
                 .accessibility_label(label)
                 .bg(tokens.text_secondary),
-        )
+            cx,
+        ))
         .into_any_element()
 }
 

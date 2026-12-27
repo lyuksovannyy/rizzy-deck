@@ -305,6 +305,11 @@ impl RecordingPlayer {
             self.render_problem(index, "Can\u{2019}t play this sound", problem, cx)
         } else {
             let slider = self.volume_of(sound, volume, window, cx);
+            let is_locked = self.is_editing() && self.is_locked();
+            let look = Slider::new(&slider)
+                .disabled(is_locked)
+                .accessibility_label(format!("Volume of {name}"));
+            let slider = crate::ui::wheel_slider(&slider, (!is_locked).then_some(1.0), look, cx);
             let size = (!is_narrow || !is_kept).then(|| {
                 let size = match sound.in_tile {
                     _ if !is_kept => NOT_SAVED.to_owned(),
@@ -319,13 +324,7 @@ impl RecordingPlayer {
                 .flex()
                 .items_center()
                 .gap(u(8.0))
-                .child(
-                    div().w(u(width)).flex_none().child(
-                        Slider::new(&slider)
-                            .disabled(self.is_editing() && self.is_locked())
-                            .accessibility_label(format!("Volume of {name}")),
-                    ),
-                )
+                .child(div().w(u(width)).flex_none().child(slider))
                 .child(about(decibels(volume), cx).w(u(56.0)).text_right())
                 .children(size)
                 .into_any_element()
@@ -383,7 +382,7 @@ impl RecordingPlayer {
         let wanted = db.clamp(SILENT_DB, MAX_DB);
         if let Some(slider) = self.volumes.get(&sound.id) {
             let slider = slider.clone();
-            if (slider.read(cx).value().start() - wanted).abs() > 0.3 {
+            if (slider.read(cx).value().start() - wanted).abs() > 0.05 {
                 slider.update(cx, |slider, cx| slider.set_value(wanted, window, cx));
             }
             return slider;

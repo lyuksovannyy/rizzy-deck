@@ -61,7 +61,7 @@ impl Diagnostic {
 
     /// A damaged file could not even be renamed. `lost` is as for [`Self::set_aside`].
     pub fn stuck_file(service: ServiceId, file: &Path, reason: &str, lost: &str) -> Self {
-        let key = format!("stuck-file:{}", file.display());
+        let key = format!("{STUCK_FILE}{}", file.display());
         let problem = format!(
             "{} {} The file could not be renamed either, so changes are not saved.",
             sentence(lost),
@@ -78,6 +78,12 @@ impl Diagnostic {
         self.key.strip_prefix(SET_ASIDE).map(Path::new)
     }
 
+    /// The damaged file, if the problem is one, whether or not it could be renamed.
+    pub fn damaged_file(&self) -> Option<&Path> {
+        let stuck = || self.key.strip_prefix(STUCK_FILE).map(Path::new);
+        self.kept_file().or_else(stuck)
+    }
+
     /// Says how to fix it.
     pub fn with_fix(mut self, fix: impl Into<String>) -> Self {
         self.fix = Some(fix.into());
@@ -87,6 +93,8 @@ impl Diagnostic {
 
 /// How the keys of [`Diagnostic::set_aside`] start.
 const SET_ASIDE: &str = "set-aside:";
+/// How the keys of [`Diagnostic::stuck_file`] start.
+const STUCK_FILE: &str = "stuck-file:";
 /// The key of the diagnostic that says why a service did not start.
 const START: &str = "start";
 

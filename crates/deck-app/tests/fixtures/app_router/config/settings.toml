@@ -1,0 +1,45 @@
+[keybindings.commands]
+"mixer.open" = "Ctrl+Alt+M"
+"mixer.route.celeste-to-discord.toggle" = "Ctrl+Alt+R"
+
+[routing]
+default_sink = "channel:music"
+
+[[routing.routes]]
+id = "celeste-to-discord"
+enabled = false
+volume = 80
+muted = false
+mono = false
+keep_audible = true
+
+[routing.routes.source]
+type = "app"
+
+[routing.routes.source.app]
+name = "Celeste"
+binary = "celeste"
+
+[routing.routes.destination]
+type = "app"
+keep_microphone = true
+
+[routing.routes.destination.app]
+name = "Discord"
+binary = "discord"
+
+[[routing.rules]]
+enabled = true
+direction = "playback"
+field = "app"
+pattern = "*"
+mode = "move"
+target = "channel:music"
+
+[[routing.rules]]
+enabled = false
+direction = "playback"
+field = "app"
+pattern = "Celeste"
+mode = "move"
+target = "channel:game"

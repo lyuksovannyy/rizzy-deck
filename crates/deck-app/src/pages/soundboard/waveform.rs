@@ -4,6 +4,7 @@ use super::details::SoundDetails;
 use super::look::moment;
 use crate::theme::{ActiveTokens as _, radius, u};
 use crate::ui::SteadyTooltip as _;
+use crate::ui::wheel::Turning;
 use deck_soundboard::{MAX_FADE, Sound, Waveform};
 use gpui_kit::accesskit::ActionData;
 use gpui_kit::base::TestSupportExt as _;
@@ -141,6 +142,16 @@ impl Cut {
         }
     }
 
+    /// The handles in the order in which they take the pointer where they lie on each other. The end comes
+    /// first, except near the end of the file, where it could not be moved off the start.
+    pub fn on_top(self) -> [Handle; 4] {
+        let mut handles = Handle::ALL;
+        if self.start + self.end <= self.length {
+            handles.reverse();
+        }
+        handles
+    }
+
     /// Moves a handle to this second of the file, as far as the others let it.
     pub fn move_to(&mut self, handle: Handle, to: f64) {
         // Hundredths of a second are what the times are shown in.
@@ -241,11 +252,61 @@ impl SoundDetails {
         }
     }
 
+    /// Lets Ctrl and the wheel change the time of a handle, which is saved when the wheel rests.
+    fn turning(handle: Handle, cut: Cut, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let (shown, turned, rested) = (cx.weak_entity(), cx.weak_entity(), cx.weak_entity());
+        let layer = Turning::new(
+            cx.entity_id(),
+            handle as usize,
+            move |cx| {
+                let cut = shown.upgrade().and_then(|this| this.read(cx).cut());
+                cut.map_or(0.0, |cut| cut.time(handle))
+            },
+            0.0..=cut.length,
+            STEPS.0,
+            move |time, _, cx| {
+                // Fails when the panel was closed meanwhile.
+                let _ = turned.update(cx, |this, cx| {
+                    if let Some(mut cut) = this.cut() {
+                        cut.set_time(handle, time);
+                        cut.write(&mut this.sound);
+                        this.cut_moves = true;
+                        cx.notify();
+                    }
+                });
+            },
+        )
+        .grain(STEPS.0)
+        .at_rest(move |cx| {
+            // The panel saves it by itself when it is closed.
+            let _ = rested.update(cx, |this, _| {
+                if std::mem::take(&mut this.cut_moves) {
+                    this.save_cut();
+                }
+            });
+        })
+        .layer();
+        Self::place(handle, cut).child(layer)
+    }
+
     /// Cuts the sound like this from now on.
     pub(super) fn set_cut(&mut self, cut: Cut, cx: &mut Context<Self>) {
         cut.write(&mut self.sound);
         self.save_cut();
         cx.notify();
+    }
+
+    /// A box for a handle. The fades are taken at the top, the ends below them.
+    fn place(handle: Handle, cut: Cut) -> Div {
+        let place = div()
+            .absolute()
+            .left(relative((cut.at(handle) / cut.length) as f32))
+            .ml(u(-GRIP / 2.0))
+            .w(u(GRIP));
+        match handle {
+            Handle::FadeIn | Handle::FadeOut => place.top_0().h(u(GRIP)),
+            Handle::Start | Handle::End => place.top(u(GRIP)).bottom_0(),
+        }
     }
 
     fn render_handle(&self, handle: Handle, cut: Cut, cx: &mut Context<Self>) -> AnyElement {
@@ -255,7 +316,6 @@ impl SoundDetails {
         let hovered = tokens.accent_hover;
         let is_dragged = self.dragged == Some(handle);
         let ring = tokens.text;
-        let place = relative((cut.at(handle) / cut.length) as f32);
         let value = cut.time(handle);
         let this = cx.weak_entity();
         // For assistive technology: a step up, a step down, or a time.
@@ -286,7 +346,7 @@ impl SoundDetails {
                 .bg(accent)
                 .group_hover(handle.id(), |style| style.bg(hovered))
         };
-        div()
+        Self::place(handle, cut)
             .id(handle.id())
             .role(Role::Slider)
             .aria_label(handle.title())
@@ -306,18 +366,6 @@ impl SoundDetails {
             )
             .test_support()
             .group(handle.id())
-            .absolute()
-            .left(place)
-            .ml(u(-GRIP / 2.0))
-            .w(u(GRIP))
-            // The fades are taken at the top, the ends below them.
-            .map(|this| {
-                if is_fade {
-                    this.top_0().h(u(GRIP))
-                } else {
-                    this.top(u(GRIP)).bottom_0()
-                }
-            })
             .flex()
             .justify_center()
             .rounded(px(radius::SMALL))
@@ -331,7 +379,11 @@ impl SoundDetails {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, _, _, cx| {
-                    this.dragged = Some(handle);
+                    // Every handle at this place hears of it.
+                    let place = |handle| cut.on_top().iter().position(|other| *other == handle);
+                    if (this.dragged).is_none_or(|other| place(handle) < place(other)) {
+                        this.dragged = Some(handle);
+                    }
                     cx.notify();
                 }),
             )
@@ -401,7 +453,8 @@ impl SoundDetails {
                 .absolute()
                 .inset_0(),
             )
-            .children(Handle::ALL.map(|handle| self.render_handle(handle, cut, cx)));
+            .children(Handle::ALL.map(|handle| self.render_handle(handle, cut, cx)))
+            .children(cut.on_top().map(|handle| Self::turning(handle, cut, cx)));
         frame.child(picture).into_any_element()
     }
 }
@@ -509,6 +562,16 @@ mod tests {
         cut.move_to(Handle::Start, 9.0);
         assert!((cut.end - cut.start - LEAST).abs() < 1e-9);
         assert!(cut.fade_in + cut.fade_out <= LEAST + 1e-9);
+    }
+
+    #[test]
+    fn a_handle_on_another_one_can_be_moved_away() {
+        let mut cut = Cut::of(&sound(), Duration::from_secs(4));
+        cut.move_to(Handle::End, 0.0);
+        assert_eq!(cut.on_top()[0], Handle::End);
+        cut.move_to(Handle::End, 4.0);
+        cut.move_to(Handle::Start, 4.0);
+        assert_eq!(cut.on_top()[0], Handle::Start);
     }
 
     #[test]

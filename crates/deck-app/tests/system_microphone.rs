@@ -13,9 +13,13 @@
 use deck_audio::{
     ChannelId, DeviceId, DeviceSelection, Endpoint, MixId, SourceConfig, StreamState,
 };
-use deck_routing::{DeviceRef, MicrophoneState, RoutingConfig, RoutingRule};
+use deck_core::command::Invocation;
+use deck_routing::{
+    AppRef, AudioRoute, DeckSound, DeviceRef, MicrophoneState, RouteDestination, RouteDevice,
+    RouteSource, RoutingConfig, RoutingRule,
+};
 use rizzy_deck::services::headless::Headless;
-use rizzy_deck::services::{AudioSettings, Backends, ServiceId};
+use rizzy_deck::services::{AudioSettings, Backends, RouteHealth, ServiceId};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
@@ -121,6 +125,11 @@ struct Devices(Vec<&'static str>);
 
 impl Devices {
     fn new() -> Self {
+        Self::with(&[])
+    }
+
+    /// The same with some more, by their names and classes.
+    fn with(others: &[(&'static str, &'static str)]) -> Self {
         assert!(
             std::env::var_os("RIZZY_PRIVATE_PIPEWIRE").is_some(),
             "this changes the default microphone: run it with private-pipewire.sh"
@@ -129,7 +138,8 @@ impl Devices {
             ("test.mic", "Audio/Source/Virtual"),
             ("test.out", "Audio/Sink"),
         ];
-        for (name, class) in devices {
+        let devices = [&devices, others].concat();
+        for (name, class) in &devices {
             let properties = format!(
                 "{{ factory.name = support.null-audio-sink, node.name = {name}, \
                  node.description = {name}, media.class = {class}, object.linger = true, \
@@ -143,7 +153,7 @@ impl Devices {
         run("pactl", &["set-default-source", "test.mic"]);
         run("pactl", &["set-default-sink", "test.out"]);
         eventually("the default", || default_source() == "test.mic");
-        Self(devices.map(|(name, _)| name).into())
+        Self(devices.into_iter().map(|(name, _)| name).collect())
     }
 }
 
@@ -155,16 +165,21 @@ impl Drop for Devices {
     }
 }
 
-/// The application with the audio system of the session.
-fn start(folder: &Path) -> Headless {
-    let mut app = Headless::prepare(folder).unwrap();
-    let backends = Backends {
+/// The audio system of the session.
+fn backends(app: &Headless) -> Backends {
+    Backends {
         routing: Some(Arc::new(|| {
             Ok(deck_routing::open_backend(deck_routing::DEFAULT_NAMESPACE).unwrap())
         })),
         audio: Some(Arc::new(|| Ok(Box::new(deck_audio::SystemBackend::new())))),
         ..app.backends()
-    };
+    }
+}
+
+/// The application with the audio system of the session.
+fn start(folder: &Path) -> Headless {
+    let mut app = Headless::prepare(folder).unwrap();
+    let backends = backends(&app);
     app.run(backends).unwrap();
     app
 }
@@ -600,4 +615,128 @@ fn private_an_application_is_heard_in_a_mixer_from_before() {
     std::thread::sleep(FORGOTTEN);
     assert_is_heard(&app, folder, "Talk", "voice-chat", "with an old mixer");
     app.services.shutdown();
+}
+
+/// Records what an output plays.
+fn record_output(name: &str, file: &Path) -> Recorder {
+    let recorder = Command::new("parec")
+        .args(["-d", &format!("{name}.monitor"), "--raw"])
+        .args(["--format=float32le", "--rate=48000", "--channels=2"])
+        .arg("--latency-msec=20")
+        .stdin(Stdio::null())
+        .stdout(std::fs::File::create(file).unwrap())
+        .spawn();
+    Recorder(recorder.unwrap())
+}
+
+/// The channel of the routes sets the level of one that the audio server carries by links and of one that
+/// the application plays into its output, each once. While it is muted no route is heard, not even for the
+/// moment between the start and the first word of the mixer.
+#[test]
+#[ignore = "needs the session of private-pipewire.sh"]
+fn private_the_routes_have_one_level_and_mute() {
+    let _devices = Devices::with(&[("test.far", "Audio/Sink")]);
+    let folder = tempfile::tempdir().unwrap();
+    let folder = folder.path();
+    let paths = deck_core::paths::Paths::with_root(folder);
+    paths.create_all().unwrap();
+    let muted = r#"{ "version": 2, "next_channel_id": 4, "channels": [
+        { "id": 1, "name": "Soundboard", "source": { "type": "push", "key": "soundboard" } },
+        { "id": 2, "name": "App Router", "muted": true,
+          "source": { "type": "push", "key": "app-router" } } ] }"#;
+    std::fs::write(paths.config_dir.join("mixer.json"), muted).unwrap();
+    let to_far = || RouteDestination::Output {
+        device: RouteDevice {
+            name: Some("test.far".into()),
+            label: "Far".into(),
+        },
+    };
+    let talk = RouteSource::App {
+        app: AppRef {
+            name: "Talk".into(),
+            ..AppRef::default()
+        },
+        title: None,
+    };
+    let sounds = RouteSource::Deck {
+        sound: DeckSound::Soundboard,
+    };
+    let mut app = Headless::prepare(folder).unwrap();
+    app.services
+        .settings
+        .update::<RoutingConfig>(|routing| {
+            routing.routes = vec![
+                AudioRoute::new("talk", talk, to_far()),
+                AudioRoute::new("sounds", sounds, to_far()),
+            ];
+        })
+        .unwrap();
+    let _playing = application(folder, "Talk");
+
+    // Twice: with the file as it is, and as the first run has left it.
+    for round in 0..2 {
+        if round > 0 {
+            app = Headless::prepare(folder).unwrap();
+        }
+        let whole = folder.join(format!("whole{round}.raw"));
+        let recorder = record_output("test.far", &whole);
+        app.run(backends(&app)).unwrap();
+        let services = app.services.clone();
+        play(&app, folder, 30 + round);
+        eventually("the routes", || {
+            let routes = services.routes.list();
+            routes.len() == 2 && routes.iter().all(|r| r.health == RouteHealth::Active)
+        });
+        std::thread::sleep(Duration::from_secs(3));
+        drop(recorder);
+        let bytes = std::fs::read(&whole).unwrap();
+        let samples = bytes.as_chunks::<4>().0.iter().copied();
+        let loudest = samples
+            .map(f32::from_le_bytes)
+            .fold(0.0_f32, |a, b| a.max(b.abs()));
+        println!("muted, round {round}: {} bytes, {loudest}", bytes.len());
+        assert!(bytes.len() > 8 * RATE as usize, "it was recorded");
+        assert!(loudest < 1e-5, "round {round}: {loudest}");
+
+        let run = |id: &str| {
+            let invocation = Invocation::new(format!("mixer.channel.app-router.{id}"));
+            services.commands.invoke(&invocation).unwrap();
+        };
+        let meters = services.routes.subscribe_strip_meter();
+        let hear = |name: &str| {
+            std::thread::sleep(Duration::from_secs(1));
+            meters.try_iter().for_each(drop);
+            let file = folder.join(format!("{name}{round}.raw"));
+            let recorder = record_output("test.far", &file);
+            std::thread::sleep(Duration::from_secs(2));
+            drop(recorder);
+            let peak = meters.try_iter().last().map_or(0.0, |meter| meter.peak[0]);
+            // Both tones have a level of 0.4. Taken together, as they are not steady enough to tell apart.
+            let (_, level) = analyze(&file);
+            println!("{name}, round {round}: {level}, the meter shows {peak}");
+            (level, peak)
+        };
+        run("unmute");
+        let near = |a: f32, b: f32| (a - b).abs() < 0.02 * b;
+        let (open, peak) = hear("open");
+        assert!(
+            near(open, 0.4 * 2.0_f32.sqrt()) && near(peak, 0.4),
+            "{open}"
+        );
+        for _ in 0..3 {
+            run("volume_down");
+        }
+        // 6 dB, for both. With 12 for the one that the application carries it would be 0.395.
+        let (quiet, quiet_peak) = hear("quiet");
+        assert!(near(quiet / open, 0.501), "{quiet} of {open}");
+        assert!(near(quiet_peak / peak, 0.501), "{quiet_peak} of {peak}");
+        for _ in 0..3 {
+            run("volume_up");
+        }
+        run("mute");
+        let (level, peak) = hear("muted");
+        assert!(level < 1e-5 && peak < 1e-5, "{level}, {peak}");
+        app.services.save_settings();
+        app.services.shutdown();
+    }
 }

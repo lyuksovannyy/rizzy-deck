@@ -3,7 +3,7 @@
 use super::*;
 use crate::route::{
     AppRef, AudioRoute, CarryInput, DeckSound, MixerEnd, MixerPath, RouteDestination, RouteDevice,
-    RouteSource, RouteState,
+    RouteMaster, RouteSource, RouteState,
 };
 
 fn app(name: &str) -> AppRef {
@@ -286,6 +286,59 @@ fn the_bus_has_the_volume() {
     assert_eq!(graph.links_between(bus, headphones).count(), 4);
 }
 
+/// The strip of all routes: on top of the volume of each, once, and not a reason to begin anew.
+#[test]
+fn all_routes_have_one_level_and_mute_together() {
+    let fake = Fake::new();
+    fake.add("Game", NodeClass::PlaybackStream);
+    fake.add("Music", NodeClass::PlaybackStream);
+    fake.add("headphones", NodeClass::Sink);
+    let sounds = RouteSource::Deck {
+        sound: DeckSound::Soundboard,
+    };
+    let mut quiet = AudioRoute::new("1", plays("Game"), to_output("headphones"));
+    quiet.volume = 50;
+    let mut folded = AudioRoute::new("2", plays("Music"), to_output("headphones"));
+    folded.mono = true;
+    let carried = AudioRoute::new("3", sounds, to_output("headphones"));
+    let mut config = with(vec![quiet, folded, carried]);
+    // Known before there is any route, so that none is heard for a moment.
+    config.route_master = RouteMaster::new(-6.0, true);
+    let router = start(&fake, config);
+    let volume = |id: &str| {
+        let graph = fake.live.get();
+        let bus = graph.node_by_name(&format!("test.route.{id}")).unwrap();
+        bus.volume.unwrap()
+    };
+    let expect = |factor: f32, muted: bool| {
+        eventually(|| {
+            let volumes = ["1", "2", "3"].map(volume);
+            let wanted = [0.5, 0.7937, 1.0].map(|level| level * factor);
+            let mut both = volumes.iter().zip(wanted);
+            both.all(|(volume, wanted)| {
+                volume.muted == muted && (volume.level - wanted).abs() < 1e-3
+            })
+        });
+    };
+    expect(0.7943, true);
+    let job = router.carry_jobs().pop().unwrap();
+    assert_eq!(job.level(), 1.0, "the bus has it already");
+
+    router.set_route_master(RouteMaster::new(-6.0, false));
+    expect(0.7943, false);
+    // An edit of a rule changes the configuration as a whole.
+    let rule = RoutingRule::playback("Game", DeviceRef::Channel("game".into()));
+    assert_eq!(reconfigure(&router, |c| c.rules.push(rule)), []);
+    expect(0.7943, false);
+    router.set_route_master(RouteMaster::default());
+    expect(1.0, false);
+    router.set_route_master(RouteMaster::new(12.0, false));
+    eventually(|| volume("3").level > 1.58);
+    assert!((volume("2").level - 1.585 * 0.7937).abs() < 1e-3);
+    router.set_route_master(RouteMaster::new(f32::NEG_INFINITY, false));
+    expect(0.0, false);
+}
+
 #[test]
 fn one_stream_is_followed_when_its_title_changes() {
     let fake = Fake::new();
@@ -482,7 +535,19 @@ fn a_link_that_others_remove_again_and_again_is_given_up() {
     for _ in 0..3 {
         cut();
     }
-    assert!(matches!(state(&router, "1"), RouteState::Failed(_)));
+    let is_given_up = || matches!(state(&router, "1"), RouteState::Failed(_));
+    assert!(is_given_up());
+    // A fader that moves does not try again, and a change of the settings does.
+    let events = router.subscribe();
+    for step in 1..20 {
+        router.set_route_master(RouteMaster::new(-step as f32, false));
+        router.reconcile();
+        assert!(is_given_up(), "at -{step} dB");
+    }
+    let is_failure = |event| matches!(event, RouterEvent::Failed { .. });
+    assert!(!events.try_iter().any(is_failure), "and is not told again");
+    router.set_config(router.config());
+    eventually(|| state(&router, "1") == RouteState::Active);
 }
 
 #[test]
@@ -548,6 +613,12 @@ fn routes_without_links_are_carried() {
         name: "mic".into(),
         side: Direction::Recording,
     };
+    // The application applies the level of all routes with that of the route, once.
+    router.set_route_master(RouteMaster::new(-6.0, false));
+    eventually(|| (router.carry_jobs()[0].level() - 0.7943).abs() < 1e-3);
+    router.set_route_master(RouteMaster::new(-6.0, true));
+    eventually(|| router.carry_jobs()[0].level() == 0.0);
+    router.set_route_master(RouteMaster::default());
     // It is not for the volume and the mute of the route.
     assert_eq!(job.inputs, [CarryInput::Program("game".into())]);
     assert_eq!(job.besides, [microphone]);

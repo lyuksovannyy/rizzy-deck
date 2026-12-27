@@ -171,6 +171,14 @@ fn palette_shortcut() -> deck_core::shortcut::Shortcut {
 fn words(page: &str) -> &'static [&'static str] {
     match page {
         "diagnostics" => &["problems", "errors", "help", "health", "troubleshoot"],
+        "app_router" => &[
+            "routes",
+            "applications",
+            "rules",
+            "devices",
+            "virtual audio",
+        ],
+        "voice_changer" => &["voice", "robot", "pitch"],
         "scan" => &["ocr", "text recognition", "languages", "qr"],
         _ => &[],
     }

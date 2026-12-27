@@ -14,3 +14,4 @@ pub mod native_window;
 pub mod permissions;
 pub mod signals;
 pub mod tray;
+pub mod wheel;

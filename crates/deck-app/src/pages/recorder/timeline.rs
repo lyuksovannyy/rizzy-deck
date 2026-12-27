@@ -7,6 +7,7 @@
 use super::text::clock;
 use crate::builtin_keys::{self as all, BuiltinKey};
 use crate::theme::{ActiveTokens as _, radius, text, to_px, u};
+use crate::ui::wheel::Turning;
 use crate::ui::{DISABLED, EntryMenu as _, SteadyTooltip as _};
 use deck_recorder::FrameRate;
 use deck_recorder::takes::{KeyPictures, MIN_LENGTH};
@@ -54,7 +55,7 @@ const FINE: Duration = Duration::from_millis(10);
 const CLOSEST: f64 = 0.5;
 /// How much closer it gets with one key.
 const ZOOM: f64 = 1.6;
-/// How long the keys rest before an edge that was moved with them counts as let go of.
+/// How long the keys or the wheel rest before an edge that was moved with them counts as let go of.
 const REST: Duration = Duration::from_millis(250);
 /// A bar of a sound and the space behind it, in pixels.
 const BAR: (f32, f32) = (2.0, 1.0);
@@ -230,6 +231,11 @@ impl Span {
     }
 }
 
+/// Whether an edge there is seen. At the very ends it is, whatever the rounding.
+fn is_in_view(share: f32) -> bool {
+    (-0.001..=1.001).contains(&share)
+}
+
 /// How a number above the timeline is written: with tenths only where they differ.
 fn number(at: Duration, all: &[Duration]) -> String {
     let is_fine = all.iter().any(|at| at.subsec_millis() > 0);
@@ -263,25 +269,39 @@ fn to_picture(at: Duration, rate: Option<FrameRate>, length: Duration) -> Durati
     }
 }
 
-/// So many pictures later, or earlier.
-fn stepped(at: Duration, by: i64, rate: Option<FrameRate>, length: Duration) -> Duration {
-    let time_of = |index: u64| match rate {
+/// When this picture begins. There is one more than there are, which is the end.
+fn picture_start(index: u64, rate: Option<FrameRate>, length: Duration) -> Duration {
+    let at = match rate {
         Some(rate) => rate.time_of(index),
-        None => FINE * u32::try_from(index).unwrap_or(u32::MAX),
+        None => FINE.saturating_mul(u32::try_from(index).unwrap_or(u32::MAX)),
     };
-    let index = match rate {
+    at.min(length)
+}
+
+/// The number of the picture that begins closest to this time. That of the end is how many there are.
+fn picture_at(at: Duration, rate: Option<FrameRate>, length: Duration) -> u64 {
+    let count = match rate {
+        Some(rate) => {
+            let last = rate.index_at(length);
+            // The end may lie between two pictures.
+            last + u64::from(rate.time_of(last) < length)
+        }
+        None => length.as_nanos().div_ceil(FINE.as_nanos()) as u64,
+    };
+    if at >= length {
+        return count;
+    }
+    let nearest = match rate {
         Some(rate) => rate.nearest(at),
         None => (at.as_nanos() as f64 / FINE.as_nanos() as f64).round() as u64,
     };
-    // The end may lie between two pictures, and then the last one that has begun is one step back.
-    let index = match at >= length && by < 0 {
-        true => {
-            let begun = (0..=index + 1).rev().find(|index| time_of(*index) < length);
-            begun.unwrap_or(0).saturating_add_signed(by + 1)
-        }
-        false => index.saturating_add_signed(by),
-    };
-    time_of(index).min(length)
+    nearest.min(count)
+}
+
+/// So many pictures later, or earlier.
+fn stepped(at: Duration, by: i64, rate: Option<FrameRate>, length: Duration) -> Duration {
+    let index = picture_at(at, rate, length).saturating_add_signed(by);
+    picture_start(index, rate, length)
 }
 
 /// What moves with the pointer that holds a bar.
@@ -357,7 +377,7 @@ pub struct Timeline {
     /// The pictures that are drawn, by their number.
     drawn: HashMap<usize, Arc<RenderImage>>,
     edges: [FocusHandle; 2],
-    /// Until the keys that moved an edge rest.
+    /// Until the keys or the wheel that moved an edge rest.
     resting: Option<Task<()>>,
     /// The edges stay where they are for now.
     is_fixed: bool,
@@ -661,13 +681,68 @@ impl Timeline {
         cx.stop_propagation();
         self.trim(edge, to, event.is_held, cx);
         if event.is_held {
-            self.resting = Some(cx.spawn(async move |this, cx| {
-                cx.background_executor().timer(REST).await;
-                // Fails when it is gone, and so is who listens.
-                let _ = this.update(cx, |_, cx| cx.emit(TimelineEvent::Released));
-            }));
+            self.release_soon(cx);
         }
         self.span.reveal(to);
+    }
+
+    fn release_soon(&mut self, cx: &mut Context<Self>) {
+        self.resting = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(REST).await;
+            // Fails when it is gone, and so is who listens.
+            let _ = this.update(cx, |_, cx| cx.emit(TimelineEvent::Released));
+        }));
+    }
+
+    /// Lets Ctrl and the wheel move an edge by a picture. Everywhere else on the timeline they
+    /// [zoom](Self::on_wheel).
+    fn turning(&self, edge: Edge, cx: &Context<Self>) -> Option<AnyElement> {
+        let (rate, length) = (self.rate, self.times.length);
+        let share = self.span.share(self.edge(edge));
+        if self.is_fixed || !is_in_view(share) {
+            return None;
+        }
+        let (shown, turned) = (cx.weak_entity(), cx.weak_entity());
+        let layer = Turning::new(
+            cx.entity_id(),
+            edge as usize,
+            move |cx| {
+                let at = (shown.upgrade()).map(|this| this.read(cx).edge(edge));
+                at.map_or(0.0, |at| picture_at(at, rate, length) as f64)
+            },
+            0.0..=picture_at(length, rate, length) as f64,
+            1.0,
+            move |index, _, cx| {
+                // Fails when it is gone.
+                let _ = turned.update(cx, |this, cx| {
+                    let to = picture_start(index.round() as u64, rate, length);
+                    let to = this.limited(edge, to);
+                    // An edit has only milliseconds. The tenths of Shift may not reach the next picture yet.
+                    let index = |at| picture_at(at, rate, length);
+                    if index(to) != index(this.edge(edge)) {
+                        this.trim(edge, to, true, cx);
+                        this.span.reveal(to);
+                    }
+                    this.release_soon(cx);
+                });
+            },
+        )
+        .grain(1.0)
+        // Seen closely, a picture is wider than the edge.
+        .kept()
+        .layer();
+        Some(Self::place(share, GRIP).child(layer).into_any_element())
+    }
+
+    /// The box of an edge, this wide.
+    fn place(share: f32, width: f32) -> Div {
+        div()
+            .absolute()
+            .left(relative(share))
+            .ml(u(-width / 2.0))
+            .w(u(width))
+            .top(u(RULER))
+            .bottom_0()
     }
 
     fn on_wheel(&mut self, event: &ScrollEvent, cx: &mut Context<Self>) {
@@ -740,7 +815,7 @@ impl Timeline {
         let is_held = (self.held.as_ref()).is_some_and(|held| held.grab == Grab::Edge(edge));
         // One that has the keyboard or the pointer stays, or it would lose them, and with them all keys of the
         // player. Nobody sees it, and it takes no clicks.
-        let is_seen = is_held || (-0.001..=1.001).contains(&share);
+        let is_seen = is_held || is_in_view(share);
         if !is_seen && !self.focus_of(edge).is_focused(window) {
             return None;
         }
@@ -766,7 +841,7 @@ impl Timeline {
             "{}: drag, or use the arrow keys (Shift for one second)",
             edge.title()
         ));
-        let element = div()
+        let element = Self::place(share, grip)
             .id(edge.id())
             .role(Role::Slider)
             .aria_label(edge.title())
@@ -786,14 +861,8 @@ impl Timeline {
             .test_support()
             .track_focus(self.focus_of(edge))
             .group(edge.id())
-            .absolute()
-            .left(relative(share))
-            .ml(u(-grip / 2.0))
-            .w(u(grip))
             .when(!is_seen, |this| this.opacity(0.0))
             .when(is_seen && self.is_fixed, |this| this.opacity(DISABLED))
-            .top(u(RULER))
-            .bottom_0()
             .flex()
             .items_center()
             .justify_center()
@@ -1205,6 +1274,12 @@ impl Render for Timeline {
                             .bg(ground),
                     )
                     .child(painted.absolute().inset_0())
+                    // The end lies on the start where they meet, so it is the first to have the wheel.
+                    .children(
+                        [Edge::End, Edge::Start]
+                            .into_iter()
+                            .filter_map(|edge| self.turning(edge, cx)),
+                    )
                     .children(names)
                     .children(self.render_numbers(window, cx))
                     .children(self.render_bars(cx))
@@ -1347,6 +1422,21 @@ mod tests {
             FrameRate::FPS_60.time_of(599)
         );
         assert_eq!(stepped(SECOND, 1, None, length), ms(1010));
+    }
+
+    #[test]
+    fn the_end_comes_after_the_last_picture() {
+        // The last one begins at ten seconds, and here the end does.
+        let long = ms(10_003);
+        for (length, count) in [(long, 601), (10 * SECOND, 600)] {
+            assert_eq!(picture_at(length, FPS, length), count);
+            assert_eq!(picture_start(count, FPS, length), length);
+            let last = picture_start(count - 1, FPS, length);
+            assert!(last < length && picture_at(last, FPS, length) == count - 1);
+        }
+        assert_eq!(picture_at(long, None, long), 1001);
+        assert_eq!(picture_at(Duration::ZERO, FPS, Duration::ZERO), 0);
+        assert_eq!(picture_start(u64::from(u32::MAX) + 9, None, long), long);
     }
 
     #[test]

@@ -34,9 +34,6 @@ use deck_core::media::{AudioRx, SourceId, SourceInfo, SourceKind};
 use deck_core::platform::Platform;
 use deck_songs::{Sound, SoundError, SoundStatus, WHAT_I_HEAR};
 
-/// The key of the channel that stands for the routes beside the mixer. Its sound never enters the mixer, so
-/// there is nothing to hear in it.
-const ROUTES_KEY: &str = "app-router";
 /// How the engine begins when the system refuses a device. Behind it is what to do.
 const DENIED: &str = "access to the audio device was denied: ";
 
@@ -63,13 +60,13 @@ impl Audio {
             let Some(channel) = config.channel(id) else {
                 return false;
             };
-            if let SourceConfig::Push { key } = &channel.source {
-                if DiscordChannels::is_played(key) {
-                    source.kind = SourceKind::DiscordUserAudio;
-                }
-                return key != ROUTES_KEY;
+            if let SourceConfig::Push { key } = &channel.source
+                && DiscordChannels::is_played(key)
+            {
+                source.kind = SourceKind::DiscordUserAudio;
             }
-            true
+            // The sound of the routes never enters the mixer, so there is nothing to hear in that channel.
+            !channel.source.is_outside()
         });
         sources
     }
@@ -218,7 +215,7 @@ impl Audio {
             }
             has_device = match &channel.source {
                 SourceConfig::Device { device } => *device != DeviceSelection::None,
-                SourceConfig::Push { key } if key == ROUTES_KEY => {
+                source if source.is_outside() => {
                     let text = format!(
                         "the sound of \"{}\" does not pass the mixer. Choose What I hear",
                         channel.name

@@ -14,6 +14,51 @@ pub fn icon_path(name: &str) -> SharedString {
     format!("icons/{name}.svg").into()
 }
 
+/// Panics unless there is such an icon.
+#[cfg(test)]
+pub(crate) fn assert_icon_exists(name: &str) {
+    use gpui_kit::AssetSource as _;
+    let found = Assets.load(&icon_path(name));
+    assert!(found.is_ok_and(|icon| icon.is_some()), "no icon {name:?}");
+}
+
+/// Every text in the source of a page that may be the name of an icon: one that a call is given which
+/// draws one.
+#[cfg(test)]
+pub(crate) fn icons_in(source: &str) -> Vec<&str> {
+    // Without the tests, which have texts of their own.
+    let source = source.split("#[cfg(test)]\nmod tests").next();
+    let source = source.unwrap_or_default();
+    let calls = [
+        "icon(\"",
+        ".icon(\"",
+        ".with_icon(\"",
+        "EmptyState::new(\"",
+        "Some(\"",
+    ];
+    let mut names = Vec::new();
+    for call in calls {
+        for (at, _) in source.match_indices(call) {
+            let rest = &source[at + call.len()..];
+            names.extend(rest.split('"').next());
+        }
+    }
+    // The second text of an IconToggle.
+    for (at, _) in source.match_indices("IconToggle::new(") {
+        let texts: Vec<&str> = source[at..].splitn(5, '"').collect();
+        if let [_, _, between, name, _] = texts[..]
+            && between.trim() == ","
+        {
+            names.push(name);
+        }
+    }
+    // Icons are written in small letters, which other texts are not.
+    names.retain(|name| {
+        (name.chars()).all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+    });
+    names
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -526,7 +526,8 @@ impl Volumes {
     pub fn sync(&self, window: &mut Window, cx: &mut Context<SoundboardPage>) {
         for (volume, slider) in Volume::EVERY.into_iter().zip(&self.sliders) {
             let level = volume.read(cx) as f32;
-            if (slider.read(cx).value().start() - level).abs() > 0.004 {
+            // The settings have it to a percent, and the slider in between.
+            if (slider.read(cx).value().start() - level).abs() > 0.006 {
                 slider.update(cx, |slider, cx| slider.set_value(level, window, cx));
             }
         }

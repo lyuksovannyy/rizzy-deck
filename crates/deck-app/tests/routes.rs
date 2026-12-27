@@ -1,4 +1,4 @@
-//! Drives the routes of the Mixer page the way a user does, over applications that are made up.
+//! Drives the routes of the App Router the way a user does, over applications that are made up.
 
 #[path = "support/menu.rs"]
 mod menu;
@@ -14,8 +14,8 @@ use deck_routing::{
 use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
 use gpui_kit::{AnyWindowHandle, App, AppContext as _, Entity, TestAppContext, Window};
 use menu::Menus;
-use rizzy_deck::pages::mixer::routes::RoutesView;
-use rizzy_deck::pages::mixer::{MixerPage, Tab};
+use rizzy_deck::pages::app_router::AppRouterPage;
+use rizzy_deck::pages::app_router::routes::RoutesView;
 use rizzy_deck::services::headless::{FakeSound, Headless, settle};
 use rizzy_deck::services::{AudioSettings, Backends, RouteHealth, RouteInfo, Services};
 use sound::RoutesAudio;
@@ -26,7 +26,7 @@ use std::sync::Arc;
 struct Stage {
     app: Headless,
     sound: FakeSound,
-    page: Entity<MixerPage>,
+    page: Entity<AppRouterPage>,
     window: AnyWindowHandle,
 }
 
@@ -47,8 +47,7 @@ fn open_with(sound: FakeSound, folder: &Path, cx: &mut TestAppContext) -> Stage 
     sound.play("Discord");
     sound.record("Discord");
     app.install(cx);
-    let (page, window) = app.open_page::<MixerPage>(cx);
-    page.update(cx, |page, cx| page.open_tab(Tab::Routes, cx));
+    let (page, window) = app.open_page::<AppRouterPage>(cx);
     cx.run_until_parked();
     Stage {
         app,
@@ -157,7 +156,7 @@ impl Stage {
     fn editor<T>(
         &self,
         cx: &TestAppContext,
-        read: impl FnOnce(&rizzy_deck::pages::mixer::route_editor::RouteEditor) -> T,
+        read: impl FnOnce(&rizzy_deck::pages::app_router::route_editor::RouteEditor) -> T,
     ) -> Option<T> {
         let view = self.view(cx);
         let editor = view.read_with(cx, |view, _| view.editor().cloned())?;
@@ -272,7 +271,7 @@ fn only_pairs_that_work_are_offered(cx: &mut TestAppContext) {
     stage.click(cx, "add-first-route");
     stage.settle_offers(cx);
     stage.type_and_take(cx, "discord");
-    let refused = |editor: &rizzy_deck::pages::mixer::route_editor::RouteEditor| {
+    let refused = |editor: &rizzy_deck::pages::app_router::route_editor::RouteEditor| {
         let offers = editor.offers().destinations.iter();
         let bad = offers.filter(|offer| offer.problem.is_some());
         bad.map(|offer| offer.choice.title.to_string())

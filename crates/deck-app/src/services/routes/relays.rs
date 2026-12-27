@@ -34,12 +34,9 @@ fn is_same_way(a: &CarryJob, b: &CarryJob) -> bool {
     a.inputs == b.inputs && a.besides == b.besides && a.output == b.output
 }
 
-fn set_level(relay: &Relay, job: &CarryJob) {
-    let gain = match job.muted {
-        true => 0.0,
-        false => level_to_linear(f32::from(job.volume) / 100.0),
-    };
-    relay.set_level(gain, job.mono);
+/// The volume of what a job carries, as a linear factor, and whether both sides are the same.
+fn level_of(job: &CarryJob) -> (f32, bool) {
+    (level_to_linear(job.level()), job.mono)
 }
 
 impl Relays {
@@ -84,7 +81,8 @@ impl Relays {
                     .map_err(|problem| (problem, Instant::now())),
             };
             if let Ok(relay) = &relay {
-                set_level(relay, &job);
+                let (gain, mono) = level_of(&job);
+                relay.set_level(gain, mono);
                 relay.set_metering(watched);
             }
             let carried = Carried { job, since, relay };
@@ -97,7 +95,8 @@ impl Relays {
             if known.is_none_or(|(_, relay, at)| relay.is_none() && at.elapsed() > RETRY) {
                 let device = DeviceId::new(format!("pulseaudio:{bus}.monitor"));
                 let input = RelayInput::Device(DeviceSelection::Id(device));
-                let relay = self.relay(vec![input], Vec::new(), DeviceSelection::None);
+                let relay =
+                    self.relay(vec![input], Vec::new(), DeviceSelection::None, (1.0, false));
                 let relay = relay
                     .inspect_err(|error| log::warn!("a route has no meter: {error}"))
                     .ok();
@@ -111,10 +110,12 @@ impl Relays {
         inputs: Vec<RelayInput>,
         besides: Vec<RelayInput>,
         output: DeviceSelection,
+        (gain, mono): (f32, bool),
     ) -> Result<Relay, String> {
         let open = self.open.as_ref().ok_or("there are no audio devices")?;
         let backend = open().map_err(|error| error.to_string())?;
-        Relay::start(backend, inputs, besides, output).map_err(|error| error.to_string())
+        Relay::start(backend, inputs, besides, output, gain, mono)
+            .map_err(|error| error.to_string())
     }
 
     fn carry(&self, audio: &Audio, job: &CarryJob) -> Result<Relay, RelayProblem> {
@@ -145,7 +146,7 @@ impl Relays {
         let mut inputs: Vec<RelayInput> = all.map(input).collect::<Result<_, _>>()?;
         let besides = inputs.split_off(job.inputs.len());
         let output = audio.output_of(&job.output).ok_or_else(|| missing(None))?;
-        let relay = self.relay(inputs, besides, DeviceSelection::Id(output));
+        let relay = self.relay(inputs, besides, DeviceSelection::Id(output), level_of(job));
         relay.map_err(|reason| RelayProblem {
             input: None,
             is_missing: false,
@@ -252,7 +253,7 @@ fn explain(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use deck_routing::{AppRef, DeckSound, Direction, RouteDevice};
+    use deck_routing::{AppRef, DeckSound, Direction, RouteDevice, RouteMaster};
 
     #[test]
     fn problems_are_told_by_the_ends_of_the_route() {
@@ -277,6 +278,7 @@ mod tests {
             volume: 100,
             muted: false,
             mono: false,
+            master: RouteMaster::default(),
         };
         let say = |destination, input, is_missing| {
             let route = AudioRoute::new("loop", source.clone(), destination);

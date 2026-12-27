@@ -14,9 +14,9 @@ use deck_core::media::{PixelFormat, SourceInfo, VideoFrame};
 use deck_core::paths::Paths;
 use deck_macros::{ActionError, Exit, RunningProgram};
 use deck_routing::{
-    AppInfo, Capabilities, DEFAULT_NAMESPACE, DeviceSpec, Direction, Graph, GraphEvent, Link,
-    MoveOutcome, Node, NodeClass, NodeId, NodeState, OwnerTag, Port, PortDirection, PortId,
-    RoutingBackend, RoutingError, VirtualDevice, Volume, pair_ports,
+    AppInfo, Capabilities, DEFAULT_NAMESPACE, DeviceSpec, Direction, Graph, GraphEvent, Launcher,
+    Link, MoveOutcome, Node, NodeClass, NodeId, NodeState, OwnerTag, Port, PortDirection, PortId,
+    Process, Processes, RoutingBackend, RoutingError, VirtualDevice, Volume, pair_ports,
 };
 use deck_vcam::{
     Availability, BackendInfo, BackendKind, CameraDevice, OutputFormat, Picture, Setup, VcamConfig,
@@ -636,6 +636,8 @@ impl RunningProgram for Ended {
 struct Sound {
     graph: Graph,
     next: u64,
+    /// The programs that streams can belong to.
+    programs: Vec<Process>,
     /// Nodes have ports, which can be linked, as with PipeWire.
     has_links: bool,
     /// Muted microphones can let sound through, as with PipeWire.
@@ -771,6 +773,7 @@ impl FakeSound {
                     ..Graph::default()
                 },
                 next: 1,
+                programs: Vec::new(),
                 has_links,
                 has_passes: true,
                 passing: BTreeSet::new(),
@@ -865,6 +868,37 @@ impl FakeSound {
         let stream = self.record(name);
         // Fails only if the stream has ended.
         let _ = self.edit(stream, |node| node.app.binary = binary.to_owned());
+        stream
+    }
+
+    /// Starts a program that plays nothing yet, by itself or by another one, and returns its process.
+    pub fn start_program(&self, name: &str, parent: Option<u32>) -> u32 {
+        let mut state = lock(&self.state);
+        let started = state.programs.last().map_or(1, |last| last.started + 1);
+        // Numbers that no program here has, in case somebody asks the system for one.
+        let id = u32::MAX - started as u32;
+        state.programs.push(Process {
+            id,
+            parent: parent.unwrap_or(1),
+            started,
+            names: vec![name.to_owned()],
+            files: Vec::new(),
+        });
+        id
+    }
+
+    /// Ends such a program. What it has started and what it plays goes on.
+    pub fn end_program(&self, id: u32) {
+        lock(&self.state)
+            .programs
+            .retain(|program| program.id != id);
+    }
+
+    /// Lets a program play something under this name, and returns the stream.
+    pub fn play_from(&self, program: u32, name: &str) -> NodeId {
+        let stream = self.play(name);
+        // Fails only if the stream has ended.
+        let _ = self.edit(stream, |node| node.app.process_id = Some(program));
         stream
     }
 
@@ -1021,6 +1055,18 @@ impl FakeSound {
     }
 }
 
+impl Processes for FakeSound {
+    fn look(&self, id: u32) -> Option<Process> {
+        let state = lock(&self.state);
+        let mut programs = state.programs.iter();
+        programs.find(|program| program.id == id).cloned()
+    }
+
+    fn games(&self, _: &Launcher) -> Vec<PathBuf> {
+        Vec::new()
+    }
+}
+
 impl RoutingBackend for FakeSound {
     fn name(&self) -> &'static str {
         "test"
@@ -1045,6 +1091,10 @@ impl RoutingBackend for FakeSound {
 
     fn graph(&self) -> Arc<Graph> {
         Arc::new(lock(&self.state).graph.clone())
+    }
+
+    fn processes(&self) -> Arc<dyn Processes> {
+        Arc::new(self.clone())
     }
 
     fn snapshot(&self) -> Result<Graph, RoutingError> {

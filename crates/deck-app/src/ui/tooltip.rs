@@ -101,6 +101,11 @@ fn is_run(cx: &App) -> bool {
     (cx.try_global::<Timing>()).is_some_and(|timing| timing.run.is_some())
 }
 
+/// Whether a mouse button is held.
+pub(super) fn is_button_held(cx: &App) -> bool {
+    (cx.try_global::<Timing>()).is_some_and(|timing| timing.is_held)
+}
+
 /// Kept for as long as a tooltip shows, also by a window that closes with it.
 type Showing = flume::Sender<()>;
 

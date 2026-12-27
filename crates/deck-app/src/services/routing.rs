@@ -23,8 +23,9 @@ use deck_core::platform::PlatformError;
 use deck_core::settings::{Section as _, SettingsStore};
 use deck_routing::{
     DEFAULT_NAMESPACE, DeckDevice, DeviceRef, Direction, Graph, GraphEvent, MicControl, MicRules,
-    MicrophoneMute, MicrophoneState, MixerPath, Node, Router, RouterEvent, RouterOptions,
-    RoutingBackend, RoutingConfig, RoutingError, SystemMicrophone, is_routable,
+    MicrophoneMute, MicrophoneState, MixerPath, Node, NodeId, RouteMaster, Router, RouterEvent,
+    RouterOptions, RoutingBackend, RoutingConfig, RoutingError, RuleOwner, SystemMicrophone,
+    is_routable,
 };
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -86,6 +87,8 @@ struct Demand {
     apps: BTreeMap<String, usize>,
     /// How sound passes the mixer, for routes that would feed back through it.
     paths: Vec<MixerPath>,
+    /// The level and mute of all routes, as the mixer has them.
+    route_master: RouteMaster,
 }
 
 /// What the microphone mix gets from the inputs of the system.
@@ -208,6 +211,11 @@ impl Drop for SoundCopy {
 }
 
 impl Routing {
+    /// Whether a problem says why calls do not get the deck as the microphone of the system.
+    pub(crate) fn is_about_system_microphone(problem: &Diagnostic) -> bool {
+        problem.service == ServiceId::Routing && problem.key == OBSTACLE
+    }
+
     pub(super) fn new(
         settings: &SettingsStore,
         diagnostics: &Diagnostics,
@@ -232,6 +240,7 @@ impl Routing {
         config.enabled &= demand.mixer;
         config.desktop_device = demand.desktop > 0;
         config.mixer_paths.clone_from(&demand.paths);
+        config.route_master = demand.route_master;
         // A call would hear nothing at all, or nothing of the user.
         config.system_microphone &=
             demand.feed == Some(true) && (demand.had_microphone || config.sounds_only);
@@ -391,6 +400,21 @@ impl Routing {
         self.demand(|demand| demand.paths = paths);
     }
 
+    /// Notes the level and mute of all routes that `read` finds; `None` changes nothing. Cheap enough for a
+    /// fader that moves: it is no new configuration, so nothing that failed is tried again.
+    ///
+    /// `read` runs under the lock, so that of two who come at once the last one has seen what is.
+    pub(super) fn set_route_master(&self, read: impl FnOnce() -> Option<RouteMaster>) {
+        let mut demand = lock(&self.demand);
+        let Some(master) = read().filter(|master| *master != demand.route_master) else {
+            return;
+        };
+        demand.route_master = master;
+        if let Ok(router) = self.slot.get() {
+            router.set_route_master(master);
+        }
+    }
+
     /// Whether what plays outside of the mixer can be told from what the mixer plays.
     pub(super) fn can_copy_desktop(&self) -> bool {
         let is_enabled = self.settings.get::<RoutingConfig>().enabled;
@@ -486,7 +510,8 @@ impl Routing {
         self.follow_playing();
         // Whoever listened before the start has not seen this graph.
         self.graph_changes.publish(());
-        self.tell_obstacle();
+        // The mixer does not wait for a start that takes long, and may have said something meanwhile.
+        self.demand(|_| {});
 
         let (quit, ended) = flume::bounded::<()>(0);
         let this = self.clone();
@@ -620,6 +645,13 @@ impl Routing {
         self.with_router(|router| router.resolve(device, direction))
             .ok()
             .flatten()
+    }
+
+    /// The rule that has put a stream where it is, for those that a rule is about: see
+    /// [`Router::why`]. Never waits, like [`Self::devices`]. [`RouterEvent::WhyChanged`] says when to ask
+    /// again.
+    pub fn why(&self) -> BTreeMap<NodeId, RuleOwner> {
+        self.with_router(Router::why).unwrap_or_default()
     }
 
     /// Does something with the system's default microphone.

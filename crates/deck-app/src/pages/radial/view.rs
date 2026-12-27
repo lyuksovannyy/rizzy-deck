@@ -1612,11 +1612,12 @@ impl RadialPage {
                     .flex()
                     .items_center()
                     .gap(u(12.0))
-                    .child(
-                        div()
-                            .flex_1()
-                            .child(Slider::new(&self.fields.size).accessibility_label("Size")),
-                    )
+                    .child(div().flex_1().child(crate::ui::wheel_slider(
+                        &self.fields.size,
+                        0.01,
+                        Slider::new(&self.fields.size).accessibility_label("Size"),
+                        cx,
+                    )))
                     .child(
                         div()
                             .w(u(44.0))

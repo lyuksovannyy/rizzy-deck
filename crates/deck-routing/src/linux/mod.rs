@@ -49,6 +49,7 @@ use parking_lot::Mutex;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::io::BufReader;
+use std::path::PathBuf;
 use std::process::{Child, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -164,7 +165,7 @@ impl PipeWire {
         }
         let shared = Arc::new(Shared::default());
         // Fails early, and lets the first look at the graph see it whole.
-        shared.set(read_objects(&[])?.graph());
+        shared.set(Programs::default().add_to(read_objects(&[])?.graph()));
         let monitor = {
             let shared = shared.clone();
             std::thread::Builder::new()
@@ -435,7 +436,7 @@ impl RoutingBackend for PipeWire {
 
     fn snapshot(&self) -> Result<Graph> {
         let json = self.run("pw-dump", &[])?;
-        Ok(parse(&json)?.graph())
+        Ok(Programs::default().add_to(parse(&json)?.graph()))
     }
 
     fn subscribe(&self) -> flume::Receiver<GraphEvent> {
@@ -781,6 +782,40 @@ fn node_properties(spec: &DeviceSpec, owner: &OwnerTag) -> String {
     properties.to_string()
 }
 
+/// The files of the programs that play and record. Each is asked for once, as a process can end before
+/// its stream does.
+#[derive(Default)]
+struct Programs {
+    /// By the serial of the stream and its process, which may become known later or be corrected.
+    known: HashMap<(u64, u32), Option<PathBuf>>,
+}
+
+impl Programs {
+    fn add_to(&mut self, mut graph: Graph) -> Graph {
+        self.known
+            .retain(|(serial, _), _| graph.node_by_serial(*serial).is_some());
+        for node in graph.nodes.values_mut() {
+            let Some(process_id) = node.app.process_id else {
+                continue;
+            };
+            let program = self.known.entry((node.serial, process_id));
+            let program = program.or_insert_with(|| program_of(process_id));
+            node.app.program.clone_from(program);
+        }
+        graph
+    }
+}
+
+/// The file of the program that a process runs. `None` for one of another user, or that has ended.
+pub(crate) fn program_of(process_id: u32) -> Option<PathBuf> {
+    let file = std::fs::read_link(format!("/proc/{process_id}/exe")).ok()?;
+    // What the system adds after an update that has replaced the file.
+    let replaced = file
+        .to_str()
+        .and_then(|path| path.strip_suffix(" (deleted)"));
+    Some(replaced.map(PathBuf::from).unwrap_or(file))
+}
+
 fn read_objects(args: &[&str]) -> Result<Objects> {
     parse(&command::run("pw-dump", args)?)
 }
@@ -827,6 +862,7 @@ fn watch_once(shared: &Shared, connected: &mut bool) -> std::result::Result<(), 
         stdout.ok_or("no output")?
     };
     let mut objects = Objects::default();
+    let mut programs = Programs::default();
     let batches = serde_json::Deserializer::from_reader(BufReader::with_capacity(1 << 16, stdout));
     let mut result = Ok(());
     for batch in batches.into_iter::<Vec<Value>>() {
@@ -849,7 +885,7 @@ fn watch_once(shared: &Shared, connected: &mut bool) -> std::result::Result<(), 
                 log::info!("connected to PipeWire again");
                 shared.live.events.publish(GraphEvent::Connected);
             }
-            shared.set(objects.graph());
+            shared.set(programs.add_to(objects.graph()));
         }
     }
     if let Some(mut child) = shared.child.lock().take() {
@@ -892,6 +928,39 @@ mod tests {
         let node = playing.nodes.get_mut(&player).unwrap();
         node.app.process_id = Some(std::process::id());
         assert_eq!(links_into(&playing, sink).count(), 0);
+    }
+
+    #[test]
+    fn the_program_of_a_stream_is_asked_for_once() {
+        let mut graph = Graph::default();
+        let [own, unknown, ended] =
+            [1, 2, 3].map(|id| add_node(&mut graph, id, "x", NodeClass::PlaybackStream, &[]));
+        let set = |graph: &mut Graph, id, process| {
+            graph.nodes.get_mut(&id).unwrap().app.process_id = process;
+        };
+        set(&mut graph, own, Some(std::process::id()));
+        // No process has this number.
+        set(&mut graph, ended, Some(u32::MAX));
+        let mut programs = Programs::default();
+        let program = |graph: &Graph, id: NodeId| graph.nodes[&id].app.program.clone();
+        let named = programs.add_to(graph.clone());
+        assert_eq!(program(&named, own), std::env::current_exe().ok());
+        assert_eq!(
+            (program(&named, unknown), program(&named, ended)),
+            (None, None)
+        );
+
+        // What was found before counts, whatever has become of the process.
+        let known = PathBuf::from("/usr/bin/player");
+        programs.known.insert((3, u32::MAX), Some(known.clone()));
+        assert_eq!(program(&programs.add_to(graph.clone()), ended), Some(known));
+        // Another process is asked anew, and nothing is kept without the stream.
+        set(&mut graph, ended, Some(std::process::id()));
+        let named = programs.add_to(graph.clone());
+        assert_eq!(program(&named, ended), program(&named, own));
+        graph.nodes.clear();
+        programs.add_to(graph);
+        assert!(programs.known.is_empty());
     }
 
     #[test]

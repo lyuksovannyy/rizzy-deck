@@ -9,7 +9,8 @@
 //!
 //! 1. [`Emoji`], which needs nothing, then [`Routing`]: the virtual devices, which the mixer plays
 //!    into,
-//! 2. [`Soundboard`], whose player is a source of the mixer, then [`Audio`] and [`Routes`],
+//! 2. [`Soundboard`], whose player is a source of the mixer, then [`Audio`] and [`Routes`]. The
+//!    [`VoiceChanger`], which works in the effects of the mixer, is there before all of them,
 //! 3. [`Media`]: the screens, and Discord if [`ExperimentalSettings`] say so, then [`Recorder`], then
 //!    [`VirtualCamera`]. [`Playback`] and [`Exports`] have nothing to start,
 //! 4. [`Input`], then [`Macros`], which press keys through it,
@@ -60,6 +61,7 @@ mod soundboard;
 mod state;
 mod system;
 mod typing;
+mod voice;
 
 pub use ai::{Ai, AiNews, AiServiceError, Prompt};
 pub use audio::{
@@ -124,6 +126,7 @@ pub use state::{ServiceError, ServiceId};
 pub use system::Backends;
 pub(crate) use typing::Typed;
 pub use typing::{OwnWindow, ReaderMaker, Recording, Typing};
+pub use voice::{VoiceChanger, VoiceError};
 
 use crate::cli::RemoteCommand;
 use crate::emoji::EmojiStart;
@@ -180,6 +183,14 @@ pub enum Request {
     HideAll,
     /// Open the main window at a page, by [`crate::pages::Page::ID`].
     OpenPage(String),
+    /// The same, at a part of the page, as [`crate::pages::Page::go_to`] of the page knows it. A part
+    /// that the page does not know opens the page alone.
+    OpenAt {
+        /// [`crate::pages::Page::ID`]
+        page: String,
+        /// Such as "channel/3/effects".
+        part: String,
+    },
     /// Open the settings, at a setting if one is given.
     OpenSetting(Option<String>),
     /// Read a text or a code on the screen.
@@ -223,6 +234,8 @@ pub struct Services {
     pub routing: Routing,
     /// The mixer.
     pub audio: Audio,
+    /// The voice changer, which works in the effects of the mixer.
+    pub voice: VoiceChanger,
     /// Sounds that are sent from one application or device to another.
     pub routes: Routes,
     /// The sound library.
@@ -332,6 +345,7 @@ impl Services {
         );
         let routing = Routing::new(&settings, &diagnostics, &states);
         let audio = Audio::new(&paths, &settings, &diagnostics, &routing, &states);
+        let voice = VoiceChanger::new(&paths, &audio, &diagnostics);
         let routes = Routes::new(&settings, &routing, &audio, &diagnostics);
         let recorder = Recorder::new(&settings, &diagnostics, &states);
         let extensions = Extensions::new(&diagnostics, requests.clone(), &states);
@@ -382,6 +396,7 @@ impl Services {
             shortcuts,
             routing,
             audio,
+            voice,
             routes,
             recorder,
             playback,
@@ -437,6 +452,7 @@ impl Services {
             *starting = Some(running);
         }
         register_microphone(self);
+        self.voice.start(&self.commands, &self.lifecycle);
         // Nothing is opened before a recording is watched, so there is nothing to wait for.
         if let Some(system) = backends.playback.take() {
             self.playback.set(system);
@@ -515,6 +531,10 @@ impl Services {
                     linger: copy_linger,
                     ..deck_routing::RouterOptions::for_app(&all.paths)
                 };
+                // The router makes the routes before the mixer runs, and a muted one must not be heard
+                // until then.
+                let master = all.audio.saved_route_master();
+                all.routing.set_route_master(|| master);
                 all.routing.start(&open, options, &all.lifecycle);
             });
         }

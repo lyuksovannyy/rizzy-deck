@@ -305,6 +305,28 @@ pub fn problem_row(diagnostic: &Diagnostic, cx: &App) -> Div {
         )
 }
 
+/// The button in the header that shows what does not work, or hides it.
+pub fn problems_toggle(count: usize, shown: bool) -> IconToggle {
+    IconToggle::new("problems-toggle", "triangle-alert", "What does not work")
+        .count(count)
+        .on(shown)
+}
+
+/// The problems behind it, above the content of the page.
+pub fn problems_list(problems: &[Diagnostic], cx: &App) -> impl IntoElement {
+    div()
+        .id("problems")
+        .test_support()
+        .flex_none()
+        .max_h(u(220.0))
+        .overflow_y_scroll()
+        .px(u(20.0))
+        .py(u(4.0))
+        .border_b_1()
+        .border_color(cx.tokens().separator)
+        .children(problems.iter().map(|problem| problem_row(problem, cx)))
+}
+
 /// What a service that does not run says, as a title and a text.
 pub fn why(error: &ServiceError) -> (SharedString, SharedString) {
     match error {

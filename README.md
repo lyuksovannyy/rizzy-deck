@@ -77,6 +77,11 @@ Arch does not start on Debian 13 or Ubuntu 24.04. The script says so, and instal
 - **Actions on a right click**: a macro, an action in it, a sound, a board, a channel, a route, a scene, a
   source, a chat, an extension or anything else with actions of its own opens them at the pointer. For what is
   selected, Shift+F10 and the Menu key do the same.
+- **Ctrl and the wheel** (or Cmd on macOS) over a slider change it by 1 of what it shows: a decibel on a fader, a
+  percent on a volume, a hertz or a millisecond in an effect, a second in a recording,
+  a tenth of a second in its fades. With Shift as well they go in tenths. The timeline of a recording that is edited
+  is the one exception: there Ctrl and the wheel zoom, except over its start and end, which move by one picture. The
+  sliders of colors and of extensions do not do this.
 - **Global shortcuts** for every command, sound, voice and macro. On Linux they come from the
   desktop's shortcut portal on Wayland, which takes keys only, and from the X11 server, which also takes mouse
   buttons. One on F13 can also work while a game holds Ctrl, Shift or Alt; see
@@ -112,14 +117,24 @@ Arch does not start on Debian 13 or Ubuntu 24.04. The script says so, and instal
   FLAC, Ogg Vorbis, Opus, ALAC and AAC-LC. The page says who hears sounds, and repairs what keeps somebody
   from hearing them. Its volumes for you and for others come before its channel in the Mixer, where the
   soundboard has two faders like everything else.
-- **Mixer**: channels from devices, applications and the soundboard, with separate volumes for what
-  you hear and what others hear. Effects include equalizers, dynamics, noise removal (RNNoise), reverb,
-  delay and voice changers. While it runs, its microphone can be the one of the system, so that calls hear your
-  voice with its effects and the soundboard without choosing anything. Muting your microphone in the system
-  mutes your voice, while sounds and routes stay on; a setting silences them with it [8]. The mute button of the
-  call itself always silences everything: the deck cannot get around that.
-- **Routes**: the sound of an application, a microphone or a device sent live to another output, into the
-  microphone of another application, or to a virtual microphone with a name of your choice.
+- **Mixer**: channels from devices, applications and the soundboard, with separate volumes for what you hear
+  and what others hear. What you hear, what the stream gets and what calls get stand at the left of the
+  channels and stay there while those scroll; in a narrow window they are above them. Effects include
+  equalizers, dynamics, noise removal (RNNoise), reverb and delay.
+  While it runs, its microphone can be the one of the system, so that calls hear your voice with its
+  effects and the soundboard without choosing anything. Muting your microphone in the system mutes your voice,
+  while sounds and routes stay on; a setting silences them with it [8]. The mute button of the call itself
+  always silences everything: the deck cannot get around that.
+- **Voice Changer**: a robot, a ghost, a radio and more voices for your microphone, on a page of their own under
+  the Mixer. Each can have a shortcut, and you can hear yourself while you try them.
+- **App Router**: which sound goes where, on a page of its own under the Soundboard, with two views.
+  - **Routes**: the sound of an application, a microphone or a device sent live to another output, into the
+    microphone of another application, or to a virtual microphone with a name of your choice.
+  - **Apps**: what plays and records now and in which channel, the devices that applications see, and the rules
+    that send applications to channels by their name or their program, with or without ".exe": a rule for "PEAK"
+    also finds the "PEAK.exe" of Wine. A rule can also be for a launcher and everything that it starts, such as
+    Steam and its games, also after the launcher was closed. For now that is a line in the settings file,
+    `with_children = true` in a rule below `[[routing.rules]]`: no page makes such rules yet.
 - **Recorder**: scenes of displays, windows, cameras and images. It records the scene, each
   source in a file of its own, or both. Split mode needs no scene: every display, window, camera and sound
   you tick gets a file of its own, all on one timeline. The last seconds can be kept as an instant replay.
@@ -195,10 +210,14 @@ Arch does not start on Debian 13 or Ubuntu 24.04. The script says so, and instal
 | Fix Keyboard Layout: what you just typed, off by default [10] | Partly: deleting and typing again works on KDE (Wayland) in a nested session, with Kate, Firefox and GTK windows (Wayland and Xwayland), where a pretended keyboard stood in for the real one. Reading a real keyboard, and stopping before the unlock password, were never run. KDE only; needs the group `input` and access to `/dev/uinput` | Not run | Not run, needs Accessibility, maybe Input Monitoring |
 | Copying text from the screen, and scanning QR codes and barcodes [11] | Partly: run once from the command to the result in a headless KDE session (Wayland), with Tesseract, on a made-up screen. Everything else is tested without a display. **Nobody has seen it in a real window yet**, and on other desktops nothing of it was run | No: it cannot take the picture of the screen yet, and says so | No: it cannot take the picture of the screen yet, and says so |
 | Mixer and soundboard | Works on PipeWire | Not run | Not run |
+| App Router as a page of its own | Not run in a real window; tested without a display | Not run | Not run |
+| Voice Changer as a page of its own | Not run in a real window; tested without a display | Not run | Not run |
+| Sliders with Ctrl and the wheel | Not run with a real mouse or touchpad; tested without a display | Not run | Not run |
 | Being the system microphone: calls hear effects and sounds with nothing to choose [5] | Works on PipeWire, tested in a session of its own | Not run, needs a driver such as VB-CABLE | Not run, needs a driver such as BlackHole |
 | Muting the microphone mutes the voice, and calls still hear sounds [8] | Works on PipeWire, tested in a session of its own; not yet tried with the microphone key of a desktop or in a call | Not run; only with the mute of Rizzy Deck | Not run; only with the mute of Rizzy Deck |
 | Virtual microphone, output for streaming software | Works on PipeWire | Not run, needs a driver such as VB-CABLE | Not run, needs a driver such as BlackHole |
 | Moving an application to a mixer channel | Works on PipeWire | Not run, needs a cable of VB-CABLE for each channel | Not run, macOS 14.6 or later |
+| Rules for a launcher and what it starts | Works on PipeWire, tested in a session of its own with a script as the launcher; not tried with a game of Steam, Proton or a Flatpak | Not run; by the parents and the folder of a program | Not run; mostly by the folder of a program |
 | Routes: the sound of an application or device into an application's microphone, a virtual microphone or another output | Works on PipeWire, tested in a session of its own | Not run; an application is copied to an output or a virtual cable | Not run, macOS 14.6 or later for applications; needs a virtual device to be a microphone |
 | Recording what the computer plays; needs the mixer to be on | Works on PipeWire | Not run | Not run, macOS 14.6 or later |
 | Capturing displays and windows | Works on KDE (Wayland); X11 only under Xwayland | Not run | Not run, needs Screen Recording |

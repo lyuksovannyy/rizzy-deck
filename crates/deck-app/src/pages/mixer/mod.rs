@@ -1,11 +1,10 @@
-//! The audio mixer: channels with two faders each, the applications that play into them, effects,
-//! and the voice changer.
+//! The audio mixer: channels with two faders each, the mixes that they are in, and effects.
 
-pub mod apps;
 mod catalog;
 mod catalog_view;
 pub mod channels;
 mod discord;
+pub(super) mod down;
 pub mod effects;
 pub mod graph;
 pub mod level;
@@ -13,81 +12,41 @@ pub mod master;
 pub mod meter;
 mod panel;
 mod reduction;
-pub mod route_choices;
-pub mod route_editor;
-pub mod routes;
 pub mod strip;
 pub mod system_microphone;
 mod values;
-pub mod voice;
-pub mod voice_view;
-mod widgets;
+pub(super) mod widgets;
 
 use super::Page;
 use crate::bridge;
 use crate::services::{
-    AudioNews, AudioSettings, ChainTarget, Diagnostic, ServiceError, ServiceId, Services,
+    AudioNews, ChainTarget, Diagnostic, ServiceError, ServiceId, Services, VoiceChanger,
 };
 use crate::shell::page_width;
-use crate::theme::{ActiveTokens as _, u};
-use crate::ui::{EmptyState, PageScaffold, Segmented, Unavailable, Weight, page_action};
-use apps::Apps;
+use crate::theme::ActiveTokens as _;
+use crate::ui::PageScaffold;
+
 use channels::{Channels, ShowEffects};
-use deck_audio::AudioEvent;
-use deck_core::APP_NAME;
+use deck_audio::{AudioEvent, ChannelId};
 use deck_core::settings::Section as _;
 use deck_soundboard::SoundboardSettings;
 use deck_sunbird::Event;
+use down::render_down;
 use effects::EffectsView;
+use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use routes::RoutesView;
+
 use system_microphone::SystemMicrophoneView;
-use voice_view::VoiceView;
-use widgets::{IconToggle, problem_row, report, why};
+use widgets::{problems_list, problems_toggle};
 
 /// Below this width of the page, in design pixels, the strips lie on their side.
 const NARROW: f32 = 560.0;
 
-/// The parts of the page.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Tab {
-    /// Faders.
-    Channels,
-    /// Which application plays where.
-    Applications,
-    /// Which sound is sent to whom, next to the channels.
-    Routes,
-    /// The voice changer.
-    Voice,
-}
-
-impl Tab {
-    const ALL: [Self; 4] = [
-        Self::Channels,
-        Self::Applications,
-        Self::Routes,
-        Self::Voice,
-    ];
-
-    const fn title(self) -> &'static str {
-        match self {
-            Self::Channels => "Channels",
-            Self::Applications => "Apps",
-            Self::Routes => "Routes",
-            Self::Voice => "Voice",
-        }
-    }
-}
-
 /// The page's view.
 pub struct MixerPage {
     services: Services,
-    tab: Tab,
     channels: Entity<Channels>,
-    apps: Entity<Apps>,
-    routes: Entity<RoutesView>,
-    voice: Entity<VoiceView>,
     system_microphone: Entity<SystemMicrophoneView>,
     /// Shown instead of the channels.
     effects: Option<Entity<EffectsView>>,
@@ -98,6 +57,7 @@ pub struct MixerPage {
     problems: Vec<Diagnostic>,
     shows_problems: bool,
     visible: bool,
+    /// That of everything below the header.
     focus: FocusHandle,
     _tasks: [Task<()>; 5],
     /// How often it was drawn, for tests and measurements.
@@ -108,21 +68,6 @@ impl MixerPage {
     /// The channels.
     pub fn channels(&self) -> &Entity<Channels> {
         &self.channels
-    }
-
-    /// The applications.
-    pub fn apps(&self) -> &Entity<Apps> {
-        &self.apps
-    }
-
-    /// The routes.
-    pub fn routes(&self) -> &Entity<RoutesView> {
-        &self.routes
-    }
-
-    /// The voice changer.
-    pub fn voice(&self) -> &Entity<VoiceView> {
-        &self.voice
     }
 
     /// The line about the microphone of the system.
@@ -155,7 +100,8 @@ impl MixerPage {
         )
         .detach();
         self.effects = Some(view);
-        self.open_tab(Tab::Channels, cx);
+        self.update_life(cx);
+        cx.notify();
     }
 
     /// Goes back to the channels.
@@ -171,40 +117,24 @@ impl MixerPage {
         cx.notify();
     }
 
-    /// Shows another part of the page.
-    pub fn open_tab(&mut self, tab: Tab, cx: &mut Context<Self>) {
-        self.tab = tab;
-        self.update_life(cx);
-        cx.notify();
-    }
-
     /// Starts and stops what costs something, depending on what is on the screen.
     fn update_life(&mut self, cx: &mut Context<Self>) {
-        let live = self.visible && self.tab == Tab::Channels;
         self.channels.update(cx, |channels, cx| {
-            channels.set_live(live && self.effects.is_none(), cx);
+            channels.set_live(self.visible && self.effects.is_none(), cx);
         });
         if let Some(effects) = &self.effects {
             effects.update(cx, |effects, cx| {
-                effects.set_live(live && self.down.is_none(), cx);
+                effects.set_live(self.visible && self.down.is_none(), cx);
             });
         }
-        let live = self.visible && self.tab == Tab::Voice;
-        self.voice.update(cx, |voice, cx| voice.set_live(live, cx));
-        let live = self.visible && self.tab == Tab::Applications;
-        self.apps.update(cx, |apps, cx| apps.set_live(live, cx));
-        let live = self.visible && self.tab == Tab::Routes;
-        self.routes
-            .update(cx, |routes, cx| routes.set_live(live, cx));
     }
 
     /// Looks again at whether the mixer runs.
     fn check(&mut self, cx: &mut Context<Self>) {
         let down = self.services.audio.mixer().err();
         let mut problems = self.services.diagnostics.of(ServiceId::Audio);
-        if down.is_some() {
-            problems.clear();
-        }
+        // Those of the voice changer are on its page.
+        problems.retain(|problem| down.is_none() && !VoiceChanger::owns(problem));
         if self.down != down || self.problems != problems {
             self.down = down;
             self.problems = problems;
@@ -228,79 +158,25 @@ impl MixerPage {
         }
     }
 
-    /// Switches the mixer on, or off and on again after it failed.
-    fn turn_on(&mut self, cx: &mut Context<Self>) {
-        let settings = self.services.settings.clone();
-        let mut result = Ok(());
-        if settings.get::<AudioSettings>().enabled {
-            result = settings.update::<AudioSettings>(|audio| audio.enabled = false);
+    /// The keys of the group itself, while nothing in it has the keyboard: into the channels, and back
+    /// from the effects.
+    fn on_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.focus.is_focused(window) || event.keystroke.modifiers.modified() {
+            return;
         }
-        let result =
-            result.and_then(|()| settings.update::<AudioSettings>(|audio| audio.enabled = true));
-        report("The mixer was not switched on", result, &self.services);
-        cx.notify();
-    }
-
-    fn render_down(&self, error: &ServiceError, cx: &Context<Self>) -> AnyElement {
-        let button = |label: &'static str| {
-            page_action("turn-on", label, None, Weight::Main, false, cx)
-                .on_click(cx.listener(|this, _, _, cx| this.turn_on(cx)))
-        };
-        match error {
-            ServiceError::Starting(_) => EmptyState::new(
-                Self::ICON,
-                "Starting the mixer\u{2026}",
-                "Opening the microphone and the outputs.",
-            )
-            .into_any_element(),
-            ServiceError::Off(_) => EmptyState::new(
-                Self::ICON,
-                "The mixer is off",
-                "No audio device is open. The soundboard and the virtual microphone are silent.",
-            )
-            .action(button("Turn on the mixer"))
-            .into_any_element(),
-            ServiceError::Stopped(_) => EmptyState::new(
-                Self::ICON,
-                "The mixer has stopped",
-                format!("{APP_NAME} is closing."),
-            )
-            .into_any_element(),
-            ServiceError::Unavailable { .. } => {
-                let (title, text) = why(error);
-                Unavailable::new(title, text)
-                    .action(button("Try again"))
-                    .into_any_element()
+        let is_narrow = self.channels.read(cx).is_narrow();
+        let is_open = self.effects.is_some();
+        let last = match (event.keystroke.key.as_str(), is_narrow) {
+            ("escape", _) if is_open => {
+                cx.stop_propagation();
+                return self.close_effects(window, cx);
             }
-        }
-    }
-
-    fn tabs(&self, cx: &Context<Self>) -> Segmented {
-        let this = cx.weak_entity();
-        Segmented::new(
-            "tabs",
-            "Part of the mixer",
-            Tab::ALL.iter().map(|tab| tab.title().into()).collect(),
-            Tab::ALL.iter().position(|tab| *tab == self.tab),
-        )
-        .track_focus(&self.focus)
-        .on_change(move |index, _, cx| {
-            // Fails only while the window is being closed.
-            let _ = this.update(cx, |this, cx| this.open_tab(Tab::ALL[index], cx));
-        })
-    }
-
-    fn render_problems(&self, cx: &Context<Self>) -> impl IntoElement {
-        div()
-            .id("problems")
-            .flex_none()
-            .max_h(u(220.0))
-            .overflow_y_scroll()
-            .px(u(20.0))
-            .py(u(4.0))
-            .border_b_1()
-            .border_color(cx.tokens().separator)
-            .children(self.problems.iter().map(|problem| problem_row(problem, cx)))
+            ("right", false) | ("down", true) if !is_open => false,
+            ("left", false) | ("up", true) if !is_open => true,
+            _ => return,
+        };
+        (self.channels).update(cx, |channels, cx| channels.enter(last, cx));
+        cx.stop_propagation();
     }
 }
 
@@ -308,10 +184,6 @@ impl Page for MixerPage {
     const ID: &'static str = "mixer";
     const TITLE: &'static str = "Mixer";
     const ICON: &'static str = "sliders-vertical";
-
-    fn install(cx: &mut App) {
-        voice::install(cx);
-    }
 
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let services = Services::global(cx).clone();
@@ -352,11 +224,7 @@ impl Page for MixerPage {
         let mut this = Self {
             down: services.audio.mixer().err(),
             services,
-            tab: Tab::Channels,
             channels,
-            apps: cx.new(Apps::new),
-            routes: cx.new(RoutesView::new),
-            voice: cx.new(|cx| VoiceView::new(window, cx)),
             system_microphone: cx.new(SystemMicrophoneView::new),
             effects: None,
             undo: effects::Undo::default(),
@@ -376,6 +244,28 @@ impl Page for MixerPage {
         self.update_life(cx);
     }
 
+    /// Its parts are `channel/<id>` and `channel/<id>/effects`.
+    fn go_to(&mut self, part: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let rest = part.strip_prefix("channel/");
+        let (id, with_effects) = match rest.map(|rest| (rest, rest.strip_suffix("/effects"))) {
+            Some((_, Some(id))) => (id, true),
+            Some((id, None)) => (id, false),
+            None => ("", false),
+        };
+        let config = self.services.audio.config().unwrap_or_default();
+        let id = id.parse().map(ChannelId).ok();
+        let Some(id) = id.filter(|id| config.channel(*id).is_some()) else {
+            log::debug!("the mixer has no part {part:?}");
+            return;
+        };
+        let target = ChainTarget::Channel(id);
+        if with_effects {
+            return self.open_effects(target, window, cx);
+        }
+        self.close_effects(window, cx);
+        (self.channels).update(cx, |channels, cx| channels.focus_on(target, window, cx));
+    }
+
     fn initial_focus(&self) -> Option<FocusHandle> {
         Some(self.focus.clone())
     }
@@ -385,126 +275,85 @@ impl Render for MixerPage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.renders += 1;
         let width = page_width(window);
-        self.voice.update(cx, |voice, _| voice.set_width(width));
         let narrow = width < NARROW;
         self.channels
             .update(cx, |channels, cx| channels.set_layout(narrow, width, cx));
-        self.apps.update(cx, |apps, cx| apps.set_narrow(narrow, cx));
-        self.routes
-            .update(cx, |routes, cx| routes.set_narrow(narrow, cx));
         if let Some(effects) = &self.effects {
             effects.update(cx, |effects, _| effects.set_width(width));
         }
-        let shows_channels =
-            self.tab == Tab::Channels && self.down.is_none() && self.effects.is_none();
-        let content = match (&self.down, self.tab) {
-            (Some(error), Tab::Channels | Tab::Voice) => self.render_down(error, cx),
-            (None, Tab::Channels) => match &self.effects {
-                Some(effects) => effects.clone().into_any_element(),
-                None => self.channels.clone().into_any_element(),
-            },
-            (None, Tab::Voice) => self.voice.clone().into_any_element(),
-            (_, Tab::Applications) => self.apps.clone().into_any_element(),
-            (_, Tab::Routes) => self.routes.clone().into_any_element(),
+        let shows_channels = self.down.is_none() && self.effects.is_none();
+        let (label, content) = match (&self.down, &self.effects) {
+            (Some(error), _) => (Self::TITLE, render_down(error, cx)),
+            (None, Some(effects)) => ("Effects", effects.clone().into_any_element()),
+            (None, None) => ("Channels", self.channels.clone().into_any_element()),
         };
-        let add_route = match self.tab {
-            Tab::Routes => RoutesView::header_button(&self.routes, narrow, cx),
-            _ => None,
-        };
+        // Only for who got here with the keys.
+        let ring = (self.focus.is_focused(window) && window.last_input_was_keyboard())
+            .then(|| cx.tokens().accent);
         let problems = self.problems.len();
         let shows_problems = self.shows_problems && problems > 0;
         PageScaffold::new(Self::TITLE)
             .when(problems > 0, |this| {
-                this.action(
-                    IconToggle::new("problems-toggle", "triangle-alert", "What does not work")
-                        .count(problems)
-                        .on(shows_problems)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.shows_problems = !this.shows_problems;
-                            cx.notify();
-                        })),
-                )
+                let toggle = problems_toggle(problems, shows_problems);
+                this.action(toggle.on_click(cx.listener(|this, _, _, cx| {
+                    this.shows_problems = !this.shows_problems;
+                    cx.notify();
+                })))
             })
             .when(shows_channels, |this| {
                 this.action(Channels::header_button(&self.channels, narrow, cx))
             })
-            .when_some(add_route, |this, button| this.action(button))
-            .views(self.tabs(cx))
             .content(
                 div()
                     .size_full()
                     .flex()
                     .flex_col()
-                    .when(shows_problems, |this| this.child(self.render_problems(cx)))
+                    .when(shows_problems, |this| {
+                        this.child(problems_list(&self.problems, cx))
+                    })
                     .when(shows_channels, |this| {
                         this.child(self.system_microphone.clone())
                     })
-                    .child(div().flex_1().min_h_0().child(content)),
+                    .child(
+                        div()
+                            .id("mixer")
+                            .role(Role::Group)
+                            .aria_label(label)
+                            .test_support()
+                            .track_focus(&self.focus)
+                            .on_key_down(cx.listener(Self::on_key))
+                            .relative()
+                            .flex_1()
+                            .min_h_0()
+                            .child(content)
+                            .children(ring.map(|color| {
+                                (div().absolute().inset_0().border_1()).border_color(color)
+                            })),
+                    ),
             )
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use crate::assets::{Assets, icon_path};
+    use crate::assets::{assert_icon_exists, icons_in};
     use core::prelude::v1::test;
-    use gpui_kit::AssetSource as _;
-
-    /// Every text in the page that may be the name of an icon: one that a call is given which
-    /// draws one.
-    fn icons_in(source: &str) -> Vec<&str> {
-        let calls = [
-            "icon(\"",
-            ".icon(\"",
-            ".with_icon(\"",
-            "EmptyState::new(\"",
-            "Some(\"",
-        ];
-        let mut names = Vec::new();
-        for call in calls {
-            for (at, _) in source.match_indices(call) {
-                let rest = &source[at + call.len()..];
-                names.extend(rest.split('"').next());
-            }
-        }
-        // The second text of an IconToggle.
-        for (at, _) in source.match_indices("IconToggle::new(") {
-            let texts: Vec<&str> = source[at..].splitn(5, '"').collect();
-            if let [_, _, between, name, _] = texts[..]
-                && between.trim() == ","
-            {
-                names.push(name);
-            }
-        }
-        // Icons are written in small letters, which other texts are not.
-        names.retain(|name| {
-            (name.chars()).all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
-        });
-        names
-    }
 
     #[test]
     fn every_icon_exists() {
         let sources = [
-            include_str!("apps.rs"),
             include_str!("catalog_view.rs"),
             include_str!("channels.rs"),
+            include_str!("down.rs"),
             include_str!("effects.rs"),
             include_str!("master.rs"),
             include_str!("mod.rs"),
             include_str!("panel.rs"),
-            include_str!("route_choices.rs"),
-            include_str!("route_editor.rs"),
-            include_str!("routes.rs"),
             include_str!("strip.rs"),
             include_str!("system_microphone.rs"),
-            include_str!("voice.rs"),
-            include_str!("voice_view.rs"),
             include_str!("widgets.rs"),
         ];
-        // Without the tests, which have texts of their own.
-        let sources = sources.map(|source| source.split("#[cfg(test)]\nmod tests").next());
-        let mut names: Vec<&str> = (sources.into_iter().flatten()).flat_map(icons_in).collect();
+        let mut names: Vec<&str> = sources.into_iter().flat_map(icons_in).collect();
         assert!(names.contains(&"trash"), "the search still finds them");
         names.extend(super::strip::icon_names());
         // Chosen by a match.
@@ -532,8 +381,7 @@ mod tests {
             "triangle-alert",
         ]);
         for name in names {
-            let found = Assets.load(&icon_path(name));
-            assert!(found.is_ok_and(|icon| icon.is_some()), "no icon {name:?}");
+            assert_icon_exists(name);
         }
     }
 }

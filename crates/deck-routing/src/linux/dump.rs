@@ -60,6 +60,19 @@ impl Props {
         value_number(self.0.get(key)?)
     }
 
+    /// Of a client in a sandbox: what the server says about it, not the client itself. An id that is
+    /// empty is one of an application outside that came through the desktop portal.
+    fn sandboxed_app(&self) -> Option<String> {
+        let keys = ["pipewire.access.portal.app_id", "pipewire.sec.app-id"];
+        keys.iter().find_map(|key| self.text(key))
+    }
+
+    fn is_sandboxed(&self) -> bool {
+        self.sandboxed_app().is_some()
+            || self.flag("pipewire.sec.flatpak")
+            || self.text("pipewire.client.access").as_deref() == Some("flatpak")
+    }
+
     fn flag(&self, key: &str) -> bool {
         match self.0.get(key) {
             Some(Value::Bool(flag)) => *flag,
@@ -276,18 +289,20 @@ impl Objects {
         let either = |key| props.text(key).or_else(|| client.text(key));
         let is_stream = node.stream_direction().is_some();
         if is_stream {
-            // The PulseAudio server connects on behalf of its clients.
-            let on_behalf = client.text("client.api").as_deref() == Some("pipewire-pulse");
-            let peer = client.number("pipewire.sec.pid").filter(|_| !on_behalf);
-            let process_id = props
-                .number("application.process.id")
-                .or_else(|| client.number("application.process.id"))
-                .or(peer);
+            // Until the client is known, nobody can tell whether it is in a sandbox. What says that it
+            // belongs to this program is believed all the same: no rule may touch that for a moment, or
+            // the mixer would play into one of its own channels.
+            let is_known = props.number("client.id").is_none() || !client.0.is_empty();
+            let own = u64::from(std::process::id());
+            let process_id = process_id(props, client).filter(|pid| is_known || *pid == own);
+            let app_id = client.sandboxed_app().or_else(|| either("application.id"));
             node.app = AppInfo {
                 name: either("application.name").unwrap_or_default(),
                 binary: either("application.process.binary").unwrap_or_default(),
                 process_id: process_id.and_then(|pid| pid.try_into().ok()),
-                icon: either("application.icon-name").or_else(|| either("application.id")),
+                icon: either("application.icon-name").or_else(|| app_id.clone()),
+                app_id,
+                program: None,
             };
             node.media_role = either("media.role").unwrap_or_default();
         }
@@ -299,6 +314,23 @@ impl Objects {
             .unwrap_or_else(|| node.name.clone());
         node
     }
+}
+
+/// The process of a stream as this system counts them.
+fn process_id(stream: &Props, client: &Props) -> Option<u64> {
+    // The PulseAudio server connects on behalf of its clients, and the desktop portal hands its own
+    // connection to an application. The server sees them and not the application then.
+    let is_go_between = client.text("client.api").as_deref() == Some("pipewire-pulse")
+        || client.text("pipewire.access").as_deref() == Some("portal");
+    let peer = client.number("pipewire.sec.pid").filter(|_| !is_go_between);
+    if client.is_sandboxed() {
+        // The number that the application tells may be the one inside of its sandbox, which is that of
+        // somebody else out here.
+        return peer;
+    }
+    let key = "application.process.id";
+    let told = stream.number(key).or_else(|| client.number(key));
+    told.or(peer)
 }
 
 fn is_ours_for_route(node: &Node) -> bool {
@@ -468,6 +500,118 @@ mod tests {
         // Through the filter, and not the other way.
         assert!(graph.is_heard_in(NodeId(1), NodeId(3)));
         assert!(!graph.is_heard_in(NodeId(3), NodeId(1)));
+    }
+
+    /// The application of a stream whose client has these properties.
+    fn app(client: Value, stream: Value) -> AppInfo {
+        let mut stream = stream;
+        stream["client.id"] = 5.into();
+        stream["media.class"] = "Stream/Output/Audio".into();
+        let object = |id: u64, kind: &str, props: Value| {
+            serde_json::json!({
+                "id": id, "type": format!("PipeWire:Interface:{kind}"), "info": { "props": props },
+            })
+        };
+        let mut objects = Objects::default();
+        objects.apply(&[object(5, "Client", client), object(6, "Node", stream)]);
+        objects.graph().nodes[&NodeId(6)].app.clone()
+    }
+
+    /// The keys are those of PipeWire 1.6; no real Flatpak was captured.
+    #[test]
+    fn a_process_in_a_sandbox_is_never_taken_for_one_outside() {
+        use serde_json::json;
+        let spotify = "com.spotify.Client";
+        let told = json!({ "application.name": "Spotify", "application.process.id": 2 });
+        // Through the PulseAudio server, whose process the peer is.
+        let through_pulse = json!({
+            "client.api": "pipewire-pulse", "pipewire.sec.pid": 1848,
+            "pipewire.access.portal.app_id": spotify, "application.process.id": 2,
+        });
+        let found = app(through_pulse, told.clone());
+        assert_eq!(found.process_id, None);
+        assert_eq!(found.app_id.as_deref(), Some(spotify));
+        assert_eq!(found.icon.as_deref(), Some(spotify));
+        // A native client has a connection of its own.
+        let native = json!({
+            "pipewire.sec.pid": 4711, "pipewire.sec.flatpak": true,
+            "pipewire.access.portal.app_id": spotify, "application.process.id": 2,
+        });
+        let found = app(native, told.clone());
+        assert_eq!(found.process_id, Some(4711));
+        assert_eq!(found.app_id.as_deref(), Some(spotify));
+        // Without the id it is still in there.
+        let nameless =
+            json!({ "client.api": "pipewire-pulse", "pipewire.client.access": "flatpak" });
+        assert_eq!(app(nameless, told.clone()).process_id, None);
+        // One that the portal has connected.
+        let handed = json!({
+            "pipewire.sec.pid": 1833, "pipewire.access": "portal",
+            "pipewire.sec.app-id": spotify,
+        });
+        assert_eq!(app(handed, told).process_id, None);
+    }
+
+    #[test]
+    fn a_stream_has_no_process_before_its_client_is_known() {
+        let batch = |json: &str| serde_json::from_str::<Vec<Value>>(json).unwrap();
+        let mut objects = Objects::default();
+        objects.apply(&batch(
+            r#"[{"id": 6, "type": "PipeWire:Interface:Node", "info": {"props": {
+                "media.class": "Stream/Output/Audio", "client.id": 5,
+                "application.process.id": 2}}}]"#,
+        ));
+        let process = |objects: &Objects| objects.graph().nodes[&NodeId(6)].app.process_id;
+        assert_eq!(process(&objects), None);
+        let applied = objects.apply(&batch(
+            r#"[{"id": 5, "type": "PipeWire:Interface:Client", "info": {"props": {
+                "pipewire.sec.pid": 4711, "pipewire.sec.flatpak": true}}}]"#,
+        ));
+        assert!(applied.graph);
+        assert_eq!(process(&objects), Some(4711));
+    }
+
+    #[test]
+    fn a_stream_of_the_deck_is_left_alone_before_its_client_is_known() {
+        use crate::rules::{ActiveRule, DeviceRef, RoutingRule, RuleOwner, decide};
+        use serde_json::json;
+        let own = std::process::id();
+        let everything = RoutingRule::playback("*", DeviceRef::Channel("game".into()));
+        let rules = [everything.clone(), everything.copying()].map(|rule| ActiveRule {
+            owner: Some(RuleOwner::User(0)),
+            rule,
+        });
+        let planned = |process: u32| {
+            let mut objects = Objects::default();
+            objects.apply(&[json!({
+                "id": 6, "type": "PipeWire:Interface:Node", "info": { "props": {
+                    "media.class": "Stream/Output/Audio", "client.id": 5,
+                    "application.process.id": process,
+                }},
+            })]);
+            let graph = objects.graph();
+            let decision = decide(&graph, &Default::default(), &rules, own, |_, _| {
+                Some(NodeId(9))
+            });
+            decision.planned.len()
+        };
+        assert_eq!(planned(own), 0);
+        assert_eq!(planned(own + 1), 2, "any other is routed");
+    }
+
+    #[test]
+    fn applications_outside_of_a_sandbox_tell_their_process() {
+        use serde_json::json;
+        // An application outside has an empty id at the portal.
+        let client = json!({
+            "client.api": "pipewire-pulse", "pipewire.sec.pid": 1848,
+            "pipewire.access.portal.app_id": "", "application.id": "org.kde.elisa",
+        });
+        let found = app(client, json!({ "application.process.id": 5399 }));
+        assert_eq!(found.process_id, Some(5399));
+        assert_eq!(found.app_id.as_deref(), Some("org.kde.elisa"));
+        let found = app(json!({ "pipewire.sec.pid": 77 }), json!({}));
+        assert_eq!((found.process_id, found.app_id), (Some(77), None));
     }
 
     #[test]
