@@ -809,3 +809,51 @@ fn usage_survives_the_palette() {
         ("app:files", Section::Recent)
     );
 }
+
+/// Counts how often it was asked, and is slow the first time it is asked again.
+struct Slow {
+    state: AtomicUsize,
+    asked: AtomicUsize,
+    entered: deck_core::flume::Sender<()>,
+}
+
+impl Provider for Slow {
+    fn id(&self) -> &str {
+        "slow"
+    }
+    fn title(&self) -> &str {
+        "Slow"
+    }
+    fn query(&self, _: &Query, sink: &mut Sink) {
+        let state = self.state.load(Ordering::SeqCst).to_string();
+        if self.asked.fetch_add(1, Ordering::SeqCst) == 1 {
+            self.entered.send(()).unwrap();
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        let copy = ItemAction::new("Copy", Action::CopyText(state.clone()));
+        sink.push(Item::new("slow:row", state, Section::Commands, copy).with_score(100.0));
+    }
+}
+
+#[test]
+fn of_two_changes_at_once_the_later_one_stays() {
+    let deck = deck();
+    let (entered, inside) = deck_core::flume::unbounded();
+    let provider = Arc::new(Slow {
+        state: AtomicUsize::new(1),
+        asked: AtomicUsize::new(0),
+        entered,
+    });
+    deck.palette.add_provider(provider.clone());
+    deck.palette.query("x");
+    let first = {
+        let show = deck.palette.show_again();
+        std::thread::spawn(show)
+    };
+    inside.recv_timeout(SOON).unwrap();
+    provider.state.store(2, Ordering::SeqCst);
+    deck.palette.show_again()();
+    first.join().unwrap();
+    let last = deck.palette.updates().try_iter().last().unwrap();
+    assert!(last.items.iter().any(|item| item.title == "2"));
+}

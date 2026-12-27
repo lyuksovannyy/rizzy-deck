@@ -6,9 +6,11 @@
 
 mod appearance;
 mod control;
+mod currencies;
 mod entries;
 mod layout;
 mod linked;
+mod rates;
 mod typing;
 
 pub use control::{SettingControl, SettingValues};
@@ -41,11 +43,12 @@ const HIGHLIGHT: Duration = Duration::from_secs(2);
 const STACKED_BELOW: f32 = 560.0;
 
 /// The sections in the order of the page: the application, then the features as in the sidebar.
-const SECTIONS: [&str; 18] = [
+const SECTIONS: [&str; 19] = [
     "general",
     "appearance",
     "palette",
     "calculator",
+    "currency",
     "recorder",
     "capture",
     "virtual_camera",
@@ -108,6 +111,7 @@ impl Page for SettingsPage {
 
     fn install(cx: &mut App) {
         cx.default_global::<Target>();
+        currencies::bind_keys(cx);
         cx.bind_keys([builtin_keys::SEARCH_SETTINGS.bind(Search, Some("Settings"), cx)]);
         // Beats the search inside a text field.
         cx.bind_keys([builtin_keys::SEARCH_SETTINGS.bind(Search, Some("Settings > Input"), cx)]);

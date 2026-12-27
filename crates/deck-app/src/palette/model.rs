@@ -111,6 +111,8 @@ pub struct Row {
     pub subtitle: SharedString,
     /// What stands at the right end.
     pub accessory: Accessory,
+    /// What Tab puts into the field, if the row completes what was typed.
+    pub completion: Option<SharedString>,
     /// What can be done with it. The first is what Enter does.
     pub actions: Vec<Action>,
     /// How it looks.
@@ -131,6 +133,7 @@ impl Row {
             matches: Vec::new(),
             subtitle: SharedString::default(),
             accessory: Accessory::None,
+            completion: None,
             actions: vec![primary],
             kind: RowKind::Item,
         }
@@ -156,6 +159,11 @@ pub enum RowKind {
     /// Icon, title, subtitle.
     #[default]
     Item,
+    /// The same with a second line.
+    Detailed(
+        /// The quiet text of that line.
+        SharedString,
+    ),
     /// A taller row with what was typed on the left and what it comes to on the right, in place of
     /// the title. The texts below say more about each side, such as "Kilometers".
     Calculation {

@@ -23,7 +23,8 @@ const ROW: f32 = 32.0;
 /// The space above the first row and below the last.
 const PADDING: f32 = 4.0;
 /// How many rows are drawn at most. Whoever wants more types a letter.
-const MAX_ROWS: usize = 160;
+/// Enough for all currencies.
+const MAX_ROWS: usize = 240;
 
 actions!(
     picker,
@@ -412,6 +413,12 @@ fn search(choices: &[Choice], query: &str) -> Vec<Found> {
         .enumerate()
         .filter(|(_, choice)| !query.is_empty() || !choice.only_found)
         .filter_map(|(index, choice)| {
+            // Whoever types an id, such as the code of a currency, means that and nothing like it.
+            if !query.is_empty() && choice.id.eq_ignore_ascii_case(query) {
+                let found = matcher.matches(&choice.title);
+                let highlights = found.map(|found| found.ranges(&choice.title));
+                return Some((i32::MAX, index, highlights.unwrap_or_default()));
+            }
             let in_title = matcher.matches(&choice.title);
             // What is only in the details counts less than anything in a title.
             in_title

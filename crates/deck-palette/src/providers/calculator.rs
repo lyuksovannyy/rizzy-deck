@@ -1,6 +1,6 @@
 use crate::item::{Accessory, Action, Icon, Item, ItemAction, Section};
 use crate::provider::{Provider, Sink};
-use crate::query::{Query, Route, with_prefix};
+use crate::query::{Query, Route};
 use std::sync::Arc;
 
 /// The answer to a calculation.
@@ -10,6 +10,9 @@ pub struct CalcResult {
     pub display: String,
     /// The result as copied, such as "1234.5".
     pub copy: String,
+    /// The result as it has to be typed to go on calculating with it, if that is not `copy`, which has a decimal
+    /// point whatever the user writes; may be empty.
+    pub typed: String,
     /// How the calculator read the input, such as "5 miles in kilometers"; may be empty.
     pub expression: String,
     /// Other forms of the result, as (what, value), such as ("Hexadecimal", "0xff").
@@ -96,7 +99,7 @@ impl Provider for CalculatorProvider {
                     Section::Answer,
                     problem.fix,
                 )
-                .with_subtitle(problem.detail)
+                .with_detail(problem.detail)
                 .with_icon(Icon::symbol("calculator"))
                 .untracked()
             });
@@ -130,15 +133,13 @@ impl Provider for CalculatorProvider {
         if !result.note.is_empty() {
             item = item.with_accessory(Accessory::Text(result.note));
         }
-        let next = match query.route() {
-            Route::Calculator => {
-                with_prefix(&query.config().settings.calculator_prefix, &result.copy)
-            }
-            _ => result.copy,
+        let typed = match result.typed.is_empty() {
+            true => &result.copy,
+            false => &result.typed,
         };
         item = item.with_action(ItemAction::new(
             "Continue with Result",
-            Action::SetQuery(next),
+            Action::SetQuery(query.edited(typed)),
         ));
         for (what, value) in result.alternatives {
             item = item.with_action(copy(format!("Copy {what} ({value})"), value));

@@ -50,6 +50,7 @@ pub struct ListRow {
     highlights: Vec<Range<usize>>,
     fonts: Vec<(Range<usize>, Font)>,
     subtitle: SharedString,
+    detail: SharedString,
     trailing: Option<AnyElement>,
     selected: bool,
     destructive: bool,
@@ -70,7 +71,7 @@ impl ListRow {
 
     /// The height in a list beside what it selects, in design pixels.
     pub const COMPACT: f32 = 36.0;
-    /// The height there of a row with a second line.
+    /// The height of a row with a second line.
     pub const TWO_LINES: f32 = 52.0;
 
     /// A row with a title.
@@ -86,6 +87,7 @@ impl ListRow {
             highlights: Vec::new(),
             fonts: Vec::new(),
             subtitle: SharedString::default(),
+            detail: SharedString::default(),
             trailing: None,
             selected: false,
             destructive: false,
@@ -148,6 +150,14 @@ impl ListRow {
     /// Secondary text after the title.
     pub fn subtitle(mut self, subtitle: impl Into<SharedString>) -> Self {
         self.subtitle = subtitle.into();
+        self
+    }
+
+    /// A quiet second line, which makes the row [as high](Self::TWO_LINES) as it takes. It is said after the
+    /// title and the subtitle.
+    pub fn detail(mut self, detail: impl Into<SharedString>) -> Self {
+        self.detail = detail.into();
+        self.height = Self::TWO_LINES;
         self
     }
 
@@ -258,7 +268,11 @@ impl RenderOnce for ListRow {
         } else {
             tokens.text_secondary
         });
-        let label = self.label.unwrap_or_else(|| self.title.clone());
+        let has_detail = !self.detail.is_empty();
+        let label = self.label.unwrap_or_else(|| match has_detail {
+            true => format!("{}, {}. {}", self.title, self.subtitle, self.detail).into(),
+            false => self.title.clone(),
+        });
         let highlight = HighlightStyle {
             font_weight: Some(FontWeight::BOLD),
             ..Default::default()
@@ -345,40 +359,55 @@ impl RenderOnce for ListRow {
                     .steady_tooltip(move |window, cx| Tooltip::new(label.clone()).build(window, cx))
             })
             .when(!compact, |this| {
-                this.child(
-                    // One line high: a subtitle without room wraps to the second, out of sight.
+                let color = match selected {
+                    true => tokens.text_secondary,
+                    false => tokens.text_tertiary,
+                };
+                let detail = has_detail.then(|| {
                     div()
-                        .id("text")
-                        .test_support()
+                        .truncate()
+                        .text_size(u(text::SMALL))
+                        .line_height(u(16.0))
+                        .text_color(color)
+                        .child(self.detail)
+                });
+                // One line high: a subtitle without room wraps to the second, out of sight.
+                let line = div()
+                    .id("text")
+                    .test_support()
+                    .w_full()
+                    .min_w_0()
+                    .h(u(LINE_HEIGHT))
+                    .overflow_hidden()
+                    .flex()
+                    .flex_wrap()
+                    .content_start()
+                    .gap_x(u(ICON_GAP))
+                    .child(
+                        div()
+                            .max_w_full()
+                            .truncate()
+                            .text_color(title_color)
+                            .child(title),
+                    )
+                    .when(!self.subtitle.is_empty(), |this| {
+                        this.child(
+                            div()
+                                .flex_1()
+                                .min_w(u(MIN_SUBTITLE))
+                                .truncate()
+                                .text_color(color)
+                                .child(self.subtitle),
+                        )
+                    });
+                this.child(
+                    div()
                         .flex_1()
                         .min_w_0()
-                        .h(u(LINE_HEIGHT))
-                        .overflow_hidden()
                         .flex()
-                        .flex_wrap()
-                        .content_start()
-                        .gap_x(u(ICON_GAP))
-                        .child(
-                            div()
-                                .max_w_full()
-                                .truncate()
-                                .text_color(title_color)
-                                .child(title),
-                        )
-                        .when(!self.subtitle.is_empty(), |this| {
-                            this.child(
-                                div()
-                                    .flex_1()
-                                    .min_w(u(MIN_SUBTITLE))
-                                    .truncate()
-                                    .text_color(if selected {
-                                        tokens.text_secondary
-                                    } else {
-                                        tokens.text_tertiary
-                                    })
-                                    .child(self.subtitle),
-                            )
-                        }),
+                        .flex_col()
+                        .child(line)
+                        .children(detail),
                 )
                 .children(self.trailing.map(|trailing| {
                     div()

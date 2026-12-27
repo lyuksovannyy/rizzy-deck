@@ -398,7 +398,7 @@ impl UnitRef {
     fn symbol(self) -> &'static str {
         match self {
             Self::Row(row) => row.symbol,
-            Self::Currency(currency) => currency.code,
+            Self::Currency(currency) => currency.code(),
         }
     }
 
@@ -436,6 +436,11 @@ pub(crate) fn lookup(name: &str) -> Option<UnitRef> {
                 .flatten()
         })
         .or_else(|| currency::lookup(name).map(UnitRef::Currency))
+}
+
+/// Whether a name is a unit of measure, not of money.
+pub(crate) fn is_measure(name: &str) -> bool {
+    matches!(lookup(name), Some(UnitRef::Row(_)))
 }
 
 /// The longest unit name, in words.
@@ -578,7 +583,7 @@ fn ratio(from: UnitRef, to: UnitRef, rates: Rates<'_>) -> Result<f64, Fail> {
 }
 
 fn exchange(from: &Currency, to: &Currency, rates: Rates<'_>) -> Result<f64, Fail> {
-    if from.code == to.code {
+    if from.code() == to.code() {
         return Ok(1.0);
     }
     let Some(rates) = rates else {
@@ -588,12 +593,12 @@ fn exchange(from: &Currency, to: &Currency, rates: Rates<'_>) -> Result<f64, Fai
         ));
     };
     rates
-        .rate(from.code, to.code)
+        .rate(from.code(), to.code())
         .filter(|rate| rate.is_finite() && *rate > 0.0)
         .ok_or_else(|| {
             Fail::new(
                 MathErrorKind::NoRate,
-                format!("no exchange rate from {} to {}", from.code, to.code),
+                format!("no exchange rate from {} to {}", from.code(), to.code()),
             )
         })
 }

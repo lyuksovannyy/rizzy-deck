@@ -104,6 +104,12 @@ impl Session {
         self.number_format = format;
     }
 
+    /// The separators of formatted results.
+    #[must_use]
+    pub fn number_format(&self) -> NumberFormat {
+        self.number_format
+    }
+
     /// Replaces or removes the exchange rates.
     pub fn set_rates(&mut self, rates: Option<Arc<dyn RateProvider>>) {
         self.rates = rates;
