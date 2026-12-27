@@ -1,0 +1,37 @@
+What the signature of a sound and the request to Shazam were written from
+=========================================================================
+
+The code in src/fingerprint and src/shazam.rs is this project's own, under its MIT license. No code, test
+data or recording of another project is in it, and the answers in its tests are invented. It was written
+from a description of the method in words and numbers, which was made from these sources:
+
+- Avery Li-Chun Wang, "An Industrial-Strength Audio Search Algorithm", 2003.
+  The idea: the points of a spectrogram that are louder than everything around them identify a recording.
+
+- shazam-for-real by AlekseyMartynov, commit 85f83a98f9cc, under the ISC license.
+  https://github.com/AlekseyMartynov/shazam-for-real
+  Analysis.cs, PeakFinder.cs, ShazamApi.cs and a test: the size and distance of the frames, the silence
+  around the sound, the scale of the power, the rule for a peak, the levels, the bands, and the limit of
+  peaks for each band. ShazamApi.cs also: the address and the body of the request, and the fields of the
+  answer.
+  Sig.cs, of which the author says that it is based on a file of SongRec: only two facts about the
+  format, which are the value of the version field and that a level is never 0.
+
+- shazamio-core, main branch, commit 1d95ce5f3dc4, under the MIT license.
+  https://github.com/shazamio/shazamio-core
+  signature_format.rs, which was written anew there: the order of the bytes. Its algorithm.rs was not
+  used, and nor were its published releases, whose README says that they contain code of SongRec.
+
+- ShazamIO, under the MIT license.
+  https://github.com/shazamio/ShazamIO
+  api.py: only that there is no answer to 15 s of sound and more. So src/sample.rs keeps 12 s at most.
+
+SongRec (https://github.com/marin-m/SongRec) is under the GPL-3.0. The author of one of the two drafts of
+the description had read its code to understand the method. The description names the sources above for
+everything it says about the signature and the request, and none of SongRec's code is in it. It also tells
+that SongRec came to wait 8 s between two requests; the 10 s in src/limits.rs were chosen with that known.
+Who wrote src/fingerprint and src/shazam.rs did not open SongRec, nor the files above, only the description.
+Keep it so: whoever changes that code must not take anything from SongRec or from another program under the
+GPL.
+
+Shazam is a trademark of Apple Inc. This project has nothing to do with Apple, and Apple has not approved it.

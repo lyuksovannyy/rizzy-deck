@@ -57,6 +57,13 @@ impl Logger {
         if noisy && self.level <= LevelFilter::Debug {
             return LevelFilter::Off;
         }
+        // Writes whole answers and addresses at the trace level: the songs that were recognized, and
+        // what an AI said. Below it, it leaves them out itself.
+        let tells_all =
+            ["ureq", "ureq_proto"].contains(&target.split("::").next().unwrap_or(target));
+        if tells_all && self.level > LevelFilter::Debug {
+            return LevelFilter::Debug;
+        }
         let ours = target.starts_with("rizzy_deck") || target.starts_with("deck_");
         if ours || self.level > LevelFilter::Debug {
             self.level
@@ -221,6 +228,22 @@ mod tests {
             logger(LevelFilter::Error).level_for("gpui"),
             LevelFilter::Error
         );
+    }
+
+    #[test]
+    fn what_is_sent_and_answered_over_http_is_in_no_message() {
+        let logger = |level| Logger { level, file: None };
+        for target in ["ureq", "ureq::util", "ureq_proto::util"] {
+            let trace = logger(LevelFilter::Trace);
+            assert_eq!(trace.level_for(target), LevelFilter::Debug, "{target}");
+            let content = Metadata::builder()
+                .level(Level::Trace)
+                .target(target)
+                .build();
+            assert!(!trace.enabled(&content));
+            let info = logger(LevelFilter::Info);
+            assert_eq!(info.level_for(target), LevelFilter::Warn);
+        }
     }
 
     #[cfg(unix)]
