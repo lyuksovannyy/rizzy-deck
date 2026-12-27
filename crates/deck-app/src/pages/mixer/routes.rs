@@ -620,6 +620,7 @@ impl RoutesView {
             Axis::Horizontal,
         )
         .fill()
+        .whole()
         .dimmed(route.muted || !route.enabled)
         .on_change(move |value, _, cx| {
             // Fails only while the window is being closed.

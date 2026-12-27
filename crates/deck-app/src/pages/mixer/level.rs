@@ -2,6 +2,7 @@
 
 use crate::theme::{ActiveTokens as _, text, u};
 use crate::ui::DISABLED;
+use crate::ui::wheel::Turning;
 use deck_audio::gain::{MAX_DB, MIN_DB, db_to_fader, fader_to_db};
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::prelude::FluentBuilder as _;
@@ -44,6 +45,20 @@ pub struct Scale {
     pub taper: Taper,
     /// How far an arrow key goes. A share of the way for [`Taper::Log`], a value otherwise.
     pub step: f32,
+    /// How far a notch of the wheel goes with Ctrl, as a value.
+    pub wheel: f32,
+}
+
+/// One of the unit, or about a hundredth of a range that has only a few of them.
+fn notch(min: f32, max: f32) -> f32 {
+    let range = max - min;
+    if range >= 10.0 || range <= 0.0 {
+        return 1.0;
+    }
+    // To one digit, so that the values stay short: 0.1 for what goes from 0.1 to 10.
+    let hundredth = range / 100.0;
+    let digit = 10_f32.powf(hundredth.log10().floor());
+    (hundredth / digit).round() * digit
 }
 
 impl Scale {
@@ -54,6 +69,7 @@ impl Scale {
         default: 0.0,
         taper: Taper::Fader,
         step: 1.0,
+        wheel: 1.0,
     };
 
     /// Evenly spread values, with a hundred steps from end to end.
@@ -64,6 +80,7 @@ impl Scale {
             default,
             taper: Taper::Linear,
             step: (max - min) / 100.0,
+            wheel: notch(min, max),
         }
     }
 
@@ -78,6 +95,7 @@ impl Scale {
             default,
             taper: Taper::Log,
             step: 0.01,
+            wheel: notch(min, max),
         }
     }
 
@@ -186,8 +204,8 @@ type ChangeHandler = Rc<dyn Fn(f32, &mut Window, &mut App)>;
 /// A fader or a slider that is dragged from where it is, so that taking hold of it does not change
 /// anything.
 ///
-/// Holding Shift makes the drag and the arrow keys ten times finer. A double click, Backspace and 0
-/// bring back the default.
+/// Ctrl and the wheel change it by 1 of what it shows. Holding Shift makes that, the drag and the arrow
+/// keys ten times finer. A double click, Backspace and 0 bring back the default.
 #[derive(IntoElement)]
 pub struct Fader {
     id: ElementId,
@@ -198,6 +216,7 @@ pub struct Fader {
     axis: Axis,
     fill: bool,
     jumps: bool,
+    whole: bool,
     dimmed: bool,
     disabled: bool,
     tab_index: isize,
@@ -223,6 +242,7 @@ impl Fader {
             axis,
             fill: false,
             jumps: false,
+            whole: false,
             dimmed: false,
             disabled: false,
             tab_index: 0,
@@ -239,6 +259,12 @@ impl Fader {
     /// Moves the thumb to where the track is pressed. Not for levels, which must not leap.
     pub fn jumps(mut self) -> Self {
         self.jumps = true;
+        self
+    }
+
+    /// The value is kept as a whole number.
+    pub fn whole(mut self) -> Self {
+        self.whole = true;
         self
     }
 
@@ -292,6 +318,19 @@ impl RenderOnce for Fader {
         let group = SharedString::from(format!("fader:{:?}", self.id));
         let on_change = self.on_change.filter(|_| !self.disabled);
         let on_key = on_change.clone();
+        let turning = on_change.clone().map(|on_change| {
+            Turning::new(
+                grip.entity_id(),
+                0,
+                move |_| value.into(),
+                scale.min.into()..=scale.max.into(),
+                scale.wheel.into(),
+                move |value, window, cx| on_change(value as f32, window, cx),
+            )
+            .painted()
+            .grain(if self.whole { 1.0 } else { 0.0 })
+            .layer()
+        });
         let jumps = self.jumps;
 
         let thumb = {
@@ -502,6 +541,7 @@ impl RenderOnce for Fader {
                     .child(drag)
                     .child(thumb),
             )
+            .children(turning)
     }
 }
 
@@ -548,6 +588,18 @@ mod tests {
         assert_eq!(level(-3.0, "left", false), None);
         let other = Modifiers::alt();
         assert_eq!(Scale::LEVEL.key(0.0, "up", Axis::Vertical, other), None);
+    }
+
+    #[test]
+    fn a_notch_of_the_wheel_is_one_of_the_unit() {
+        let notch = |min, max| Scale::linear(min, max, min).wheel;
+        assert_eq!(Scale::LEVEL.wheel, 1.0);
+        assert_eq!((notch(-24.0, 24.0), notch(0.0, 100.0)), (1.0, 1.0));
+        assert_eq!(Scale::log(20.0, 20_000.0, 1000.0).wheel, 1.0);
+        // A ratio or a share has no room for that.
+        assert!((notch(0.0, 1.0) - 0.01).abs() < 1e-6);
+        assert!((notch(0.05, 9.0) - 0.09).abs() < 1e-6);
+        assert!((Scale::log(0.1, 10.0, 1.0).wheel - 0.1).abs() < 1e-6);
     }
 
     #[test]

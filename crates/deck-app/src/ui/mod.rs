@@ -23,6 +23,7 @@ mod switch;
 pub(crate) mod tooltip;
 mod unavailable;
 mod undo_bar;
+pub(crate) mod wheel;
 
 pub use confirm::confirm;
 pub use empty_state::EmptyState;
@@ -46,6 +47,7 @@ pub use switch::Switch;
 pub use tooltip::{ActionTooltip, SteadyTooltip};
 pub use unavailable::Unavailable;
 pub use undo_bar::{Removed, UndoBar};
+pub(crate) use wheel::wheel_slider;
 
 use crate::assets::icon_path;
 use crate::theme::{text, u};

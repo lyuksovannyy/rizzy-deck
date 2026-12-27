@@ -4,6 +4,7 @@ use super::details::SoundDetails;
 use super::look::moment;
 use crate::theme::{ActiveTokens as _, radius, u};
 use crate::ui::SteadyTooltip as _;
+use crate::ui::wheel::Turning;
 use deck_soundboard::{MAX_FADE, Sound, Waveform};
 use gpui_kit::accesskit::ActionData;
 use gpui_kit::base::TestSupportExt as _;
@@ -241,6 +242,42 @@ impl SoundDetails {
         }
     }
 
+    /// Lets Ctrl and the wheel change the time of a handle, which is saved when the wheel rests.
+    fn turning(handle: Handle, length: f64, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let (shown, turned, rested) = (cx.weak_entity(), cx.weak_entity(), cx.weak_entity());
+        Turning::new(
+            cx.entity_id(),
+            handle as usize,
+            move |cx| {
+                let cut = shown.upgrade().and_then(|this| this.read(cx).cut());
+                cut.map_or(0.0, |cut| cut.time(handle))
+            },
+            0.0..=length,
+            STEPS.0,
+            move |time, _, cx| {
+                // Fails when the panel was closed meanwhile.
+                let _ = turned.update(cx, |this, cx| {
+                    if let Some(mut cut) = this.cut() {
+                        cut.set_time(handle, time);
+                        cut.write(&mut this.sound);
+                        this.cut_moves = true;
+                        cx.notify();
+                    }
+                });
+            },
+        )
+        .grain(STEPS.0)
+        .at_rest(move |cx| {
+            // The panel saves it by itself when it is closed.
+            let _ = rested.update(cx, |this, _| {
+                if std::mem::take(&mut this.cut_moves) {
+                    this.save_cut();
+                }
+            });
+        })
+        .layer()
+    }
+
     /// Cuts the sound like this from now on.
     pub(super) fn set_cut(&mut self, cut: Cut, cx: &mut Context<Self>) {
         cut.write(&mut self.sound);
@@ -339,6 +376,7 @@ impl SoundDetails {
                 this.on_handle_key(handle, event, cx);
             }))
             .child(shape)
+            .child(Self::turning(handle, cut.length, cx))
             .into_any_element()
     }
 

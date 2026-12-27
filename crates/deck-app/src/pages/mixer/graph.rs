@@ -4,6 +4,7 @@
 use super::values;
 use crate::theme::{ActiveTokens as _, text, u};
 use crate::ui::EntryMenu as _;
+use crate::ui::wheel::Turning;
 use deck_dsp::{BandShape, EqBand, ParametricEqParams};
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::menu::{PopupMenu, ShowContextMenu};
@@ -221,6 +222,38 @@ impl Graph {
         cx.emit(event);
     }
 
+    /// Lets Ctrl and the wheel change the gain of a band. One without a gain takes the wheel all the same.
+    fn turning(index: usize, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let (shown, turned) = (cx.weak_entity(), cx.weak_entity());
+        Turning::new(
+            cx.entity_id(),
+            index,
+            move |cx| {
+                let band = (shown.upgrade()).and_then(|graph| graph.read(cx).band(index));
+                let band = band.filter(|band| has_gain(band.shape));
+                band.map_or(0.0, |band| band.gain_db.into())
+            },
+            f64::from(-GAIN)..=f64::from(GAIN),
+            1.0,
+            move |db, _, cx| {
+                // Fails when the picture is gone.
+                let _ = turned.update(cx, |this, cx| {
+                    let band = this.band(index).filter(|band| has_gain(band.shape));
+                    if let Some(EqBand { freq_hz: hz, .. }) = band {
+                        cx.emit(GraphEvent::Move {
+                            band: index,
+                            hz,
+                            db: db as f32,
+                        });
+                    }
+                });
+            },
+        )
+        // The border is around the layer.
+        .reach(px(2.0), px(2.0))
+        .layer()
+    }
+
     fn render_band(
         &self,
         index: usize,
@@ -295,6 +328,7 @@ impl Graph {
                 let q = (band.q * 1.1f32.powf(lines)).clamp(0.1, 30.0);
                 cx.emit(GraphEvent::Width { band: index, q });
             }))
+            .child(Self::turning(index, cx))
             .on_key_down(cx.listener(move |this, event, _, cx| {
                 this.on_band_key(index, event, cx);
             }))

@@ -141,6 +141,8 @@ pub struct SoundDetails {
     tag: Entity<InputState>,
     pub(super) picture: Picture,
     pub(super) dragged: Option<Handle>,
+    /// The wheel moves a handle: the cut is ahead of the library.
+    pub(super) cut_moves: bool,
     /// How far it is, while it plays.
     pub(super) progress: Option<f32>,
     pub(super) playing: bool,
@@ -273,7 +275,7 @@ impl SoundDetails {
             for handle in Handle::ALL {
                 this.store_time(handle, cx);
             }
-            if this.dragged.is_some() {
+            if this.dragged.is_some() || this.cut_moves {
                 this.save_cut();
             }
             if this.volume_moves {
@@ -302,6 +304,7 @@ impl SoundDetails {
             tag,
             picture: Picture::Loading,
             dragged: None,
+            cut_moves: false,
             progress: None,
             playing: false,
             failure: None,
@@ -369,7 +372,7 @@ impl SoundDetails {
     /// Shows the sound as the library has it now.
     pub(super) fn sync(&mut self, sound: &Sound, window: &mut Window, cx: &mut Context<Self>) {
         let mut sound = sound.clone();
-        if self.dragged.is_some() {
+        if self.dragged.is_some() || self.cut_moves {
             sound.trim_start = self.sound.trim_start;
             sound.trim_end = self.sound.trim_end;
             sound.fade_in = self.sound.fade_in;
