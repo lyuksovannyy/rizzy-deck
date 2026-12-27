@@ -8,6 +8,7 @@
 mod add;
 mod audio;
 mod avatars;
+mod fields;
 mod geometry;
 pub(crate) mod heard_twice;
 mod inspector;
@@ -196,8 +197,9 @@ impl Page for RecorderPage {
             builtin_keys::SET_MARK.bind(SetMark, Some("Recorder"), cx),
             builtin_keys::DUPLICATE_SOURCE.bind(DuplicateItem, Some("Recorder"), cx),
             builtin_keys::UNDO_REMOVAL.bind(UndoRemoval, Some("Recorder"), cx),
-            // Deeper in the window, so it goes before the one above.
+            // Deeper in the window, so these go before the ones above.
             builtin_keys::UNDO_EDIT.bind(player::UndoEdit, Some(player::EDITOR), cx),
+            builtin_keys::DUPLICATE_TEXT.bind(player::DuplicateText, Some(player::EDITOR), cx),
         ]);
     }
 

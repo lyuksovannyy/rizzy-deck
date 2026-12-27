@@ -1,4 +1,5 @@
-//! Changing a recording: where it begins and ends, undoing that, and the way in and out.
+//! Changing a recording: where it begins and ends, undoing that, and the way in and out. The [texts](super::texts) on
+//! it have a file of their own.
 //!
 //! What is changed is an [`Edit`], which always counts from the files of the recording, also while a version is
 //! edited. So those files are played here, and never a version. The edit is kept beside the recording as its draft
@@ -8,6 +9,7 @@ use super::super::text::{clock, sentence};
 use super::super::timeline::{Edge, Sound, Timeline, TimelineEvent, Times};
 use super::super::widgets::{Titled as _, icon_button};
 use super::keys::{Press, hint};
+use super::texts::Texts;
 use super::transport::precise;
 use super::{PlayerRequest, RecordingPlayer, Status};
 use crate::theme::{ActiveTokens as _, text, u};
@@ -27,8 +29,9 @@ const SOUNDS: usize = 3;
 
 /// While the recording is edited.
 pub(super) struct Editing {
-    history: History<Edit>,
+    pub history: History<Edit>,
     pub timeline: Entity<Timeline>,
+    pub texts: Texts,
     /// The edge that is being moved. Meanwhile all of the recording can be seen.
     moved: Option<Edge>,
     /// Ends reading the sounds.
@@ -47,6 +50,7 @@ impl Editing {
     /// The pointer or the keyboard is gone, and with it what they held.
     pub fn let_go(&mut self) {
         self.moved = None;
+        self.texts.let_go();
     }
 }
 
@@ -169,10 +173,13 @@ impl RecordingPlayer {
         let has_video = (self.original.as_ref()).is_some_and(|take| !take.tiles.is_empty());
         let timeline = cx.new(|cx| Timeline::new(has_video, cx));
         let _events = cx.subscribe(&timeline, |this, _, event, cx| this.on_timeline(*event, cx));
+        let menu = Self::bar_menu(cx);
+        timeline.update(cx, |timeline, _| timeline.set_bar_menu(menu));
         self.arranging = None;
         self.editing = Some(Editing {
             history: History::default(),
             timeline,
+            texts: Texts::new(cx),
             moved: None,
             halt: Halt::default(),
             _sounds: None,
@@ -354,8 +361,10 @@ impl RecordingPlayer {
             kept: self.edit.range(self.length()),
             now: self.position,
         };
+        let bars = self.text_bars();
         editing.timeline.update(cx, |timeline, cx| {
             timeline.set_times(times, cx);
+            timeline.set_bars(bars, cx);
             if pictures.is_some() {
                 timeline.set_pictures(pictures, cx);
             }
@@ -370,9 +379,17 @@ impl RecordingPlayer {
                 self.seek(at, how, cx);
             }
             TimelineEvent::Trim { edge, at, is_held } => self.trim(edge, at, is_held, cx),
+            TimelineEvent::Pick { bar } => self.pick_text(bar, cx),
+            TimelineEvent::Bar {
+                bar,
+                from,
+                to,
+                is_held,
+            } => self.move_bar(bar, from..to, is_held, cx),
             TimelineEvent::Released => {
                 let moved = self.editing.as_mut().and_then(|editing| {
                     editing.history.end_step();
+                    editing.texts.let_go();
                     editing.moved.take()
                 });
                 if let Some(edge) = moved {
@@ -469,7 +486,7 @@ impl RecordingPlayer {
     }
 
     /// Changes the edit in a step that can be undone. `kind` is that of [`History::record`].
-    fn change_edit(&mut self, edit: Edit, kind: &str, cx: &mut Context<Self>) {
+    pub(super) fn change_edit(&mut self, edit: Edit, kind: &str, cx: &mut Context<Self>) {
         if self.is_locked() {
             return;
         }
@@ -501,7 +518,7 @@ impl RecordingPlayer {
         }
     }
 
-    fn edited(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn edited(&mut self, cx: &mut Context<Self>) {
         self.unsaved.draft = true;
         self.tell_edit();
         self.sync_timeline(cx);

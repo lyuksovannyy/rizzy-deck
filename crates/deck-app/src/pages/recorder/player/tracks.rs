@@ -27,6 +27,11 @@ const BELOW: f32 = 4.0;
 const SHARE: f32 = 0.38;
 /// The same while the timeline is there, or little would be left of the videos.
 const SHARE_EDITING: f32 = 0.2;
+/// With the texts, whose fields are more.
+const SHARE_TEXTS: f32 = 0.32;
+/// The height of the choice between this list and the texts, and of the texts.
+const TABS: f32 = 36.0;
+const TEXTS: f32 = 224.0;
 /// With less room than this the sizes of the files are left out.
 const NARROW: f32 = 460.0;
 
@@ -50,11 +55,18 @@ impl RecordingPlayer {
             || take.sounds.iter().any(|sound| !sound.is_on);
         let heading = if has_others { HEADING } else { 0.0 };
         let height = count as f32 * ROW + heading + BELOW;
+        let texts = self.has_text_panel();
+        let height = match texts {
+            Some(true) => TABS + TEXTS,
+            Some(false) => TABS + height,
+            None => height,
+        };
         let mut style = StyleRefinement::default().w_full().flex_none().h(u(height));
         if self.standing == Standing::Beside {
-            style = style.max_h(relative(match self.is_editing() {
-                true => SHARE_EDITING,
-                false => SHARE,
+            style = style.max_h(relative(match (self.is_editing(), texts) {
+                (_, Some(true)) => SHARE_TEXTS,
+                (true, _) => SHARE_EDITING,
+                (false, _) => SHARE,
             }));
         }
         Some(self.tracks.clone().cached(style).into_any_element())
@@ -65,6 +77,23 @@ impl RecordingPlayer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let below = match self.has_text_panel() {
+            Some(true) => self.render_text_panel(window, cx),
+            _ => self.render_list(window, cx),
+        };
+        match self.render_tabs(cx) {
+            Some(tabs) => div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .child(div().h(u(TABS)).flex_none().px(u(PANEL_INSET)).child(tabs))
+                .child(div().flex_1().min_h_0().child(below))
+                .into_any_element(),
+            None => below,
+        }
+    }
+
+    fn render_list(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let Some(take) = self.take.clone() else {
             return div().into_any_element();
         };

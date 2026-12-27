@@ -26,9 +26,9 @@ use std::time::Duration;
 /// How near the pointer has to be to a handle, in the units of the stage.
 const REACH: f32 = 8.0;
 /// How far the pointer goes before a click becomes a drag.
-const SHAKE: f32 = 3.0;
+pub(super) const SHAKE: f32 = 3.0;
 /// The side of a handle.
-const HANDLE: f32 = 8.0;
+pub(super) const HANDLE: f32 = 8.0;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Drag {
@@ -176,7 +176,7 @@ impl RecordingPlayer {
         true
     }
 
-    fn on_stage(&self, at: Point<Pixels>) -> (f32, f32) {
+    pub(super) fn on_stage(&self, at: Point<Pixels>) -> (f32, f32) {
         let (origin, unit) = self.place;
         let from = at - origin;
         (f32::from(from.x) / unit, f32::from(from.y) / unit)
@@ -344,7 +344,7 @@ impl RecordingPlayer {
                 .child(render_message(sign, title, about, cx))
                 .into_any_element();
         }
-        let follow = is_arranging.then(|| follow(cx.entity()));
+        let follow = (is_arranging || self.is_editing()).then(|| follow(cx.entity()));
         stage
             .child(filled(move |bounds, window, cx| {
                 this.update(cx, |this, cx| this.render_videos(bounds, window, cx))
@@ -455,16 +455,22 @@ impl RecordingPlayer {
         let is_arranging = self.arranging.is_some();
         let count = places.len();
         let mut parts: Vec<AnyElement> = Vec::with_capacity(count + 1);
+        let mut above = Vec::new();
         for place in &places {
             parts.push(self.render_video(videos[place.input], place.rect, count, cx));
             if is_arranging {
                 // Right above its video, so that one that lies on top of it covers both.
                 parts.push(self.render_outline(videos[place.input], place.rect, cx));
+            } else {
+                let [boxes, handles] = self.render_texts(videos[place.input], place.rect, cx);
+                parts.extend(boxes);
+                above.extend(handles);
             }
         }
         if is_arranging {
             parts.extend(self.render_selection(&videos, &places, cx));
         }
+        parts.extend(above);
         ground.children(parts).into_any_element()
     }
 
@@ -753,15 +759,23 @@ fn follow(player: Entity<RecordingPlayer>) -> impl IntoElement {
         move |_, (), window, _| {
             let on_move = player.clone();
             window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
+                if phase != DispatchPhase::Capture {
+                    return;
+                }
                 let is_held = (on_move.read(cx).arranging.as_ref())
                     .is_some_and(|arranging| arranging.gesture.is_some());
-                if phase == DispatchPhase::Capture && is_held {
+                if is_held {
                     on_move.update(cx, |player, cx| player.stage_move(event, cx));
+                } else if on_move.read(cx).holds_text() {
+                    on_move.update(cx, |player, cx| player.drag_text(event, cx));
                 }
             });
             window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
                 if phase == DispatchPhase::Capture && event.button == MouseButton::Left {
-                    player.update(cx, |player, cx| player.stage_up(cx));
+                    player.update(cx, |player, cx| {
+                        player.stage_up(cx);
+                        player.drop_text(cx);
+                    });
                 }
             });
         },

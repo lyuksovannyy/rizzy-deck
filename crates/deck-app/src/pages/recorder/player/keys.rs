@@ -3,6 +3,7 @@
 //! The tooltips, the menus and the list of keys for arranging take theirs from it. The keys do nothing while
 //! something else has the keyboard, such as the list or a slider.
 
+use super::texts::TextAct;
 use crate::builtin_keys::{self as all, BuiltinKey, Where};
 use crate::ui::Keycaps;
 use gpui_kit::{App, Keystroke};
@@ -30,7 +31,7 @@ pub enum Press {
     Move(f32, f32),
     /// Makes the selected video wider by so much of the stage.
     Resize(f32),
-    /// One step back: a drag, the selection, arranging, full screen, one video, editing.
+    /// One step back: a drag, what is selected, arranging, full screen, one video, editing.
     Back,
     /// Begins editing, or ends it.
     Edit,
@@ -45,24 +46,40 @@ pub enum Press {
     Zoom(bool),
     SaveVersion,
     SaveAs,
+    /// Puts a text on the video.
+    AddText,
+    /// Moves the selected text by so many pixels of its video.
+    MoveText(f32, f32),
+    /// Does this with the selected text.
+    Text(TextAct),
 }
 
 /// When a key works.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum When {
     Always,
-    /// While they are not.
+    /// While no videos are moved.
     Watching,
-    /// While they are not, and something is edited.
+    /// The same, unless a text is selected, which has these keys then.
+    Going,
+    /// While something is edited, and no videos are moved.
     Editing,
+    /// The same, with a text that is selected.
+    OnText,
     /// While the videos of a custom layout are moved.
     Arranging,
 }
 
 impl When {
-    /// Whether keys of this kind work now, which is never [`Self::Always`].
+    /// Whether keys of this kind work now, which is one of those that say what is done.
     fn is_on(self, now: Self) -> bool {
-        self == Self::Always || self == now || (self == Self::Watching && now == Self::Editing)
+        match self {
+            Self::Always => true,
+            Self::Watching => now != Self::Arranging,
+            Self::Going => matches!(now, Self::Watching | Self::Editing),
+            Self::Editing => matches!(now, Self::Editing | Self::OnText),
+            Self::OnText | Self::Arranging => self == now,
+        }
     }
 }
 
@@ -82,10 +99,10 @@ const fn key(key: &'static BuiltinKey, when: When, press: Press) -> PlayerKey {
 #[rustfmt::skip]
 pub const KEYS: &[PlayerKey] = &[
     key(&all::PLAY_RECORDING, When::Always, Press::Play),
-    key(&all::SKIP_BACK, When::Watching, Press::Skip(-5)),
-    key(&all::SKIP_FORWARD, When::Watching, Press::Skip(5)),
-    key(&all::NUDGE_BACK, When::Watching, Press::Skip(-1)),
-    key(&all::NUDGE_FORWARD, When::Watching, Press::Skip(1)),
+    key(&all::SKIP_BACK, When::Going, Press::Skip(-5)),
+    key(&all::SKIP_FORWARD, When::Going, Press::Skip(5)),
+    key(&all::NUDGE_BACK, When::Going, Press::Skip(-1)),
+    key(&all::NUDGE_FORWARD, When::Going, Press::Skip(1)),
     key(&all::PREVIOUS_PICTURE, When::Always, Press::Step(-1)),
     key(&all::NEXT_PICTURE, When::Always, Press::Step(1)),
     key(&all::GO_TO_START, When::Always, Press::Start),
@@ -128,6 +145,23 @@ pub const KEYS: &[PlayerKey] = &[
     key(&all::ZOOM_IN, When::Editing, Press::Zoom(true)),
     key(&all::ZOOM_IN_TOO, When::Editing, Press::Zoom(true)),
     key(&all::ZOOM_OUT, When::Editing, Press::Zoom(false)),
+    key(&all::ADD_TEXT, When::Editing, Press::AddText),
+    key(&all::TYPE_TEXT, When::OnText, Press::Text(TextAct::Type)),
+    key(&all::MOVE_TEXT_LEFT, When::OnText, Press::MoveText(-1.0, 0.0)),
+    key(&all::MOVE_TEXT_RIGHT, When::OnText, Press::MoveText(1.0, 0.0)),
+    key(&all::MOVE_TEXT_UP, When::OnText, Press::MoveText(0.0, -1.0)),
+    key(&all::MOVE_TEXT_DOWN, When::OnText, Press::MoveText(0.0, 1.0)),
+    key(&all::MOVE_TEXT_FAR_LEFT, When::OnText, Press::MoveText(-10.0, 0.0)),
+    key(&all::MOVE_TEXT_FAR_RIGHT, When::OnText, Press::MoveText(10.0, 0.0)),
+    key(&all::MOVE_TEXT_FAR_UP, When::OnText, Press::MoveText(0.0, -10.0)),
+    key(&all::MOVE_TEXT_FAR_DOWN, When::OnText, Press::MoveText(0.0, 10.0)),
+    key(&all::START_TEXT, When::OnText, Press::Text(TextAct::StartHere)),
+    key(&all::END_TEXT, When::OnText, Press::Text(TextAct::EndHere)),
+    key(&all::RAISE_TEXT, When::OnText, Press::Text(TextAct::Raise)),
+    key(&all::LOWER_TEXT, When::OnText, Press::Text(TextAct::Lower)),
+    key(&all::DUPLICATE_TEXT, When::OnText, Press::Text(TextAct::Duplicate)),
+    key(&all::DELETE_TEXT, When::OnText, Press::Text(TextAct::Delete)),
+    key(&all::DELETE_TEXT_TOO, When::OnText, Press::Text(TextAct::Delete)),
 ];
 
 /// What was pressed, with exactly these modifiers.
@@ -170,6 +204,8 @@ mod tests {
     // GPUI has a `test` of its own.
     use core::prelude::v1::test;
 
+    const NOW: [When; 4] = [When::Watching, When::Editing, When::OnText, When::Arranging];
+
     #[test]
     fn every_key_does_one_thing() {
         for (index, row) in KEYS.iter().enumerate() {
@@ -177,7 +213,7 @@ mod tests {
             assert!(shortcut.is_some(), "{}", row.key.keys);
             let mut others = KEYS[index + 1..].iter();
             let clash = others.find(|other| {
-                let mut all = [When::Watching, When::Editing, When::Arranging].into_iter();
+                let mut all = NOW.into_iter();
                 let together = all.any(|now| row.when.is_on(now) && other.when.is_on(now));
                 together && other.key.shortcut() == shortcut
             });
@@ -187,7 +223,12 @@ mod tests {
 
     #[test]
     fn the_player_has_the_keys_of_the_list_and_no_others() {
-        let places = [Where::Player, Where::Arranging, Where::Editing];
+        let places = [
+            Where::Player,
+            Where::Arranging,
+            Where::Editing,
+            Where::OnText,
+        ];
         let listed = all::ALL.iter().filter(|key| places.contains(&key.place));
         let used: Vec<_> = KEYS.iter().map(|row| row.key).collect();
         assert_eq!(listed.copied().collect::<Vec<_>>().len(), used.len());
@@ -196,7 +237,8 @@ mod tests {
             let place = match row.when {
                 When::Arranging => Where::Arranging,
                 When::Editing => Where::Editing,
-                When::Always | When::Watching => Where::Player,
+                When::OnText => Where::OnText,
+                When::Always | When::Watching | When::Going => Where::Player,
             };
             assert_eq!(row.key.place, place, "{}", row.key.keys);
         }
@@ -209,6 +251,8 @@ mod tests {
             include_str!("actions.rs"),
             include_str!("editing.rs"),
             include_str!("saving.rs"),
+            include_str!("texts.rs"),
+            include_str!("text_panel.rs"),
         ];
         for source in sources {
             assert!(!source.contains("keystroke.key"));
@@ -228,6 +272,12 @@ mod tests {
         assert_eq!(edit("i"), Some(Press::SetStart));
         assert_eq!(edit("space"), Some(Press::Play));
         assert_eq!(edit("m"), Some(Press::Mute));
+        let on_text = |key: &'static str| pressed(&Keystroke::parse(key).unwrap(), When::OnText);
+        assert_eq!(edit("left"), Some(Press::Skip(-5)));
+        assert_eq!(on_text("left"), Some(Press::MoveText(-1.0, 0.0)));
+        assert_eq!(on_text("t"), Some(Press::AddText));
+        assert_eq!(on_text("m"), Some(Press::Mute));
+        assert_eq!(edit("delete"), None);
         assert_eq!(press("i", false), None);
         assert_eq!(press("space", false), Some(Press::Play));
         assert_eq!(press(",", false), Some(Press::Step(-1)));

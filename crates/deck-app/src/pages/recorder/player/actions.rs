@@ -1,10 +1,12 @@
-//! What can be done with one video or sound: the same for its button, its keys and the menu that a right
+//! What can be done with one video, sound or text: the same for its button, its keys and the menu that a right
 //! click opens.
 
 use super::super::studio::keyed_item;
 use super::keys::{Press, key_of};
+use super::texts::TextAct;
 use super::{PlayerRequest, RecordingPlayer};
 use crate::builtin_keys::BuiltinKey;
+use crate::ui::keyed_danger;
 use deck_recorder::takes::{Part, Sound, Tile, TrackView};
 use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::*;
@@ -23,32 +25,42 @@ pub enum Act {
     Resize(f32),
     /// Opens a file or a folder with another program.
     Open(PathBuf),
+    /// Puts a text on the video at this place in the take.
+    AddText(usize),
+    /// Does this with the text that has this id.
+    Text(String, TextAct),
+    /// Puts the text with this id on the video at this place.
+    MoveTextTo(String, usize),
 }
 
 /// An action as it is offered.
 #[derive(Debug, Clone)]
 pub struct Offer {
-    pub title: &'static str,
+    pub title: SharedString,
     /// The key that does the same.
     pub key: Option<&'static BuiltinKey>,
+    /// It takes something away.
+    pub is_danger: bool,
     pub act: Act,
 }
 
 impl Offer {
-    fn new(title: &'static str, act: Act) -> Self {
+    pub fn new(title: impl Into<SharedString>, act: Act) -> Self {
         Self {
-            title,
+            title: title.into(),
             key: None,
+            is_danger: false,
             act,
         }
     }
 }
 
-/// What a menu is about, by its place in the take.
+/// What a menu is about, by its place in the take, or in the texts of the edit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Entry {
     Video(usize),
     Sound(usize),
+    Text(usize),
 }
 
 impl RecordingPlayer {
@@ -90,6 +102,7 @@ impl RecordingPlayer {
                 if can_play {
                     groups.extend(self.arranging_offers(at));
                     groups.push(self.showing_offers(at, tile));
+                    groups.extend(self.adding_offer(at).map(|offer| vec![offer]));
                 }
                 &tile.parts[..]
             }
@@ -102,6 +115,7 @@ impl RecordingPlayer {
                 }
                 own(sound)
             }
+            Entry::Text(at) => return self.text_offers(at),
         };
         groups.extend(opening(parts).map(|offer| vec![offer]));
         groups
@@ -183,11 +197,14 @@ impl RecordingPlayer {
             Act::Resize(by) => {
                 self.grow(*by, cx);
             }
+            Act::AddText(at) => self.add_text(*at, cx),
+            Act::Text(id, act) => self.act_on_text(id, *act, cx),
+            Act::MoveTextTo(id, at) => self.move_text_to(id, *at, cx),
             Act::Open(file) => cx.emit(PlayerRequest::Open(file.clone())),
         }
     }
 
-    /// The menu of a video or sound. While the videos are arranged it selects the one it is about.
+    /// The menu of a video, a sound or a text. It selects a text, and a video while they are arranged.
     pub(super) fn entry_menu(
         player: &WeakEntity<Self>,
         entry: Entry,
@@ -202,6 +219,9 @@ impl RecordingPlayer {
                 arranging.selected = Some(at);
                 cx.notify();
             }
+            if let Entry::Text(at) = entry {
+                player.pick_text(at, cx);
+            }
             player.offers(entry)
         });
         // It is gone, and so is what the menu is about.
@@ -214,6 +234,7 @@ impl RecordingPlayer {
             };
             group.into_iter().fold(menu, |menu, offer| {
                 let item = match offer.key {
+                    Some(key) if offer.is_danger => keyed_danger(offer.title, key.keys),
                     Some(key) => keyed_item(offer.title, key.keys),
                     None => PopupMenuItem::new(offer.title),
                 };
