@@ -12,6 +12,9 @@
 //! | Windows | `GetForegroundWindow`, `SetWinEventHook` | events | not run on this OS yet |
 //! | macOS | `NSWorkspace`, Accessibility | every 250 ms | not run on this OS yet |
 //!
+//! All of them tell whether the window is full screen; GNOME guesses, unless a recent version of the
+//! extension "Window Calls" says so.
+//!
 //! GNOME lets only its own programs see windows, so an extension has to help there; the error says
 //! which. Other Wayland desktops have no backend and return an `Unsupported` error.
 
@@ -50,8 +53,8 @@ pub struct FocusedWindow {
     /// The system's own id of the window, which stays while it is open. `None` where the desktop
     /// does not tell, and on macOS.
     pub id: Option<String>,
-    /// Whether it covers the whole screen, like most games. `None` where the desktop does not tell;
-    /// no backend fills it in yet.
+    /// Whether it covers the whole screen, like most games, also those that are only a window without a
+    /// frame. `None` where the desktop does not tell, and in most [lists](WindowWatcher::windows).
     pub fullscreen: Option<bool>,
 }
 
@@ -118,6 +121,12 @@ pub trait WindowWatcher: Send + Sync {
     /// Starts to report changes of the focus and of the focused window's title. The first item is
     /// the window that is focused now.
     fn watch(&self) -> Result<WindowEvents>;
+
+    /// Whether [`FocusedWindow::fullscreen`] is a guess from the size of the window. Then a maximized
+    /// window can count as full screen where there is no panel.
+    fn guesses_fullscreen(&self) -> bool {
+        false
+    }
 
     /// The windows that are open now, for a list to choose a program from. On macOS these are the
     /// applications with an icon in the Dock, without titles. A desktop that does not tell returns

@@ -2,6 +2,8 @@
 //! Under Xwayland the property only knows X11 windows.
 
 use super::with_process;
+use crate::display::Rect;
+use crate::display::linux::x11_displays;
 use crate::error::{InputError, Result};
 use crate::window::{FocusedWindow, WindowEvents, WindowWatcher, events};
 use crate::x11::{connect, error};
@@ -18,9 +20,17 @@ x11rb::atom_manager! {
     /// The atoms that are needed.
     Atoms: AtomsCookie {
         _NET_ACTIVE_WINDOW,
+        _MOTIF_WM_HINTS,
         _NET_CLIENT_LIST,
+        _NET_FRAME_EXTENTS,
         _NET_WM_NAME,
         _NET_WM_PID,
+        _NET_WM_STATE,
+        _NET_WM_STATE_FULLSCREEN,
+        _NET_WM_STATE_MAXIMIZED_HORZ,
+        _NET_WM_STATE_MAXIMIZED_VERT,
+        _NET_WM_WINDOW_TYPE,
+        _NET_WM_WINDOW_TYPE_DESKTOP,
         UTF8_STRING,
         RIZZY_DECK_STOP,
     }
@@ -34,6 +44,7 @@ pub struct X11Watcher(Arc<Server>);
 
 struct Server {
     connection: RustConnection,
+    screen: usize,
     root: Window,
     atoms: Atoms,
 }
@@ -70,6 +81,7 @@ impl Server {
             .map_err(error)?;
         Ok(Self {
             connection,
+            screen,
             root,
             atoms,
         })
@@ -108,21 +120,66 @@ impl Server {
             .unwrap_or_default()
     }
 
-    fn pid(&self, window: Window) -> Option<u32> {
-        self.connection
-            .get_property(
-                false,
-                window,
-                self.atoms._NET_WM_PID,
-                AtomEnum::CARDINAL,
-                0,
-                1,
-            )
+    /// The first numbers of a property, for what may be gone. `None` if it is not there.
+    fn numbers(&self, window: Window, property: Atom) -> Option<Vec<u32>> {
+        let reply = self
+            .connection
+            .get_property(false, window, property, AtomEnum::ANY, 0, 64)
             .ok()?
             .reply()
+            .ok()?;
+        Some(reply.value32()?.collect())
+    }
+
+    fn pid(&self, window: Window) -> Option<u32> {
+        self.numbers(window, self.atoms._NET_WM_PID)?
+            .first()
+            .copied()
+    }
+
+    /// Whether a window is full screen, or does the same without saying so, as many games do. `None`
+    /// if the window is gone.
+    fn is_fullscreen(&self, window: Window) -> Option<bool> {
+        let atoms = &self.atoms;
+        // A window without any state may not have the property.
+        let state = self.numbers(window, atoms._NET_WM_STATE);
+        let state = state.unwrap_or_default();
+        if state.contains(&atoms._NET_WM_STATE_FULLSCREEN) {
+            return Some(true);
+        }
+        let area = self.area(window)?;
+        let is_maximized = state.contains(&atoms._NET_WM_STATE_MAXIMIZED_HORZ)
+            || state.contains(&atoms._NET_WM_STATE_MAXIMIZED_VERT);
+        // Maximized windows can have the size of the screen as well, and so has the desktop.
+        if is_maximized
+            || !has_no_frame(
+                self.numbers(window, atoms._MOTIF_WM_HINTS).as_deref(),
+                self.numbers(window, atoms._NET_FRAME_EXTENTS).as_deref(),
+            )
+            || (self.numbers(window, atoms._NET_WM_WINDOW_TYPE))
+                .is_some_and(|kinds| kinds.contains(&atoms._NET_WM_WINDOW_TYPE_DESKTOP))
+        {
+            return Some(false);
+        }
+        let displays = x11_displays(&self.connection, self.screen).ok()?;
+        Some(displays.iter().any(|display| display.rect == area))
+    }
+
+    /// Where a window is on the desktop.
+    fn area(&self, window: Window) -> Option<Rect> {
+        let size = self.connection.get_geometry(window).ok()?.reply().ok()?;
+        let place = self
+            .connection
+            .translate_coordinates(window, self.root, 0, 0)
             .ok()?
-            .value32()?
-            .next()
+            .reply()
+            .ok()?;
+        Some(Rect {
+            x: place.dst_x.into(),
+            y: place.dst_y.into(),
+            width: size.width.into(),
+            height: size.height.into(),
+        })
     }
 
     /// The focused window.
@@ -140,6 +197,7 @@ impl Server {
             .unwrap_or_default();
         FocusedWindow {
             id: Some(window.to_string()),
+            fullscreen: self.is_fullscreen(window),
             ..with_process(class, self.title(window), self.pid(window))
         }
     }
@@ -151,6 +209,15 @@ impl Server {
             .check()
             .map_err(error)
     }
+}
+
+/// Whether a window has no frame of the window manager: it asks for none in the hints of Motif, or the
+/// window manager says that it gave it none. If neither says a thing, nobody knows, and that is no.
+fn has_no_frame(motif: Option<&[u32]>, extents: Option<&[u32]>) -> bool {
+    // The flags, of which the second bit says that the third number, the decorations, counts.
+    let asks_for_none = matches!(motif, Some([flags, _, 0, ..]) if flags & 2 != 0);
+    let has_none = matches!(extents, Some([0, 0, 0, 0]));
+    asks_for_none || has_none
 }
 
 /// `WM_CLASS` has the instance and the class, each with a zero byte after it.
@@ -230,6 +297,7 @@ impl WindowWatcher for X11Watcher {
             .name("deck-x11-focus".into())
             .spawn(move || {
                 let mut active = None;
+                let mut fullscreen = None;
                 let mut refresh = true;
                 loop {
                     if refresh {
@@ -240,22 +308,35 @@ impl WindowWatcher for X11Watcher {
                                 let _ = server.select(window, EventMask::NO_EVENT);
                             }
                             if let Some(window) = now {
-                                let _ = server.select(window, EventMask::PROPERTY_CHANGE);
+                                let mask = EventMask::PROPERTY_CHANGE;
+                                let mask = mask | EventMask::STRUCTURE_NOTIFY;
+                                let _ = server.select(window, mask);
                             }
                             active = now;
                         }
-                        if !publisher.publish(active.map(|window| server.describe(window))) {
+                        let window = active.map(|window| server.describe(window));
+                        fullscreen = window.as_ref().and_then(|window| window.fullscreen);
+                        if !publisher.publish(window) {
                             break;
                         }
                     }
                     refresh = match server.connection.wait_for_event() {
                         Ok(Event::PropertyNotify(event)) => {
-                            let names = [server.atoms._NET_WM_NAME, AtomEnum::WM_NAME.into()];
+                            let names = [
+                                server.atoms._NET_WM_NAME,
+                                AtomEnum::WM_NAME.into(),
+                                server.atoms._NET_WM_STATE,
+                            ];
                             if event.window == server.root {
                                 event.atom == server.atoms._NET_ACTIVE_WINDOW
                             } else {
                                 Some(event.window) == active && names.contains(&event.atom)
                             }
+                        }
+                        // Comes many times a second while a window is moved.
+                        Ok(Event::ConfigureNotify(event)) => {
+                            Some(event.window) == active
+                                && server.is_fullscreen(event.window) != fullscreen
                         }
                         Ok(Event::ClientMessage(event))
                             if event.type_ == server.atoms.RIZZY_DECK_STOP =>
@@ -285,6 +366,17 @@ mod tests {
         assert_eq!(class_name(b"xterm\0\0"), "xterm");
         assert_eq!(class_name(b"xterm"), "xterm");
         assert_eq!(class_name(b""), "");
+    }
+
+    #[test]
+    fn a_window_has_no_frame_only_if_somebody_says_so() {
+        assert!(has_no_frame(Some(&[2, 0, 0, 0, 0]), None));
+        assert!(has_no_frame(None, Some(&[0; 4])));
+        assert!(!has_no_frame(None, None));
+        assert!(!has_no_frame(Some(&[2, 0, 1, 0, 0]), Some(&[1, 1, 20, 1])));
+        // The hints are about something else.
+        assert!(!has_no_frame(Some(&[1, 0, 0, 0, 0]), None));
+        assert!(!has_no_frame(Some(&[]), Some(&[])));
     }
 
     #[test]

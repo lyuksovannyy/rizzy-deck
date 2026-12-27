@@ -8,6 +8,8 @@
 //! tests/nested.sh cargo test -p deck-input --test desktop -- --ignored --test-threads 1 auto watcher
 //! GDK_BACKEND=x11 tests/nested.sh cargo test -p deck-input --test desktop -- --ignored \
 //!     --test-threads 1 xtest us_keys clipboard
+//! # Full screen, which sends no input, once more with GDK_BACKEND=x11:
+//! tests/nested.sh cargo test -p deck-input --test desktop -- --ignored full_screen
 //! # The layout must not matter:
 //! DECK_TEST_LAYOUTS=ru,us tests/nested.sh cargo test -p deck-input --test desktop -- --ignored auto
 //! # A real X server instead of the one of KWin, with a tiny window manager in the test:
@@ -440,6 +442,55 @@ fn watcher_sees_windows_come_and_go() {
             break;
         }
     }
+}
+
+/// Sends no input. A maximized window covers the screen of `nested.sh` too, as it has no panel.
+#[test]
+#[ignore = "opens a window that covers the screen, needs nested.sh and GTK 4 for Python"]
+fn full_screen_is_told() {
+    assert!(
+        std::env::var_os("DECK_NESTED").is_some(),
+        "only in nested.sh"
+    );
+    let watcher = open_watcher().unwrap();
+    println!("backend {}", watcher.backend());
+    let events = watcher.watch().unwrap();
+    let mut child = Command::new("python3")
+        .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/covering.py"))
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut steps = child.stdin.take().unwrap();
+    // Until the stream says so. The size changes some time after the title.
+    let becomes = |title: &str, fullscreen: bool| {
+        let until = Instant::now() + Duration::from_secs(15);
+        loop {
+            let window = events.recv_deadline(until);
+            let window = window.unwrap_or_else(|_| panic!("{title} never was {fullscreen}"));
+            println!("{title}: {window:?}");
+            if window.is_some_and(|it| it.title == title && it.fullscreen == Some(fullscreen)) {
+                break;
+            }
+        }
+        // And it stays like that.
+        std::thread::sleep(Duration::from_millis(700));
+        let now = watcher.current().unwrap().unwrap();
+        assert_eq!((&*now.title, now.fullscreen), (title, Some(fullscreen)));
+    };
+    becomes("small", false);
+    for (step, fullscreen) in [
+        ("fullscreen", true),
+        ("unfullscreen", false),
+        ("maximize", false),
+        ("unmaximize", false),
+        ("borderless", true),
+        ("small", false),
+    ] {
+        std::io::Write::write_all(&mut steps, format!("{step}\n").as_bytes()).unwrap();
+        becomes(step, fullscreen);
+    }
+    drop(steps);
+    child.wait().unwrap();
 }
 
 #[test]

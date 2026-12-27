@@ -33,6 +33,9 @@ struct Node {
     id: Option<u64>,
     #[serde(default)]
     focused: bool,
+    /// 1 on its screen, 2 on all of them.
+    #[serde(default)]
+    fullscreen_mode: Option<u8>,
     #[serde(default)]
     name: Option<String>,
     #[serde(default)]
@@ -222,6 +225,7 @@ fn describe(node: &Node) -> Option<FocusedWindow> {
     let title = node.name.clone().unwrap_or_default();
     Some(FocusedWindow {
         id: node.id.map(|id| id.to_string()),
+        fullscreen: node.fullscreen_mode.map(|mode| mode != 0),
         ..with_process(app_id, title, pid)
     })
 }
@@ -239,7 +243,7 @@ mod tests {
                         {{"type":"con","focused":false,"name":"other","app_id":"foot","pid":1}}
                     ],"floating_nodes":[
                         {{"type":"floating_con","id":94,"focused":true,"name":"{title}","app_id":null,
-                          "pid":0,"window":7,"window_properties":{{"class":"Gimp"}},"nodes":[]}}
+                          "fullscreen_mode":1,"pid":0,"window":7,"window_properties":{{"class":"Gimp"}},"nodes":[]}}
                     ]}}
                 ]}}
             ]}}"#
@@ -253,6 +257,13 @@ mod tests {
         assert_eq!(window.title, "Layers");
         assert_eq!(window.id.as_deref(), Some("94"));
         assert_eq!(window.pid, None);
+        assert_eq!(window.fullscreen, Some(true));
+        let other = |mode| {
+            let mut window = read(br#"{"app_id":"foot"}"#).unwrap();
+            window.fullscreen_mode = mode;
+            describe(&window).unwrap().fullscreen
+        };
+        assert_eq!((other(Some(0)), other(None)), (Some(false), None));
     }
 
     #[test]

@@ -86,9 +86,22 @@ struct Receiver(Arc<Shared>);
 #[zbus::interface(name = "org.rizzydeck.WindowWatcher")]
 impl Receiver {
     /// Everything is a string, because KWin guesses the D-Bus types of numbers.
-    fn focused(&self, exists: String, app_id: String, title: String, pid: String, id: String) {
+    fn focused(
+        &self,
+        exists: String,
+        app_id: String,
+        title: String,
+        pid: String,
+        id: String,
+        fullscreen: String,
+    ) {
         let window = (!exists.is_empty()).then(|| FocusedWindow {
             id: Some(id).filter(|id| !id.is_empty()),
+            fullscreen: match &*fullscreen {
+                "1" => Some(true),
+                "0" => Some(false),
+                _ => None,
+            },
             ..with_process(app_id, title, pid.parse().ok())
         });
         self.0.report(window);
@@ -468,15 +481,21 @@ mod tests {
     fn windows_of_one_process_differ() {
         let shared = Arc::new(Shared::default());
         let receiver = Receiver(shared.clone());
+        let report = |id: &str, fullscreen: &str| {
+            let [exists, app, title, pid] = ["1", "app", "T", "1"].map(String::from);
+            receiver.focused(exists, app, title, pid, id.into(), fullscreen.into());
+            shared.state.lock().window.clone().flatten().unwrap()
+        };
         let focused = |id: &str| {
-            receiver.focused("1".into(), "app".into(), "T".into(), "1".into(), id.into());
-            let window = shared.state.lock().window.clone().flatten().unwrap();
+            let window = report(id, "0");
             (window.id.clone(), window.key().unwrap())
         };
         let (id, one) = focused("{1}");
         assert_eq!(id.as_deref(), Some("{1}"));
         assert!(focused("{2}").1 != one && focused("{1}").1 == one);
         assert_eq!(focused("").0, None);
+        let told = ["1", "0", ""].map(|told| report("{1}", told).fullscreen);
+        assert_eq!(told, [Some(true), Some(false), None]);
     }
 
     #[test]

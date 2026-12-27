@@ -7,24 +7,36 @@ use super::{FocusedWindow, Publisher, WindowEvents, WindowWatcher, watch_thread}
 use crate::error::{InputError, Result};
 use std::cell::RefCell;
 use std::path::PathBuf;
-use windows_sys::Win32::Foundation::{CloseHandle, HWND, LPARAM, TRUE};
+use windows_sys::Win32::Foundation::{CloseHandle, HWND, LPARAM, RECT, TRUE};
 use windows_sys::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
+use windows_sys::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+};
 use windows_sys::Win32::System::Threading::{
     GetCurrentThreadId, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
     QueryFullProcessImageNameW,
 };
 use windows_sys::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
+use windows_sys::Win32::UI::Shell::{QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CHILDID_SELF, DispatchMessageW, EVENT_OBJECT_NAMECHANGE, EVENT_SYSTEM_FOREGROUND,
-    EnumChildWindows, EnumWindows, GW_OWNER, GWL_EXSTYLE, GetClassNameW, GetForegroundWindow,
-    GetMessageW, GetWindow, GetWindowLongW, GetWindowThreadProcessId, InternalGetWindowText,
-    IsWindowVisible, MSG, OBJID_WINDOW, PM_NOREMOVE, PeekMessageW, PostQuitMessage,
-    PostThreadMessageW, WINEVENT_OUTOFCONTEXT, WM_QUIT, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+    EnumChildWindows, EnumWindows, GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetClassNameW,
+    GetForegroundWindow, GetMessageW, GetWindow, GetWindowLongW, GetWindowRect,
+    GetWindowThreadProcessId, InternalGetWindowText, IsWindowVisible, KillTimer, MSG, OBJID_WINDOW,
+    PM_NOREMOVE, PeekMessageW, PostQuitMessage, PostThreadMessageW, SetTimer,
+    WINEVENT_OUTOFCONTEXT, WM_QUIT, WM_TIMER, WS_CAPTION, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
 };
 use windows_sys::core::BOOL;
 
 /// The process that hosts the windows of store apps.
 const FRAME_HOST: &str = "applicationframehost.exe";
+
+/// The classes of the windows of Explorer that show the desktop.
+const DESKTOP: [&str; 2] = ["Progman", "WorkerW"];
+
+/// How often to look whether the foreground window has become full screen, in milliseconds. The event
+/// for a new size also comes with every step of the pointer and the text cursor of any program.
+const LOOK_AGAIN: u32 = 1000;
 
 /// Watches the foreground window.
 pub(super) struct Win32Watcher;
@@ -110,10 +122,20 @@ fn run(publisher: Publisher, ready: flume::Sender<Result<u32>>) {
     // SAFETY: no arguments.
     let _ = ready.send(Ok(unsafe { GetCurrentThreadId() }));
     publish();
+    // SAFETY: no window and no callback: it only sends WM_TIMER to this thread. Without the timer, a
+    // window that becomes full screen is noticed with the next event.
+    let timer = unsafe { SetTimer(std::ptr::null_mut(), 0, LOOK_AGAIN, None) };
     // SAFETY: `message` is valid for writes. The result is 0 for WM_QUIT and -1 for errors.
     while unsafe { GetMessageW(&mut message, std::ptr::null_mut(), 0, 0) } > 0 {
+        if message.message == WM_TIMER {
+            publish();
+        }
         // SAFETY: the message was just filled in.
         unsafe { DispatchMessageW(&message) };
+    }
+    if timer != 0 {
+        // SAFETY: the timer was made above on this thread.
+        unsafe { KillTimer(std::ptr::null_mut(), timer) };
     }
     unhook(hooks);
     PUBLISHER.set(None);
@@ -152,7 +174,50 @@ fn foreground() -> Option<FocusedWindow> {
     if window.is_null() {
         return None;
     }
-    describe(window)
+    let described = describe(window)?;
+    let fullscreen = is_fullscreen(window, &described.app_id);
+    Some(FocusedWindow {
+        fullscreen,
+        ..described
+    })
+}
+
+/// Whether the foreground window has the whole display. `None` if it is gone.
+fn is_fullscreen(window: HWND, class: &str) -> Option<bool> {
+    let mut state = 0;
+    // SAFETY: `state` is valid for writes. A program that has the display for itself is the one in
+    // front, as it loses the display with the keyboard.
+    let asked = unsafe { SHQueryUserNotificationState(&mut state) };
+    if asked >= 0 && state == QUNS_RUNNING_D3D_FULL_SCREEN {
+        return Some(true);
+    }
+    let mut area = RECT::default();
+    let mut monitor = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..MONITORINFO::default()
+    };
+    // SAFETY: both pointers are valid for writes, and `cbSize` has the size of the structure.
+    let found = unsafe {
+        GetWindowRect(window, &mut area) != 0
+            && GetMonitorInfoW(
+                MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST),
+                &mut monitor,
+            ) != 0
+    };
+    // SAFETY: no pointers.
+    let style = unsafe { GetWindowLongW(window, GWL_STYLE) } as u32;
+    found.then(|| {
+        style & WS_CAPTION != WS_CAPTION
+            && !DESKTOP.contains(&class)
+            && covers(&area, &monitor.rcMonitor)
+    })
+}
+
+fn covers(window: &RECT, display: &RECT) -> bool {
+    window.left <= display.left
+        && window.top <= display.top
+        && window.right >= display.right
+        && window.bottom >= display.bottom
 }
 
 /// The windows on the desktop, those in front first.
@@ -293,4 +358,24 @@ fn store_app(frame: HWND, frame_pid: u32) -> Option<u32> {
     // SAFETY: `search` lives longer than the call, which runs the callback on this thread.
     unsafe { EnumChildWindows(frame, Some(visit), &raw mut search as LPARAM) };
     search.found
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_window_covers_its_display() {
+        let area = |left, top, right, bottom| RECT {
+            left,
+            top,
+            right,
+            bottom,
+        };
+        let display = area(-1920, 0, 0, 1080);
+        assert!(covers(&display, &display));
+        assert!(covers(&area(-1928, -8, 8, 1088), &display));
+        assert!(!covers(&area(-1920, 0, 0, 1040), &display));
+        assert!(!covers(&area(0, 0, 1920, 1080), &display));
+    }
 }
