@@ -1,0 +1,96 @@
+# The section "routing" as versions before the App Router page saved it, with a rule of every kind and
+# an order that no new rule would be given.
+enabled = true
+auto_capture = false
+
+[[channels]]
+id = "game"
+name = "Game"
+enabled = true
+
+[[channels]]
+id = "music"
+name = "Music"
+enabled = true
+
+[[channels]]
+id = "browser"
+name = "Browser"
+enabled = true
+
+[[channels]]
+id = "voice_chat"
+name = "Voice Chat"
+enabled = true
+
+[[rules]]
+enabled = false
+direction = "playback"
+field = "app"
+pattern = "Spotify"
+mode = "move"
+target = "channel:game"
+
+[[rules]]
+enabled = true
+direction = "playback"
+field = "app"
+pattern = "*chrom*"
+mode = "move"
+target = "channel:browser"
+
+[[rules]]
+enabled = true
+direction = "playback"
+field = "media"
+pattern = "*SoundCloud*"
+mode = "move"
+target = "channel:music"
+
+[[rules]]
+enabled = true
+direction = "playback"
+field = "role"
+pattern = "Game"
+mode = "move"
+target = "channel:game"
+
+[[rules]]
+enabled = true
+direction = "playback"
+field = "binary"
+pattern = "discord"
+mode = "copy"
+target = "stream"
+
+[[rules]]
+enabled = true
+direction = "playback"
+field = "name"
+pattern = "Alarm"
+mode = "move"
+target = "default"
+
+[[rules]]
+enabled = true
+direction = "playback"
+field = "app"
+pattern = "*"
+mode = "move"
+target = "channel:music"
+
+[[rules]]
+enabled = true
+direction = "playback"
+field = "app"
+pattern = "Firefox"
+mode = "move"
+target = "channel:browser"
+
+[[rules]]
+enabled = true
+direction = "recording"
+field = "app"
+pattern = "obs"
+mode = "move"
+target = "microphone"

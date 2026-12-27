@@ -186,6 +186,8 @@ fn sound_goes_from_an_application_to_the_virtual_microphone() {
     let stream = player.node(backend.as_ref());
     assert_eq!(stream.app.name, "Rizzy Player");
     assert_eq!(stream.app.binary, "pw-cat");
+    let program = stream.app.program.as_deref().and_then(Path::file_name);
+    assert!(program.is_some_and(|file| file.to_string_lossy().starts_with("pw-")));
     assert!(backend.snapshot().unwrap().is_linked(stream.id, game.id));
 
     router
@@ -608,7 +610,12 @@ fn private_a_stream_without_links_holds_nothing_up() {
     });
     let started = Instant::now();
     let _playing = Stream::new("--playback", "Playing", None, &silence);
-    let event = events.recv_timeout(Duration::from_secs(10)).unwrap();
+    let next = || events.recv_timeout(Duration::from_secs(10)).unwrap();
+    let mut news = std::iter::repeat_with(next);
+    // The rule is about the idle one as well.
+    let event = news
+        .find(|event| *event != RouterEvent::WhyChanged)
+        .unwrap();
     assert!(matches!(&event, RouterEvent::Routed { app, .. } if app == "Playing"));
     let elapsed = started.elapsed();
     assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");

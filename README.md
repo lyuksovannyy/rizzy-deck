@@ -96,7 +96,8 @@ Arch does not start on Debian 13 or Ubuntu 24.04. The script says so, and instal
   from hearing them. Its volumes for you and for others come before its channel in the Mixer, where the
   soundboard has two faders like everything else.
 - **Mixer**: channels from devices, applications and the soundboard, with separate volumes for what
-  you hear and what others hear. Effects include equalizers, dynamics, noise removal (RNNoise), reverb,
+  you hear and what others hear. Rules send applications to channels by their name or their program, with
+  or without ".exe", so a rule for "PEAK" also finds the "PEAK.exe" of Wine. Effects include equalizers, dynamics, noise removal (RNNoise), reverb,
   delay and voice changers. While it runs, its microphone can be the one of the system, so that calls hear your
   voice with its effects and the soundboard without choosing anything. Muting your microphone in the system
   mutes your voice, while sounds and routes stay on; a setting silences them with it [8]. The mute button of the

@@ -4,6 +4,7 @@ use crate::graph::tests::{add_node, link};
 use crate::graph::{Defaults, NodeClass, Volume};
 use crate::mic::{MicControl, MicRules};
 use crate::ownership::{OwnerTag, stale_devices};
+use crate::rules::RoutingRule;
 
 /// An audio server in memory, whose streams go to the default device by themselves.
 struct Fake {
@@ -616,6 +617,68 @@ fn rules_apply_to_streams_as_they_appear_and_are_undone() {
 }
 
 #[test]
+fn the_rule_that_moved_a_stream_is_known() {
+    let fake = Fake::new();
+    let off = RoutingRule {
+        enabled: false,
+        ..RoutingRule::playback("Spotify", DeviceRef::Stream)
+    };
+    let router = start(
+        &fake,
+        with_rules(vec![
+            off,
+            RoutingRule::playback("Alarm", DeviceRef::Default),
+            RoutingRule::playback("Spotify", music()),
+            RoutingRule::playback("Other", DeviceRef::Stream).copying(),
+        ]),
+    );
+    let events = router.subscribe();
+    let spotify = fake.add("Spotify", NodeClass::PlaybackStream);
+    let alarm = fake.add("Alarm", NodeClass::PlaybackStream);
+    fake.add("Other", NodeClass::PlaybackStream);
+    let user = RuleOwner::User;
+    let both = Why::from([(spotify, user(2)), (alarm, user(1))]);
+    // The place in the list of the user, also with rules that are off.
+    eventually(|| router.why() == both);
+    assert!(events.try_iter().any(|e| e == RouterEvent::WhyChanged));
+    router.reconcile();
+    router.reconcile();
+    assert!(!events.try_iter().any(|e| e == RouterEvent::WhyChanged));
+
+    // Somebody else has moved it.
+    let speakers = fake.live.get().node_by_name("speakers").unwrap().id;
+    let device = fake
+        .live
+        .get()
+        .node_by_name("test.channel.music")
+        .unwrap()
+        .id;
+    fake.move_stream(spotify, Some(speakers)).unwrap();
+    router.reconcile();
+    assert_eq!(router.why(), [(alarm, user(1))].into());
+    fake.move_stream(spotify, Some(device)).unwrap();
+    router.reconcile();
+    assert_eq!(router.why(), both);
+    // By hand, even to the same device.
+    router.move_stream(spotify, Some(&music())).unwrap();
+    router.reconcile();
+    assert_eq!(router.why(), [(alarm, user(1))].into());
+    router.move_stream(spotify, None).unwrap();
+    router.reconcile();
+    assert_eq!(router.why(), both);
+
+    reconfigure(&router, |config| drop(config.rules.remove(0)));
+    assert_eq!(router.why(), [(spotify, user(1)), (alarm, user(0))].into());
+    // Without a session manager nothing is decided.
+    fake.change(|g| g.has_session_manager = false);
+    eventually(|| router.why().is_empty());
+    fake.change(|g| g.has_session_manager = true);
+    eventually(|| router.why().len() == 2);
+    reconfigure(&router, |config| config.enabled = false);
+    assert!(router.why().is_empty());
+}
+
+#[test]
 fn streams_go_back_to_their_own_target() {
     let fake = Fake::new();
     let headset = fake.add("headset", NodeClass::Sink);
@@ -1078,7 +1141,8 @@ fn a_paused_stream_is_routed_when_it_plays() {
     });
     eventually(|| fake.calls("move App") == 1);
     router.reconcile();
-    assert!(events.is_empty(), "nothing has moved yet");
+    let told: Vec<_> = events.try_iter().collect();
+    assert_eq!(told, [RouterEvent::WhyChanged], "nothing has moved yet");
     fake.change(|g| settle(g, app));
     let event = events.recv_timeout(Duration::from_secs(5)).unwrap();
     assert!(matches!(event, RouterEvent::Routed { app, .. } if app == "App"));

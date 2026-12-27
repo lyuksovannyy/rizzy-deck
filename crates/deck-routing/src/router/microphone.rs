@@ -50,7 +50,7 @@ use super::{Failure, Inner, RouterEvent, SavedDefault, State, StreamKey};
 use crate::config::{DeckDevice, RoutingConfig, is_route_name};
 use crate::error::{Result, RoutingError};
 use crate::graph::{Direction, Graph, Node, NodeId};
-use crate::rules::{DeviceRef, PlannedRoute, RouteMode, is_routable};
+use crate::rules::{Decision, DeviceRef, PlannedRoute, RouteMode, is_routable};
 use serde::Serialize;
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::time::{Duration, Instant};
@@ -1028,7 +1028,7 @@ impl Inner {
         graph: &Graph,
         config: &RoutingConfig,
         state: &mut State,
-        plan: &mut Vec<PlannedRoute>,
+        decision: &mut Decision,
     ) {
         let is_wanted = config.takes_microphone() && config.move_direct_recorders;
         let direction = Direction::Recording;
@@ -1055,8 +1055,10 @@ impl Inner {
         };
         for stream in graph.streams(direction).filter(is_moved) {
             let is_move = |r: &PlannedRoute| r.stream == stream.id && r.mode == RouteMode::Move;
-            if !plan.iter().any(is_move) {
-                plan.push(PlannedRoute {
+            if !decision.planned.iter().any(is_move) {
+                // Whatever rule leaves it alone, this does not.
+                decision.why.remove(&stream.id);
+                decision.planned.push(PlannedRoute {
                     stream: stream.id,
                     device: ours.id,
                     mode: RouteMode::Move,

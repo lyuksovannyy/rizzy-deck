@@ -3,7 +3,7 @@
 use crate::device::DeviceSpec;
 use crate::graph::Direction;
 use crate::route::{AudioRoute, MixerPath, RouteDestination};
-use crate::rules::{DeviceRef, RoutingRule};
+use crate::rules::{ActiveRule, DeviceRef, RoutingRule, RuleOwner};
 use deck_core::settings::{Section, SettingDescriptor, SettingKind};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -309,6 +309,17 @@ impl RoutingConfig {
         rules
     }
 
+    /// The [`effective_rules`](Self::effective_rules), each with whose it is.
+    pub(crate) fn active_rules(&self) -> Vec<ActiveRule> {
+        let rules = self.effective_rules().into_iter().enumerate();
+        rules
+            .map(|(index, rule)| ActiveRule {
+                owner: (index < self.rules.len()).then_some(RuleOwner::User(index)),
+                rule,
+            })
+            .collect()
+    }
+
     /// Adds the devices of the routes that are on.
     fn route_specs(
         &self,
@@ -580,6 +591,67 @@ mod tests {
             let id = &descriptor.id;
             assert!(store.reset_value(id).is_ok(), "{id}");
         }
+    }
+
+    /// Rules that were saved before they had kinds do what they did, in the order of the list, and are
+    /// saved as they were.
+    #[test]
+    fn saved_rules_keep_their_meaning() {
+        use crate::graph::tests::add_node;
+        use crate::graph::{Graph, NodeClass, NodeId};
+        use crate::rules::{RouteMode, decide};
+        let text = include_str!("../tests/fixtures/old-routing.toml");
+        let config: RoutingConfig = deck_core::toml::from_str(text).unwrap();
+        let old: deck_core::toml::Value = deck_core::toml::from_str(text).unwrap();
+        let new = deck_core::toml::Value::try_from(&config).unwrap();
+        assert_eq!(new["rules"], old["rules"]);
+
+        // The place of each target in this list is the id of its device.
+        let devices = ["game", "music", "browser", "voice_chat"];
+        let resolve = |device: &DeviceRef, _| match device {
+            DeviceRef::Channel(id) => {
+                let place = devices.iter().position(|channel| channel == id)?;
+                Some(NodeId(100 + place as u64))
+            }
+            DeviceRef::Stream => Some(NodeId(110)),
+            DeviceRef::Microphone => Some(NodeId(120)),
+            _ => None,
+        };
+        let plan = |app: &str, title: &str, role: &str, class: NodeClass| {
+            let mut graph = Graph::default();
+            let id = add_node(&mut graph, 1, app, class, &[]);
+            let node = graph.nodes.get_mut(&id).unwrap();
+            node.media_name = title.into();
+            node.media_role = role.into();
+            let decision = decide(&graph, &config.active_rules(), 0, resolve);
+            let planned = decision.planned.iter();
+            let steps: Vec<_> = planned.map(|r| (r.device.0, r.mode)).collect();
+            (steps, decision.why.get(&id).copied())
+        };
+        let (moves, copies) = (RouteMode::Move, RouteMode::Copy);
+        let user = |index| Some(RuleOwner::User(index));
+        for (app, title, role, steps, why) in [
+            ("Spotify", "", "Music", vec![(101, moves)], user(6)),
+            ("Chromium", "SoundCloud", "", vec![(102, moves)], user(1)),
+            ("Firefox", "A | SoundCloud", "", vec![(101, moves)], user(2)),
+            // Behind the rule for everything, so it never decides.
+            ("Firefox", "News", "", vec![(101, moves)], user(6)),
+            ("PEAK", "", "Game", vec![(100, moves)], user(3)),
+            (
+                "Discord",
+                "",
+                "",
+                vec![(110, copies), (101, moves)],
+                user(6),
+            ),
+            ("Alarm", "", "", vec![], user(5)),
+        ] {
+            let found = plan(app, title, role, NodeClass::PlaybackStream);
+            assert_eq!(found, (steps, why), "{app} {title}");
+        }
+        let recorder = |app| plan(app, "", "", NodeClass::RecordingStream);
+        assert_eq!(recorder("obs"), (vec![(120, moves)], user(8)));
+        assert_eq!(recorder("Discord"), (vec![], None));
     }
 
     #[test]

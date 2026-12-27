@@ -11,7 +11,8 @@
 //!   [`open_backend`] opens the one for this machine.
 //! - [`Router`] keeps the graph the way a [`RoutingConfig`] (settings section "routing") wants it:
 //!   it creates the devices of the deck, applies [`RoutingRule`]s to streams as they appear, sets
-//!   the default devices, and puts everything back when dropped.
+//!   the default devices, and puts everything back when dropped. [`Router::why`] says which rule has
+//!   put a stream where it is.
 //! - The router also makes the deck's microphone the default input of the system, and says which
 //!   real microphone the mixer has to record instead ([`Router::system_microphone`]).
 //! - [`MicControl`] and [`MicRules`] are the microphone actions of macros, with pushie's rules.
@@ -116,6 +117,6 @@ pub use router::{
     RouterOptions, SystemMicrophone,
 };
 pub use rules::{
-    DeviceRef, MatchField, ParseDeviceError, PlannedRoute, RouteMode, RoutingRule, is_routable,
-    matches_pattern, plan_routes,
+    ActiveRule, Decision, DeviceRef, MatchField, ParseDeviceError, PlannedRoute, RouteMode,
+    RoutingRule, RuleKind, RuleOwner, decide, is_routable, matches_pattern,
 };
