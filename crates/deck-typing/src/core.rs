@@ -197,7 +197,7 @@ struct Rest {
 struct Running {
     window: WindowKey,
     from: Origin,
-    trigger: Option<Shortcut>,
+    triggers: Vec<Shortcut>,
     /// Something was typed, clicked or closed the gate, so that the text may be another one.
     is_disturbed: bool,
     /// Not even the next key may be pressed, for this reason.
@@ -680,7 +680,7 @@ impl Core {
         if self.job.is_some() {
             let is_echo = !press.is_command && self.is_echo(key, now);
             if let Some(job) = &mut self.job {
-                let is_trigger = job.trigger == Some(Shortcut::new(modifiers, key));
+                let is_trigger = job.triggers.contains(&Shortcut::new(modifiers, key));
                 let is_alt = matches!(key, Key::AltLeft | Key::AltRight);
                 job.lone_alt = is_alt && modifiers.is_empty() && !is_trigger;
                 // A modifier changes no text. While one is held, no key is pressed.
@@ -785,7 +785,7 @@ impl Core {
             return;
         }
         if let Some(job) = &mut self.job {
-            job.is_disturbed |= job.trigger != Some(Shortcut::new(modifiers, button));
+            job.is_disturbed |= !job.triggers.contains(&Shortcut::new(modifiers, button));
         } else if self.mode == Mode::Watching {
             self.miss_something();
         } else if let Some(memory) = &mut self.memory {
@@ -879,9 +879,12 @@ impl Core {
             Origin::OwnWindow => self.aside_of.as_ref() == Some(&request.window),
         };
         // Whoever opened a window of the deck has been looked at when the keys were put aside.
-        let trigger = request.trigger.filter(|_| request.from == Origin::OtherApp);
+        let triggers = match request.from {
+            Origin::OtherApp => request.triggers.clone(),
+            Origin::OwnWindow => Vec::new(),
+        };
         let is_usable = rest.is_some()
-            || (is_of_window && !keys.is_empty() && rules.seen(trigger, false).is_some());
+            || (is_of_window && !keys.is_empty() && rules.seen(&triggers, false).is_some());
         if !is_usable {
             rules.clear(keys);
             return Err(NoFix::Nothing);
@@ -907,7 +910,7 @@ impl Core {
         self.job = Some(Running {
             window: request.window.clone(),
             from: request.from,
-            trigger,
+            triggers,
             is_disturbed: false,
             halt: None,
             is_replaying: false,
@@ -1110,7 +1113,7 @@ impl Core {
         };
         self.live.tick(&mut memory.live, self.counts_repeats, now);
         let is_reading = self.mode == Mode::Reading;
-        if is_reading && self.job.is_none() && self.live.seen(None, true).is_some() {
+        if is_reading && self.job.is_none() && self.live.seen(&[], true).is_some() {
             let Typed { live, aside, .. } = &mut **memory;
             live.move_to(aside);
             self.aside = self.live.set_aside();

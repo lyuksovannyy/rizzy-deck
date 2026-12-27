@@ -200,6 +200,44 @@ pub fn insert(
     Some(child(list, index))
 }
 
+/// What choosing an action adds: a press comes with its release right after it, so that nothing stays
+/// held by mistake.
+pub fn with_release(action: Action) -> Vec<Action> {
+    let release = match &action {
+        Action::KeyDown { key } => Some(Action::KeyUp { key: *key }),
+        Action::MouseDown { button } => Some(Action::MouseUp { button: *button }),
+        _ => None,
+    };
+    std::iter::once(action).chain(release).collect()
+}
+
+/// [`replace`], and when a press gets another key or button, the release right after it that let the
+/// old one go lets the new one go.
+pub fn replace_with_release(makro: &mut Macro, path: &ActionPath, new: Action) -> Option<()> {
+    let old = makro.action_at(path)?.clone();
+    let release = match (&old, &new) {
+        (Action::KeyDown { key: old }, Action::KeyDown { key: new }) if old != new => {
+            Some((Action::KeyUp { key: *old }, Action::KeyUp { key: *new }))
+        }
+        (Action::MouseDown { button: old }, Action::MouseDown { button: new }) if old != new => {
+            Some((
+                Action::MouseUp { button: *old },
+                Action::MouseUp { button: *new },
+            ))
+        }
+        _ => None,
+    };
+    replace(makro, path, new)?;
+    if let Some((was, now)) = release
+        && let Some((list, index)) = split(path)
+        && let Some(next) = action_mut(makro, &child(&list, index + 1))
+        && *next == was
+    {
+        *next = now;
+    }
+    Some(())
+}
+
 /// Takes an action out.
 pub fn remove(makro: &mut Macro, path: &ActionPath) -> Option<Action> {
     let (list, index) = split(path)?;
@@ -344,6 +382,42 @@ pub fn after_removal(makro: &Macro, path: &ActionPath) -> Option<ActionPath> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_press_comes_with_its_release_and_the_release_follows_its_key() {
+        use deck_core::keys::Key;
+        let pair = with_release(Action::KeyDown { key: Key::A });
+        assert_eq!(
+            pair,
+            [
+                Action::KeyDown { key: Key::A },
+                Action::KeyUp { key: Key::A }
+            ]
+        );
+        assert_eq!(with_release(Action::KeyUp { key: Key::A }).len(), 1);
+        assert_eq!(with_release(Action::Comment { text: "a".into() }).len(), 1);
+
+        let mut makro = Macro::new("Pair");
+        // The last release is of another press, and stays.
+        makro.press = pair
+            .into_iter()
+            .chain([Action::KeyUp { key: Key::A }])
+            .collect();
+        let first = child(&ActionPath::root(Phase::Press), 0);
+        replace_with_release(&mut makro, &first, Action::KeyDown { key: Key::B }).unwrap();
+        assert_eq!(
+            makro.press,
+            [
+                Action::KeyDown { key: Key::B },
+                Action::KeyUp { key: Key::B },
+                Action::KeyUp { key: Key::A }
+            ]
+        );
+        // A release of another key is left alone.
+        makro.press[1] = Action::KeyUp { key: Key::C };
+        replace_with_release(&mut makro, &first, Action::KeyDown { key: Key::D }).unwrap();
+        assert_eq!(makro.press[1], Action::KeyUp { key: Key::C });
+    }
 
     fn note(text: &str) -> Action {
         Action::Comment { text: text.into() }

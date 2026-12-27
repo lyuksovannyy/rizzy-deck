@@ -235,15 +235,20 @@ impl Buffer {
     }
 
     /// Whether a fix may take the keys now, and what the reader has seen of its shortcut. `None` if
-    /// something else may have changed the text. `trigger` is the shortcut, if it was one.
+    /// something else may have changed the text. `triggers` are the keys of the shortcut, if it was
+    /// one.
     /// `opened_a_window` says that the last shortcut has opened a window of the deck.
-    pub(crate) fn seen(&self, trigger: Option<Shortcut>, opened_a_window: bool) -> Option<Seen> {
+    pub(crate) fn seen(&self, triggers: &[Shortcut], opened_a_window: bool) -> Option<Seen> {
         let Some(parked) = self.parked else {
             return Some(Seen::Nothing);
         };
-        let is_it = match trigger {
-            Some(trigger) => trigger == parked.shortcut,
-            None => parked.is_harmless || opened_a_window,
+        let is_it = match triggers {
+            [] => parked.is_harmless || opened_a_window,
+            // One of them did run. Some systems run it whatever else is held, without naming those keys.
+            triggers => triggers.iter().any(|it| {
+                let held = parked.shortcut.modifiers;
+                it.trigger == parked.shortcut.trigger && held.contains(it.modifiers)
+            }),
         };
         is_it.then_some(Seen::Shortcut)
     }
@@ -405,8 +410,10 @@ mod tests {
         }
 
         fn is_usable(&self, trigger: Option<&str>) -> bool {
-            let trigger = trigger.map(|text| text.parse().unwrap());
-            self.len() > 0 && self.buffer.seen(trigger, false).is_some()
+            let triggers: Vec<_> = (trigger.into_iter())
+                .map(|text| text.parse().unwrap())
+                .collect();
+            self.len() > 0 && self.buffer.seen(&triggers, false).is_some()
         }
     }
 
@@ -467,6 +474,27 @@ mod tests {
             assert!(desk.is_usable(Some(name)));
             desk.pass(1_000);
             assert!(desk.is_blank());
+        }
+    }
+
+    #[test]
+    fn a_shortcut_that_ran_with_more_modifiers_held_is_the_same_one() {
+        for (keys, name, is_it) in [
+            (&[Key::F9][..], "F9", true),
+            (&[Key::ControlLeft, Key::F9], "F9", true),
+            (
+                &[Key::ControlLeft, Key::ShiftLeft, Key::F9],
+                "Ctrl+F9",
+                true,
+            ),
+            (&[Key::ShiftLeft, Key::F9], "Ctrl+F9", false),
+            (&[Key::F9], "Ctrl+F9", false),
+            (&[Key::ControlLeft, Key::F9], "F10", false),
+        ] {
+            let mut desk = Desk::new();
+            desk.type_ab();
+            desk.tap(keys);
+            assert!(desk.is_usable(Some(name)) == is_it);
         }
     }
 

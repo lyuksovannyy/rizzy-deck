@@ -137,6 +137,9 @@ pub enum OwnKeys {
     Pass,
     /// The desktop keeps them, and the shortcut does not run either.
     Kept,
+    /// They are those that start the macro itself. The app in front gets them, and the macro does not
+    /// start again.
+    TriggerPass,
     /// They are those that start the macro itself, and the desktop keeps them.
     TriggerKept,
     /// They are those that the user holds to keep the macro running, and count as let go then.
@@ -165,6 +168,11 @@ impl std::fmt::Display for ShortcutUse {
                 "{name} is your shortcut for \u{201c}{title}\u{201d}, so the desktop keeps it: the \
                  app in front does not get it, and \u{201c}{title}\u{201d} does not run. Choose other \
                  keys for one of them."
+            ),
+            OwnKeys::TriggerPass => write!(
+                f,
+                "{name} also starts this macro. The app in front gets the key, and the macro does \
+                 not start again."
             ),
             OwnKeys::TriggerKept => {
                 write!(
@@ -456,7 +464,7 @@ impl Validator<'_> {
             // The release actions run when nothing is held any more.
             if self.path.phase == Phase::Release {
                 match found.effect {
-                    OwnKeys::TriggerEndsHold => continue,
+                    OwnKeys::TriggerEndsHold => found.effect = OwnKeys::TriggerPass,
                     OwnKeys::TriggerKeptEndsHold => found.effect = OwnKeys::TriggerKept,
                     _ => {}
                 }
@@ -769,7 +777,10 @@ mod tests {
         };
         assert_eq!(
             effects(OwnKeys::TriggerEndsHold),
-            [(Phase::Press, OwnKeys::TriggerEndsHold)]
+            [
+                (Phase::Press, OwnKeys::TriggerEndsHold),
+                (Phase::Release, OwnKeys::TriggerPass)
+            ]
         );
         assert_eq!(
             effects(OwnKeys::TriggerKeptEndsHold),
@@ -801,6 +812,11 @@ mod tests {
             text("F9", OwnKeys::Kept),
             "F9 is your shortcut for “Mute”, so the desktop keeps it: the app in front does not get \
              it, and “Mute” does not run. Choose other keys for one of them."
+        );
+        assert_eq!(
+            text("F13", OwnKeys::TriggerPass),
+            "F13 also starts this macro. The app in front gets the key, and the macro does not start \
+             again."
         );
         let kept = text("F13", OwnKeys::TriggerKept);
         let start = "F13 also starts this macro, so the desktop keeps it: the app in front does not \

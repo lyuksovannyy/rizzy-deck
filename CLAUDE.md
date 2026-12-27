@@ -37,6 +37,8 @@ GPUI. Every other crate is UI-free, so it builds and tests in seconds.
 | `deck-ai` | AI: HTTP APIs and local CLI harnesses (claude, codex, omp, pi, custom), streaming |
 | `deck-hotkeys` | Global shortcuts: XDG portal, X11, Windows, macOS |
 | `deck-input` | Input simulation and focused-window detection |
+| `deck-layout` | Which layout a text was typed in: tables, conversion, language data |
+| `deck-typing` | Reads what is typed for the layout fix: observes only, opt-in, a short buffer in protected memory. No key leaves it, in the API or in a log. Never a shortcut back end; only `deck-app` may use it |
 | `deck-macros` | Macro model and engine (pushie-compatible) |
 | `deck-clipboard` | Clipboard history: watching and setting the clipboard per OS, pins, hidden passwords and sensitive text, search, limits, the store on disk. It never logs content |
 | `deck-radial` | Radial menus: model, geometry, sessions, pointer capture per OS |
@@ -103,7 +105,8 @@ Rules for every view:
   an input hook: the desktop treats a virtual mouse as a real one, and a test once clicked all over the user's
   screen. Tests and examples of that kind are written, marked `#[ignore = "creates input devices: run only
   when asked by the user"]`, and not run. Test the logic through a fake device layer instead. When running the
-  real app, set `RIZZY_DECK_NO_INPUT_DEVICES=1`.
+  real app, set `RIZZY_DECK_NO_INPUT_DEVICES=1`. Nor read it: never run code that opens `/dev/input`,
+  installs a keyboard hook or tap, or sets `RIZZY_DECK_READ_MY_KEYS`.
 - **Nor the clipboard, the sound or the shortcuts.** Do not read or change the user's clipboard, change the
   default devices, nodes or links of the audio session, or register global shortcuts in the user's session.
   Run the real app only in a nested or headless compositor with its own D-Bus session and PipeWire and a

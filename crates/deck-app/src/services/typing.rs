@@ -424,7 +424,7 @@ impl Typing {
             return Typed::Nothing;
         };
         let mut request = Request::new(window.clone(), from);
-        request.trigger = shortcuts.just_pressed(JUST_PRESSED);
+        request.triggers = shortcuts.just_pressed(JUST_PRESSED);
         match reader.begin(request) {
             Ok(fix) => Typed::Fix {
                 fix: Box::new(fix),

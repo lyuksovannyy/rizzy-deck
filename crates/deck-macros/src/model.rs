@@ -205,6 +205,11 @@ pub struct Trigger {
     /// Whether the focused app receives the shortcut too. The engine does not use this: it is for
     /// whoever registers the shortcut, and not every shortcut backend can choose.
     pub pass_through: bool,
+    /// Whether the shortcut also works while more of Ctrl, Shift and Alt are held; see
+    /// [`Shortcut::with_more_modifiers`]. For whoever registers the shortcut. Not written while it is
+    /// off, as in files from before it.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub more_modifiers: bool,
 }
 
 /// What pressing and releasing the shortcut do.
@@ -605,6 +610,19 @@ mod tests {
         let parsed: Macro = serde_json::from_value(json.clone()).unwrap();
         assert_eq!(parsed.trigger.mode, TriggerMode::Hold { repeat: true });
         assert_eq!(serde_json::to_value(&parsed).unwrap(), json);
+    }
+
+    #[test]
+    fn more_modifiers_are_off_in_old_files_and_only_written_when_on() {
+        let old = json!({ "id": "a", "name": "A", "trigger": { "shortcut": "F13" } });
+        let mut makro: Macro = serde_json::from_value(old).unwrap();
+        assert!(!makro.trigger.more_modifiers);
+        let stored = serde_json::to_value(&makro).unwrap();
+        assert_eq!(stored["trigger"].get("more_modifiers"), None);
+        makro.trigger.more_modifiers = true;
+        let stored = serde_json::to_value(&makro).unwrap();
+        assert_eq!(stored["trigger"]["more_modifiers"], true);
+        assert_eq!(serde_json::from_value::<Macro>(stored).unwrap(), makro);
     }
 
     #[test]

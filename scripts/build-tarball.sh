@@ -25,6 +25,7 @@ install -Dm755 "$ROOT/packaging/linux/install.sh" "$FOLDER/install.sh"
 install -Dm644 "$ROOT/packaging/linux/README.txt" "$FOLDER/README.txt"
 install -Dm644 "$ROOT/packaging/linux/rizzy-deck.desktop" "$FOLDER/rizzy-deck.desktop"
 install -Dm644 "$ROOT/packaging/rizzy-deck.svg" "$FOLDER/rizzy-deck.svg"
+install -Dm644 "$ROOT/LICENSE" "$FOLDER/LICENSE"
 for file in "$ROOT"/crates/deck-emoji/data/LICENSE-{UNICODE,ALIASES}.txt \
   "$ROOT"/crates/deck-layout/data/LICENSE-{TATOEBA,XKB}.txt; do
   install -Dm644 "$file" "$FOLDER/licenses/$(basename "$file")"

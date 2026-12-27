@@ -25,6 +25,8 @@ const HEADING: f32 = 32.0;
 const BELOW: f32 = 4.0;
 /// How much of the height the list may take, beside the list of recordings.
 const SHARE: f32 = 0.38;
+/// The same while the timeline is there, or little would be left of the videos.
+const SHARE_EDITING: f32 = 0.2;
 /// With less room than this the sizes of the files are left out.
 const NARROW: f32 = 460.0;
 
@@ -50,7 +52,10 @@ impl RecordingPlayer {
         let height = count as f32 * ROW + heading + BELOW;
         let mut style = StyleRefinement::default().w_full().flex_none().h(u(height));
         if self.standing == Standing::Beside {
-            style = style.max_h(relative(SHARE));
+            style = style.max_h(relative(match self.is_editing() {
+                true => SHARE_EDITING,
+                false => SHARE,
+            }));
         }
         Some(self.tracks.clone().cached(style).into_any_element())
     }
@@ -319,7 +324,7 @@ impl RecordingPlayer {
         change: impl FnOnce(&mut TrackView),
     ) {
         self.view.change_track(id, change);
-        self.unsaved.0 = true;
+        self.unsaved.view = true;
         self.changed(cx);
     }
 

@@ -25,7 +25,7 @@ pub fn quit_on_signals(requests: Sender<Request>) -> std::io::Result<()> {
                 match answer(signal, asked.map(|at: Instant| at.elapsed())) {
                     Answer::Quit => {
                         asked = Some(Instant::now());
-                        if requests.send(Request::Quit).is_err() {
+                        if requests.send(Request::End).is_err() {
                             // The main thread is behind its loop, and so about to end by itself.
                             log::debug!("a signal arrived while quitting");
                         }

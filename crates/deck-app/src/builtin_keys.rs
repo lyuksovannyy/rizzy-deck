@@ -44,6 +44,10 @@ pub enum Where {
     Player,
     /// There, while the videos of a custom layout are moved.
     Arranging,
+    /// There, while the recording is edited.
+    Editing,
+    /// On the start or the end of what is kept, in the timeline.
+    TimelineEdge,
     /// On the page Radial Menus.
     Radial,
     /// On the page AI, or in the answer that the palette shows.
@@ -71,7 +75,12 @@ impl Where {
             Self::Mixer => "Mixer",
             Self::Soundboard => "Soundboard",
             Self::Macros | Self::MacroList | Self::MacroActions => "Macros",
-            Self::Recorder | Self::Recordings | Self::Player | Self::Arranging => "Recorder",
+            Self::Recorder
+            | Self::Recordings
+            | Self::Player
+            | Self::Arranging
+            | Self::Editing
+            | Self::TimelineEdge => "Recorder",
             Self::Radial => "Radial Menus",
             Self::Ai => "AI",
             Self::Extensions => "Extensions",
@@ -124,6 +133,11 @@ impl BuiltinKey {
         let shortcut = self.shortcut()?;
         (!is_taken_at(shortcut, Some(self.place), cx))
             .then(|| shortcut.display_for(Platform::current()))
+    }
+
+    /// The keys for a menu, unless a shortcut of the user [has them](is_taken_at).
+    pub fn shown(&self, cx: &App) -> Option<&'static str> {
+        self.hint(cx).map(|_| self.keys)
     }
 
     /// The key binding for an action within a key context.
@@ -253,6 +267,8 @@ builtin_keys! {
     GO_TO_PLAYER: Recordings, "Enter", "Go to the player";
     DELETE_RECORDING: Recordings, "Delete", "Delete";
     DELETE_RECORDING_TOO: Recordings, "Backspace", "Delete";
+    EDIT_CHOSEN: Recordings, "E", "Edit";
+    RENAME_VERSION: Recordings, "F2", "Rename";
 
     PLAY_RECORDING: Player, "Space", "Play or pause";
     SKIP_BACK: Player, "Left", "Back 5 s";
@@ -279,6 +295,8 @@ builtin_keys! {
     MUTE_PLAYER: Player, "M", "Mute";
     FULL_SCREEN: Player, "F", "Full screen";
     STEP_BACK: Player, "Escape", "One step back";
+    EDIT_RECORDING: Player, "E", "Edit";
+    SAVE_COPY: Player, "Mod+Shift+S", "Save as";
     MOVE_VIDEO_LEFT: Arranging, "Left", "Move";
     MOVE_VIDEO_RIGHT: Arranging, "Right", "Move";
     MOVE_VIDEO_UP: Arranging, "Up", "Move";
@@ -290,6 +308,22 @@ builtin_keys! {
     SHRINK_VIDEO: Arranging, "Minus", "Make smaller";
     ENLARGE_VIDEO: Arranging, "Equal", "Make larger";
     ENLARGE_VIDEO_TOO: Arranging, "Shift+Equal", "Make larger";
+    SET_START: Editing, "I", "Set the start here";
+    SET_END: Editing, "O", "Set the end here";
+    CLEAR_TRIM: Editing, "X", "Clear the trim";
+    SAVE_VERSION: Editing, "Mod+S", "Save as a version";
+    UNDO_EDIT: Editing, "Mod+Z", "Undo";
+    REDO_EDIT: Editing, "Mod+Shift+Z", "Redo";
+    REDO_EDIT_TOO: Editing, "Mod+Y", "Redo";
+    ZOOM_IN: Editing, "Equal", "Zoom in";
+    ZOOM_IN_TOO: Editing, "Shift+Equal", "Zoom in";
+    ZOOM_OUT: Editing, "Minus", "Zoom out";
+    EDGE_BACK: TimelineEdge, "Left", "Move by one picture";
+    EDGE_FORWARD: TimelineEdge, "Right", "Move by one picture";
+    EDGE_FAR_BACK: TimelineEdge, "Shift+Left", "Move by one second";
+    EDGE_FAR_FORWARD: TimelineEdge, "Shift+Right", "Move by one second";
+    EDGE_TO_START: TimelineEdge, "Home", "Move as far as it goes";
+    EDGE_TO_END: TimelineEdge, "End", "Move as far as it goes";
 
     MOVE_ITEM_LEFT: Radial, "Alt+Left", "Move";
     MOVE_ITEM_RIGHT: Radial, "Alt+Right", "Move";
@@ -429,18 +463,57 @@ pub struct Replaced {
 
 /// What this binding took its keys from, while it is in force.
 pub fn replaced_by(id: &BindingId, cx: &App) -> Option<Replaced> {
-    let keys = shortcuts(cx)?.keys_in_force(id)?;
+    let keys = shortcuts(cx)?.keys_in_force(id);
     let command = match id {
         BindingId::Command(id) => Some(id.as_str()),
         BindingId::Owned { .. } => None,
     };
-    describe(keys, command, ALL)
+    let (own, more) = keys.split_first()?;
+    let own = describe(*own, command, ALL);
+    // One that it has besides its own, so the user may not expect it.
+    let more = (more.iter()).filter_map(|keys| describe_more(*keys, command, ALL));
+    own.into_iter().chain(more).reduce(|all, next| Replaced {
+        text: format!("{} {}", all.text, next.text).into(),
+        detail: format!("{} {}", all.detail, next.detail).into(),
+    })
 }
 
 /// How many are named before the rest is only counted.
 const MOST_NAMED: usize = 3;
 
 fn describe(keys: Shortcut, command: Option<&str>, all: &[&BuiltinKey]) -> Option<Replaced> {
+    let (named, was) = used_for(keys, command, all)?;
+    let keys = keys.display_for(Platform::current());
+    Some(Replaced {
+        text: format!("Replaces {named} in this app.").into(),
+        detail: format!(
+            "In this app {keys} was for {was}. Remove this shortcut or choose other keys to get it \
+             back."
+        )
+        .into(),
+    })
+}
+
+/// The same for a further combination of a shortcut.
+fn describe_more(keys: Shortcut, command: Option<&str>, all: &[&BuiltinKey]) -> Option<Replaced> {
+    let (named, was) = used_for(keys, command, all)?;
+    let keys = keys.display_for(Platform::current());
+    Some(Replaced {
+        text: format!("{keys} was for {named} in this app.").into(),
+        detail: format!(
+            "In this app {keys} was for {was}. It belongs to this shortcut too, as that also works \
+             with more modifiers held."
+        )
+        .into(),
+    })
+}
+
+/// What the keys do in this app: in short, and with the places.
+fn used_for(
+    keys: Shortcut,
+    command: Option<&str>,
+    all: &[&BuiltinKey],
+) -> Option<(String, String)> {
     let same = |key: &BuiltinKey| command.is_some_and(|id| key.same_as.contains(&id));
     let mut found: Vec<(&str, Vec<&str>)> = Vec::new();
     let gone = all.iter().filter(|key| key.shortcut() == Some(keys));
@@ -463,16 +536,7 @@ fn describe(keys: Shortcut, command: Option<&str>, all: &[&BuiltinKey]) -> Optio
     }
     let with_places = found.iter();
     let with_places = with_places.map(|(title, at)| format!("{title} ({})", at.join(", ")));
-    let was = listed(&with_places.collect::<Vec<_>>());
-    let keys = keys.display_for(Platform::current());
-    Some(Replaced {
-        text: format!("Replaces {} in this app.", listed(&named)).into(),
-        detail: format!(
-            "In this app {keys} was for {was}. Remove this shortcut or choose other keys to get it \
-             back."
-        )
-        .into(),
-    })
+    Some((listed(&named), listed(&with_places.collect::<Vec<_>>())))
 }
 
 /// "A", "A and B", "A, B and C".
@@ -531,6 +595,11 @@ mod tests {
             Some("Replaces New macro, New chat and Add board in this app.")
         );
         assert_eq!(text("F9", None), None);
+        let more = describe_more(keys::parse("Shift+F6").unwrap(), None, ALL).unwrap();
+        assert!(
+            more.text.contains(" was for Previous ") && more.text.ends_with(" in this app."),
+            "{more:?}"
+        );
         assert_eq!(text("Shift+F2", None), None);
     }
 

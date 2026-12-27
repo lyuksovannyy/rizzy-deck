@@ -2,17 +2,16 @@
 
 use super::apps;
 use super::picker::{Choice, Picker, PickerEvent, picker_button};
-use super::{EntryMenu as _, Named as _, icon, menu_item};
+use super::{EntryMenu as _, Named as _, does, icon};
 use crate::services::Services;
 use crate::theme::{ActiveTokens as _, radius, text, u};
-
 use deck_core::flume;
 use deck_input::FocusedWindow;
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::menu::PopupMenu;
+use gpui_kit::component::menu::PopupMenuItem;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -253,46 +252,27 @@ impl ListField {
         }));
     }
 
-    /// What can be done with an entry, as its buttons do it.
-    fn entry_menu(&self, menu: PopupMenu, index: usize, cx: &Context<Self>) -> PopupMenu {
-        let Some(entry) = self.entries.get(index) else {
-            return menu;
-        };
-        let act = |act: fn(&mut Self, usize, &mut Context<Self>)| {
-            // Another change may have moved it meanwhile.
-            let (list, entry) = (cx.weak_entity(), entry.clone());
-            move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
-                // Fails when the field is gone.
-                let _ = list.update(cx, |list, cx| {
-                    if let Some(index) = list.entries.iter().position(|it| *it == entry) {
-                        act(list, index, cx);
-                    }
-                });
-            }
-        };
-        let flip = (self.kind == ListKind::MicRules).then(|| {
-            let (icon, _, words) = rule_words(entry);
-            menu_item(words, icon, "", false, true).on_click(act(Self::flip))
-        });
-        let remove = menu_item("Remove", "x", "", false, true).on_click(act(Self::remove));
-        flip.into_iter().chain([remove]).fold(menu, PopupMenu::item)
-    }
-
     fn render_entry(&self, index: usize, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let tokens = cx.tokens().clone();
         let entry = self.entries[index].clone();
         let is_silent = entry.starts_with('!');
-        let rule = entry.clone();
-        let list = cx.weak_entity();
         let name = SharedString::from(match (self.kind, bare(&entry)) {
             (ListKind::MicRules, "all") => EVERYONE_ELSE.to_owned(),
             (ListKind::MicRules, name) => name.to_owned(),
             _ => entry.clone(),
         });
+        let is_all = name.as_ref() == EVERYONE_ELSE;
+        // The icon, what the button says, and what a click on it does.
+        let flip = (self.kind == ListKind::MicRules).then_some(match (is_silent, is_all) {
+            (true, true) => ("mic-off", "Silent", "Let everyone else hear you"),
+            (true, false) => ("mic-off", "Silent", "Let this app hear you"),
+            (false, true) => ("mic", "Hears you", "Silence everyone else"),
+            (false, false) => ("mic", "Hears you", "Silence this app"),
+        });
         div()
             .id(("entry", index))
             .test_support()
-            .aria_label(entry)
+            .aria_label(entry.clone())
             .h(u(24.0))
             .max_w_full()
             .flex()
@@ -302,8 +282,7 @@ impl ListField {
             .rounded(px(radius::SMALL))
             .bg(tokens.keycap)
             .child(div().min_w_0().truncate().child(name.clone()))
-            .when(self.kind == ListKind::MicRules, |this| {
-                let (icon_name, label, tooltip) = rule_words(&rule);
+            .when_some(flip, |this, (icon_name, label, tooltip)| {
                 let (color, text_color) = if is_silent {
                     (tokens.text_secondary, tokens.text_secondary)
                 } else {
@@ -329,27 +308,36 @@ impl ListField {
                     .accessibility_label(format!("Remove {name}"))
                     .on_click(cx.listener(move |this, _, _, cx| this.remove(index, cx))),
             )
-            .entry_menu(
+            .entry_menu_of(
+                cx.weak_entity(),
                 None,
-                |_, _| {},
-                move |menu, _, cx| {
-                    // Fails when the field is gone, and then nothing opens.
-                    match list.upgrade() {
-                        Some(list) => list.update(cx, |list, cx| list.entry_menu(menu, index, cx)),
+                |_, _, _| {},
+                move |list, menu, _, _| {
+                    let act = |item, act: fn(&mut Self, usize, &mut Context<Self>)| {
+                        let entry = entry.clone();
+                        does(list, item, move |list, _, cx| {
+                            if let Some(index) = place_of(&list.entries, index, &entry) {
+                                act(list, index, cx);
+                            }
+                        })
+                    };
+                    let menu = match flip {
+                        Some((_, _, words)) => menu
+                            .item(act(PopupMenuItem::new(words), Self::flip))
+                            .separator(),
                         None => menu,
-                    }
+                    };
+                    menu.item(act(PopupMenuItem::new("Remove").danger(), Self::remove))
                 },
             )
     }
 }
 
-/// The icon of a rule for the microphone, what it says, and what turning it around does.
-fn rule_words(entry: &str) -> (&'static str, &'static str, &'static str) {
-    match (entry.starts_with('!'), bare(entry) == "all") {
-        (true, true) => ("mic-off", "Silent", "Let everyone else hear you"),
-        (true, false) => ("mic-off", "Silent", "Let this app hear you"),
-        (false, true) => ("mic", "Hears you", "Silence everyone else"),
-        (false, false) => ("mic", "Hears you", "Silence this app"),
+/// Where an entry is that was at `index` when its menu opened: another change may have moved it since.
+pub(crate) fn place_of<T: PartialEq>(entries: &[T], index: usize, entry: &T) -> Option<usize> {
+    match entries.get(index) == Some(entry) {
+        true => Some(index),
+        false => entries.iter().position(|it| it == entry),
     }
 }
 

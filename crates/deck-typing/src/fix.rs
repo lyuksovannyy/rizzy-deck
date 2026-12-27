@@ -32,8 +32,9 @@ const LOOK: u64 = 5;
 pub struct Request {
     /// The window to fix the text in.
     pub window: WindowKey,
-    /// The shortcut that ran the command, if it was one.
-    pub trigger: Option<Shortcut>,
+    /// The keys that run the shortcut that ran the command, if it was one. It may have several, such as
+    /// those with more modifiers held, and the system does not tell which of them were pressed.
+    pub triggers: Vec<Shortcut>,
     /// Where the command was run.
     pub from: Origin,
 }
@@ -43,7 +44,7 @@ impl Request {
     pub fn new(window: WindowKey, from: Origin) -> Self {
         Self {
             window,
-            trigger: None,
+            triggers: Vec::new(),
             from,
         }
     }

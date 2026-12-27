@@ -68,12 +68,15 @@ Arch does not start on Debian 13 or Ubuntu 24.04. The script says so, and instal
 - **Emoji picker**: Super+. opens every emoji and several thousand Unicode symbols over any app, sorted by
   category; Tab goes to the next one. The search knows the names, keywords and shortcodes of Unicode, GitHub,
   Slack and Discord, and writes what it does not find in other letters: 🇭​🇪​🇱​🇱​🇴, 𝓱𝓮𝓵𝓵𝓸, 1️⃣2️⃣3️⃣.
+- **Actions on a right click**: a macro, an action in it, a sound, a board, a channel, a route, a scene, a
+  source, a chat, an extension or anything else with actions of its own opens them at the pointer. For what is
+  selected, Shift+F10 and the Menu key do the same.
 - **Global shortcuts** for every command, sound, voice and macro. On Linux they come from the
   desktop's shortcut portal on Wayland, which takes keys only, and from the X11 server, which also takes mouse
-  buttons.
+  buttons. One on F13 can also work while a game holds Ctrl, Shift or Alt; see
+  [A shortcut while Ctrl, Shift or Alt is held](#a-shortcut-while-ctrl-shift-or-alt-is-held).
 - **Macros**: keys, text, mouse, delays, loops, conditions on the focused window, programs, microphone rules
-  and any command of the deck. They can be recorded, except on Wayland. A right click on a macro in the list, or
-  Shift+F10, opens its actions. The keys a macro presses do not run
+  and any command of the deck. They can be recorded, except on Wayland. The keys a macro presses do not run
   your shortcuts and are not recorded. The app in front gets them, also when they are one of your shortcuts,
   except on GNOME and Hyprland, where the desktop keeps them. See
   [Keys that are also a shortcut](#keys-that-are-also-a-shortcut).
@@ -116,12 +119,19 @@ Arch does not start on Debian 13 or Ubuntu 24.04. The script says so, and instal
 - **Recordings**: a list with moving previews, and a player that shows every video of a recording at once, in a
   spiral, in rows, in a grid, side by side, or where you put them. Every sound has a volume of its own.
   A right click opens the actions of a recording, a video or a sound.
+- **Trimming and versions**: press E in the player to set where a recording begins and ends, on a timeline with
+  pictures, sounds and your marks, or with I and O. It applies to every file of the recording. Saving makes the
+  next version (v2, v3 and so on) and leaves the original alone; the versions are listed with the recording and
+  play like it. "Save in place" overwrites the original after a question, which cannot be undone, and "Save as"
+  puts the files into another folder. Texts and effects are for a later release.
 - **Virtual camera**: other programs see the scene, or another one of your scenes, as a webcam.
 - **AI**: the Anthropic API, any OpenAI-compatible server (OpenAI, OpenRouter, Ollama, LM Studio and others),
   and command line tools such as `claude` and `codex`.
 - **Extensions** in TypeScript, which run in a sandbox. See [Extensions](#extensions).
 
 ![The recordings with their previews, and one with three videos in the player](docs/screenshots/recorder-recordings.png)
+
+![A recording being trimmed on the timeline](docs/screenshots/player-trim.png)
 
 [docs/ROADMAP.md](docs/ROADMAP.md) lists what is planned, Discord sources among it.
 
@@ -140,6 +150,7 @@ Arch does not start on Debian 13 or Ubuntu 24.04. The script says so, and instal
 | Emoji picker: the window, finding, copying | Partly: the window works in a nested KDE session (Wayland) [6]; keys and copying are tested without a display | Not run | Not run |
 | Emoji picker: pasting into the app you were in | Partly: the paste itself works on KDE (Wayland), run once into Kate with an emoji and a styled text; picking in the window with Enter is tested with a pretended keyboard only; needs access to `/dev/uinput`, else it copies | Not run | Not run, needs Accessibility |
 | Keyboard shortcuts | Works on KDE (Wayland) [1] | Not run | Not run |
+| Shortcuts that also work with Ctrl, Shift or Alt held | Not run; tested with a pretended desktop and a stand-in for KDE's shortcut service | Not run | Not run |
 | Mouse buttons as shortcuts | No on Wayland; partly in an X11 session, only tried under Xwayland [7] | Not run | Not run, needs Input Monitoring |
 | Macros: recording them | No on Wayland; partly in an X11 session, only tried under Xwayland [7] | Not run | Not run, needs Input Monitoring |
 | Macros: simulated input | Works, needs access to `/dev/uinput` | Not run | Not run, needs Accessibility |
@@ -163,6 +174,7 @@ Arch does not start on Debian 13 or Ubuntu 24.04. The script says so, and instal
 | Recording, separate files, instant replay | Works, needs ffmpeg | Not run, needs ffmpeg | Not run, needs ffmpeg |
 | Split recording: each screen, window, camera and sound in a file of its own, without a scene | Partly: tested with made-up sources and ffmpeg, no real screen yet | Not run, needs ffmpeg | Not run, needs ffmpeg |
 | Playing recordings, their layouts and moving previews | Partly: the player ran in a nested KDE session (Wayland) with a private sound output and a copy of a real recording; the page is tested without a display, with ffmpeg reading that copy, too; reading every sound format the recorder writes is tested with short files, without the page. Not yet used in a real window or heard through a real device; needs ffmpeg | Not run, needs ffmpeg | Not run, needs ffmpeg |
+| Trimming recordings, versions, saving in place and elsewhere | Partly: saving is tested with ffmpeg and short made-up files, the page without a display and with stand-ins for the files. Nobody has seen it in a real window or saved a long recording with it yet; needs ffmpeg | Not run, needs ffmpeg | Not run, needs ffmpeg |
 | Hardware encoders | NVENC works; others were not used for a recording | Not run | Not run |
 | Virtual camera | Partly: read back with ffmpeg and GStreamer, not tried in a browser or a call | Not run; the installer or a button registers it on Windows 11, Windows 10 needs OBS Studio | Not run; an own camera in a signed app, else OBS Studio 30 or later |
 | AI: command line tools and Ollama | `claude`, `codex`, `omp`, `opencode` and Ollama work; `pi` and `gemini` were not run | Not run | Not run |
@@ -225,6 +237,34 @@ has to be tried first.
 
 The **Diagnostics** page of the app shows what works on the computer it runs on, what is missing, and the
 command that adds it.
+
+### A shortcut while Ctrl, Shift or Alt is held
+
+A desktop runs a shortcut on F13 only if nothing else is held, so it does nothing while a game has you hold Ctrl.
+"Also with Ctrl, Shift or Alt held" lets it work with every mix of the three. It is below the shortcut of a
+macro, a sound and a radial menu; on the Shortcuts page, the arrow beside the shortcut of a command opens it. The
+game goes on to get Ctrl, Shift and Alt as before. Only F13 is kept from it. Nothing of this was tried on a real
+desktop yet.
+
+- It is offered for F1 to F24, media and launch keys, alone or with modifiers of their own. Mouse buttons work
+  with more held anyway. The Super key stays with the desktop, and so do Alt+F4 and, on Linux, Ctrl+Alt with F1 to
+  F12.
+- It is on from the start for a newly recorded lone F13 to F24, except on GNOME and Hyprland. It is off for every
+  shortcut that you already have.
+- A shortcut with exactly these keys goes first: with F13 for one macro and Ctrl+F13 for another, each runs its
+  own.
+
+| System | How it works |
+|---|---|
+| KDE (Wayland) | All combinations are keys of the one entry in KDE's shortcut settings, which lists them. Nothing is asked. One that you remove there stays away until you switch the option off and on |
+| GNOME (Wayland) | Each combination is a shortcut of its own, which GNOME lists and asks about: 8 for F13. If you press or let go of a modifier while you hold the key, GNOME may not report that you let go of the key; press it again to end the hold. If the shortcut does something once, that next press may do nothing |
+| Hyprland | Only its own configuration can do it. The switch is replaced by a line to copy |
+| Sway and other wlroots desktops | Not offered: they have no shortcuts of ours |
+| X11, Windows, macOS | Each combination is registered. On X11 the app in front gets no other key while you hold a shortcut, as without the option |
+
+If another program has one of the combinations, the others work, and the shortcut says which one does not.
+
+What a macro presses combines with what you hold: if it presses M while you hold Ctrl, the app gets Ctrl+M.
 
 ### Keys that are also a shortcut
 
@@ -553,6 +593,10 @@ Which language a text is in comes from the frequencies of words and letters in t
 [Tatoeba](https://tatoeba.org) (CC BY 2.0 FR), and the names and languages of keyboard layouts from
 [xkeyboard-config](https://www.freedesktop.org/wiki/Software/XKeyboardConfig/). Their licenses are in
 [crates/deck-layout/data](crates/deck-layout/data), and the packages install them, too.
+
+## License
+
+Rizzy Deck is under the [MIT license](LICENSE). The packages come with it.
 
 ## Development
 

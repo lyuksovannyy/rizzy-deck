@@ -660,17 +660,34 @@ fn the_keys_of_the_player_give_way(cx: &mut TestAppContext) {
             builtin_keys::Where::Recordings,
             builtin_keys::Where::Player,
             builtin_keys::Where::Arranging,
+            builtin_keys::Where::Editing,
+            builtin_keys::Where::TimelineEdge,
         ];
-        if places.contains(&key.place) {
+        // Those with Ctrl and the like are free for a shortcut, and so is F2, as everywhere.
+        let is_typed = !key.keys.contains("Mod+") && key.keys != "F2";
+        if places.contains(&key.place) && is_typed {
             let taken = owner.register("one", key.shortcut().unwrap(), "Something else");
             assert!(taken.is_err(), "{}", key.keys);
         }
+    }
+    for key in [
+        &builtin_keys::RENAME_VERSION,
+        &builtin_keys::SAVE_VERSION,
+        &builtin_keys::SAVE_COPY,
+        &builtin_keys::UNDO_EDIT,
+    ] {
+        let is_there = |stage: &mut Stage| stage.cx.update(|cx| key.hint(cx)).is_some();
+        assert!(is_there(&mut stage), "{}", key.keys);
+        let owner = stage.bind(key.keys);
+        assert!(!is_there(&mut stage), "{}", key.keys);
+        stage.free(&owner, key.keys);
+        assert!(is_there(&mut stage), "{}", key.keys);
     }
     let _owner = stage.bind("F9");
     let m = keys::parse("M").unwrap();
     stage.report(move |status| {
         for binding in &mut status.bindings {
-            binding.effective = Some(m);
+            binding.keys = vec![m];
         }
     });
     stage.wait_for_keys(keys::parse("F9").unwrap(), false);
@@ -720,7 +737,7 @@ fn the_keys_of_a_strip_give_way(cx: &mut TestAppContext) {
     let _owner = stage.bind("F9");
     stage.report(move |status| {
         for binding in &mut status.bindings {
-            binding.effective = Some(v);
+            binding.keys = vec![v];
         }
     });
     stage.wait_for_keys(keys::parse("F9").unwrap(), false);
@@ -909,7 +926,7 @@ fn a_key_counts_only_while_the_shortcut_works(cx: &mut TestAppContext) {
             for binding in &mut status.bindings {
                 if binding.id == "test:one" {
                     binding.state = state;
-                    binding.effective = effective;
+                    binding.keys = effective.into_iter().collect();
                 }
             }
         }

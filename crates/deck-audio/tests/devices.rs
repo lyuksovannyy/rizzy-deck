@@ -175,6 +175,101 @@ mod pipewire {
         }
     }
 
+    /// A recording that lost its links gets nothing, and nobody tells the program.
+    #[test]
+    #[ignore = "needs a private PipeWire"]
+    fn a_recording_that_gets_nothing_while_an_application_plays_is_opened_again() {
+        is_private();
+        sink("test.lost");
+        let engine = AudioEngine::start(EngineConfig::default()).unwrap();
+        let mixer = engine.handle();
+        let source = SourceConfig::Device {
+            device: id("test.lost.monitor"),
+        };
+        let channel = mixer
+            .add_channel(ChannelConfig::new("App", source))
+            .unwrap();
+        let measures = || (mixer.meters().channels.iter()).any(|(_, meter)| meter.peak[0] > 0.2);
+        wait_for("it opens", || {
+            is_running(&mixer, Endpoint::Channel(channel))
+        });
+        let _player = Player::into("test.lost");
+        wait_for("the sound", measures);
+        let events = mixer.subscribe();
+        for side in ["FL", "FR"] {
+            let ports = [
+                format!("test.lost:monitor_{side}"),
+                format!("Rizzy Deck:input_{side}"),
+            ];
+            let unlinked = Command::new("pw-link").arg("-d").args(&ports).status();
+            assert!(unlinked.unwrap().success());
+        }
+        wait_for("silence", || !measures());
+        wait_for("the sound again", measures);
+        let failed = |event: AudioEvent| matches!(event, AudioEvent::StreamFailed { .. });
+        assert!(events.drain().any(failed), "the user is told");
+    }
+
+    /// Without a session manager nothing is linked, so the server answers no request for a stream. That
+    /// is so at login, and must not hold up the end of the mixer.
+    #[test]
+    #[ignore = "needs a private PipeWire"]
+    fn channels_that_the_server_does_not_open_yet_hold_up_nothing() {
+        const CHANNELS: usize = 5;
+        is_private();
+        let control = std::env::var("RIZZY_PRIVATE_CONTROL").unwrap();
+        // It leaves the server running, whose output must not be waited for.
+        let session_manager = |action: &str| {
+            let status = Command::new(&control)
+                .args([action, "wireplumber"])
+                .status();
+            assert!(status.unwrap().success());
+        };
+        for number in 0..CHANNELS {
+            sink(&format!("test.login{number}"));
+        }
+        let start = || {
+            let engine = AudioEngine::start(EngineConfig::default()).unwrap();
+            for number in 0..CHANNELS {
+                let source = SourceConfig::Device {
+                    device: id(&format!("test.login{number}.monitor")),
+                };
+                let config = ChannelConfig::new("App", source);
+                engine.handle().add_channel(config).unwrap();
+            }
+            engine
+        };
+        session_manager("stop");
+        let engine = start();
+        std::thread::sleep(Duration::from_secs(1));
+        let end = Instant::now();
+        drop(engine);
+        let end = end.elapsed();
+
+        let engine = start();
+        let mixer = engine.handle();
+        let states = || -> Vec<_> {
+            let channels = mixer.config().channels.into_iter();
+            let states = channels.map(|c| mixer.stream_status(Endpoint::Channel(c.id)).state);
+            states.collect()
+        };
+        let begin = Instant::now();
+        let is_waiting = |state: &StreamState| matches!(state, StreamState::Waiting(_));
+        wait_for("all are told to wait", || states().iter().all(is_waiting));
+        let told = begin.elapsed();
+        session_manager("start");
+        let is_running = |state: &StreamState| matches!(state, StreamState::Running { .. });
+        wait_for("all are open", || states().iter().all(is_running));
+        println!("the mixer ended after {end:?}, and all channels were told after {told:?}");
+        assert!(end < Duration::from_secs(1), "{end:?}");
+        assert!(told < Duration::from_secs(5), "{told:?}");
+        let _player = Player::into(&format!("test.login{}", CHANNELS - 1));
+        wait_for("the sound", || {
+            let channels = mixer.meters().channels;
+            channels.iter().any(|(_, meter)| meter.peak[0] > 0.2)
+        });
+    }
+
     #[test]
     #[ignore = "needs a private PipeWire, and takes a quarter of a minute"]
     fn a_silent_output_pauses_and_plays_the_next_sound_from_its_start() {

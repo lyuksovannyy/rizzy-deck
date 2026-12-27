@@ -10,17 +10,19 @@ use crate::services::{
 };
 use crate::system::permissions;
 use crate::theme::{ActiveTokens as _, text, u};
-use crate::ui::{ICON_GAP, ROW_INSET, SectionHeader, icon};
+use crate::ui::{EntryMenu as _, ICON_GAP, ROW_INSET, SectionHeader, icon};
 use deck_core::command::CommandId;
 use deck_core::settings::Section as _;
 use deck_macos::Permission;
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::menu::PopupMenuItem;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::collections::HashSet;
 use std::path::PathBuf;
+use std::rc::Rc;
 
 /// Where a service is looked after.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -100,6 +102,17 @@ impl Action {
             }
             ServiceId::VirtualCamera => vec![Self::StartCamera],
             _ => Vec::new(),
+        }
+    }
+
+    fn run(&self, cx: &mut App) {
+        match self {
+            Self::ShowCommand(id) => pages::shortcuts::show_command(id.clone(), cx),
+            Self::OpenPage(id) => open(Place::Page(id), cx),
+            Self::DesktopSettings => open_desktop_settings(cx),
+            Self::StartCamera => start_camera(cx),
+            Self::OpenFile(path) => open_file(path.clone(), cx),
+            Self::Permission(permission) => permissions::open_settings(*permission, cx),
         }
     }
 
@@ -262,22 +275,31 @@ pub(super) fn render_list(
                         .into_any_element(),
                 );
             }
-            let actions = Action::of(&problem, refused).into_iter().map(|action| {
-                labeled(Button::new(action.id()).outline().small(), action.label()).on_click(
-                    move |_, _, cx| match &action {
-                        Action::ShowCommand(id) => pages::shortcuts::show_command(id.clone(), cx),
-                        Action::OpenPage(id) => open(Place::Page(id), cx),
-                        Action::DesktopSettings => open_desktop_settings(cx),
-                        Action::StartCamera => start_camera(cx),
-                        Action::OpenFile(path) => open_file(path.clone(), cx),
-                        Action::Permission(permission) => {
-                            permissions::open_settings(*permission, cx);
-                        }
-                    },
-                )
+            let actions: Rc<[Action]> = Action::of(&problem, refused).into();
+            let buttons = actions.iter().cloned().map(|action| {
+                labeled(Button::new(action.id()).outline().small(), action.label())
+                    .on_click(move |_, _, cx| action.run(cx))
             });
-            let actions = actions.collect();
-            rows.push(row(&problem, false, actions, window, cx).into_any_element());
+            let row = row(&problem, false, buttons.collect(), window, cx);
+            let id = format!("problem-entry-{:?}-{}", problem.service, problem.key);
+            let entry = div().id(SharedString::from(id)).child(row).entry_menu(
+                None,
+                |_, _| {},
+                move |menu, _, _| {
+                    let menu = actions.iter().cloned().fold(menu, |menu, action| {
+                        let item = PopupMenuItem::new(action.label());
+                        menu.item(item.on_click(move |_, _, cx| action.run(cx)))
+                    });
+                    if !can_copy(&problem) {
+                        return menu;
+                    }
+                    let text = as_text(&problem);
+                    menu.item(PopupMenuItem::new(COPY).on_click(move |_, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+                    }))
+                },
+            );
+            rows.push(entry.into_any_element());
         }
     }
     rows
@@ -413,6 +435,14 @@ fn split(problem: &Diagnostic) -> (String, Option<String>) {
     (problem.problem.clone(), problem.fix.clone())
 }
 
+const COPY: &str = "Copy problem";
+
+/// Whether a problem can be copied. A command has a button of its own for that, and one for the same
+/// line would look just like it.
+fn can_copy(problem: &Diagnostic) -> bool {
+    !split(problem).1.as_deref().is_some_and(has_commands)
+}
+
 /// One problem: how bad it is, what it is, how to fix it. `named` says which service has it, where
 /// no header does.
 pub(crate) fn row(
@@ -435,11 +465,10 @@ pub(crate) fn row(
         Severity::Error => ("circle-alert", tokens.danger, "Error"),
     };
     let (words, fix) = split(problem);
-    // A command has a button of its own, and one for the same line would look just like it.
-    let copy = (!named && !fix.as_deref().is_some_and(has_commands)).then(|| {
+    let copy = (!named && can_copy(problem)).then(|| {
         copy_button(
             SharedString::from(format!("copy-{id}")),
-            "Copy problem",
+            COPY,
             as_text(problem),
             window,
             cx,

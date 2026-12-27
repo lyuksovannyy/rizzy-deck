@@ -7,7 +7,9 @@ use super::{
 };
 use crate::services::{Request, Services, sentence};
 use crate::theme::{ActiveTokens as _, radius, u};
-use crate::ui::{ActionTooltip as _, ICON_GAP, Keycaps, ROW_INSET, SectionHeader, icon};
+use crate::ui::{
+    ActionTooltip as _, ICON_GAP, Keycaps, ROW_INSET, SectionHeader, does, icon, keyed_item,
+};
 use deck_core::command::{CommandId, Invocation};
 use deck_ext::api::PaletteRow;
 use deck_ext::manifest::{CommandAction, CommandSpec, PaletteItem, RowAction};
@@ -16,6 +18,7 @@ use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::dialog::DialogButtonProps;
+use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::switch::Switch;
@@ -454,17 +457,17 @@ impl ExtensionsPage {
                     this.set_enabled(&id, *on, window, cx);
                 }))
         };
-        let reload = button("reload", "Reload")
+        let reload = button("reload", RELOAD)
             .disabled(busy)
             .on_click(cx.listener(|this, _, window, cx| this.reload(window, cx)));
         let folder = info.dir.clone().map(|dir| {
-            button("open-folder", "Open folder").on_click(cx.listener(move |this, _, _, cx| {
+            button("open-folder", FOLDER).on_click(cx.listener(move |this, _, _, cx| {
                 this.open_path(dir.clone(), false, cx);
             }))
         });
         let uninstall = (!builtin).then(|| {
             let (id, name) = (id.clone(), name.clone());
-            button("uninstall", "Uninstall\u{2026}")
+            button("uninstall", UNINSTALL)
                 .disabled(busy)
                 .text_color(tokens.danger)
                 .on_click(cx.listener(move |_, _, window, cx| {
@@ -718,6 +721,55 @@ impl ExtensionsPage {
             host.uninstall(&named, data)
         });
     }
+}
+
+const RELOAD: &str = "Reload";
+const FOLDER: &str = "Open folder";
+const UNINSTALL: &str = "Uninstall\u{2026}";
+
+/// What can be done with an extension of the list, as in its detail.
+pub(super) fn extension_menu(
+    menu: PopupMenu,
+    page: &Entity<ExtensionsPage>,
+    id: &str,
+    cx: &App,
+) -> PopupMenu {
+    let this = page.read(cx);
+    let Some(info) = this.find(id).map(|listed| listed.info.clone()) else {
+        return menu;
+    };
+    let busy = this.busy.contains(&Choice::Extension(id.to_owned()));
+    let on = info.state == ExtensionState::Enabled;
+    let toggle = keyed_item(if on { "Turn off" } else { "Turn on" }, "Space");
+    let toggle = toggle.disabled(busy || !can_toggle(&info.state));
+    let of = id.to_owned();
+    let menu = menu
+        .item(does(page, toggle, move |this, window, cx| {
+            this.set_enabled(&of, !on, window, cx);
+        }))
+        .item(does(
+            page,
+            PopupMenuItem::new(RELOAD).disabled(busy),
+            // It is the selected one.
+            |this, window, cx| this.reload(window, cx),
+        ));
+    let menu = match info.dir.clone() {
+        Some(dir) => menu.item(does(
+            page,
+            PopupMenuItem::new(FOLDER),
+            move |this, _, cx| this.open_path(dir.clone(), false, cx),
+        )),
+        None => menu,
+    };
+    if info.is_builtin() {
+        return menu;
+    }
+    let (of, name) = (id.to_owned(), SharedString::from(info.name().to_owned()));
+    let uninstall = PopupMenuItem::new(UNINSTALL).danger().disabled(busy);
+    menu.separator()
+        .item(does(page, uninstall, move |_, window, cx| {
+            confirm_uninstall(of.clone(), name.clone(), window, cx);
+        }))
 }
 
 /// Asks before an extension is removed, and whether what it kept goes, too.

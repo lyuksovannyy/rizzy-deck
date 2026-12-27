@@ -10,7 +10,9 @@ use crate::pages::diagnostics::{
     failures, header, header_link, open, open_diagnostics, place, row,
 };
 use crate::pages::settings::SettingControl;
-use crate::services::{BindingHealth, BindingId, Condition, ServiceId, ServiceReport, Services};
+use crate::services::{
+    BindingHealth, BindingId, Combinations, Condition, ServiceId, ServiceReport, Services,
+};
 use crate::theme::{ActiveTokens as _, text, u};
 use crate::ui::{ICON_GAP, ROW_INSET, icon};
 use deck_core::APP_NAME;
@@ -321,11 +323,12 @@ impl Welcome {
         let list = cx.background_spawn(async move {
             let id = BindingId::Command(TOGGLE_PALETTE.into());
             let found = shortcuts.list().into_iter().find(|info| info.id == id);
-            let health = found.map_or(BindingHealth::Unknown, |info| info.health);
-            (health, shortcuts.system_status().ok())
+            let found = found.map(|info| (info.health, info.combinations));
+            let found = found.unwrap_or((BindingHealth::Unknown, Combinations::default()));
+            (found, shortcuts.system_status().ok())
         });
         self.checking = Some(cx.spawn(async move |this, cx| {
-            let (health, system) = list.await;
+            let ((health, more), system) = list.await;
             // Fails when the welcome was closed meanwhile.
             let _ = this.update(cx, |this, cx| {
                 let shortcuts = &Services::global(cx).shortcuts;
@@ -334,7 +337,7 @@ impl Welcome {
                     .find(|(command, ..)| command.id == id)
                     .map(|(_, value, chosen)| (value, chosen));
                 let (value, chosen) = entry.unwrap_or_default();
-                let note = value.and_then(|value| note(&health, value, system.as_ref()));
+                let note = value.and_then(|value| note(&health, value, &more, system.as_ref()));
                 this.palette.update(cx, |palette, cx| {
                     palette.sync(None, value, chosen, note, cx);
                 });

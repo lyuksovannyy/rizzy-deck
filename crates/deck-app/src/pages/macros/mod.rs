@@ -7,7 +7,6 @@
 mod edit;
 mod editor;
 mod form;
-mod history;
 mod look;
 mod record;
 mod store;
@@ -22,7 +21,7 @@ use crate::shell::page_width;
 use crate::theme::{ActiveTokens as _, radius, text, u};
 pub(crate) use crate::ui::picker;
 use crate::ui::{
-    ActionTooltip as _, EmptyState, EntryMenu as _, EntryMenus as _, Keycaps, ListRow,
+    ActionTooltip as _, EmptyState, EntryMenu as _, EntryMenus as _, History, Keycaps, ListRow,
     PageScaffold, ROW_INSET, Removed, SearchField, Switch, Unavailable, UndoBar, Weight, icon,
     page_action, row_frame,
 };
@@ -38,7 +37,6 @@ use gpui_kit::component::menu::PopupMenu;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use history::History;
 use look::Words as _;
 use std::collections::{BTreeMap, HashMap};
 use std::time::Instant;
@@ -92,7 +90,7 @@ pub struct MacrosPage {
     /// Which macros are not on the disk as they are here, and why.
     unsaved: BTreeMap<MacroId, SharedString>,
     /// What can be undone in the macros that the editor does not show now.
-    histories: HashMap<MacroId, History>,
+    histories: HashMap<MacroId, History<Macro>>,
     focus: FocusHandle,
     list_focus: FocusHandle,
     /// Where the current macro is in the list, for its menu.
@@ -699,7 +697,6 @@ impl MacrosPage {
         spoken.extend((!makro.enabled).then(|| "off".to_owned()));
         let (click, switch) = (id.clone(), id.clone());
         let (pressed, menu_of) = (id.clone(), id.clone());
-        let (page, page_of_menu) = (cx.weak_entity(), cx.weak_entity());
         let label = name.clone();
         let can_move = position.1 == self.macros.len();
         let drop = position.0;
@@ -822,16 +819,11 @@ impl MacrosPage {
                         cx.new(|_| DragLabel(label.clone().into()))
                     })
                 })
-                .entry_menu(
+                .entry_menu_of(
+                    cx.weak_entity(),
                     is_current.then_some(&self.current_row),
-                    move |window, cx| {
-                        // Fails when the page is gone.
-                        let _ = page.update(cx, |page, cx| page.right_click(&pressed, window, cx));
-                    },
-                    move |menu, _, cx| match page_of_menu.upgrade() {
-                        Some(page) => page.read(cx).row_menu(menu, &menu_of, cx),
-                        None => menu,
-                    },
+                    move |page, window, cx| page.right_click(&pressed, window, cx),
+                    move |page, menu, _, cx| page.read(cx).row_menu(menu, &menu_of, cx),
                 ),
             )
             .child(drop_mark::<Dragged>(group, 0.0, tokens.accent))

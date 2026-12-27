@@ -205,7 +205,11 @@ impl ClipboardSettingsView {
             .error(state.error())
             .wide(state.is_wide())
             .tall(is_apps && self.edits_apps)
-            .disabled(is_disabled);
+            .disabled(is_disabled)
+            .menu({
+                let control = control.clone();
+                move |menu, cx| SettingControl::menu(&control, menu, cx)
+            });
         let control = control.clone();
         Some(match is_apps {
             true => {
@@ -252,7 +256,11 @@ impl Render for ClipboardSettingsView {
             "clipboard-shortcut",
             "Open the history from anywhere",
             "These keys open it above the other windows, and close it again.",
-        );
+        )
+        .menu({
+            let field = self.shortcut.clone();
+            move |menu, cx| ShortcutField::menu(&field, menu, cx)
+        });
         groups[0]
             .1
             .insert(0, shortcut.render(self.shortcut.clone(), cx));

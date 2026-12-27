@@ -1,6 +1,7 @@
 //! How a shortcut is doing, in the words of the page.
 
-use crate::services::{BindingFailure, BindingHealth};
+use crate::services::{BindingFailure, BindingHealth, Combinations};
+use crate::ui::modifiers;
 use deck_core::platform::Platform;
 use deck_core::shortcut::Shortcut;
 use deck_hotkeys::{BackendKind, BindingState, BindingStatus, HotkeyStatus};
@@ -56,10 +57,12 @@ const fn server(backend: BackendKind) -> &'static str {
     }
 }
 
-/// What to say about a shortcut, if there is something. `system` is the state of all of them.
+/// What to say about a shortcut, if there is something. `system` is the state of all of them, and
+/// `combinations` how it does with more modifiers held.
 pub(super) fn note(
     health: &BindingHealth,
     shortcut: Shortcut,
+    combinations: &Combinations,
     system: Option<&HotkeyStatus>,
 ) -> Option<Note> {
     match health {
@@ -71,13 +74,17 @@ pub(super) fn note(
         }
         // The system has not heard of a change yet.
         BindingHealth::System(status) if status.shortcut != shortcut => None,
-        BindingHealth::System(status) => Some(system_note(status, system)),
+        BindingHealth::System(status) => Some(system_note(status, combinations, system)),
     }
 }
 
-fn system_note(status: &BindingStatus, system: Option<&HotkeyStatus>) -> Note {
+fn system_note(
+    status: &BindingStatus,
+    combinations: &Combinations,
+    system: Option<&HotkeyStatus>,
+) -> Note {
     match status.state {
-        BindingState::Active => active_note(status, system),
+        BindingState::Active => active_note(status, combinations, system),
         BindingState::Starting => Note::new(Tone::Quiet, "Being set up\u{2026}"),
         BindingState::WaitingForUser => Note::new(
             Tone::Notable,
@@ -96,35 +103,66 @@ fn system_note(status: &BindingStatus, system: Option<&HotkeyStatus>) -> Note {
 
 /// Only what is unusual is said in the row: other keys, or another server than the one that the
 /// panel about the system is about.
-fn active_note(status: &BindingStatus, system: Option<&HotkeyStatus>) -> Note {
-    if let Some(keys) = status.effective
-        && keys != status.shortcut
+fn active_note(
+    status: &BindingStatus,
+    combinations: &Combinations,
+    system: Option<&HotkeyStatus>,
+) -> Note {
+    if let Some(keys) = status.keys.first()
+        && !status.keys.contains(&status.shortcut)
     {
         let keys = keys.display_for(Platform::current());
         let text = format!("Your desktop's settings give it {keys} instead.");
         return Note::new(Tone::Notable, text);
     }
-    let Some(backend) = status.backend else {
-        return Note::new(Tone::Quiet, "Active");
-    };
-    let mut detail = server(backend).to_owned();
+    let served = status.backend.map_or("Active", server);
+    let mut detail = served.to_owned();
     if !status.consumed {
         detail.push_str(". The app in front gets the keys, too.");
     }
     // Keys that are worded in a way we cannot read are most likely the ones we asked for.
-    if status.effective.is_none()
-        && let Some(words) = (status.effective_text.as_deref()).filter(|words| !words.is_empty())
-    {
-        if status.consumed {
+    let mut add = |more: &str| {
+        if !detail.ends_with('.') {
             detail.push('.');
         }
-        detail.push_str(&format!(" The desktop calls them \u{201c}{words}\u{201d}."));
+        detail.push(' ');
+        detail.push_str(more);
+    };
+    if status.keys.is_empty()
+        && let Some(words) = (status.effective_text.as_deref()).filter(|words| !words.is_empty())
+    {
+        add(&format!("The desktop calls them \u{201c}{words}\u{201d}."));
+    }
+    let problem = combinations.problem();
+    let others = combinations.others();
+    if combinations.is_on {
+        let more = modifiers(Platform::current());
+        add(&match (&problem, &others) {
+            (Some(text), None) | (None, Some(text)) => text.clone(),
+            (Some(problem), Some(others)) => format!("{problem} {others}"),
+            (None, None) => format!("Also with {more} held."),
+        });
+        if combinations.is_one_entry {
+            add("KDE's shortcut settings list each combination.");
+        }
+    }
+    if let Some(problem) = problem {
+        return Note {
+            detail: Some(detail),
+            ..Note::new(Tone::Notable, problem)
+        };
+    }
+    if let Some(others) = others {
+        return Note {
+            detail: Some(detail),
+            ..Note::new(Tone::Quiet, others)
+        };
     }
     let usual = system.and_then(|system| system.backends.iter().find(|found| found.available));
-    let is_usual = usual.is_none_or(|usual| usual.backend == backend);
+    let is_usual = usual.is_none_or(|usual| status.backend == Some(usual.backend));
     Note {
         tone: Tone::Quiet,
-        text: if is_usual { "Active" } else { server(backend) }.to_owned(),
+        text: if is_usual { "Active" } else { served }.to_owned(),
         detail: Some(detail),
     }
 }
@@ -135,8 +173,10 @@ pub(super) fn sample(shortcut: Shortcut, state: BindingState) -> BindingStatus {
         id: "command:a.b".into(),
         description: "A".into(),
         shortcut,
+        also: Vec::new(),
         effective_text: None,
-        effective: Some(shortcut),
+        keys: vec![shortcut],
+        missing: Vec::new(),
         state,
         backend: Some(BackendKind::Portal),
         consumed: true,
@@ -155,7 +195,11 @@ mod tests {
     }
 
     fn say(status: BindingStatus, shortcut: &str) -> Option<Note> {
-        note(&BindingHealth::System(status), keys(shortcut), None)
+        say_with(status, shortcut, &Combinations::default())
+    }
+
+    fn say_with(status: BindingStatus, shortcut: &str, more: &Combinations) -> Option<Note> {
+        note(&BindingHealth::System(status), keys(shortcut), more, None)
     }
 
     #[test]
@@ -177,7 +221,8 @@ mod tests {
         };
         let say = |status: &BindingStatus, shortcut| {
             let health = BindingHealth::System(status.clone());
-            note(&health, keys(shortcut), Some(&system))
+            let more = Combinations::default();
+            note(&health, keys(shortcut), &more, Some(&system))
         };
         let usual = say(&status, "Ctrl+F5").unwrap();
         assert_eq!((usual.tone, usual.text.as_str()), (Tone::Quiet, "Active"));
@@ -200,7 +245,7 @@ mod tests {
     fn words_of_the_desktop_that_cannot_be_read_are_not_other_keys() {
         for words in ["Press <Control>F5", "Strg+F5"] {
             let status = BindingStatus {
-                effective: None,
+                keys: Vec::new(),
                 effective_text: Some(words.into()),
                 ..sample(keys("Ctrl+F5"), BindingState::Active)
             };
@@ -214,13 +259,38 @@ mod tests {
     #[test]
     fn the_choice_of_the_desktop_is_named() {
         let status = BindingStatus {
-            effective: Some(keys("Ctrl+F9")),
+            keys: vec![keys("Ctrl+F9")],
             effective_text: Some("Ctrl+F9".into()),
             ..sample(keys("Ctrl+F5"), BindingState::Active)
         };
         let note = say(status, "Ctrl+F5").unwrap();
         assert_eq!(note.tone, Tone::Notable);
         assert!(note.text.contains("F9 instead"), "{note:?}");
+    }
+
+    #[test]
+    fn combinations_are_quiet_unless_one_does_not_work() {
+        let status = || BindingStatus {
+            also: keys("F13").with_more_modifiers(),
+            ..sample(keys("F13"), BindingState::Active)
+        };
+        let mut more = Combinations {
+            is_on: true,
+            is_one_entry: true,
+            ..Combinations::default()
+        };
+        let all = say_with(status(), "F13", &more).unwrap();
+        assert_eq!((all.tone, all.text.as_str()), (Tone::Quiet, "Active"));
+        assert!(all.full().contains(" held. KDE's shortcut settings list"));
+        more.elsewhere = vec![(keys("Ctrl+F13"), "Mute".into())];
+        let ours = say_with(status(), "F13", &more).unwrap();
+        assert_eq!(ours.tone, Tone::Quiet);
+        assert!(ours.text.contains("Mute"), "{ours:?}");
+        more.missing = vec![(keys("Shift+F13"), "another program has it".into())];
+        let taken = say_with(status(), "F13", &more).unwrap();
+        assert_eq!(taken.tone, Tone::Notable);
+        assert!(taken.text.starts_with("Works, but not as"));
+        assert!(taken.full().contains("Mute"), "{taken:?}");
     }
 
     #[test]
@@ -234,7 +304,8 @@ mod tests {
         let conflict = BindingHealth::Conflict {
             with: "Open Mixer".into(),
         };
-        let note = note(&conflict, keys("Ctrl+F5"), None).unwrap();
+        let more = Combinations::default();
+        let note = note(&conflict, keys("Ctrl+F5"), &more, None).unwrap();
         assert_eq!(note.text, "Open Mixer already has these keys.");
     }
 }

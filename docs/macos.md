@@ -71,6 +71,7 @@ menu bar, see that nothing opens it again, also after a restart, and that "Ask a
 | AI, HTTP and command line tools | Nothing | Tools installed with Homebrew or npm are found when started from the Finder |
 | Shortcuts with ordinary keys | Nothing (`RegisterEventHotKey`) | Press and release while another application has the focus |
 | Shortcuts with keys that the app uses itself | Nothing | With Command-Q on a macro, the app does not quit, with a window in front and without one: the menu bar has the same keys |
+| Shortcuts that also work with Control, Shift or Option held | Nothing; one `RegisterEventHotKey` for each combination | A macro on F13 with the option on runs with each mix of the three, and the application in front keeps getting them. As While held: press Control while F13 is down, let go of F13, and the macro ends; the same with Control let go of first. Whether Carbon reports the release after a modifier has changed is not known. Combinations with only Option may be refused before macOS 15.2: the shortcut then names them |
 | Other shortcuts | Input Monitoring | A mouse button, a media key, a lone modifier |
 | Emoji picker | Accessibility to paste, else it copies | Control+Command+. over another application; Command-V arrives there and what was on the clipboard is as before; no emoji is missing or in pieces |
 | Macros | Accessibility | Typing text; a macro's own keys do not set off shortcuts |
@@ -87,6 +88,7 @@ menu bar, see that nothing opens it again, also after a restart, and that "Ask a
 | Being the system microphone | The same virtual device | With the mixer on, it is the input in System Settings > Sound; an application on the default input hears the soundboard; an input chosen there is recorded by the mixer and the virtual device is the default again; the real one is back after quitting, and after a kill and a new start. Muted with the shortcut of Rizzy Deck, the voice is gone and a sound is still heard; with the virtual device muted both are gone, and the Soundboard page says so |
 | Recording | ffmpeg (`brew install ffmpeg`), Screen Recording | VideoToolbox encoders; cameras; separate files |
 | Playing recordings | ffmpeg | Pictures and sound together, also over Bluetooth; F fills the screen and Esc leaves it, also after the green button of the window; deleting a recording that is open |
+| Trimming recordings | ffmpeg | Dragging both ends, Cmd+S, Cmd+Shift+S with the folder dialog; saving in place while the recording is open; Cmd+Q with unsaved changes asks |
 | Virtual camera | Our signed camera extension, or OBS Studio 30 with its camera allowed once | The picture in Zoom, FaceTime and a browser; the placeholder while nothing is sent; after an update with a new version, the extension is replaced and the camera comes back by itself |
 | Extensions | Nothing | `.tsx` extensions in a signed app, see above |
 | Launch at login, tray, notifications | The app bundle | The login item shows as Rizzy Deck |

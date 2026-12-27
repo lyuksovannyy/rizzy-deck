@@ -20,7 +20,8 @@ use crate::services::{Request, Services};
 use crate::shell::page_width;
 use crate::theme::{ActiveTokens as _, radius, text, u};
 use crate::ui::{
-    DISABLED, EmptyState, ListRow, PageScaffold, ROW_INSET, SearchField, SectionHeader,
+    DISABLED, EmptyState, EntryMenu as _, ListRow, PageScaffold, ROW_INSET, SearchField,
+    SectionHeader,
 };
 use crate::{bridge, builtin_keys};
 use deck_core::settings::{General, Section as _, SettingDescriptor};
@@ -252,7 +253,7 @@ impl SettingsPage {
         let control = self.control(&setting.id, window, cx)?;
         let tokens = cx.tokens();
         let highlighted = self.highlighted.as_ref() == Some(&setting.id);
-        let wide = control.read(cx).is_wide();
+        let (wide, of) = (control.read(cx).is_wide(), control.downgrade());
         let (error, note, disabled) = {
             let control = control.read(cx);
             let disabled = control.unavailable(cx).is_some();
@@ -318,7 +319,13 @@ impl SettingsPage {
                         .when(wide, |this| this.w_full())
                         .child(control),
                 )
-                .children(below.map(|below| div().w_full().child(below))),
+                .children(below.map(|below| div().w_full().child(below)))
+                .entry_menu_of(
+                    of,
+                    None,
+                    |_, _, _| {},
+                    |control, menu, _, cx| SettingControl::menu(control, menu, cx),
+                ),
         )
     }
 }

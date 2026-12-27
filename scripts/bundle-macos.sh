@@ -112,6 +112,7 @@ cp "$PACKAGING/AppIcon.icns" "$APP/Contents/Resources/AppIcon.icns"
 # The names and aliases in the emoji picker, and what recognizes texts typed in the wrong keyboard layout,
 # are under these, which ask to come along.
 mkdir -p "$APP/Contents/Resources/licenses"
+cp "$ROOT/LICENSE" "$APP/Contents/Resources/licenses/rizzy-deck.txt"
 cp "$ROOT/crates/deck-emoji/data/LICENSE-UNICODE.txt" "$APP/Contents/Resources/licenses/emoji-unicode.txt"
 cp "$ROOT/crates/deck-emoji/data/LICENSE-ALIASES.txt" "$APP/Contents/Resources/licenses/emoji-aliases.txt"
 cp "$ROOT/crates/deck-layout/data/LICENSE-TATOEBA.txt" "$APP/Contents/Resources/licenses/layout-tatoeba.txt"

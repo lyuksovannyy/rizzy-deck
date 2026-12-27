@@ -630,7 +630,7 @@ fn the_shortcut_fixes_what_was_just_typed(cx: &mut TestAppContext) {
     );
     let binding = BindingId::Command(FIX.into());
     settle(cx, "the shortcut", |_| {
-        services.shortcuts.keys_in_force(&binding) == Some(keys)
+        services.shortcuts.keys_in_force(&binding) == [keys]
     });
     let shortcut = [Key::ControlLeft, Key::ShiftLeft, Key::K];
 
@@ -652,6 +652,29 @@ fn the_shortcut_fixes_what_was_just_typed(cx: &mut TestAppContext) {
     invoke(&test, FIX);
     settle(cx, "looking for a selection", |_| editor.copies() == 1);
     assert!(!pressed(&test, Key::Backspace));
+}
+
+/// The reader sees Ctrl+F9, and the system says that the shortcut on F9 was pressed.
+#[gpui_kit::test]
+fn the_shortcut_fixes_what_was_typed_with_more_modifiers_held(cx: &mut TestAppContext) {
+    let (test, editor) = start_reading(cx);
+    let shortcuts = &test.app.services.shortcuts;
+    let keys = "F9".parse().unwrap();
+    (shortcuts.bind(&FIX.into(), Some(keys), OnConflict::Refuse)).unwrap();
+    shortcuts.set_more_modifiers(&FIX.into(), true).unwrap();
+    let id = format!("command:{FIX}");
+    let binding = BindingId::Command(FIX.into());
+    settle(cx, "the shortcut", |_| {
+        shortcuts
+            .keys_in_force(&binding)
+            .contains(&"Ctrl+F9".parse().unwrap())
+    });
+    type_greeting(&test);
+    tap(&test, &[Key::ControlLeft, Key::F9]);
+    test.app.keys.press(&id);
+    test.app.keys.release(&id);
+    settle(cx, "the fix", |_| test.app.typed.events() == retyped());
+    assert_eq!(editor.copies(), 0);
 }
 
 #[gpui_kit::test]

@@ -282,6 +282,7 @@ jobs:
           New-Item -ItemType Directory -Force "$folder\licenses", dist | Out-Null
           Copy-Item target\release\rizzy-deck.exe, packaging\windows\README.txt $folder
           Copy-Item target\release\examples\rizzy_deck_camera_source.dll $folder
+          Copy-Item LICENSE "$folder\LICENSE.txt"
           Copy-Item crates\deck-emoji\data\LICENSE-UNICODE.txt "$folder\licenses\emoji-unicode.txt"
           Copy-Item crates\deck-emoji\data\LICENSE-ALIASES.txt "$folder\licenses\emoji-aliases.txt"
           Copy-Item crates\deck-layout\data\LICENSE-TATOEBA.txt "$folder\licenses\layout-tatoeba.txt"

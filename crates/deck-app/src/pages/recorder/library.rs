@@ -1,7 +1,7 @@
 //! What has been recorded: the folders of the recorder, and those of the Discord call recorder.
 
 use super::text::{ago, moment};
-use deck_recorder::takes::inside;
+use deck_recorder::takes::{EDITS_FILE, EditsFile, Version, inside};
 use deck_recorder::{MANIFEST_FILE, Manifest};
 use deck_sunbird::SunbirdSettings;
 use deck_sunbird::recordings::Library;
@@ -20,12 +20,14 @@ pub struct Session {
     pub bytes: u64,
     /// Whether the Discord call recorder made it, which it belongs to.
     pub is_foreign: bool,
+    /// Its versions, the oldest first.
+    pub versions: Vec<Version>,
     /// The files that are there, by the name in the manifest, and their sizes.
     files: HashMap<String, u64>,
 }
 
 impl Session {
-    fn load(folder: PathBuf, is_foreign: bool) -> Result<Self, String> {
+    pub(super) fn load(folder: PathBuf, is_foreign: bool) -> Result<Self, String> {
         let manifest = Manifest::load(&folder)
             .map_err(|error| format!("{} cannot be read: {error}", folder.display()))?;
         let program = manifest.program.iter().flat_map(|program| {
@@ -45,13 +47,25 @@ impl Session {
         let mut files: HashMap<String, u64> = others.filter_map(size).collect();
         let bytes = tracks + program.values().sum::<u64>();
         files.extend(program);
+        // Only to list them. Whoever opens it finds out what is wrong with the file, and repairs it.
+        let edits: Option<EditsFile> = deck_core::fs::load_json(folder.join(EDITS_FILE)).ok();
+        let edits = edits.filter(|edits| edits.schema <= EditsFile::SCHEMA);
         Ok(Self {
+            versions: edits.map_or_else(Vec::new, |edits| edits.versions),
             bytes,
             files,
             folder,
             manifest,
             is_foreign,
         })
+    }
+
+    /// Whether these are the same files, whatever versions there are of them.
+    pub fn is_same(&self, other: &Self) -> bool {
+        self.folder == other.folder
+            && self.manifest == other.manifest
+            && self.is_foreign == other.is_foreign
+            && self.files == other.files
     }
 
     /// The call it recorded, if it was one with a name.

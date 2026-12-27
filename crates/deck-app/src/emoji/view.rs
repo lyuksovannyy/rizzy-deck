@@ -19,6 +19,7 @@ use gpui_kit::base::{
     ElementExt as _, TestSupportExt as _, VirtualListScrollHandle, v_virtual_list,
 };
 use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::menu::ShowContextMenu;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::FluentBuilder as _;
@@ -2210,6 +2211,9 @@ impl Render for EmojiPicker {
                 this.finish(Delivery::Copy, window, cx);
             }))
             .on_action(cx.listener(|this, _: &ShowForms, window, cx| {
+                this.show_forms(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ShowContextMenu, window, cx| {
                 this.show_forms(window, cx);
             }))
             .on_action(cx.listener(|this, _: &NextCategory, window, cx| {

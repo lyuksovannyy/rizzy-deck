@@ -4,13 +4,16 @@
 //! come from the Kit, whose theme follows the same settings.
 
 pub(crate) mod apps;
+mod ask_name;
 mod confirm;
 mod empty_state;
 mod entry_menu;
 mod fade;
+mod history;
 mod keycap;
 pub(crate) mod list_field;
 mod list_row;
+mod more_modifiers;
 mod page_action;
 pub(crate) mod picker;
 mod replaced_note;
@@ -25,14 +28,19 @@ mod switch;
 pub(crate) mod tooltip;
 mod unavailable;
 mod undo_bar;
+mod unsaved;
 
+pub use ask_name::ask_name;
 pub use confirm::confirm;
 pub use empty_state::EmptyState;
-pub use entry_menu::{EntryMenu, EntryMenus, menu_item};
+pub use entry_menu::{EntryMenu, EntryMenus, FieldMenu, does, keyed_danger, keyed_item};
 pub use fade::edge_fades;
+pub use history::History;
 pub use keycap::Keycaps;
 pub use list_field::{ListChanged, ListField, ListKind};
 pub use list_row::{ListRow, row_frame};
+pub use more_modifiers::MoreModifiers;
+pub(crate) use more_modifiers::modifiers;
 pub use page_action::{Weight, page_action};
 pub use replaced_note::replaced_note;
 pub use scaffold::PageScaffold;
@@ -46,6 +54,7 @@ pub use switch::Switch;
 pub use tooltip::{ActionTooltip, SteadyTooltip};
 pub use unavailable::Unavailable;
 pub use undo_bar::{Removed, UndoBar};
+pub use unsaved::{Act, Left, Unsaved, choose};
 
 use crate::assets::icon_path;
 use crate::theme::{text, u};

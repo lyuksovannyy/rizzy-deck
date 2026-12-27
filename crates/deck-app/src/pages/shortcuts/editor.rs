@@ -8,7 +8,8 @@ use crate::pages::{self, PageEntry};
 use crate::services::{BindError, BindingId, OnConflict, Request, Services};
 use crate::theme::{ActiveTokens as _, radius, text, u};
 use crate::ui::{
-    ListRow, ROW_INSET, ShortcutField, ShortcutFieldEvent, SteadyTooltip as _, icon, replaced_note,
+    EntryMenu as _, ListRow, MoreModifiers, ROW_INSET, ShortcutField, ShortcutFieldEvent,
+    SteadyTooltip as _, does, icon, replaced_note,
 };
 use deck_core::command::CommandId;
 use deck_core::platform::Platform;
@@ -16,6 +17,7 @@ use deck_core::shortcut::Shortcut;
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -29,6 +31,8 @@ pub(crate) fn home(owner: &str) -> Option<&'static PageEntry> {
         _ => None,
     })
 }
+
+const RESET: &str = "Reset to default";
 
 /// What an [`Editor`] tells the page.
 pub(super) enum EditorEvent {
@@ -73,6 +77,9 @@ pub(super) struct Editor {
     /// Whether the user chose the shortcut, so that there is something to reset.
     chosen: bool,
     conflict: Option<Conflict>,
+    /// Whether the row shows the option below the shortcut. The user opens it, or a new shortcut does: a row
+    /// that grew with the keyboard would move the others away under the pointer.
+    is_open: bool,
     error: Option<SharedString>,
     /// Around the field and all buttons of the row.
     scope: FocusHandle,
@@ -133,6 +140,7 @@ impl Editor {
             note: None,
             chosen: false,
             conflict: None,
+            is_open: false,
             error: None,
             scope,
             window: window.window_handle(),
@@ -232,7 +240,36 @@ impl Editor {
         cx: &mut Context<Self>,
     ) {
         let result = (Services::global(cx).shortcuts).bind(&self.command, shortcut, on_conflict);
+        if result.is_ok() {
+            self.is_open = true;
+            cx.emit(EditorEvent::Grown);
+        }
         self.finish(result, Wish::Bind, window, cx);
+    }
+
+    /// Whether there is a button that brings the default back.
+    fn can_reset(&self, cx: &App) -> bool {
+        self.chosen && self.conflict.is_none() && !self.field.read(cx).is_recording()
+    }
+
+    /// What can be done with the row, as with its buttons. While it asks something there is no menu.
+    fn menu(this: &Entity<Self>, menu: PopupMenu, cx: &App) -> PopupMenu {
+        let editor = this.read(cx);
+        if editor.conflict.is_some() {
+            return menu;
+        }
+        let mut menu = ShortcutField::menu(&editor.field, menu, cx);
+        if editor.offered(cx).is_some() {
+            let options = PopupMenuItem::new(editor.options_label());
+            menu = menu.item(does(this, options, |this, _, cx| this.toggle_options(cx)));
+        }
+        if !editor.can_reset(cx) {
+            return menu;
+        }
+        let reset = PopupMenuItem::new(RESET);
+        menu.separator().item(does(this, reset, |this, window, cx| {
+            this.reset(OnConflict::Refuse, window, cx);
+        }))
     }
 
     fn reset(&mut self, on_conflict: OnConflict, window: &mut Window, cx: &mut Context<Self>) {
@@ -308,6 +345,46 @@ impl Editor {
             Wish::Bind => self.bind(Some(conflict.shortcut), OnConflict::Replace, window, cx),
             Wish::Reset => self.reset(OnConflict::Replace, window, cx),
         }
+    }
+
+    /// The option to work with more modifiers held, if there is one for the shortcut that the row shows.
+    /// While it asks something or records there is none.
+    fn offered(&self, cx: &App) -> Option<MoreModifiers> {
+        if self.conflict.is_some() || self.field.read(cx).is_recording() {
+            return None;
+        }
+        let own = BindingId::Command(self.command.clone());
+        let is_on = (Services::global(cx).shortcuts).has_more_modifiers(&self.command);
+        let shortcut = self.field.read(cx).value();
+        MoreModifiers::of(&own, shortcut, is_on, cx)
+    }
+
+    /// What the button and the menu call showing the option, or hiding it.
+    fn options_label(&self) -> &'static str {
+        match self.is_open {
+            true => "Hide the option",
+            false => "More modifiers",
+        }
+    }
+
+    fn toggle_options(&mut self, cx: &mut Context<Self>) {
+        self.is_open = !self.is_open;
+        cx.emit(EditorEvent::Grown);
+        cx.notify();
+    }
+
+    /// The option with what it does.
+    fn more_modifiers(&self, cx: &mut Context<Self>) -> Option<MoreModifiers> {
+        Some(
+            self.offered(cx)?
+                .on_change(cx.listener(|this, on: &bool, _, cx| {
+                    let shortcuts = &Services::global(cx).shortcuts;
+                    let result = shortcuts.set_more_modifiers(&this.command, *on);
+                    this.error =
+                        (result.err()).map(|error| format!("Not changed: {error}.").into());
+                    cx.notify();
+                })),
+        )
     }
 
     fn cancel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -418,9 +495,9 @@ pub(super) fn question(
 
 /// The width of the longest status that has a place of its own, in design pixels.
 const STATUS: f32 = 88.0;
-/// The room for the controls at the right end, in design pixels: a field with four keys and the two
+/// The room for the controls at the right end, in design pixels: a field with four keys and the three
 /// buttons beside it. With it, the statuses of all rows start on the same line.
-const CONTROLS: f32 = 208.0;
+const CONTROLS: f32 = 240.0;
 /// What the text of a row needs on a narrow page before the controls go below it, in design pixels.
 const LEAST_TEXT: f32 = 160.0;
 /// The same for a row with sentences.
@@ -602,17 +679,34 @@ impl Render for Editor {
         let replaced = (!is_asking && !is_recording)
             .then(|| builtin_keys::replaced_by(&BindingId::Command(self.command.clone()), cx))
             .flatten();
+        let more = self.more_modifiers(cx);
+        let open = self.options_label();
+        let sign = match self.is_open {
+            true => "chevron-up",
+            false => "chevron-down",
+        };
         let controls = div()
             .flex()
             .items_center()
             .gap(u(4.0))
-            .when(self.chosen && !is_asking && !is_recording, |this| {
+            .when(more.is_some(), |this| {
+                this.child(
+                    Button::new("options")
+                        .ghost()
+                        .small()
+                        .icon(icon(sign, 14.0, color))
+                        .tooltip(open)
+                        .accessibility_label(format!("{open} for {}", self.title))
+                        .on_click(cx.listener(|this, _, _, cx| this.toggle_options(cx))),
+                )
+            })
+            .when(self.can_reset(cx), |this| {
                 this.child(
                     Button::new("reset")
                         .ghost()
                         .small()
                         .icon(icon("rotate-ccw", 14.0, color))
-                        .tooltip("Reset to default")
+                        .tooltip(RESET)
                         .accessibility_label(format!(
                             "Reset the shortcut for {} to its default",
                             self.title
@@ -623,6 +717,13 @@ impl Render for Editor {
                 )
             })
             .child(self.field.clone());
+        let more = more.filter(|_| self.is_open).map(|more| {
+            div()
+                .px(u(ROW_INSET))
+                .pb(u(8.0))
+                .text_size(u(text::BODY))
+                .child(more)
+        });
         let line = line(
             self.title.clone(),
             self.description.clone(),
@@ -652,7 +753,14 @@ impl Render for Editor {
                     }
                 })
                 .child(line)
-                .children(conflict),
+                .children(more)
+                .children(conflict)
+                .entry_menu_of(
+                    cx.weak_entity(),
+                    None,
+                    |_, _, _| {},
+                    |this, menu, _, cx| Self::menu(this, menu, cx),
+                ),
         )
     }
 }

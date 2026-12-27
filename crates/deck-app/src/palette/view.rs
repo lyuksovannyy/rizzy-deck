@@ -135,7 +135,7 @@ pub struct PaletteView {
     scroll: VirtualListScrollHandle,
     /// The selected action while the actions panel is open.
     actions: Option<usize>,
-    /// Where they were opened with the pointer, if they were.
+    /// Where the pointer was when a right click opened that panel. It is above its button otherwise.
     actions_at: Option<Point<Pixels>>,
     actions_focus: FocusHandle,
     actions_scroll: ScrollHandle,
@@ -472,26 +472,31 @@ impl PaletteView {
     fn toggle_actions(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.actions.is_some() {
             self.close_actions(window, cx);
-        } else {
-            self.open_actions(None, window, cx);
-        }
-        cx.notify();
-    }
-
-    /// Opens the actions of the selected row, at the pointer if that is where they were asked for.
-    fn open_actions(
-        &mut self,
-        at: Option<Point<Pixels>>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.selected_row().is_some() {
+        } else if self.selected_row().is_some() {
             self.actions = Some(0);
-            self.actions_at = at;
+            self.actions_at = None;
             self.actions_scroll.scroll_to_item(0);
             self.actions_focus.focus(window, cx);
         }
         cx.notify();
+    }
+
+    /// Selects a row and opens its actions at the pointer. The palette has a panel of its own for them,
+    /// because it closes when another window gets the keyboard, which a menu of the Kit may be.
+    fn right_click(
+        &mut self,
+        place: usize,
+        at: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.actions = None;
+        self.notice = None;
+        self.chosen = true;
+        // Without bringing it into view, so that it stays below the pointer.
+        self.selected = place;
+        self.toggle_actions(window, cx);
+        self.actions_at = Some(at);
     }
 
     fn close_actions(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -701,18 +706,15 @@ impl PaletteView {
             .h(u(self.line_height(line)))
             .w_full()
             .px(u(LIST_PADDING))
-            .child(element)
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |this, event: &MouseDownEvent, window, cx| {
-                    // The list around it would take the keyboard from the actions.
+                    // What is around it would take the keyboard from the actions.
                     window.prevent_default();
-                    this.chosen = true;
-                    this.notice = None;
-                    this.select(place);
-                    this.open_actions(Some(event.position), window, cx);
+                    this.right_click(place, event.position, window, cx);
                 }),
             )
+            .child(element)
             .into_any_element()
     }
 
@@ -907,6 +909,7 @@ impl PaletteView {
         let row = self.selected_row()?;
         let tokens = cx.tokens();
         let count = row.actions.len();
+        let at = self.actions_at;
         let panel = div()
             .id("palette-actions-panel")
             .role(Role::ListBox)
@@ -915,8 +918,9 @@ impl PaletteView {
             .test_support()
             .track_focus(&self.actions_focus)
             .occlude()
-            .when(self.actions_at.is_none(), |this| {
-                this.absolute().right(u(8.0)).bottom(u(FOOTER_HEIGHT + 8.0))
+            .when(at.is_none(), |this| {
+                let this = this.absolute().right(u(8.0));
+                this.bottom(u(FOOTER_HEIGHT + 8.0))
             })
             .w(u(ACTIONS_WIDTH))
             .flex()
@@ -966,7 +970,7 @@ impl PaletteView {
                         element
                     })),
             );
-        let Some(at) = self.actions_at else {
+        let Some(at) = at else {
             return Some(panel.into_any_element());
         };
         // Moved as far as it takes to be whole. The shadow around the window is a part of it.
@@ -1062,12 +1066,14 @@ impl Render for PaletteView {
             .on_action(cx.listener(|this, _: &ToggleActions, window, cx| {
                 this.toggle_actions(window, cx);
             }))
-            .on_action(cx.listener(|this, _: &Back, window, cx| this.back(window, cx)))
             .on_action(cx.listener(|this, _: &ShowContextMenu, window, cx| {
                 if this.pushed.is_empty() {
-                    this.open_actions(None, window, cx);
+                    this.toggle_actions(window, cx);
+                } else {
+                    cx.propagate();
                 }
             }))
+            .on_action(cx.listener(|this, _: &Back, window, cx| this.back(window, cx)))
             .relative()
             .size_full()
             .flex()

@@ -134,6 +134,13 @@ fn usual(studio: &mut Studio) -> Result<()> {
     studio.page("shortcuts-bound", WINDOW, |page, _, cx| {
         page.update(cx, |page, cx| page.show_only_bound(true, cx));
     })?;
+    bind("recorder.mark", "F13")?;
+    studio.page("shortcuts-more-modifiers", WINDOW, |page, window, cx| {
+        page.update(cx, |page, cx| page.show_only_bound(true, cx));
+        window.render_frame(cx);
+        window.within("command-recorder.mark").click("options", cx);
+    })?;
+    bind("recorder.mark", "Ctrl+F10")?;
     studio.page("shortcuts-empty", WINDOW, |_, window, cx| {
         window.press(rizzy_deck::mod_key!("f"), cx);
         window.input("coffee", cx);
@@ -158,7 +165,7 @@ fn usual(studio: &mut Studio) -> Result<()> {
             match binding.id.as_str() {
                 "command:palette.toggle" => binding.state = BindingState::WaitingForUser,
                 "command:recorder.toggle" => {
-                    binding.effective = "Meta+Shift+R".parse().ok();
+                    binding.keys = vec!["Meta+Shift+R".parse().unwrap()];
                     binding.effective_text = Some("Meta+Shift+R".into());
                 }
                 "command:mixer.open" => {

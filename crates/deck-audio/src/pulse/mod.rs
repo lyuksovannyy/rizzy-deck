@@ -8,6 +8,11 @@
 //!   are gone when the stream is dropped.
 //! - The recording of what another device plays (a monitor source) is *passive*: it does not keep that
 //!   device awake. While no application plays into it, nothing arrives and nothing has to be done.
+//!   PipeWire answers the request for a stream only when it runs for the first time, and drops the
+//!   stream without a word when that takes longer than 35 seconds. So the device is woken for a moment
+//!   while a passive recording is opened, and no stream counts as open before the server said so. The
+//!   thread of the recording waits for that, so that a server that links nothing yet holds up neither
+//!   the other streams nor the end of the mixer.
 //! - An output that had nothing but silence for ten seconds is paused, and the next sound starts it.
 //!
 //! Run on PipeWire.
@@ -41,6 +46,8 @@ struct Known {
     format: AudioFormat,
     map: ChannelMap,
     is_loopback: bool,
+    /// It is an input that delivers audio to whoever records it, as of the last listing.
+    is_running: bool,
 }
 
 /// The devices of the sound server.
@@ -49,6 +56,8 @@ pub struct PulseBackend {
     /// Asks for the devices. Closed after an error, and opened again by the next question.
     connection: Option<Connection>,
     known: Vec<Known>,
+    /// The server is PipeWire, as opposed to PulseAudio itself.
+    is_pipewire: bool,
 }
 
 impl PulseBackend {
@@ -65,6 +74,8 @@ impl PulseBackend {
         let server: protocol::ServerInfo = connection.ask(&Command::GetServerInfo)?;
         let sinks: protocol::SinkInfoList = connection.ask(&Command::GetSinkInfoList)?;
         let sources: protocol::SourceInfoList = connection.ask(&Command::GetSourceInfoList)?;
+        let name = server.server_name.as_deref().map(CStr::to_string_lossy);
+        self.is_pipewire = name.is_some_and(|name| name.contains("PipeWire"));
         self.known.clear();
         let mut list = Vec::new();
         let mut add = |name: &CStr,
@@ -72,7 +83,8 @@ impl PulseBackend {
                        spec: SampleSpec,
                        map: ChannelMap,
                        direction,
-                       is_loopback| {
+                       is_loopback,
+                       is_running| {
             let id = DeviceId::new(format!("{HOST}{}", name.to_string_lossy()));
             let format = AudioFormat::new(spec.sample_rate, u16::from(spec.channels));
             let default = match direction {
@@ -93,12 +105,21 @@ impl PulseBackend {
                 format,
                 map,
                 is_loopback,
+                is_running,
             });
         };
         for sink in &sinks {
             let (spec, map) = (sink.sample_spec, sink.channel_map);
             let description = sink.description.as_deref();
-            add(&sink.name, description, spec, map, Direction::Output, false);
+            add(
+                &sink.name,
+                description,
+                spec,
+                map,
+                Direction::Output,
+                false,
+                false,
+            );
         }
         for source in &sources {
             let (spec, map) = (source.sample_spec, source.channel_map);
@@ -111,6 +132,7 @@ impl PulseBackend {
                 map,
                 Direction::Input,
                 is_loopback,
+                source.state == protocol::SourceState::Running,
             );
         }
         Ok(DeviceList(list))
@@ -160,8 +182,16 @@ impl Backend for PulseBackend {
         let result = self.list();
         if result.is_err() {
             self.connection = None;
+            for known in &mut self.known {
+                known.is_running = false;
+            }
         }
         result
+    }
+
+    fn is_delivering(&self, id: &DeviceId) -> bool {
+        self.known(id, Direction::Input)
+            .is_ok_and(|known| known.is_running)
     }
 
     fn format(&mut self, id: &DeviceId, direction: Direction) -> Result<AudioFormat, AudioError> {
@@ -178,7 +208,7 @@ impl Backend for PulseBackend {
         let (format, passive) = (request.format, known.is_loopback);
         let mut props = properties(c"Mixer input");
         if passive {
-            // For PipeWire, which does not know the flag below.
+            // For PipeWire. The flag below, which is PulseAudio's word for it, does the same there today.
             props.set_bytes(c"node.passive", c"true".to_bytes_with_nul());
             sink.health().set_pausing();
         }
@@ -204,25 +234,44 @@ impl Backend for PulseBackend {
             props,
             ..Default::default()
         };
+        // PipeWire answers once the stream runs, which a passive one does only when the device does.
+        let waker = (passive && self.is_pipewire).then(|| protocol::RecordStreamParams {
+            flags: StreamFlags {
+                no_inhibit_auto_suspend: false,
+                ..params.flags
+            },
+            props: properties(c"Waking a device"),
+            ..params.clone()
+        });
         let mut connection = Connection::open()?;
-        let command = Command::CreateRecordStream(params);
-        // PipeWire answers once the stream runs, which a passive one does when somebody plays.
-        let (channel, creation) = if passive {
-            (connection::CONTROL, Some(connection.send(&command)?))
+        let creation = connection.send(&Command::CreateRecordStream(params))?;
+        let version = connection.version;
+        let (channel, opening) = if passive {
+            let waker = match waker {
+                Some(params) => {
+                    let mut waker = Connection::open()?;
+                    waker.send(&Command::CreateRecordStream(params))?;
+                    Some(waker)
+                }
+                None => None,
+            };
+            sink.health().set_opening();
+            let opening = stream::Opening::new(creation, waker.map(|waker| waker.socket));
+            (connection::CONTROL, Some(opening))
         } else {
-            let reply: protocol::CreateRecordStreamReply = connection.ask(&command)?;
+            let reply: protocol::CreateRecordStreamReply = connection.answer(creation)?;
             (reply.channel, None)
         };
         let stream = stream::Stream {
             channel,
             format,
-            version: connection.version,
+            version,
             requested: 0,
         };
         Ok(OpenStream::new(stream::record(
             connection.socket,
             stream,
-            creation,
+            opening,
             sink,
         )?))
     }

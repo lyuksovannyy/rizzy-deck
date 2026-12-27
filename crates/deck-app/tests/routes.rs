@@ -1,5 +1,7 @@
 //! Drives the routes of the Mixer page the way a user does, over applications that are made up.
 
+#[path = "support/menu.rs"]
+mod menu;
 #[path = "support/sound.rs"]
 mod sound;
 
@@ -11,6 +13,7 @@ use deck_routing::{
 };
 use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
 use gpui_kit::{AnyWindowHandle, App, AppContext as _, Entity, TestAppContext, Window};
+use menu::Menus;
 use rizzy_deck::pages::mixer::routes::RoutesView;
 use rizzy_deck::pages::mixer::{MixerPage, Tab};
 use rizzy_deck::services::headless::{FakeSound, Headless, settle};
@@ -831,4 +834,87 @@ fn click_at(window: &mut Window, position: gpui_kit::Point<gpui_kit::Pixels>, cx
         click_count: 1,
     };
     window.dispatch_event(up.to_platform_input(), cx);
+}
+
+#[gpui_kit::test]
+fn a_right_click_opens_what_can_be_done_with_a_route(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let stage = open(folder.path(), cx);
+    let menus = Menus(stage.window);
+    let app = deck_routing::AppRef {
+        name: "Celeste".into(),
+        binary: "celeste".into(),
+        ..Default::default()
+    };
+    let source = RouteSource::App { app, title: None };
+    stage.save(source.clone(), microphone("Podcast"));
+    stage.save(source, microphone("Second"));
+    settle(cx, "the routes", |cx| {
+        let mut found = false;
+        stage.act(cx, |window, _| {
+            found = window.try_find(("route", 1_usize)).is_some();
+        });
+        found
+    });
+    let of_route = [
+        "Turn off",
+        "Mute",
+        "Hear Celeste where it usually plays",
+        "Mono: the same on both sides",
+        "Rename\u{2026}",
+        "Change source or destination\u{2026}",
+        "Remove",
+    ];
+    for index in [0, 1] {
+        stage.settle_health(cx, "the sound", &RouteHealth::Active);
+        menus.check(cx, ("route", index as usize), &of_route);
+    }
+    menus.check_keys(cx, &of_route);
+    stage.act(cx, |window, _| {
+        let row = window.find(("route", 1_usize));
+        assert_eq!(row.focused(), Some(true), "it is selected");
+    });
+    stage.control(cx, 0, "route-menu");
+    assert_eq!(menus.items(cx), of_route);
+    stage.press(cx, "escape");
+
+    // What the row has buttons for, twice, so that it is as before.
+    let state = || {
+        let route = stage.config().routes[1].clone();
+        (route.enabled, route.muted, route.keep_audible)
+    };
+    let before = state();
+    for (item, back, then) in [
+        ("Turn off", "Turn on", (!before.0, before.1, before.2)),
+        ("Mute", "Mute", (before.0, !before.1, before.2)),
+        (of_route[2], of_route[2], (before.0, before.1, !before.2)),
+    ] {
+        menus.take(cx, ("route", 1_usize), item);
+        assert_eq!(state(), then, "{item}");
+        menus.take(cx, ("route", 1_usize), back);
+        assert_eq!(state(), before, "{back}");
+    }
+    let first = &stage.config().routes[0];
+    assert!(first.enabled && !first.muted);
+
+    menus.take(cx, ("route", 1_usize), of_route[3]);
+    let mono = || {
+        stage
+            .config()
+            .routes
+            .iter()
+            .map(|r| r.mono)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(mono(), [false, true]);
+    menus.take(cx, ("route", 1_usize), of_route[4]);
+    stage.press(cx, "secondary-a");
+    stage.type_and_take(cx, "Quiet");
+    assert_eq!(stage.config().routes[1].name, "Quiet");
+    menus.take(cx, ("route", 0_usize), "Remove");
+    assert_eq!(stage.config().routes.len(), 1);
+    stage.click(cx, "undo-removal");
+    assert_eq!(stage.config().routes.len(), 2);
+    menus.take(cx, ("route", 0_usize), of_route[5]);
+    assert!(stage.editor(cx, |_| ()).is_some());
 }

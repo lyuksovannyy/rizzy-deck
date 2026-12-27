@@ -3,7 +3,7 @@
 use crate::pages::settings::{SettingControl, SettingValues};
 use crate::services::{Extensions, Services};
 use crate::theme::{ActiveTokens as _, u};
-use crate::ui::ROW_INSET;
+use crate::ui::{EntryMenu as _, ROW_INSET};
 use deck_core::serde_json;
 use deck_core::settings::SettingDescriptor;
 use deck_core::toml;
@@ -173,7 +173,13 @@ impl SettingsView {
                             )
                         }),
                 )
-                .child(control.clone());
+                .child(control.clone())
+                .entry_menu_of(
+                    control.downgrade(),
+                    None,
+                    |_, _, _| {},
+                    |control, menu, _, cx| SettingControl::menu(control, menu, cx),
+                );
             div()
                 .when(index > 0, |this| {
                     this.child(div().h(px(1.0)).mx(u(ROW_INSET)).bg(tokens.separator))

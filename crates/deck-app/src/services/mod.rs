@@ -11,7 +11,7 @@
 //!    into,
 //! 2. [`Soundboard`], whose player is a source of the mixer, then [`Audio`] and [`Routes`],
 //! 3. [`Media`]: the screens, and Discord if [`ExperimentalSettings`] say so, then [`Recorder`], then
-//!    [`VirtualCamera`]. [`Playback`] has nothing to start,
+//!    [`VirtualCamera`]. [`Playback`] and [`Exports`] have nothing to start,
 //! 4. [`Input`], then [`Macros`], which press keys through it,
 //! 5. [`Typing`], which follows the focused window, and [`Clipboard`], which pastes through
 //!    [`Input`], too,
@@ -30,6 +30,7 @@ mod diagnostics;
 mod discord_channels;
 mod emoji;
 mod experimental;
+mod exports;
 mod extensions;
 mod finder;
 mod fix_layout;
@@ -78,6 +79,7 @@ pub use diagnostics::{Diagnostic, Diagnostics, Severity};
 pub use discord_channels::DiscordChannels;
 pub use emoji::{Emoji, EmojiSettings, StyleRows};
 pub use experimental::ExperimentalSettings;
+pub use exports::{Export, ExportId, ExportState, ExportWork, Exports};
 pub use extensions::Extensions;
 pub(crate) use extensions::{Chosen, ROW_PREFIX};
 pub use finder::{Calculator, CalculatorSettings, Finder};
@@ -99,7 +101,7 @@ pub use notify::{Level, Notice, Notifier};
 pub use overview::{Condition, ServiceReport};
 pub use playback::{
     EngineOutput, Loaded, MediaMaker, Playback, PlaybackError, PlaybackSettings, PlaybackSystem,
-    PreviewTask, SilentOutput,
+    PreviewTask, SilentOutput, WriterMaker,
 };
 pub use radial::Radial;
 pub use recorder::{Recorder, Use, ffmpeg_command, is_matched, pictures_of, split_source};
@@ -107,8 +109,8 @@ pub use routes::{RouteError, RouteHealth, RouteInfo, RouteMeters, Routes};
 pub use routing::{PlayingApp, Routing, RoutingServiceError};
 pub use shortcuts::{
     BindError, BindingFailure, BindingHealth, BindingId, BindingInfo, Capture, CaptureError,
-    CaptureUpdate, GlobalKeys, KeyUse, OnConflict, OwnedShortcut, ShortcutEvent, ShortcutOwner,
-    Shortcuts,
+    CaptureUpdate, Combinations, GlobalKeys, KeyUse, OnConflict, OwnedShortcut, ShortcutEvent,
+    ShortcutOwner, Shortcuts,
 };
 pub use soundboard::Soundboard;
 pub use state::{ServiceError, ServiceId};
@@ -178,8 +180,10 @@ pub enum Request {
     Notify(Notice),
     /// Put a text on the clipboard.
     Copy(String),
-    /// End the process.
+    /// End the process, after asking about what is not saved.
     Quit,
+    /// End the process without a question: the session ends, and nobody may be there to answer.
+    End,
     /// End the process and start it again, for a service that can only start with it.
     Restart,
     /// Carry out a command of another process and tell it how it went.
@@ -217,6 +221,8 @@ pub struct Services {
     pub recorder: Recorder,
     /// Playing recordings.
     pub playback: Playback,
+    /// What is being saved in the background.
+    pub exports: Exports,
     /// The virtual camera.
     pub camera: VirtualCamera,
     /// Simulated keys, the focused window, the clipboard.
@@ -318,7 +324,13 @@ impl Services {
             &reader,
         );
         let layouts = Layouts::new(&settings, &diagnostics);
-        let playback = Playback::new(&paths, &recorder, &notify);
+        let recording = recorder.clone();
+        let exports = Exports::new(&notify, move || {
+            recording
+                .handle()
+                .is_ok_and(|recorder| recorder.is_recording())
+        });
+        let playback = Playback::new(&paths, &settings, &recorder, &exports, &notify);
         let services = Self {
             notify,
             soundboard: Soundboard::new(&settings, &diagnostics, &states),
@@ -346,6 +358,7 @@ impl Services {
             routes,
             recorder,
             playback,
+            exports,
             extensions,
             finder,
             own_input,
@@ -400,8 +413,11 @@ impl Services {
         // Nothing is opened before a recording is watched, so there is nothing to wait for.
         if let Some(system) = backends.playback.take() {
             self.playback.set(system);
-            let playback = self.playback.clone();
+            let (playback, exports) = (self.playback.clone(), self.exports.clone());
             (self.lifecycle).on_stop(ServiceId::Recorder, STOP_LIMIT, move || {
+                if !exports.finish(STOP_LIMIT / 2) {
+                    log::warn!("a recording was still being saved when the application quit");
+                }
                 playback.finish(STOP_LIMIT);
             });
         }
@@ -649,6 +665,7 @@ impl Services {
     pub fn shutdown(&self) -> Vec<Stopped> {
         // First of all: otherwise it would be heard until the recorder has completed its files.
         self.playback.end();
+        self.exports.end();
         let stopped = self.lifecycle.stop();
         // What was starting undoes itself as soon as it has started.
         if !self.wait_started(STOP_LIMIT) {

@@ -1,0 +1,559 @@
+use super::*;
+use crate::encoder::Backend;
+use crate::ffmpeg::Ffmpeg;
+use crate::takes::fake::{FakeFile, FakeMedia, FakeWriter, picture_number, picture_of};
+use crate::takes::media::{PictureAsk, SoundAsk, SoundInput};
+use crate::takes::{FfmpegMedia, SOUND_RATE};
+use std::process::Stdio;
+
+const SECOND: Duration = Duration::from_secs(1);
+const MS: Duration = Duration::from_millis(1);
+
+fn settings() -> FileSettings {
+    FileSettings::from(&RecorderSettings {
+        encoder: EncoderPreference::Software,
+        quality: Quality::Best,
+        ..RecorderSettings::default()
+    })
+}
+
+fn ask(file: impl Into<PathBuf>, picture: Option<PictureInfo>, trim: Range<u64>) -> WriteAsk {
+    WriteAsk {
+        file: file.into(),
+        file_start: Duration::ZERO,
+        file_end: Some(10 * SECOND),
+        picture,
+        sounds: vec![0],
+        has_all_sounds: true,
+        edit: Arc::new(Edit {
+            start_ms: trim.start,
+            end_ms: Some(trim.end),
+            ..Edit::default()
+        }),
+        length: 10 * SECOND,
+        chapters: None,
+        settings: settings(),
+    }
+}
+
+fn video() -> Option<PictureInfo> {
+    FakeFile::video(64, 48).picture
+}
+
+fn text(args: Vec<OsString>) -> String {
+    let args: Vec<_> = args.iter().map(|arg| arg.to_string_lossy()).collect();
+    args.join(" ")
+}
+
+#[test]
+fn only_what_is_cut_is_encoded() {
+    let way = |picture, trim: Range<u64>, change: &dyn Fn(&mut WriteAsk)| {
+        let mut ask = ask("/x.mkv", picture, trim);
+        change(&mut ask);
+        ask.way()
+    };
+    let nothing = |_: &mut WriteAsk| {};
+    assert_eq!(way(video(), 0..10_000, &nothing), Way::Keep);
+    assert_eq!(way(video(), 0..9000, &nothing), Way::Encode);
+    assert_eq!(way(video(), 1000..10_000, &nothing), Way::Encode);
+    // It came after the start and went before the end.
+    let inside = |ask: &mut WriteAsk| {
+        ask.file_start = 3 * SECOND;
+        ask.file_end = Some(5 * SECOND);
+    };
+    assert_eq!(way(video(), 0..6000, &inside), Way::Keep);
+    assert_eq!(way(video(), 2000..6000, &inside), Way::Move);
+    assert_eq!(way(None, 2000..6000, &inside), Way::Encode);
+    assert_eq!(way(video(), 3001..6000, &inside), Way::Encode);
+    // One whose end is not known is cut if there is a trim at all.
+    let endless = |ask: &mut WriteAsk| ask.file_end = None;
+    assert_eq!(way(video(), 0..10_000, &endless), Way::Keep);
+    assert_eq!(way(video(), 0..9999, &endless), Way::Encode);
+    // Without one of its sounds, and smaller.
+    let fewer = |ask: &mut WriteAsk| ask.has_all_sounds = false;
+    assert_eq!(way(video(), 0..10_000, &fewer), Way::Move);
+    let smaller = |ask: &mut WriteAsk| {
+        ask.settings.video.size = Some(CanvasSize::new(33, 25));
+    };
+    assert_eq!(way(video(), 0..10_000, &smaller), Way::Encode);
+    let mut small = ask("/x.mkv", video(), 0..10_000);
+    smaller(&mut small);
+    assert_eq!(small.new_size(), Some(CanvasSize::new(32, 24)));
+}
+
+#[test]
+fn times_of_the_new_file() {
+    let mut late = ask("/x.mkv", video(), 2000..8000);
+    late.file_start = 3 * SECOND;
+    late.file_end = Some(7 * SECOND);
+    assert_eq!((late.new_start(), late.new_length()), (SECOND, 5 * SECOND));
+    late.picture = None;
+    assert_eq!(late.new_start(), Duration::ZERO);
+}
+
+#[test]
+fn command_lines() {
+    let encoder = |backend| Encoder {
+        backend,
+        codec: VideoCodec::H264,
+        device: (backend == Backend::Vaapi).then(|| "/dev/dri/renderD128".into()),
+    };
+    // The 61st picture begins at 1016.7 ms, which is 1016 in the edit.
+    let mut cut = ask("/a b/x.mkv", video(), 1016..5000);
+    let args = text(encode_args(
+        &cut,
+        Some(&encoder(Backend::Software)),
+        None,
+        Path::new("y.mkv"),
+    ));
+    let wanted = "-noaccurate_seek -seek_timestamp 1 -ss 0.016000 -copyts -i file:/a b/x.mkv \
+                  -filter_complex [0:V:0]settb=AVTB,setpts='max(PTS-1000,1016166)',\
+                  fps=60:start_time=1.016666:round=up,tpad=stop=-1:stop_mode=clone,\
+                  trim=end_frame=239,settb=AVTB,setpts='max(PTS-1016000,0)',\
+                  scale=64:48:out_color_matrix=bt709:out_range=tv,format=nv12[v];\
+                  [0:a:0]atrim=start=1.016000:end=5.000000,asetpts=PTS-1.016000/TB,\
+                  aresample=async=1:min_hard_comp=0.01:first_pts=0,asetnsamples=n=1024:p=0[a0] \
+                  -map [v] -c:v libx264";
+    assert!(args.starts_with(wanted), "{args}");
+    assert!(
+        args.contains("-fps_mode passthrough") && !args.contains("vfr"),
+        "{args}"
+    );
+    assert!(args.contains("-map_chapters -1") && args.contains("-c:a aac -b:a 192k"));
+    assert!(args.ends_with("-f matroska file:y.mkv"), "{args}");
+
+    // A stream has one filter, also where the encoder brings its own.
+    cut.chapters = Some(";FFMETADATA1".into());
+    let args = text(encode_args(
+        &cut,
+        Some(&encoder(Backend::Vaapi)),
+        None,
+        Path::new("y.mp4"),
+    ));
+    assert!(args.starts_with("-init_hw_device vaapi=gpu:"), "{args}");
+    assert!(
+        args.contains("format=nv12,hwupload[v]") && !args.contains("-vf"),
+        "{args}"
+    );
+    assert!(args.contains("-f ffmetadata -i pipe:0") && args.contains("-map_chapters 1"));
+    assert!(args.contains("-movflags +faststart"));
+
+    let mut moved = ask("/x.mkv", video(), 2000..10_000);
+    moved.file_start = 3 * SECOND;
+    let args = text(move_args(&moved, Path::new("y.mkv")));
+    let wanted = "-itsoffset -2.000000 -copyts -i file:/x.mkv -map 0:V:0 -map 0:a:0";
+    assert!(
+        args.starts_with(wanted) && args.contains("-c copy"),
+        "{args}"
+    );
+
+    let sound = ask("/x.wav", None, 0..5000);
+    let args = text(encode_args(
+        &sound,
+        None,
+        Some("pcm_s16le"),
+        Path::new("y.wav"),
+    ));
+    assert!(
+        args.contains("-c:a pcm_s16le") && args.contains("-f wav"),
+        "{args}"
+    );
+    let args = text(encode_args(&sound, None, None, Path::new("y.flac")));
+    assert!(
+        args.contains("-c:a flac") && !args.contains("sample_fmt"),
+        "{args}"
+    );
+}
+
+#[test]
+fn an_edited_file_keeps_its_format_if_it_can_be_written() {
+    let of = |name: &str, has_pictures| extension_for(Path::new(name), has_pictures);
+    assert_eq!(
+        [of("a.mkv", true), of("a.MP4", true), of("a.webm", true)],
+        ["mkv", "mp4", "mkv"]
+    );
+    assert_eq!(
+        [of("a.OGG", false), of("a.wav", false), of("a.mka", false)],
+        ["ogg", "wav", "flac"]
+    );
+}
+
+#[test]
+fn a_file_is_there_when_it_is_complete_or_not_at_all() {
+    let dir = tempfile::tempdir().unwrap();
+    let (from, to) = (dir.path().join("x.mkv"), dir.path().join("y.mkv"));
+    let media = FakeMedia::default();
+    let write = |ask: &WriteAsk, writer: &FakeWriter, to: &Path, halt: &Halt| {
+        write_file(&media, writer, ask, to, halt, &mut |_| {})
+    };
+    let names = || {
+        let files = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|file| file.unwrap().file_name());
+        let mut names: Vec<_> = files.map(|name| name.into_string().unwrap()).collect();
+        names.sort();
+        names
+    };
+    fs::write(&from, "the original").unwrap();
+    fs::write(&to, "another one").unwrap();
+    let kept = ask(&from, video(), 0..10_000);
+    let cut = ask(&from, video(), 1000..5000);
+    let halt = Halt::default();
+
+    // It fails, it writes something else than it should, and it is stopped on the way.
+    let writer = FakeWriter::new(&media);
+    writer.fail_at(1);
+    assert!(write(&cut, &writer, &to, &halt).is_err());
+    let writer = FakeWriter::new(&media);
+    writer.write_wrong();
+    let error = write(&cut, &writer, &to, &halt).unwrap_err();
+    assert!(matches!(error, RecorderError::BadFile { .. }), "{error}");
+    let writer = FakeWriter::new(&media);
+    writer.stop_at(1, &halt);
+    let error = write(&cut, &writer, &to, &halt).unwrap_err();
+    assert!(matches!(error, RecorderError::Closed), "{error}");
+    let error = write(&kept, &writer, &to, &halt).unwrap_err();
+    assert!(matches!(error, RecorderError::Closed), "{error}");
+    let mut late = cut.clone();
+    Arc::make_mut(&mut late.edit).fade_in_ms = 5;
+    let error = write(&late, &writer, &to, &Halt::default()).unwrap_err();
+    assert!(matches!(error, RecorderError::NotYet(_)), "{error}");
+    assert_eq!(fs::read_to_string(&to).unwrap(), "another one");
+    assert_eq!(names(), ["x.mkv", "y.mkv"]);
+
+    let halt = Halt::default();
+    let writer = FakeWriter::new(&media);
+    write(&kept, &writer, &to, &halt).unwrap();
+    assert_eq!(fs::read_to_string(&to).unwrap(), "the original");
+    assert_eq!(writer.asked().len(), 0);
+    // Over the file that is read.
+    write(&cut, &writer, &from, &halt).unwrap();
+    assert_ne!(fs::read_to_string(&from).unwrap(), "the original");
+    assert_eq!(names(), ["x.mkv", "y.mkv"]);
+
+    // Somebody has a file with the name that this one has meanwhile.
+    fs::write(dir.path().join("y.part.mkv"), "mine").unwrap();
+    writer.fail_at(writer.asked().len() + 1);
+    assert!(write(&cut, &writer, &to, &halt).is_err());
+    write(&cut, &writer, &to, &halt).unwrap();
+    assert_eq!(names(), ["x.mkv", "y.mkv", "y.part.mkv"]);
+    let theirs = fs::read_to_string(dir.path().join("y.part.mkv")).unwrap();
+    assert_eq!(theirs, "mine");
+}
+
+// The tests below run ffmpeg on files that they make themselves in a temporary folder.
+
+fn real() -> (FfmpegMedia, FfmpegWriter) {
+    let ffmpeg = Ffmpeg::locate(None).unwrap();
+    let writer = FfmpegWriter::new(EncoderCatalog::new(ffmpeg.clone()));
+    (FfmpegMedia::new(ffmpeg), writer)
+}
+
+/// All of the file could be read, whatever ffmpeg says to itself.
+fn write_whole(
+    media: &FfmpegMedia,
+    writer: &FfmpegWriter,
+    ask: &WriteAsk,
+    to: &Path,
+    progress: &mut dyn FnMut(f32),
+) {
+    let written = write_file(media, writer, ask, to, &Halt::default(), progress).unwrap();
+    assert_eq!(written, Written::default(), "{}", ask.file.display());
+}
+
+/// Ten seconds of pictures that say their number, 60 per second at `times`, with a sound that clicks once a
+/// second, encoded as the recorder does.
+fn film(media: &FfmpegMedia, file: &Path, filter: &str, sound: &str) {
+    let mut command = media.ffmpeg().command();
+    command.args("-f rawvideo -pix_fmt nv12 -s 64x48 -r 60 -i pipe:0".split(' '));
+    command.args(["-f", "lavfi", "-i", CLICKS, "-vf", filter]);
+    command.args("-fps_mode passthrough -c:v libx264 -crf 10 -bf 3 -g 120".split(' '));
+    command.args(sound.split(' ')).args(["-shortest"]).arg(file);
+    let mut child = command.stdin(Stdio::piped()).spawn().unwrap();
+    let mut pipe = child.stdin.take().unwrap();
+    for number in 0..600 {
+        pipe.write_all(picture_of(number, 64, 48).data()).unwrap();
+    }
+    drop(pipe);
+    assert!(child.wait().unwrap().success());
+}
+
+/// 20 ms of a tone at every full second.
+const CLICKS: &str = "aevalsrc=exprs='0.5*sin(2*PI*1000*t)*lt(mod(t,1),0.02)':s=48000:d=10,\
+                      aformat=channel_layouts=stereo";
+
+/// The picture at each of these times.
+fn pictures(media: &FfmpegMedia, file: &Path, times: &[u64]) -> Vec<u16> {
+    let rate = FrameRate::whole(1000);
+    let look = |ms: &u64| {
+        let ask = PictureAsk {
+            file: file.to_owned(),
+            file_start: Duration::ZERO,
+            at: Duration::from_millis(*ms),
+            rate,
+            size: CanvasSize::new(64, 48),
+            use_hardware: false,
+        };
+        let picture = media.pictures(&ask).unwrap().next().unwrap().unwrap();
+        picture_number(&picture).unwrap()
+    };
+    times.iter().map(look).collect()
+}
+
+/// When clicks begin, in milliseconds.
+fn clicks(media: &FfmpegMedia, file: &Path, length: Duration) -> Vec<f64> {
+    let sound = SoundInput {
+        file: file.to_owned(),
+        stream: 0,
+        file_start: Duration::ZERO,
+    };
+    let ask = SoundAsk {
+        at: Duration::ZERO,
+        sounds: vec![sound],
+    };
+    let frames = (length.as_secs_f64() * f64::from(SOUND_RATE)) as usize;
+    let mut out = vec![0.0; 2 * frames];
+    media.sounds(&ask).unwrap().read(&mut out).unwrap();
+    let mut found: Vec<f64> = Vec::new();
+    let mut quiet = usize::MAX / 2;
+    for (n, stereo) in out.chunks(2).enumerate() {
+        if stereo[0].abs() > 0.05 {
+            if quiet > 4800 {
+                found.push(n as f64 / 48.0);
+            }
+            quiet = 0;
+        } else {
+            quiet += 1;
+        }
+    }
+    found
+}
+
+#[test]
+#[ignore = "needs ffmpeg; private: only files it makes itself"]
+fn a_cut_is_exact_in_picture_and_sound() {
+    let dir = tempfile::tempdir().unwrap();
+    let (media, writer) = real();
+    for (name, sound) in [
+        ("x.mkv", "-c:a aac"),
+        ("x.mp4", "-c:a aac"),
+        ("opus.mkv", "-c:a libopus"),
+        ("flac.mkv", "-c:a flac"),
+    ] {
+        let from = dir.path().join(name);
+        film(&media, &from, "null", sound);
+        // Off the grid of the pictures, between key frames: picture 201 begins at 3350, and 202 at 3367 ms.
+        let mut ask = ask(&from, video(), 3360..7655);
+        if let Some(codec) = [AudioCodec::Opus, AudioCodec::Flac]
+            .into_iter()
+            .find(|codec| name.starts_with(&codec.name().to_lowercase()))
+        {
+            ask.settings.sound.codec = codec;
+        }
+        let to = dir.path().join(format!("cut {name}"));
+        let mut heard = Vec::new();
+        let mut progress = |done| heard.push(done);
+        write_whole(&media, &writer, &ask, &to, &mut progress);
+        let probe = media.probe(&to, &Halt::default()).unwrap();
+        let end = probe.end.unwrap();
+        assert!(end.abs_diff(4295 * MS) <= 25 * MS, "{name} ends at {end:?}");
+        assert_eq!(probe.sounds, 1);
+        // Picture n begins at n / 60 - 3.36 s, as exactly as Matroska can say.
+        let found = pictures(&media, &to, &[0, 5, 10, 21, 26, 640, 4270, 4400]);
+        assert_eq!(found, [201, 201, 202, 202, 203, 240, 457, 459], "{name}");
+        let found = clicks(&media, &to, 4 * SECOND);
+        let wanted = [640.0, 1640.0, 2640.0, 3640.0];
+        assert_eq!(found.len(), 4, "{name}: {found:?}");
+        for (found, wanted) in found.iter().zip(wanted) {
+            assert!(
+                (found - wanted).abs() < 2.0,
+                "{name}: {found} instead of {wanted}"
+            );
+        }
+        assert!(heard.last().is_some_and(|last| *last > 0.9), "{heard:?}");
+    }
+}
+
+#[test]
+#[ignore = "needs ffmpeg; private: only files it makes itself"]
+fn what_stands_still_is_held_to_the_end() {
+    let dir = tempfile::tempdir().unwrap();
+    let (media, writer) = real();
+    let (from, to) = (dir.path().join("x.mkv"), dir.path().join("y.mkv"));
+    // Nothing new between the pictures 59 and 60, for four seconds.
+    film(
+        &media,
+        &from,
+        "setpts='if(lt(N,60),N,N+240)/60/TB'",
+        "-c:a aac",
+    );
+    let ask = ask(&from, video(), 2000..4000);
+    write_whole(&media, &writer, &ask, &to, &mut |_| {});
+    let end = media.probe(&to, &Halt::default()).unwrap().end.unwrap();
+    assert!(end.abs_diff(2 * SECOND) <= 25 * MS, "{end:?}");
+    assert_eq!(pictures(&media, &to, &[0, 1000, 1990]), [59; 3]);
+}
+
+#[test]
+#[ignore = "needs ffmpeg; private: only files it makes itself"]
+fn a_file_that_came_later_moves_without_loss() {
+    let dir = tempfile::tempdir().unwrap();
+    let (media, writer) = real();
+    let (from, late) = (dir.path().join("x.mkv"), dir.path().join("late.mkv"));
+    film(&media, &from, "null", "-c:a aac");
+    let mut command = media.ffmpeg().command();
+    command
+        .args(["-itsoffset", "5", "-copyts", "-i"])
+        .arg(&from);
+    command.args("-map 0 -c copy".split(' ')).arg(&late);
+    assert!(command.status().unwrap().success());
+    let end = media.probe(&late, &Halt::default()).unwrap().end;
+    let mut ask = ask(&late, video(), 3000..20_000);
+    (ask.file_start, ask.file_end, ask.length) = (5 * SECOND, end, 20 * SECOND);
+    assert_eq!(ask.way(), Way::Move);
+    let to = dir.path().join("y.mkv");
+    write_whole(&media, &writer, &ask, &to, &mut |_| {});
+    let moved = media.probe(&to, &Halt::default()).unwrap().end.unwrap();
+    assert!(moved.abs_diff(12 * SECOND) <= 50 * MS, "{moved:?}");
+    assert_eq!(pictures(&media, &to, &[2000, 3000, 5000]), [0, 60, 180]);
+    let found = clicks(&media, &to, 4 * SECOND);
+    assert!((found[1] - 3000.0).abs() < 3.0, "{found:?}");
+
+    // And cut in the middle of what came later, or before it.
+    for (start, times, wanted, click) in [
+        (6500, [0, 500, 1500], [90, 120, 180], 500.0),
+        (4500, [500, 1000, 2000], [0, 30, 90], 500.0),
+    ] {
+        let edit = Edit {
+            start_ms: start,
+            end_ms: Some(14_000),
+            ..Edit::default()
+        };
+        ask.edit = Arc::new(edit);
+        assert_eq!(ask.way(), Way::Encode);
+        write_whole(&media, &writer, &ask, &to, &mut |_| {});
+        assert_eq!(pictures(&media, &to, &times), wanted, "from {start}");
+        let found = clicks(&media, &to, 4 * SECOND);
+        assert!((found[0] - click).abs() < 3.0, "from {start}: {found:?}");
+    }
+}
+
+#[test]
+#[ignore = "needs ffmpeg; private: only files it makes itself"]
+fn every_format_of_sound_is_cut_at_the_sample() {
+    let dir = tempfile::tempdir().unwrap();
+    let (media, writer) = real();
+    for format in AudioFileFormat::ALL {
+        for (depth, rate) in [(BitDepth::Bits16, 44_100), (BitDepth::Bits24, 48_000)] {
+            let name = format!("{rate}.{}", format.extension());
+            let from = dir.path().join(&name);
+            let mut command = media.ffmpeg().command();
+            command.args(["-f", "lavfi", "-i", CLICKS]);
+            let rate = match format {
+                AudioFileFormat::Ogg | AudioFileFormat::Opus => 48_000,
+                _ => rate,
+            };
+            command.args(["-ar", &rate.to_string()]);
+            command
+                .args(format.codec_args(192, depth))
+                .args(format.container_args());
+            assert!(command.arg(&from).status().unwrap().success());
+            let mut ask = ask(&from, None, 2345..7655);
+            ask.file_end = media.probe(&from, &Halt::default()).unwrap().end;
+            let to = dir.path().join(format!("cut {name}"));
+            write_whole(&media, &writer, &ask, &to, &mut |_| {});
+            let end = media.probe(&to, &Halt::default()).unwrap().end.unwrap();
+            assert!(end.abs_diff(5310 * MS) <= 60 * MS, "{name} ends at {end:?}");
+            let found = clicks(&media, &to, 5 * SECOND);
+            let wanted = [655.0, 1655.0, 2655.0, 3655.0, 4655.0];
+            assert_eq!(found.len(), 5, "{name}: {found:?}");
+            for (found, wanted) in found.iter().zip(wanted) {
+                assert!(
+                    (found - wanted).abs() < 2.0,
+                    "{name}: {found} instead of {wanted}"
+                );
+            }
+            // It is as exact as it was.
+            let args = ["-loglevel", "info", "-i"].map(OsString::from);
+            let args = args.into_iter().chain([input(&to)]);
+            let said = media
+                .ffmpeg()
+                .ask("looking", args, 9 * SECOND, |_| {})
+                .unwrap()
+                .stderr;
+            let says = |what: &str| said.contains(what);
+            assert!(says(&format!("{rate} Hz")), "{name}: {said}");
+            if format == AudioFileFormat::Flac {
+                assert_eq!(says("s32 (24 bit)"), depth == BitDepth::Bits24, "{said}");
+            }
+            if format == AudioFileFormat::Wav {
+                assert_eq!(says("pcm_s24le"), depth == BitDepth::Bits24, "{said}");
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "needs ffmpeg; private: only files it makes itself"]
+fn an_encoder_that_hangs_is_replaced() {
+    let dir = tempfile::tempdir().unwrap();
+    let (media, mut writer) = real();
+    writer.patience = 3 * SECOND;
+    let (from, to) = (dir.path().join("x.wav"), dir.path().join("y.m4a"));
+    let mut command = media.ffmpeg().command();
+    command.args(["-f", "lavfi", "-i", CLICKS, "-ac", "1"]);
+    assert!(command.arg(&from).status().unwrap().success());
+    // With ffmpeg 9.1, this needs the second try. Newer ones may have been repaired.
+    let mut ask = ask(&from, None, 3360..7655);
+    ask.settings.sound.rate = Some(SampleRate::Hz48000);
+    write_whole(&media, &writer, &ask, &to, &mut |_| {});
+    assert_eq!(clicks(&media, &to, 4 * SECOND).len(), 4);
+}
+
+#[test]
+#[ignore = "needs ffmpeg; private: only files it makes itself"]
+fn a_video_can_be_made_smaller_and_slower_and_be_stopped() {
+    let dir = tempfile::tempdir().unwrap();
+    let (media, writer) = real();
+    let (from, to) = (dir.path().join("x.mkv"), dir.path().join("y.mp4"));
+    film(&media, &from, "null", "-c:a aac");
+    let mut ask = ask(&from, video(), 1000..5000);
+    ask.settings.video.size = Some(CanvasSize::new(33, 25));
+    ask.settings.video.rate = Some(FrameRate::FPS_30);
+    ask.settings.video.codec = VideoCodec::Hevc;
+    ask.settings.sound.rate = Some(SampleRate::Hz44100);
+    ask.chapters =
+        Some(";FFMETADATA1\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=0\nEND=4000\ntitle=Here\n".into());
+    // The encoder for this format does not take pictures as small as that, so it is H.264.
+    write_whole(&media, &writer, &ask, &to, &mut |_| {});
+    let picture = media.probe(&to, &Halt::default()).unwrap().picture.unwrap();
+    assert_eq!((picture.width, picture.height), (32, 24));
+    assert_eq!(picture.fps, Some(FrameRate::FPS_30));
+
+    fs::remove_file(&to).unwrap();
+    // As long as it takes: every picture is there twenty times, large.
+    let big = dir.path().join("big.mkv");
+    let mut command = media.ffmpeg().command();
+    command.args(
+        "-f lavfi -i testsrc=s=2560x1440:r=60:d=30 -c:v libx264 -preset ultrafast".split(' '),
+    );
+    assert!(command.arg(&big).status().unwrap().success());
+    let mut ask = WriteAsk {
+        file: big.clone(),
+        file_end: Some(30 * SECOND),
+        length: 30 * SECOND,
+        sounds: Vec::new(),
+        settings: settings(),
+        ..ask
+    };
+    ask.picture = media.probe(&big, &Halt::default()).unwrap().picture;
+    let halt = Halt::default();
+    let stop = halt.clone();
+    let begun = std::time::Instant::now();
+    let mut progress = move |_| stop.set();
+    let error = write_file(&media, &writer, &ask, &to, &halt, &mut progress).unwrap_err();
+    assert!(matches!(error, RecorderError::Closed), "{error}");
+    assert!(begun.elapsed() < 20 * SECOND);
+    let left = fs::read_dir(dir.path()).unwrap().count();
+    assert_eq!(left, 2, "only the two that were read");
+}

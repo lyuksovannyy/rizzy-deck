@@ -7,12 +7,13 @@ use crate::builtin_keys;
 use crate::shell::page_width;
 use crate::theme::{ActiveTokens as _, radius, text, u};
 use crate::ui::{
-    EmptyState, ICON_GAP, ListRow, ROW_INSET, SearchField, SteadyTooltip as _, confirm,
+    EmptyState, EntryMenu as _, EntryMenus as _, ICON_GAP, ListRow, ROW_INSET, SearchField,
+    SteadyTooltip as _, confirm, does,
 };
 use deck_ai::{ConversationId, ConversationSummary};
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu};
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::tooltip::Tooltip;
@@ -78,6 +79,8 @@ pub struct ConversationList {
     renaming: Option<(ConversationId, Entity<InputState>)>,
     scroll: UniformListScrollHandle,
     focus: FocusHandle,
+    /// Where the open conversation is, for its menu.
+    current_row: FocusHandle,
 }
 
 impl EventEmitter<ListEvent> for ConversationList {}
@@ -112,6 +115,7 @@ impl ConversationList {
             renaming: None,
             scroll: UniformListScrollHandle::new(),
             focus: cx.focus_handle().tab_index(0).tab_stop(true),
+            current_row: cx.focus_handle(),
         }
     }
 
@@ -272,34 +276,13 @@ impl ConversationList {
         } else {
             known.title.clone()
         };
-        let menu = {
-            let (list, known) = (cx.weak_entity(), known.clone());
-            move |menu: PopupMenu| {
-                let (rename, delete) = (list.clone(), list.clone());
-                let (renamed, deleted) = (known.clone(), known.clone());
-                // The keys are for the conversation that is open.
-                let key = |key| selected.then_some(key);
-                menu.item(
-                    menu_item("Rename", key(builtin_keys::RENAME_CHAT.keys), false).on_click(
-                        move |_, window, cx| {
-                            let _ = rename.update(cx, |this, cx| this.rename(&renamed, window, cx));
-                        },
-                    ),
-                )
-                .item(menu_item("Delete\u{2026}", key("Delete"), true).on_click(
-                    move |_, window, cx| {
-                        let _ = delete.update(cx, |this, cx| this.delete(&deleted, window, cx));
-                    },
-                ))
-            }
-        };
         let trailing = if answering {
             Spinner::new()
                 .xsmall()
                 .color(tokens.text_secondary)
                 .into_any_element()
         } else if selected {
-            let menu = menu.clone();
+            let (list, known) = (cx.weak_entity(), known.clone());
             // The Kit draws its ring around the button, where the row cuts it off.
             let ring = tokens.accent;
             icon_button("ai-more", "ellipsis", "More", cx)
@@ -307,7 +290,10 @@ impl ConversationList {
                 .border_1()
                 .border_color(ring.opacity(0.0))
                 .focus_visible(|style| style.border_color(ring))
-                .dropdown_menu(move |popup, _, _| menu(popup))
+                .dropdown_menu(move |menu, _, cx| match list.upgrade() {
+                    Some(list) => chat_menu(menu, &list, &known, cx),
+                    None => menu,
+                })
                 .into_any_element()
         } else {
             div()
@@ -316,7 +302,7 @@ impl ConversationList {
                 .child(age(now_ms().saturating_sub(known.updated_ms)))
                 .into_any_element()
         };
-        let id = known.id.clone();
+        let (id, on_right) = (known.id.clone(), known.id.clone());
         // What is beside the title: the padding, the gap and the age or the button.
         let cut = is_cut(&title, room - 2.0 * ROW_INSET - ICON_GAP - 28.0, window);
         let whole: SharedString = title.clone().into();
@@ -345,7 +331,17 @@ impl ConversationList {
                         cx.emit(ListEvent::Opened);
                     })),
             )
-            .context_menu(move |popup, _, _| menu(popup))
+            .entry_menu_of(
+                cx.weak_entity(),
+                selected.then_some(&self.current_row),
+                // Without saying that one was opened to read it: a narrow page would show that in place of
+                // the list.
+                move |this, window, cx| {
+                    this.open(&on_right, cx);
+                    this.focus.focus(window, cx);
+                },
+                move |list, menu, _, cx| chat_menu(menu, list, &known, cx),
+            )
             .into_any_element()
     }
 }
@@ -435,6 +431,7 @@ impl Render for ConversationList {
                     .aria_label("Chats")
                     .test_support()
                     .track_focus(&self.focus)
+                    .entry_menus(&self.current_row)
                     .relative()
                     .flex_1()
                     .min_h_0()
@@ -448,6 +445,27 @@ impl Render for ConversationList {
                     .when(count > 0, |this| this.vertical_scrollbar(&self.scroll)),
             )
     }
+}
+
+/// What can be done with a conversation.
+fn chat_menu(
+    menu: PopupMenu,
+    list: &Entity<ConversationList>,
+    known: &ConversationSummary,
+    cx: &App,
+) -> PopupMenu {
+    // The keys are for the conversation that is open.
+    let is_open = (list.read(cx).hub.read(cx).current().read(cx)).id() == &known.id;
+    let key = |key| is_open.then_some(key);
+    let (renamed, deleted) = (known.clone(), known.clone());
+    let rename = menu_item("Rename", key(builtin_keys::RENAME_CHAT.keys), false);
+    let delete = menu_item("Delete\u{2026}", key("Delete"), true);
+    menu.item(does(list, rename, move |list, window, cx| {
+        list.rename(&renamed, window, cx);
+    }))
+    .item(does(list, delete, move |list, window, cx| {
+        list.delete(&deleted, window, cx);
+    }))
 }
 
 fn now_ms() -> u64 {

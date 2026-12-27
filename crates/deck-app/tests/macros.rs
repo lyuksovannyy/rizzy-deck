@@ -1,20 +1,24 @@
 //! The Macros page, used as a user does, over stand-ins for the devices.
 
+#[path = "support/menu.rs"]
+mod menu;
+
 use deck_core::command::{Command, Invocation};
 use deck_core::keys::{Key, Modifiers, MouseButton};
 use deck_core::shortcut::{Shortcut, Trigger};
-use deck_hotkeys::{BackendKind, BackendStatus};
+use deck_hotkeys::{BackendKind, BackendStatus, MoreModifiers};
 use deck_input::{
     Backend, FocusedWindow, Point, Recorder, Rect, SimulatedEvent, Simulator, WindowEvents,
     WindowWatcher,
 };
 use deck_macros::{
-    Action, ActionPath, Macro, MacroId, PathSegment, Phase, RepeatCount, TriggerMode,
+    Action, ActionPath, Macro, MacroId, MicRules, PathSegment, Phase, RepeatCount, TriggerMode,
 };
 use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
 use gpui_kit::{
     AnyWindowHandle, App, AppContext as _, Entity, Focusable as _, TestAppContext, Window, px, size,
 };
+use menu::Menus;
 use rizzy_deck::pages::macros::{MacroEditor, MacrosPage};
 use rizzy_deck::services::Backends;
 use rizzy_deck::services::headless::{Headless, settle};
@@ -299,6 +303,43 @@ fn actions_are_added_and_filled_in_from_the_catalog(cx: &mut TestAppContext) {
         "the text",
         |macros| matches!(&macros[0].press[1], Action::TypeText { text, .. } if text == "Hello"),
     );
+}
+
+#[gpui_kit::test]
+fn a_press_is_added_with_its_release_which_follows_its_key(cx: &mut TestAppContext) {
+    let stage = Stage::new(cx, vec![makro("one", "F13", Vec::new())]);
+    stage.open(cx, "one");
+    stage.click(cx, "press-add");
+    stage.input(cx, "press key");
+    stage.press(cx, "enter");
+    let draft = stage.draft(cx);
+    let [Action::KeyDown { key: down }, Action::KeyUp { key: up }] = draft.press.as_slice() else {
+        panic!("{:?}", draft.press);
+    };
+    assert_eq!(down, up);
+
+    // The press is the one that is open.
+    stage.click(cx, "capture-key");
+    for down in [true, false] {
+        stage.app.keys.raw(Trigger::Key(Key::F20), down);
+    }
+    settle(cx, "the key of both", |cx| {
+        let draft = stage.draft(cx);
+        let both = [
+            Action::KeyDown { key: Key::F20 },
+            Action::KeyUp { key: Key::F20 },
+        ];
+        draft.press == both
+    });
+
+    // A release that is added alone stays alone.
+    cx.executor().advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
+    stage.select(cx, 1);
+    stage.press(cx, "a");
+    stage.input(cx, "release key");
+    stage.press(cx, "enter");
+    assert_eq!(stage.draft(cx).press.len(), 3);
 }
 
 #[gpui_kit::test]
@@ -1560,4 +1601,207 @@ fn a_right_click_in_a_narrow_window_stays_in_the_list(cx: &mut TestAppContext) {
     assert!(stage.shows(cx, "macro-name"));
     let editor = stage.editor(cx);
     assert!(editor.read_with(cx, |editor, _| editor.is_testing()));
+}
+
+/// How many further combinations the desktop was asked for, with the macro of the page.
+fn further(stage: &Stage) -> Option<usize> {
+    let bound = stage.app.keys.bound();
+    let mut own = bound.iter().filter(|spec| spec.id.starts_with("macros:"));
+    own.next().map(|spec| spec.also.len())
+}
+
+#[gpui_kit::test]
+fn a_recorded_f13_works_with_more_modifiers_from_the_start(cx: &mut TestAppContext) {
+    let stage = Stage::new(cx, vec![makro("one", "Ctrl+Alt+G", Vec::new())]);
+    stage.open(cx, "one");
+    stage.click(cx, "trigger-summary");
+    assert!(!stage.shows(cx, "more-modifiers"), "not for a letter");
+    let record = |cx: &mut TestAppContext, keys: &str| {
+        stage.click(cx, "record");
+        let keys: Shortcut = keys.parse().unwrap();
+        settle(cx, "the recording", |_| {
+            stage.app.keys.finish_capture(Ok(keys))
+        });
+        settle(cx, "the draft", |cx| {
+            stage.draft(cx).trigger.shortcut == Some(keys)
+        });
+    };
+    record(cx, "F13");
+    assert!(stage.shows(cx, "more-modifiers"));
+    assert!(stage.draft(cx).trigger.more_modifiers);
+    settle(cx, "all combinations", |_| further(&stage) == Some(7));
+    // The user decides otherwise, and the same keys leave it at that.
+    stage.click(cx, "more-modifiers");
+    assert!(!stage.draft(cx).trigger.more_modifiers);
+    settle(cx, "the keys alone", |_| further(&stage) == Some(0));
+    stage.click(cx, "record");
+    settle(cx, "the recording", |_| {
+        stage.app.keys.finish_capture(Ok("F13".parse().unwrap()))
+    });
+    assert!(!stage.draft(cx).trigger.more_modifiers);
+    // Many programs need these, so they start without.
+    record(cx, "Ctrl+F5");
+    assert!(stage.shows(cx, "more-modifiers"));
+    assert!(!stage.draft(cx).trigger.more_modifiers);
+}
+
+#[gpui_kit::test]
+fn an_old_macro_stays_as_it_was(cx: &mut TestAppContext) {
+    let stage = Stage::new(cx, vec![makro("one", "F13", Vec::new())]);
+    settle(cx, "the shortcut", |_| further(&stage) == Some(0));
+    let draft = library(&stage.app);
+    assert!(!draft[0].trigger.more_modifiers);
+}
+
+#[gpui_kit::test]
+fn a_desktop_that_asks_about_each_combination_is_not_asked_unasked(cx: &mut TestAppContext) {
+    let stage = Stage::new(cx, vec![makro("one", "Ctrl+Alt+G", Vec::new())]);
+    stage.app.keys.set_more_modifiers(MoreModifiers::Listed);
+    stage.open(cx, "one");
+    stage.click(cx, "trigger-summary");
+    stage.click(cx, "record");
+    settle(cx, "the recording", |_| {
+        stage.app.keys.finish_capture(Ok("F13".parse().unwrap()))
+    });
+    settle(cx, "the draft", |cx| {
+        stage.draft(cx).trigger.shortcut == "F13".parse().ok()
+    });
+    assert!(!stage.draft(cx).trigger.more_modifiers);
+    let about = |cx: &mut TestAppContext| {
+        let mut text = String::new();
+        stage.act(cx, |window, _| {
+            let found = window.try_find("more-modifiers-about");
+            text = found.map_or(String::new(), |it| it.label().unwrap_or_default().into());
+        });
+        text
+    };
+    assert!(about(cx).contains("GNOME lists and asks"), "{}", about(cx));
+    // Where only the user can do it, there is a line to copy.
+    stage.app.keys.set_more_modifiers(MoreModifiers::ByHand);
+    assert!(!stage.shows(cx, "more-modifiers"));
+    assert!(stage.shows(cx, "more-modifiers-by-hand"));
+    stage.app.keys.set_more_modifiers(MoreModifiers::No);
+    assert!(!stage.shows(cx, "more-modifiers"));
+    assert!(!stage.shows(cx, "more-modifiers-by-hand"));
+}
+
+const OF_ACTION: [&str; 5] = ["Duplicate", "Turn off", "Move up", "Move down", "Delete"];
+
+#[gpui_kit::test]
+fn a_right_click_opens_what_can_be_done_with_an_action(cx: &mut TestAppContext) {
+    let actions = vec![wait(1), wait(2), wait(3)];
+    let stage = Stage::new(cx, vec![makro("one", "F13", actions)]);
+    let menus = Menus(stage.window);
+    stage.open(cx, "one");
+    stage.select(cx, 0);
+    let selected = |cx: &mut TestAppContext| {
+        let editor = stage.editor(cx);
+        editor.read_with(cx, |editor, _| editor.selected().cloned())
+    };
+    menus.check(cx, "press.1", &OF_ACTION);
+    assert_eq!(selected(cx), Some(top(1)), "it is selected");
+    assert!(stage.is_in_actions(cx));
+    menus.check_keys(cx, &OF_ACTION);
+    assert_eq!(stage.draft(cx).press, [wait(1), wait(2), wait(3)]);
+    // The button has the same.
+    stage.act(cx, |window, cx| {
+        window.click("press.1-menu", cx);
+    });
+    assert_eq!(menus.items(cx), OF_ACTION);
+    stage.press(cx, "escape");
+
+    menus.take(cx, "press.2", "Move up");
+    assert_eq!(stage.draft(cx).press, [wait(1), wait(3), wait(2)]);
+    menus.take(cx, "press.0", "Move down");
+    assert_eq!(stage.draft(cx).press, [wait(3), wait(1), wait(2)]);
+    menus.take(cx, "press.2", "Delete");
+    assert_eq!(stage.draft(cx).press, [wait(3), wait(1)]);
+    menus.take(cx, "press.1", "Duplicate");
+    assert_eq!(stage.draft(cx).press, [wait(3), wait(1), wait(1)]);
+    menus.take(cx, "press.0", "Turn off");
+    menus.right_click(cx, "press.0");
+    assert_eq!(menus.items(cx)[1], "Turn on");
+    menus.choose(cx, "Turn on");
+    assert_eq!(stage.draft(cx).press, [wait(3), wait(1), wait(1)]);
+}
+
+/// The form of an action is below its row, so closing it would move the rows after it.
+#[gpui_kit::test]
+fn a_right_click_leaves_the_form_of_another_action_open(cx: &mut TestAppContext) {
+    let stage = Stage::new(cx, vec![makro("one", "F13", vec![wait(1), wait(2)])]);
+    let menus = Menus(stage.window);
+    stage.open(cx, "one");
+    stage.select(cx, 0);
+    stage.press(cx, "enter");
+    menus.check(cx, "press.1", &OF_ACTION);
+    menus.take(cx, "press.1", "Delete");
+    assert_eq!(stage.draft(cx).press, [wait(1)]);
+}
+
+#[gpui_kit::test]
+fn the_apps_of_a_macro_are_removed_with_a_right_click(cx: &mut TestAppContext) {
+    let mut makro = makro("one", "F13", vec![wait(1)]);
+    makro.target_apps.allow = vec!["Celeste".into(), "Firefox".into()];
+    // What is said about a shortcut comes later, above the apps.
+    makro.trigger.shortcut = None;
+    let stage = Stage::new(cx, vec![makro]);
+    let menus = Menus(stage.window);
+    stage.open(cx, "one");
+    if !stage.shows(cx, "Only in") {
+        stage.click(cx, "trigger-summary");
+    }
+    menus.check(cx, ("entry", 1_usize), &["Remove"]);
+    menus.take(cx, ("entry", 0_usize), "Remove");
+    assert_eq!(stage.draft(cx).target_apps.allow, ["Firefox"]);
+}
+
+#[gpui_kit::test]
+fn what_was_recorded_is_trimmed_with_a_right_click(cx: &mut TestAppContext) {
+    let stage = Stage::new(cx, vec![makro("one", "F13", vec![wait(1)])]);
+    let menus = Menus(stage.window);
+    stage.open(cx, "one");
+    stage.click(cx, "record-actions");
+    for key in [Key::H, Key::I, Key::J] {
+        for down in [true, false] {
+            stage.app.keys.raw(Trigger::Key(key), down);
+            std::thread::sleep(Duration::from_millis(30));
+        }
+    }
+    stage.app.keys.raw(Trigger::Key(Key::Escape), true);
+    settle(cx, "the end of the recording", |cx| {
+        stage.shows(cx, "use-recording")
+    });
+    stage.click(cx, "keep-waits");
+    // The keys, with a wait between them.
+    let of_recorded = ["Keep", "Start here", "End here"];
+    menus.check(cx, ("recorded", 2_usize), &of_recorded);
+    menus.take(cx, ("recorded", 2_usize), "Start here");
+    menus.take(cx, ("recorded", 4_usize), "Keep");
+    stage.click(cx, "use-recording");
+    let press = stage.draft(cx).press;
+    let keys: Vec<_> = (press.iter())
+        .filter_map(|action| match action {
+            Action::KeyTap { key, .. } => Some(*key),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(keys, [Key::I], "{press:?}");
+}
+
+#[gpui_kit::test]
+fn a_microphone_rule_is_changed_with_a_right_click(cx: &mut TestAppContext) {
+    let rules = |rules: &[&str]| Action::MicRules(MicRules::parse(rules, 1.0).unwrap());
+    let actions = vec![rules(&["discord", "zoom"])];
+    let stage = Stage::new(cx, vec![makro("one", "F13", actions)]);
+    let menus = Menus(stage.window);
+    stage.open(cx, "one");
+    stage.select(cx, 0);
+    stage.press(cx, "enter");
+    let hears = ["Silence this app", "Remove"];
+    menus.check(cx, ("entry", 0_usize), &hears);
+    menus.take(cx, ("entry", 0_usize), hears[0]);
+    assert_eq!(stage.draft(cx).press, [rules(&["!discord", "zoom"])]);
+    menus.check(cx, ("entry", 0_usize), &["Let this app hear you", "Remove"]);
+    menus.take(cx, ("entry", 0_usize), "Remove");
+    assert_eq!(stage.draft(cx).press, [rules(&["zoom"])]);
 }

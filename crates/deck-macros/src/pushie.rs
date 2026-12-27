@@ -184,6 +184,7 @@ impl Importer<'_> {
                 shortcut: self.shortcut(fields),
                 mode,
                 pass_through: flag(fields, "evdev_pass_through", false),
+                more_modifiers: false,
             },
             target_apps: AppFilter {
                 allow: texts(fields.get("target_apps")),
@@ -710,6 +711,7 @@ mod tests {
                     while_running: WhileRunning::Restart
                 },
                 pass_through: false,
+                more_modifiers: false,
             }
         );
         assert_eq!(makro.target_apps.allow, ["GameThread"]);

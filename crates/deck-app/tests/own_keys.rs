@@ -387,7 +387,12 @@ fn several_macros_at_once_give_everything_back() {
         };
         let macros = (keys.iter().zip(traces).enumerate())
             .map(|(index, (key, trace))| {
-                makro(&format!("m{index}"), &key.to_string(), trace, press(*key))
+                let id = format!("m{index}");
+                let mut makro = makro(&id, &key.to_string(), trace, press(*key));
+                // Until the user has tapped all three: a tap at the very moment at which the deck presses
+                // a key that may be the same can be lost, and that is not what this is about.
+                makro.press.insert(0, wait(300));
+                makro
             })
             .collect();
         let stage = Stage::new(profile, macros);
@@ -574,6 +579,8 @@ const ENDS: &str = "On KDE, holding F13 ends when this macro presses F13. Use an
 const KEPT_AND_ENDS: &str = "F13 also starts this macro, so the desktop keeps it: the app in front \
                              does not get it, and holding F13 ends. Use another key for the \
                              shortcut.";
+const OWN_PASSES: &str = "F13 also starts this macro. The app in front gets the key, and the macro does \
+                          not start again.";
 const OWN_KEPT: &str = "F13 also starts this macro, so the desktop keeps it: the app in front does \
                         not get it. Choose another shortcut, such as Super+F13.";
 
@@ -581,15 +588,18 @@ const OWN_KEPT: &str = "F13 also starts this macro, so the desktop keeps it: the
 fn on_kde_the_editor_says_that_holding_ends(cx: &mut gpui_kit::TestAppContext) {
     let (_stage, editor) = edited(cx, Profile::Kde, |_| ());
     says(cx, &editor, [&[ENDS], &[PASSES], &[]]);
-    // The release actions run after the hold.
+    // The release actions run after the hold, so nothing ends there.
     let release = ActionPath::top(Phase::Release, 0);
-    assert!(editor.read_with(cx, |editor, _| editor.problems(&release).is_empty()));
+    let said = editor.read_with(cx, |editor, _| editor.problems(&release));
+    assert_eq!(said, [OWN_PASSES]);
 }
 
 #[gpui_kit::test]
-fn on_x11_the_editor_has_nothing_to_say_about_the_own_key(cx: &mut gpui_kit::TestAppContext) {
+fn on_x11_the_editor_says_that_the_own_key_passes_and_starts_nothing(
+    cx: &mut gpui_kit::TestAppContext,
+) {
     let (_stage, editor) = edited(cx, Profile::X11, |_| ());
-    says(cx, &editor, [&[], &[PASSES], &[]]);
+    says(cx, &editor, [&[OWN_PASSES], &[PASSES], &[]]);
 }
 
 #[gpui_kit::test]
@@ -646,7 +656,7 @@ fn the_editor_goes_by_the_keys_that_the_desktop_really_has(cx: &mut gpui_kit::Te
         desktop.assign(f14, &[f15, f16]);
     });
     let other = PASSES.replace("F14", "F15");
-    says(cx, &editor, [&[], &[], &[&other]]);
+    says(cx, &editor, [&[OWN_PASSES], &[], &[&other]]);
 }
 
 #[gpui_kit::test]
@@ -663,15 +673,15 @@ fn once_kwin_took_no_key_the_editor_says_that_it_is_kept(cx: &mut gpui_kit::Test
 #[gpui_kit::test]
 fn the_editor_follows_the_shortcuts_while_it_is_open(cx: &mut gpui_kit::TestAppContext) {
     let (stage, editor) = edited(cx, Profile::X11, |_| ());
-    says(cx, &editor, [&[], &[PASSES], &[]]);
+    says(cx, &editor, [&[OWN_PASSES], &[PASSES], &[]]);
     let talk = stage.app.services.shortcuts.owner("talk");
     talk.register("talk", "F15".parse().unwrap(), "Push to talk")
         .unwrap();
     let text = "F15 is your shortcut for “Push to talk”. The app in front gets the key, but “Push to \
                 talk” does not run. To run it, add Run command.";
-    says(cx, &editor, [&[], &[PASSES], &[text]]);
+    says(cx, &editor, [&[OWN_PASSES], &[PASSES], &[text]]);
     talk.unregister("talk");
-    says(cx, &editor, [&[], &[PASSES], &[]]);
+    says(cx, &editor, [&[OWN_PASSES], &[PASSES], &[]]);
 }
 
 /// Recording a shortcut in a window, which cannot tell the keyboards apart.
@@ -734,4 +744,54 @@ fn watchers_know_while_a_macro_holds_a_key() {
     stage.rest();
     assert!(!own.is_busy(Duration::ZERO));
     stage.is_tidy("held");
+}
+
+/// The user holds Ctrl in a game and presses F13, whose macro presses F13 or Ctrl+F13 itself.
+#[test]
+fn a_macro_with_more_modifiers_does_not_run_itself() {
+    let every = [
+        Modifiers::NONE,
+        Modifiers::CTRL,
+        Modifiers::SHIFT | Modifiers::ALT,
+    ];
+    for profile in ALL.into_iter().filter(|it| *it != Profile::Hyprland) {
+        for modifiers in every {
+            let about = format!("{profile:?} {modifiers}");
+            let own = Action::KeyTap {
+                key: Key::F13,
+                modifiers,
+                hold_ms: None,
+            };
+            let mut one = makro("one", "F13", Key::A, vec![wait(5), own, wait(5)]);
+            one.trigger.more_modifiers = true;
+            let stage = Stage::new(profile, vec![one]);
+            stage.desktop.user(Key::ControlLeft, true);
+            for run in 1..=2 {
+                stage.desktop.tap(Key::F13);
+                stage.wait_for("the run", || stage.count(Key::A) == run);
+                stage.rest();
+                assert_eq!(stage.count(Key::A), run, "{about}");
+                let through = if gets_through(profile) { run } else { 0 };
+                assert_eq!(stage.count(Key::F13), through, "{about}");
+            }
+            stage.desktop.user(Key::ControlLeft, false);
+            // Without Ctrl it is the same shortcut.
+            stage.desktop.tap(Key::F13);
+            stage.wait_for("the last run", || stage.count(Key::A) == 3);
+            stage.rest();
+            assert_eq!(stage.count(Key::A), 3, "{about}");
+            assert_eq!(stage.desktop.away(), 0, "{about}");
+            assert!(stage.desktop.down().is_empty(), "{about}");
+        }
+    }
+}
+
+#[test]
+fn without_the_option_a_macro_does_not_start_while_ctrl_is_held() {
+    let one = makro("one", "F13", Key::A, Vec::new());
+    let stage = Stage::new(Profile::Kde, vec![one]);
+    stage.desktop.user(Key::ControlLeft, true);
+    stage.desktop.tap(Key::F13);
+    stage.rest();
+    assert_eq!((stage.count(Key::A), stage.count(Key::F13)), (0, 1));
 }

@@ -166,7 +166,7 @@ impl Desk {
     fn begin_with_pause(&self) -> Result<Fix, NoFix> {
         self.tap(&[Key::Pause]);
         let mut request = Self::request("a");
-        request.trigger = Some(shortcut("Pause"));
+        request.triggers = vec![shortcut("Pause")];
         self.typing.begin(request)
     }
 
@@ -403,7 +403,7 @@ fn another_window_begins_anew_and_another_title_does_not() {
     desk.typing.settle();
     desk.type_text("vbh");
     let mut request = Desk::request("b");
-    request.trigger = Some(shortcut("Pause"));
+    request.triggers = vec![shortcut("Pause")];
     assert!(matches!(desk.begin(), Err(NoFix::Nothing)), "another one");
     desk.typing.set_situation(at(window("b")));
     assert!(is_fixed(
@@ -1218,7 +1218,7 @@ fn nothing_is_deleted_if_something_happened_since() {
     let desk = Desk::new();
     desk.type_text("ghbdtn");
     let mut request = Desk::request("a");
-    request.trigger = Some(shortcut("Pause"));
+    request.triggers = vec![shortcut("Pause")];
     let fix = desk.typing.begin(request).unwrap();
     desk.tap(&[Key::Pause]);
     assert!(is_fixed(&desk.run(fix), "ru"));
@@ -1248,7 +1248,7 @@ fn it_waits_for_the_user_to_let_go() {
     desk.type_text("ghbdtn");
     desk.keyboard.press(Key::Pause);
     let mut request = Desk::request("a");
-    request.trigger = Some(shortcut("Pause"));
+    request.triggers = vec![shortcut("Pause")];
     let fix = desk.typing.begin(request.clone()).unwrap();
     let mut looks = 0;
     let outcome = desk.run_while(fix, &mut || {
@@ -1475,7 +1475,7 @@ fn a_lone_alt_stops_it_as_it_opens_menus() {
     desk.keyboard.press(Key::AltLeft);
     desk.keyboard.press(Key::K);
     let mut request = Desk::request("a");
-    request.trigger = Some(shortcut("Alt+K"));
+    request.triggers = vec![shortcut("Alt+K")];
     let fix = desk.typing.begin(request).unwrap();
     desk.keyboard.release(Key::K);
     desk.keyboard.release(Key::AltLeft);
@@ -1508,7 +1508,7 @@ fn a_switch_of_the_layout_by_hand_stops_it() {
     desk.select_layout(1);
     desk.pass(100);
     let mut request = Desk::request("a");
-    request.trigger = Some(shortcut("Pause"));
+    request.triggers = vec![shortcut("Pause")];
     desk.tap(&[Key::Pause]);
     let fix = desk.typing.begin(request).unwrap();
     desk.keyboard.press(Key::ShiftLeft);

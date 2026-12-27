@@ -2,12 +2,15 @@
 
 use super::level::{Fader, Scale, THICKNESS, decibels, parse_level};
 use super::meter::MeterView;
-use super::widgets::{IconToggle, Typing, ask_name, note, report, value_button};
+use super::widgets::{IconToggle, Typing, note, report, value_button};
 use crate::builtin_keys::{self, BuiltinKey};
 use crate::services::{Audio, ChainTarget, ServiceError, Services};
 use crate::theme::{self, ActiveTokens as _, radius, text, u};
 use crate::ui::SteadyTooltip as _;
-use crate::ui::{confirm, icon, percent};
+use crate::ui::{
+    EntryMenu as _, FieldMenu as _, ask_name, confirm, does, icon, keyed_danger, keyed_item,
+    percent,
+};
 use deck_audio::{
     AudioError, ChannelConfig, ChannelId, DeviceInfo, DeviceSelection, Direction, Endpoint, MixId,
     MixerHandle, SoloScope, SourceConfig, StreamState,
@@ -600,9 +603,12 @@ impl Strip {
         let (typed, typing) = self.typing.as_ref()?;
         let label = format!("{}, {} level", self.state.config.name, mix_name(mix));
         (*typed == mix).then(|| {
-            typing
-                .field("level-input", label)
-                .text_size(u(text::SMALL))
+            let field = typing.field("level-input", label);
+            div()
+                .flex_1()
+                .min_w_0()
+                .keeps_field_menu()
+                .child(field.text_size(u(text::SMALL)))
                 .into_any_element()
         })
     }
@@ -696,30 +702,37 @@ impl Strip {
         window: &mut Window,
         cx: &mut Context<PopupMenu>,
     ) -> PopupMenu {
-        // An entry that does something to the strip.
-        fn does(
-            this: &Entity<Strip>,
-            item: PopupMenuItem,
-            action: impl Fn(&mut Strip, &mut Window, &mut Context<Strip>) + 'static,
-        ) -> PopupMenuItem {
-            let this = this.downgrade();
-            item.on_click(move |_, window, cx| {
-                // Fails only when the channel is gone.
-                let _ = this.update(cx, |this, cx| action(this, window, cx));
-            })
-        }
         let state = this.read(cx).state.clone();
         let narrow = this.read(cx).narrow;
         let config = state.config.clone();
         let quiet = cx.tokens().text_secondary;
         let (source, looks, colors) = (this.clone(), this.clone(), this.clone());
         let (before, after) = match narrow {
-            true => ("Move up", "Move down"),
-            false => ("Move left", "Move right"),
+            true => (("Move up", "Alt+Up"), ("Move down", "Alt+Down")),
+            false => (
+                ("Move left", builtin_keys::MOVE_CHANNEL_LEFT.keys),
+                ("Move right", builtin_keys::MOVE_CHANNEL_RIGHT.keys),
+            ),
         };
+        let moves = |(title, keys): (&'static str, &'static str)| {
+            keyed_item(
+                title,
+                Some(keys).filter(|keys| !builtin_keys::are_replaced(keys, cx)),
+            )
+        };
+        let (before, after) = (moves(before), moves(after));
+        let item = |title: &'static str, key: &BuiltinKey| keyed_item(title, key.shown(cx));
+        let rename = item("Rename\u{2026}", &builtin_keys::RENAME_CHANNEL);
+        let effects = item("Effects", &builtin_keys::OPEN_EFFECTS);
+        let solo = item("Solo", &builtin_keys::SOLO_CHANNEL);
+        let for_user = item("Mute for you", &builtin_keys::MUTE_MONITOR);
+        let for_stream = item("Mute for the stream", &builtin_keys::MUTE_STREAM);
+        let in_calls = item("Heard in calls", &builtin_keys::TOGGLE_MICROPHONE);
+        let link = item("Move both faders together", &builtin_keys::LINK_FADERS);
+        let remove = keyed_danger("Remove\u{2026}", builtin_keys::REMOVE_CHANNEL.shown(cx));
         menu.item(does(
             this,
-            PopupMenuItem::new("Rename\u{2026}").icon(icon("pencil", 14.0, quiet)),
+            rename.icon(icon("pencil", 14.0, quiet)),
             |this, window, cx| this.rename(window, cx),
         ))
         .when(state.has_device(), |menu| {
@@ -790,6 +803,22 @@ impl Strip {
             },
         )
         .separator()
+        .item(does(this, effects, |_, _, cx| {
+            cx.emit(StripEvent::OpenEffects);
+        }))
+        .item(does(this, solo.checked(config.solo), |this, _, cx| {
+            this.toggle_solo(cx);
+        }))
+        .item(does(
+            this,
+            for_user.checked(state.is_muted(MixId::Monitor)),
+            |this, _, cx| this.toggle_mute(MixId::Monitor, cx),
+        ))
+        .item(does(
+            this,
+            for_stream.checked(state.is_muted(MixId::Stream)),
+            |this, _, cx| this.toggle_mute(MixId::Stream, cx),
+        ))
         .item(does(
             this,
             PopupMenuItem::new("Mute everywhere").checked(config.muted),
@@ -800,22 +829,29 @@ impl Strip {
         ))
         .item(does(
             this,
-            PopupMenuItem::new(before).disabled(state.index == 0),
+            in_calls.checked(!state.is_muted(MixId::Microphone)),
+            |this, _, cx| this.toggle_mute(MixId::Microphone, cx),
+        ))
+        .item(does(this, link.checked(config.linked), |this, _, cx| {
+            this.toggle_link(cx);
+        }))
+        .separator()
+        .item(does(
+            this,
+            before.disabled(state.index == 0),
             |this, _, cx| this.move_by(-1, cx),
         ))
         .item(does(
             this,
-            PopupMenuItem::new(after).disabled(state.index + 1 >= state.count),
+            after.disabled(state.index + 1 >= state.count),
             |this, _, cx| this.move_by(1, cx),
         ))
         .separator()
         .map(|menu| match state.is_soundboard() {
             true => menu.label("Belongs to the soundboard"),
-            false => menu.item(does(
-                this,
-                PopupMenuItem::new("Remove\u{2026}").danger(),
-                |this, window, cx| this.remove(window, cx),
-            )),
+            false => menu.item(does(this, remove, |this, window, cx| {
+                this.remove(window, cx)
+            })),
         })
     }
 
@@ -1352,6 +1388,12 @@ impl Render for Strip {
                 true => self.render_flat(cx),
                 false => self.render_tall(cx),
             })
+            .entry_menu_of(
+                cx.weak_entity(),
+                None,
+                |this, window, cx| this.focus.focus(window, cx),
+                Self::menu,
+            )
     }
 }
 

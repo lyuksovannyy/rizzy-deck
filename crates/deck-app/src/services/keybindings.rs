@@ -10,7 +10,7 @@ use deck_core::settings::{Section, SettingDescriptor, SettingsError, SettingsSto
 use deck_core::shortcut::Shortcut;
 use deck_palette::PaletteSettings;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// The user's choice for one command.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -54,6 +54,10 @@ impl From<Binding> for String {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Keybindings {
+    /// The commands whose shortcut also works with more modifiers held; see
+    /// [`Shortcut::with_more_modifiers`]. Also that of the palette. Not written while there is none.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub more_modifiers: BTreeSet<String>,
     /// The choices that differ from the default.
     pub commands: BTreeMap<String, Binding>,
 }
@@ -99,6 +103,11 @@ impl Bindings {
         }
     }
 
+    /// Whether the shortcut of the command with this id also works with more modifiers held.
+    pub fn has_more_modifiers(&self, id: &str) -> bool {
+        self.chosen.more_modifiers.contains(id)
+    }
+
     /// Whether the user chose the shortcut of this command, or chose none.
     pub fn is_chosen(&self, command: &Command) -> bool {
         if command.id.as_str() == TOGGLE_PALETTE {
@@ -109,16 +118,27 @@ impl Bindings {
 }
 
 /// Stores the user's choices, those of the commands other than the palette in one step. `None`
-/// takes a choice back, so that the default applies again.
+/// takes a choice back, so that the default applies again. `with_more` is for the commands that get
+/// keys: whether they also work with more modifiers held. The others lose that with their keys.
 pub(super) fn store(
     settings: &SettingsStore,
     choices: Vec<(Command, Option<Binding>)>,
+    with_more: bool,
 ) -> Result<(), SettingsError> {
+    let (more, less): (Vec<_>, Vec<_>) = (choices.iter())
+        .map(|(command, choice)| (command.id.to_string(), choice))
+        .partition(|(_, choice)| with_more && matches!(choice, Some(Binding::Keys(_))));
+    let more: Vec<String> = more.into_iter().map(|(id, _)| id).collect();
+    let less: Vec<String> = less.into_iter().map(|(id, _)| id).collect();
+    let now = settings.get::<Keybindings>().more_modifiers;
+    let is_new = more.iter().any(|id| !now.contains(id)) || less.iter().any(|id| now.contains(id));
     let (palette, others): (Vec<_>, Vec<_>) = choices
         .into_iter()
         .partition(|(command, _)| command.id.as_str() == TOGGLE_PALETTE);
-    if !others.is_empty() {
+    if !others.is_empty() || is_new {
         settings.update::<Keybindings>(|bindings| {
+            bindings.more_modifiers.retain(|id| !less.contains(id));
+            bindings.more_modifiers.extend(more);
             for (command, choice) in others {
                 choose(bindings, &command, choice);
             }
@@ -133,6 +153,21 @@ pub(super) fn store(
         settings.update::<PaletteSettings>(|palette| palette.toggle_shortcut = shortcut)?;
     }
     Ok(())
+}
+
+/// Whether the shortcut of a command also works with more modifiers held.
+pub(super) fn store_more_modifiers(
+    settings: &SettingsStore,
+    command: &str,
+    on: bool,
+) -> Result<(), SettingsError> {
+    settings.update::<Keybindings>(|bindings| {
+        if on {
+            bindings.more_modifiers.insert(command.to_owned());
+        } else {
+            bindings.more_modifiers.remove(command);
+        }
+    })
 }
 
 /// The shortcuts that were settings of the soundboard before its commands had them.
@@ -225,22 +260,34 @@ mod tests {
         store(
             &settings,
             vec![(record.clone(), Some(Binding::Keys(keys("Ctrl+F10"))))],
+            false,
         )
         .unwrap();
         store(
             &settings,
             vec![(mark.clone(), Some(Binding::Keys(keys("Ctrl+F11"))))],
+            false,
         )
         .unwrap();
         assert_eq!(shortcut(&record), Some(keys("Ctrl+F10")));
         assert_eq!(shortcut(&mark), Some(keys("Ctrl+F11")));
         assert!(Bindings::load(&settings).is_chosen(&record));
 
-        store(&settings, vec![(record.clone(), Some(Binding::Unbound))]).unwrap();
+        store(
+            &settings,
+            vec![(record.clone(), Some(Binding::Unbound))],
+            false,
+        )
+        .unwrap();
         assert_eq!(shortcut(&record), None);
-        store(&settings, vec![(record.clone(), None)]).unwrap();
+        store(&settings, vec![(record.clone(), None)], false).unwrap();
         assert_eq!(shortcut(&record), Some(keys("Ctrl+F9")));
-        store(&settings, vec![(mark.clone(), Some(Binding::Unbound))]).unwrap();
+        store(
+            &settings,
+            vec![(mark.clone(), Some(Binding::Unbound))],
+            false,
+        )
+        .unwrap();
         assert_eq!(settings.get::<Keybindings>(), Keybindings::default());
     }
 
@@ -253,12 +300,13 @@ mod tests {
         store(
             &settings,
             vec![(palette.clone(), Some(Binding::Keys(keys("Ctrl+F1"))))],
+            false,
         )
         .unwrap();
         let stored = settings.get::<PaletteSettings>().toggle_shortcut;
         assert_eq!(stored, Some(keys("Ctrl+F1")));
         assert_eq!(settings.get::<Keybindings>(), Keybindings::default());
-        store(&settings, vec![(palette.clone(), None)]).unwrap();
+        store(&settings, vec![(palette.clone(), None)], false).unwrap();
         assert_eq!(Bindings::load(&settings).of(&palette), default);
     }
 
@@ -302,6 +350,36 @@ mod tests {
         settings.set(&Keybindings::default()).unwrap();
         adopt_soundboard_shortcuts(&settings);
         assert_eq!(chosen("soundboard.stop_all"), None);
+    }
+
+    #[test]
+    fn more_modifiers_go_with_the_keys() {
+        let settings = settings();
+        let record = Command::new("recorder.toggle", "Record");
+        let palette = Command::new(TOGGLE_PALETTE, "Toggle Palette");
+        let has = |id: &str| Bindings::load(&settings).has_more_modifiers(id);
+        let set = |command: &Command, choice, with_more| {
+            store(&settings, vec![(command.clone(), choice)], with_more).unwrap();
+        };
+        let f13 = || Some(Binding::Keys(keys("F13")));
+        set(&record, f13(), true);
+        set(&palette, Some(Binding::Keys(keys("F14"))), true);
+        assert!(has("recorder.toggle") && has(TOGGLE_PALETTE));
+        store_more_modifiers(&settings, "recorder.toggle", false).unwrap();
+        assert!(!has("recorder.toggle"));
+        store_more_modifiers(&settings, "recorder.toggle", true).unwrap();
+        for choice in [Some(Binding::Unbound), None] {
+            set(&record, f13(), true);
+            set(&record, choice, true);
+            assert!(!has("recorder.toggle"));
+        }
+        set(&palette, None, false);
+        assert_eq!(settings.get::<Keybindings>(), Keybindings::default());
+        // Files from before it, which it leaves as they are.
+        let old = "[commands]\n\"a.b\" = \"F13\"\n";
+        let bindings: Keybindings = toml::from_str(old).unwrap();
+        assert!(bindings.more_modifiers.is_empty());
+        assert_eq!(toml::to_string(&bindings).unwrap(), old);
     }
 
     #[test]

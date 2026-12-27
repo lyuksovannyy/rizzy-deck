@@ -30,17 +30,40 @@ pub enum Press {
     Move(f32, f32),
     /// Makes the selected video wider by so much of the stage.
     Resize(f32),
-    /// One step back: a drag, the selection, arranging, full screen, one video.
+    /// One step back: a drag, the selection, arranging, full screen, one video, editing.
     Back,
+    /// Begins editing, or ends it.
+    Edit,
+    /// Lets what is kept begin with the picture that is shown.
+    SetStart,
+    /// Lets it end after that picture.
+    SetEnd,
+    ClearTrim,
+    Undo,
+    Redo,
+    /// Shows less of the time at once, or more.
+    Zoom(bool),
+    SaveVersion,
+    SaveAs,
 }
 
 /// When a key works.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum When {
     Always,
+    /// While they are not.
     Watching,
+    /// While they are not, and something is edited.
+    Editing,
     /// While the videos of a custom layout are moved.
     Arranging,
+}
+
+impl When {
+    /// Whether keys of this kind work now, which is never [`Self::Always`].
+    fn is_on(self, now: Self) -> bool {
+        self == Self::Always || self == now || (self == Self::Watching && now == Self::Editing)
+    }
 }
 
 /// One row of the table.
@@ -93,16 +116,23 @@ pub const KEYS: &[PlayerKey] = &[
     key(&all::ENLARGE_VIDEO, When::Arranging, Press::Resize(10.0)),
     key(&all::ENLARGE_VIDEO_TOO, When::Arranging, Press::Resize(10.0)),
     key(&all::STEP_BACK, When::Always, Press::Back),
+    key(&all::EDIT_RECORDING, When::Watching, Press::Edit),
+    key(&all::SAVE_COPY, When::Watching, Press::SaveAs),
+    key(&all::SET_START, When::Editing, Press::SetStart),
+    key(&all::SET_END, When::Editing, Press::SetEnd),
+    key(&all::CLEAR_TRIM, When::Editing, Press::ClearTrim),
+    key(&all::SAVE_VERSION, When::Editing, Press::SaveVersion),
+    key(&all::UNDO_EDIT, When::Editing, Press::Undo),
+    key(&all::REDO_EDIT, When::Editing, Press::Redo),
+    key(&all::REDO_EDIT_TOO, When::Editing, Press::Redo),
+    key(&all::ZOOM_IN, When::Editing, Press::Zoom(true)),
+    key(&all::ZOOM_IN_TOO, When::Editing, Press::Zoom(true)),
+    key(&all::ZOOM_OUT, When::Editing, Press::Zoom(false)),
 ];
 
 /// What was pressed, with exactly these modifiers.
-pub fn pressed(keystroke: &Keystroke, is_arranging: bool) -> Option<Press> {
-    let now = if is_arranging {
-        When::Arranging
-    } else {
-        When::Watching
-    };
-    let mut works = (KEYS.iter()).filter(|row| row.when == When::Always || row.when == now);
+pub fn pressed(keystroke: &Keystroke, now: When) -> Option<Press> {
+    let mut works = KEYS.iter().filter(|row| row.when.is_on(now));
     let found = works.find(|row| row.key.pressed(keystroke))?;
     Some(found.press)
 }
@@ -147,9 +177,8 @@ mod tests {
             assert!(shortcut.is_some(), "{}", row.key.keys);
             let mut others = KEYS[index + 1..].iter();
             let clash = others.find(|other| {
-                let together = row.when == other.when
-                    || When::Always == row.when
-                    || When::Always == other.when;
+                let mut all = [When::Watching, When::Editing, When::Arranging].into_iter();
+                let together = all.any(|now| row.when.is_on(now) && other.when.is_on(now));
                 together && other.key.shortcut() == shortcut
             });
             assert_eq!(clash, None, "{}", row.key.keys);
@@ -158,19 +187,18 @@ mod tests {
 
     #[test]
     fn the_player_has_the_keys_of_the_list_and_no_others() {
-        let places = [Where::Player, Where::Arranging];
+        let places = [Where::Player, Where::Arranging, Where::Editing];
         let listed = all::ALL.iter().filter(|key| places.contains(&key.place));
         let used: Vec<_> = KEYS.iter().map(|row| row.key).collect();
         assert_eq!(listed.copied().collect::<Vec<_>>().len(), used.len());
         for row in KEYS {
             assert!(all::ALL.contains(&row.key), "{}", row.key.keys);
-            let is_arranging = row.key.place == Where::Arranging;
-            assert_eq!(
-                row.when == When::Arranging,
-                is_arranging,
-                "{}",
-                row.key.keys
-            );
+            let place = match row.when {
+                When::Arranging => Where::Arranging,
+                When::Editing => Where::Editing,
+                When::Always | When::Watching => Where::Player,
+            };
+            assert_eq!(row.key.place, place, "{}", row.key.keys);
         }
         // Nobody else reads keys there.
         let sources = [
@@ -179,6 +207,8 @@ mod tests {
             include_str!("tracks.rs"),
             include_str!("transport.rs"),
             include_str!("actions.rs"),
+            include_str!("editing.rs"),
+            include_str!("saving.rs"),
         ];
         for source in sources {
             assert!(!source.contains("keystroke.key"));
@@ -188,8 +218,17 @@ mod tests {
     #[test]
     fn keys_are_read_as_they_are_pressed() {
         let press = |key: &'static str, is_arranging| {
-            pressed(&Keystroke::parse(key).unwrap(), is_arranging)
+            let now = match is_arranging {
+                true => When::Arranging,
+                false => When::Watching,
+            };
+            pressed(&Keystroke::parse(key).unwrap(), now)
         };
+        let edit = |key: &'static str| pressed(&Keystroke::parse(key).unwrap(), When::Editing);
+        assert_eq!(edit("i"), Some(Press::SetStart));
+        assert_eq!(edit("space"), Some(Press::Play));
+        assert_eq!(edit("m"), Some(Press::Mute));
+        assert_eq!(press("i", false), None);
         assert_eq!(press("space", false), Some(Press::Play));
         assert_eq!(press(",", false), Some(Press::Step(-1)));
         assert_eq!(press("3", true), Some(Press::Video(2)));

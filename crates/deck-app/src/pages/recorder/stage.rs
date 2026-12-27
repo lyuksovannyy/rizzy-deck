@@ -8,7 +8,7 @@ use super::text::{item_name, source_icon};
 use super::widgets::{Titled as _, list_focus};
 use crate::bridge;
 use crate::theme::{ActiveTokens as _, radius, text, u};
-use crate::ui::icon;
+use crate::ui::{EntryMenu as _, icon};
 use deck_core::flume::Receiver;
 use deck_core::media::VideoFrame;
 use deck_recorder::{
@@ -16,6 +16,7 @@ use deck_recorder::{
 };
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::menu::PopupMenu;
 use gpui_kit::component::{Disableable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -109,13 +110,22 @@ pub struct Stage {
     old: Vec<Arc<RenderImage>>,
     frames: u64,
     focus: FocusHandle,
+    /// Adds what can be done with an item to a menu.
+    item_menu: ItemMenu,
 }
+
+type ItemMenu = Rc<dyn Fn(PopupMenu, &ItemId, &App) -> PopupMenu>;
 
 impl EventEmitter<StageEvent> for Stage {}
 
 impl Stage {
-    pub fn new(cx: &mut Context<Self>) -> Self {
+    /// An empty canvas. `item_menu` adds what can be done with an item to a menu.
+    pub fn new(
+        item_menu: impl Fn(PopupMenu, &ItemId, &App) -> PopupMenu + 'static,
+        cx: &mut Context<Self>,
+    ) -> Self {
         Self {
+            item_menu: Rc::new(item_menu),
             scene: None,
             selected: None,
             source_size: None,
@@ -283,15 +293,7 @@ impl Stage {
             cx.notify();
             return;
         }
-        let hit = self.scene.as_ref().and_then(|scene| {
-            let mut from_top = scene.items.iter().rev();
-            // The selected item keeps the pointer if it is under it, also below others.
-            let selected = self.selected_item();
-            selected
-                .filter(|item| can_be_hit(item, at))
-                .or_else(|| from_top.find(|item| can_be_hit(item, at)))
-                .map(|item| item.id.clone())
-        });
+        let hit = self.hit(at);
         // A click without a drag goes to what is on top.
         if hit != self.selected {
             self.selected.clone_from(&hit);
@@ -300,6 +302,33 @@ impl Stage {
         }
         if hit.is_some() {
             self.begin(Drag::Move, at, at);
+        }
+        cx.notify();
+    }
+
+    /// The item at a place of the canvas.
+    fn hit(&self, at: (f32, f32)) -> Option<ItemId> {
+        let scene = self.scene.as_ref()?;
+        let mut from_top = scene.items.iter().rev();
+        // The selected item keeps the pointer if it is under it, also below others.
+        let selected = self.selected_item();
+        selected
+            .filter(|item| can_be_hit(item, at))
+            .or_else(|| from_top.find(|item| can_be_hit(item, at)))
+            .map(|item| item.id.clone())
+    }
+
+    /// Selects the item below the pointer, whose menu opens then. Beside the items there is none.
+    fn right_click(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(hit) = self.hit(self.to_canvas(window.mouse_position())) else {
+            cx.stop_propagation();
+            return;
+        };
+        self.focus.focus(window, cx);
+        if self.selected.as_ref() != Some(&hit) {
+            self.selected = Some(hit.clone());
+            self.source_size = None;
+            cx.emit(StageEvent::Select(Some(hit)));
         }
         cx.notify();
     }
@@ -744,6 +773,18 @@ impl Render for Stage {
                 inside: None,
                 picture: Some(picture),
             })
+            .entry_menu_of(
+                cx.weak_entity(),
+                None,
+                Self::right_click,
+                |stage, menu, _, cx| {
+                    let stage = stage.read(cx);
+                    match &stage.selected {
+                        Some(id) => (stage.item_menu)(menu, id, cx),
+                        None => menu,
+                    }
+                },
+            )
     }
 }
 
