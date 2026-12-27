@@ -2,6 +2,7 @@
 
 use super::diagnostics::Diagnostics;
 use super::state::{ServiceError, ServiceId, Slot, lock};
+use super::typing::ReaderSlot;
 use super::{Factory, Lifecycle, Request, STOP_LIMIT};
 use crate::shell::APP_ID;
 use deck_core::bus::Bus;
@@ -116,7 +117,13 @@ impl Focus {
     }
 }
 
-type Job = Box<dyn FnOnce(&mut dyn InputSimulator) + Send>;
+type Act = Box<dyn FnOnce(&mut dyn InputSimulator) + Send>;
+
+struct Job {
+    act: Act,
+    /// It types again what the user has typed, and tells the reader of that itself.
+    is_fix: bool,
+}
 
 /// The input service. Clones share it; any thread may use it.
 #[derive(Clone)]
@@ -138,6 +145,8 @@ pub struct Input {
     asked: Arc<AtomicBool>,
     /// Hears when keys are pressed.
     own: OwnInput,
+    /// Reads what the user types, and must not take our keys for that.
+    reader: ReaderSlot,
 }
 
 /// The permission without which a service does not run, if that is why.
@@ -155,6 +164,7 @@ impl Input {
         requests: Sender<Request>,
         states: &Bus<ServiceId>,
         own: &OwnInput,
+        reader: &ReaderSlot,
     ) -> Self {
         Self {
             simulator: Slot::new(ServiceId::Input, states.clone()),
@@ -170,6 +180,7 @@ impl Input {
             requests,
             asked: Arc::default(),
             own: own.clone(),
+            reader: reader.clone(),
         }
     }
 
@@ -252,10 +263,14 @@ impl Input {
                         }
                         Next::Job(job) => {
                             if let Some(simulator) = &mut simulator {
+                                let unread = match job.is_fix {
+                                    true => None,
+                                    false => this.reader.deck_types(),
+                                };
                                 let sending = this.own.sending();
-                                job(&mut **simulator);
+                                (job.act)(&mut **simulator);
                                 let is_holding = !simulator.held_keys().is_empty();
-                                holding = is_holding.then_some(sending);
+                                holding = is_holding.then_some((sending, unread));
                             }
                             // The status has to say so, and why. Often it was only for a moment, such
                             // as while another user had the screen.
@@ -359,9 +374,14 @@ impl Input {
                     // `None` is the end, `Some(None)` that no window has the focus.
                     let next = Selector::new()
                         .recv(&ended, |_| None)
-                        .recv(events.receiver(), Result::ok)
+                        .recv(events.receiver(), |window| Some(window.ok()))
                         .wait();
                     let Some(window) = next else { break };
+                    let Some(window) = window else {
+                        // What was in front last must not be taken for what is in front now.
+                        this.stopped_watching();
+                        break;
+                    };
                     let before = std::mem::replace(&mut *lock(&this.focused), window.clone());
                     this.remember(before);
                     this.is_reported.store(true, Ordering::Release);
@@ -380,6 +400,17 @@ impl Input {
         });
     }
 
+    /// The desktop tells nothing any more.
+    fn stopped_watching(&self) {
+        let problem = "the desktop has stopped telling which app is in front";
+        let error = ServiceError::unavailable(ServiceId::Windows, problem)
+            .with_fix("Start Rizzy Deck again");
+        self.diagnostics.report_failure(&error);
+        self.watcher.failed(error);
+        *lock(&self.focused) = None;
+        self.focus_changes.publish(None);
+    }
+
     /// Whether keys can be simulated, and if not, why.
     pub fn status(&self) -> Result<(), ServiceError> {
         self.simulator.get().map(|_| ())
@@ -391,13 +422,31 @@ impl Input {
         &self,
         action: impl FnOnce(&mut dyn InputSimulator) -> Result<T, InputError> + Send + 'static,
     ) -> Result<T, InputServiceError> {
+        Ok(self.wait_for(false, action)??)
+    }
+
+    /// [`Self::simulate`] for a fix of what the user has just typed. It must press nothing else, as the
+    /// reader is not told of it here.
+    pub(super) fn simulate_fix<T: Send + 'static>(
+        &self,
+        fix: impl FnOnce(&mut dyn InputSimulator) -> T + Send + 'static,
+    ) -> Result<T, ServiceError> {
+        self.wait_for(true, fix)
+    }
+
+    fn wait_for<T: Send + 'static>(
+        &self,
+        is_fix: bool,
+        action: impl FnOnce(&mut dyn InputSimulator) -> T + Send + 'static,
+    ) -> Result<T, ServiceError> {
         let (reply, result) = flume::bounded(1);
-        self.queue(Box::new(move |simulator| {
+        let act = Box::new(move |simulator: &mut dyn InputSimulator| {
             // Fails when the caller is gone.
             let _ = reply.send(action(simulator));
-        }))?;
+        });
+        self.queue(Job { act, is_fix })?;
         let result = result.recv();
-        Ok(result.map_err(|_| ServiceError::Stopped(ServiceId::Input))??)
+        result.map_err(|_| ServiceError::Stopped(ServiceId::Input))
     }
 
     /// [`Self::simulate`] without waiting. What goes wrong is in the log.
@@ -405,11 +454,12 @@ impl Input {
         &self,
         action: impl FnOnce(&mut dyn InputSimulator) -> Result<(), InputError> + Send + 'static,
     ) -> Result<(), ServiceError> {
-        self.queue(Box::new(move |simulator| {
+        let act = Box::new(move |simulator: &mut dyn InputSimulator| {
             if let Err(error) = action(simulator) {
                 log::error!("a key or button could not be simulated: {error}");
             }
-        }))
+        });
+        self.queue(Job { act, is_fix: false })
     }
 
     fn queue(&self, job: Job) -> Result<(), ServiceError> {

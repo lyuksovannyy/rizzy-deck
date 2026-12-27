@@ -13,7 +13,8 @@
 //! 3. [`Media`]: the screens, and Discord if [`ExperimentalSettings`] say so, then [`Recorder`], then
 //!    [`VirtualCamera`]. [`Playback`] has nothing to start,
 //! 4. [`Input`], then [`Macros`], which press keys through it,
-//! 5. [`Clipboard`], which pastes through [`Input`], too,
+//! 5. [`Typing`], which follows the focused window, and [`Clipboard`], which pastes through
+//!    [`Input`], too,
 //! 6. [`Ai`] and [`Extensions`], then [`Radial`],
 //! 7. [`Shortcuts`], last, because the desktop is told of all of them at once.
 //!
@@ -53,6 +54,7 @@ mod shortcuts;
 mod soundboard;
 mod state;
 mod system;
+mod typing;
 
 pub use ai::{Ai, AiNews, AiServiceError, Prompt};
 pub use audio::{
@@ -109,6 +111,8 @@ pub use shortcuts::{
 pub use soundboard::Soundboard;
 pub use state::{ServiceError, ServiceId};
 pub use system::Backends;
+pub(crate) use typing::Typed;
+pub use typing::{OwnWindow, ReaderMaker, Recording, Typing};
 
 use crate::cli::RemoteCommand;
 use crate::emoji::EmojiStart;
@@ -150,9 +154,12 @@ pub enum Request {
     ToggleEmoji(EmojiStart),
     /// Open the palette with the view that fixes the keyboard layout of a text, and this text in it.
     FixText(TextToFix),
-    /// Fix the text that is selected in the focused window, which was typed in the wrong keyboard
-    /// layout.
+    /// Fix what was just typed in the focused window, or the text that is selected there, which was
+    /// typed in the wrong keyboard layout.
     FixLayout,
+    /// A window of ours is closed and the focus is back. This comes behind what was asked for in that
+    /// window.
+    GiveBack(OwnWindow),
     /// Open the main window or bring it to the front.
     ShowWindow,
     /// Close every window and keep running.
@@ -216,6 +223,8 @@ pub struct Services {
     pub clipboard: Clipboard,
     /// The keyboard layouts.
     pub layouts: Layouts,
+    /// Fixing what was just typed.
+    pub typing: Typing,
     /// Macros.
     pub macros: Macros,
     /// Radial menus.
@@ -296,21 +305,34 @@ impl Services {
         );
         let media = Media::new(&settings, &diagnostics, &audio, &states);
         let notify = Notifier::new(requests.clone());
+        let reader = typing::ReaderSlot::default();
+        let input = Input::new(
+            &settings,
+            &diagnostics,
+            requests.clone(),
+            &states,
+            &own_input,
+            &reader,
+        );
+        let layouts = Layouts::new(&settings, &diagnostics);
         let playback = Playback::new(&paths, &recorder, &notify);
         let services = Self {
             notify,
             soundboard: Soundboard::new(&settings, &diagnostics, &states),
             camera: VirtualCamera::new(&settings, &diagnostics, &recorder, &media, &states),
             media,
-            input: Input::new(
+            typing: Typing::new(
+                reader,
                 &settings,
-                &diagnostics,
-                requests.clone(),
-                &states,
+                &input,
+                &layouts,
                 &own_input,
+                &diagnostics,
+                &states,
             ),
+            input,
             clipboard: Clipboard::new(&settings, &diagnostics, &states),
-            layouts: Layouts::new(&settings, &diagnostics),
+            layouts,
             macros: Macros::new(&diagnostics, &states),
             radial: Radial::new(&settings, &diagnostics, requests.clone(), &states),
             emoji: Emoji::new(&settings, &diagnostics, &states),
@@ -412,6 +434,7 @@ impl Services {
             clipboard_history,
             layouts,
             held_modifiers,
+            typing,
             macros,
             radial,
             ai,
@@ -508,6 +531,11 @@ impl Services {
         if let Some(open) = windows {
             self.step(ServiceId::Windows, move |all| {
                 all.input.start_watcher(&open, &all.lifecycle);
+            });
+        }
+        if let Some(make) = typing {
+            self.step(ServiceId::Typing, move |all| {
+                all.typing.start(&make, &all.lifecycle);
             });
         }
         if let Some(system) = macros {

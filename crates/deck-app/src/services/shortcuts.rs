@@ -313,6 +313,8 @@ struct Inner {
     let_go: Condvar,
     /// The bindings that did not get to the system, and why.
     rejected: Mutex<BTreeMap<BindingId, BindingHealth>>,
+    /// The binding whose keys were pressed last.
+    last: Mutex<Option<(String, Instant)>>,
     /// The keys that carry out a binding right now; see [`in_force`].
     in_force: Mutex<BTreeMap<BindingId, Shortcut>>,
     /// The bindings that the system has taken or refused, with the keys that it was asked for.
@@ -362,6 +364,7 @@ impl Shortcuts {
             held: Mutex::default(),
             let_go: Condvar::new(),
             rejected: Mutex::default(),
+            last: Mutex::default(),
             in_force: Mutex::default(),
             answered: Mutex::default(),
             capture_problem: Mutex::default(),
@@ -601,6 +604,9 @@ impl Shortcuts {
     fn dispatch(&self, event: &HotkeyEvent) {
         let pressed = event.state == HotkeyState::Pressed;
         self.note_held(&event.id, pressed);
+        if pressed {
+            *lock(&self.0.last) = Some((event.id.clone(), Instant::now()));
+        }
         let Some((owner, id)) = event.id.split_once(':') else {
             return;
         };
@@ -778,6 +784,28 @@ impl Shortcuts {
     /// [`Self::is_in_force`].
     pub fn keys_in_force(&self, id: &BindingId) -> Option<Shortcut> {
         lock(&self.0.in_force).get(id).copied()
+    }
+
+    /// The keys of the shortcut that was pressed last, if that was not longer than `within` ago and the
+    /// system tells which keys it has.
+    pub(super) fn just_pressed(&self, within: Duration) -> Option<Shortcut> {
+        let (last, at) = lock(&self.0.last).clone()?;
+        let in_force = lock(&self.0.in_force);
+        let mut found = in_force.iter().filter(|(id, _)| id.to_string() == last);
+        found
+            .next()
+            .filter(|_| at.elapsed() < within)
+            .map(|(_, keys)| *keys)
+    }
+
+    /// All keys that may run something of ours: those that the system was asked for, and those it has.
+    pub(super) fn all_keys(&self) -> Vec<Shortcut> {
+        let asked: Vec<_> = lock(&self.0.bound).values().copied().collect();
+        let in_force = lock(&self.0.in_force);
+        asked
+            .into_iter()
+            .chain(in_force.values().copied())
+            .collect()
     }
 
     /// The system's own view, with the backends and why some are not available. May take a moment.

@@ -9,6 +9,7 @@ mod control;
 mod entries;
 mod layout;
 mod linked;
+mod typing;
 
 pub use control::{SettingControl, SettingValues};
 pub(crate) use entries::{EntryForm, EntryFormEvent};
@@ -259,6 +260,7 @@ impl SettingsPage {
             let error = error.or_else(|| layout::problem(&setting.id, cx));
             (error, control.note(cx), disabled)
         };
+        let below = control.read(cx).below(cx);
         let description = note.unwrap_or_else(|| setting.description.clone().into());
         Some(
             div()
@@ -315,7 +317,8 @@ impl SettingsPage {
                         .max_w_full()
                         .when(wide, |this| this.w_full())
                         .child(control),
-                ),
+                )
+                .children(below.map(|below| div().w_full().child(below))),
         )
     }
 }

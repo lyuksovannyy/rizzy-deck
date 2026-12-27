@@ -21,7 +21,7 @@ use super::layouts::Fixing;
 use super::state::lock;
 use super::{
     Clipboard, Input, InputServiceError, Layouts, Level, Notice, Notifier, Request, Services,
-    Shortcuts, sentence,
+    Shortcuts, Typed, sentence,
 };
 use deck_clipboard::backend::{Backend, Current};
 use deck_clipboard::content::Content;
@@ -110,8 +110,8 @@ pub(super) struct Parcel {
 /// What the thread that delivers does.
 pub(super) enum Job {
     Deliver(Parcel),
-    /// Fixes the keyboard layout of the selected text.
-    Fix(Fixing),
+    /// Fixes the keyboard layout of what was just typed, or else of the selected text.
+    Fix(Fixing, Typed),
     /// Puts what the user chose in the place of a selection.
     Replace(Selection, FixedText),
 }
@@ -137,7 +137,7 @@ impl Post {
                 for job in &waiting {
                     match job {
                         Job::Deliver(parcel) => carrier.carry(parcel),
-                        Job::Fix(fixing) => carrier.fix_selection(fixing),
+                        Job::Fix(fixing, typed) => carrier.fix(fixing, typed),
                         Job::Replace(selection, fixed) => carrier.replace(&selection, fixed),
                     }
                     carrier.wait_for_late_copy(|| !waiting.is_empty());
@@ -439,7 +439,7 @@ impl Courier {
         self.tell_once(LOST, Notice::new(Level::Info, LOST, why));
     }
 
-    fn tell_once(&self, title: &'static str, notice: Notice) {
+    pub fn tell_once(&self, title: &'static str, notice: Notice) {
         if lock(&self.told).insert(title) {
             self.notify.show(notice.with_tag(title));
         }

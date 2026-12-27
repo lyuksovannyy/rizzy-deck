@@ -1,5 +1,8 @@
-//! Fixing a selected text that was typed in the wrong keyboard layout: copying it, finding out what was
-//! meant, pasting that over it, and switching the layout.
+//! Fixing a text that was typed in the wrong keyboard layout, and switching the layout.
+//!
+//! What was just typed comes from the [reader](super::Typing), if the user has switched it on. It is
+//! deleted and typed again, without the clipboard. Otherwise the selected text is copied, and what was
+//! meant is pasted over it.
 //!
 //! It runs on the thread that delivers, so that it never meets another paste. The clipboard is
 //! [borrowed](Borrowed) for it: however it ends, what was there before comes back. The copies are kept
@@ -8,9 +11,12 @@
 //! No text, and nothing about one, is logged or in a notice.
 
 use super::deliver::{AFTER_PASTE, Courier, Job, LET_GO, MANAGER_PAUSE, PASTE_TIMEOUT, post};
+use super::input::{HAND_OVER, LOOK as LOOK_AT_FOCUS, LOOKS};
 use super::layouts::Fixing;
 use super::state::lock;
-use super::{ClipboardSettings, Input, LayoutSettings, Level, Notice, Request, Services, sentence};
+use super::{
+    ClipboardSettings, Input, LayoutSettings, Level, Notice, Request, Services, Typed, sentence,
+};
 use deck_clipboard::backend::{Backend, Current, PutId};
 use deck_clipboard::content::Content;
 use deck_clipboard::{ClipboardError, SkipNext, Skipped};
@@ -18,10 +24,11 @@ use deck_core::apps::is_on;
 use deck_core::keys::{Key, Modifiers};
 use deck_core::platform::Platform;
 use deck_core::shortcut::Shortcut;
-use deck_input::{FocusedWindow, WindowKey};
+use deck_input::{FocusedWindow, InputError, WindowKey};
 use deck_layout::{Verdict, choose};
 use deck_palette::item::FixedText;
 use deck_palette::providers::layout::{Layouts as Known, MAX_CHARS};
+use deck_typing::{Fix, Outcome, Partly, Setup, Unchanged};
 use gpui_kit::App;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -115,14 +122,17 @@ impl std::fmt::Debug for TextToFix {
     }
 }
 
-/// Fixes what is selected in the window that has the keyboard. Returns at once. While a fix runs or
-/// waits, another one is not begun.
+/// Fixes what was just typed in the window that has the keyboard, or else what is selected there. Takes a
+/// moment at most. While a fix runs or waits, another one is not begun.
 pub(crate) fn fix_layout(cx: &mut App) {
-    let Some(fixing) = Services::global(cx).layouts.begin() else {
+    let services = Services::global(cx);
+    let Some(fixing) = services.layouts.begin() else {
         log::debug!("a keyboard layout is being fixed already");
         return;
     };
-    if let Err(error) = post(cx).map(|post| post.send(Job::Fix(fixing))) {
+    // Now, as anything else of ours that presses a key would make the reader forget it.
+    let typed = services.typing.begin(&services.shortcuts);
+    if let Err(error) = post(cx).map(|post| post.send(Job::Fix(fixing, typed))) {
         (Services::global(cx).notify).error("Nothing was changed", error);
     }
 }
@@ -139,6 +149,8 @@ pub(crate) fn replace_selection(selection: Selection, fixed: FixedText, cx: &mut
 /// Why a text was not fixed.
 #[derive(Debug, PartialEq, Eq)]
 enum Refusal {
+    /// Nothing was typed and nothing is selected.
+    NothingHere,
     NothingSelected,
     /// One line with its end was copied, which many editors do where nothing is selected.
     WholeLine,
@@ -160,6 +172,14 @@ enum Refusal {
     /// A terminal, where the selection cannot be read.
     Terminal,
     TooLong,
+    /// Something happened between the shortcut and the first key.
+    Meanwhile,
+    /// Typing the text again would run a shortcut of ours.
+    RunsShortcut,
+    /// No application can switch the layout here.
+    SwitchByHand,
+    /// It stopped in the middle, for this reason.
+    Partly(String),
     /// The selection cannot be read here at all.
     NoClipboard(String),
     /// Something that the fix needs does not work.
@@ -171,6 +191,21 @@ impl Refusal {
     fn notice(&self) -> Option<Notice> {
         const UNCHANGED: &str = "Nothing was changed";
         let (level, title, body) = match self {
+            Self::NothingHere => (
+                Level::Info,
+                "Nothing to fix here",
+                "Type a word and press the shortcut right after it, or select the text first."
+                    .to_owned(),
+            ),
+            Self::Partly(why) => (
+                Level::Warning,
+                "The text was only partly replaced",
+                format!(
+                    "{} Go back to the end of the text and press the shortcut again within a \
+                     minute: the rest is typed.",
+                    sentence(why)
+                ),
+            ),
             Self::NothingSelected => (
                 Level::Info,
                 "Nothing is selected",
@@ -211,6 +246,12 @@ impl Refusal {
         match self {
             Self::KeysHeld => "Let go of all keys and press the shortcut again.",
             Self::Moved => "Another window has the keyboard now.",
+            Self::Meanwhile => "Something was typed or clicked meanwhile.",
+            Self::RunsShortcut => {
+                "Typing this again would run one of your shortcuts. Select the text and press the \
+                 shortcut."
+            }
+            Self::SwitchByHand => "Switch the layout yourself, then press the shortcut again.",
             Self::Copied => "Something else was copied just now. Press the shortcut again.",
             Self::NotWhole => {
                 "What is on the clipboard cannot be copied whole, and fixing the text would lose it."
@@ -234,7 +275,9 @@ impl Refusal {
                 );
             }
             Self::Failed(why) => return sentence(why),
-            Self::NothingSelected
+            Self::Partly(_)
+            | Self::NothingHere
+            | Self::NothingSelected
             | Self::WholeLine
             | Self::NothingToFix
             | Self::OneLayout
@@ -320,9 +363,26 @@ impl Courier {
         self.bring_back(&*late.backend, &late.old);
     }
 
-    /// Fixes the selected text, or tells the user why not.
-    pub(super) fn fix_selection(&self, fixing: Fixing) {
-        if let Err(refusal) = self.try_to_fix() {
+    /// Fixes what was just typed, or else the selected text, or tells the user why not.
+    pub(super) fn fix(&self, fixing: Fixing, typed: Typed) {
+        let fixed = match typed {
+            Typed::Fix {
+                fix,
+                window,
+                is_from_popup,
+            } => self.fix_typed(*fix, &window, is_from_popup),
+            Typed::Nothing => self.fix_selection().map_err(|refusal| match refusal {
+                Refusal::NothingSelected | Refusal::WholeLine => Refusal::NothingHere,
+                other => other,
+            }),
+            Typed::NeedsSetup(missing) => {
+                self.tell_setup(missing.as_ref());
+                self.fix_selection()
+            }
+            Typed::Off => self.fix_selection(),
+            Typed::Busy => Ok(()),
+        };
+        if let Err(refusal) = fixed {
             log::debug!("no keyboard layout was fixed");
             if let Some(notice) = refusal.notice() {
                 self.notify.show(notice);
@@ -331,7 +391,71 @@ impl Courier {
         drop(fixing);
     }
 
-    fn try_to_fix(&self) -> Result<(), Refusal> {
+    /// Once in a run, as the shortcut goes on with the selection.
+    fn tell_setup(&self, missing: Option<&Setup>) {
+        const TITLE: &str = "Fixing what you just typed is not set up";
+        let body = format!(
+            "{} The settings say what to do, under Keyboard layout fixing. Until then the shortcut \
+             fixes the selected text.",
+            missing.map_or("A step is missing.", Setup::heading)
+        );
+        self.tell_once(TITLE, Notice::new(Level::Warning, TITLE, body));
+    }
+
+    /// Deletes what was just typed and types it again in the right layout.
+    fn fix_typed(&self, fix: Fix, key: &WindowKey, is_from_popup: bool) -> Result<(), Refusal> {
+        if is_from_popup {
+            // Some desktops have a layout for each window, so ours has to be gone before the switch.
+            std::thread::sleep(HAND_OVER);
+        }
+        let mut looks = 0;
+        let window = loop {
+            let window = self.input.focused_window().ok().flatten();
+            if let Some(window) = window.filter(|it| it.key().as_ref() == Some(key)) {
+                break window;
+            }
+            looks += 1;
+            if !is_from_popup || looks > LOOKS {
+                return Err(Refusal::Meanwhile);
+            }
+            std::thread::sleep(LOOK_AT_FOCUS);
+        };
+        self.may_fix(&window)?;
+        let known = self.layouts.read();
+        let known = known.map_err(|error| Refusal::Failed(error.to_string()))?;
+        let fix = fix.with_context(known.context);
+        let (input, layouts, key) = (self.input.clone(), self.layouts.clone(), key.clone());
+        let outcome = self.input.simulate_fix(move |simulator| {
+            fix.run(simulator, &layouts, &mut || {
+                let window = input.focused_window().ok().flatten();
+                window.and_then(|it| it.key()).as_ref() == Some(&key)
+            })
+        });
+        let failed = |error: &dyn std::fmt::Display| Refusal::Failed(error.to_string());
+        Err(match outcome.map_err(|error| failed(&error))? {
+            Outcome::Fixed { layout } => {
+                self.layouts.note_target(layout);
+                return Ok(());
+            }
+            Outcome::Unchanged(why) => match why {
+                Unchanged::SameInAllLayouts => Refusal::NothingToFix,
+                Unchanged::OnlyOneLayout => Refusal::OneLayout,
+                Unchanged::KeysHeld => Refusal::KeysHeld,
+                Unchanged::Meanwhile => Refusal::Meanwhile,
+                Unchanged::RunsShortcut => Refusal::RunsShortcut,
+                Unchanged::NotSwitched(InputError::Unsupported(_)) => Refusal::SwitchByHand,
+                Unchanged::NotSwitched(error) | Unchanged::KeysRefused(error) => failed(&error),
+            },
+            Outcome::Partly(why) => Refusal::Partly(match why {
+                Partly::OtherWindow => "Another window took the keyboard.".to_owned(),
+                Partly::KeyHeld => "Another key was held.".to_owned(),
+                Partly::Moved => "You clicked or moved the cursor.".to_owned(),
+                Partly::KeysRefused(error) => format!("The keys could not be pressed: {error}."),
+            }),
+        })
+    }
+
+    fn fix_selection(&self) -> Result<(), Refusal> {
         let (window, target) = self.target()?;
         let known = self.layouts.read();
         let known = known.map_err(|error| Refusal::Failed(error.to_string()))?;
@@ -430,17 +554,21 @@ impl Courier {
         let window = self.input.focused_window().ok().flatten();
         let window = window.and_then(|window| Some((Target::of(&window)?, window)));
         let (target, window) = window.ok_or(Refusal::UnknownWindow)?;
+        self.may_fix(&window)?;
+        Ok((window, target))
+    }
+
+    /// Whether the settings let texts be fixed in this window.
+    fn may_fix(&self, window: &FocusedWindow) -> Result<(), Refusal> {
         let settings: LayoutSettings = self.settings.get();
         if settings.skip_fullscreen && window.fullscreen == Some(true) {
             return Err(Refusal::FullScreen);
         }
-        let names = names_of(&window);
-        let names: Vec<&str> = names.iter().map(String::as_str).collect();
         let ignored = self.settings.get::<ClipboardSettings>().ignored_apps;
-        if is_on(&settings.ignored_apps, &names) || is_on(&ignored, &names) {
-            return Err(Refusal::LeftAlone);
+        match is_left_alone(window, &settings.ignored_apps, &ignored) {
+            true => Err(Refusal::LeftAlone),
+            false => Ok(()),
         }
-        Ok((window, target))
     }
 
     /// Whether keys can be pressed there: no modifier is held, and it has the keyboard.
@@ -659,6 +787,14 @@ fn is_whole_line(text: &str) -> bool {
     let line = text.strip_suffix('\n');
     let line = line.map(|line| line.strip_suffix('\r').unwrap_or(line));
     line.is_some_and(|line| !line.contains('\n'))
+}
+
+/// Whether the application of a window is on the list of those to leave alone, or on that of the
+/// clipboard history.
+pub(super) fn is_left_alone(window: &FocusedWindow, list: &[String], ignored: &[String]) -> bool {
+    let names = names_of(window);
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    is_on(list, &names) || is_on(ignored, &names)
 }
 
 /// Everything that the application of a window is called.

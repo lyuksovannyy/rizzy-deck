@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-/// Fixes the selected text.
+/// Fixes what was just typed, or the selected text.
 pub const FIX: &str = "layout.fix";
 /// Opens the view of the palette that fixes a text which was typed in the wrong layout.
 pub const FIX_TEXT: &str = "layout.fix_text";
@@ -33,6 +33,8 @@ const CATEGORY: &str = "Keyboard Layout";
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LayoutSettings {
+    /// Fix what was just typed without selecting it. For that the keyboard is read.
+    pub fix_typed: bool,
     /// Applications in which nothing is fixed.
     pub ignored_apps: Vec<String>,
     /// Do nothing while a window covers the whole screen.
@@ -48,6 +50,7 @@ pub struct LayoutSettings {
 impl Default for LayoutSettings {
     fn default() -> Self {
         Self {
+            fix_typed: false,
             ignored_apps: apps_to_leave_alone(),
             skip_fullscreen: true,
             switch_after: true,
@@ -111,11 +114,31 @@ impl Section for LayoutSettings {
         };
         vec![
             new(
+                "fix_typed",
+                "Fix what I just typed",
+                SettingKind::Toggle,
+                match Platform::current() {
+                    Platform::Linux => {
+                        "The shortcut fixes the last words without selecting them. For this, Rizzy \
+                         Deck reads what you type in other apps. It keeps only the last words, for \
+                         at most a minute, in memory that is never written to the disk. It cannot \
+                         recognise password fields. It stops on the lock screen and in the apps \
+                         below."
+                    }
+                    Platform::Windows | Platform::MacOs => {
+                        "The shortcut fixes the last words without selecting them. For this, Rizzy \
+                         Deck reads what you type in other apps. It keeps only the last words, for \
+                         at most a minute, in memory that is never written to the disk. It stops in \
+                         the password fields that the system reports."
+                    }
+                },
+            ),
+            new(
                 "ignored_apps",
                 "Apps to leave alone",
                 SettingKind::List,
-                "Nothing is fixed in these. The apps that the clipboard history ignores are left \
-                 alone, too.",
+                "Nothing is read or fixed in these. The apps that the clipboard history ignores are \
+                 left alone, too. Add your terminal if you type passwords there.",
             ),
             new(
                 "skip_fullscreen",
@@ -149,11 +172,12 @@ impl Section for LayoutSettings {
 /// The shortcut of [`FIX`] as a setting. It is kept with the other shortcuts and not in the section, so
 /// the settings page and the palette add it.
 pub(crate) fn shortcut_setting() -> SettingDescriptor {
-    let (title, kind) = ("Fix the selected text", SettingKind::Shortcut);
+    let (title, kind) = ("Fix keyboard layout", SettingKind::Shortcut);
     SettingDescriptor::new(LayoutSettings::NAME, "shortcut", title, kind)
         .with_description(
             "Select a text that was typed in the wrong keyboard layout and press these keys. The text \
-             is replaced and the layout switched. Pause is a good key for this.",
+             is replaced and the layout switched. If you switch on the option below, the last words \
+             that you typed need not be selected. Pause is a good key for this.",
         )
         .with_keywords(KEYWORDS.into_iter().chain(["shortcut", "keys", FIX]))
 }
@@ -344,8 +368,13 @@ impl Layouts {
                 error,
             }
         })?;
-        *lock(&self.shared.last_target) = Some(id.clone());
+        self.note_target(id.clone());
         Ok(())
+    }
+
+    /// A fix has switched to this layout.
+    pub(super) fn note_target(&self, id: LayoutId) {
+        *lock(&self.shared.last_target) = Some(id);
     }
 
     /// The commands for the palette, shortcuts, macros and radial menus.
@@ -359,7 +388,7 @@ impl Layouts {
         let fix = requests.clone();
         commands.register(
             command(FIX, "Fix Keyboard Layout")
-                .with_subtitle("Of the selected text, and switch the layout"),
+                .with_subtitle("Of what you just typed, if that is on, or of the selected text"),
             Arc::new(move |_| fix.send(Request::FixLayout).map_err(CommandError::failed)),
         );
         commands.register(

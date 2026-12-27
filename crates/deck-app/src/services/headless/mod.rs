@@ -45,6 +45,7 @@
 //! | The clipboard, for its history and for pasting | [`Headless::clipboard`] |
 //! | The keyboard layouts | [`Headless::layouts`], none until a test sets them up |
 //! | The modifiers that the user holds | [`Headless::held`], none |
+//! | The keyboard that is read to fix what was just typed | `Headless::keyboard`, with its own clock, lock screen and password fields. Off without `test-support` |
 //! | The focused window | Off, or [`Headless::desktop`] |
 //! | An application that copies and pastes | [`FakeEditor`] |
 //! | Opening addresses, files and programs, also from macros | [`Headless::opened`] |
@@ -78,7 +79,8 @@ pub use window::settle;
 
 use super::state::lock;
 use super::{
-    Backends, ExperimentalSettings, GlobalKeys, PlaybackSystem, PluginKit, Request, Services,
+    Backends, ExperimentalSettings, GlobalKeys, PlaybackSystem, PluginKit, ReaderMaker, Request,
+    Services,
 };
 use deck_clipboard::backend::fake::Fake as FakeClipboard;
 use deck_core::bus::Bus;
@@ -145,6 +147,9 @@ pub struct Headless {
     pub layouts: FakeLayouts,
     /// The modifiers that the user holds; `None` for a system that does not tell.
     pub held: Arc<Mutex<Option<Modifiers>>>,
+    /// The keyboard that the user types on, for fixing what was just typed.
+    #[cfg(any(test, feature = "test-support"))]
+    pub keyboard: deck_typing::FakeSource,
     /// The focused window, for [`Backends::windows`], which is off otherwise.
     pub desktop: FakeDesktop,
     /// The screens, windows and cameras.
@@ -205,6 +210,8 @@ impl Headless {
             clipboard: FakeClipboard::new(),
             layouts: FakeLayouts::new(Vec::new()),
             held: Arc::new(Mutex::new(Some(Modifiers::NONE))),
+            #[cfg(any(test, feature = "test-support"))]
+            keyboard: deck_typing::FakeSource::new(),
             desktop: FakeDesktop::default(),
             screens,
             media: FakeMedia::default(),
@@ -264,6 +271,7 @@ impl Headless {
             clipboard_history: Some(Arc::new(move || Ok(Arc::new(clipboard.clone())))),
             layouts: Some(Arc::new(move || Ok(Arc::new(layouts.clone())))),
             held_modifiers: Some(Arc::new(move || Ok(*lock(&held)))),
+            typing: self.reader(),
             macros: Some(Arc::new(fakes::FakeComputer(self.opened.clone()))),
             radial: Some(self.radial.system()),
             ai: Some(Arc::new(move || {
@@ -281,6 +289,20 @@ impl Headless {
             shortcuts: Some(Arc::new(move || Ok(Arc::new(keys.clone())))),
             ..Backends::none()
         }
+    }
+
+    /// Never the real one: a test does not read the keyboard of whoever runs it.
+    #[cfg(any(test, feature = "test-support"))]
+    fn reader(&self) -> Option<ReaderMaker> {
+        let keyboard = self.keyboard.clone();
+        Some(Arc::new(move |layouts, own| {
+            deck_typing::Typing::with_fake(keyboard.clone(), Some(layouts), own)
+        }))
+    }
+
+    #[cfg(not(any(test, feature = "test-support")))]
+    fn reader(&self) -> Option<ReaderMaker> {
+        None
     }
 
     /// Starts these back ends and waits for them.

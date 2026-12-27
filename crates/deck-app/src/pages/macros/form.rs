@@ -3,7 +3,7 @@
 use super::look::Words as _;
 use super::picker::{Choice, Picker, PickerEvent, picker_button};
 use crate::keys;
-use crate::services::{Input as InputService, Services, sentence};
+use crate::services::{Input as InputService, Recording, Services, sentence};
 use crate::theme::{ActiveTokens as _, text, u};
 use crate::ui::{Keycaps, Segmented, Switch, icon, number};
 use crate::ui::{ListChanged, ListField, ListKind};
@@ -74,6 +74,7 @@ struct Capture {
     _blur: Subscription,
     _events: Option<Task<()>>,
     _end: Option<Task<()>>,
+    _unread: Recording,
 }
 
 /// Edits one action.
@@ -423,6 +424,7 @@ impl ActionForm {
             _blur: blur,
             _events: events,
             _end: None,
+            _unread: Services::global(cx).typing.recording(),
         });
         cx.notify();
     }

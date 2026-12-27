@@ -91,6 +91,8 @@ pub(super) fn show_popup(popup: Popup, cx: &mut App) {
         }
     }
     *popup.slot(cx) = Slot::Opening;
+    let unread = Services::global(cx).typing.popup();
+    (cx.global_mut::<Shell>().unread).push((popup.name, unread));
     cx.spawn(async move |cx| {
         let kinds = cx.update(|cx| window_kinds(cx));
         for kind in kinds {
@@ -113,7 +115,10 @@ pub(super) fn show_popup(popup: Popup, cx: &mut App) {
                 Err(error) => log::warn!("{} did not open as {kind:?}: {error:#}", popup.name),
             }
         }
-        cx.update(|cx| *popup.slot(cx) = Slot::Closed);
+        cx.update(|cx| {
+            *popup.slot(cx) = Slot::Closed;
+            give_back(popup, cx);
+        });
     })
     .detach();
 }
@@ -222,6 +227,15 @@ pub(super) fn hide_popup(popup: Popup, cx: &mut App) {
     let slot = std::mem::replace(popup.slot(cx), Slot::Closed);
     if let Slot::Open(window) = slot {
         close(window, cx);
+    }
+    give_back(popup, cx);
+}
+
+fn give_back(popup: Popup, cx: &mut App) {
+    let unread = &mut cx.global_mut::<Shell>().unread;
+    if let Some(at) = unread.iter().position(|(name, _)| *name == popup.name) {
+        let (_, window) = unread.remove(at);
+        super::give_back(window, cx);
     }
 }
 

@@ -4,6 +4,7 @@ use super::appearance;
 use super::entries::{EntryKind, EntryList};
 use super::layout;
 use super::linked::{self, DeviceSetting, Owner};
+use super::typing::{self, TypingSetup};
 use crate::commands::TOGGLE_PALETTE;
 use crate::services::{BindingId, FIX, Services};
 use crate::theme::{self, ActiveTokens as _, text, u};
@@ -104,6 +105,8 @@ pub struct SettingControl {
     typing: Option<Task<()>>,
     /// The keyboard layouts there are, for the settings about them.
     layouts: Option<SharedString>,
+    /// Whether the switch works, for the one that needs a setup.
+    setup: Option<Entity<TypingSetup>>,
 }
 
 /// See [`SettingControl::shown`].
@@ -194,6 +197,11 @@ impl SettingControl {
             })
             .detach();
         }
+        let setup = (setting.id == typing::SWITCH).then(|| {
+            let setup = cx.new(TypingSetup::new);
+            cx.observe(&setup, |_, _, cx| cx.notify()).detach();
+            setup
+        });
         Self {
             setting,
             values,
@@ -204,6 +212,7 @@ impl SettingControl {
             error: None,
             typing: None,
             layouts: None,
+            setup,
         }
     }
 
@@ -487,6 +496,12 @@ impl SettingControl {
             self.kind,
             Kind::Entries(_) | Kind::Apps { is_open: true, .. }
         )
+    }
+
+    /// What to show below the setting, over the whole width.
+    pub(super) fn below(&self, cx: &App) -> Option<AnyView> {
+        let setup = self.setup.as_ref()?;
+        (!setup.read(cx).is_empty()).then(|| setup.clone().into())
     }
 
     /// What is wrong with the last value entered.

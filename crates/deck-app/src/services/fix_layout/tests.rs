@@ -5,6 +5,7 @@ use crate::services::{Backends, ServiceError, ServiceId};
 use deck_clipboard::content::{HTML, URIS};
 use deck_input::SimulatedEvent;
 use deck_layout::testing::{ru, us};
+use deck_typing::Status;
 use std::sync::Mutex;
 
 /// The application with somebody's editor in front.
@@ -51,7 +52,7 @@ impl Test {
     /// Presses the shortcut. Returns the title of the notice and what the palette is to ask.
     fn fix(&self) -> (Option<String>, Option<TextToFix>) {
         let fixing = self.app.services.layouts.begin().unwrap();
-        self.courier().fix_selection(fixing);
+        self.courier().fix(fixing, Typed::Off);
         self.outcome()
     }
 
@@ -516,7 +517,7 @@ fn what_the_user_copies_before_the_keys_is_theirs() {
 /// Fixes the selection, and waits for the time after it in which an application may still copy.
 fn fix_and_wait(test: &Test) -> Option<String> {
     let courier = test.courier();
-    courier.fix_selection(test.app.services.layouts.begin().unwrap());
+    courier.fix(test.app.services.layouts.begin().unwrap(), Typed::Off);
     courier.wait_for_late_copy(|| false);
     test.outcome().0
 }
@@ -565,7 +566,7 @@ fn what_the_user_copies_after_a_fix_stays() {
     let test = start();
     let courier = test.courier();
     let fix = || {
-        courier.fix_selection(test.app.services.layouts.begin().unwrap());
+        courier.fix(test.app.services.layouts.begin().unwrap(), Typed::Off);
         assert_eq!(test.outcome().0.unwrap(), "Nothing is selected");
     };
     // They hold a modifier for it.
@@ -590,7 +591,7 @@ fn a_lost_clipboard_is_not_called_pasted() {
     test.app.clipboard.refuse(true);
     test.editor.select("123");
     let fixing = test.app.services.layouts.begin().unwrap();
-    test.courier().fix_selection(fixing);
+    test.courier().fix(fixing, Typed::Off);
     let notices = test.app.requests.try_iter().filter_map(|it| match it {
         Request::Notify(notice) => Some(notice),
         _ => None,
@@ -787,4 +788,399 @@ fn every_refusal_says_something() {
         assert_eq!(notice.tag, TAG);
     }
     assert_eq!(Refusal::FullScreen.notice(), None);
+}
+
+// What was just typed.
+
+/// "ghbdtn vbh" on a US keyboard, which is "привет мир" on a Russian one.
+const GREETING: [Key; 10] = {
+    use Key::{B, D, G, H, N, Space, T, V};
+    [G, H, B, D, T, N, Space, V, B, H]
+};
+
+/// What a fix that deletes so many characters and types these keys sends.
+fn retyped(erase: usize, keys: &[Key]) -> Vec<SimulatedEvent> {
+    let erased = std::iter::repeat_n(Key::Backspace, erase);
+    let keys = erased.chain(keys.iter().copied());
+    keys.flat_map(|key| [true, false].map(|down| SimulatedEvent::Key(key, down)))
+        .collect()
+}
+
+impl Test {
+    fn switch(&self, on: bool) {
+        self.set(|it| it.fix_typed = on);
+        let typing = &self.app.services.typing;
+        self.until(|| (typing.status() != Status::Off) == on);
+        typing.settle();
+    }
+
+    /// With the option on and the window in front read.
+    fn reading() -> Self {
+        let test = start();
+        test.switch(true);
+        assert_eq!(test.app.services.typing.status(), Status::Reading);
+        test
+    }
+
+    fn type_keys(&self, keys: &[Key]) {
+        for key in keys {
+            self.app.keyboard.tap(*key);
+            self.pass(100);
+        }
+    }
+
+    fn pass(&self, millis: u64) {
+        self.app.services.typing.settle();
+        self.app.keyboard.advance(Duration::from_millis(millis));
+        self.app.services.typing.settle();
+    }
+
+    /// Runs the command as [`fix_layout`] does. Returns the title of the notice.
+    fn press(&self) -> Option<String> {
+        let services = &self.app.services;
+        let fixing = services.layouts.begin().unwrap();
+        let typed = services.typing.begin(&services.shortcuts);
+        self.courier().fix(fixing, typed);
+        // For so long a key can be an echo of ours, by the time of the computer.
+        std::thread::sleep(Duration::from_millis(120));
+        services.typing.settle();
+        let (title, asked) = self.outcome();
+        assert_eq!(asked, None);
+        title
+    }
+}
+
+#[test]
+fn what_was_typed_is_fixed_without_the_clipboard() {
+    let test = Test::reading();
+    test.type_keys(&GREETING);
+    assert_eq!(test.press(), None);
+    assert_eq!(test.app.typed.take(), retyped(10, &GREETING));
+    assert_eq!(test.app.layouts.switches(), [1]);
+    assert_eq!(test.editor.copies(), 0);
+    test.is_clean();
+    assert!(test.app.clipboard.puts().is_empty());
+    let known = test.app.services.layouts.read().unwrap();
+    assert_eq!(known.context.last_target, Some(ru().id));
+    // Pressing again takes it back.
+    assert_eq!(test.press(), None);
+    assert_eq!(test.app.typed.take(), retyped(10, &GREETING));
+    assert_eq!(test.app.layouts.switches(), [1, 0]);
+}
+
+#[test]
+fn the_languages_of_the_settings_decide_for_typed_text_too() {
+    use deck_layout::testing::{nl, ru, us};
+    let test = start();
+    test.app.layouts.set_up(vec![ru(), us(), nl()]);
+    // "hallo wereld" on a Russian keyboard.
+    let keys = {
+        use Key::{A, D, E, H, L, O, R, Space, W};
+        [H, A, L, L, O, Space, W, E, R, E, L, D]
+    };
+    for (left_out, expected) in [("nl", 1), ("us", 2)] {
+        test.set(|it| it.skipped_layouts = vec![left_out.into()]);
+        test.app.layouts.select(0);
+        test.switch(true);
+        assert_eq!(test.app.services.typing.status(), Status::Reading, "{left_out}");
+        test.type_keys(&keys);
+        assert_eq!(test.press(), None, "{left_out}");
+        assert_eq!(test.app.layouts.switches().last(), Some(&expected));
+        test.switch(false);
+    }
+}
+
+#[test]
+fn without_typed_text_the_selection_is_fixed() {
+    let test = Test::reading();
+    let nothing = Some("Nothing to fix here".into());
+    assert_eq!(test.press(), nothing);
+    test.is_untouched();
+    test.editor.select("ghbdtn vbh");
+    assert_eq!(test.press(), None);
+    assert_eq!(test.editor.pasted(), ["привет мир"]);
+    test.is_clean();
+    // The keys that copied and pasted are no typed text.
+    test.app.layouts.select(0);
+    test.pass(200);
+    assert_eq!(test.press(), nothing);
+}
+
+#[test]
+fn nothing_is_read_before_the_option_is_on_and_after_it() {
+    let test = start();
+    assert!(!LayoutSettings::default().fix_typed);
+    test.type_keys(&GREETING);
+    assert_eq!(test.app.keyboard.starts(), 0);
+    let nothing_selected = Some("Nothing is selected".into());
+    assert_eq!(test.press(), nothing_selected);
+    test.switch(true);
+    test.type_keys(&GREETING);
+    test.switch(false);
+    test.until(|| test.app.keyboard.stops() == 1);
+    assert!(!test.app.keyboard.is_read());
+    test.app.typed.take();
+    assert_eq!(test.press(), nothing_selected);
+    let deleted = SimulatedEvent::Key(Key::Backspace, true);
+    assert!(!test.app.typed.events().contains(&deleted));
+}
+
+#[test]
+fn a_layout_that_does_not_switch_deletes_nothing() {
+    let test = Test::reading();
+    test.type_keys(&GREETING);
+    test.app.layouts.refuse_switch(true);
+    assert_eq!(test.press(), Some("Nothing was changed".into()));
+    assert_eq!(test.app.typed.events(), []);
+    test.app.layouts.refuse_switch(false);
+    assert_eq!(test.press(), None, "it can be tried again");
+    assert_eq!(test.app.typed.take(), retyped(10, &GREETING));
+}
+
+#[test]
+fn a_fix_that_stopped_half_way_is_completed_by_the_next_press() {
+    let test = Test::reading();
+    test.type_keys(&GREETING);
+    let refused = SimulatedEvent::Key(Key::T, true);
+    test.app.typed.fail_on(Some(refused));
+    let title = "The text was only partly replaced";
+    assert_eq!(test.press(), Some(title.into()));
+    test.app.typed.fail_on(None);
+    assert_eq!(test.app.typed.take(), retyped(10, &GREETING[..4]));
+    assert_eq!(test.press(), None);
+    assert_eq!(test.app.typed.take(), retyped(0, &GREETING[4..]));
+}
+
+#[test]
+fn another_window_since_the_shortcut_is_left_alone() {
+    let test = Test::reading();
+    test.type_keys(&GREETING);
+    let services = &test.app.services;
+    let fixing = services.layouts.begin().unwrap();
+    let typed = services.typing.begin(&services.shortcuts);
+    test.focus("org.gnome.TextEditor");
+    test.courier().fix(fixing, typed);
+    assert_eq!(test.outcome().0, Some("Nothing was changed".into()));
+    assert_eq!(test.app.typed.events(), []);
+    assert!(test.app.layouts.switches().is_empty());
+}
+
+#[test]
+fn what_the_deck_presses_is_not_read() {
+    let test = Test::reading();
+    test.type_keys(&GREETING);
+    let input = &test.app.services.input;
+    // A macro that holds a key for longer than one action.
+    input.simulate(|input| input.key_down(Key::F9)).unwrap();
+    test.app.services.typing.settle();
+    assert!(!test.app.keyboard.is_read());
+    test.pass(1_000);
+    assert!(!test.app.keyboard.is_read(), "as long as it is down");
+    input.simulate(|input| input.key_up(Key::F9)).unwrap();
+    test.pass(50);
+    assert!(!test.app.keyboard.is_read());
+    test.pass(50);
+    assert!(test.app.keyboard.is_read());
+    assert_eq!(test.press(), Some("Nothing to fix here".into()));
+}
+
+#[test]
+fn nothing_is_read_where_nothing_may_be_fixed() {
+    let test = Test::reading();
+    let typing = &test.app.services.typing;
+    let says = |part: &str| {
+        typing.settle();
+        let Status::Paused(pause) = typing.status() else {
+            panic!("{part}: {:?}", typing.status());
+        };
+        assert!(pause.text().contains(part), "{}", pause.text());
+        assert!(!test.app.keyboard.is_read(), "{part}");
+    };
+    test.type_keys(&GREETING);
+    test.focus("org.keepassxc.KeePassXC");
+    says("KeePassXC is on the list");
+    test.type_keys(&GREETING);
+    assert_eq!(test.press(), Some("Nothing was changed".into()));
+    test.focus("org.kde.kate");
+    typing.settle();
+    assert!(test.app.keyboard.is_read());
+
+    // Both lists count, at once.
+    test.type_keys(&GREETING);
+    let settings = &test.app.services.settings;
+    let ignore = |list: Vec<String>| {
+        (settings.update::<ClipboardSettings>(|it| it.ignored_apps = list)).unwrap();
+    };
+    ignore(vec!["kate".into()]);
+    says("kate is on the list");
+    ignore(Vec::new());
+    typing.settle();
+    assert!(test.app.keyboard.is_read());
+
+    let game = |fullscreen| FocusedWindow {
+        app_id: "a.game".into(),
+        fullscreen: Some(fullscreen),
+        ..FocusedWindow::default()
+    };
+    let focus = |window: Option<FocusedWindow>| {
+        test.app.desktop.focus(window.clone());
+        test.until(|| test.app.services.input.focused_window().unwrap() == window);
+    };
+    focus(Some(game(true)));
+    says("game is full screen");
+    assert_eq!(test.press(), None, "without a notice");
+    test.set(|it| it.skip_fullscreen = false);
+    typing.settle();
+    assert!(test.app.keyboard.is_read());
+    focus(None);
+    says("not known which app");
+    focus(Some(FocusedWindow {
+        app_id: "a.window".into(),
+        pid: Some(std::process::id()),
+        ..FocusedWindow::default()
+    }));
+    says("Rizzy Deck is in front");
+    focus(Some(game(false)));
+    typing.settle();
+    let recording = typing.recording();
+    says("recording");
+    drop(recording);
+    typing.settle();
+    assert!(test.app.keyboard.is_read());
+    let window = typing.main_window();
+    says("Rizzy Deck is in front");
+    drop(window);
+}
+
+#[test]
+fn a_desktop_that_stops_telling_the_window_ends_the_reading() {
+    let (events, receiver) = deck_core::flume::unbounded();
+    let test = start_with(|_, backends| {
+        let watcher = Ending(receiver);
+        Backends {
+            windows: Some(Arc::new(move || Ok(Box::new(watcher.clone())))),
+            ..backends
+        }
+    });
+    let kate = FocusedWindow {
+        app_id: "org.kde.kate".into(),
+        ..FocusedWindow::default()
+    };
+    events.send(Some(kate)).unwrap();
+    test.switch(true);
+    let typing = &test.app.services.typing;
+    test.until(|| typing.status() == Status::Reading);
+    drop(events);
+    let missing = Status::NeedsSetup(vec![Setup::AppUnknown]);
+    test.until(|| typing.status() == missing);
+    assert!(!test.app.keyboard.is_read());
+    let told = test.app.services.diagnostics.of(ServiceId::Windows);
+    assert!(told[0].problem.contains("stopped telling"), "{told:?}");
+}
+
+/// A desktop whose news end when the test drops their sender.
+#[derive(Clone)]
+struct Ending(deck_core::flume::Receiver<Option<FocusedWindow>>);
+
+impl deck_input::WindowWatcher for Ending {
+    fn backend(&self) -> &'static str {
+        "a test"
+    }
+
+    fn current(&self) -> deck_input::Result<Option<FocusedWindow>> {
+        Ok(None)
+    }
+
+    fn watch(&self) -> deck_input::Result<deck_input::WindowEvents> {
+        Ok(deck_input::WindowEvents::from_receiver(self.0.clone()))
+    }
+}
+
+#[test]
+fn a_missing_step_is_told_once_and_the_selection_is_fixed() {
+    let test = start();
+    let group = || "input".to_owned();
+    let step = Setup::NotInGroup { group: group() };
+    test.app.keyboard.refuse(Some(step.clone()));
+    test.switch(true);
+    let services = &test.app.services;
+    let missing = Status::NeedsSetup(vec![step]);
+    test.until(|| services.typing.status() == missing);
+    assert_eq!(test.app.keyboard.starts(), 0);
+    test.until(|| !services.diagnostics.of(ServiceId::Typing).is_empty());
+    let told = services.diagnostics.of(ServiceId::Typing);
+    let fix = told[0].fix.as_deref().unwrap();
+    assert!(fix.contains("\n    sudo usermod -aG input $USER"), "{fix}");
+    assert!(fix.contains("\n    sudo gpasswd -d $USER input"), "{fix}");
+
+    test.editor.select("ghbdtn vbh");
+    let title = "Fixing what you just typed is not set up";
+    assert_eq!(test.press(), Some(title.into()));
+    assert_eq!(test.editor.pasted(), ["привет мир"]);
+
+    // Once it is there, it works without a restart.
+    test.app.keyboard.refuse(None);
+    services.typing.check_again();
+    test.until(|| services.typing.status() == Status::Reading);
+    test.app.layouts.select(0);
+    test.until(|| {
+        // The fake clock only moves by hand.
+        test.app.keyboard.advance(Duration::from_secs(1));
+        services.diagnostics.of(ServiceId::Typing).is_empty()
+    });
+    test.app.typed.take();
+    test.type_keys(&GREETING);
+    assert_eq!(test.press(), None);
+    assert_eq!(test.app.typed.take(), retyped(10, &GREETING));
+
+    // Nobody misses anything while the option is off.
+    test.app
+        .keyboard
+        .refuse(Some(Setup::OldSession { group: group() }));
+    services.typing.check_again();
+    test.until(|| !services.diagnostics.of(ServiceId::Typing).is_empty());
+    test.switch(false);
+    test.until(|| services.diagnostics.of(ServiceId::Typing).is_empty());
+}
+
+#[test]
+fn the_missing_step_is_told_once_in_a_run() {
+    let test = start();
+    test.app.keyboard.refuse(Some(Setup::InputMonitoring));
+    test.switch(true);
+    let typing = &test.app.services.typing;
+    test.until(|| matches!(typing.status(), Status::NeedsSetup(_)));
+    let courier = test.courier();
+    let titles: Vec<_> = (0..2)
+        .map(|_| {
+            let services = &test.app.services;
+            let typed = typing.begin(&services.shortcuts);
+            courier.fix(services.layouts.begin().unwrap(), typed);
+            let notices = test.app.requests.try_iter().filter_map(|it| match it {
+                Request::Notify(notice) => Some(notice.title),
+                _ => None,
+            });
+            notices.collect::<Vec<_>>()
+        })
+        .collect();
+    let nothing = "Nothing is selected";
+    assert_eq!(
+        titles[0],
+        ["Fixing what you just typed is not set up", nothing]
+    );
+    assert_eq!(titles[1], [nothing]);
+}
+
+#[test]
+fn the_reader_ends_with_the_services() {
+    let test = Test::reading();
+    test.type_keys(&GREETING);
+    let stopped = test.app.services.shutdown();
+    assert!(
+        stopped
+            .iter()
+            .any(|it| it.service == ServiceId::Typing && it.in_time)
+    );
+    assert_eq!(test.app.services.typing.status(), Status::Off);
+    test.until(|| test.app.keyboard.stops() == 1);
 }
