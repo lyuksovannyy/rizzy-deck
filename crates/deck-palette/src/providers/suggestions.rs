@@ -42,8 +42,17 @@ impl HttpFetch {
     const TIMEOUT: Duration = Duration::from_secs(3);
     const MAX_BYTES: u64 = 256 * 1024;
 
-    /// A client. It connects on the first request and keeps the connection.
+    /// A client for search engines, which looks like a browser: some turn away clients they do not know. Bing
+    /// answers a mere "Mozilla/5.0" with nothing.
     pub fn new() -> Self {
+        Self::with_user_agent(
+            "Mozilla/5.0 (X11; Linux x86_64; rv:140.0) Gecko/20100101 Firefox/140.0",
+        )
+    }
+
+    /// A client that gives this name to every server. It connects on the first request and keeps the
+    /// connection.
+    pub fn with_user_agent(name: &str) -> Self {
         // Deprecated only for its lack of post-quantum key exchange. The replacement, aws-lc, is a
         // large C library, which completions of a search are not worth.
         #[allow(deprecated)]
@@ -54,9 +63,7 @@ impl HttpFetch {
         let config = ureq::Agent::config_builder()
             .tls_config(tls)
             .timeout_global(Some(Self::TIMEOUT))
-            // Some engines turn away clients they do not know. Bing answers a mere "Mozilla/5.0"
-            // with nothing.
-            .user_agent("Mozilla/5.0 (X11; Linux x86_64; rv:140.0) Gecko/20100101 Firefox/140.0")
+            .user_agent(name)
             .build();
         Self {
             agent: config.into(),
@@ -228,6 +235,14 @@ mod tests {
             self.0.lock().push(url.to_owned());
             Ok(r#"["rust la",["Rust La","rust language","rust  lang","rust lang"],[],{}]"#.into())
         }
+    }
+
+    #[cfg(feature = "http")]
+    #[test]
+    fn a_client_has_the_name_it_was_given() {
+        let name = |client: HttpFetch| format!("{:?}", client.agent.config().user_agent());
+        assert!(name(HttpFetch::with_user_agent("some-deck")).contains("\"some-deck\""));
+        assert!(name(HttpFetch::new()).contains("Firefox"));
     }
 
     #[test]
