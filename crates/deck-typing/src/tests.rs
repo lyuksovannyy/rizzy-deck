@@ -1224,6 +1224,46 @@ fn nothing_is_deleted_if_something_happened_since() {
     assert!(is_fixed(&desk.run(fix), "ru"));
 }
 
+/// The shortcut of a mouse button also runs with more modifiers held. With a key, that is another shortcut.
+#[test]
+fn a_late_press_of_the_shortcut_may_have_more_modifiers_only_on_the_mouse() {
+    let begin = |trigger: &str| {
+        let desk = Desk::new();
+        desk.type_text("ghbdtn");
+        let mut request = Desk::request("a");
+        request.triggers = vec![shortcut(trigger)];
+        let fix = desk.typing.begin(request).unwrap();
+        (desk, fix)
+    };
+    let with_ctrl = |desk: &Desk, button| {
+        desk.keyboard.press(Key::ControlLeft);
+        desk.keyboard.click(button);
+        desk.keyboard.release(Key::ControlLeft);
+    };
+    let (desk, fix) = begin("Mouse4");
+    with_ctrl(&desk, MouseButton::Back);
+    assert!(is_fixed(&desk.run(fix), "ru"));
+    assert_eq!(desk.sent(), events(6, "ghbdtn"));
+
+    // Another button, or fewer modifiers than the shortcut has.
+    let (desk, fix) = begin("Mouse4");
+    with_ctrl(&desk, MouseButton::Forward);
+    let outcome = desk.run(fix);
+    assert!(matches!(outcome, Outcome::Unchanged(Unchanged::Meanwhile)));
+    assert_eq!(desk.sent(), []);
+    let (desk, fix) = begin("Ctrl+Mouse4");
+    desk.keyboard.click(MouseButton::Back);
+    let outcome = desk.run(fix);
+    assert!(matches!(outcome, Outcome::Unchanged(Unchanged::Meanwhile)));
+    assert_eq!(desk.sent(), []);
+
+    let (desk, fix) = begin("Ctrl+K");
+    desk.tap(&[Key::ControlLeft, Key::ShiftLeft, Key::K]);
+    let outcome = desk.run(fix);
+    assert!(matches!(outcome, Outcome::Unchanged(Unchanged::Meanwhile)));
+    assert_eq!(desk.sent(), []);
+}
+
 #[test]
 fn a_layout_that_does_not_switch_deletes_nothing() {
     let desk = Desk::new();

@@ -91,6 +91,13 @@ pub(crate) enum Seen {
     Nothing,
 }
 
+/// Whether one of `triggers` is run by what was pressed. Mouse buttons run whatever else is held, and some
+/// systems do so with keys too, without naming those modifiers.
+pub(crate) fn may_run(triggers: &[Shortcut], pressed: Shortcut) -> bool {
+    (triggers.iter())
+        .any(|it| it.trigger == pressed.trigger && pressed.modifiers.contains(it.modifiers))
+}
+
 impl Buffer {
     pub(crate) fn clear(&mut self, keys: &mut Keys) {
         keys.clear();
@@ -244,11 +251,8 @@ impl Buffer {
         };
         let is_it = match triggers {
             [] => parked.is_harmless || opened_a_window,
-            // One of them did run. Some systems run it whatever else is held, without naming those keys.
-            triggers => triggers.iter().any(|it| {
-                let held = parked.shortcut.modifiers;
-                it.trigger == parked.shortcut.trigger && held.contains(it.modifiers)
-            }),
+            // One of them did run.
+            triggers => may_run(triggers, parked.shortcut),
         };
         is_it.then_some(Seen::Shortcut)
     }

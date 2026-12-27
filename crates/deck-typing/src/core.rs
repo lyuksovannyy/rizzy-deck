@@ -5,7 +5,7 @@
 //! screen and password fields. Whatever closes the [gate] forgets what was typed at once,
 //! in the call that brings the news; the worker then stops the source.
 
-use crate::buffer::{Again, Buffer, IDLE, OLDEST, Pressed};
+use crate::buffer::{Again, Buffer, IDLE, OLDEST, Pressed, may_run};
 use crate::fix::{NoFix, Origin, Request};
 use crate::gate::{self, ActiveLayout, Known, Situation};
 use crate::levels::Press;
@@ -680,6 +680,8 @@ impl Core {
         if self.job.is_some() {
             let is_echo = !press.is_command && self.is_echo(key, now);
             if let Some(job) = &mut self.job {
+                // Not with more modifiers held, unlike a mouse button: that is often another command of the
+                // app, which may have changed the text that would be deleted.
                 let is_trigger = job.triggers.contains(&Shortcut::new(modifiers, key));
                 let is_alt = matches!(key, Key::AltLeft | Key::AltRight);
                 job.lone_alt = is_alt && modifiers.is_empty() && !is_trigger;
@@ -785,7 +787,7 @@ impl Core {
             return;
         }
         if let Some(job) = &mut self.job {
-            job.is_disturbed |= !job.triggers.contains(&Shortcut::new(modifiers, button));
+            job.is_disturbed |= !may_run(&job.triggers, Shortcut::new(modifiers, button));
         } else if self.mode == Mode::Watching {
             self.miss_something();
         } else if let Some(memory) = &mut self.memory {
