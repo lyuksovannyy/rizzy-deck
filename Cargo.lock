@@ -2239,6 +2239,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "deck-songs"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "crc32fast",
+ "deck-core",
+ "deck-dsp",
+ "log",
+ "percent-encoding",
+ "rustls",
+ "serde",
+ "tempfile",
+ "thiserror 2.0.24",
+ "ureq",
+ "uuid",
+]
+
+[[package]]
 name = "deck-soundboard"
 version = "0.1.0"
 dependencies = [
@@ -8756,6 +8774,7 @@ dependencies = [
  "deck-radial",
  "deck-recorder",
  "deck-routing",
+ "deck-songs",
  "deck-soundboard",
  "deck-sunbird",
  "deck-typing",
