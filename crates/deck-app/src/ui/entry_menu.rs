@@ -1,5 +1,10 @@
+use super::{DISABLED, Keycaps, icon};
 use crate::builtin_keys;
-use gpui_kit::component::menu::{ContextMenu, ContextMenuExt as _, PopupMenu, ShowContextMenu};
+use crate::theme::{ActiveTokens as _, text, u};
+use gpui_kit::component::menu::{
+    ContextMenu, ContextMenuExt as _, PopupMenu, PopupMenuItem, ShowContextMenu,
+};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 /// Lets the Menu key do what Shift+F10 does, which the Kit binds.
@@ -53,4 +58,37 @@ impl<E: InteractiveElement> EntryMenus for E {
             current.dispatch_action(&ShowContextMenu, window, cx);
         })
     }
+}
+
+/// An entry of a menu that shows the keys that do the same in the list. `keys` is empty if there
+/// are none, and `can` says whether it can be chosen.
+pub fn menu_item(
+    label: &'static str,
+    icon_name: &'static str,
+    keys: &'static str,
+    is_danger: bool,
+    can: bool,
+) -> PopupMenuItem {
+    PopupMenuItem::element(move |_, cx| {
+        let tokens = cx.tokens();
+        let (color, text_color): (Hsla, Hsla) = if is_danger {
+            (tokens.danger, tokens.danger)
+        } else {
+            (tokens.text_secondary, tokens.text)
+        };
+        let caps = (!keys.is_empty()).then(|| Keycaps::parse(keys));
+        div()
+            .flex_1()
+            .flex()
+            .items_center()
+            .gap(u(8.0))
+            .text_size(u(text::BODY))
+            .text_color(text_color)
+            .when(!can, |this| this.opacity(DISABLED))
+            .child(icon(icon_name, 14.0, color).flex_none())
+            .child(div().flex_1().whitespace_nowrap().pr(u(16.0)).child(label))
+            .children(caps)
+    })
+    .accessibility_label(label)
+    .disabled(!can)
 }

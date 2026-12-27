@@ -1,8 +1,8 @@
 //! A list to choose from that opens from a button: search field on top, sections below, and the
 //! keyboard does everything.
 
+use super::{ICON_GAP, ListRow, ROW_INSET, SectionHeader, SteadyTooltip as _, icon};
 use crate::theme::{ActiveTokens as _, text, u};
-use crate::ui::{ICON_GAP, ListRow, ROW_INSET, SectionHeader, SteadyTooltip as _, icon};
 use deck_core::fuzzy::FuzzyMatcher;
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::button::Button;
@@ -26,7 +26,7 @@ const PADDING: f32 = 4.0;
 const MAX_ROWS: usize = 160;
 
 actions!(
-    macro_picker,
+    picker,
     [
         /// Selects the entry below.
         Next,
@@ -41,7 +41,7 @@ actions!(
 
 /// Registers the keys of the list.
 pub fn bind_keys(cx: &mut App) {
-    for context in ["MacroPicker", "MacroPicker > Input"] {
+    for context in ["Picker", "Picker > Input"] {
         let context = Some(context);
         cx.bind_keys([
             KeyBinding::new("down", Next, context),
@@ -521,7 +521,7 @@ impl Render for Picker {
         let is_empty = lines.is_empty();
         let note = self.bottom_line(cx);
         div()
-            .key_context("MacroPicker")
+            .key_context("Picker")
             .on_action(cx.listener(|this, _: &Next, _, cx| this.step(true, cx)))
             .on_action(cx.listener(|this, _: &Previous, _, cx| this.step(false, cx)))
             .on_action(cx.listener(|this, _: &Take, _, cx| this.take(this.selected, cx)))

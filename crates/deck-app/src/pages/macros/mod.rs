@@ -4,26 +4,23 @@
 //! the system anew after each. What the list shows is the page's own copy, so that nothing waits
 //! for the disk.
 
-mod apps;
 mod edit;
 mod editor;
 mod form;
 mod history;
-mod list_field;
 mod look;
-pub(crate) mod picker;
 mod record;
 mod store;
 
 pub use editor::MacroEditor;
 pub use form::ActionForm;
-pub use list_field::ListField;
 pub use record::RecordPanel;
 
 use super::Page;
 use crate::services::{ServiceError, ServiceId, Services};
 use crate::shell::page_width;
 use crate::theme::{ActiveTokens as _, radius, text, u};
+pub(crate) use crate::ui::picker;
 use crate::ui::{
     ActionTooltip as _, EmptyState, EntryMenu as _, EntryMenus as _, Keycaps, ListRow,
     PageScaffold, ROW_INSET, Removed, SearchField, Switch, Unavailable, UndoBar, Weight, icon,
@@ -113,7 +110,6 @@ impl Page for MacrosPage {
     fn install(cx: &mut App) {
         Services::global(cx).register_section::<MacroOrder>();
         Writer::install(cx);
-        picker::bind_keys(cx);
         // The second context beats what a text field does with the keys.
         for context in ["Macros", "Macros > Input"] {
             let context = Some(context);

@@ -3,13 +3,16 @@
 //! These cover what GPUI Kit has no component for. Buttons, inputs, switches, sliders and the like
 //! come from the Kit, whose theme follows the same settings.
 
+pub(crate) mod apps;
 mod confirm;
 mod empty_state;
 mod entry_menu;
 mod fade;
 mod keycap;
+pub(crate) mod list_field;
 mod list_row;
 mod page_action;
+pub(crate) mod picker;
 mod replaced_note;
 mod scaffold;
 mod search_field;
@@ -25,10 +28,10 @@ mod undo_bar;
 
 pub use confirm::confirm;
 pub use empty_state::EmptyState;
-pub(crate) use entry_menu::bind_keys;
-pub use entry_menu::{EntryMenu, EntryMenus};
+pub use entry_menu::{EntryMenu, EntryMenus, menu_item};
 pub use fade::edge_fades;
 pub use keycap::Keycaps;
+pub use list_field::{ListChanged, ListField, ListKind};
 pub use list_row::{ListRow, row_frame};
 pub use page_action::{Weight, page_action};
 pub use replaced_note::replaced_note;
@@ -49,7 +52,13 @@ use crate::theme::{text, u};
 use gpui_kit::base::A11yDisabledExt;
 use gpui_kit::component::Icon;
 use gpui_kit::component::button::Button;
-use gpui_kit::{Hsla, ParentElement as _, SharedString, Styled as _, div};
+use gpui_kit::{App, Hsla, ParentElement as _, SharedString, Styled as _, div};
+
+/// Registers the keys of what is on several pages.
+pub(crate) fn bind_keys(cx: &mut App) {
+    entry_menu::bind_keys(cx);
+    picker::bind_keys(cx);
+}
 
 /// The space between the edge of a row and its content, in design pixels. Headers, search fields and
 /// buttons above a list use it, too, so that everything starts on the same line.

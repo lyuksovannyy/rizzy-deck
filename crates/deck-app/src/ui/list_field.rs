@@ -1,17 +1,18 @@
 //! A field for a list of names: applications, rules for the microphone, arguments of a program.
 
 use super::apps;
-use super::look::Words as _;
 use super::picker::{Choice, Picker, PickerEvent, picker_button};
+use super::{EntryMenu as _, Named as _, icon, menu_item};
 use crate::services::Services;
 use crate::theme::{ActiveTokens as _, radius, text, u};
-use crate::ui::icon;
+
 use deck_core::flume;
 use deck_input::FocusedWindow;
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::menu::PopupMenu;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -252,10 +253,36 @@ impl ListField {
         }));
     }
 
+    /// What can be done with an entry, as its buttons do it.
+    fn entry_menu(&self, menu: PopupMenu, index: usize, cx: &Context<Self>) -> PopupMenu {
+        let Some(entry) = self.entries.get(index) else {
+            return menu;
+        };
+        let act = |act: fn(&mut Self, usize, &mut Context<Self>)| {
+            // Another change may have moved it meanwhile.
+            let (list, entry) = (cx.weak_entity(), entry.clone());
+            move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                // Fails when the field is gone.
+                let _ = list.update(cx, |list, cx| {
+                    if let Some(index) = list.entries.iter().position(|it| *it == entry) {
+                        act(list, index, cx);
+                    }
+                });
+            }
+        };
+        let flip = (self.kind == ListKind::MicRules).then(|| match rule_words(entry) {
+            (icon, _, words) => menu_item(words, icon, "", false, true).on_click(act(Self::flip)),
+        });
+        let remove = menu_item("Remove", "x", "", false, true).on_click(act(Self::remove));
+        flip.into_iter().chain([remove]).fold(menu, PopupMenu::item)
+    }
+
     fn render_entry(&self, index: usize, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let tokens = cx.tokens().clone();
         let entry = self.entries[index].clone();
         let is_silent = entry.starts_with('!');
+        let rule = entry.clone();
+        let list = cx.weak_entity();
         let name = SharedString::from(match (self.kind, bare(&entry)) {
             (ListKind::MicRules, "all") => EVERYONE_ELSE.to_owned(),
             (ListKind::MicRules, name) => name.to_owned(),
@@ -275,13 +302,7 @@ impl ListField {
             .bg(tokens.keycap)
             .child(div().min_w_0().truncate().child(name.clone()))
             .when(self.kind == ListKind::MicRules, |this| {
-                let is_all = name.as_ref() == EVERYONE_ELSE;
-                let (icon_name, label, tooltip) = match (is_silent, is_all) {
-                    (true, true) => ("mic-off", "Silent", "Let everyone else hear you"),
-                    (true, false) => ("mic-off", "Silent", "Let this app hear you"),
-                    (false, true) => ("mic", "Hears you", "Silence everyone else"),
-                    (false, false) => ("mic", "Hears you", "Silence this app"),
-                };
+                let (icon_name, label, tooltip) = rule_words(&rule);
                 let (color, text_color) = if is_silent {
                     (tokens.text_secondary, tokens.text_secondary)
                 } else {
@@ -293,7 +314,7 @@ impl ListField {
                         .xsmall()
                         .icon(icon(icon_name, 12.0, color))
                         .text_color(text_color)
-                        .words(label)
+                        .named(label)
                         .accessibility_label(format!("{name}: {label}. {tooltip}"))
                         .tooltip(tooltip)
                         .on_click(cx.listener(move |this, _, _, cx| this.flip(index, cx))),
@@ -307,6 +328,27 @@ impl ListField {
                     .accessibility_label(format!("Remove {name}"))
                     .on_click(cx.listener(move |this, _, _, cx| this.remove(index, cx))),
             )
+            .entry_menu(
+                None,
+                |_, _| {},
+                move |menu, _, cx| {
+                    // Fails when the field is gone, and then nothing opens.
+                    match list.upgrade() {
+                        Some(list) => list.update(cx, |list, cx| list.entry_menu(menu, index, cx)),
+                        None => menu,
+                    }
+                },
+            )
+    }
+}
+
+/// The icon of a rule for the microphone, what it says, and what turning it around does.
+fn rule_words(entry: &str) -> (&'static str, &'static str, &'static str) {
+    match (entry.starts_with('!'), bare(entry) == "all") {
+        (true, true) => ("mic-off", "Silent", "Let everyone else hear you"),
+        (true, false) => ("mic-off", "Silent", "Let this app hear you"),
+        (false, true) => ("mic", "Hears you", "Silence everyone else"),
+        (false, false) => ("mic", "Hears you", "Silence this app"),
     }
 }
 
@@ -356,7 +398,7 @@ impl Render for ListField {
                     Button::new("stop-waiting")
                         .ghost()
                         .xsmall()
-                        .words("Cancel")
+                        .named("Cancel")
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.waiting = None;
                             cx.notify();
@@ -369,7 +411,7 @@ impl Render for ListField {
                     .ghost()
                     .xsmall()
                     .icon(icon("plus", 12.0, tokens.text_secondary))
-                    .words("Add app")
+                    .named("Add app")
                     // Its text ends where the row does.
                     .mr(u(if self.at_end { -4.0 } else { 0.0 }))
                     .accessibility_label(format!("Add an app to {}", self.label)),

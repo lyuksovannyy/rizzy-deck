@@ -3,7 +3,6 @@
 use super::edit::{self, Line};
 use super::form::{ActionForm, FormChanged};
 use super::history::History;
-use super::list_field::{ListChanged, ListField, ListKind};
 use super::look;
 use super::look::Words as _;
 use super::picker::{Choice, Picker, PickerEvent, picker_button};
@@ -16,6 +15,7 @@ use crate::ui::{
     ActionTooltip as _, DISABLED, Keycaps, ROW_INSET, SectionHeader, Segmented, ShortcutField,
     ShortcutFieldEvent, SteadyTooltip as _, Switch, icon,
 };
+use crate::ui::{ListChanged, ListField, ListKind};
 use deck_core::shortcut::Shortcut;
 use deck_hotkeys::BindingState;
 use deck_macros::{
