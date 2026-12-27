@@ -129,18 +129,21 @@ pub struct Relay {
 }
 
 impl Relay {
-    /// Starts a relay. The level is for the `inputs`, while what is heard `besides` goes to the
-    /// output as it is. With [`DeviceSelection::None`] as the output it only measures.
+    /// Starts a relay at this volume, a linear factor. That is for the `inputs`, while what is heard
+    /// `besides` goes to the output as it is. With [`DeviceSelection::None`] as the output it only measures.
     pub fn start(
         backend: Box<dyn Backend>,
         inputs: Vec<RelayInput>,
         besides: Vec<RelayInput>,
         output: DeviceSelection,
+        gain: f32,
+        mono: bool,
     ) -> Result<Self, AudioError> {
         let engine = AudioEngine::start_with(EngineConfig::default(), backend)?;
         let mixer = engine.handle();
         let level = Arc::new(Level::default());
-        level.set(1.0, false);
+        // Before anything can sound: one that is muted must not be heard for a moment.
+        level.set(gain, mono);
         // A mixer that nobody hears opens its inputs only to measure them.
         mixer.set_metering(output == DeviceSelection::None);
         let leveled = inputs.len();
@@ -276,10 +279,13 @@ fn connect(
         channel.monitor = SendConfig::default();
         channel.stream.muted = true;
         channel.to_microphone = false;
+        // Until its level is there.
+        channel.muted = has_level;
         let id = mixer.add_channel(channel)?;
         if has_level {
             let leveler = Leveler::new(level.clone());
             mixer.set_processor(id, Some(Box::new(leveler)))?;
+            mixer.set_muted(id, false)?;
         }
         ids.push(id);
         if let RelayInput::Fed(rx) = input {
@@ -318,6 +324,9 @@ fn feed(mixer: &MixerHandle, id: ChannelId, rx: &AudioRx, stop: &AtomicBool) {
 mod tests {
     use super::*;
     use crate::OfflineMixer;
+    use crate::device::{
+        CaptureSink, DeviceId, DeviceInfo, DeviceList, OpenStream, PlaybackFeed, StreamRequest,
+    };
     use deck_core::media::{AudioChunk, AudioFormat, AudioTx, audio_channel};
 
     #[test]
@@ -372,6 +381,88 @@ mod tests {
             }
         }
         loudest
+    }
+
+    /// An output that notes the highest sample.
+    struct Listener(Arc<AtomicU32>);
+
+    impl Backend for Listener {
+        fn devices(&mut self) -> Result<DeviceList, AudioError> {
+            Ok(DeviceList(vec![DeviceInfo {
+                id: DeviceId::new("test:out"),
+                name: "Out".into(),
+                direction: Direction::Output,
+                is_default: true,
+                is_loopback: false,
+                format: None,
+            }]))
+        }
+
+        fn format(&mut self, _: &DeviceId, _: Direction) -> Result<AudioFormat, AudioError> {
+            Ok(AudioFormat::STEREO_48K)
+        }
+
+        fn open_input(
+            &mut self,
+            id: &DeviceId,
+            _: StreamRequest,
+            _: CaptureSink,
+        ) -> Result<OpenStream, AudioError> {
+            Err(AudioError::InvalidValue(id.to_string()))
+        }
+
+        fn open_output(
+            &mut self,
+            _: &DeviceId,
+            _: StreamRequest,
+            mut feed: PlaybackFeed,
+        ) -> Result<OpenStream, AudioError> {
+            let loudest = self.0.clone();
+            let (alive, ended) = deck_core::flume::bounded::<()>(0);
+            std::thread::spawn(move || {
+                let mut block = [0.0f32; 960];
+                let pause = Duration::from_millis(10);
+                while ended.recv_timeout(pause) == Err(RecvTimeoutError::Timeout) {
+                    let now = deck_core::media::MediaClock::now();
+                    feed.fill(&mut block, now, pause);
+                    let peak = block.iter().fold(0.0f32, |a, b| a.max(b.abs()));
+                    // The bits of positive numbers are in their order.
+                    loudest.fetch_max(peak.to_bits(), Ordering::Relaxed);
+                }
+            });
+            Ok(OpenStream::new(alive))
+        }
+    }
+
+    #[test]
+    fn a_silent_relay_is_silent_from_the_start() {
+        let loudest = Arc::new(AtomicU32::new(0));
+        let (tx, rx) = audio_channel();
+        let samples = vec![0.5; 960];
+        let feeder = std::thread::spawn(move || {
+            let chunk =
+                || AudioChunk::new(AudioFormat::STEREO_48K, samples.clone(), Duration::ZERO);
+            // Ends with the relay.
+            while tx.send(chunk().unwrap()).is_ok() {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        });
+        let backend = Box::new(Listener(loudest.clone()));
+        let inputs = vec![RelayInput::Fed(rx)];
+        let output = DeviceSelection::Default;
+        let relay = Relay::start(backend, inputs, Vec::new(), output, 0.0, false).unwrap();
+        // Whoever starts it may be late with the next word.
+        std::thread::sleep(Duration::from_millis(500));
+        let heard = || f32::from_bits(loudest.load(Ordering::Relaxed));
+        assert_eq!(heard(), 0.0);
+        relay.set_level(1.0, false);
+        let until = std::time::Instant::now() + Duration::from_secs(20);
+        while heard() < 0.4 {
+            assert!(std::time::Instant::now() < until, "{}", heard());
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        drop(relay);
+        feeder.join().unwrap();
     }
 
     #[test]
