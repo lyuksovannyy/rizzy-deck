@@ -3,10 +3,12 @@
 
 use deck_clipboard::content::Content;
 use deck_core::command::Invocation;
+use deck_core::keys::Key;
 use deck_layout::testing::{ru, us};
+use deck_typing::Status;
 use gpui_kit::TestAppContext;
 use rizzy_deck::services::headless::{FakeEditor, Headless, settle};
-use rizzy_deck::services::{Backends, FIX, Request};
+use rizzy_deck::services::{Backends, FIX, LayoutSettings, Request};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -66,6 +68,54 @@ fn nothing_of_a_text_is_logged() {
     settle(cx, "the palette", |cx| !cx.windows().is_empty());
     app.services.request(Request::HidePalette);
     settle(cx, "closing it", |cx| cx.windows().is_empty());
+    // The same text is typed: fixed, taken back, and fixed in part.
+    let typing = &app.services.typing;
+    let typed = |word: &[Key]| {
+        for key in word {
+            app.keyboard.tap(*key);
+            typing.settle();
+            app.keyboard.advance(Duration::from_millis(100));
+        }
+    };
+    let settings = &app.services.settings;
+    settings
+        .update::<LayoutSettings>(|it| it.fix_typed = true)
+        .unwrap();
+    settle(cx, "the reader", |cx| {
+        // Whatever our keys and the palette have kept closed opens again.
+        cx.executor().advance_clock(Duration::from_millis(50));
+        typing.settle();
+        app.keyboard.advance(Duration::from_millis(50));
+        typing.status() == Status::Reading && app.keyboard.is_read()
+    });
+    app.layouts.select(1);
+    let canary = {
+        use Key::{A, C, N, R, Y};
+        [C, A, N, A, R, Y]
+    };
+    std::thread::sleep(Duration::from_millis(200));
+    typed(&canary);
+    let count = |key| {
+        let events = app.typed.events();
+        events.iter().filter(|it| **it == key).count()
+    };
+    let last = deck_input::SimulatedEvent::Key(Key::Y, false);
+    for times in 1..=2 {
+        fix();
+        settle(cx, "a fix of typed text", |_| count(last.clone()) == times);
+    }
+    app.typed
+        .fail_on(Some(deck_input::SimulatedEvent::Key(Key::R, true)));
+    fix();
+    settle(cx, "half a fix", |_| {
+        let log = LOG.0.lock().unwrap();
+        log.contains("only partly replaced")
+    });
+    app.typed.fail_on(None);
+    settings
+        .update::<LayoutSettings>(|it| it.fix_typed = false)
+        .unwrap();
+    settle(cx, "the end of it", |_| typing.status() == Status::Off);
     // The paste is refused.
     let key = deck_input::SimulatedEvent::Key(deck_core::keys::Key::V, true);
     app.typed.fail_on(Some(key));
@@ -74,7 +124,9 @@ fn nothing_of_a_text_is_logged() {
     let is_logged = |text: &str| LOG.0.lock().unwrap().to_lowercase().contains(text);
     settle(cx, "the notice", |_| is_logged("nothing was changed"));
     assert!(is_logged("keyboard layouts come from"));
-    for word in ["canary", "сфтфкн", "org.kde.kate"] {
+    assert!(is_logged("fixing what is typed: on"));
+    assert!(is_logged("reading what is typed"));
+    for word in ["canary", "сфтфкн", "org.kde.kate", "kate"] {
         assert!(!is_logged(word), "{}", LOG.0.lock().unwrap());
     }
 }

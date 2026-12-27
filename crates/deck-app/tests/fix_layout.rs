@@ -6,13 +6,20 @@ use deck_core::command::Invocation;
 use deck_core::keys::Key;
 use deck_input::SimulatedEvent;
 use deck_layout::testing::{ru, us};
+use deck_radial::capture::PointerEvent;
+use deck_radial::{Activation, Point, RadialItem, RadialMenu};
+use deck_typing::{Setup, Status};
 use gpui_kit::base::Root;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AnyWindowHandle, App, AppContext as _, Entity, TestAppContext, Window};
 use rizzy_deck::pages::settings::SettingsPage;
 use rizzy_deck::palette::{Accessory, PaletteView, Row};
 use rizzy_deck::services::headless::{FakeDesktop, FakeEditor, Headless, settle};
-use rizzy_deck::services::{Backends, FIX, FIX_TEXT, LayoutSettings, Request, ServiceId};
+use rizzy_deck::services::radial::RadialNews;
+use rizzy_deck::services::{
+    Backends, BindingId, FIX, FIX_TEXT, LayoutSettings, OnConflict, Request, ServiceId,
+};
+use std::time::Duration;
 use tempfile::TempDir;
 
 struct Test {
@@ -480,12 +487,10 @@ fn a_layout_to_leave_out_is_removed_with_a_right_click(cx: &mut TestAppContext) 
     let (test, _editor) = start_with_editor(cx);
     let settings = test.app.services.settings.clone();
     let skipped = || settings.get::<LayoutSettings>().skipped_layouts;
-    let (page, window) = test.app.open_page::<SettingsPage>(cx);
-    act(cx, window, |window, cx| {
-        page.update(cx, |page, cx| {
-            page.show_section("keyboard_layout", window, cx)
-        });
-    });
+    let (_, window) = test.app.open_page::<SettingsPage>(cx);
+    // Which scrolls to it.
+    let place = "keyboard_layout.skipped_layouts".to_owned();
+    (test.app.services).request(Request::OpenSetting(Some(place)));
     settings
         .update::<LayoutSettings>(|it| it.skipped_layouts = vec!["de".into(), "ua".into()])
         .unwrap();
@@ -507,9 +512,9 @@ fn the_palette_finds_the_shortcut(cx: &mut TestAppContext) {
     let (test, _editor) = start_with_editor(cx);
     test.app.services.request(Request::ShowPalette);
     let (view, window) = wait_for_palette(cx);
-    type_text(cx, window, "Fix the selected text");
+    type_text(cx, window, "Shortcut for fixing");
     settle(cx, "finding it", |cx| {
-        title(cx, &view) == "Fix the selected text"
+        title(cx, &view) == "Shortcut for fixing"
     });
     press(cx, window, "enter");
     let mut settings = None;
@@ -526,6 +531,7 @@ fn the_search_of_the_settings_finds_them(cx: &mut TestAppContext) {
     for (text, key) in [
         ("punto shortcut", "shortcut"),
         ("ghbdtn", "shortcut"),
+        ("just typed", "fix_typed"),
         ("leave alone", "ignored_apps"),
         ("full-screen apps", "skip_fullscreen"),
         ("switch the keyboard layout", "switch_after"),
@@ -545,4 +551,319 @@ fn the_search_of_the_settings_finds_them(cx: &mut TestAppContext) {
     settle(cx, "opening it", |cx| {
         !in_row(cx, window, "switch_after").is_empty()
     });
+}
+
+// What was just typed.
+
+/// "ghbdtn vbh" on a US keyboard, which is "привет мир" on a Russian one.
+const GREETING: [Key; 10] = {
+    use Key::{B, D, G, H, N, Space, T, V};
+    [G, H, B, D, T, N, Space, V, B, H]
+};
+
+/// What a fix of that sends.
+fn retyped() -> Vec<SimulatedEvent> {
+    let keys = std::iter::repeat_n(Key::Backspace, GREETING.len()).chain(GREETING);
+    keys.flat_map(|key| [true, false].map(|down| SimulatedEvent::Key(key, down)))
+        .collect()
+}
+
+fn switch_typing(test: &Test, cx: &mut TestAppContext, on: bool) {
+    let services = &test.app.services;
+    (services.settings)
+        .update::<LayoutSettings>(|it| it.fix_typed = on)
+        .unwrap();
+    settle(cx, "the switch", |_| {
+        (services.typing.status() != Status::Off) == on
+    });
+    services.typing.settle();
+}
+
+/// The same with a window in front whose text is read.
+fn start_reading(cx: &mut TestAppContext) -> (Test, FakeEditor) {
+    let (test, editor) = start_with_editor(cx);
+    switch_typing(&test, cx, true);
+    assert_eq!(test.app.services.typing.status(), Status::Reading);
+    (test, editor)
+}
+
+fn tap(test: &Test, keys: &[Key]) {
+    keys.iter().for_each(|key| test.app.keyboard.press(*key));
+    (keys.iter().rev()).for_each(|key| test.app.keyboard.release(*key));
+    test.app.services.typing.settle();
+    test.app.keyboard.advance(Duration::from_millis(100));
+    test.app.services.typing.settle();
+}
+
+fn type_greeting(test: &Test) {
+    GREETING.iter().for_each(|key| tap(test, &[*key]));
+}
+
+/// [`settle`] with the time of the windows going on.
+fn wait(cx: &mut TestAppContext, what: &str, mut done: impl FnMut(&mut TestAppContext) -> bool) {
+    settle(cx, what, |cx| {
+        cx.executor().advance_clock(Duration::from_millis(20));
+        done(cx)
+    });
+}
+
+#[gpui_kit::test]
+fn the_shortcut_fixes_what_was_just_typed(cx: &mut TestAppContext) {
+    let (test, editor) = start_reading(cx);
+    let services = &test.app.services;
+    // An editor would do something else with these keys, so only the shortcut itself may come between.
+    let keys = "Ctrl+Shift+K".parse().unwrap();
+    let bound = services
+        .shortcuts
+        .bind(&FIX.into(), Some(keys), OnConflict::Refuse);
+    bound.unwrap();
+    let id = format!("command:{FIX}");
+    assert!(
+        test.app
+            .keys
+            .wait_for(|all| all.iter().any(|it| it.id == id))
+    );
+    let binding = BindingId::Command(FIX.into());
+    settle(cx, "the shortcut", |_| {
+        services.shortcuts.keys_in_force(&binding) == Some(keys)
+    });
+    let shortcut = [Key::ControlLeft, Key::ShiftLeft, Key::K];
+
+    type_greeting(&test);
+    tap(&test, &shortcut);
+    test.app.keys.press(&id);
+    test.app.keys.release(&id);
+    settle(cx, "the fix", |_| test.app.typed.events() == retyped());
+    assert_eq!(test.app.layouts.switches(), [1]);
+    assert_eq!(editor.copies(), 0);
+    assert!(palette(cx).is_none());
+
+    // Any other shortcut may have changed the text.
+    std::thread::sleep(Duration::from_millis(1_100));
+    services.typing.settle();
+    test.app.typed.take();
+    type_greeting(&test);
+    tap(&test, &[Key::ControlLeft, Key::V]);
+    invoke(&test, FIX);
+    settle(cx, "looking for a selection", |_| editor.copies() == 1);
+    assert!(!pressed(&test, Key::Backspace));
+}
+
+#[gpui_kit::test]
+fn the_palette_fixes_what_was_typed_below_it(cx: &mut TestAppContext) {
+    let (test, editor) = start_reading(cx);
+    let typing = test.app.services.typing.clone();
+    type_greeting(&test);
+    tap(&test, &[Key::MetaLeft, Key::Space]);
+    test.app.services.request(Request::ShowPalette);
+    let (view, window) = wait_for_palette(cx);
+    typing.settle();
+    let Status::Paused(pause) = typing.status() else {
+        panic!("{:?}", typing.status());
+    };
+    assert_eq!(pause.text(), "Paused: Rizzy Deck is in front");
+    assert!(!test.app.keyboard.is_read());
+    type_text(cx, window, "Fix Keyboard Layout");
+    assert_eq!(title(cx, &view), "Fix Keyboard Layout");
+    press(cx, window, "enter");
+    wait(cx, "the fix", |_| test.app.typed.events() == retyped());
+    assert!(palette(cx).is_none());
+    assert_eq!(test.app.layouts.switches(), [1]);
+    assert_eq!(editor.copies(), 0);
+    typing.settle();
+    assert!(test.app.keyboard.is_read(), "it goes on");
+}
+
+#[gpui_kit::test]
+fn a_palette_that_only_closes_makes_the_reader_forget(cx: &mut TestAppContext) {
+    let (test, editor) = start_reading(cx);
+    let typing = test.app.services.typing.clone();
+    type_greeting(&test);
+    test.app.services.request(Request::ShowPalette);
+    let (_, window) = wait_for_palette(cx);
+    // Another one takes its place, and the reader stays paused all the time.
+    test.app
+        .services
+        .request(Request::ToggleEmoji(Default::default()));
+    settle(cx, "the emojis", |cx| {
+        palette(cx).is_none() && cx.windows().iter().any(|it| *it != window)
+    });
+    cx.executor().advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
+    typing.settle();
+    assert!(!test.app.keyboard.is_read());
+    test.app.services.request(Request::HideAll);
+    wait(cx, "giving the keyboard back", |_| {
+        typing.settle();
+        test.app.keyboard.is_read()
+    });
+    invoke(&test, FIX);
+    settle(cx, "looking for a selection", |_| editor.copies() == 1);
+    assert!(!pressed(&test, Key::Backspace));
+}
+
+#[gpui_kit::test]
+fn a_radial_menu_fixes_what_was_typed_below_it(cx: &mut TestAppContext) {
+    let (test, _editor) = start_reading(cx);
+    let services = test.app.services.clone();
+    let mut menu = RadialMenu::new("Main");
+    menu.shortcut = Some("Ctrl+Alt+R".parse().unwrap());
+    menu.activation = Activation::Hold;
+    let page = menu.initial_page.clone();
+    let store = services.radial.store().unwrap();
+    let id = store
+        .edit(|library| {
+            let id = library.add_menu(menu)?;
+            let item = RadialItem::new("Fix", Invocation::new(FIX));
+            library.add_item(&page, Some(4), item)?;
+            Ok(id)
+        })
+        .unwrap();
+    let binding = format!("radial:{id}");
+    assert!((test.app.keys).wait_for(|bound| bound.iter().any(|spec| spec.id == binding)));
+    settle(cx, "the mouse", |_| test.app.radial.pointer().is_some());
+    let hand = test.app.radial.pointer().unwrap();
+    let news = services.radial.news();
+
+    type_greeting(&test);
+    test.app.keys.press(&binding);
+    settle(cx, "the menu", |_| {
+        services.typing.settle();
+        !test.app.keyboard.is_read()
+    });
+    hand.send(PointerEvent::Moved(Point::new(0.0, 90.0)));
+    settle(cx, "aiming", |_| {
+        news.try_iter()
+            .any(|it| it == RadialNews::Highlight(Some(4)))
+    });
+    std::thread::sleep(Duration::from_millis(130));
+    test.app.keys.release(&binding);
+    wait(cx, "the fix", |_| test.app.typed.events() == retyped());
+    assert_eq!(test.app.layouts.switches(), [1]);
+}
+
+/// Opens the settings at the section.
+fn open_settings(test: &Test, cx: &mut TestAppContext) -> AnyWindowHandle {
+    let (page, window) = test.app.open_page::<SettingsPage>(cx);
+    act(cx, window, |window, cx| {
+        page.update(cx, |page, cx| {
+            page.show_section("keyboard_layout", window, cx)
+        });
+    });
+    window
+}
+
+fn typed_row(cx: &mut TestAppContext, window: AnyWindowHandle) -> String {
+    in_row(cx, window, "fix_typed").join("\n")
+}
+
+#[gpui_kit::test]
+fn the_switch_is_off_and_says_what_it_does(cx: &mut TestAppContext) {
+    let (test, _editor) = start_with_editor(cx);
+    let window = open_settings(&test, cx);
+    let row = typed_row(cx, window);
+    assert!(row.contains("reads what you type in other apps"), "{row}");
+    assert!(row.contains("never written to the disk"), "{row}");
+    assert!(!row.contains("Ready."), "{row}");
+    assert_eq!(test.app.keyboard.starts(), 0);
+
+    act(cx, window, |window, cx| {
+        window.click("keyboard_layout.fix_typed", cx)
+    });
+    wait(cx, "being ready", |cx| {
+        typed_row(cx, window).contains("Ready.")
+    });
+    let row = typed_row(cx, window);
+    assert!(row.contains("Choose a shortcut above."), "{row}");
+    assert_eq!(test.app.keyboard.starts(), 1);
+
+    // On Linux the user may still be in the group.
+    test.app.keyboard.read_through(Some("input"));
+    act(cx, window, |window, cx| {
+        window.click("keyboard_layout.fix_typed", cx)
+    });
+    wait(cx, "the way back", |cx| {
+        typed_row(cx, window).contains("You are still in the")
+    });
+    act(cx, window, |window, cx| {
+        window.within("copy-typing-setup-0-1").click("copy", cx)
+    });
+    let copied = cx.read_from_clipboard().and_then(|item| item.text());
+    assert_eq!(copied.as_deref(), Some("sudo gpasswd -d $USER input"));
+}
+
+#[gpui_kit::test]
+fn every_missing_step_is_told_and_nothing_is_run(cx: &mut TestAppContext) {
+    let (test, _editor) = start_with_editor(cx);
+    let group = || "input".to_owned();
+    let window = open_settings(&test, cx);
+    test.app
+        .keyboard
+        .refuse(Some(Setup::NotInGroup { group: group() }));
+    switch_typing(&test, cx, true);
+    let (keyboard, layouts) = (&test.app.keyboard, &test.app.layouts);
+    let told = |cx: &mut TestAppContext, setup: &Setup| {
+        test.app.services.typing.check_again();
+        wait(cx, setup.heading(), |cx| {
+            let row = typed_row(cx, window);
+            // The text is there up to its first command.
+            let text = setup.text();
+            let first = text.split(". ").next().unwrap_or_default();
+            row.contains(setup.heading()) && row.contains(first)
+        });
+        assert_eq!(keyboard.starts(), 0, "{setup:?}");
+    };
+    for setup in [
+        Setup::NotInGroup { group: group() },
+        Setup::OldSession { group: group() },
+        Setup::Refused { group: group() },
+        Setup::NoProtectedMemory,
+        Setup::Forbidden,
+        Setup::Unsupported,
+        Setup::System("The system says no.".into()),
+        Setup::Accessibility,
+        Setup::InputMonitoring,
+    ] {
+        keyboard.refuse(Some(setup.clone()));
+        told(cx, &setup);
+        if matches!(setup, Setup::NotInGroup { .. }) {
+            // The first is the way in, the second the way back.
+            for (id, command) in [
+                ("copy-typing-setup-0-1", "sudo usermod -aG input $USER"),
+                ("copy-typing-setup-0-3", "sudo gpasswd -d $USER input"),
+            ] {
+                act(cx, window, |window, cx| window.within(id).click("copy", cx));
+                let copied = cx.read_from_clipboard().and_then(|item| item.text());
+                assert_eq!(copied.as_deref(), Some(command));
+            }
+        }
+    }
+    assert!(test.app.opened.list().is_empty());
+    act(cx, window, |window, cx| {
+        window.click(("typing-permission", 0usize), cx)
+    });
+    let address = Setup::InputMonitoring.permission().unwrap().address();
+    settle(cx, "the page of the system", |_| {
+        test.app.opened.list() == [address]
+    });
+
+    keyboard.refuse(None);
+    let press = Setup::CannotPress("No access to /dev/uinput.".into());
+    keyboard.refuse_to_press(Some(press.clone()));
+    told(cx, &press);
+    keyboard.refuse_to_press(None);
+    keyboard.tell_lock(false);
+    told(cx, &Setup::LockUnknown);
+    keyboard.tell_lock(true);
+    layouts.refuse_list(true);
+    told(cx, &Setup::LayoutUnknown);
+    layouts.refuse_list(false);
+
+    // The button looks again at once, and the rest starts by itself.
+    act(cx, window, |window, cx| window.click("typing-check", cx));
+    wait(cx, "being ready", |cx| {
+        typed_row(cx, window).contains("Ready.")
+    });
+    assert_eq!(keyboard.starts(), 1);
+    assert_eq!(test.app.opened.list().len(), 1);
 }

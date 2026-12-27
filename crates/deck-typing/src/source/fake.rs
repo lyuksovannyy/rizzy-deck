@@ -23,6 +23,7 @@ pub struct FakeSource {
 struct State {
     refuses: Option<Setup>,
     cannot_press: Option<Setup>,
+    group: Option<String>,
     ring: Option<RingWriter>,
     paused: bool,
     held: Vec<Key>,
@@ -62,6 +63,7 @@ impl FakeSource {
             state: Arc::new(Mutex::new(State {
                 refuses: None,
                 cannot_press: None,
+                group: None,
                 ring: None,
                 paused: true,
                 held: Vec::new(),
@@ -97,6 +99,11 @@ impl FakeSource {
     /// What is missing before the deck can press keys.
     pub fn refuse_to_press(&self, setup: Option<Setup>) {
         self.state.lock().cannot_press = setup;
+    }
+
+    /// The group through which it may be read. None at first.
+    pub fn read_through(&self, group: Option<&str>) {
+        self.state.lock().group = group.map(ToOwned::to_owned);
     }
 
     /// Whether the desktop is one that tells when the screen is locked. It is at first.
@@ -223,6 +230,10 @@ impl KeySource for FakeSource {
 
     fn can_press(&self) -> Result<(), Setup> {
         self.state.lock().cannot_press.clone().map_or(Ok(()), Err)
+    }
+
+    fn group(&self) -> Option<String> {
+        self.state.lock().group.clone()
     }
 
     fn start(&mut self, ring: RingWriter) -> Result<(), Setup> {

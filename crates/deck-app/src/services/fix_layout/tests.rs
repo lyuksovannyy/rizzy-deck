@@ -882,7 +882,11 @@ fn the_languages_of_the_settings_decide_for_typed_text_too() {
         test.set(|it| it.skipped_layouts = vec![left_out.into()]);
         test.app.layouts.select(0);
         test.switch(true);
-        assert_eq!(test.app.services.typing.status(), Status::Reading, "{left_out}");
+        assert_eq!(
+            test.app.services.typing.status(),
+            Status::Reading,
+            "{left_out}"
+        );
         test.type_keys(&keys);
         assert_eq!(test.press(), None, "{left_out}");
         assert_eq!(test.app.layouts.switches().last(), Some(&expected));

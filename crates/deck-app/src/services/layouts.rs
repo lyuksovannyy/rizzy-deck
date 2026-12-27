@@ -172,7 +172,7 @@ impl Section for LayoutSettings {
 /// The shortcut of [`FIX`] as a setting. It is kept with the other shortcuts and not in the section, so
 /// the settings page and the palette add it.
 pub(crate) fn shortcut_setting() -> SettingDescriptor {
-    let (title, kind) = ("Fix keyboard layout", SettingKind::Shortcut);
+    let (title, kind) = ("Shortcut for fixing", SettingKind::Shortcut);
     SettingDescriptor::new(LayoutSettings::NAME, "shortcut", title, kind)
         .with_description(
             "Select a text that was typed in the wrong keyboard layout and press these keys. The text \
