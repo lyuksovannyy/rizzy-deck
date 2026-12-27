@@ -1013,7 +1013,7 @@ impl MacroEditor {
         .separator()
         .item(item(
             "Delete macro",
-            "trash-2",
+            "trash",
             &keys::DELETE_MACRO,
             Delete,
             true,
@@ -2116,7 +2116,7 @@ fn action_menu(
         down,
     ))
     .separator()
-    .item(item("Delete", "trash-2", "Delete", MacroEditor::remove))
+    .item(item("Delete", "trash", "Delete", MacroEditor::remove))
 }
 
 /// How a macro is run, in a word or two.
