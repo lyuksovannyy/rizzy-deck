@@ -32,7 +32,7 @@ use std::ffi::OsString;
 use std::fmt;
 use std::io::{BufRead as _, BufReader, ErrorKind, Read as _, Write as _};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
@@ -515,11 +515,20 @@ impl StopSwitch {
     }
 }
 
+/// What an ffmpeg gets from its standard input.
+pub(super) enum Input {
+    Nothing,
+    Text(String),
+    /// Whatever is written into [`Running::pipe`].
+    Pipe,
+}
+
 /// An ffmpeg that writes to a pipe. It ends when this is dropped.
 pub(super) struct Running {
     child: Child,
     pub(super) tree: Arc<Tree>,
     pub(super) out: Option<ChildStdout>,
+    pub(super) pipe: Option<ChildStdin>,
     words: Arc<Mutex<VecDeque<String>>>,
     /// The first line about something that could not be read, see [`is_about_reading`].
     complaint: Arc<Mutex<Option<String>>>,
@@ -528,26 +537,34 @@ pub(super) struct Running {
 }
 
 impl Running {
-    fn start(command: &mut Command, what: String) -> Result<Self, RecorderError> {
-        Self::start_with(command, what, None)
+    pub(super) fn start(command: &mut Command, what: String) -> Result<Self, RecorderError> {
+        Self::start_with(command, what, Input::Nothing)
     }
 
     /// The same, with something for its standard input.
     pub(super) fn start_with(
         command: &mut Command,
         what: String,
-        input: Option<String>,
+        input: Input,
     ) -> Result<Self, RecorderError> {
         command
             .stdin(match input {
-                Some(_) => Stdio::piped(),
-                None => Stdio::null(),
+                Input::Text(_) | Input::Pipe => Stdio::piped(),
+                Input::Nothing => Stdio::null(),
             })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         let started = deck_process::spawn(command);
         let (mut child, tree) = started.map_err(RecorderError::io(format!("{what}: ffmpeg")))?;
-        if let (Some(mut pipe), Some(input)) = (child.stdin.take(), input) {
+        let mut pipe = child.stdin.take();
+        #[cfg(target_os = "linux")]
+        if let Some(pipe) = &pipe {
+            // As for the other direction below.
+            let _ = rustix::pipe::fcntl_setpipe_size(pipe, 1 << 20);
+        }
+        if let Input::Text(input) = input
+            && let Some(mut pipe) = pipe.take()
+        {
             // It may be more than the pipe holds, and ffmpeg may stop reading because of an error that it is
             // about to report.
             let write = move || drop(pipe.write_all(input.as_bytes()));
@@ -594,6 +611,7 @@ impl Running {
             child,
             tree: Arc::new(tree),
             out,
+            pipe,
             words,
             complaint,
             listener,
@@ -689,6 +707,7 @@ fn without_place(line: &str) -> &str {
 
 impl Drop for Running {
     fn drop(&mut self) {
+        self.pipe = None;
         self.tree.kill();
         if let Err(error) = self.tree.reap(&mut self.child) {
             log::warn!("an ffmpeg did not end: {error}");
@@ -700,14 +719,14 @@ impl Drop for Running {
 }
 
 /// Cuts what comes out of ffmpeg into pictures.
-struct Frames {
+pub(super) struct Frames {
     size: CanvasSize,
     pool: BufferPool,
     last: Option<Bytes>,
 }
 
 impl Frames {
-    fn new(size: CanvasSize) -> Self {
+    pub(super) fn new(size: CanvasSize) -> Self {
         Self {
             size,
             pool: BufferPool::default(),
@@ -728,7 +747,7 @@ impl Frames {
 
     /// The next one, or `None` at the end. One like that before shares its memory, by which the player knows
     /// that nothing has to be drawn: a screen often stands still.
-    fn next(
+    pub(super) fn next(
         &mut self,
         running: &mut Running,
         at: Duration,

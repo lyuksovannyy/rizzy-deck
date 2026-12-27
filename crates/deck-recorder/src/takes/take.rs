@@ -1,6 +1,7 @@
 //! What a manifest holds, for the player: videos and sounds, each made of the files that follow one
 //! another.
 
+use super::edit::EditedVideo;
 use super::media::{Halt, Media, PictureInfo, Probe};
 use super::view::TakeView;
 use crate::error::RecorderError;
@@ -610,6 +611,19 @@ impl Tile {
     /// Which of its parts is on; `None` before the first one, when it is black.
     pub fn part_at(&self, at: Duration) -> Option<usize> {
         part_at(&self.parts, at)
+    }
+
+    /// The video that is edited at this time: one of its files. `None` if its size is not known.
+    pub fn video_at(&self, at: Duration) -> Option<EditedVideo<'_>> {
+        let part = self.parts.get(self.part_at(at).unwrap_or(0))?;
+        let mut others = self.parts.iter();
+        let picture = part
+            .picture
+            .or_else(|| others.find_map(|part| part.picture));
+        Some(EditedVideo {
+            id: &self.id,
+            picture: picture?,
+        })
     }
 
     /// The size of its largest part, by which it is laid out. `None` if none is known.

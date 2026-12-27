@@ -12,9 +12,9 @@
 //!
 //! When nothing plays and every picture is there, the thread waits for a command.
 
-use super::edit::{Edit, Look, gain, picture_within, scene};
+use super::draw::{DrawAsk, TextBox, VideoDrawer};
+use super::edit::{Edit, gain, picture_within};
 use super::feeds::{PICTURES_BEHIND, PictureFeed, PictureSetup, SoundFeed, Wake};
-use super::look::apply_look;
 use super::media::{Halt, Media};
 use super::player::{
     OnPictures, PlayView, PlayerEvent, PlayerProblem, PlayerState, ProblemWith, Seek, Shown,
@@ -24,10 +24,9 @@ use super::sound::{
 };
 use super::strip::KeyPictures;
 use super::take::{MAX_SOUNDS, Take};
-use crate::compositor::Compositor;
 use crate::error::RecorderError;
 use crate::pacing::FrameRate;
-use crate::scene::{CanvasSize, Crop, FitMode, ItemId, Scene};
+use crate::scene::{CanvasSize, Crop};
 use deck_core::bus::Bus;
 use deck_core::flume::{Receiver, Sender};
 use deck_core::media::VideoFrame;
@@ -152,16 +151,6 @@ impl Clock {
     }
 }
 
-/// What was handed over last, so that the same is not drawn again.
-#[derive(PartialEq)]
-struct Drawn {
-    /// Where the pixels are, only to tell one picture from another.
-    data: usize,
-    size: CanvasSize,
-    scene: Scene,
-    look: Look,
-}
-
 /// A video that is watched.
 struct Screen {
     /// Its place in [`Take::tiles`].
@@ -171,10 +160,7 @@ struct Screen {
     feed: Option<PictureFeed>,
     /// Takes over as soon as it has the picture of the present time.
     next: Option<PictureFeed>,
-    compositor: Compositor,
-    /// The picture that is shown, which keeps its memory from being used for another one.
-    picture: Option<VideoFrame>,
-    drawn: Option<Drawn>,
+    drawer: VideoDrawer,
     /// The number of the picture that was due last, for counting.
     due: u64,
 }
@@ -510,9 +496,7 @@ impl Worker {
                 size,
                 feed: None,
                 next: None,
-                compositor: Compositor::for_watching(),
-                picture: None,
-                drawn: None,
+                drawer: VideoDrawer::new(),
                 due: 0,
             };
             if self.dragging.is_none() {
@@ -765,7 +749,7 @@ impl Worker {
                 .cloned();
             let tile = screen.tile;
             if let Some(picture) = picture
-                && let Some(drawn) = self.draw(index, picture, at)
+                && let Some(drawn) = self.draw(index, &picture, at)
             {
                 pictures.push((tile, drawn));
             }
@@ -776,7 +760,12 @@ impl Worker {
             }
         }
         if !pictures.is_empty() {
-            (self.on_pictures)(Shown { at, pictures });
+            let texts = self.boxes(&pictures);
+            (self.on_pictures)(Shown {
+                at,
+                pictures,
+                texts,
+            });
         }
         let is_late = |screen: &Screen| !screen.is_ready(at.saturating_sub(LATE));
         if is_running && self.screens.iter().any(is_late) {
@@ -796,45 +785,37 @@ impl Worker {
     }
 
     /// Draws a picture with the edit. `None` if that is what is shown already.
-    fn draw(&mut self, index: usize, picture: VideoFrame, at: Duration) -> Option<VideoFrame> {
+    fn draw(&mut self, index: usize, picture: &VideoFrame, at: Duration) -> Option<VideoFrame> {
         let screen = &mut self.screens[index];
         let tile = self.take.tiles.get(screen.tile)?;
-        let track = self.edit.track(&tile.id);
-        let mut scene = scene(&self.edit, tile, self.take.length, at)?;
+        let video = tile.video_at(at)?;
         let (width, height) = (f64::from(picture.width()), f64::from(picture.height()));
-        let (kept_x, kept_y) = kept(track.crop);
+        let (kept_x, kept_y) = kept(self.edit.track(&tile.id).crop);
         let side = |len: f64| (len.round() as u32).max(1);
         let mut size = CanvasSize::new(side(width * kept_x), side(height * kept_y));
-        let shape = |width: f64, height: f64| width / height;
-        let (own_width, own_height) = tile.size()?;
-        let own = shape(own_width.into(), own_height.into());
-        if (shape(width, height) / own - 1.0).abs() < 0.02 {
-            // A small picture has not quite the shape of the video. Keeping it to a fraction of a pixel
-            // would scale all of it once more.
-            for item in &mut scene.items {
-                if item.id == ItemId::new("video") {
-                    item.fit = FitMode::Stretch;
-                }
-            }
-        } else {
+        let shape = |(width, height): (u32, u32)| f64::from(width) / f64::from(height);
+        let own = shape(tile.size()?);
+        if (width / height / own - 1.0).abs() >= 0.02 {
             // A file of another shape than the largest one has black borders.
-            let canvas = shape(scene.canvas.width.into(), scene.canvas.height.into());
-            size = CanvasSize::new(side(f64::from(size.height) * canvas), size.height);
+            size.width = side(f64::from(size.height) * own * kept_x / kept_y);
         }
-        let drawn = Drawn {
-            data: picture.data().as_ptr().addr(),
+        let ask = DrawAsk {
+            edit: &self.edit,
+            video,
             size,
-            scene,
-            look: track.look,
+            length: self.take.length,
+            at,
         };
-        if screen.drawn.as_ref() == Some(&drawn) {
-            return None;
-        }
-        let looked = apply_look(&track.look, picture.clone());
-        let result = (screen.compositor).render(&drawn.scene, size, at, |_| Some(looked.clone()));
-        screen.picture = Some(picture);
-        screen.drawn = Some(drawn);
-        Some(result)
+        screen.drawer.draw(&ask, picture)
+    }
+
+    /// The texts on the pictures of these videos.
+    fn boxes(&self, pictures: &[(usize, VideoFrame)]) -> Vec<(usize, Vec<TextBox>)> {
+        let shown = pictures.iter().filter_map(|(tile, _)| {
+            let screen = self.screens.iter().find(|screen| screen.tile == *tile)?;
+            Some((*tile, screen.drawer.boxes().to_vec()))
+        });
+        shown.collect()
     }
 
     // Key pictures
@@ -846,13 +827,18 @@ impl Worker {
             let tile = self.screens[index].tile;
             let keys = self.shared.keys.lock().get(&tile).cloned();
             if let Some(picture) = keys.and_then(|keys| keys.at(at).cloned())
-                && let Some(drawn) = self.draw(index, picture, at)
+                && let Some(drawn) = self.draw(index, &picture, at)
             {
                 pictures.push((tile, drawn));
             }
         }
         if !pictures.is_empty() {
-            (self.on_pictures)(Shown { at, pictures });
+            let texts = self.boxes(&pictures);
+            (self.on_pictures)(Shown {
+                at,
+                pictures,
+                texts,
+            });
         }
     }
 

@@ -1,9 +1,12 @@
 use super::*;
 use crate::encoder::Backend;
 use crate::ffmpeg::Ffmpeg;
+use crate::takes::draw::difference;
 use crate::takes::fake::{FakeFile, FakeMedia, FakeWriter, picture_number, picture_of};
 use crate::takes::media::{PictureAsk, SoundAsk, SoundInput};
-use crate::takes::{FfmpegMedia, SOUND_RATE};
+use crate::takes::{DrawAsk, FfmpegMedia, SOUND_RATE, TextLayer, VideoDrawer};
+use deck_core::color::Rgb;
+use deck_core::media::VideoFrame;
 use std::process::Stdio;
 
 const SECOND: Duration = Duration::from_secs(1);
@@ -30,6 +33,7 @@ fn ask(file: impl Into<PathBuf>, picture: Option<PictureInfo>, trim: Range<u64>)
             end_ms: Some(trim.end),
             ..Edit::default()
         }),
+        video: "Game".to_owned(),
         length: 10 * SECOND,
         chapters: None,
         settings: settings(),
@@ -76,6 +80,24 @@ fn only_what_is_cut_is_encoded() {
         ask.settings.video.size = Some(CanvasSize::new(33, 25));
     };
     assert_eq!(way(video(), 0..10_000, &smaller), Way::Encode);
+    // With a text on it, while that is seen.
+    let with_text = |video: &'static str, start_ms| {
+        move |ask: &mut WriteAsk| {
+            let mut text = TextLayer::new(video, Duration::ZERO, ask.length);
+            (text.start_ms, text.end_ms) = (start_ms, start_ms + 1000);
+            Arc::make_mut(&mut ask.edit).texts.push(text);
+        }
+    };
+    let mine = with_text("Game", 2000);
+    assert_eq!(way(video(), 0..10_000, &mine), Way::Encode);
+    assert_eq!(way(None, 0..10_000, &mine), Way::Keep);
+    let other = with_text("Camera", 2000);
+    assert_eq!(way(video(), 0..10_000, &other), Way::Keep);
+    let ended = |ask: &mut WriteAsk| {
+        with_text("Game", 6000)(ask);
+        ask.file_end = Some(5 * SECOND);
+    };
+    assert_eq!(way(video(), 0..10_000, &ended), Way::Keep);
     let mut small = ask("/x.mkv", video(), 0..10_000);
     smaller(&mut small);
     assert_eq!(small.new_size(), Some(CanvasSize::new(32, 24)));
@@ -104,6 +126,7 @@ fn command_lines() {
         &cut,
         Some(&encoder(Backend::Software)),
         None,
+        None,
         Path::new("y.mkv"),
     ));
     let wanted = "-noaccurate_seek -seek_timestamp 1 -ss 0.016000 -copyts -i file:/a b/x.mkv \
@@ -128,6 +151,7 @@ fn command_lines() {
         &cut,
         Some(&encoder(Backend::Vaapi)),
         None,
+        None,
         Path::new("y.mp4"),
     ));
     assert!(args.starts_with("-init_hw_device vaapi=gpu:"), "{args}");
@@ -137,6 +161,27 @@ fn command_lines() {
     );
     assert!(args.contains("-f ffmetadata -i pipe:0") && args.contains("-map_chapters 1"));
     assert!(args.contains("-movflags +faststart"));
+
+    // The pictures come through this program, with the numbers they had.
+    let dir = tempfile::tempdir().unwrap();
+    let to = dir.path().join("y.part.mkv");
+    let size = CanvasSize::new(64, 48);
+    let drawing = Drawing::new(&cut, cut.edited().unwrap(), size, &to).unwrap();
+    let args = text(encode_args(
+        &cut,
+        Some(&encoder(Backend::Software)),
+        None,
+        Some(&drawing),
+        &to,
+    ));
+    let wanted = "-f rawvideo -pixel_format nv12 -video_size 64x48 -framerate 60 -i pipe:0 \
+                  -filter_complex [2:v:0]setpts=PTS+61,settb=AVTB,setpts='max(PTS-1016000,0)',\
+                  setparams=range=tv:colorspace=bt709,format=nv12[v];[0:a:0]atrim=";
+    assert!(args.contains(wanted), "{args}");
+    assert!(args.contains("chapters -f rawvideo") && args.contains("-map_chapters 1"));
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    drop(drawing);
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
 
     let mut moved = ask("/x.mkv", video(), 2000..10_000);
     moved.file_start = 3 * SECOND;
@@ -152,13 +197,14 @@ fn command_lines() {
         &sound,
         None,
         Some("pcm_s16le"),
+        None,
         Path::new("y.wav"),
     ));
     assert!(
         args.contains("-c:a pcm_s16le") && args.contains("-f wav"),
         "{args}"
     );
-    let args = text(encode_args(&sound, None, None, Path::new("y.flac")));
+    let args = text(encode_args(&sound, None, None, None, Path::new("y.flac")));
     assert!(
         args.contains("-c:a flac") && !args.contains("sample_fmt"),
         "{args}"
@@ -556,4 +602,137 @@ fn a_video_can_be_made_smaller_and_slower_and_be_stopped() {
     assert!(begun.elapsed() < 20 * SECOND);
     let left = fs::read_dir(dir.path()).unwrap().count();
     assert_eq!(left, 2, "only the two that were read");
+}
+
+/// The picture of a file at this time, with what the edit draws on it, as the player shows it.
+fn preview(media: &FfmpegMedia, ask: &WriteAsk, edit: &Edit, millis: u64) -> VideoFrame {
+    let picture = ask.picture.unwrap();
+    let (rate, size) = (ask.rate(), CanvasSize::new(picture.width, picture.height));
+    let at = rate.time_of(rate.index_at(Duration::from_millis(millis)));
+    let wanted = PictureAsk {
+        file: ask.file.clone(),
+        file_start: ask.file_start,
+        at,
+        rate,
+        size,
+        use_hardware: false,
+    };
+    let found = media.pictures(&wanted).unwrap().next().unwrap().unwrap();
+    let ask = DrawAsk {
+        edit,
+        video: ask.edited().unwrap(),
+        size,
+        length: ask.length,
+        at,
+    };
+    VideoDrawer::new().draw(&ask, &found).unwrap()
+}
+
+#[test]
+#[ignore = "needs ffmpeg and a font on the system; private: only files it makes itself"]
+fn a_text_is_in_the_file_as_it_was_shown() {
+    let dir = tempfile::tempdir().unwrap();
+    let (media, writer) = real();
+    for (name, rate) in [("x.mkv", "60"), ("x.mp4", "30000/1001")] {
+        let from = dir.path().join(name);
+        let mut command = media.ffmpeg().command();
+        let source = format!("testsrc2=s=640x360:r={rate}:d=6");
+        command.args(["-f", "lavfi", "-i", &source, "-f", "lavfi", "-i", CLICKS]);
+        command.args("-c:v libx264 -crf 10 -pix_fmt yuv420p -bf 3 -c:a aac -shortest".split(' '));
+        assert!(command.arg(&from).status().unwrap().success());
+        let probe = media.probe(&from, &Halt::default()).unwrap();
+        let mut ask = ask(&from, probe.picture, 500..5000);
+        (ask.file_end, ask.length) = (probe.end, 6 * SECOND);
+        ask.chapters = Some(
+            ";FFMETADATA1\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=0\nEND=4000\ntitle=Here\n".into(),
+        );
+        let mut below = TextLayer::new("Game", 2 * SECOND, ask.length);
+        (below.text, below.end_ms) = ("Fj\u{e4}ll, two lines\nof it".into(), 3000);
+        let mut above = TextLayer::new("Game", SECOND, ask.length);
+        above.text = "This one is so long that it has to be broken".into();
+        (above.x, above.y, above.height, above.wrap) = (0.3, 0.3, 0.09, 0.4);
+        (above.background, above.color) = (None, Rgb::new(255, 220, 0));
+        (above.bold, above.end_ms) = (true, 4000);
+        Arc::make_mut(&mut ask.edit).texts = vec![below, above];
+
+        let to = dir.path().join(format!("with text {name}"));
+        let mut heard = Vec::new();
+        write_whole(&media, &writer, &ask, &to, &mut |done| heard.push(done));
+        assert!(heard.last().is_some_and(|last| *last > 0.9), "{heard:?}");
+        let found = media.probe(&to, &Halt::default()).unwrap();
+        assert!(
+            found.end.unwrap().abs_diff(4500 * MS) < 50 * MS,
+            "{found:?}"
+        );
+        assert_eq!(found.picture, probe.picture);
+        let clicks = clicks(&media, &to, 4 * SECOND);
+        assert!((clicks[0] - 500.0).abs() < 3.0, "{clicks:?}");
+        let new = WriteAsk {
+            file: to.clone(),
+            file_end: found.end,
+            ..ask.clone()
+        };
+        let nothing = Edit::default();
+        // In the pictures around every change, too: 1000, 2000, 3000 and 4000 ms of the old file.
+        let frame = (1000.0 / new.rate().as_f64()).ceil() as u64;
+        for old in [600, 1500, 2500, 3500, 4200]
+            .into_iter()
+            .chain([1000, 2000, 3000, 4000].map(|at| at - frame))
+            .chain([1000, 2000, 3000, 4000].map(|at| at + frame))
+        {
+            let shown = preview(&media, &ask, &ask.edit, old);
+            // The new file counts from the start of the trim. Its pictures keep their distance to that.
+            let rate = ask.rate();
+            let at = rate.time_of(rate.index_at(Duration::from_millis(old)));
+            let at = (at - 500 * MS).as_millis() as u64 + 2;
+            let saved = preview(&media, &new, &nothing, at);
+            let (most, mean) = difference(&shown, &saved);
+            assert!(mean < 1.0, "{name} at {old}: {mean}, {most} at most");
+            let plain = preview(&media, &ask, &nothing, old);
+            let (_, without) = difference(&plain, &saved);
+            let has_text = (1000..4000).contains(&old);
+            assert_eq!(without > 1.2, has_text, "{name} at {old}: {without}");
+            println!(
+                "{name} at {old}: {mean:.2} apart, {without:.2} without the texts, {most} at most"
+            );
+        }
+        let names = fs::read_dir(dir.path()).unwrap();
+        let names: Vec<_> = names.map(|file| file.unwrap().file_name()).collect();
+        assert!(names.len() % 2 == 0, "nothing else is left: {names:?}");
+    }
+}
+
+#[test]
+#[ignore = "needs ffmpeg and a font on the system; private: only files it makes itself"]
+fn a_text_on_a_damaged_file_does_not_hide_the_damage() {
+    let dir = tempfile::tempdir().unwrap();
+    let (media, writer) = real();
+    let (from, to) = (dir.path().join("x.mkv"), dir.path().join("y.mkv"));
+    film(&media, &from, "null", "-c:a aac");
+    let mut ask = ask(&from, video(), 0..10_000);
+    let text = TextLayer::new("Game", SECOND, ask.length);
+    Arc::make_mut(&mut ask.edit).texts.push(text);
+    let bytes = fs::read(&from).unwrap();
+    let mut broken = bytes.clone();
+    let half = bytes.len() / 2;
+    broken[half..half + 4000].fill(0x55);
+    fs::write(&from, &broken).unwrap();
+    let write = |halt: &Halt, progress: &mut dyn FnMut(f32)| {
+        write_file(&media, &writer, &ask, &to, halt, progress)
+    };
+    let written = write(&Halt::default(), &mut |_| {}).unwrap();
+    assert!(written.damage.is_some());
+
+    // Nobody waits for the other program when it is stopped, or when there is nothing to read.
+    fs::remove_file(&to).unwrap();
+    fs::write(&from, &bytes).unwrap();
+    let halt = Halt::default();
+    let stop = halt.clone();
+    let error = write(&halt, &mut move |_| stop.set()).unwrap_err();
+    assert!(matches!(error, RecorderError::Closed), "{error}");
+    fs::write(&from, "no video").unwrap();
+    let error = write(&Halt::default(), &mut |_| {}).unwrap_err();
+    assert!(matches!(error, RecorderError::Ffmpeg { .. }), "{error}");
+    let left = fs::read_dir(dir.path()).unwrap().count();
+    assert_eq!(left, 1, "only the one that was read");
 }

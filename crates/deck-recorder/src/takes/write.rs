@@ -1,6 +1,13 @@
 //! Writing one file with the edits applied: [`write_file`]. It knows nothing of recordings, versions and
 //! folders; [`save`](super::save) goes around it.
 //!
+//! # What is drawn on the pictures
+//!
+//! A [`VideoDrawer`](super::VideoDrawer) draws it, as it does for the player. So the pictures go through this
+//! program: one ffmpeg decodes those that are kept, and another one encodes what was made of them, together with the
+//! sound of the file (`write/drawn.rs`). A file on which nothing is drawn takes the shorter way through one ffmpeg,
+//! or none.
+//!
 //! # When a file is encoded again
 //!
 //! Between two key frames, which are up to two seconds apart, a video can only be decoded from the one before,
@@ -8,8 +15,8 @@
 //! only cut at certain places: it would begin too early, or leave pictures in the file that the user cut off,
 //! which may be what the cut is for. Therefore ([`Way`]):
 //!
-//! - What is not cut and does not move is copied byte by byte. Nothing is lost.
-//! - What is not cut and only begins at another time, because it came later than the start, is copied packet by
+//! - What is not cut, does not move and has nothing drawn on it is copied byte by byte. Nothing is lost.
+//! - What is likewise and only begins at another time, because it came later than the start, is copied packet by
 //!   packet into a new file. Nothing is lost.
 //! - Everything else is decoded and encoded again. Then a cut is exact: a video begins with the picture that
 //!   was on at that time, and has none from the end on; a sound is cut at the sample. It costs time, and a
@@ -25,8 +32,9 @@
 //!
 //! Cuts were measured on Linux with x264, NVENC and VAAPI. The same code is not run on Windows and macOS yet.
 
-use super::decode::{Running, StopSwitch, TOLERANCE, input, on_time, seconds, seek_args};
-use super::edit::Edit;
+use self::drawn::Drawing;
+use super::decode::{Input, Running, StopSwitch, TOLERANCE, input, on_time, seconds, seek_args};
+use super::edit::{Edit, EditedVideo};
 use super::media::{Halt, Media, PictureInfo, Probe};
 use crate::encoder::{
     AudioCodec, AudioFileFormat, BitDepth, Encoder, EncoderCatalog, EncoderPreference, Quality,
@@ -37,6 +45,7 @@ use crate::pacing::FrameRate;
 use crate::pipeline::even_blocks;
 use crate::scene::CanvasSize;
 use crate::settings::RecorderSettings;
+use parking_lot::Mutex;
 use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
@@ -44,6 +53,8 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+mod drawn;
 
 /// Decoders of compressed sound need some of it before the first sample is right.
 const WARM_UP: Duration = Duration::from_secs(1);
@@ -130,6 +141,8 @@ pub struct WriteAsk {
     pub has_all_sounds: bool,
     /// The changes. Its times are on the clock of the file.
     pub edit: Arc<Edit>,
+    /// What the changes call the video in it: [`TextLayer::tile`](super::TextLayer::tile). Empty without pictures.
+    pub video: String,
     /// The length of the take, from which the end of the edit follows.
     pub length: Duration,
     /// The chapters of the new file, in ffmpeg's format for metadata.
@@ -177,6 +190,19 @@ impl WriteAsk {
         end - start
     }
 
+    /// The video in it as the edit knows it.
+    fn edited(&self) -> Option<EditedVideo<'_>> {
+        Some(EditedVideo {
+            id: &self.video,
+            picture: self.picture?,
+        })
+    }
+
+    /// Whether something is drawn on its pictures.
+    pub fn is_drawn_on(&self) -> bool {
+        self.picture.is_some() && self.edit.is_drawn_on(&self.video, &self.range())
+    }
+
     /// What has to be done.
     pub fn way(&self) -> Way {
         let Range { start, end } = self.edit.range(self.length);
@@ -185,6 +211,7 @@ impl WriteAsk {
         let is_cut = is_cut && self.edit.is_trimmed(self.length);
         let video = &self.settings.video;
         let is_changed = self.picture.is_some() && (video.size.is_some() || video.rate.is_some());
+        let is_changed = is_changed || self.is_drawn_on();
         match (is_cut || is_changed, start.is_zero()) {
             (true, _) => Way::Encode,
             (false, true) if self.has_all_sounds => Way::Keep,
@@ -272,7 +299,8 @@ pub fn write_file(
     if let Some(what) = ask.edit.not_yet_saved() {
         return Err(RecorderError::NotYet(what));
     }
-    let part = reserve_part(to)?;
+    let extension = to.extension().unwrap_or_default().to_string_lossy();
+    let part = reserve(to, &extension)?;
     let result = (|| {
         let written = match ask.way() {
             Way::Keep => {
@@ -306,10 +334,9 @@ pub fn write_file(
     }
 }
 
-/// Makes an empty file beside this one, to be filled and then renamed. Only one that is made here may be written
-/// over, and deleted after an error: the folder may be one of the user.
-fn reserve_part(to: &Path) -> Result<PathBuf, RecorderError> {
-    let extension = to.extension().unwrap_or_default().to_string_lossy();
+/// Makes an empty file beside this one, to be filled and then renamed or deleted. Only one that is made here may be
+/// written over, and deleted: the folder may be one of the user.
+fn reserve(to: &Path, extension: &str) -> Result<PathBuf, RecorderError> {
     let mut names = (1_u32..).map(|n| match n {
         1 => to.with_extension(format!("part.{extension}")),
         n => to.with_extension(format!("part{n}.{extension}")),
@@ -426,6 +453,7 @@ impl FfmpegWriter {
         &self,
         ask: &WriteAsk,
         mut args: Vec<OsString>,
+        drawing: Option<&Drawing<'_>>,
         halt: &Halt,
         progress: &mut dyn FnMut(f32),
     ) -> Result<Written, RecorderError> {
@@ -433,7 +461,7 @@ impl FfmpegWriter {
             what: format!("saving {}", ask.file.display()),
             message: "ffmpeg did not get any further".to_owned(),
         };
-        if let Some(written) = self.run_once(ask, args.clone(), halt, progress)? {
+        if let Some(written) = self.run_once(ask, args.clone(), drawing, halt, progress)? {
             return Ok(written);
         }
         let Some(at) = args.iter().position(|arg| arg == "aac") else {
@@ -441,7 +469,8 @@ impl FfmpegWriter {
         };
         log::warn!("{}", hung());
         args.splice(at + 1..at + 1, ["-aac_coder", "fast"].map(OsString::from));
-        self.run_once(ask, args, halt, progress)?.ok_or_else(hung)
+        self.run_once(ask, args, drawing, halt, progress)?
+            .ok_or_else(hung)
     }
 
     /// `None` if it hangs.
@@ -449,6 +478,7 @@ impl FfmpegWriter {
         &self,
         ask: &WriteAsk,
         args: Vec<OsString>,
+        drawing: Option<&Drawing<'_>>,
         halt: &Halt,
         progress: &mut dyn FnMut(f32),
     ) -> Result<Option<Written>, RecorderError> {
@@ -456,10 +486,62 @@ impl FfmpegWriter {
         command.args(["-nostats", "-stats_period", "0.25"]);
         command.args(["-progress", "pipe:1"]).args(args);
         let what = format!("saving {}", ask.file.display());
-        let mut running = Running::start_with(&mut command, what, ask.chapters.clone())?;
+        let input = match (drawing, &ask.chapters) {
+            (Some(_), _) => Input::Pipe,
+            (None, Some(chapters)) => Input::Text(chapters.clone()),
+            (None, None) => Input::Nothing,
+        };
+        let mut running = Running::start_with(&mut command, what, input)?;
         let stop = StopSwitch::default();
         stop.watch(&running.tree);
         halt.watch(stop.stopper());
+        let Some(drawing) = drawing else {
+            let is_through = self.follow(ask, &mut running, progress);
+            return finished(ask, running, is_through, halt);
+        };
+        let pictures = drawing.start(self.encoders.ffmpeg())?;
+        let pipe = running.pipe.take();
+        let (encoder, decoder) = (running.tree.clone(), pictures.tree.clone());
+        // Why there are no more pictures, if something is wrong with them.
+        let reason = Mutex::new(None);
+        std::thread::scope(|scope| {
+            let drawn = scope.spawn(|| match drawing.feed(pictures, pipe) {
+                Ok(damage) => Some(damage),
+                Err(error) => {
+                    *reason.lock() = Some(error);
+                    // Otherwise it would complete a file that ends too early.
+                    encoder.kill();
+                    None
+                }
+            });
+            let is_through = self.follow(ask, &mut running, progress);
+            if !is_through {
+                running.tree.kill();
+            }
+            let reason = reason.lock().take();
+            // Nobody needs any more pictures.
+            decoder.kill();
+            let drawn = drawn.join().ok().flatten();
+            let written = finished(ask, running, is_through, halt);
+            if let Some(reason) = reason.filter(|_| !halt.is_set()) {
+                return Err(reason);
+            }
+            let Some(mut written) = written? else {
+                return Ok(None);
+            };
+            let Some(damage) = drawn else {
+                return Err(RecorderError::Ffmpeg {
+                    what: format!("saving {}", ask.file.display()),
+                    message: "nothing was drawn on the pictures".to_owned(),
+                });
+            };
+            written.damage = written.damage.or(damage);
+            Ok(Some(written))
+        })
+    }
+
+    /// Tells how far it is until it ends. False if it does not get any further.
+    fn follow(&self, ask: &WriteAsk, running: &mut Running, progress: &mut dyn FnMut(f32)) -> bool {
         let length = ask.new_length().as_secs_f64().max(0.001);
         // It goes on telling the same while an encoder hangs.
         let (mut last, mut since) = (f64::NEG_INFINITY, Instant::now());
@@ -476,20 +558,10 @@ impl FfmpegWriter {
                 (last, since) = (time, Instant::now());
                 progress((time / 1e6 / length).clamp(0.0, 1.0) as f32);
             } else if since.elapsed() > self.patience {
-                return Ok(None);
+                return false;
             }
         }
-        let failure = running.failure();
-        if halt.is_set() {
-            return Err(RecorderError::Closed);
-        }
-        // It leaves out what it cannot read, and the last picture before it is held: such a file is as long as it
-        // should be, and nothing but these words tells it from a good one.
-        let damage = running.complaint();
-        if let Some(damage) = &damage {
-            log::warn!("{} cannot all be read: {damage}", ask.file.display());
-        }
-        failure.map_or(Ok(Some(Written { damage })), Err)
+        true
     }
 
     /// Takes another format for the sound in a video if ffmpeg cannot make the one that is wanted, as the recorder
@@ -533,6 +605,34 @@ impl FfmpegWriter {
     }
 }
 
+/// What became of an ffmpeg that has ended, or does not get any further.
+fn finished(
+    ask: &WriteAsk,
+    mut running: Running,
+    is_through: bool,
+    halt: &Halt,
+) -> Result<Option<Written>, RecorderError> {
+    if !is_through {
+        return Ok(None);
+    }
+    let failure = running.failure();
+    if halt.is_set() {
+        return Err(RecorderError::Closed);
+    }
+    let damage = damage(ask, &running);
+    failure.map_or(Ok(Some(Written { damage })), Err)
+}
+
+/// It leaves out what it cannot read, and the last picture before it is held: such a file is as long as it should be,
+/// and nothing but these words tells it from a good one.
+fn damage(ask: &WriteAsk, running: &Running) -> Option<String> {
+    let damage = running.complaint();
+    if let Some(damage) = &damage {
+        log::warn!("{} cannot all be read: {damage}", ask.file.display());
+    }
+    damage
+}
+
 impl FileWriter for FfmpegWriter {
     fn write(
         &self,
@@ -542,7 +642,7 @@ impl FileWriter for FfmpegWriter {
         progress: &mut dyn FnMut(f32),
     ) -> Result<Written, RecorderError> {
         if ask.way() != Way::Encode {
-            return self.run(ask, move_args(ask, to), halt, progress);
+            return self.run(ask, move_args(ask, to), None, halt, progress);
         }
         let mut ask = ask.clone();
         self.adapt_sound(&mut ask, to)?;
@@ -550,18 +650,22 @@ impl FileWriter for FfmpegWriter {
         let Some(size) = ask.new_size() else {
             let is_wav = extension_of(to) == "wav" && ask.settings.sound.depth.is_none();
             let pcm = is_wav.then(|| self.pcm(&ask.file)).flatten();
-            let args = encode_args(ask, None, pcm.as_deref(), to);
-            return self.run(ask, args, halt, progress);
+            let args = encode_args(ask, None, pcm.as_deref(), None, to);
+            return self.run(ask, args, None, halt, progress);
         };
         let VideoSettings { codec, encoder, .. } = ask.settings.video;
         let encoders = (self.encoders).pick(codec, encoder, (size.width, size.height))?;
+        let drawing = ask.edited().filter(|_| ask.is_drawn_on());
+        let drawing = drawing.map(|video| Drawing::new(ask, video, size, to));
+        let drawing = drawing.transpose()?;
+        let drawing = drawing.as_ref();
         let mut last = RecorderError::Closed;
         for encoder in encoders {
             if halt.is_set() {
                 return Err(RecorderError::Closed);
             }
-            let args = encode_args(ask, Some(&encoder), None, to);
-            match self.run(ask, args, halt, progress) {
+            let args = encode_args(ask, Some(&encoder), None, drawing, to);
+            match self.run(ask, args, drawing, halt, progress) {
                 Ok(written) => return Ok(written),
                 Err(error) => {
                     // It may have no room for another video at the moment.
@@ -643,11 +747,12 @@ fn move_args(ask: &WriteAsk, to: &Path) -> Vec<OsString> {
     args
 }
 
-/// Decodes from before the start on, cuts exactly, and encodes.
+/// Decodes from before the start on, cuts exactly, and encodes. The pictures come from `drawing` if there is one.
 fn encode_args(
     ask: &WriteAsk,
     encoder: Option<&Encoder>,
     pcm: Option<&str>,
+    drawing: Option<&Drawing<'_>>,
     to: &Path,
 ) -> Vec<OsString> {
     let settings = &ask.settings;
@@ -662,7 +767,10 @@ fn encode_args(
     args.extend(seek_args(begin, ask.file_start));
     add(&mut args, "-copyts -i");
     args.push(input(&ask.file));
-    chapters_input(ask, &mut args);
+    match drawing {
+        Some(drawing) => drawing.add_inputs(&mut args),
+        None => chapters_input(ask, &mut args),
+    }
 
     let mut chains = Vec::new();
     let mut output = Vec::new();
@@ -670,7 +778,10 @@ fn encode_args(
         let rate = ask.rate();
         let mut video =
             encoder.output_args(settings.video.quality, (size.width, size.height), rate);
-        let mut chain = picture_chain(ask, size);
+        let (from, mut chain) = match drawing {
+            Some(drawing) => (drawing.input(), drawing.chain()),
+            None => ("0:V:0".to_owned(), picture_chain(ask, size)),
+        };
         // There is one filter per stream, and this encoder has one of its own.
         if let Some(at) = video.iter().position(|arg| arg == "-vf") {
             let filter: Vec<String> = video.drain(at..(at + 2).min(video.len())).collect();
@@ -682,7 +793,7 @@ fn encode_args(
         {
             "passthrough".clone_into(mode);
         }
-        chains.push(format!("[0:V:0]{chain}[v]"));
+        chains.push(format!("[{from}]{chain}[v]"));
         add(&mut output, "-map [v]");
         output.extend(video.into_iter().map(OsString::from));
         // Otherwise times are rounded to the rate of the pictures.
@@ -721,36 +832,71 @@ fn encode_args(
     args
 }
 
-/// The pictures of the range. The places of `fps` are those of the player, so that the same pictures are seen,
-/// and only then they get the times of the new file.
-fn picture_chain(ask: &WriteAsk, size: CanvasSize) -> String {
-    let (rate, start) = (ask.rate(), ask.range().start);
-    let tolerance = Duration::from_micros(TOLERANCE.into());
-    // A time in milliseconds is that of the picture that begins within it.
-    let first = rate.index_at(ask.origin() + tolerance);
-    let end = ask.range().end.saturating_sub(tolerance);
-    let mut last = rate.index_at(end);
-    if rate.time_of(last) >= end {
-        last = last.saturating_sub(1);
+/// Which pictures of a file are kept, on the grid of its rate.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Kept {
+    rate: FrameRate,
+    /// The number of the first one.
+    first: u64,
+    count: u64,
+}
+
+impl Kept {
+    fn of(ask: &WriteAsk) -> Self {
+        let rate = ask.rate();
+        let tolerance = Duration::from_micros(TOLERANCE.into());
+        // A time in milliseconds is that of the picture that begins within it.
+        let first = rate.index_at(ask.origin() + tolerance);
+        let end = ask.range().end.saturating_sub(tolerance);
+        let mut last = rate.index_at(end);
+        if rate.time_of(last) >= end {
+            last = last.saturating_sub(1);
+        }
+        Self {
+            rate,
+            first,
+            count: last.saturating_sub(first) + 1,
+        }
     }
-    let count = last.saturating_sub(first) + 1;
-    let at = rate.time_of(first);
-    let floor = i64::try_from(at.as_micros()).unwrap_or(i64::MAX) - i64::from(TOLERANCE / 2);
-    // Where the source stood still at the end there are no more pictures, but the last one is still on.
-    let hold = match ask.file_end {
-        Some(_) => "tpad=stop=-1:stop_mode=clone,",
-        None => "",
-    };
+
+    /// The filter that lets only these through. Its places of `fps` are those of the player, so that the same
+    /// pictures are seen.
+    fn chain(self, ask: &WriteAsk) -> String {
+        let at = self.rate.time_of(self.first);
+        let floor = i64::try_from(at.as_micros()).unwrap_or(i64::MAX) - i64::from(TOLERANCE / 2);
+        // Where the source stood still at the end there are no more pictures, but the last one is still on.
+        let hold = match ask.file_end {
+            Some(_) => "tpad=stop=-1:stop_mode=clone,",
+            None => "",
+        };
+        format!(
+            "settb=AVTB,setpts='max(PTS-{TOLERANCE},{floor})',\
+             fps={}:start_time={}:round=up,{hold}trim=end_frame={}",
+            self.rate,
+            seconds(at),
+            self.count
+        )
+    }
+}
+
+/// Gives pictures with the times of the old file those of the new one.
+fn new_times(ask: &WriteAsk) -> String {
+    let start = ask.range().start.as_micros();
+    format!("settb=AVTB,setpts='max(PTS-{start},0)'")
+}
+
+/// The size, and the colors as the encoders are told that they are.
+fn picture_format(size: CanvasSize) -> String {
     format!(
-        "settb=AVTB,setpts='max(PTS-{TOLERANCE},{floor})',\
-         fps={rate}:start_time={}:round=up,{hold}trim=end_frame={count},\
-         settb=AVTB,setpts='max(PTS-{},0)',\
-         scale={}:{}:out_color_matrix=bt709:out_range=tv,format=nv12",
-        seconds(at),
-        start.as_micros(),
-        size.width,
-        size.height,
+        "scale={}:{}:out_color_matrix=bt709:out_range=tv,format=nv12",
+        size.width, size.height
     )
+}
+
+/// The pictures of the range.
+fn picture_chain(ask: &WriteAsk, size: CanvasSize) -> String {
+    let (kept, times) = (Kept::of(ask).chain(ask), new_times(ask));
+    format!("{kept},{times},{}", picture_format(size))
 }
 
 /// A sound of the range, with what is missing in it silent.

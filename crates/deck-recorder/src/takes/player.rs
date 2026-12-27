@@ -3,6 +3,7 @@
 //! [`Player`] only sends commands. The work is done by a thread of its own (`takes/playing.rs`), which waits
 //! without using the processor while nothing plays.
 
+use super::draw::TextBox;
 use super::edit::Edit;
 use super::media::{Media, Stopper};
 use super::playing::{Command, Shared, Worker};
@@ -65,6 +66,8 @@ pub struct Shown {
     /// By place in [`Take::tiles`], only for videos whose picture has changed. They are BGRA without
     /// transparency.
     pub pictures: Vec<(usize, VideoFrame)>,
+    /// The texts that are on these pictures, for the same videos.
+    pub texts: Vec<(usize, Vec<TextBox>)>,
 }
 
 /// Takes new pictures. It runs on the thread of the player, so it should be quick.
