@@ -730,9 +730,8 @@ mod private {
         let other = DeviceSelection::Id(DeviceId::new("pulseaudio:test.other"));
         mixer.select_output(MixId::Monitor, other).unwrap();
         let state = || mixer.stream_status(Endpoint::Mix(MixId::Monitor)).state;
-        eventually("the output", || {
-            matches!(state(), StreamState::Running { .. })
-        });
+        let is_on_other = || matches!(state(), StreamState::Running { device, .. } if device.name() == "test.other");
+        eventually("the output", is_on_other);
         let sound = open(audio, WHAT_I_HEAR);
         assert_eq!(sound.taps().len(), 2);
         drop(sound);
@@ -752,7 +751,7 @@ mod private {
             !outputs().contains("rizzy_deck.app.")
         });
         check("the end of the copy");
-        assert!(matches!(state(), StreamState::Running { .. }));
+        assert!(is_on_other());
         app.services.shutdown();
         check("the end of the mixer");
     }
