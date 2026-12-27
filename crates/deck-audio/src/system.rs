@@ -69,6 +69,10 @@ impl Backend for SystemBackend {
         }
     }
 
+    fn is_delivering(&self, id: &DeviceId) -> bool {
+        PulseBackend::owns(id) && self.pulse.is_delivering(id)
+    }
+
     fn format(&mut self, id: &DeviceId, direction: Direction) -> Result<AudioFormat, AudioError> {
         self.of(id).format(id, direction)
     }

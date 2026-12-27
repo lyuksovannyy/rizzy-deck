@@ -168,6 +168,10 @@ impl Backend for Guarded {
         self.inner.may_pause(device)
     }
 
+    fn is_delivering(&self, id: &DeviceId) -> bool {
+        self.inner.is_delivering(id)
+    }
+
     fn format(&mut self, id: &DeviceId, direction: Direction) -> Result<AudioFormat, AudioError> {
         self.inner.format(id, direction)
     }
