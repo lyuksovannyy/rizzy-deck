@@ -541,6 +541,26 @@ fn a_copy_that_comes_late_is_taken_back() {
 }
 
 #[test]
+fn a_late_copy_does_not_take_the_place_of_what_was_chosen() {
+    let test = start();
+    test.editor.select("ghbdtn2");
+    let Origin::Selection(selection) = test.fix().1.unwrap().origin else {
+        panic!("it is selected");
+    };
+    test.editor.copy_after(Duration::from_millis(1200));
+    let courier = test.courier();
+    let fixed = FixedText {
+        text: "привет2".into(),
+        layout: None,
+    };
+    courier.replace(&selection, fixed);
+    assert_eq!(test.outcome().0.unwrap(), COPIED);
+    courier.wait_for_late_copy(|| false);
+    assert_eq!(test.editor.copies(), 2);
+    assert_eq!(test.app.clipboard.paste(), Content::text("привет2"));
+}
+
+#[test]
 fn what_the_user_copies_after_a_fix_stays() {
     let test = start();
     let courier = test.courier();

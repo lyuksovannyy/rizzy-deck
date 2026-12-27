@@ -390,6 +390,12 @@ impl Courier {
         if let Err(error) = self.copy(&Content::text(fixed.text)) {
             return self.notify.error("Nothing was copied", error);
         }
+        // If the application copies after all, this is what has to come back.
+        if let Some(late) = lock(&self.late).as_mut()
+            && let Ok(now) = late.backend.current()
+        {
+            late.old = now;
+        }
         let why = match refusal {
             Refusal::Failed(_) | Refusal::NoClipboard(_) | Refusal::KeysHeld => {
                 format!("{} Select the text and paste.", refusal.reason())
