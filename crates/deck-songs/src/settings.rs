@@ -11,8 +11,8 @@ pub const WHAT_I_HEAR: &str = "";
 /// How songs are recognized, kept and opened.
 ///
 /// The built-in providers are never written into the file, only what the user changed about them.
-/// So a new or corrected one arrives with an update, and one that the user switched off stays off.
-/// Change the providers through the methods, not the fields.
+/// So a new or corrected one arrives with an update, and one that the user switched off stays off, also
+/// if it is on at first in a later version. Change the providers through the methods, not the fields.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SongSettings {
@@ -121,9 +121,12 @@ impl SongSettings {
             .iter()
             .map(|listed| &listed.provider)
             .partition(|other| other.id == provider.id);
-        // The page of a song belongs to the site that the search is on.
+        // The page of a song belongs to the site that the search is on. With the original address, the
+        // original one is back.
         if same.iter().any(|before| before.url != provider.url) {
-            provider.song_url = None;
+            let mut built_in = built_in().into_iter();
+            let original = built_in.find(|p| p.id == provider.id && p.url == provider.url);
+            provider.song_url = original.and_then(|original| original.song_url);
         }
         provider.check()?;
         let name = provider.name.to_lowercase();
@@ -178,7 +181,10 @@ impl SongSettings {
 
     /// Switches a provider on or off.
     pub fn switch(&mut self, id: &str, is_on: bool) {
-        if is_on == is_on_at_first(id) {
+        // The user's own ones are always on at first. Of a built-in one the choice is kept even if it is
+        // the same as now without it: that may change with an update.
+        let is_built_in = built_in().iter().any(|provider| provider.id == id);
+        if is_on && !is_built_in {
             self.switched.remove(id);
         } else {
             self.switched.insert(id.to_owned(), is_on);
@@ -193,7 +199,9 @@ impl SongSettings {
         if !place_of(&listed, id).is_some_and(is_sound) {
             return false;
         }
-        self.switch(id, true);
+        if !self.is_on(id) {
+            self.switch(id, true);
+        }
         self.default_provider = id.to_owned();
         true
     }
@@ -327,17 +335,20 @@ fn place_of(listed: &[Listed], id: &str) -> Option<usize> {
     listed.iter().position(|listed| listed.provider.id == id)
 }
 
-/// An id made of a name, which neither a built-in provider nor one of `own` has.
+/// What the ids made here begin with. No built-in provider may have such an id, also in a later version:
+/// it would replace the user's own one.
+const OWN: &str = "own-";
+
+/// An id made of a name, which none of `own` has, and never a built-in provider.
 fn free_id(name: &str, own: &[MusicProvider]) -> String {
     let name = name.to_lowercase();
     let words = name.split(|c: char| !c.is_alphanumeric());
     let words: Vec<_> = words.filter(|word| !word.is_empty()).collect();
     let id = match words.join("-") {
-        id if id.is_empty() => "provider".to_owned(),
-        id => id,
+        id if id.is_empty() => format!("{OWN}provider"),
+        id => format!("{OWN}{id}"),
     };
-    let is_built_in = |id: &str| built_in().iter().any(|known| known.id == id);
-    let is_free = |id: &String| !is_built_in(id) && own.iter().all(|other| other.id != *id);
+    let is_free = |id: &String| own.iter().all(|other| other.id != *id);
     let more = (2..).map(|number| format!("{id}-{number}"));
     let mut ids = std::iter::once(id.clone()).chain(more);
     // One of the endless numbers is free.
@@ -440,10 +451,40 @@ mod tests {
         assert!(table["switched"].as_table().unwrap().is_empty());
         assert_eq!(ids(&SongSettings::default()), built_in_ids());
         let mut settings = SongSettings::default();
-        settings.switch("youtube", false);
-        settings.switch("tidal", true);
-        settings.switch("youtube", true);
-        assert_eq!(settings.switched, BTreeMap::from([("tidal".into(), true)]));
+        // It is on already.
+        settings.make_default("deezer");
+        assert!(settings.switched.is_empty());
+    }
+
+    #[test]
+    fn what_the_user_switched_stays_so_after_an_update() {
+        let mut settings = SongSettings::default();
+        // Back to how they are in this version. A later one may begin with something else.
+        for (id, is_on) in [("youtube", true), ("tidal", false)] {
+            settings.switch(id, !is_on);
+            settings.switch(id, is_on);
+            assert_eq!(settings.switched.get(id), Some(&is_on));
+        }
+        // Own ones always begin switched on.
+        let id = settings.put(mine("Mine")).unwrap();
+        settings.switch(&id, false);
+        assert_eq!(settings.switched.get(&id), Some(&false));
+        settings.switch(&id, true);
+        assert!(!settings.switched.contains_key(&id));
+    }
+
+    #[test]
+    fn no_built_in_provider_can_take_the_place_of_an_own_one() {
+        assert!(built_in_ids().iter().all(|id| !id.starts_with(OWN)));
+        let mut settings = SongSettings::default();
+        let id = settings.put(mine("Qobuz")).unwrap();
+        let copy = settings.duplicate("spotify").unwrap();
+        let removed = settings.remove(&id).unwrap();
+        settings.put(mine("Qobuz")).unwrap();
+        let restored = settings.restore(removed);
+        for id in [id, copy, restored] {
+            assert!(id.starts_with(OWN), "{id}");
+        }
     }
 
     #[test]
@@ -523,7 +564,7 @@ mod tests {
     fn own_providers_are_added_and_changed() {
         let mut settings = SongSettings::default();
         let id = settings.put(mine("  My Radio! ")).unwrap();
-        assert_eq!(id, "my-radio");
+        assert_eq!(id, "own-my-radio");
         let listed = settings.listed().pop().unwrap();
         assert_eq!(listed.provider.name, "My Radio!");
         assert_eq!((listed.origin, listed.is_on), (Origin::Own, true));
@@ -538,10 +579,10 @@ mod tests {
 
         let mut changed = listed.provider;
         changed.name = "Another".into();
-        assert_eq!(settings.put(changed).unwrap(), "my-radio");
+        assert_eq!(settings.put(changed).unwrap(), "own-my-radio");
         assert_eq!(settings.providers.len(), 1);
-        assert_eq!(settings.put(mine("My radio")).unwrap(), "my-radio-2");
-        assert_eq!(settings.put(mine("???")).unwrap(), "provider");
+        assert_eq!(settings.put(mine("My radio")).unwrap(), "own-my-radio-2");
+        assert_eq!(settings.put(mine("???")).unwrap(), "own-provider");
     }
 
     #[test]
@@ -559,9 +600,18 @@ mod tests {
 
         // Another site does not have the pages of the old one.
         changed.url = "https://example.com/{query}".into();
-        settings.put(changed).unwrap();
+        settings.put(changed.clone()).unwrap();
         assert_eq!(find(&settings, "apple-music").provider.song_url, None);
         settings.reset("apple-music");
+        assert_eq!(settings, SongSettings::default());
+
+        // With the old address the pages are back, whoever types it.
+        changed.name.clone_from(&original.name);
+        settings.put(changed).unwrap();
+        let mut again = find(&settings, "apple-music").provider;
+        assert_eq!(again.song_url, None);
+        again.url.clone_from(&original.url);
+        settings.put(again).unwrap();
         assert_eq!(settings, SongSettings::default());
 
         // Changing it back by hand is the same.
@@ -571,7 +621,7 @@ mod tests {
         settings.put(original).unwrap();
         assert_eq!(settings, SongSettings::default());
         settings.put(mine("Mine")).unwrap();
-        settings.reset("mine");
+        settings.reset("own-mine");
         assert_eq!(settings.providers.len(), 1);
     }
 
@@ -613,21 +663,21 @@ mod tests {
         // One of the same name took its place.
         settings.remove(&id).unwrap();
         settings.put(mine("Mine")).unwrap();
-        assert_eq!(settings.restore(removed), "mine-2");
+        assert_eq!(settings.restore(removed), "own-mine-2");
         assert_eq!(settings.providers.len(), 2);
     }
 
     #[test]
     fn a_new_provider_does_not_take_over_what_another_left() {
         let mut settings = SongSettings {
-            default_provider: "mine".into(),
-            provider_order: vec!["mine".into(), "spotify".into()],
-            switched: BTreeMap::from([("mine".into(), false)]),
+            default_provider: "own-mine".into(),
+            provider_order: vec!["own-mine".into(), "spotify".into()],
+            switched: BTreeMap::from([("own-mine".into(), false)]),
             ..SongSettings::default()
         };
         settings.put(mine("Mine")).unwrap();
-        assert!(find(&settings, "mine").is_on);
-        assert_eq!(ids(&settings).last().unwrap(), "mine");
+        assert!(find(&settings, "own-mine").is_on);
+        assert_eq!(ids(&settings).last().unwrap(), "own-mine");
         assert_eq!(settings.opens_in().unwrap().id, "spotify");
     }
 
@@ -636,7 +686,7 @@ mod tests {
         let mut settings = SongSettings::default();
         assert_eq!(
             settings.duplicate("apple-music").unwrap(),
-            "apple-music-copy"
+            "own-apple-music-copy"
         );
         let second = settings.duplicate("apple-music").unwrap();
         let copy = find(&settings, &second);
@@ -644,7 +694,11 @@ mod tests {
         assert!(copy.origin == Origin::Own && copy.provider.song_url.is_none());
         assert_eq!(
             ids(&settings)[4..7],
-            ["apple-music", "apple-music-copy-2", "apple-music-copy"]
+            [
+                "apple-music",
+                "own-apple-music-copy-2",
+                "own-apple-music-copy"
+            ]
         );
         assert!(settings.duplicate("gone").is_none());
     }
@@ -668,7 +722,7 @@ mod tests {
         };
         let own: Vec<_> = settings.listed().split_off(11);
         let own: Vec<_> = own.iter().map(|l| l.provider.id.as_str()).collect();
-        assert_eq!(own, ["a-2", "a", "c", "other", "broken"]);
+        assert_eq!(own, ["own-a", "a", "own-c", "own-other", "broken"]);
         assert_eq!(find(&settings, "spotify").origin, Origin::Changed);
 
         let broken = find(&settings, "broken");
@@ -677,9 +731,9 @@ mod tests {
         assert!(settings.offered().iter().all(|p| p.id != "broken"));
         assert!(!settings.make_default("broken"));
 
-        settings.remove("c").unwrap();
+        settings.remove("own-c").unwrap();
         assert_eq!(settings.providers.len(), 5);
-        assert_eq!(settings.providers[0].id, "a-2");
+        assert_eq!(settings.providers[0].id, "own-a");
     }
 
     #[test]
@@ -709,7 +763,9 @@ mod tests {
                 store.set_value(&id, value).unwrap();
             }
         }
-        store.set_value("songs.default_provider", "mine").unwrap();
+        store
+            .set_value("songs.default_provider", "own-mine")
+            .unwrap();
         for off in ["youtube", "gone"] {
             assert!(store.set_value("songs.default_provider", off).is_err());
         }
