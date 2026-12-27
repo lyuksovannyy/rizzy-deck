@@ -1,8 +1,10 @@
 //! Which application plays where: what plays now, the rules that are kept, and the devices that
 //! applications see.
 
-use super::widgets::{IconToggle, ask_name, note, picker, problem_row, report, text_button, why};
 use crate::bridge;
+use crate::pages::mixer::widgets::{
+    IconToggle, ask_name, note, picker, problem_row, report, text_button, why,
+};
 use crate::services::{Diagnostic, Routing, ServiceError, ServiceId, Services};
 use crate::theme::{ActiveTokens as _, radius, text, u};
 use crate::ui::{

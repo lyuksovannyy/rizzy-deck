@@ -27,8 +27,8 @@ use gpui_kit::{
     AnyWindowHandle, AppContext as _, Entity, HeadlessAppContext, Pixels, Size, px, size,
 };
 use rizzy_deck::assets::Assets;
+use rizzy_deck::pages::app_router::route_editor::End;
 use rizzy_deck::pages::mixer::effects::EffectsView;
-use rizzy_deck::pages::mixer::route_editor::End;
 use rizzy_deck::pages::mixer::{MixerPage, Tab};
 use rizzy_deck::pages::voice_changer::VoiceChangerPage;
 use rizzy_deck::pages::{self, Page};

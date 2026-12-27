@@ -1,12 +1,12 @@
 //! The routes: sounds that are sent from one application or device to another, next to the mixer.
 
-use super::level::{Fader, Scale};
-use super::meter::MeterView;
 use super::route_choices::{destination_icon, image_of, is_voice, source_icon};
 use super::route_editor::{Done, End, RouteEditor};
-use super::strip::mute_icon;
-use super::widgets::{IconToggle, Name, ask_name, report, text_button, why};
 use crate::bridge;
+use crate::pages::mixer::level::{Fader, Scale};
+use crate::pages::mixer::meter::MeterView;
+use crate::pages::mixer::strip::mute_icon;
+use crate::pages::mixer::widgets::{IconToggle, Name, ask_name, report, text_button, why};
 use crate::services::{AudioSettings, RouteHealth, RouteInfo, RouteMeters, ServiceError, Services};
 use crate::theme::{ActiveTokens as _, radius, text, u};
 use crate::ui::{

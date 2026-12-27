@@ -4,6 +4,7 @@
 //! already listed in [`all`], so filling one in touches nothing outside its own directory.
 
 pub mod ai;
+pub mod app_router;
 pub mod clipboard;
 pub mod diagnostics;
 pub mod emoji;

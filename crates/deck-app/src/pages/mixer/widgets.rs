@@ -329,7 +329,7 @@ pub fn problems_list(problems: &[Diagnostic], cx: &App) -> impl IntoElement {
 }
 
 /// What a service that does not run says, as a title and a text.
-pub(super) fn why(error: &ServiceError) -> (SharedString, SharedString) {
+pub fn why(error: &ServiceError) -> (SharedString, SharedString) {
     match error {
         ServiceError::Unavailable { problem, fix, .. } => {
             let text = fix.clone().unwrap_or_default();

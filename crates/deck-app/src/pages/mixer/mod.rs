@@ -1,6 +1,5 @@
 //! The audio mixer: channels with two faders each, the applications that play into them, and effects.
 
-pub mod apps;
 mod catalog;
 mod catalog_view;
 pub mod channels;
@@ -13,22 +12,21 @@ pub mod master;
 pub mod meter;
 mod panel;
 mod reduction;
-pub mod route_choices;
-pub mod route_editor;
-pub mod routes;
 pub mod strip;
 pub mod system_microphone;
 mod values;
 pub(super) mod widgets;
 
 use super::Page;
+use super::app_router::apps::Apps;
+use super::app_router::routes::RoutesView;
 use crate::bridge;
 use crate::services::{
     AudioNews, ChainTarget, Diagnostic, ServiceError, ServiceId, Services, VoiceChanger,
 };
 use crate::shell::page_width;
 use crate::ui::{PageScaffold, Segmented};
-use apps::Apps;
+
 use channels::{Channels, ShowEffects};
 use deck_audio::AudioEvent;
 use deck_core::settings::Section as _;
@@ -38,7 +36,7 @@ use down::render_down;
 use effects::EffectsView;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use routes::RoutesView;
+
 use system_microphone::SystemMicrophoneView;
 use widgets::{problems_list, problems_toggle};
 
@@ -362,7 +360,6 @@ mod tests {
     #[test]
     fn every_icon_exists() {
         let sources = [
-            include_str!("apps.rs"),
             include_str!("catalog_view.rs"),
             include_str!("channels.rs"),
             include_str!("down.rs"),
@@ -370,9 +367,6 @@ mod tests {
             include_str!("master.rs"),
             include_str!("mod.rs"),
             include_str!("panel.rs"),
-            include_str!("route_choices.rs"),
-            include_str!("route_editor.rs"),
-            include_str!("routes.rs"),
             include_str!("strip.rs"),
             include_str!("system_microphone.rs"),
             include_str!("widgets.rs"),

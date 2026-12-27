@@ -5,10 +5,10 @@ use super::route_choices::{
     Draft, Offer, Offers, destination_icon, explain, image_of, is_voice, look, microphone,
     source_icon,
 };
-use super::widgets::note;
 use crate::pages::macros::picker::{
     Choice, LeftOut, Picker, PickerEvent, Typed, is_wider, picker_button,
 };
+use crate::pages::mixer::widgets::note;
 use crate::services::{RouteError, Services, sentence};
 use crate::theme::{ActiveTokens as _, radius, text, u};
 use crate::ui::{Named as _, SteadyTooltip as _, Switch, icon};

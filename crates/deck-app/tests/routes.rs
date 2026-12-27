@@ -14,7 +14,7 @@ use deck_routing::{
 use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
 use gpui_kit::{AnyWindowHandle, App, AppContext as _, Entity, TestAppContext, Window};
 use menu::Menus;
-use rizzy_deck::pages::mixer::routes::RoutesView;
+use rizzy_deck::pages::app_router::routes::RoutesView;
 use rizzy_deck::pages::mixer::{MixerPage, Tab};
 use rizzy_deck::services::headless::{FakeSound, Headless, settle};
 use rizzy_deck::services::{AudioSettings, Backends, RouteHealth, RouteInfo, Services};
@@ -157,7 +157,7 @@ impl Stage {
     fn editor<T>(
         &self,
         cx: &TestAppContext,
-        read: impl FnOnce(&rizzy_deck::pages::mixer::route_editor::RouteEditor) -> T,
+        read: impl FnOnce(&rizzy_deck::pages::app_router::route_editor::RouteEditor) -> T,
     ) -> Option<T> {
         let view = self.view(cx);
         let editor = view.read_with(cx, |view, _| view.editor().cloned())?;
@@ -272,7 +272,7 @@ fn only_pairs_that_work_are_offered(cx: &mut TestAppContext) {
     stage.click(cx, "add-first-route");
     stage.settle_offers(cx);
     stage.type_and_take(cx, "discord");
-    let refused = |editor: &rizzy_deck::pages::mixer::route_editor::RouteEditor| {
+    let refused = |editor: &rizzy_deck::pages::app_router::route_editor::RouteEditor| {
         let offers = editor.offers().destinations.iter();
         let bad = offers.filter(|offer| offer.problem.is_some());
         bad.map(|offer| offer.choice.title.to_string())
