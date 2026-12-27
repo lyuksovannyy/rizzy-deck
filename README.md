@@ -491,6 +491,10 @@ from [gemoji](https://github.com/github/gemoji), [emojibase](https://emojibase.d
 [emoji-data](https://github.com/iamcal/emoji-data) and [emojilib](https://github.com/muan/emojilib). Their
 licenses are in [crates/deck-emoji/data](crates/deck-emoji/data), and the packages install them with the program.
 
+## License
+
+Rizzy Deck is under the [MIT license](LICENSE). The packages come with it.
+
 ## Development
 
 The workspace is described in [CLAUDE.md](CLAUDE.md): what each crate does, and the rules for code. Each
