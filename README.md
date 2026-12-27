@@ -68,8 +68,9 @@ Arch does not start on Debian 13 or Ubuntu 24.04. The script says so, and instal
 - **Currency conversion** in the palette: an amount and a currency, such as `10,3 USD`, `10 btc` or `10 canadian
   dollar`, show what that is in the currencies of your list, which is US dollar, euro and bitcoin at first. The
   start of a code or a name is enough, and Tab completes it. Each result has its rate and how old that is; copying
-  it as shown, as a plain number, with the code or only the rate, and changing the list, are its actions. It works
-  once you allow it to download [rates](#data-of-others).
+  it as a plain number, as shown, with the code or only the rate, and changing the list, are its actions. Where
+  `1.000` could be one or a thousand, the number format in the settings of the calculator decides. It works once
+  you allow it to download [rates](#data-of-others).
 - **Emoji picker**: Super+. opens every emoji and several thousand Unicode symbols over any app, sorted by
   category; Tab goes to the next one. The search knows the names, keywords and shortcodes of Unicode, GitHub,
   Slack and Discord, and writes what it does not find in other letters: 🇭​🇪​🇱​🇱​🇴, 𝓱𝓮𝓵𝓵𝓸, 1️⃣2️⃣3️⃣.
@@ -647,7 +648,8 @@ licenses are in [crates/deck-emoji/data](crates/deck-emoji/data), and the packag
 
 Money is converted with rates that are downloaded when a conversion needs them, once you have switched that on in
 the settings under "Currency conversion". Whole tables are asked for, without a key or an account, so what you
-convert stays on your computer; a source only learns, as any website does, that somebody at your address asked.
+convert stays on your computer; a source only learns, as any website does, that somebody at your address asked, and
+that Rizzy Deck did, which is the name that a request carries.
 Exchange rates are fetched about twice a day, and prices of crypto currencies at most every 15 minutes.
 
 - Exchange rates: [Frankfurter (frankfurter.dev)](https://frankfurter.dev).
