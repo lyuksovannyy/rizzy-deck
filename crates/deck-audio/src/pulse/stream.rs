@@ -9,8 +9,8 @@ use crate::device::{CaptureSink, PlaybackFeed, StreamFault, StreamHealth};
 use crate::ring::is_silent;
 use deck_core::media::{AudioFormat, MediaClock};
 use pulseaudio::protocol::{
-    self, Command, CorkStreamParams, CreateRecordStreamReply, Descriptor, DescriptorFlags,
-    LatencyParams, PlaybackLatency, RecordLatency,
+    self, Command, CorkStreamParams, Descriptor, DescriptorFlags, LatencyParams, PlaybackLatency,
+    RecordLatency,
 };
 use std::io::{self, Cursor, Read, Write};
 use std::os::fd::AsRawFd;
@@ -29,8 +29,8 @@ const CHUNK: usize = 2_048;
 const DELAY_INTERVAL: Duration = Duration::from_millis(500);
 /// How long an output plays silence before it is paused.
 const SLEEP_AFTER: Duration = Duration::from_secs(10);
-/// The longest wait of a stream that has nothing to do; everything it waits for wakes it.
-const IDLE_WAIT: Duration = Duration::from_secs(3_600);
+/// How often a stream that has nothing to do asks whether the server still has it.
+const IDLE_INTERVAL: Duration = Duration::from_secs(10);
 
 /// What the server said about a new stream.
 #[derive(Debug, Clone, Copy)]
@@ -81,18 +81,11 @@ pub fn play(socket: UnixStream, stream: Stream, feed: PlaybackFeed) -> io::Resul
     start("audio-output", event, health, player)
 }
 
-/// Starts the thread of a recording stream. `creation` is the number of the command that makes it, if
-/// the server has not answered yet.
-pub fn record(
-    socket: UnixStream,
-    stream: Stream,
-    creation: Option<u32>,
-    sink: CaptureSink,
-) -> io::Result<StreamGuard> {
+/// Starts the thread of a recording stream.
+pub fn record(socket: UnixStream, stream: Stream, sink: CaptureSink) -> io::Result<StreamGuard> {
     let health = sink.health().clone();
     let recorder = Recorder {
         link: Link::new(socket, stream)?,
-        creation,
         delay: Delay::default(),
         sink,
     };
@@ -290,18 +283,32 @@ struct Delay {
     known: Option<(Duration, Instant)>,
     /// Whether audio has moved since the last question.
     moved: bool,
+    /// Whether it had moved before that question. If not, the answer tells nothing but that the
+    /// stream is there.
+    tells: bool,
 }
 
 impl Delay {
     /// How long until the next question; zero means now.
     fn due(&self, now: Instant) -> Duration {
-        if !self.moved {
-            return IDLE_WAIT;
-        }
+        let interval = match self.moved {
+            true => DELAY_INTERVAL,
+            false => IDLE_INTERVAL,
+        };
         match self.asked {
-            Some((_, at)) => DELAY_INTERVAL.saturating_sub(now.duration_since(at)),
+            Some((_, at)) => interval.saturating_sub(now.duration_since(at)),
             None => Duration::ZERO,
         }
+    }
+
+    /// Asks if it is time to, and says how long it may be until the next time.
+    fn tend(&mut self, link: &mut Link, now: Instant, play: bool) -> Result<Duration, StreamFault> {
+        let due = self.due(now);
+        if !due.is_zero() {
+            return Ok(due);
+        }
+        self.ask(link, now, play)?;
+        Ok(DELAY_INTERVAL)
     }
 
     fn ask(&mut self, link: &mut Link, now: Instant, play: bool) -> Result<(), StreamFault> {
@@ -314,13 +321,20 @@ impl Delay {
             false => Command::GetRecordLatency(params),
         })?;
         self.asked = Some((seq, now));
+        self.tells = self.moved;
         self.moved = false;
         Ok(())
     }
 
-    fn is_answer(&self, body: &[u8]) -> bool {
+    /// Whether this answers the last question. A refusal means that the server has no such stream any
+    /// more, which it does not always tell by itself.
+    fn is_answer(&self, body: &[u8]) -> Result<bool, StreamFault> {
         let asked = self.asked.map(|(seq, _)| seq);
-        peek(body).is_some_and(|(tag, seq)| tag == TAG_REPLY && Some(seq) == asked)
+        match peek(body) {
+            Some((TAG_ERROR, seq)) if Some(seq) == asked => Err(StreamFault::Error),
+            Some((TAG_REPLY, seq)) => Ok(Some(seq) == asked),
+            _ => Ok(false),
+        }
     }
 }
 
@@ -401,7 +415,7 @@ impl Worker for Player {
     fn work(&mut self) -> Result<Duration, StreamFault> {
         if self.asleep {
             if self.feed.stats().is_asleep() {
-                return Ok(IDLE_WAIT);
+                return self.delay.tend(&mut self.link, Instant::now(), true);
             }
             self.asleep = false;
             self.silence = 0;
@@ -413,14 +427,8 @@ impl Worker for Player {
         if self.link.stream.format.duration_of(self.silence) > SLEEP_AFTER && self.feed.sleep() {
             self.asleep = true;
             self.cork(true)?;
-            return Ok(IDLE_WAIT);
         }
-        let due = self.delay.due(now);
-        if due.is_zero() {
-            self.delay.ask(&mut self.link, now, true)?;
-            return Ok(DELAY_INTERVAL);
-        }
-        Ok(due)
+        self.delay.tend(&mut self.link, now, true)
     }
 
     fn wake(&mut self) {
@@ -435,11 +443,13 @@ impl Worker for Player {
         if at.channel != CONTROL {
             return Ok(());
         }
-        if self.delay.is_answer(body) {
+        if self.delay.is_answer(body)? {
             let message = &self.link.input[at.start - protocol::DESCRIPTOR_SIZE..at.end];
             let reply =
                 protocol::read_reply_message::<PlaybackLatency>(&mut Cursor::new(message), version);
-            if let Ok((_, reply)) = reply {
+            if let Ok((_, reply)) = reply
+                && self.delay.tells
+            {
                 let waiting = time_of(
                     reply.write_offset.saturating_sub(reply.read_offset),
                     self.link.stream.format,
@@ -465,8 +475,6 @@ impl Worker for Player {
 
 struct Recorder {
     link: Link,
-    /// The command whose answer names the channel, until it is there.
-    creation: Option<u32>,
     sink: CaptureSink,
     delay: Delay,
 }
@@ -477,13 +485,7 @@ impl Worker for Recorder {
     }
 
     fn work(&mut self) -> Result<Duration, StreamFault> {
-        let now = Instant::now();
-        let due = self.delay.due(now);
-        if due.is_zero() {
-            self.delay.ask(&mut self.link, now, false)?;
-            return Ok(DELAY_INTERVAL);
-        }
-        Ok(due)
+        self.delay.tend(&mut self.link, Instant::now(), false)
     }
 
     fn wake(&mut self) {}
@@ -492,27 +494,6 @@ impl Worker for Recorder {
         let format = self.link.stream.format;
         let body = &self.link.input[at.start..at.end];
         let version = self.link.stream.version;
-        if at.channel == CONTROL
-            && let Some(creation) = self.creation
-        {
-            let Some((tag, seq)) = peek(body) else {
-                return Ok(());
-            };
-            if seq == creation && tag == TAG_ERROR {
-                return Err(StreamFault::Error);
-            }
-            if seq == creation && tag == TAG_REPLY {
-                let message = &self.link.input[at.start - protocol::DESCRIPTOR_SIZE..at.end];
-                let (_, reply) = protocol::read_reply_message::<CreateRecordStreamReply>(
-                    &mut Cursor::new(message),
-                    version,
-                )
-                .map_err(|_| StreamFault::Error)?;
-                self.link.stream.channel = reply.channel;
-                self.creation = None;
-                return Ok(());
-            }
-        }
         if at.channel == self.link.stream.channel && at.channel != CONTROL {
             let (samples, _) = body.as_chunks::<SAMPLE>();
             let samples = &samples[..samples.len() - samples.len() % usize::from(format.channels)];
@@ -527,11 +508,13 @@ impl Worker for Recorder {
         if at.channel != CONTROL {
             return Ok(());
         }
-        if self.delay.is_answer(body) {
+        if self.delay.is_answer(body)? {
             let message = &self.link.input[at.start - protocol::DESCRIPTOR_SIZE..at.end];
             let reply =
                 protocol::read_reply_message::<RecordLatency>(&mut Cursor::new(message), version);
-            if let Ok((_, reply)) = reply {
+            if let Ok((_, reply)) = reply
+                && self.delay.tells
+            {
                 let device = reply.source_usec;
                 self.delay.known = Some((Duration::from_micros(device), Instant::now()));
             }
@@ -558,5 +541,92 @@ fn event(body: &[u8], version: u16) -> Result<Option<Command>, StreamFault> {
             Err(StreamFault::DeviceLost)
         }
         command => Ok(Some(command)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::device::StreamHealth;
+    use crate::ring::{Pace, RingSpec, ring};
+
+    const FORMAT: AudioFormat = AudioFormat::STEREO_48K;
+
+    /// A recording, and the end of its connection that the server has.
+    fn recording() -> (StreamGuard, Arc<StreamHealth>, UnixStream) {
+        let (socket, server) = UnixStream::pair().unwrap();
+        server
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let (writer, _) = ring(RingSpec {
+            input: FORMAT,
+            output: FORMAT,
+            pace: Pace::Live,
+            margin: Duration::from_millis(5),
+            adaptive: true,
+            capacity: Duration::from_secs(1),
+        })
+        .unwrap();
+        let sink = CaptureSink::new(writer);
+        let health = sink.health().clone();
+        let stream = Stream {
+            channel: 0,
+            format: FORMAT,
+            version: protocol::MAX_VERSION,
+            requested: 0,
+        };
+        (record(socket, stream, sink).unwrap(), health, server)
+    }
+
+    /// The question of an idle recording, and its number.
+    fn question(server: &mut UnixStream) -> u32 {
+        let mut server = io::BufReader::new(server);
+        let read = protocol::read_command_message(&mut server, protocol::MAX_VERSION);
+        let (seq, command) = read.unwrap();
+        assert!(
+            matches!(command, Command::GetRecordLatency(_)),
+            "{command:?}"
+        );
+        seq
+    }
+
+    #[test]
+    fn a_recording_that_the_server_has_dropped_says_so_though_nothing_plays() {
+        let (_guard, health, mut server) = recording();
+        let seq = question(&mut server);
+        assert_eq!(health.fault(), None);
+        let refusal = Command::Error(protocol::PulseError::NoEntity);
+        protocol::write_command_message(&mut server, seq, &refusal, protocol::MAX_VERSION).unwrap();
+        let start = Instant::now();
+        while health.fault().is_none() {
+            assert!(start.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(health.fault(), Some(StreamFault::Error));
+    }
+
+    #[test]
+    fn a_server_that_is_slow_to_answer_has_not_dropped_it() {
+        let (_guard, health, mut server) = recording();
+        let seq = question(&mut server);
+        // The refusal of something else.
+        let refusal = Command::Error(protocol::PulseError::NoEntity);
+        let other = seq + 7;
+        protocol::write_command_message(&mut server, other, &refusal, protocol::MAX_VERSION)
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(600));
+        assert_eq!(health.fault(), None);
+    }
+
+    #[test]
+    fn an_idle_stream_asks_seldom_and_a_moving_one_often() {
+        let start = Instant::now();
+        let mut delay = Delay::default();
+        assert_eq!(delay.due(start), Duration::ZERO);
+        delay.asked = Some((1, start));
+        let later = start + Duration::from_secs(1);
+        assert_eq!(delay.due(later), IDLE_INTERVAL - Duration::from_secs(1));
+        delay.moved = true;
+        assert_eq!(delay.due(later), Duration::ZERO);
     }
 }

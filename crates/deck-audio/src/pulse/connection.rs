@@ -69,12 +69,21 @@ impl Connection {
         Ok(self.next_seq)
     }
 
-    /// Sends a command and waits for the answer. Events in between are dropped, so this is only for a
-    /// connection without a running stream.
+    /// Sends a command and waits for the [answer](Self::answer).
     pub fn ask<T: CommandReply>(&mut self, command: &Command) -> Result<T, AudioError> {
         let seq = self.send(command)?;
+        self.answer(seq)
+    }
+
+    /// Waits for the answer to a command that was sent. What else arrives until then is dropped, such
+    /// as the first audio of a recording.
+    pub fn answer<T: CommandReply>(&mut self, seq: u32) -> Result<T, AudioError> {
         loop {
             let message = self.message()?;
+            // The number of the channel comes after the length.
+            if message[4..8] != CONTROL.to_be_bytes() {
+                continue;
+            }
             let Some((tag, answers)) = peek(&message[protocol::DESCRIPTOR_SIZE..]) else {
                 continue;
             };

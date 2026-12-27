@@ -175,6 +175,41 @@ mod pipewire {
         }
     }
 
+    /// A recording that lost its links gets nothing, and nobody tells the program.
+    #[test]
+    #[ignore = "needs a private PipeWire"]
+    fn a_recording_that_gets_nothing_while_an_application_plays_is_opened_again() {
+        is_private();
+        sink("test.lost");
+        let engine = AudioEngine::start(EngineConfig::default()).unwrap();
+        let mixer = engine.handle();
+        let source = SourceConfig::Device {
+            device: id("test.lost.monitor"),
+        };
+        let channel = mixer
+            .add_channel(ChannelConfig::new("App", source))
+            .unwrap();
+        let measures = || (mixer.meters().channels.iter()).any(|(_, meter)| meter.peak[0] > 0.2);
+        wait_for("it opens", || {
+            is_running(&mixer, Endpoint::Channel(channel))
+        });
+        let _player = Player::into("test.lost");
+        wait_for("the sound", measures);
+        let events = mixer.subscribe();
+        for side in ["FL", "FR"] {
+            let ports = [
+                format!("test.lost:monitor_{side}"),
+                format!("Rizzy Deck:input_{side}"),
+            ];
+            let unlinked = Command::new("pw-link").arg("-d").args(&ports).status();
+            assert!(unlinked.unwrap().success());
+        }
+        wait_for("silence", || !measures());
+        wait_for("the sound again", measures);
+        let failed = |event: AudioEvent| matches!(event, AudioEvent::StreamFailed { .. });
+        assert!(events.drain().any(failed), "the user is told");
+    }
+
     #[test]
     #[ignore = "needs a private PipeWire, and takes a quarter of a minute"]
     fn a_silent_output_pauses_and_plays_the_next_sound_from_its_start() {

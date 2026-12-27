@@ -175,6 +175,12 @@ pub trait Backend: Send {
         false
     }
 
+    /// Whether an input is known to deliver audio at the moment, as of the last
+    /// [listing](Self::devices). A recording of it that may pause has died if it gets nothing all the same.
+    fn is_delivering(&self, _: &DeviceId) -> bool {
+        false
+    }
+
     /// The format a stream on this device should use.
     fn format(&mut self, id: &DeviceId, direction: Direction) -> Result<AudioFormat, AudioError>;
 

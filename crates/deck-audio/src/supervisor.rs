@@ -50,6 +50,8 @@ struct Running {
     since: Instant,
     callbacks: u64,
     progress: Instant,
+    /// Whether nothing was expected of it in the last round.
+    rested: bool,
     /// When the thread is raised in priority; `None` once that is settled.
     promote_at: Option<Instant>,
     seen_xruns: u64,
@@ -154,6 +156,10 @@ impl Supervisor {
     /// Closes every stream because there is no mixer left to serve.
     pub fn shut_down(&mut self) {
         for (endpoint, slot) in self.slots.drain() {
+            if let Some(running) = &slot.running {
+                let device = &running.device;
+                log::info!("audio device {device} is closed, the mixer has ended");
+            }
             drop(slot);
             self.shared.set_state(endpoint, StreamState::Idle);
         }
@@ -170,7 +176,11 @@ impl Supervisor {
             .collect();
         for endpoint in gone {
             if let Some(slot) = self.slots.remove(&endpoint) {
-                if slot.running.is_some() {
+                if let Some(running) = &slot.running {
+                    let device = &running.device;
+                    log::info!(
+                        "audio device {device} is closed, {endpoint:?} asks for another or none"
+                    );
                     self.shared.disconnect(&slot.wanted);
                 }
                 self.shared.set_state(endpoint, StreamState::Idle);
@@ -209,8 +219,15 @@ impl Supervisor {
 
         if let Some(running) = &mut slot.running {
             let callbacks = running.health.callbacks();
-            let rests = running.health.may_pause() || running.stats.is_asleep();
-            if callbacks != running.callbacks || rests {
+            // Nothing comes from a device that rests, but from one that delivers something must.
+            let pauses = (running.may_pause || running.health.may_pause())
+                && !(direction == Direction::Input && self.backend.is_delivering(&running.device));
+            let rests = pauses || running.stats.is_asleep();
+            // The round before may have been a while ago, and only the time from now on counts.
+            if std::mem::replace(&mut running.rested, rests)
+                || rests
+                || callbacks != running.callbacks
+            {
                 running.callbacks = callbacks;
                 running.progress = now;
             }
@@ -234,12 +251,13 @@ impl Supervisor {
             }
             let present = devices.find(direction, &running.device).is_some();
             let fault = running.health.fault();
-            let stalled = !running.may_pause && now.duration_since(running.progress) > STALL;
+            let stalled = now.duration_since(running.progress) > STALL;
             let moved = target.is_some_and(|target| target.id != running.device);
             if present && fault.is_none() && !stalled && !moved {
                 return;
             }
             let device = running.device.clone();
+            let may_pause = running.may_pause || running.health.may_pause();
             slot.running = None;
             self.shared.disconnect(&slot.wanted);
             if !present || fault == Some(StreamFault::DeviceLost) {
@@ -250,7 +268,9 @@ impl Supervisor {
                 // The device list may still be the one from before.
                 self.next_poll = None;
                 slot.retry_at = if present { now + RETRY } else { now };
-            } else if !moved {
+            } else if moved {
+                log::info!("audio device {device} is closed, {endpoint:?} moves to another");
+            } else {
                 // Reopening at once is right for a changed format, and the backoff limits the rest.
                 slot.retry_at = now
                     + if fault == Some(StreamFault::Invalidated) {
@@ -259,7 +279,8 @@ impl Supervisor {
                         slot.backoff
                     };
                 slot.backoff = (slot.backoff * 2).min(MAX_RETRY);
-                if stalled {
+                // A stream that was lost is no sign of a buffer that does not suit the device.
+                if stalled && !may_pause {
                     slot.buffer = (slot.buffer + 1) % BUFFER_STEPS.len();
                 }
                 let reason = if stalled {
@@ -402,6 +423,7 @@ impl Supervisor {
             stats,
             since: started,
             progress: started,
+            rested: false,
             promote_at: Some(started),
             seen_xruns: 0,
         };
@@ -476,6 +498,8 @@ mod tests {
         requests: Vec<(DeviceId, Option<u32>)>,
         failure: Option<fn() -> AudioError>,
         may_pause: bool,
+        /// Whether inputs are known to deliver.
+        delivers: bool,
         /// How many of the next listings fail.
         bad_listings: u32,
     }
@@ -546,6 +570,10 @@ mod tests {
 
         fn may_pause(&self, _: &DeviceInfo) -> bool {
             self.0.lock().may_pause
+        }
+
+        fn is_delivering(&self, _: &DeviceId) -> bool {
+            self.0.lock().delivers
         }
 
         fn format(&mut self, _: &DeviceId, _: Direction) -> Result<AudioFormat, AudioError> {
@@ -853,6 +881,57 @@ mod tests {
             rig.after(2.0);
         }
         assert_eq!(rig.world.0.lock().requests.len(), 1);
+    }
+
+    /// An application plays into the device of a channel, and the recording of it gets nothing: the
+    /// sound server has dropped it without a word.
+    #[test]
+    fn a_stream_that_may_pause_and_misses_what_its_device_delivers_is_reopened() {
+        let mut rig = Rig::new();
+        rig.world.plug("channel", Direction::Input, true);
+        rig.world.0.lock().may_pause = true;
+        let channel = rig.mic(DeviceSelection::Default);
+        rig.after(0.0);
+        rig.after(100.0);
+        assert_eq!(rig.world.0.lock().requests.len(), 1, "nobody plays");
+
+        // A sound that is heard.
+        rig.world.0.lock().delivers = true;
+        for step in 0..10 {
+            rig.world
+                .capture("channel", 0.25, Duration::from_secs(step));
+            rig.after(1.0);
+        }
+        assert_eq!(rig.world.0.lock().requests.len(), 1, "all is well");
+        rig.events();
+
+        // A round that comes late, after a pause that ended just now.
+        rig.world.0.lock().delivers = false;
+        rig.after(1.0);
+        rig.world.0.lock().delivers = true;
+        rig.after(10.0);
+        rig.after(2.0);
+        assert_eq!(rig.world.0.lock().requests.len(), 1, "not at once");
+        rig.after(1.5);
+        let status = rig.handle.stream_status(Endpoint::Channel(channel));
+        assert!(
+            matches!(status.state, StreamState::Waiting(_)),
+            "{status:?}"
+        );
+        let failed = |e: &AudioEvent| matches!(e, AudioEvent::StreamFailed { .. });
+        assert!(rig.events().iter().any(failed));
+        rig.after(1.0);
+        let requests = rig.world.0.lock().requests.clone();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].1, requests[1].1, "the buffer was right");
+        let status = rig.handle.stream_status(Endpoint::Channel(channel));
+        assert!(matches!(status.state, StreamState::Running { .. }));
+
+        // The sound ends, and the device rests again.
+        rig.world.0.lock().delivers = false;
+        rig.after(100.0);
+        rig.after(100.0);
+        assert_eq!(rig.world.0.lock().requests.len(), 2);
     }
 
     #[test]

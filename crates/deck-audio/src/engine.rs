@@ -231,6 +231,7 @@ fn run_devices(
         // since `shared` holds the sender.
         let _ = wake.recv_timeout(Duration::from_millis(100));
     }
+    supervisor.shut_down();
 }
 
 /// The mix thread: one block whenever the computer's clock says it is time.
