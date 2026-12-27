@@ -6,7 +6,10 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+base64 = "0.22"
+crc32fast = "1.5"
 deck-core = { path = "../deck-core" }
+deck-dsp = { path = "../deck-dsp" }
 log = "0.4"
 percent-encoding = "2.3"
 serde = { version = "1.0", features = ["derive"] }
