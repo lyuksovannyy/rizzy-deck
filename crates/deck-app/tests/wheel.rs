@@ -369,6 +369,33 @@ fn effects_go_by_their_unit(cx: &mut TestAppContext) {
     assert_eq!(bands()[index].gain_db, before.gain_db + 2.0);
     assert!(bands()[index].q > before.q * 1.2);
 
+    // A band that lies on another one covers it, for the wheel as for the button of the mouse.
+    let last = bands().len() - 1;
+    let edited = (services.audio).with_chain(target, |chain| {
+        let node = &chain.nodes()[0];
+        let (id, mut config) = (node.id, node.config.clone());
+        let EffectConfig::ParametricEq(params) = &mut config else {
+            panic!("{config:?}");
+        };
+        params.bands[last] = params.bands[index];
+        chain.set_config(id, config)
+    });
+    edited.unwrap().unwrap();
+    hand.wait(LATER);
+    let place = |hand: &mut Hand<MixerPage>, band: usize| {
+        hand.within("graph", ("band", band)).bounds().center()
+    };
+    assert_eq!(place(&mut hand, last), place(&mut hand, index));
+    let before = bands();
+    turn(&mut hand, -1.0, ctrl());
+    assert_eq!(bands()[last].gain_db, before[last].gain_db - 1.0);
+    assert_eq!(bands()[index], before[index]);
+    // They are still so close that the last one covers the other.
+    let at = place(&mut hand, index);
+    hand.act(|window, cx| window.drag(at, at + point(px(0.0), px(-30.0)), cx));
+    assert!(bands()[last].gain_db > before[last].gain_db - 1.0);
+    assert_eq!(bands()[index], before[index]);
+
     add(&mut hand, "compressor");
     hand.check("Threshold", 1.0);
     hand.check("Release", 1.0);
@@ -505,6 +532,25 @@ fn sounds_go_by_a_percent_and_a_hundredth_of_a_second(cx: &mut TestAppContext) {
     hand.turn("Fade out", 2.0, ctrl());
     hand.assert_value("Fade out", 0.02);
     hand.check("End", 0.01);
+
+    // Where the end lies on the start, it is the one that is dragged and turned.
+    let drag_end = |hand: &mut Hand<SoundboardPage>, to: Point<Pixels>| {
+        let from = hand.slider("End").bounds().center();
+        hand.act(|window, cx| window.drag(from, to, cx));
+        hand.wait(LATER);
+    };
+    let on_start = hand.slider("Start").bounds().center();
+    let far = hand.slider("End").bounds().center() + point(px(20.0), px(0.0));
+    drag_end(&mut hand, on_start + point(px(3.0), px(0.0)));
+    let (start, end) = (hand.value("Start"), hand.value("End"));
+    assert!(hand.slider("End").bounds().contains(&on_start), "{end}");
+    hand.turn_at(on_start, 1.0, ctrl());
+    hand.assert_value("End", end + 0.01);
+    hand.assert_value("Start", start);
+    hand.wait(LATER);
+    drag_end(&mut hand, far);
+    hand.assert_value("Start", start);
+    assert!(hand.value("End") > 9.0);
 
     // Closing the panel at once loses nothing.
     hand.turn("Start", 1.0, ctrl());

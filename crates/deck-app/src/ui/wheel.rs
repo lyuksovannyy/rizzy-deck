@@ -239,6 +239,9 @@ impl Turning {
     }
 
     /// The layer over the slider.
+    ///
+    /// Where sliders can lie on each other, the layer that comes first in the tree has the wheel. So those
+    /// go behind all of the sliders and in the opposite order, for the one on top to have it.
     pub fn layer(self) -> impl IntoElement {
         let (x, y) = self.reach;
         canvas(

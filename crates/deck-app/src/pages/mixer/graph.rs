@@ -222,10 +222,26 @@ impl Graph {
         cx.emit(event);
     }
 
+    /// A box for the handle of a band.
+    fn place(band: EqBand) -> Div {
+        let db = if has_gain(band.shape) {
+            band.gain_db
+        } else {
+            0.0
+        };
+        div()
+            .absolute()
+            .left(relative(x_of(band.freq_hz)))
+            .top(relative(y_of(db)))
+            .ml(u(-HANDLE / 2.0))
+            .mt(u(-HANDLE / 2.0))
+            .size(u(HANDLE))
+    }
+
     /// Lets Ctrl and the wheel change the gain of a band. One without a gain takes the wheel all the same.
-    fn turning(index: usize, cx: &Context<Self>) -> impl IntoElement + use<> {
+    fn turning(index: usize, band: EqBand, cx: &Context<Self>) -> impl IntoElement + use<> {
         let (shown, turned) = (cx.weak_entity(), cx.weak_entity());
-        Turning::new(
+        let layer = Turning::new(
             cx.entity_id(),
             index,
             move |cx| {
@@ -249,9 +265,8 @@ impl Graph {
                 });
             },
         )
-        // The border is around the layer.
-        .reach(px(2.0), px(2.0))
-        .layer()
+        .layer();
+        Self::place(band).child(layer)
     }
 
     fn render_band(
@@ -280,19 +295,13 @@ impl Graph {
             values::format(band.freq_hz, "Hz"),
             values::format(db, "dB"),
         );
-        div()
+        Self::place(band)
             .id(("band", index))
             .role(Role::Slider)
             .aria_label(label)
             .aria_numeric_value(f64::from(db))
             .test_support()
             .tab_index(0)
-            .absolute()
-            .left(relative(x_of(band.freq_hz)))
-            .top(relative(y_of(db)))
-            .ml(u(-HANDLE / 2.0))
-            .mt(u(-HANDLE / 2.0))
-            .size(u(HANDLE))
             .rounded_full()
             .border_2()
             .border_color(color)
@@ -328,7 +337,6 @@ impl Graph {
                 let q = (band.q * 1.1f32.powf(lines)).clamp(0.1, 30.0);
                 cx.emit(GraphEvent::Width { band: index, q });
             }))
-            .child(Self::turning(index, cx))
             .on_key_down(cx.listener(move |this, event, _, cx| {
                 this.on_band_key(index, event, cx);
             }))
@@ -489,6 +497,12 @@ impl Render for Graph {
             .children(bands.iter().flat_map(|eq| {
                 (eq.params.bands.iter().enumerate())
                     .map(|(index, band)| self.render_band(index, *band, eq, cx))
+                    .collect::<Vec<_>>()
+            }))
+            // The last band is on top of the others.
+            .children(bands.iter().flat_map(|eq| {
+                (eq.params.bands.iter().enumerate().rev())
+                    .map(|(index, band)| Self::turning(index, *band, cx))
                     .collect::<Vec<_>>()
             }))
     }
