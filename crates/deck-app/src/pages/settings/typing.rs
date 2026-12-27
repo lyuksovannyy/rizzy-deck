@@ -104,7 +104,8 @@ impl TypingSetup {
                 };
                 return self.left_over.iter().map(part).collect();
             }
-            Status::NeedsSetup(missing) => missing.iter().map(part_of).collect(),
+            // One thing after the other: the shortcut can wait until it works.
+            Status::NeedsSetup(missing) => return missing.iter().map(part_of).collect(),
             Status::Reading => vec![ready("Reading what you type.")],
             Status::Paused(pause) => vec![ready(&format!("{}.", pause.text()))],
         };

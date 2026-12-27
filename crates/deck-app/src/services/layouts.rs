@@ -122,7 +122,7 @@ impl Section for LayoutSettings {
                         "The shortcut fixes the last words without selecting them. For this, Rizzy \
                          Deck reads what you type in other apps. It keeps only the last words, for \
                          at most a minute, in memory that is never written to the disk. It cannot \
-                         recognise password fields. It stops on the lock screen and in the apps \
+                         recognize password fields. It stops on the lock screen and in the apps \
                          below."
                     }
                     Platform::Windows | Platform::MacOs => {

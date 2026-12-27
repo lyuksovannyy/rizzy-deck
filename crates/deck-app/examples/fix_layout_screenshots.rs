@@ -6,6 +6,7 @@
 
 use deck_core::settings::Appearance;
 use deck_layout::testing::{ru, us};
+use deck_typing::Setup;
 use gpui_kit::base::Root;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{App, AppContext as _, HeadlessAppContext, Window, px, size};
@@ -14,6 +15,7 @@ use rizzy_deck::pages::Page as _;
 use rizzy_deck::pages::settings::SettingsPage;
 use rizzy_deck::palette::PaletteView;
 use rizzy_deck::services::headless::Headless;
+use rizzy_deck::services::{Backends, LayoutSettings};
 use rizzy_deck::{app, mod_key};
 use std::error::Error;
 use std::path::PathBuf;
@@ -34,7 +36,13 @@ fn main() -> Result<(), Box<dyn Error>> {
     let out = PathBuf::from(out.unwrap_or_else(|| "docs/screenshots".into()));
     std::fs::create_dir_all(&out)?;
     let folder = tempfile::tempdir()?;
-    let headless = Headless::start(folder.path())?;
+    let mut headless = Headless::prepare(folder.path())?;
+    headless.desktop.focus_app("org.kde.kate");
+    let backends = Backends {
+        windows: Some(headless.desktop.opener()),
+        ..headless.backends()
+    };
+    headless.run(backends)?;
     headless.layouts.set_up(vec![us(), ru()]);
     (headless.services.settings).update::<Appearance>(|appearance| appearance.glass = false)?;
     let mut cx = HeadlessAppContext::with_platform(
@@ -78,7 +86,38 @@ fn main() -> Result<(), Box<dyn Error>> {
         println!("{}", path.display());
         cx.update_window(window.into(), |_, window, _| window.remove_window())?;
     }
-    for (name, opens_apps) in [("fix-layout-settings", false), ("fix-layout-apps", true)] {
+    let group = || "input".to_owned();
+    // The missing step of the setup, or `None` if nothing is missing.
+    let typed = |missing| Some(missing);
+    let press = "No permission for /dev/uinput. Run \"sudo modprobe uinput\".".to_owned();
+    for (name, opens_apps, typed) in [
+        ("fix-layout-settings", false, None),
+        ("fix-layout-apps", true, None),
+        (
+            "fix-layout-setup",
+            false,
+            typed(Some(Setup::NotInGroup { group: group() })),
+        ),
+        (
+            "fix-layout-setup-press",
+            false,
+            typed(Some(Setup::CannotPress(press))),
+        ),
+        (
+            "fix-layout-setup-mac",
+            false,
+            typed(Some(Setup::InputMonitoring)),
+        ),
+        ("fix-layout-ready", false, typed(None)),
+        ("fix-layout-left-over", false, None),
+    ] {
+        headless.keyboard.read_through(Some("input"));
+        headless.keyboard.refuse(typed.clone().flatten());
+        (headless.services.settings)
+            .update::<LayoutSettings>(|it| it.fix_typed = typed.is_some())?;
+        std::thread::sleep(Duration::from_millis(200));
+        headless.services.typing.check_again();
+        std::thread::sleep(Duration::from_millis(200));
         let window = cx.open_window(size(px(1000.0), px(760.0)), |window, cx| {
             let page = cx.new(|cx| SettingsPage::new(window, cx));
             page.update(cx, |page, cx| {
