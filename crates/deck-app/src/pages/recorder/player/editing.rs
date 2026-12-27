@@ -115,7 +115,9 @@ impl RecordingPlayer {
     /// Whether something is changed that no version has, and that is not being saved either.
     pub fn is_unsaved(&self) -> bool {
         let mut versions = self.edits.versions.iter();
-        let is_on_its_way = self.on_its_way.as_ref() == Some(&self.edit) && self.is_saving();
+        // Also once it is saved, until the file is read that says so. Whoever quits when it is saved would be asked
+        // about it again.
+        let is_on_its_way = self.on_its_way.as_ref() == Some(&self.edit);
         !is_on_its_way
             && self.edit != self.saved_edit()
             && !versions.any(|version| version.edit.as_ref() == Some(&self.edit))

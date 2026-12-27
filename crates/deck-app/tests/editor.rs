@@ -16,7 +16,7 @@ use rizzy_deck::pages::recorder::View;
 use rizzy_deck::pages::recorder::player::RecordingPlayer;
 use rizzy_deck::pages::recorder::timeline::Timeline;
 use rizzy_deck::services::headless::settle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use support::{Made, Test, split, write};
 
 const SECOND: Duration = Duration::from_secs(1);
@@ -800,6 +800,24 @@ fn unsaved_changes_are_asked_about(cx: &mut TestAppContext) {
             .iter()
             .any(|word| word.ends_with("2 versions"))
     });
+}
+
+#[gpui_kit::test]
+fn what_was_saved_just_now_is_not_unsaved(cx: &mut TestAppContext) {
+    let test = open(cx);
+    test.edit(cx);
+    test.set(cx, 2, 6);
+    assert!(test.ask(cx, RecordingPlayer::is_unsaved));
+    test.press(cx, &["ctrl-s"]);
+    // Nothing runs here meanwhile, so the player has not heard yet that it is saved.
+    let until = Instant::now() + Duration::from_secs(20);
+    while test.app.services.exports.is_busy() {
+        assert!(Instant::now() < until, "it is not saved");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(!test.ask(cx, RecordingPlayer::is_unsaved));
+    test.saved(cx, "one", 1);
+    assert!(!test.ask(cx, RecordingPlayer::is_unsaved));
 }
 
 #[gpui_kit::test]
