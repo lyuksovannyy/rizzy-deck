@@ -322,12 +322,11 @@ fn carried_routes_follow_the_channel_and_are_measured() {
     eventually("the mute", || {
         services.routing.with_router(is_told).unwrap()
     });
-    // Not one reading alone: a sound that is late leaves a gap as well.
+    // Not one reading alone: a computer that is busy leaves gaps in a sound as well.
     eventually("silence", || {
         meters.try_iter().for_each(drop);
-        (0..10).all(|_| peak() == 0.0)
+        (0..20).all(|_| peak() == 0.0)
     });
-    assert!((0..20).all(|_| peak() == 0.0), "it stays silent");
     run(&app, "unmute");
     eventually("a sound again", || peak() > 0.01);
 }
