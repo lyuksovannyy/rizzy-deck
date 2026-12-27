@@ -1,4 +1,4 @@
-//! All channels next to each other, and the mixes at the end.
+//! The mixes, and beside them all channels, which scroll while the mixes stay.
 
 use super::discord;
 use super::master::{self, Master, MasterState, OpenEffects, stream_of};
@@ -10,7 +10,7 @@ use super::widgets::{ask_name, report};
 use crate::bridge;
 use crate::pages::recorder::heard_twice;
 use crate::services::{ChainTarget, Request, Services};
-use crate::theme::{ActiveTokens as _, text, u};
+use crate::theme::{ActiveTokens as _, design_height, text, u};
 use crate::ui::{EmptyState, Weight, icon, page_action};
 use deck_audio::{
     ChannelConfig, ChannelId, DeviceSelection, Endpoint, Meter, Meters, MixId, MixerConfig,
@@ -19,12 +19,20 @@ use deck_audio::{
 use deck_soundboard::SoundboardSettings;
 use deck_sunbird::DiscordSource;
 use deck_sunbird::protocol::TapState;
+use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::sync::Arc;
 use std::time::Instant;
+
+/// The height of the window, in design pixels, below which the mixes scroll with the channels where they
+/// lie above them. In a higher one a whole channel fits below the mixes.
+const LOW_BELOW: f32 = 560.0;
+/// The space between the mixes and the channels, in design pixels, with a line on either side of it. Both
+/// may have a "Microphone", and these are next to each other.
+const GAP: f32 = 4.0;
 
 /// The user wants to see the effects of a channel or a mix.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,7 +45,7 @@ pub struct Channels {
     masters: [Entity<Master>; MixId::COUNT],
     /// Which channel gets the keyboard once it exists.
     wanted_focus: Option<ChannelId>,
-    /// The strip that had the keyboard when this was drawn last.
+    /// What had the keyboard when this was drawn last, as its place in what scrolls.
     focused: Option<usize>,
     narrow: bool,
     /// The width of the page, in design pixels.
@@ -90,6 +98,11 @@ impl Channels {
         &self.strips
     }
 
+    /// The mixes, in the order of [`MixId::ALL`].
+    pub fn masters(&self) -> &[Entity<Master>] {
+        &self.masters
+    }
+
     /// The meter of a mix.
     pub fn mix_meter(&self, mix: MixId, cx: &App) -> Entity<MeterView> {
         self.masters[mix as usize].read(cx).meter().clone()
@@ -100,6 +113,9 @@ impl Channels {
         match target {
             ChainTarget::Channel(id) => self.wanted_focus = Some(id),
             ChainTarget::Mix(mix) => {
+                if self.masters_scroll(window) {
+                    self.scroll.scroll_to_item(mix as usize);
+                }
                 let focus = self.masters[mix as usize].read(cx).effects_focus().clone();
                 window.defer(cx, move |window, cx| focus.focus(window, cx));
             }
@@ -265,6 +281,11 @@ impl Channels {
     /// Whether the strips lie on their side.
     pub fn is_narrow(&self) -> bool {
         self.narrow
+    }
+
+    /// Whether the mixes are a part of the list instead of standing still.
+    fn masters_scroll(&self, window: &Window) -> bool {
+        self.narrow && design_height(window) < LOW_BELOW
     }
 
     /// Lays the strips out for the width of the page, in design pixels.
@@ -573,7 +594,7 @@ impl Channels {
             .min_w_0()
             .min_h_0()
             .when(!self.narrow, |this| this.h_full())
-            .child(list)
+            .child(list.test_support())
             .child(
                 div().absolute().inset_0().child(
                     // Always there when there is more to the side, which nobody would look for.
@@ -590,11 +611,25 @@ impl Channels {
         let bare = self
             .is_bare(cx)
             .then(|| self.render_bare(cx).into_any_element());
-        let room = self.width - MixId::COUNT as f32 * master::WIDTH;
+        let room = self.width - MixId::COUNT as f32 * master::WIDTH - GAP;
         let cut = cut_width(self.strips.len(), room);
         div()
             .size_full()
             .flex()
+            .children(self.masters.iter().map(|master| {
+                div()
+                    .flex()
+                    .h_full()
+                    .flex_none()
+                    .w(u(master::WIDTH))
+                    .child(div().flex_1().min_w_0().h_full().child(master.clone()))
+                    .child(separator())
+            }))
+            .child(
+                (div().w(u(GAP)).h_full().flex_none())
+                    .border_r_1()
+                    .border_color(line),
+            )
             .child(
                 self.scroller(
                     div()
@@ -630,26 +665,32 @@ impl Channels {
                     cut.is_some(),
                 ),
             )
-            .children(self.masters.iter().map(|master| {
-                div()
-                    .flex()
-                    .h_full()
-                    .flex_none()
-                    .w(u(master::WIDTH))
-                    .child(separator())
-                    .child(div().flex_1().min_w_0().h_full().child(master.clone()))
-            }))
     }
 
-    fn render_flat(&self, cx: &mut Context<Self>) -> Div {
+    /// The strips lying on each other. The mixes stand still above them, unless there is no room for
+    /// that; then they are the first in the list.
+    fn render_flat(&self, masters_scroll: bool, cx: &mut Context<Self>) -> Div {
         let line = cx.tokens().separator;
         let bare = self
             .is_bare(cx)
             .then(|| self.render_bare(cx).into_any_element());
+        let last = self.masters.len() - 1;
+        let masters = self.masters.iter().enumerate().map(|(at, master)| {
+            let below = || div().border_b_1().border_color(line);
+            div()
+                .flex_none()
+                .child(below().child(master.clone()))
+                .children((at == last).then(|| below().h(u(GAP))))
+        });
+        let (above, inside) = match masters_scroll {
+            true => (None, Some(masters)),
+            false => (Some(masters), None),
+        };
         div()
             .size_full()
             .flex()
             .flex_col()
+            .children(above.into_iter().flatten())
             .child(
                 self.scroller(
                     div()
@@ -657,6 +698,7 @@ impl Channels {
                         .size_full()
                         .overflow_y_scroll()
                         .track_scroll(&self.scroll)
+                        .children(inside.into_iter().flatten())
                         .children(self.strips.iter().map(|strip| {
                             div()
                                 .p(px(2.0))
@@ -668,13 +710,6 @@ impl Channels {
                     false,
                 ),
             )
-            .children(self.masters.iter().map(|master| {
-                div()
-                    .flex_none()
-                    .border_t_1()
-                    .border_color(line)
-                    .child(master.clone())
-            }))
     }
 }
 
@@ -692,6 +727,11 @@ fn cut_width(count: usize, room: f32) -> Option<f32> {
 impl Render for Channels {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.renders += 1;
+        let masters_scroll = self.masters_scroll(window);
+        let masters = match masters_scroll {
+            true => &self.masters[..],
+            false => &[],
+        };
         if let Some(id) = self.wanted_focus
             && let Some(at) = self
                 .strips
@@ -699,15 +739,20 @@ impl Render for Channels {
                 .position(|strip| strip.read(cx).id() == id)
         {
             self.wanted_focus = None;
-            self.scroll.scroll_to_item(at);
+            self.scroll.scroll_to_item(masters.len() + at);
             let focus = self.strips[at].read(cx).focus_handle(cx);
             window.defer(cx, move |window, cx| focus.focus(window, cx));
         }
-        let focused = (self.strips.iter())
-            .position(|strip| strip.read(cx).focus_handle(cx).contains_focused(window, cx));
+        let masters = masters
+            .iter()
+            .map(|master| master.read(cx).focus_handle(cx));
+        let strips = self.strips.iter();
+        let focused = masters
+            .chain(strips.map(|strip| strip.read(cx).focus_handle(cx)))
+            .position(|focus| focus.contains_focused(window, cx));
         if self.focused != focused {
             self.focused = focused;
-            // Tab may have led to a strip that is out of sight.
+            // Tab may have led to something that is out of sight.
             if let Some(at) = focused
                 && window.last_input_was_keyboard()
             {
@@ -719,7 +764,7 @@ impl Render for Channels {
             .tab_group()
             .text_size(u(text::BODY))
             .child(match self.narrow {
-                true => self.render_flat(cx),
+                true => self.render_flat(masters_scroll, cx),
                 false => self.render_tall(cx),
             })
     }

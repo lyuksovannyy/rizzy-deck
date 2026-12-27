@@ -1362,9 +1362,9 @@ impl Render for Strip {
             .aria_label(self.state.config.name.clone())
             .test_support()
             .track_focus(&self.focus)
-            // Tab goes through one strip after the other.
+            // Tab goes through one strip after the other, behind the mixes.
             .tab_group()
-            .tab_index(self.state.index as isize)
+            .tab_index((MixId::COUNT + self.state.index) as isize)
             .on_key_down(cx.listener(Self::on_key))
             .map(|this| match narrow {
                 true => this.w_full().px(u(12.0)).py(u(12.0)),

@@ -10,10 +10,10 @@ use deck_core::command::{Command, CommandError, Invocation};
 use deck_core::serde_json::{Value, json};
 use deck_dsp::{EffectConfig, EffectKind};
 use deck_routing::{DeviceRef, RoutingConfig};
-use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
+use gpui_kit::test::{TestEventExt as _, TestQueryExt as _, TestWindowExt as _};
 use gpui_kit::{
-    AnyWindowHandle, App, AppContext as _, Entity, Focusable as _, Modifiers, MouseButton, Pixels,
-    Point, TestAppContext, Window, point, px, size,
+    AnyWindowHandle, App, AppContext as _, Bounds, Entity, Focusable as _, Modifiers, MouseButton,
+    Pixels, Point, TestAppContext, Window, point, px, size,
 };
 use menu::Menus;
 use rizzy_deck::pages::mixer::effects::EffectsView;
@@ -987,6 +987,235 @@ fn tab_reaches_every_part(cx: &mut TestAppContext) {
     mixer.add_effect(cx, "compressor");
     assert!(reaches(cx, "threshold_db"), "a setting");
     assert!(reaches(cx, "chain"), "the list of effects");
+}
+
+/// The strips of the mixes, in the order in which they stand.
+const MASTERS: [&str; MixId::COUNT] = ["master-monitor", "master-stream", "master-microphone"];
+
+/// Where things are in the window.
+struct Places {
+    masters: [Bounds<Pixels>; MixId::COUNT],
+    /// The room in which the channels scroll.
+    list: Bounds<Pixels>,
+    strips: Vec<Bounds<Pixels>>,
+}
+
+impl Mixer {
+    fn places(&self, cx: &mut TestAppContext) -> Places {
+        let ids: Vec<ChannelId> = (self.names().iter()).map(|name| self.id(name)).collect();
+        cx.update_window(self.window, |_, window, cx| {
+            window.render_frame(cx);
+            Places {
+                masters: MASTERS.map(|id| window.find(id).bounds()),
+                list: window.find("strips").bounds(),
+                strips: (ids.iter())
+                    .map(|id| window.find(("strip", id.0)).bounds())
+                    .collect(),
+            }
+        })
+        .unwrap()
+    }
+
+    fn resize(&self, cx: &mut TestAppContext, width: f32, height: f32) {
+        cx.simulate_window_resize(self.window, size(px(width), px(height)));
+        // The new size is known while the first frame is drawn, and what follows from it after that.
+        for _ in 0..2 {
+            act(cx, self.window, |_, _| {});
+        }
+    }
+
+    /// Turns the wheel over the channels, by so much that it does not matter how much.
+    fn scroll(&self, cx: &mut TestAppContext, delta: Point<Pixels>) {
+        use gpui_kit::{InputEvent as _, ScrollDelta, ScrollEvent};
+        let position = self.places(cx).list.center();
+        act(cx, self.window, |window, cx| {
+            window.pointer_move(position, None, cx);
+            let event = ScrollEvent {
+                position,
+                delta: ScrollDelta::Pixels(delta),
+                ..Default::default()
+            };
+            window.dispatch_event(event.to_platform_input(), cx);
+        });
+    }
+
+    /// Which of the mixes or channels has the keyboard, by its place in the order of the page.
+    fn place_of_focus(&self, cx: &mut TestAppContext) -> Option<usize> {
+        let channels = self.page.read_with(cx, |page, _| page.channels().clone());
+        cx.update_window(self.window, |_, window, cx| {
+            window.render_frame(cx);
+            let channels = channels.read(cx);
+            let masters = channels.masters().iter().map(|view| view.focus_handle(cx));
+            let strips = channels.strips().iter().map(|view| view.focus_handle(cx));
+            (masters.chain(strips)).position(|focus| focus.contains_focused(window, cx))
+        })
+        .unwrap()
+    }
+}
+
+/// A pixel is lost here and there to rounding.
+const ABOUT: Pixels = px(1.5);
+
+#[gpui_kit::test]
+fn the_mixes_stand_left_of_the_channels_and_stay_there(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let mixer = open(folder.path(), cx);
+    // The first size of the window, and the smallest.
+    for (width, height) in [(1080.0, 720.0), (820.0, 520.0)] {
+        mixer.resize(cx, width, height);
+        mixer.scroll(cx, point(px(9000.0), px(0.0)));
+        let before = mixer.places(cx);
+        assert!(
+            !mixer
+                .page
+                .read_with(cx, |page, cx| page.channels().read(cx).is_narrow())
+        );
+        let [monitor, stream, microphone] = before.masters;
+        assert!(monitor.right() <= stream.left() && stream.right() <= microphone.left());
+        assert!(microphone.right() < before.list.left());
+        assert!((before.strips[0].left() - before.list.left()).abs() <= px(3.0));
+        // Whole channels are in sight, and there are more.
+        assert!(before.strips[1].right() < before.list.right());
+        let last = before.strips.len() - 1;
+        assert!(before.strips[last].left() > before.list.right());
+        for place in before.masters.iter().chain(&before.strips) {
+            assert!(place.bottom() <= px(height), "{place:?} in {height}");
+        }
+
+        // At the other end of the list the mixes are where they were.
+        mixer.scroll(cx, point(px(-9000.0), px(0.0)));
+        let after = mixer.places(cx);
+        assert_eq!(after.masters, before.masters);
+        assert_eq!(after.list, before.list);
+        assert!(after.strips[last].right() <= after.list.right() + ABOUT);
+        // What was scrolled away lies below them, and does not take their clicks.
+        assert!(after.strips[0].right() < after.list.left());
+        let muted = |mixer: &Mixer| {
+            let config = mixer.services().audio.config().unwrap();
+            MixId::ALL.map(|mix| config.mix(mix).muted)
+        };
+        for (at, master) in MASTERS.into_iter().enumerate() {
+            act(cx, mixer.window, |window, cx| {
+                window.within(master).click("mute", cx);
+            });
+            assert!(muted(&mixer)[at], "{master}");
+            act(cx, mixer.window, |window, cx| {
+                window.within(master).click("mute", cx);
+            });
+            assert_eq!(muted(&mixer), [false; MixId::COUNT]);
+        }
+    }
+}
+
+/// Presses a key until the keyboard has been everywhere it leads, and tells which mixes and channels
+/// had it, each once for every time it came there.
+fn follow_focus(
+    mixer: &Mixer,
+    cx: &mut TestAppContext,
+    key: &'static str,
+    end: usize,
+) -> Vec<usize> {
+    let mut seen = Vec::new();
+    for _ in 0..200 {
+        press(cx, mixer.window, &[key]);
+        if let Some(at) = mixer.place_of_focus(cx)
+            && seen.last() != Some(&at)
+        {
+            seen.push(at);
+        }
+        if seen.last() == Some(&end) {
+            return seen;
+        }
+    }
+    panic!("{key} does not lead to {end}, only to {seen:?}");
+}
+
+#[gpui_kit::test]
+fn tab_goes_from_the_mixes_to_the_channels(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let mixer = open(folder.path(), cx);
+    let last = MixId::COUNT + mixer.names().len() - 1;
+    for (width, height) in [(1080.0, 720.0), (600.0, 900.0), (600.0, 500.0)] {
+        mixer.resize(cx, width, height);
+        // From the control in the header, which has the keyboard first.
+        act(cx, mixer.window, |window, cx| window.click("tabs", cx));
+        (mixer.page).update(cx, |page, cx| page.open_tab(Tab::Channels, cx));
+        let seen = follow_focus(&mixer, cx, "tab", last);
+        assert_eq!(seen, (0..=last).collect::<Vec<_>>(), "{width} by {height}");
+        // What has the keyboard is in sight.
+        let places = mixer.places(cx);
+        let strip = places.strips[places.strips.len() - 1];
+        assert!(places.list.contains(&strip.center()), "{width} by {height}");
+
+        let seen = follow_focus(&mixer, cx, "shift-tab", 0);
+        assert_eq!(seen, (0..last).rev().collect::<Vec<_>>());
+        let places = mixer.places(cx);
+        let top = match height < 560.0 {
+            true => places.list.top(),
+            false => px(0.0),
+        };
+        assert!(places.masters[0].top() >= top, "{width} by {height}");
+    }
+}
+
+#[gpui_kit::test]
+fn in_a_narrow_window_the_mixes_stand_above_the_channels(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let mixer = open(folder.path(), cx);
+    mixer.resize(cx, 600.0, 720.0);
+    assert!(
+        mixer
+            .page
+            .read_with(cx, |page, cx| page.channels().read(cx).is_narrow())
+    );
+    let before = mixer.places(cx);
+    let [monitor, stream, microphone] = before.masters;
+    assert!(monitor.bottom() <= stream.top() && stream.bottom() <= microphone.top());
+    assert!(microphone.bottom() <= before.list.top() + ABOUT);
+    assert!(before.strips[0].top() >= before.list.top());
+    assert!(
+        before.strips[0].bottom() < before.list.bottom(),
+        "a whole channel"
+    );
+    mixer.scroll(cx, point(px(0.0), px(-9000.0)));
+    let after = mixer.places(cx);
+    assert_eq!(after.masters, before.masters);
+    assert!(after.strips[0].bottom() < after.list.top());
+
+    // The lowest window in which they stand still has room for a channel.
+    mixer.resize(cx, 600.0, 560.0);
+    mixer.scroll(cx, point(px(0.0), px(9000.0)));
+    let places = mixer.places(cx);
+    assert!(places.masters[2].bottom() <= places.list.top() + ABOUT);
+    assert!(places.strips[0].bottom() < places.list.bottom());
+
+    // In a lower one they scroll with the channels.
+    mixer.resize(cx, 600.0, 400.0);
+    let before = mixer.places(cx);
+    assert_eq!(before.masters[0].top(), before.list.top());
+    mixer.scroll(cx, point(px(0.0), px(-150.0)));
+    let after = mixer.places(cx);
+    for (before, after) in before.masters.iter().zip(&after.masters) {
+        assert_eq!(after.top(), before.top() - px(150.0));
+    }
+    assert_eq!(after.strips[0].top(), before.strips[0].top() - px(150.0));
+    mixer.scroll(cx, point(px(0.0), px(-9000.0)));
+    let last = after.strips.len() - 1;
+    let after = mixer.places(cx);
+    assert!(after.strips[last].bottom() <= after.list.bottom() + ABOUT);
+
+    // Back from the effects of a mix, it is in sight.
+    act(cx, mixer.window, |window, cx| {
+        let target = ChainTarget::Mix(MixId::Monitor);
+        (mixer.page).update(cx, |page, cx| page.open_effects(target, window, cx));
+    });
+    act(cx, mixer.window, |window, cx| {
+        (mixer.page).update(cx, |page, cx| page.close_effects(window, cx));
+    });
+    act(cx, mixer.window, |_, _| {});
+    assert_eq!(mixer.place_of_focus(cx), Some(0));
+    let places = mixer.places(cx);
+    assert_eq!(places.masters[0].top(), places.list.top());
 }
 
 #[gpui_kit::test]

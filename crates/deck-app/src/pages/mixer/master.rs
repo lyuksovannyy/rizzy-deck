@@ -52,11 +52,19 @@ pub struct Master {
     narrow: bool,
     /// The level that is being typed.
     typing: Option<Typing>,
+    /// Everything in the strip. It is not a stop itself.
+    focus: FocusHandle,
     /// The button that opens the effects.
     effects_focus: FocusHandle,
 }
 
 impl EventEmitter<OpenEffects> for Master {}
+
+impl Focusable for Master {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
 
 impl Master {
     /// The strip of a mix.
@@ -68,6 +76,7 @@ impl Master {
             meter: cx.new(|_| MeterView::new(axis_of(narrow))),
             narrow,
             typing: None,
+            focus: cx.focus_handle(),
             effects_focus: cx.focus_handle().tab_stop(true),
         }
     }
@@ -517,9 +526,10 @@ impl Render for Master {
             .role(Role::Group)
             .aria_label(format!("{} mix", mix_name(self.mix)))
             .test_support()
-            // Behind all channels, however many there are.
+            .track_focus(&self.focus)
+            // Before all channels, as it stands before them.
             .tab_group()
-            .tab_index(deck_audio::MAX_CHANNELS as isize + self.mix as isize)
+            .tab_index(self.mix as isize)
             // The group is not a stop itself.
             .tab_stop(false)
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
