@@ -77,6 +77,9 @@ pub struct Export {
     pub title: String,
     /// The folder of what is saved, which is not to be deleted meanwhile.
     pub folder: PathBuf,
+    /// Whether it overwrites the very files that changes count from, so that nothing more may be changed until it
+    /// is over.
+    pub is_in_place: bool,
     /// How it is doing.
     pub state: ExportState,
 }
@@ -144,6 +147,26 @@ impl Exports {
         folder: impl Into<PathBuf>,
         work: ExportWork,
     ) -> ExportId {
+        self.push(title.into(), folder.into(), false, work)
+    }
+
+    /// The same for something that [overwrites](Export::is_in_place) what it is made of.
+    pub fn add_in_place(
+        &self,
+        title: impl Into<String>,
+        folder: impl Into<PathBuf>,
+        work: ExportWork,
+    ) -> ExportId {
+        self.push(title.into(), folder.into(), true, work)
+    }
+
+    fn push(
+        &self,
+        title: String,
+        folder: PathBuf,
+        is_in_place: bool,
+        work: ExportWork,
+    ) -> ExportId {
         let mut queue = lock(&self.0.queue);
         queue.last_id += 1;
         let id = ExportId(queue.last_id);
@@ -154,8 +177,9 @@ impl Exports {
         queue.entries.push(Entry {
             export: Export {
                 id,
-                title: title.into(),
-                folder: folder.into(),
+                title,
+                folder,
+                is_in_place,
                 state: state.clone(),
             },
             work,
@@ -201,6 +225,24 @@ impl Exports {
     /// Whether something in this folder is being saved or waits for it.
     pub fn is_saving(&self, folder: &Path) -> bool {
         lock(&self.0.queue).has(folder)
+    }
+
+    /// Whether the files in this folder are being overwritten, or will be.
+    pub fn is_overwriting(&self, folder: &Path) -> bool {
+        let queue = lock(&self.0.queue);
+        let mut open = queue.entries.iter().map(|entry| &entry.export);
+        open.any(|export| export.is_in_place && export.folder == folder && !export.state.is_over())
+    }
+
+    /// Forgets those of this folder that failed or were cancelled: what they were to be made of is not there any
+    /// more.
+    pub(super) fn forget_failed(&self, folder: &Path) {
+        let is_failed = |export: &Export| {
+            let state = &export.state;
+            export.folder == folder
+                && matches!(state, ExportState::Failed(_) | ExportState::Cancelled)
+        };
+        (lock(&self.0.queue).entries).retain(|entry| !is_failed(&entry.export));
     }
 
     /// Gives one up. One that is running ends in a moment, unless its files are getting their places already.
@@ -362,6 +404,18 @@ impl Exports {
         let Some(entry) = queue.find(id) else { return };
         let title = &entry.export.title;
         let notice = match state {
+            ExportState::Saved(Saved {
+                damage: Some((file, problem)),
+                ..
+            }) => {
+                let file = file.file_name().unwrap_or(file.as_os_str());
+                let body = format!(
+                    "{title}. {} is damaged or was cut off, so a part of it is missing in what was saved. Keep the \
+                     old files. ({problem})",
+                    file.display()
+                );
+                Notice::new(Level::Warning, "Saved, but not all of it", body)
+            }
             ExportState::Saved(_) => Notice::new(Level::Success, "Saved", title.as_str()),
             ExportState::Failed(error) => {
                 let what = format!("Not saved: {title}");
@@ -470,6 +524,7 @@ mod tests {
         SaveEnd::Saved(Saved {
             version: Some(2),
             files: Vec::new(),
+            damage: None,
         })
     }
 
@@ -569,6 +624,41 @@ mod tests {
         // What is saved is not saved once more.
         rig.exports.try_again(failing);
         assert!(!rig.exports.is_busy());
+    }
+
+    #[test]
+    fn a_gap_in_what_was_saved_is_told() {
+        let rig = rig();
+        let work: ExportWork = Arc::new(|_: &Halt, _: &mut dyn FnMut(_)| {
+            Ok(SaveEnd::Saved(Saved {
+                version: Some(2),
+                files: Vec::new(),
+                damage: Some(("/a/Screen.mkv".into(), "File ended prematurely".into())),
+            }))
+        });
+        let id = rig.exports.add("Version 2", "/a", work);
+        rig.until(id, "is saved", ExportState::is_over);
+        let notice = rig.notices().remove(0);
+        assert_eq!(notice.level, Level::Warning);
+        assert!(
+            notice.body.contains("Screen.mkv is damaged"),
+            "{}",
+            notice.body
+        );
+    }
+
+    #[test]
+    fn it_is_known_what_is_overwritten() {
+        let rig = rig();
+        let (work, go) = slow();
+        let id = rig.exports.add_in_place("Original", "/a", work);
+        let is_overwriting = |folder: &str| rig.exports.is_overwriting(Path::new(folder));
+        assert!(is_overwriting("/a") && !is_overwriting("/b"));
+        go.send(()).unwrap();
+        rig.until(id, "is saved", ExportState::is_over);
+        assert!(!is_overwriting("/a"));
+        rig.exports.add("Version 2", "/a", slow().0);
+        assert!(!is_overwriting("/a"));
     }
 
     #[test]

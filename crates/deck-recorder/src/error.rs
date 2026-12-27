@@ -121,6 +121,17 @@ pub enum RecorderError {
         /// What is wrong with it.
         problem: String,
     },
+    /// Not all of a file could be read, and what is missing would be lost with the original.
+    #[error(
+        "{} is damaged or was cut off ({problem}); the old files were kept, save it as a version instead",
+        file.display()
+    )]
+    Damaged {
+        /// The file.
+        file: PathBuf,
+        /// What ffmpeg said about it.
+        problem: String,
+    },
     /// A part of the application that is still to be written.
     #[error("{0} is not possible in this version yet")]
     NotYet(&'static str),

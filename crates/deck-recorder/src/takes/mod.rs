@@ -117,6 +117,6 @@ pub use strip::KeyPictures;
 pub use take::{ALL_VOICES, MAX_SOUNDS, PROGRAM, Part, Sound, Take, TakeKind, Tile, inside};
 pub use view::{CustomLayout, CustomPlace, TakeView, TrackView, arrange};
 pub use write::{
-    FfmpegWriter, FileSettings, FileWriter, SoundSettings, VideoSettings, Way, WriteAsk,
+    FfmpegWriter, FileSettings, FileWriter, SoundSettings, VideoSettings, Way, WriteAsk, Written,
     extension_for, write_file,
 };

@@ -301,6 +301,7 @@ impl RecordingPlayer {
         let job = SaveJob {
             store,
             take,
+            copied: None,
             edit,
             to,
         };

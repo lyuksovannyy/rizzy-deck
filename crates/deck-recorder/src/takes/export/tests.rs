@@ -105,6 +105,7 @@ impl Rig {
         SaveJob {
             store: self.open().store,
             take: Arc::new(Take::load(&self.folder, &manifest).unwrap()),
+            copied: None,
             edit: Arc::new(edit),
             to,
         }
@@ -372,6 +373,122 @@ fn nothing_changes_when_a_save_fails_or_is_stopped() {
     assert_eq!(everything(rig.dir.path()), all);
 }
 
+/// A file that ffmpeg reads only in part becomes one that looks good and has a gap.
+#[test]
+fn a_damaged_recording_is_not_overwritten() {
+    let rig = Rig::new();
+    rig.save(trim(2000, 6000), SaveTo::NewVersion);
+    let all = everything(rig.dir.path());
+    let edit = trim(1000, 5000);
+    for version in [None, Some(2)] {
+        let job = rig.job(edit.clone(), SaveTo::InPlace { version });
+        let refused = |what: &str| {
+            let mut heard = |news| assert_ne!(news, SaveNews::Replacing);
+            let error = rig
+                .save_with(&job, &Halt::default(), &mut heard)
+                .unwrap_err();
+            assert!(matches!(error, RecorderError::Damaged { .. }), "{error}");
+            assert_eq!(everything(rig.dir.path()), all, "{version:?}: {what}");
+        };
+        for file in 1..=4 {
+            rig.writer.find_damage_at(rig.writer.asked().len() + file);
+            refused(&format!("file {file}"));
+        }
+        rig.writer.repair();
+        // The end that was found is wrong, so it seems to be over before the start.
+        let sound = rig.folder.join(FILES[2]);
+        rig.media.change(&sound, |file| {
+            (file.end, file.damage) = (SECOND / 2, Some("File ended prematurely".into()));
+        });
+        refused("one that ends too early");
+        rig.media.change(&sound, |file| *file = FakeFile::sound());
+    }
+
+    // The recording stays when something else is made of it, and the user is told.
+    rig.writer.find_damage_at(rig.writer.asked().len() + 2);
+    let saved = rig.save(edit.clone(), SaveTo::NewVersion);
+    let (file, problem) = saved.damage.unwrap();
+    assert_eq!(file, rig.folder.join(FILES[1]));
+    assert_eq!(problem, "File ended prematurely");
+    rig.writer.repair();
+    assert_eq!(rig.save(edit, SaveTo::NewVersion).damage, None);
+}
+
+/// What failed and is tried again later counts from files that may not be there any more.
+#[test]
+fn a_copy_is_made_only_of_the_files_it_was_asked_of() {
+    let rig = Rig::new();
+    rig.save(trim(2000, 6000), SaveTo::NewVersion);
+    let whole = rig.job(trim(1000, 7000), rig.elsewhere("Copy"));
+    let version = rig.open().edits.versions.remove(0);
+    let (folder, manifest) = rig.open().store.version(&version).unwrap();
+    let mut of_version = rig.job(Edit::default(), rig.elsewhere("Copy"));
+    of_version.take = Arc::new(Take::load(&folder, &manifest).unwrap());
+    of_version.copied = Some(version);
+    let refused = |job: &SaveJob| {
+        let error = rig
+            .save_with(job, &Halt::default(), &mut |_| {})
+            .unwrap_err();
+        assert!(matches!(error, RecorderError::Replaced), "{error}");
+        assert_eq!(fs::read_dir(rig.dir.path()).unwrap().count(), 1);
+    };
+    // A moment later, or they would be of the same millisecond.
+    std::thread::sleep(Duration::from_millis(5));
+    rig.save(trim(3000, 9000), SaveTo::InPlace { version: Some(2) });
+    refused(&of_version);
+    rig.save(trim(1000, 7000), SaveTo::InPlace { version: None });
+    refused(&whole);
+    rig.open().store.delete_version(2).unwrap();
+    refused(&of_version);
+}
+
+#[test]
+fn a_copy_leaves_the_files_of_the_user_alone() {
+    let rig = Rig::new();
+    let place = |name: &str| rig.dir.path().join(name);
+    let mut one = trim(1000, 5000);
+    for id in ["Screen 2", "Microphone", "Music"] {
+        one.change_track(id, |track| track.is_left_out = true);
+    }
+    fs::create_dir(place(".Film.part")).unwrap();
+    let theirs = ["Film.part.mkv", ".Film.part/letter.txt"];
+    for name in theirs {
+        fs::write(place(name), "mine").unwrap();
+    }
+    let before = everything(rig.dir.path());
+
+    // It fails, and then it works, with a file and with a folder that appear while it is written.
+    let mut job = rig.job(one, rig.elsewhere("Film"));
+    rig.writer.fail_at(1);
+    assert!(rig.save_with(&job, &Halt::default(), &mut |_| {}).is_err());
+    assert_eq!(everything(rig.dir.path()), before);
+    rig.writer.repair();
+    let end = rig.save_with(&job, &Halt::default(), &mut |_| {
+        fs::write(place("Film.mkv"), "mine").unwrap();
+    });
+    let SaveEnd::Saved(saved) = end.unwrap() else {
+        panic!("it was not stopped");
+    };
+    assert_eq!(saved.files, [place("Film (2).mkv")]);
+    assert!(
+        fs::read_to_string(&saved.files[0])
+            .unwrap()
+            .starts_with("1000 to 5000")
+    );
+
+    job.edit = Arc::new(trim(1000, 5000));
+    let end = rig.save_with(&job, &Halt::default(), &mut |_| {
+        fs::create_dir_all(place("Film")).unwrap();
+        fs::write(place("Film/letter.txt"), "mine").unwrap();
+    });
+    assert!(matches!(end.unwrap(), SaveEnd::Saved(saved)
+        if saved.files[0] == place("Film (2)").join("Screen.mkv")));
+    for name in theirs.into_iter().chain(["Film.mkv", "Film/letter.txt"]) {
+        assert_eq!(fs::read_to_string(place(name)).unwrap(), "mine", "{name}");
+    }
+    assert_eq!(fs::read_dir(place("")).unwrap().count(), 7);
+}
+
 /// The files that were moved already are put back when one of them cannot be.
 #[cfg(unix)]
 #[test]
@@ -585,6 +702,7 @@ fn saved_for_real(encoder: EncoderPreference, codec: VideoCodec) {
     let job = |edit: &Edit, to: SaveTo| SaveJob {
         store: TakeStore::open(&folder, false).store,
         take: Arc::new(Take::load(&folder, &Manifest::load(&folder).unwrap()).unwrap()),
+        copied: None,
         edit: Arc::new(edit.clone()),
         to,
     };
@@ -668,4 +786,72 @@ fn saved_for_real(encoder: EncoderPreference, codec: VideoCodec) {
         6,
         "four files, the manifest and the edits: {names:?}"
     );
+
+    // Once more, from files that this encoder made: nothing in them is taken for damage.
+    run(
+        &job(&trim(500, 4000), SaveTo::InPlace { version: None }),
+        &Halt::default(),
+        &mut |_| {},
+    );
+    assert_eq!(Manifest::load(&folder).unwrap().duration_ms, 3500);
+}
+
+/// In each of these files a part is overwritten, or the end is missing. ffmpeg calls all of that a success.
+#[test]
+#[ignore = "needs ffmpeg; private: only files it makes itself"]
+fn a_damaged_recording_is_not_overwritten_for_real() {
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path().join("take");
+    let (media, writer) = real(&folder);
+    let settings = FileSettings::from(&RecorderSettings {
+        encoder: EncoderPreference::Software,
+        ..RecorderSettings::default()
+    });
+    let run = |edit: Edit, to: SaveTo| {
+        let job = SaveJob {
+            store: TakeStore::open(&folder, false).store,
+            take: Arc::new(Take::load(&folder, &Manifest::load(&folder).unwrap()).unwrap()),
+            copied: None,
+            edit: Arc::new(edit),
+            to,
+        };
+        save(
+            &media,
+            &writer,
+            &settings,
+            &job,
+            &Halt::default(),
+            &mut |_| {},
+        )
+    };
+    for name in FILES {
+        let path = folder.join(name);
+        let good = fs::read(&path).unwrap();
+        let (len, middle) = (good.len(), good.len() / 2);
+        let mut overwritten = good.clone();
+        overwritten[middle..middle + len / 10].fill(0);
+        for (what, bytes) in [
+            ("overwritten", &overwritten[..]),
+            ("cut off", &good[..middle]),
+        ] {
+            fs::write(&path, bytes).unwrap();
+            let before = everything(&folder);
+            let result = run(trim(1000, 9500), SaveTo::InPlace { version: None });
+            let Err(error) = result else {
+                panic!("{name}, {what}: {result:?}");
+            };
+            println!("{name}, {what}: {error}");
+            assert!(matches!(error, RecorderError::Damaged { .. }), "{error}");
+            assert!(
+                everything(&folder) == before,
+                "{name}, {what}: it has changed"
+            );
+        }
+        // What can be read of it is saved beside it.
+        let saved = run(trim(1000, 9500), SaveTo::NewVersion).unwrap();
+        assert!(matches!(saved, SaveEnd::Saved(saved) if saved.damage.is_some()));
+        fs::write(&path, good).unwrap();
+    }
+    let saved = run(trim(1000, 9500), SaveTo::InPlace { version: None }).unwrap();
+    assert!(matches!(saved, SaveEnd::Saved(saved) if saved.damage.is_none()));
 }

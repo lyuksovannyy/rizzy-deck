@@ -24,8 +24,8 @@ use deck_core::paths::Paths;
 use deck_core::settings::{Section, SettingDescriptor, SettingsStore};
 use deck_recorder::takes::{
     Arrangement, Edit, EditsFile, FfmpegMedia, FfmpegWriter, FileSettings, FileWriter, Halt,
-    LayoutMode, Media, OnPictures, Player, SaveJob, SaveNews, SaveProgress, SaveTo, SoundMaker,
-    Take, TakeStore, TakeView, VERSIONS_FOLDER, save,
+    LayoutMode, Media, OnPictures, Player, SaveEnd, SaveJob, SaveNews, SaveProgress, SaveTo,
+    SoundMaker, Take, TakeStore, TakeView, VERSIONS_FOLDER, save,
 };
 use deck_recorder::{EncoderCatalog, Ffmpeg, Manifest, RecorderError, RecorderSettings};
 use deck_soundboard::Waveform;
@@ -339,6 +339,7 @@ impl Playback {
         let folder = job.store.folder().to_owned();
         let settings: RecorderSettings = self.0.settings.get();
         let settings = FileSettings::from(&settings);
+        let is_in_place = matches!(job.to, SaveTo::InPlace { version: None });
         // It is in the queue that this has, so it must not keep it.
         let this = Arc::downgrade(&self.0);
         let work: ExportWork =
@@ -364,9 +365,17 @@ impl Playback {
                         this.close_files(&changed);
                     }
                 };
-                Ok(save(&*media, &*writer, &settings, &job, halt, &mut news)?)
+                let end = save(&*media, &*writer, &settings, &job, halt, &mut news)?;
+                if is_in_place && matches!(end, SaveEnd::Saved(_)) {
+                    // To try them again would be about files that are gone.
+                    this.0.exports.forget_failed(folder);
+                }
+                Ok(end)
             });
-        self.0.exports.add(title, folder, work)
+        match is_in_place {
+            true => self.0.exports.add_in_place(title, folder, work),
+            false => self.0.exports.add(title, folder, work),
+        }
     }
 
     /// Deletes a version for good, after closing its files. Returns the edits of the recording as they are then.
@@ -598,6 +607,7 @@ mod tests {
         let manifest = Manifest::load(folder).unwrap();
         SaveJob {
             store: TakeStore::open(folder, false).store,
+            copied: None,
             take: Arc::new(Take::load(folder, &manifest).unwrap()),
             edit: Arc::new(Edit {
                 end_ms: Some(end_ms),
@@ -647,15 +657,23 @@ mod tests {
         let version = play(&place, &manifest);
         let original = play(&recording, &Manifest::load(&recording).unwrap());
 
+        // One that fails can be tried again until the recording itself is another one.
+        app.writer.fail_at(app.writer.asked().len() + 1);
+        let failed = playback.save("Version 3", job(&recording, 5000, SaveTo::NewVersion));
+        assert!(matches!(over(&app, failed), ExportState::Failed(_)));
+        app.writer.repair();
+
         // Only what is replaced is closed.
         let to = SaveTo::InPlace { version: Some(2) };
         let id = playback.save("Version 2", job(&recording, 8000, to));
         assert!(matches!(over(&app, id), ExportState::Saved(_)));
         assert!(version.ended().is_disconnected() && !original.ended().is_disconnected());
+        assert!(app.services.exports.get(failed).is_some());
         let to = SaveTo::InPlace { version: None };
         let id = playback.save("The recording", job(&recording, 7000, to));
         assert!(matches!(over(&app, id), ExportState::Saved(_)));
         assert!(original.ended().is_disconnected());
+        assert!(app.services.exports.get(failed).is_none());
         assert_eq!(Manifest::load(&recording).unwrap().duration_ms, 7000);
 
         let store = TakeStore::open(&recording, false).store;

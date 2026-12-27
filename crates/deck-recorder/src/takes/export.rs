@@ -13,7 +13,10 @@ use crate::disk;
 use crate::error::RecorderError;
 use crate::manifest::Manifest;
 use crate::naming::sanitize;
+use std::cell::RefCell;
 use std::collections::HashSet;
+use std::fs::File;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
@@ -49,6 +52,8 @@ pub struct SaveJob {
     pub store: TakeStore,
     /// The recording itself, which `edit` counts from, also when a version is replaced.
     pub take: Arc<Take>,
+    /// The version that `take` is, if it is one, and not the recording: for a copy of it as it is.
+    pub copied: Option<Version>,
     /// The changes.
     pub edit: Arc<Edit>,
     /// Where it goes.
@@ -81,6 +86,9 @@ pub struct Saved {
     pub version: Option<u32>,
     /// The files, for showing them in their folder.
     pub files: Vec<PathBuf>,
+    /// The first file that could not all be read, and what was wrong with it. Something is missing in the new ones,
+    /// so the user should be told, and keep the old ones.
+    pub damage: Option<(PathBuf, String)>,
 }
 
 /// How a save ended, if nothing went wrong.
@@ -95,6 +103,9 @@ pub enum SaveEnd {
 /// Saves. Blocks until it is through; `halt` ends it early. After an error, too, no file is left and nothing has
 /// changed. Once the old files begin to give way to the new ones, which takes a moment, it is too late to stop
 /// it.
+///
+/// A recording that is damaged is saved as far as it can be read ([`Saved::damage`]), but not in place: then more
+/// would be lost than is already.
 ///
 /// - [`SaveTo::NewVersion`] is what the user goes on with afterwards: the next [`SaveTo::InPlace`] is for
 ///   it, and no longer for what was edited before. That is so unless the draft was changed meanwhile.
@@ -113,6 +124,7 @@ pub fn save(
         writer,
         job,
         halt,
+        damage: RefCell::default(),
     };
     match saver.run(settings, news) {
         Err(_) if halt.is_set() => Ok(SaveEnd::Cancelled),
@@ -125,9 +137,35 @@ struct Saver<'a> {
     writer: &'a dyn FileWriter,
     job: &'a SaveJob,
     halt: &'a Halt,
+    damage: RefCell<Option<(PathBuf, String)>>,
 }
 
 impl Saver<'_> {
+    /// Something of this file cannot be read. Whoever saves in place would give up the only one there is.
+    fn found_damage(&self, file: PathBuf, problem: String) -> Result<(), RecorderError> {
+        if matches!(self.job.to, SaveTo::InPlace { .. }) {
+            return Err(RecorderError::Damaged { file, problem });
+        }
+        self.damage.borrow_mut().get_or_insert((file, problem));
+        Ok(())
+    }
+
+    /// Whether the files are still those that the changes were made for. Once they were trimmed, the same times are
+    /// other places in them.
+    fn check_current(&self) -> Result<(), RecorderError> {
+        let SaveJob { store, copied, .. } = self.job;
+        // Where nothing is kept beside the recording, nothing of it is replaced either.
+        let is_current = !store.keeps_edits()
+            || match copied {
+                Some(version) => store.is_current()? && store.has_version(version)?,
+                None => store.is_current()?,
+            };
+        match is_current {
+            true => Ok(()),
+            false => Err(RecorderError::Replaced),
+        }
+    }
+
     fn run(
         &self,
         settings: &FileSettings,
@@ -138,18 +176,15 @@ impl Saver<'_> {
             take,
             edit,
             to,
+            ..
         } = self.job;
         if let Some(what) = edit.not_yet_saved() {
             return Err(RecorderError::NotYet(what));
         }
-        if !matches!(to, SaveTo::Elsewhere { .. }) {
-            if !store.keeps_edits() {
-                return Err(RecorderError::NotKept);
-            }
-            if !store.is_current()? {
-                return Err(RecorderError::Replaced);
-            }
+        if !matches!(to, SaveTo::Elsewhere { .. }) && !store.keeps_edits() {
+            return Err(RecorderError::NotKept);
         }
+        self.check_current()?;
         // Nobody clears away what is made now.
         let _saving = store.begin_saving();
         let mut take = Take::clone(take);
@@ -159,15 +194,20 @@ impl Saver<'_> {
         if let Some((_, error)) = unreadable {
             return Err(error);
         }
-        let plan = Plan::new(&take, edit, settings, self.media, self.halt)?;
-        match to {
+        let mut plan = Plan::new(&take, edit, settings, self.media, self.halt)?;
+        if let Some((file, problem)) = plan.damage.take() {
+            self.found_damage(file, problem)?;
+        }
+        let mut saved = match to {
             SaveTo::NewVersion => self.new_version(&plan, news),
             SaveTo::InPlace { version: None } => self.replace_recording(&plan, news),
             SaveTo::InPlace {
                 version: Some(number),
             } => self.replace_version(&plan, *number, news),
             SaveTo::Elsewhere { folder, name } => self.elsewhere(&plan, folder, name, news),
-        }
+        }?;
+        saved.damage = self.damage.take();
+        Ok(saved)
     }
 
     /// Writes the files of a plan, each to the place that `to` says. Those without one are not written.
@@ -202,7 +242,7 @@ impl Saver<'_> {
                     left,
                 }));
             };
-            write_file(
+            let written = write_file(
                 self.media,
                 self.writer,
                 &file.ask,
@@ -210,6 +250,9 @@ impl Saver<'_> {
                 self.halt,
                 &mut progress,
             )?;
+            if let Some(problem) = written.damage {
+                self.found_damage(file.ask.file.clone(), problem)?;
+            }
             before += weights[n];
         }
         match self.halt.is_set() {
@@ -281,6 +324,7 @@ impl Saver<'_> {
                 .iter()
                 .map(|file| folder.join(&file.new))
                 .collect(),
+            damage: None,
         }
     }
 
@@ -325,6 +369,7 @@ impl Saver<'_> {
         Ok(Saved {
             version: None,
             files: files.map(|file| store.folder().join(&file.new)).collect(),
+            damage: None,
         })
     }
 
@@ -343,26 +388,29 @@ impl Saver<'_> {
         }
         disk::require(folder, plan.estimate())?;
         let name = sanitize(name);
-        if let [file] = plan.files.as_slice() {
-            let extension = extension(&file.new);
-            let place = free(folder, &name, &extension);
-            let path = |_: usize| Some(place.clone());
-            self.write(plan, path, news)?;
-            return Ok(Saved {
-                version: None,
-                files: vec![place.clone()],
-            });
-        }
         let names = file_names(plan);
-        let stage = Stage::at(folder.join(format!(".{name}.part")))?;
+        let stage = Stage::at(free(folder, &format!(".{name}.part"), ""))?;
         let path = |n: usize| Some(stage.folder.join(&names[n]));
         self.write(plan, path, news)?;
-        // Looked for now, as it took a while.
-        let place = free(folder, &name, "");
-        rename(&stage.folder, &place)?;
+        // The names are looked for now, as it took a while.
+        let files = match names.as_slice() {
+            [only] => vec![place_file(
+                &stage.folder.join(only),
+                folder,
+                &name,
+                &extension(only),
+            )?],
+            _ => {
+                // A folder never takes the place of one with something in it.
+                let place = free(folder, &name, "");
+                rename(&stage.folder, &place)?;
+                names.iter().map(|name| place.join(name)).collect()
+            }
+        };
         Ok(Saved {
             version: None,
-            files: names.iter().map(|name| place.join(name)).collect(),
+            files,
+            damage: None,
         })
     }
 }
@@ -392,6 +440,35 @@ fn free(folder: &Path, name: &str, extension: &str) -> PathBuf {
     // A link to nowhere is something, too.
     let place = places.find(|place| std::fs::symlink_metadata(place).is_err());
     place.unwrap_or_else(|| folder.join(name))
+}
+
+/// Moves a file into a folder of the user, under a name that nobody has. Renaming takes the place of whatever is
+/// there, so the name is taken before, with an empty file.
+fn place_file(
+    file: &Path,
+    folder: &Path,
+    name: &str,
+    extension: &str,
+) -> Result<PathBuf, RecorderError> {
+    let place = loop {
+        let place = free(folder, name, extension);
+        let made = File::options().write(true).create_new(true).open(&place);
+        match made {
+            Ok(_) => break place,
+            // Somebody was faster.
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
+            Err(error) => {
+                let what = format!("cannot write {}", place.display());
+                return Err(RecorderError::io(what)(error));
+            }
+        }
+    };
+    if let Err(error) = rename(file, &place) {
+        // It is the empty one.
+        let _ = std::fs::remove_file(&place);
+        return Err(error);
+    }
+    Ok(place)
 }
 
 /// What the files are called in a folder of the user: as their videos and sounds are.

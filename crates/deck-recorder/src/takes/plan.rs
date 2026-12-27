@@ -12,7 +12,7 @@ use crate::manifest::{
     Manifest, ManifestTrack, Mark, MarkEvent, Participant, ProgramFile, Span, TrackSource, chapters,
 };
 use std::ops::Range;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -39,6 +39,9 @@ pub(super) struct Plan {
     pub files: Vec<Planned>,
     /// Files of the recording that nothing is left of, by their old names.
     pub gone: Vec<String>,
+    /// The first file that could not be looked through to its end, though something of it is cut off or thought to
+    /// be over before the start, and what was wrong with it.
+    pub damage: Option<(PathBuf, String)>,
     /// What is kept of the take.
     pub range: Range<Duration>,
 }
@@ -60,6 +63,7 @@ impl Plan {
         let mut plan = Self {
             files: Vec::new(),
             gone: Vec::new(),
+            damage: None,
             range,
         };
         let marks = kept_marks(&take.marks, &plan.millis());
@@ -67,11 +71,11 @@ impl Plan {
         for tile in &take.tiles {
             let left_out = |stream: usize| edit.track(&format!("{}/{stream}", tile.id)).is_left_out;
             let chapters = chapters(&marks, length).filter(|_| tile.id == PROGRAM);
-            let ask = |part: &Part| -> Result<WriteAsk, RecorderError> {
+            let ask = |part: &Part| -> Result<(WriteAsk, Option<String>), RecorderError> {
                 let probe = media.probe(&part.file, halt)?;
                 let own = part.picture.or(probe.picture);
                 let sounds: Vec<usize> = (0..probe.sounds).filter(|n| !left_out(*n)).collect();
-                Ok(WriteAsk {
+                let ask = WriteAsk {
                     file: part.file.clone(),
                     file_start: part.file_start,
                     file_end: probe.end,
@@ -86,15 +90,16 @@ impl Plan {
                     length: take.length,
                     chapters: chapters.clone(),
                     settings: settings.clone(),
-                })
+                };
+                Ok((ask, probe.damage))
             };
             plan.add(take, (&tile.id, &tile.label), &tile.parts, edit, ask)?;
         }
         // The others are in the files of their videos.
         for sound in take.sounds.iter().filter(|sound| sound.in_tile.is_none()) {
-            let ask = |part: &Part| -> Result<WriteAsk, RecorderError> {
+            let ask = |part: &Part| -> Result<(WriteAsk, Option<String>), RecorderError> {
                 let probe = media.probe(&part.file, halt)?;
-                Ok(WriteAsk {
+                let ask = WriteAsk {
                     file: part.file.clone(),
                     file_start: part.file_start,
                     file_end: probe.end,
@@ -105,7 +110,8 @@ impl Plan {
                     length: take.length,
                     chapters: None,
                     settings: settings.clone(),
-                })
+                };
+                Ok((ask, probe.damage))
             };
             plan.add(take, (&sound.id, &sound.label), &sound.parts, edit, ask)?;
         }
@@ -121,7 +127,7 @@ impl Plan {
         (id, label): (&str, &str),
         parts: &[Part],
         edit: &Edit,
-        ask: impl Fn(&Part) -> Result<WriteAsk, RecorderError>,
+        ask: impl Fn(&Part) -> Result<(WriteAsk, Option<String>), RecorderError>,
     ) -> Result<(), RecorderError> {
         let Range { start, end } = self.range;
         let mut place = 0;
@@ -134,8 +140,15 @@ impl Plan {
                 self.gone.push(old);
                 continue;
             }
-            let ask = ask(part)?;
-            if ask.file_start >= end || ask.file_end.is_some_and(|own| own <= start) {
+            let (ask, damage) = ask(part)?;
+            let is_over = ask.file_start >= end || ask.file_end.is_some_and(|own| own <= start);
+            if let Some(damage) = damage
+                && (is_over || ask.way() != Way::Keep)
+            {
+                self.damage
+                    .get_or_insert_with(|| (part.file.clone(), damage));
+            }
+            if is_over {
                 self.gone.push(old);
                 continue;
             }

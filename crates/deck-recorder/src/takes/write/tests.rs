@@ -230,6 +230,15 @@ fn a_file_is_there_when_it_is_complete_or_not_at_all() {
     write(&cut, &writer, &from, &halt).unwrap();
     assert_ne!(fs::read_to_string(&from).unwrap(), "the original");
     assert_eq!(names(), ["x.mkv", "y.mkv"]);
+
+    // Somebody has a file with the name that this one has meanwhile.
+    fs::write(dir.path().join("y.part.mkv"), "mine").unwrap();
+    writer.fail_at(writer.asked().len() + 1);
+    assert!(write(&cut, &writer, &to, &halt).is_err());
+    write(&cut, &writer, &to, &halt).unwrap();
+    assert_eq!(names(), ["x.mkv", "y.mkv", "y.part.mkv"]);
+    let theirs = fs::read_to_string(dir.path().join("y.part.mkv")).unwrap();
+    assert_eq!(theirs, "mine");
 }
 
 // The tests below run ffmpeg on files that they make themselves in a temporary folder.
@@ -238,6 +247,18 @@ fn real() -> (FfmpegMedia, FfmpegWriter) {
     let ffmpeg = Ffmpeg::locate(None).unwrap();
     let writer = FfmpegWriter::new(EncoderCatalog::new(ffmpeg.clone()));
     (FfmpegMedia::new(ffmpeg), writer)
+}
+
+/// All of the file could be read, whatever ffmpeg says to itself.
+fn write_whole(
+    media: &FfmpegMedia,
+    writer: &FfmpegWriter,
+    ask: &WriteAsk,
+    to: &Path,
+    progress: &mut dyn FnMut(f32),
+) {
+    let written = write_file(media, writer, ask, to, &Halt::default(), progress).unwrap();
+    assert_eq!(written, Written::default(), "{}", ask.file.display());
 }
 
 /// Ten seconds of pictures that say their number, 60 per second at `times`, with a sound that clicks once a
@@ -332,7 +353,7 @@ fn a_cut_is_exact_in_picture_and_sound() {
         let to = dir.path().join(format!("cut {name}"));
         let mut heard = Vec::new();
         let mut progress = |done| heard.push(done);
-        write_file(&media, &writer, &ask, &to, &Halt::default(), &mut progress).unwrap();
+        write_whole(&media, &writer, &ask, &to, &mut progress);
         let probe = media.probe(&to, &Halt::default()).unwrap();
         let end = probe.end.unwrap();
         assert!(end.abs_diff(4295 * MS) <= 25 * MS, "{name} ends at {end:?}");
@@ -367,7 +388,7 @@ fn what_stands_still_is_held_to_the_end() {
         "-c:a aac",
     );
     let ask = ask(&from, video(), 2000..4000);
-    write_file(&media, &writer, &ask, &to, &Halt::default(), &mut |_| {}).unwrap();
+    write_whole(&media, &writer, &ask, &to, &mut |_| {});
     let end = media.probe(&to, &Halt::default()).unwrap().end.unwrap();
     assert!(end.abs_diff(2 * SECOND) <= 25 * MS, "{end:?}");
     assert_eq!(pictures(&media, &to, &[0, 1000, 1990]), [59; 3]);
@@ -391,7 +412,7 @@ fn a_file_that_came_later_moves_without_loss() {
     (ask.file_start, ask.file_end, ask.length) = (5 * SECOND, end, 20 * SECOND);
     assert_eq!(ask.way(), Way::Move);
     let to = dir.path().join("y.mkv");
-    write_file(&media, &writer, &ask, &to, &Halt::default(), &mut |_| {}).unwrap();
+    write_whole(&media, &writer, &ask, &to, &mut |_| {});
     let moved = media.probe(&to, &Halt::default()).unwrap().end.unwrap();
     assert!(moved.abs_diff(12 * SECOND) <= 50 * MS, "{moved:?}");
     assert_eq!(pictures(&media, &to, &[2000, 3000, 5000]), [0, 60, 180]);
@@ -410,7 +431,7 @@ fn a_file_that_came_later_moves_without_loss() {
         };
         ask.edit = Arc::new(edit);
         assert_eq!(ask.way(), Way::Encode);
-        write_file(&media, &writer, &ask, &to, &Halt::default(), &mut |_| {}).unwrap();
+        write_whole(&media, &writer, &ask, &to, &mut |_| {});
         assert_eq!(pictures(&media, &to, &times), wanted, "from {start}");
         let found = clicks(&media, &to, 4 * SECOND);
         assert!((found[0] - click).abs() < 3.0, "from {start}: {found:?}");
@@ -440,7 +461,7 @@ fn every_format_of_sound_is_cut_at_the_sample() {
             let mut ask = ask(&from, None, 2345..7655);
             ask.file_end = media.probe(&from, &Halt::default()).unwrap().end;
             let to = dir.path().join(format!("cut {name}"));
-            write_file(&media, &writer, &ask, &to, &Halt::default(), &mut |_| {}).unwrap();
+            write_whole(&media, &writer, &ask, &to, &mut |_| {});
             let end = media.probe(&to, &Halt::default()).unwrap().end.unwrap();
             assert!(end.abs_diff(5310 * MS) <= 60 * MS, "{name} ends at {end:?}");
             let found = clicks(&media, &to, 5 * SECOND);
@@ -485,7 +506,7 @@ fn an_encoder_that_hangs_is_replaced() {
     // With ffmpeg 9.1, this needs the second try. Newer ones may have been repaired.
     let mut ask = ask(&from, None, 3360..7655);
     ask.settings.sound.rate = Some(SampleRate::Hz48000);
-    write_file(&media, &writer, &ask, &to, &Halt::default(), &mut |_| {}).unwrap();
+    write_whole(&media, &writer, &ask, &to, &mut |_| {});
     assert_eq!(clicks(&media, &to, 4 * SECOND).len(), 4);
 }
 
@@ -504,7 +525,7 @@ fn a_video_can_be_made_smaller_and_slower_and_be_stopped() {
     ask.chapters =
         Some(";FFMETADATA1\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=0\nEND=4000\ntitle=Here\n".into());
     // The encoder for this format does not take pictures as small as that, so it is H.264.
-    write_file(&media, &writer, &ask, &to, &Halt::default(), &mut |_| {}).unwrap();
+    write_whole(&media, &writer, &ask, &to, &mut |_| {});
     let picture = media.probe(&to, &Halt::default()).unwrap().picture.unwrap();
     assert_eq!((picture.width, picture.height), (32, 24));
     assert_eq!(picture.fps, Some(FrameRate::FPS_30));

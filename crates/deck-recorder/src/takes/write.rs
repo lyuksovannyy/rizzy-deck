@@ -235,6 +235,14 @@ fn sound_format(extension: &str) -> AudioFileFormat {
     found.unwrap_or(AudioFileFormat::Flac)
 }
 
+/// What there is to say about a file that was written.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Written {
+    /// What could not be read of the old file, in the words of ffmpeg. That is missing in the new one: a video
+    /// stands still there, and a sound is silent. Nobody should give up the old file for it.
+    pub damage: Option<String>,
+}
+
 /// Does the work of a file that cannot be copied as it is. [`FfmpegWriter`] does it with ffmpeg.
 pub trait FileWriter: Send + Sync {
     /// Writes the file `to`, whose extension says the format. `progress` hears from 0 to 1 how far it is, a few
@@ -246,12 +254,13 @@ pub trait FileWriter: Send + Sync {
         to: &Path,
         halt: &Halt,
         progress: &mut dyn FnMut(f32),
-    ) -> Result<(), RecorderError>;
+    ) -> Result<Written, RecorderError>;
 }
 
 /// Writes one file with the changes to it. The new one appears at `to` when it is complete and was looked into,
 /// also over one that is there, such as the file that is read. Until then, and after an error or if `halt` ended
-/// it with [`RecorderError::Closed`], nothing has changed. Blocks.
+/// it with [`RecorderError::Closed`], nothing has changed. A damaged file is written as far as it can be read; see
+/// [`Written`]. Blocks.
 pub fn write_file(
     media: &dyn Media,
     writer: &dyn FileWriter,
@@ -259,21 +268,24 @@ pub fn write_file(
     to: &Path,
     halt: &Halt,
     progress: &mut dyn FnMut(f32),
-) -> Result<(), RecorderError> {
+) -> Result<Written, RecorderError> {
     if let Some(what) = ask.edit.not_yet_saved() {
         return Err(RecorderError::NotYet(what));
     }
-    let extension = to.extension().unwrap_or_default().to_string_lossy();
-    let part = to.with_extension(format!("part.{extension}"));
+    let part = reserve_part(to)?;
     let result = (|| {
-        match ask.way() {
-            Way::Keep => copy(&ask.file, &part, halt, progress)?,
-            Way::Move | Way::Encode => {
-                writer.write(ask, &part, halt, progress)?;
-                let found = media.probe(&part, halt)?;
-                check(ask, &part, &found)?;
+        let written = match ask.way() {
+            Way::Keep => {
+                copy(&ask.file, &part, halt, progress)?;
+                Written::default()
             }
-        }
+            Way::Move | Way::Encode => {
+                let written = writer.write(ask, &part, halt, progress)?;
+                let found = media.probe(&part, halt)?;
+                check(ask, &part, &found, written.damage.is_some())?;
+                written
+            }
+        };
         if halt.is_set() {
             return Err(RecorderError::Closed);
         }
@@ -281,7 +293,7 @@ pub fn write_file(
         let failed = RecorderError::io(format!("cannot write {}", to.display()));
         fs::rename(&part, to).map_err(failed)?;
         progress(1.0);
-        Ok(())
+        Ok(written)
     })();
     if result.is_err() {
         // Not there if it could not even be made.
@@ -291,6 +303,28 @@ pub fn write_file(
     match halt.is_set() && result.is_err() {
         true => Err(RecorderError::Closed),
         false => result,
+    }
+}
+
+/// Makes an empty file beside this one, to be filled and then renamed. Only one that is made here may be written
+/// over, and deleted after an error: the folder may be one of the user.
+fn reserve_part(to: &Path) -> Result<PathBuf, RecorderError> {
+    let extension = to.extension().unwrap_or_default().to_string_lossy();
+    let mut names = (1_u32..).map(|n| match n {
+        1 => to.with_extension(format!("part.{extension}")),
+        n => to.with_extension(format!("part{n}.{extension}")),
+    });
+    loop {
+        // There are more numbers than files.
+        let part = names.next().unwrap_or_else(|| to.to_owned());
+        match File::options().write(true).create_new(true).open(&part) {
+            Ok(_) => return Ok(part),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => {
+                let what = format!("cannot write {}", part.display());
+                return Err(RecorderError::io(what)(error));
+            }
+        }
     }
 }
 
@@ -331,8 +365,14 @@ fn copy(
     }
 }
 
-/// Whether what was written is what it should be. An encoder may end well with a file that nobody can use.
-fn check(ask: &WriteAsk, file: &Path, found: &Probe) -> Result<(), RecorderError> {
+/// Whether what was written is what it should be. An encoder may end well with a file that nobody can use. What is
+/// made of a damaged file may end earlier.
+fn check(
+    ask: &WriteAsk,
+    file: &Path,
+    found: &Probe,
+    is_damaged: bool,
+) -> Result<(), RecorderError> {
     let bad = |problem: String| RecorderError::BadFile {
         file: file.to_owned(),
         problem,
@@ -352,7 +392,8 @@ fn check(ask: &WriteAsk, file: &Path, found: &Probe) -> Result<(), RecorderError
     let pictures = ask.picture.map(|_| ask.rate().interval() * 2);
     let slack = SLACK.max(pictures.unwrap_or_default());
     let wanted = ask.new_length();
-    if end.abs_diff(wanted) > slack {
+    let is_short = end + slack < wanted && !is_damaged;
+    if is_short || end > wanted + slack {
         let seconds = |time: Duration| time.as_secs_f64();
         return Err(bad(format!(
             "it ends after {:.2} s, not {:.2} s",
@@ -387,33 +428,30 @@ impl FfmpegWriter {
         mut args: Vec<OsString>,
         halt: &Halt,
         progress: &mut dyn FnMut(f32),
-    ) -> Result<(), RecorderError> {
+    ) -> Result<Written, RecorderError> {
         let hung = || RecorderError::Ffmpeg {
             what: format!("saving {}", ask.file.display()),
             message: "ffmpeg did not get any further".to_owned(),
         };
-        if self.run_once(ask, args.clone(), halt, progress)? {
-            return Ok(());
+        if let Some(written) = self.run_once(ask, args.clone(), halt, progress)? {
+            return Ok(written);
         }
         let Some(at) = args.iter().position(|arg| arg == "aac") else {
             return Err(hung());
         };
         log::warn!("{}", hung());
         args.splice(at + 1..at + 1, ["-aac_coder", "fast"].map(OsString::from));
-        match self.run_once(ask, args, halt, progress)? {
-            true => Ok(()),
-            false => Err(hung()),
-        }
+        self.run_once(ask, args, halt, progress)?.ok_or_else(hung)
     }
 
-    /// False if it hangs.
+    /// `None` if it hangs.
     fn run_once(
         &self,
         ask: &WriteAsk,
         args: Vec<OsString>,
         halt: &Halt,
         progress: &mut dyn FnMut(f32),
-    ) -> Result<bool, RecorderError> {
+    ) -> Result<Option<Written>, RecorderError> {
         let mut command = self.encoders.ffmpeg().command();
         command.args(["-nostats", "-stats_period", "0.25"]);
         command.args(["-progress", "pipe:1"]).args(args);
@@ -438,14 +476,20 @@ impl FfmpegWriter {
                 (last, since) = (time, Instant::now());
                 progress((time / 1e6 / length).clamp(0.0, 1.0) as f32);
             } else if since.elapsed() > self.patience {
-                return Ok(false);
+                return Ok(None);
             }
         }
         let failure = running.failure();
         if halt.is_set() {
             return Err(RecorderError::Closed);
         }
-        failure.map_or(Ok(true), Err)
+        // It leaves out what it cannot read, and the last picture before it is held: such a file is as long as it
+        // should be, and nothing but these words tells it from a good one.
+        let damage = running.complaint();
+        if let Some(damage) = &damage {
+            log::warn!("{} cannot all be read: {damage}", ask.file.display());
+        }
+        failure.map_or(Ok(Some(Written { damage })), Err)
     }
 
     /// Takes another format for the sound in a video if ffmpeg cannot make the one that is wanted, as the recorder
@@ -496,7 +540,7 @@ impl FileWriter for FfmpegWriter {
         to: &Path,
         halt: &Halt,
         progress: &mut dyn FnMut(f32),
-    ) -> Result<(), RecorderError> {
+    ) -> Result<Written, RecorderError> {
         if ask.way() != Way::Encode {
             return self.run(ask, move_args(ask, to), halt, progress);
         }
@@ -518,7 +562,7 @@ impl FileWriter for FfmpegWriter {
             }
             let args = encode_args(ask, Some(&encoder), None, to);
             match self.run(ask, args, halt, progress) {
-                Ok(()) => return Ok(()),
+                Ok(written) => return Ok(written),
                 Err(error) => {
                     // It may have no room for another video at the moment.
                     log::warn!("{encoder}: {error}");

@@ -146,10 +146,16 @@ impl FfmpegMedia {
                 message: found.message(),
             });
         }
+        let mut damage = None;
         let end = match said.end {
             Some(end) => Some(end),
             None => match ask(scan_args(file), SCAN_LIMIT) {
-                Ok(packets) => last_packet(&packets.stdout),
+                Ok(packets) => {
+                    let mut lines = packets.stderr.lines();
+                    let line = lines.find(|line| is_about_reading(line));
+                    damage = line.map(|line| without_place(line).to_owned());
+                    last_packet(&packets.stdout)
+                }
                 Err(RecorderError::Closed) => return Err(RecorderError::Closed),
                 Err(error) => {
                     log::debug!("the end is not known: {error}");
@@ -161,6 +167,7 @@ impl FfmpegMedia {
             picture,
             sounds: said.sounds,
             end,
+            damage,
         })
     }
 }
@@ -514,6 +521,8 @@ pub(super) struct Running {
     pub(super) tree: Arc<Tree>,
     pub(super) out: Option<ChildStdout>,
     words: Arc<Mutex<VecDeque<String>>>,
+    /// The first line about something that could not be read, see [`is_about_reading`].
+    complaint: Arc<Mutex<Option<String>>>,
     listener: Option<JoinHandle<()>>,
     what: String,
 }
@@ -554,17 +563,24 @@ impl Running {
             let _ = rustix::pipe::fcntl_setpipe_size(out, 1 << 20);
         }
         let words = Arc::<Mutex<VecDeque<String>>>::default();
+        let complaint = Arc::<Mutex<Option<String>>>::default();
         let listener = child.stderr.take().and_then(|pipe| {
-            let words = words.clone();
+            let (words, complaint) = (words.clone(), complaint.clone());
             let listen = move || {
                 let mut pipe = BufReader::new(pipe);
                 let mut line = Vec::new();
                 while pipe.read_until(b'\n', &mut line).is_ok_and(|len| len > 0) {
+                    let said = String::from_utf8_lossy(&line).into_owned();
+                    if is_about_reading(&said) {
+                        complaint
+                            .lock()
+                            .get_or_insert_with(|| without_place(&said).to_owned());
+                    }
                     let mut words = words.lock();
                     if words.len() == WORDS {
                         words.pop_front();
                     }
-                    words.push_back(String::from_utf8_lossy(&line).into_owned());
+                    words.push_back(said);
                     line.clear();
                 }
             };
@@ -579,6 +595,7 @@ impl Running {
             tree: Arc::new(tree),
             out,
             words,
+            complaint,
             listener,
             what,
         })
@@ -614,6 +631,60 @@ impl Running {
             message: last_words(self.words.lock().iter().map(String::as_str)),
         })
     }
+}
+
+impl Running {
+    /// What it could not read, once [`Self::failure`] has said that it ended well. ffmpeg leaves out what is
+    /// damaged, takes an error of the disk for the end of the file, and calls both a success.
+    pub(super) fn complaint(&self) -> Option<String> {
+        self.complaint.lock().clone()
+    }
+}
+
+/// Whether a line that ffmpeg prints as an error is about the file it reads, and not about the one it writes or
+/// about an encoder. What is not known counts as the former: it is what a recording is not given up for.
+pub(super) fn is_about_reading(line: &str) -> bool {
+    /// The names of whoever says it. A demuxer has all names of its format, such as `matroska,webm`.
+    const WRITERS: &[&str] = &[
+        "matroska",
+        "mp4",
+        "swscaler",
+        "libx264",
+        "libx265",
+        "libsvtav1",
+        "libmp3lame",
+        "libvorbis",
+        "libopus",
+        "AVHWDeviceContext",
+        "AVHWFramesContext",
+    ];
+    const WRITER_STARTS: &[&str] = &["out#", "vost#", "aost#", "enc:", "Parsed_", "fc#"];
+    const WRITER_ENDS: &[&str] = &["_nvenc", "_vaapi", "_qsv", "_amf", "_videotoolbox"];
+    // These print by themselves, whatever ffmpeg is told.
+    const OTHERS: &[&str] = &["x265 [", "Svt", "libva", "Last message repeated"];
+    let line = line.trim();
+    if line.is_empty() || OTHERS.iter().any(|start| line.starts_with(start)) {
+        return false;
+    }
+    let Some((name, _)) = line.strip_prefix('[').and_then(|own| own.split_once(" @ ")) else {
+        return true;
+    };
+    !(WRITERS.contains(&name)
+        || WRITER_STARTS.iter().any(|start| name.starts_with(start))
+        || WRITER_ENDS.iter().any(|end| name.ends_with(end)))
+}
+
+/// A line without who said it, such as `[matroska,webm @ 0x55b9a2ae9b00]`.
+fn without_place(line: &str) -> &str {
+    let mut line = line.trim();
+    while let Some((_, rest)) = line
+        .strip_prefix('[')
+        .and_then(|own| own.split_once("] "))
+        .filter(|(name, _)| name.contains(" @ "))
+    {
+        line = rest.trim();
+    }
+    line
 }
 
 impl Drop for Running {

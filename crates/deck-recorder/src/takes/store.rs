@@ -129,6 +129,21 @@ impl EditsFile {
             .iter()
             .find(|version| version.number == number)
     }
+
+    /// Takes a version out of the list. Its changes go with it: only a draft that differs from them is something
+    /// that nobody has saved. False if there is none.
+    fn forget(&mut self, number: u32) -> bool {
+        let at = self.versions.iter().position(|v| v.number == number);
+        let version = at.map(|at| self.versions.remove(at));
+        if self.base == Some(number) {
+            self.base = None;
+            let edit = version.as_ref().and_then(|version| version.edit.as_ref());
+            if edit == Some(&self.draft) {
+                self.draft = Edit::default();
+            }
+        }
+        version.is_some()
+    }
 }
 
 #[expect(clippy::trivially_copy_pass_by_ref)] // As serde calls it.
@@ -300,6 +315,14 @@ impl TakeStore {
         Ok(self.edits_now()?.replaced == self.replaced)
     }
 
+    /// Whether the files of this version are still those that were there when `version` was read.
+    pub(super) fn has_version(&self, version: &Version) -> Result<bool, RecorderError> {
+        let _turn = EDITS.lock();
+        let edits = self.edits_now()?;
+        let now = edits.version(version.number);
+        Ok(now.is_some_and(|now| now.created_unix_ms == version.created_unix_ms))
+    }
+
     /// Goes on with a version, or with the recording for `None`: its changes become the draft, and Save in place
     /// replaces it. `None` if there is no such version, or if its changes do not fit the recording any more.
     pub fn edit_version(&self, number: Option<u32>) -> Result<Option<EditsFile>, RecorderError> {
@@ -342,8 +365,8 @@ impl TakeStore {
         })
     }
 
-    /// Deletes the files of a version for good. If it was being edited, the draft stays and counts for the
-    /// recording. If the files cannot be deleted, nothing has changed.
+    /// Deletes the files of a version for good. If it was being edited, what is changed since it was saved stays as
+    /// the draft and counts for the recording. If the files cannot be deleted, nothing has changed.
     pub fn delete_version(&self, number: u32) -> Result<Option<EditsFile>, RecorderError> {
         if !self.keeps_edits {
             return Err(RecorderError::NotKept);
@@ -359,8 +382,7 @@ impl TakeStore {
             remove_folder(&aside)?;
             rename(&folder, &aside)?;
         }
-        edits.versions.retain(|version| version.number != number);
-        edits.base = edits.base.filter(|base| *base != number);
+        edits.forget(number);
         if let Err(error) = self.write_edits(&edits) {
             if is_there {
                 rename(&aside, &folder)?;
@@ -655,10 +677,7 @@ impl TakeStore {
                     }
                 }
                 Some((number, "deleted")) => {
-                    let count = edits.versions.len();
-                    edits.versions.retain(|version| version.number != number);
-                    has_changed |= edits.versions.len() != count;
-                    edits.base = edits.base.filter(|base| *base != number);
+                    has_changed |= edits.forget(number);
                 }
                 Some((_, "new")) => {}
                 _ if format!(".{name}") == NEW_VERSION => {}
@@ -760,9 +779,13 @@ impl Stage {
         Ok(stage)
     }
 
-    /// One beside the place where its files will be.
+    /// One in a folder of the user. What has this name there already is not touched, and then this fails.
     pub fn at(folder: PathBuf) -> Result<Self, RecorderError> {
-        Self::new(folder.clone(), folder)
+        std::fs::create_dir(&folder).map_err(cannot("make", &folder))?;
+        Ok(Self {
+            root: folder.clone(),
+            folder,
+        })
     }
 }
 
@@ -1019,11 +1042,37 @@ mod tests {
         let edits = store.edit_version(None).unwrap().unwrap();
         assert_eq!((edits.base, edits.draft), (None, Edit::default()));
 
+        // What a version was made with goes with it, and does not become a change to the recording. What was changed
+        // since then stays.
+        store
+            .update_edits(|edits| edits.draft.start_ms = 0)
+            .unwrap();
+        let mut made = version(0);
+        made.edit = Some(Edit {
+            start_ms: 3,
+            ..Edit::default()
+        });
+        for later in [3, 8] {
+            store
+                .update_edits(|edits| edits.draft.start_ms = 3)
+                .unwrap();
+            let stage = store.stage_version(None).unwrap();
+            let number = store.add_version(&stage, made.clone()).unwrap();
+            let change = |edits: &mut EditsFile| {
+                assert_eq!(edits.base, Some(number));
+                edits.draft.start_ms = later;
+            };
+            store.update_edits(change).unwrap();
+            let edits = store.delete_version(number).unwrap().unwrap();
+            let left = if later == 3 { 0 } else { later };
+            assert_eq!((edits.base, edits.draft.start_ms), (None, left));
+        }
+
         for number in [2, 4, 5] {
             store.delete_version(number).unwrap();
         }
         assert!(!versions.exists());
-        assert_eq!(save(&store, "six"), 6);
+        assert_eq!(save(&store, "eight"), 8);
     }
 
     #[test]

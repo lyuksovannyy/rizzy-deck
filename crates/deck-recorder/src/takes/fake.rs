@@ -38,7 +38,7 @@ use super::media::{
 };
 use super::sound::{SOUND_RATE, SoundMaker, SoundOut, frame_at};
 use super::take::{Part, Sound, Take, TakeKind, Tile};
-use super::write::{FileWriter, WriteAsk};
+use super::write::{FileWriter, WriteAsk, Written};
 use crate::error::RecorderError;
 use crate::manifest::TrackKind;
 use crate::pacing::FrameRate;
@@ -74,6 +74,8 @@ pub struct FakeFile {
     pub look: Duration,
     /// Why it cannot be read, if so.
     pub broken: Option<String>,
+    /// What [`Probe::damage`] says.
+    pub damage: Option<String>,
 }
 
 impl FakeFile {
@@ -100,6 +102,7 @@ impl FakeFile {
             delay: Duration::ZERO,
             look: Duration::ZERO,
             broken: None,
+            damage: None,
         }
     }
 }
@@ -242,6 +245,7 @@ impl Media for FakeMedia {
             picture: file.picture,
             sounds: file.sounds,
             end: Some(file.end),
+            damage: file.damage,
         })
     }
 
@@ -467,11 +471,12 @@ pub fn picture_number(picture: &VideoFrame) -> Option<u16> {
 }
 
 #[derive(Default)]
-struct Written {
+struct Orders {
     asked: Vec<(WriteAsk, PathBuf)>,
     fails_at: Option<usize>,
     stops_at: Option<(usize, Halt)>,
     is_wrong: bool,
+    has_gap_at: Option<usize>,
     takes: Duration,
 }
 
@@ -480,7 +485,7 @@ struct Written {
 #[derive(Clone)]
 pub struct FakeWriter {
     media: FakeMedia,
-    written: Arc<Mutex<Written>>,
+    written: Arc<Mutex<Orders>>,
 }
 
 impl FakeWriter {
@@ -501,6 +506,12 @@ impl FakeWriter {
     pub fn repair(&self) {
         let mut written = self.written.lock();
         (written.fails_at, written.stops_at, written.is_wrong) = (None, None, false);
+        written.has_gap_at = None;
+    }
+
+    /// Lets it find the `n`th file, counted from 1, damaged, which it writes nevertheless.
+    pub fn find_damage_at(&self, n: usize) {
+        self.written.lock().has_gap_at = Some(n);
     }
 
     /// Sets this when the `n`th file, counted from 1, is halfway, as if the user gave up then.
@@ -531,14 +542,15 @@ impl FileWriter for FakeWriter {
         to: &Path,
         halt: &Halt,
         progress: &mut dyn FnMut(f32),
-    ) -> Result<(), RecorderError> {
-        let (is_failing, stops, is_wrong, takes) = {
+    ) -> Result<Written, RecorderError> {
+        let (is_failing, has_gap, stops, is_wrong, takes) = {
             let mut written = self.written.lock();
             written.asked.push((ask.clone(), to.to_owned()));
             let n = written.asked.len();
             let stops = written.stops_at.clone().filter(|(at, _)| *at == n);
             let is_failing = written.fails_at == Some(n);
-            (is_failing, stops, written.is_wrong, written.takes)
+            let has_gap = written.has_gap_at == Some(n);
+            (is_failing, has_gap, stops, written.is_wrong, written.takes)
         };
         let failed = RecorderError::io(format!("saving {}", to.display()));
         std::fs::write(to, format!("half of {}", ask.file.display())).map_err(failed)?;
@@ -581,7 +593,9 @@ impl FileWriter for FakeWriter {
         };
         self.media.add(to, file);
         progress(1.0);
-        Ok(())
+        Ok(Written {
+            damage: has_gap.then(|| "File ended prematurely".to_owned()),
+        })
     }
 }
 

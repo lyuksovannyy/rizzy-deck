@@ -33,6 +33,8 @@ pub struct Probe {
     pub sounds: usize,
     /// Its end as a time of the take, if known. A file that was cut off may not say.
     pub end: Option<Duration>,
+    /// What went wrong while the end was looked for, so that there may be more after it.
+    pub damage: Option<String>,
 }
 
 /// Which pictures to read.
