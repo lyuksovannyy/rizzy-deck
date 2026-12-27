@@ -30,7 +30,7 @@ use parking_lot::Mutex;
 use std::collections::{HashMap, VecDeque};
 use std::ffi::OsString;
 use std::fmt;
-use std::io::{BufRead as _, BufReader, ErrorKind, Read as _};
+use std::io::{BufRead as _, BufReader, ErrorKind, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Stdio};
 use std::sync::Arc;
@@ -39,7 +39,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, SystemTime};
 
 /// How much later than its turn a picture may be, in microseconds.
-const TOLERANCE: u32 = 1000;
+pub(super) const TOLERANCE: u32 = 1000;
 /// How many threads decode a video. By default ffmpeg takes one per core, each of which needs a picture before
 /// the first one comes out. On 16 cores, going to a time took 230 ms instead of 310 ms with four, which still
 /// decode 3440x1440 five times as fast as it is played.
@@ -226,13 +226,13 @@ impl Media for FfmpegMedia {
 }
 
 /// `file:` keeps a name with a colon from being taken for an address.
-fn input(file: &Path) -> OsString {
+pub(super) fn input(file: &Path) -> OsString {
     let mut name = OsString::from("file:");
     name.push(file);
     name
 }
 
-fn seconds(time: Duration) -> String {
+pub(super) fn seconds(time: Duration) -> String {
     format!("{}.{:06}", time.as_secs(), time.subsec_micros())
 }
 
@@ -242,7 +242,7 @@ fn strings<const N: usize>(args: [&str; N]) -> impl Iterator<Item = OsString> {
 
 /// Goes to the last key frame that is not later than this, in terms of the timestamps in the file. Before the
 /// start of a file nothing is found, and at its start there is nothing to look for.
-fn seek_args(at: Duration, file_start: Duration) -> Vec<OsString> {
+pub(super) fn seek_args(at: Duration, file_start: Duration) -> Vec<OsString> {
     if at <= file_start {
         return Vec::new();
     }
@@ -322,6 +322,19 @@ fn lookup_args(ask: &KeyAsk, times: &[Duration]) -> Vec<OsString> {
     args
 }
 
+/// The filter for a sound whose times are too late. An encoder for MP3 puts some silence before the sound, which
+/// ffmpeg leaves out, but it goes on counting from its start: 1105 samples with LAME, the one it uses itself.
+pub(super) fn on_time(file: &Path) -> &'static str {
+    let is_mp3 = file
+        .extension()
+        .is_some_and(|own| own.eq_ignore_ascii_case("mp3"));
+    if is_mp3 {
+        "asetpts=PTS-1105/SR/TB,"
+    } else {
+        ""
+    }
+}
+
 fn sound_args(ask: &SoundAsk) -> Vec<OsString> {
     let mut args: Vec<OsString> = Vec::new();
     let mut filter = String::new();
@@ -333,9 +346,10 @@ fn sound_args(ask: &SoundAsk) -> Vec<OsString> {
         args.push(input(&sound.file));
         // What is before the first sample is dropped, and what is missing there is silent.
         filter += &format!(
-            "[{n}:a:{}]aresample=48000:async=1:first_pts={first},\
+            "[{n}:a:{}]{}aresample=48000:async=1:first_pts={first},\
              aformat=sample_fmts=flt:channel_layouts=stereo,apad[a{n}];",
-            sound.stream
+            sound.stream,
+            on_time(&sound.file),
         );
     }
     args.push("-copyts".into());
@@ -466,11 +480,11 @@ fn last_packet(text: &str) -> Option<Duration> {
 
 /// Lets go of a stream from another thread, whichever process it has at the moment.
 #[derive(Clone, Default)]
-struct StopSwitch(Arc<Mutex<(bool, Option<Arc<Tree>>)>>);
+pub(super) struct StopSwitch(Arc<Mutex<(bool, Option<Arc<Tree>>)>>);
 
 impl StopSwitch {
     /// This is the process to stop from now on.
-    fn watch(&self, tree: &Arc<Tree>) {
+    pub(super) fn watch(&self, tree: &Arc<Tree>) {
         let mut state = self.0.lock();
         if state.0 {
             tree.kill();
@@ -482,7 +496,7 @@ impl StopSwitch {
         self.0.lock().0
     }
 
-    fn stopper(&self) -> Stopper {
+    pub(super) fn stopper(&self) -> Stopper {
         let this = self.clone();
         Stopper::new(move || {
             let mut state = this.0.lock();
@@ -495,10 +509,10 @@ impl StopSwitch {
 }
 
 /// An ffmpeg that writes to a pipe. It ends when this is dropped.
-struct Running {
+pub(super) struct Running {
     child: Child,
-    tree: Arc<Tree>,
-    out: Option<ChildStdout>,
+    pub(super) tree: Arc<Tree>,
+    pub(super) out: Option<ChildStdout>,
     words: Arc<Mutex<VecDeque<String>>>,
     listener: Option<JoinHandle<()>>,
     what: String,
@@ -506,12 +520,33 @@ struct Running {
 
 impl Running {
     fn start(command: &mut Command, what: String) -> Result<Self, RecorderError> {
+        Self::start_with(command, what, None)
+    }
+
+    /// The same, with something for its standard input.
+    pub(super) fn start_with(
+        command: &mut Command,
+        what: String,
+        input: Option<String>,
+    ) -> Result<Self, RecorderError> {
         command
-            .stdin(Stdio::null())
+            .stdin(match input {
+                Some(_) => Stdio::piped(),
+                None => Stdio::null(),
+            })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         let started = deck_process::spawn(command);
         let (mut child, tree) = started.map_err(RecorderError::io(format!("{what}: ffmpeg")))?;
+        if let (Some(mut pipe), Some(input)) = (child.stdin.take(), input) {
+            // It may be more than the pipe holds, and ffmpeg may stop reading because of an error that it is
+            // about to report.
+            let write = move || drop(pipe.write_all(input.as_bytes()));
+            let thread = std::thread::Builder::new().name("deck-ffmpeg-input".into());
+            if let Err(error) = thread.spawn(write) {
+                log::warn!("nobody writes to ffmpeg: {error}");
+            }
+        }
         let out = child.stdout.take();
         #[cfg(target_os = "linux")]
         if let Some(out) = &out {
@@ -566,7 +601,7 @@ impl Running {
     }
 
     /// Why it ended, if it did not end well.
-    fn failure(&mut self) -> Option<RecorderError> {
+    pub(super) fn failure(&mut self) -> Option<RecorderError> {
         let status = self.tree.reap(&mut self.child);
         if let Some(listener) = self.listener.take() {
             let _ = listener.join();

@@ -1,0 +1,646 @@
+use super::*;
+use crate::ffmpeg::Ffmpeg;
+use crate::manifest::{MANIFEST_FILE, ManifestTrack, TrackKind};
+use crate::settings::RecorderSettings;
+use crate::takes::fake::{FakeFile, FakeMedia, FakeWriter};
+use crate::takes::{EDITS_FILE, FfmpegMedia, FfmpegWriter, OpenedTake};
+use crate::{EncoderCatalog, EncoderPreference};
+use std::cell::Cell;
+use std::collections::BTreeMap;
+use std::fs;
+
+const SECOND: Duration = Duration::from_secs(1);
+const FILES: [&str; 4] = [
+    "Screen/stream.mkv",
+    "Screen 2/stream.mkv",
+    "Microphone/audio.flac",
+    "Music/stream audio.flac",
+];
+
+fn split() -> Manifest {
+    let track = |id: &str, file: &str, kind: TrackKind| ManifestTrack {
+        id: id.into(),
+        kind,
+        label: id.into(),
+        user_id: None,
+        file: file.into(),
+        start_offset_ms: 0,
+        file_start_ms: 0,
+        duration_ms: 10_000,
+        bytes: 0,
+        width: None,
+        height: None,
+        fps: None,
+        marks: Vec::new(),
+        source: None,
+    };
+    let json = r#"{"kind": "recording", "call_type": "server", "date": "2026-12-26",
+        "created_unix_ms": 7, "duration_ms": 10000, "full_audio": null, "tracks": []}"#;
+    let mut manifest: Manifest = serde_json::from_str(json).unwrap();
+    manifest.tracks = vec![
+        track("Screen", FILES[0], TrackKind::StreamVideo),
+        track("Screen 2", FILES[1], TrackKind::StreamVideo),
+        track("Microphone", FILES[2], TrackKind::LocalMic),
+        track("Music", FILES[3], TrackKind::StreamAudio),
+    ];
+    manifest
+}
+
+/// A recording of two videos and two sounds.
+struct Rig {
+    dir: tempfile::TempDir,
+    folder: PathBuf,
+    media: FakeMedia,
+    writer: FakeWriter,
+}
+
+/// Every file below a folder, with what is in it.
+fn everything(folder: &Path) -> BTreeMap<PathBuf, String> {
+    let mut found = BTreeMap::new();
+    for entry in fs::read_dir(folder).into_iter().flatten().flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            // An empty folder counts as well.
+            found.insert(path.clone(), String::new());
+            found.extend(everything(&path));
+        } else {
+            let bytes = fs::read(&path).unwrap();
+            found.insert(path, String::from_utf8_lossy(&bytes).into_owned());
+        }
+    }
+    found
+}
+
+impl Rig {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("take");
+        let media = FakeMedia::default();
+        for (n, name) in FILES.into_iter().enumerate() {
+            let path = folder.join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, format!("original {n}")).unwrap();
+            let file = match n {
+                0 => FakeFile::video(1920, 1080),
+                1 => FakeFile::video(1280, 720),
+                _ => FakeFile::sound(),
+            };
+            media.add(path, file);
+        }
+        split().save(&folder).unwrap();
+        Self {
+            dir,
+            folder,
+            writer: FakeWriter::new(&media),
+            media,
+        }
+    }
+
+    fn open(&self) -> OpenedTake {
+        TakeStore::open(&self.folder, false)
+    }
+
+    fn job(&self, edit: Edit, to: SaveTo) -> SaveJob {
+        let manifest = Manifest::load(&self.folder).unwrap();
+        SaveJob {
+            store: self.open().store,
+            take: Arc::new(Take::load(&self.folder, &manifest).unwrap()),
+            edit: Arc::new(edit),
+            to,
+        }
+    }
+
+    fn save_with(
+        &self,
+        job: &SaveJob,
+        halt: &Halt,
+        news: &mut dyn FnMut(SaveNews),
+    ) -> Result<SaveEnd, RecorderError> {
+        let settings = FileSettings::from(&RecorderSettings::default());
+        save(&self.media, &self.writer, &settings, job, halt, news)
+    }
+
+    fn save(&self, edit: Edit, to: SaveTo) -> Saved {
+        let job = self.job(edit, to);
+        match self.save_with(&job, &Halt::default(), &mut |_| {}).unwrap() {
+            SaveEnd::Saved(saved) => saved,
+            SaveEnd::Cancelled => panic!("nobody stopped it"),
+        }
+    }
+
+    fn elsewhere(&self, name: &str) -> SaveTo {
+        SaveTo::Elsewhere {
+            folder: self.dir.path().into(),
+            name: name.into(),
+        }
+    }
+
+    fn text(&self, name: &str) -> String {
+        fs::read_to_string(self.folder.join(name)).unwrap_or_else(|_| "nothing".into())
+    }
+}
+
+fn trim(start_ms: u64, end_ms: u64) -> Edit {
+    Edit {
+        start_ms,
+        end_ms: Some(end_ms),
+        ..Edit::default()
+    }
+}
+
+#[test]
+fn a_version_is_played_like_the_recording() {
+    let rig = Rig::new();
+    let before = everything(&rig.folder);
+    let store = rig.open().store;
+    store
+        .update_edits(|edits| edits.draft = trim(2000, 6000))
+        .unwrap();
+    let mut done = Vec::new();
+    let job = rig.job(trim(2000, 6000), SaveTo::NewVersion);
+    let end = rig.save_with(&job, &Halt::default(), &mut |news| match news {
+        SaveNews::Progress(progress) => done.push(progress.done),
+        SaveNews::Replacing => panic!("nothing is replaced"),
+    });
+    let SaveEnd::Saved(saved) = end.unwrap() else {
+        panic!("it was not stopped");
+    };
+    assert_eq!((saved.version, saved.files.len()), (Some(2), 4));
+    assert!(saved.files.iter().all(|file| file.is_file()));
+    assert!(
+        done.is_sorted() && done[0] == 0.0 && done.last() == Some(&1.0),
+        "{done:?}"
+    );
+    for (path, text) in &before {
+        assert_eq!(
+            rig.text(path.to_str().unwrap()),
+            if path.is_dir() { "nothing" } else { text }
+        );
+    }
+
+    // All files begin and end at the same time.
+    let asked = rig.writer.asked();
+    assert_eq!(asked.len(), 4);
+    assert!(
+        asked
+            .iter()
+            .all(|(ask, _)| ask.range() == (2 * SECOND..6 * SECOND))
+    );
+    let opened = rig.open();
+    let version = opened.edits.version(2).unwrap();
+    assert_eq!(
+        (version.duration_ms, version.edit.clone()),
+        (4000, Some(trim(2000, 6000)))
+    );
+    let sizes = saved
+        .files
+        .iter()
+        .map(|file| file.metadata().unwrap().len());
+    assert_eq!(version.bytes, sizes.sum::<u64>());
+    // The next Save in place is for it, and not for the recording.
+    assert_eq!(opened.edits.base, Some(2));
+    let (folder, manifest) = opened.store.version(version).unwrap();
+    let take = Take::load(&folder, &manifest).unwrap();
+    let recording = &job.take;
+    let ids = |take: &Take| -> Vec<String> {
+        let tiles = take.tiles.iter().map(|tile| tile.id.clone());
+        tiles
+            .chain(take.sounds.iter().map(|sound| sound.id.clone()))
+            .collect()
+    };
+    assert_eq!((ids(&take), take.kind), (ids(recording), recording.kind));
+    assert_eq!(
+        (take.length, take.tiles[1].size()),
+        (4 * SECOND, Some((1280, 720)))
+    );
+
+    assert_eq!(rig.save(trim(0, 5000), SaveTo::NewVersion).version, Some(3));
+    // One without changes is a copy.
+    let copy = rig.save(Edit::default(), SaveTo::NewVersion);
+    assert_eq!(fs::read_to_string(&copy.files[2]).unwrap(), "original 2");
+}
+
+#[test]
+fn a_version_is_replaced_by_itself() {
+    let rig = Rig::new();
+    rig.save(trim(2000, 6000), SaveTo::NewVersion);
+    let mut edit = trim(1000, 9000);
+    edit.change_track("Music", |track| track.is_left_out = true);
+    let to = SaveTo::InPlace { version: Some(2) };
+    let saved = rig.save(edit.clone(), to);
+    assert_eq!((saved.version, saved.files.len()), (Some(2), 3));
+    let opened = rig.open();
+    assert_eq!(opened.edits.versions.len(), 1);
+    assert_eq!(opened.edits.versions[0].edit, Some(edit));
+    assert_eq!(rig.text("versions/v2/Music/stream audio.flac"), "nothing");
+    // From the files of the recording, and not once more from its own.
+    assert!(
+        rig.text("versions/v2/Screen/stream.mkv")
+            .starts_with("1000 to 9000 of ")
+    );
+    assert_eq!(rig.text(FILES[0]), "original 0");
+
+    let job = rig.job(trim(1, 5000), SaveTo::InPlace { version: Some(7) });
+    let error = rig
+        .save_with(&job, &Halt::default(), &mut |_| {})
+        .unwrap_err();
+    assert!(matches!(error, RecorderError::UnknownVersion(7)), "{error}");
+}
+
+#[test]
+fn the_recording_is_replaced_by_itself() {
+    let rig = Rig::new();
+    rig.save(trim(2000, 6000), SaveTo::NewVersion);
+    let mut edit = trim(3000, 7000);
+    edit.change_track("Music", |track| track.is_left_out = true);
+    let job = rig.job(edit.clone(), SaveTo::InPlace { version: None });
+    let late = rig.job(edit, SaveTo::NewVersion);
+    let heard = Cell::new(0);
+    let end = rig.save_with(&job, &Halt::default(), &mut |news| {
+        if news == SaveNews::Replacing {
+            heard.set(heard.get() + 1);
+            assert_eq!(rig.text(FILES[0]), "original 0", "nothing has happened yet");
+        }
+    });
+    assert!(matches!(end.unwrap(), SaveEnd::Saved(saved) if saved.files.len() == 3));
+    assert_eq!(heard.get(), 1);
+    for name in &FILES[..3] {
+        let wanted = format!("3000 to 7000 of {}", rig.folder.join(name).display());
+        assert_eq!(rig.text(name), wanted);
+    }
+    assert!(!rig.folder.join("Music").exists() && !rig.folder.join(".saving").exists());
+    let manifest = Manifest::load(&rig.folder).unwrap();
+    assert_eq!((manifest.duration_ms, manifest.tracks.len()), (4000, 3));
+    assert_eq!(manifest.created_unix_ms, 7);
+    let opened = rig.open();
+    assert_eq!(
+        (opened.edits.draft, opened.edits.base),
+        (Edit::default(), None)
+    );
+    // The version is still there, and what it was made of is not.
+    assert_eq!(opened.edits.versions[0].edit, None);
+    assert!(
+        rig.text("versions/v2/Screen/stream.mkv")
+            .starts_with("2000 to 6000")
+    );
+    // What was waiting meanwhile is for other files.
+    let error = rig
+        .save_with(&late, &Halt::default(), &mut |_| {})
+        .unwrap_err();
+    assert!(matches!(error, RecorderError::Replaced), "{error}");
+}
+
+#[test]
+fn only_what_changes_is_replaced() {
+    let rig = Rig::new();
+    let mut edit = Edit::default();
+    edit.change_track("Screen 2", |track| track.is_left_out = true);
+    rig.save(edit, SaveTo::InPlace { version: None });
+    assert_eq!(rig.writer.asked().len(), 0);
+    assert_eq!(rig.text(FILES[0]), "original 0");
+    assert_eq!(rig.text(FILES[1]), "nothing");
+    let manifest = Manifest::load(&rig.folder).unwrap();
+    assert_eq!((manifest.duration_ms, manifest.tracks.len()), (10_000, 3));
+}
+
+/// The whole folder is the same afterwards, whichever file fails or is the one at which the user gives up.
+#[test]
+fn nothing_changes_when_a_save_fails_or_is_stopped() {
+    let rig = Rig::new();
+    rig.save(trim(2000, 6000), SaveTo::NewVersion);
+    let store = rig.open().store;
+    store
+        .update_edits(|edits| edits.draft = trim(5, 500))
+        .unwrap();
+    let all = everything(rig.dir.path());
+    let targets = [
+        SaveTo::NewVersion,
+        SaveTo::InPlace { version: Some(2) },
+        SaveTo::InPlace { version: None },
+        rig.elsewhere("Copy"),
+    ];
+    for to in targets {
+        for file in 1..=4 {
+            let edit = trim(1000, 5000);
+            let writer = FakeWriter::new(&rig.media);
+            writer.fail_at(file);
+            let broken = Rig {
+                writer,
+                dir: tempfile::tempdir().unwrap(),
+                folder: rig.folder.clone(),
+                media: rig.media.clone(),
+            };
+            let job = broken.job(edit.clone(), to.clone());
+            let mut heard = |news| assert_ne!(news, SaveNews::Replacing);
+            let error = broken
+                .save_with(&job, &Halt::default(), &mut heard)
+                .unwrap_err();
+            assert!(matches!(error, RecorderError::Ffmpeg { .. }), "{error}");
+            assert_eq!(everything(rig.dir.path()), all, "{to:?} failed at {file}");
+
+            broken.writer.repair();
+            let halt = Halt::default();
+            broken
+                .writer
+                .stop_at(broken.writer.asked().len() + file, &halt);
+            let end = broken.save_with(&job, &halt, &mut heard).unwrap();
+            assert_eq!(end, SaveEnd::Cancelled);
+            assert_eq!(everything(rig.dir.path()), all, "{to:?} stopped at {file}");
+        }
+        // One that writes nonsense without an error.
+        rig.writer.write_wrong();
+        let job = rig.job(trim(1000, 5000), to.clone());
+        let error = rig
+            .save_with(&job, &Halt::default(), &mut |_| {})
+            .unwrap_err();
+        assert!(matches!(error, RecorderError::BadFile { .. }), "{error}");
+        assert_eq!(everything(rig.dir.path()), all, "{to:?}");
+        rig.writer.repair();
+        // Stopped before it begins.
+        let halt = Halt::default();
+        halt.set();
+        let end = rig.save_with(&job, &halt, &mut |_| {}).unwrap();
+        assert_eq!(end, SaveEnd::Cancelled);
+        assert_eq!(everything(rig.dir.path()), all, "{to:?}");
+    }
+    // A video that cannot be read is no reason to delete it.
+    rig.media.change(&rig.folder.join(FILES[1]), |file| {
+        file.broken = Some("Oh no".into())
+    });
+    let job = rig.job(trim(1000, 5000), SaveTo::InPlace { version: None });
+    assert!(rig.save_with(&job, &Halt::default(), &mut |_| {}).is_err());
+    assert_eq!(everything(rig.dir.path()), all);
+}
+
+/// The files that were moved already are put back when one of them cannot be.
+#[cfg(unix)]
+#[test]
+fn an_exchange_that_fails_on_the_way_is_undone() {
+    use std::os::unix::fs::PermissionsExt;
+    let may_write = |folder: &Path, may: bool| {
+        let mode = if may { 0o755 } else { 0o555 };
+        fs::set_permissions(folder, PermissionsExt::from_mode(mode)).unwrap();
+    };
+    for locked in ["Screen 2", "Microphone", "Music"] {
+        let rig = Rig::new();
+        rig.save(trim(2000, 6000), SaveTo::NewVersion);
+        let all = everything(&rig.folder);
+        let folder = rig.folder.join(locked);
+        let mut edit = trim(3000, 7000);
+        edit.change_track("Music", |track| track.is_left_out = true);
+        let job = rig.job(edit, SaveTo::InPlace { version: None });
+        let result = rig.save_with(&job, &Halt::default(), &mut |news| {
+            if news == SaveNews::Replacing {
+                may_write(&folder, false);
+            }
+        });
+        let is_root = fs::write(folder.join("test"), "").is_ok();
+        may_write(&folder, true);
+        if is_root {
+            // Nothing is locked for that user.
+            return;
+        }
+        assert!(
+            matches!(result, Err(RecorderError::Io { .. })),
+            "{result:?}"
+        );
+        assert_eq!(everything(&rig.folder), all, "{locked}");
+        assert!(!rig.open().was_completed);
+    }
+
+    // The folder of the versions, for one of them.
+    let rig = Rig::new();
+    rig.save(trim(2000, 6000), SaveTo::NewVersion);
+    let all = everything(&rig.folder);
+    let edits = rig.folder.join(EDITS_FILE);
+    let job = rig.job(trim(1000, 7000), SaveTo::InPlace { version: Some(2) });
+    // What it knows about the version cannot be written, after the files were moved.
+    let result = rig.save_with(&job, &Halt::default(), &mut |news| {
+        if news == SaveNews::Replacing {
+            may_write(&rig.folder, false);
+        }
+    });
+    may_write(&rig.folder, true);
+    assert!(result.is_err(), "{result:?}");
+    assert!(edits.exists());
+    assert_eq!(everything(&rig.folder), all);
+}
+
+#[test]
+fn a_copy_goes_where_the_user_says() {
+    let rig = Rig::new();
+    let edit = trim(1000, 5000);
+    let before = everything(&rig.folder);
+    let names = |saved: &Saved| -> Vec<String> {
+        let names = saved.files.iter().map(|file| {
+            let name = file.strip_prefix(rig.dir.path()).unwrap();
+            name.to_string_lossy().replace('\\', "/")
+        });
+        names.collect()
+    };
+    let saved = rig.save(edit.clone(), rig.elsewhere("My: film"));
+    let wanted = [
+        "Screen.mkv",
+        "Screen 2.mkv",
+        "Microphone.flac",
+        "Music.flac",
+    ];
+    assert_eq!(names(&saved), wanted.map(|name| format!("My_ film/{name}")));
+    assert!(!rig.dir.path().join("My_ film").join(MANIFEST_FILE).exists());
+    let again = rig.save(edit.clone(), rig.elsewhere("My: film"));
+    assert_eq!(names(&again)[0], "My_ film (2)/Screen.mkv");
+
+    // A single file needs no folder.
+    let mut one = edit.clone();
+    for id in ["Screen 2", "Microphone", "Music"] {
+        one.change_track(id, |track| track.is_left_out = true);
+    }
+    assert_eq!(
+        names(&rig.save(one.clone(), rig.elsewhere("Film"))),
+        ["Film.mkv"]
+    );
+    assert_eq!(
+        names(&rig.save(one, rig.elsewhere("Film"))),
+        ["Film (2).mkv"]
+    );
+    assert_eq!(everything(&rig.folder), before);
+
+    for folder in [rig.folder.clone(), rig.folder.join("Screen")] {
+        let name = "x".into();
+        let job = rig.job(edit.clone(), SaveTo::Elsewhere { folder, name });
+        let error = rig
+            .save_with(&job, &Halt::default(), &mut |_| {})
+            .unwrap_err();
+        assert!(matches!(error, RecorderError::InsideRecording), "{error}");
+    }
+
+    // A recording of the call recorder can only be copied.
+    let mut job = rig.job(edit, SaveTo::NewVersion);
+    job.store = TakeStore::open(&rig.folder, true).store;
+    let error = rig
+        .save_with(&job, &Halt::default(), &mut |_| {})
+        .unwrap_err();
+    assert!(matches!(error, RecorderError::NotKept), "{error}");
+    job.to = rig.elsewhere("Call");
+    assert!(rig.save_with(&job, &Halt::default(), &mut |_| {}).is_ok());
+    assert_eq!(everything(&rig.folder), before);
+}
+
+// The test below runs ffmpeg on files that it makes itself in a temporary folder.
+
+/// Two videos with 60 and 30 pictures a second that get brighter with every one, and two sounds that click once
+/// a second. In the videos, the picture is white while there is a click.
+fn real(folder: &Path) -> (FfmpegMedia, FfmpegWriter) {
+    let ffmpeg = Ffmpeg::locate(None).unwrap();
+    let flash = "drawbox=c=white:t=fill:enable='lt(mod(t+0.001,1),0.1)'";
+    let click = "0.5*sin(2*PI*1000*t)*lt(mod(t,1),0.1)";
+    for (n, name) in FILES.into_iter().enumerate() {
+        let path = folder.join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut command = ffmpeg.command();
+        let source = match n {
+            0 => format!("color=black:s=320x240:r=60:d=10,{flash}"),
+            1 => format!("color=black:s=640x360:r=30:d=10,{flash}"),
+            _ => format!("aevalsrc=exprs='{click}|{click}':s=48000:d=10"),
+        };
+        command.args(["-f", "lavfi", "-i", &source]);
+        if n < 2 {
+            command.args("-c:v libx264 -bf 3 -g 120 -pix_fmt yuv420p".split(' '));
+        }
+        assert!(command.arg(path).status().unwrap().success());
+    }
+    split().save(folder).unwrap();
+    let encoders = EncoderCatalog::new(ffmpeg.clone());
+    (FfmpegMedia::new(ffmpeg), FfmpegWriter::new(encoders))
+}
+
+/// When the first flash or click in each file of a take begins, in seconds, by reading it from its start.
+fn first_events(media: &FfmpegMedia, take: &Take) -> Vec<f64> {
+    use crate::takes::{PictureAsk, SoundAsk, SoundInput};
+    let mut found = Vec::new();
+    for tile in &take.tiles {
+        let part = &tile.parts[0];
+        let rate = crate::FrameRate::whole(1000);
+        let ask = PictureAsk {
+            file: part.file.clone(),
+            file_start: part.file_start,
+            at: Duration::ZERO,
+            rate,
+            size: crate::CanvasSize::new(32, 24),
+            use_hardware: false,
+        };
+        let mut pictures = media.pictures(&ask).unwrap();
+        let at = loop {
+            let picture = pictures.next().unwrap().unwrap();
+            if picture.data()[32 * 12 + 16] > 128 {
+                break picture.pts();
+            }
+        };
+        found.push(at.as_secs_f64());
+    }
+    for sound in &take.sounds {
+        let part = &sound.parts[0];
+        let ask = SoundAsk {
+            at: Duration::ZERO,
+            sounds: vec![SoundInput {
+                file: part.file.clone(),
+                stream: part.stream,
+                file_start: part.file_start,
+            }],
+        };
+        let mut out = vec![0.0; 2 * 48_000];
+        media.sounds(&ask).unwrap().read(&mut out).unwrap();
+        let first = out
+            .iter()
+            .position(|sample: &f32| sample.abs() > 0.05)
+            .unwrap();
+        found.push((first / 2) as f64 / 48_000.0);
+    }
+    found
+}
+
+#[test]
+#[ignore = "needs ffmpeg; private: only files it makes itself"]
+fn a_split_recording_is_saved_replaced_and_stopped_for_real() {
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path().join("take");
+    let (media, writer) = real(&folder);
+    let settings = FileSettings::from(&RecorderSettings {
+        encoder: EncoderPreference::Software,
+        ..RecorderSettings::default()
+    });
+    let job = |edit: &Edit, to: SaveTo| SaveJob {
+        store: TakeStore::open(&folder, false).store,
+        take: Arc::new(Take::load(&folder, &Manifest::load(&folder).unwrap()).unwrap()),
+        edit: Arc::new(edit.clone()),
+        to,
+    };
+    let run = |job: &SaveJob, halt: &Halt, news: &mut dyn FnMut(SaveNews)| {
+        save(&media, &writer, &settings, job, halt, news).unwrap()
+    };
+    // The next event is at 3 s, which is 0.65 s after the start.
+    let check = |take: &Take| {
+        assert_eq!(take.length, 5150 * SECOND / 1000);
+        for file in take.tiles.iter().flat_map(|tile| &tile.parts) {
+            let end = media
+                .probe(&file.file, &Halt::default())
+                .unwrap()
+                .end
+                .unwrap();
+            assert!(end.abs_diff(take.length) < SECOND / 20, "{end:?}");
+        }
+        for file in take.sounds.iter().flat_map(|sound| &sound.parts) {
+            let end = media
+                .probe(&file.file, &Halt::default())
+                .unwrap()
+                .end
+                .unwrap();
+            assert!(end.abs_diff(take.length) <= SECOND / 100, "{end:?}");
+        }
+        let found = first_events(&media, take);
+        assert_eq!(found.len(), 4);
+        for at in &found {
+            assert!((at - 0.65).abs() < 0.002, "they are not in sync: {found:?}");
+        }
+    };
+    let edit = trim(2350, 7500);
+    let before = everything(&folder);
+    let end = run(
+        &job(&edit, SaveTo::NewVersion),
+        &Halt::default(),
+        &mut |_| {},
+    );
+    let SaveEnd::Saved(saved) = end else {
+        panic!("it was not stopped");
+    };
+    assert_eq!((saved.version, saved.files.len()), (Some(2), 4));
+    let opened = TakeStore::open(&folder, false);
+    let (place, manifest) = opened.store.version(&opened.edits.versions[0]).unwrap();
+    check(&Take::load(&place, &manifest).unwrap());
+    opened.store.delete_version(2).unwrap();
+    fs::remove_file(folder.join(EDITS_FILE)).unwrap();
+    assert_eq!(everything(&folder), before, "the recording is as it was");
+
+    // Stopped in the second of its files.
+    let halt = Halt::default();
+    let in_place = job(&edit, SaveTo::InPlace { version: None });
+    let end = run(&in_place, &halt, &mut |news| {
+        if matches!(news, SaveNews::Progress(progress) if progress.done > 0.4) {
+            halt.set();
+        }
+    });
+    assert_eq!(end, SaveEnd::Cancelled);
+    assert_eq!(everything(&folder), before, "the recording is as it was");
+
+    run(&in_place, &Halt::default(), &mut |_| {});
+    check(&Take::load(&folder, &Manifest::load(&folder).unwrap()).unwrap());
+    let names: Vec<_> = everything(&folder)
+        .into_keys()
+        .filter(|path| path.is_file())
+        .collect();
+    assert_eq!(
+        names.len(),
+        6,
+        "four files, the manifest and the edits: {names:?}"
+    );
+}

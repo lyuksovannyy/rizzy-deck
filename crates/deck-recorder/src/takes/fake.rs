@@ -38,6 +38,7 @@ use super::media::{
 };
 use super::sound::{SOUND_RATE, SoundMaker, SoundOut, frame_at};
 use super::take::{Part, Sound, Take, TakeKind, Tile};
+use super::write::{FileWriter, WriteAsk};
 use crate::error::RecorderError;
 use crate::manifest::TrackKind;
 use crate::pacing::FrameRate;
@@ -45,6 +46,7 @@ use crate::scene::CanvasSize;
 use deck_core::media::{PixelFormat, VideoFrame};
 use parking_lot::Mutex;
 use std::collections::HashMap;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -434,6 +436,14 @@ fn numbered(
     )?)
 }
 
+/// The picture with this number, as a [`FakeFile`] has them at this size.
+#[cfg(test)]
+pub(crate) fn picture_of(number: u16, width: u32, height: u32) -> VideoFrame {
+    let size = CanvasSize::new(width, height);
+    // The size of the memory follows from that of the picture.
+    numbered(Some(number), size, Duration::ZERO).unwrap()
+}
+
 /// Which picture of its file this is, counted from zero, also after it was scaled or made BGRA. `None` for a
 /// black one. Pictures should be 16 pixels wide and high at least.
 pub fn picture_number(picture: &VideoFrame) -> Option<u16> {
@@ -454,6 +464,125 @@ pub fn picture_number(picture: &VideoFrame) -> Option<u16> {
         }
     }
     bits.checked_sub(1)
+}
+
+#[derive(Default)]
+struct Written {
+    asked: Vec<(WriteAsk, PathBuf)>,
+    fails_at: Option<usize>,
+    stops_at: Option<(usize, Halt)>,
+    is_wrong: bool,
+    takes: Duration,
+}
+
+/// Writes small files that are there, with a text in them, and tells a [`FakeMedia`] what they would hold.
+/// Clones share it.
+#[derive(Clone)]
+pub struct FakeWriter {
+    media: FakeMedia,
+    written: Arc<Mutex<Written>>,
+}
+
+impl FakeWriter {
+    /// One whose files this can read.
+    pub fn new(media: &FakeMedia) -> Self {
+        Self {
+            media: media.clone(),
+            written: Arc::default(),
+        }
+    }
+
+    /// Lets the `n`th file fail, counted from 1, halfway.
+    pub fn fail_at(&self, n: usize) {
+        self.written.lock().fails_at = Some(n);
+    }
+
+    /// Lets every file succeed again.
+    pub fn repair(&self) {
+        let mut written = self.written.lock();
+        (written.fails_at, written.stops_at, written.is_wrong) = (None, None, false);
+    }
+
+    /// Sets this when the `n`th file, counted from 1, is halfway, as if the user gave up then.
+    pub fn stop_at(&self, n: usize, halt: &Halt) {
+        self.written.lock().stops_at = Some((n, halt.clone()));
+    }
+
+    /// Lets it write files that are much too short, without an error.
+    pub fn write_wrong(&self) {
+        self.written.lock().is_wrong = true;
+    }
+
+    /// How long a file takes from now on.
+    pub fn take_time(&self, time: Duration) {
+        self.written.lock().takes = time;
+    }
+
+    /// Everything it was asked, with where the file went. Those that are copied as they are do not come here.
+    pub fn asked(&self) -> Vec<(WriteAsk, PathBuf)> {
+        self.written.lock().asked.clone()
+    }
+}
+
+impl FileWriter for FakeWriter {
+    fn write(
+        &self,
+        ask: &WriteAsk,
+        to: &Path,
+        halt: &Halt,
+        progress: &mut dyn FnMut(f32),
+    ) -> Result<(), RecorderError> {
+        let (is_failing, stops, is_wrong, takes) = {
+            let mut written = self.written.lock();
+            written.asked.push((ask.clone(), to.to_owned()));
+            let n = written.asked.len();
+            let stops = written.stops_at.clone().filter(|(at, _)| *at == n);
+            let is_failing = written.fails_at == Some(n);
+            (is_failing, stops, written.is_wrong, written.takes)
+        };
+        let failed = RecorderError::io(format!("saving {}", to.display()));
+        std::fs::write(to, format!("half of {}", ask.file.display())).map_err(failed)?;
+        progress(0.5);
+        if let Some((_, halt)) = stops {
+            halt.set();
+        }
+        let end = Instant::now() + takes;
+        while Instant::now() < end && !halt.is_set() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        if halt.is_set() {
+            return Err(RecorderError::Closed);
+        }
+        if is_failing {
+            return Err(RecorderError::Ffmpeg {
+                what: format!("saving {}", ask.file.display()),
+                message: "no space left".to_owned(),
+            });
+        }
+        let Range { start, end } = ask.range();
+        let (start, end) = (start.as_millis(), end.as_millis());
+        let text = format!("{start} to {end} of {}", ask.file.display());
+        let failed = RecorderError::io(format!("saving {}", to.display()));
+        std::fs::write(to, text).map_err(failed)?;
+        let picture = ask.picture.zip(ask.new_size());
+        let file = FakeFile {
+            picture: picture.map(|(old, size)| PictureInfo {
+                width: size.width,
+                height: size.height,
+                ..old
+            }),
+            sounds: ask.sounds.len(),
+            start: ask.new_start(),
+            end: match is_wrong {
+                true => ask.new_length() / 4,
+                false => ask.new_length(),
+            },
+            ..FakeFile::sound()
+        };
+        self.media.add(to, file);
+        progress(1.0);
+        Ok(())
+    }
 }
 
 /// How many frames a [`FakeSound`] holds: 200 ms.

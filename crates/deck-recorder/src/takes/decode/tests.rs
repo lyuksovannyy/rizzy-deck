@@ -2,7 +2,6 @@ use super::*;
 use crate::encoder::{AudioCodec, AudioFileFormat, BitDepth, SampleRate};
 use crate::takes::fake::{FakeFile, FakeMedia, picture_number};
 use crate::takes::media::SoundInput;
-use std::io::Write as _;
 
 const SECOND: Duration = Duration::from_secs(1);
 const SIZE: CanvasSize = CanvasSize::new(64, 48);

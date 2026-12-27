@@ -1,9 +1,22 @@
 //! The files beside a recording: how it is watched, what is changed about it, and its versions.
 //!
-//! To be written (package 4): versions, and finishing a [`Replacing`] that was interrupted. The signatures
-//! are final.
+//! # Nothing is lost
+//!
+//! New files are made in a folder of their own, a stage, that nobody looks into. Only when all of them are
+//! complete it gets its place, by renaming:
+//!
+//! - **A new version** is one rename of its folder.
+//! - **A version that is replaced** steps aside, the new one takes its place, and then the old one is deleted. If
+//!   the program ends in between, [`TakeStore::open`] brings the old one back or deletes it.
+//! - **The recording** has its files in many places. A list of them is written before the first one is moved. An
+//!   error on the way puts all of them back. If the program ends on the way, [`TakeStore::open`] goes on to
+//!   the end: the new files are complete.
+//!
+//! Every version has a [`Version`] in its folder as well ([`RECORD_FILE`]), from which the list is made again if
+//! [`EDITS_FILE`] is damaged.
 
 use super::edit::Edit;
+use super::take::inside;
 use super::view::TakeView;
 use crate::error::RecorderError;
 use crate::manifest::Manifest;
@@ -12,7 +25,6 @@ use parking_lot::Mutex;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 /// The name of the file with the [`TakeView`], in the folder of the recording.
@@ -25,6 +37,17 @@ pub const VERSIONS_FOLDER: &str = "versions";
 /// the Discord call recorder takes a version for another recording.
 pub const VERSION_FILE: &str = "version.json";
 
+/// The name of the file with the [`Version`], in the folder of the version.
+pub const RECORD_FILE: &str = "saved.json";
+/// Where the files of a recording are changed for others, in its folder.
+const EXCHANGE: &str = ".saving";
+/// The [`Replacing`], in that folder. As long as it is there, it is not decided which files are the right ones.
+const REPLACING_FILE: &str = "replacing.json";
+/// In the folder of a version that is made: the one that is new.
+const NEW_VERSION: &str = ".new";
+
+/// The recordings that are saved now, whose stages are not to be cleared away.
+static SAVING: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 /// Changes to the file with the edits come from the page and from the thread that saves.
 static EDITS: Mutex<()> = Mutex::new(());
 
@@ -59,18 +82,15 @@ impl Version {
     }
 }
 
-/// Files that are taking the places of others. It is written before the first one is moved, so that opening
-/// the recording can finish it if the program ended in between: some files trimmed and others not would be
-/// a recording out of sync.
+/// The files of the recording that are taking the places of those before. It is written beside them before the
+/// first one is moved, so that opening the recording can finish it if the program ended in between: some files
+/// trimmed and others not would be a recording out of sync.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct Replacing {
-    /// The finished new files and where each goes. All are relative to the folder of the recording.
-    pub files: BTreeMap<String, String>,
-    /// Files to delete, of videos and sounds that were left out.
+pub(super) struct Replacing {
+    /// The names of the finished new files, relative to the folder of the recording.
+    pub files: Vec<String>,
+    /// Files to delete, of videos and sounds of which nothing is left.
     pub remove: Vec<String>,
-    /// The version whose files are replaced; `None` for the recording itself.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub version: Option<u32>,
     /// What the manifest says afterwards.
     pub manifest: Manifest,
 }
@@ -91,9 +111,9 @@ pub struct EditsFile {
     pub base: Option<u32>,
     /// The versions, the oldest first.
     pub versions: Vec<Version>,
-    /// Set only while files are replaced.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub replacing: Option<Replacing>,
+    /// How often the recording itself was replaced. What was opened before does not fit it any more.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub replaced: u32,
 }
 
 impl EditsFile {
@@ -108,6 +128,11 @@ impl EditsFile {
     }
 }
 
+#[expect(clippy::trivially_copy_pass_by_ref)] // As serde calls it.
+const fn is_zero(value: &u32) -> bool {
+    *value == 0
+}
+
 impl Default for EditsFile {
     fn default() -> Self {
         Self {
@@ -116,7 +141,7 @@ impl Default for EditsFile {
             draft: Edit::default(),
             base: None,
             versions: Vec::new(),
-            replacing: None,
+            replaced: 0,
         }
     }
 }
@@ -127,6 +152,8 @@ pub struct TakeStore {
     folder: PathBuf,
     keeps_view: bool,
     keeps_edits: bool,
+    /// [`EditsFile::replaced`] when it was opened.
+    replaced: u32,
 }
 
 /// What [`TakeStore::open`] found.
@@ -142,6 +169,9 @@ pub struct OpenedTake {
     pub set_aside: Vec<SetAside>,
     /// Why other files are not used, for the user. These are never written.
     pub problems: Vec<String>,
+    /// Whether the files of the recording were just changed for others, which was interrupted before. The
+    /// manifest has to be read again.
+    pub was_completed: bool,
 }
 
 struct Read<T> {
@@ -155,6 +185,9 @@ impl TakeStore {
     ///
     /// A damaged file is set aside. One of a newer version of this program, or one that cannot be read now,
     /// stays where it is; then changes are not kept.
+    ///
+    /// What was interrupted, by a crash for example, is finished or cleared away, unless the recording is being
+    /// saved right now.
     pub fn open(folder: &Path, is_foreign: bool) -> OpenedTake {
         let mut set_aside = Vec::new();
         let mut problems = Vec::new();
@@ -165,23 +198,45 @@ impl TakeStore {
             &mut set_aside,
             &mut problems,
         );
-        let edits = read(
+        let edits: Read<EditsFile> = read(
             &folder.join(EDITS_FILE),
             EditsFile::SCHEMA,
             is_foreign,
             &mut set_aside,
             &mut problems,
         );
+        let mut store = Self {
+            folder: folder.to_owned(),
+            keeps_view: view.may_write,
+            keeps_edits: edits.may_write,
+            replaced: edits.value.replaced,
+        };
+        let mut edits = edits.value;
+        let mut was_completed = false;
+        if store.keeps_edits {
+            match store.recover(&edits) {
+                Ok(Some(found)) => {
+                    was_completed = found.replaced != edits.replaced;
+                    store.replaced = found.replaced;
+                    edits = found;
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    problems.push(format!(
+                        "What was saved last could not be completed: {error}"
+                    ));
+                    // What is there may be others than those that the edits are for.
+                    store.keeps_edits = false;
+                }
+            }
+        }
         OpenedTake {
-            store: Self {
-                folder: folder.to_owned(),
-                keeps_view: view.may_write,
-                keeps_edits: edits.may_write,
-            },
+            store,
             view: view.value,
-            edits: edits.value,
+            edits,
             set_aside,
             problems,
+            was_completed,
         }
     }
 
@@ -205,7 +260,8 @@ impl TakeStore {
 
     /// Changes the file with the edits as it is on the disk now, and returns what it holds then. This is the
     /// only way to write it, so that a version that was just saved is not lost when the page writes its
-    /// draft. `None` if edits are not kept for this recording.
+    /// draft. `None` if edits are not kept for this recording, or if it was replaced since this was opened: the
+    /// draft would be that of other files.
     pub fn update_edits(
         &self,
         change: impl FnOnce(&mut EditsFile),
@@ -213,21 +269,56 @@ impl TakeStore {
         if !self.keeps_edits {
             return Ok(None);
         }
-        let path = self.folder.join(EDITS_FILE);
         let _turn = EDITS.lock();
-        let mut edits = match fs::load_json(&path) {
-            Ok(edits) => edits,
-            Err(error) if error.is_not_found() => EditsFile::default(),
-            Err(error) => return Err(error.into()),
-        };
+        let mut edits = self.edits_now()?;
+        if edits.replaced != self.replaced {
+            return Ok(None);
+        }
         change(&mut edits);
-        fs::save_json(&path, &edits)?;
+        self.write_edits(&edits)?;
         Ok(Some(edits))
+    }
+
+    fn edits_now(&self) -> Result<EditsFile, RecorderError> {
+        match fs::load_json(self.folder.join(EDITS_FILE)) {
+            Ok(edits) => Ok(edits),
+            Err(error) if error.is_not_found() => Ok(EditsFile::default()),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    fn write_edits(&self, edits: &EditsFile) -> Result<(), RecorderError> {
+        Ok(fs::save_json(self.folder.join(EDITS_FILE), edits)?)
+    }
+
+    /// Whether the files are still those that were there when this was opened.
+    pub(super) fn is_current(&self) -> Result<bool, RecorderError> {
+        let _turn = EDITS.lock();
+        Ok(self.edits_now()?.replaced == self.replaced)
+    }
+
+    /// Goes on with a version, or with the recording for `None`: its changes become the draft, and Save in place
+    /// replaces it. `None` if there is no such version, or if its changes do not fit the recording any more.
+    pub fn edit_version(&self, number: Option<u32>) -> Result<Option<EditsFile>, RecorderError> {
+        let mut is_there = true;
+        let edits = self.update_edits(|edits| {
+            let edit = match number {
+                None => Some(Edit::default()),
+                Some(number) => edits
+                    .version(number)
+                    .and_then(|version| version.edit.clone()),
+            };
+            is_there = edit.is_some();
+            if let Some(edit) = edit {
+                (edits.draft, edits.base) = (edit, number);
+            }
+        })?;
+        Ok(edits.filter(|_| is_there))
     }
 
     /// The folder of a version and its manifest, for [`Take::load`](super::Take::load).
     pub fn version(&self, version: &Version) -> Result<(PathBuf, Manifest), RecorderError> {
-        let folder = self.folder.join(&version.folder);
+        let folder = self.folder_of(version)?;
         let manifest = fs::load_json(folder.join(VERSION_FILE))?;
         Ok((folder, manifest))
     }
@@ -249,12 +340,473 @@ impl TakeStore {
     }
 
     /// Deletes the files of a version for good. If it was being edited, the draft stays and counts for the
-    /// recording.
-    ///
-    /// To be written by package 4.
+    /// recording. If the files cannot be deleted, nothing has changed.
     pub fn delete_version(&self, number: u32) -> Result<Option<EditsFile>, RecorderError> {
-        let _ = number;
-        Err(RecorderError::NotYet("deleting a version"))
+        if !self.keeps_edits {
+            return Err(RecorderError::NotKept);
+        }
+        let _turn = EDITS.lock();
+        let mut edits = self.edits_now()?;
+        let version = edits.version(number);
+        let folder = self.folder_of(version.ok_or(RecorderError::UnknownVersion(number))?)?;
+        // All of it is gone at once, or nothing if a file is open on Windows.
+        let aside = self.aside(number, "deleted");
+        let is_there = folder.exists();
+        if is_there {
+            remove_folder(&aside)?;
+            rename(&folder, &aside)?;
+        }
+        edits.versions.retain(|version| version.number != number);
+        edits.base = edits.base.filter(|base| *base != number);
+        if let Err(error) = self.write_edits(&edits) {
+            if is_there {
+                rename(&aside, &folder)?;
+            }
+            return Err(error);
+        }
+        // What is left is deleted when the recording is opened again.
+        if let Err(error) = remove_folder(&aside) {
+            log::warn!("{error}");
+        }
+        let _ = std::fs::remove_dir(self.folder.join(VERSIONS_FOLDER));
+        Ok(Some(edits))
+    }
+
+    fn folder_of(&self, version: &Version) -> Result<PathBuf, RecorderError> {
+        let folder = inside(&self.folder, &version.folder);
+        let versions = self.folder.join(VERSIONS_FOLDER);
+        let folder = folder.filter(|folder| folder.parent() == Some(&versions));
+        folder.ok_or(RecorderError::UnknownVersion(version.number))
+    }
+
+    /// Where a version is while it is replaced or deleted.
+    fn aside(&self, number: u32, why: &str) -> PathBuf {
+        self.folder
+            .join(VERSIONS_FOLDER)
+            .join(format!(".v{number}.{why}"))
+    }
+
+    /// Everything that is made now is left alone until the result is dropped.
+    pub(super) fn begin_saving(&self) -> Saving {
+        SAVING.lock().push(self.folder.clone());
+        Saving(self.folder.clone())
+    }
+
+    /// An empty folder for the files of a new version, or for others of the version with this number.
+    pub(super) fn stage_version(&self, number: Option<u32>) -> Result<Stage, RecorderError> {
+        let folder = match number {
+            None => self.folder.join(VERSIONS_FOLDER).join(NEW_VERSION),
+            Some(number) => self.aside(number, "new"),
+        };
+        Stage::new(folder.clone(), folder)
+    }
+
+    /// The same for other files of the recording itself.
+    pub(super) fn stage_recording(&self) -> Result<Stage, RecorderError> {
+        let all = self.folder.join(EXCHANGE);
+        Stage::new(all.join("new"), all)
+    }
+
+    /// Makes a version of the files in `stage`, with the next number.
+    pub(super) fn add_version(
+        &self,
+        stage: &Stage,
+        mut version: Version,
+    ) -> Result<u32, RecorderError> {
+        let _turn = EDITS.lock();
+        let mut edits = self.edits_now()?;
+        let known = self
+            .found_versions()
+            .into_iter()
+            .map(|(number, _)| number + 1);
+        let number = known.fold(edits.next_version.max(2), u32::max);
+        version.number = number;
+        version.folder = format!("{VERSIONS_FOLDER}/v{number}");
+        let folder = self.folder_of(&version)?;
+        fs::save_json(stage.folder.join(RECORD_FILE), &version)?;
+        rename(&stage.folder, &folder)?;
+        // From now on this is what the user goes on with, unless something was changed meanwhile.
+        if version.edit.as_ref() == Some(&edits.draft) {
+            edits.base = Some(number);
+        }
+        edits.next_version = number + 1;
+        edits.versions.push(version);
+        if let Err(error) = self.write_edits(&edits) {
+            // Back to where it is cleared away.
+            rename(&folder, &stage.folder)?;
+            return Err(error);
+        }
+        Ok(number)
+    }
+
+    /// Puts the files in `stage` in the place of those of a version. `version` is what is known about them; the
+    /// name stays.
+    pub(super) fn replace_version(
+        &self,
+        stage: &Stage,
+        mut version: Version,
+    ) -> Result<(), RecorderError> {
+        let _turn = EDITS.lock();
+        let number = version.number;
+        let mut edits = self.edits_now()?;
+        let mut known = edits.versions.iter_mut();
+        let known = known.find(|known| known.number == number);
+        let known = known.ok_or(RecorderError::UnknownVersion(number))?;
+        version.name = known.name.take();
+        version.folder.clone_from(&known.folder);
+        let folder = self.folder_of(&version)?;
+        fs::save_json(stage.folder.join(RECORD_FILE), &version)?;
+        *known = version;
+
+        let old = self.aside(number, "old");
+        remove_folder(&old)?;
+        let had_files = folder.exists();
+        if had_files {
+            rename(&folder, &old)?;
+        }
+        let placed = rename(&stage.folder, &folder);
+        let written = placed.and_then(|()| {
+            self.write_edits(&edits)
+                .inspect_err(|_| undo(rename(&folder, &stage.folder)))
+        });
+        if let Err(error) = written {
+            if had_files {
+                undo(rename(&old, &folder));
+            }
+            return Err(error);
+        }
+        if let Err(error) = remove_folder(&old) {
+            log::warn!("{error}");
+        }
+        Ok(())
+    }
+
+    /// Puts the files in `stage` in the place of those of the recording. After an error all of the old ones are
+    /// where they were. The versions stay, but nobody can go on editing them.
+    pub(super) fn replace_recording(
+        &self,
+        stage: &Stage,
+        replacing: Replacing,
+    ) -> Result<(), RecorderError> {
+        let _turn = EDITS.lock();
+        let mut edits = self.edits_now()?;
+        for name in &replacing.files {
+            // Later, one that is not there counts as moved.
+            let (new, ..) = self.exchanged(name)?;
+            new.metadata().map_err(cannot("read", &new))?;
+        }
+        // For the way back.
+        let old_manifest = Manifest::load(&self.folder)?;
+        let before = edits.clone();
+        let journal = stage.root.join(REPLACING_FILE);
+        fs::save_json(&journal, &replacing)?;
+        let Err(error) = self.exchange(&mut edits, &replacing) else {
+            return Ok(());
+        };
+        log::warn!("the old files are put back: {error}");
+        // If this fails, opening the recording goes on to the end instead, and the stage stays for that.
+        self.put_back(&replacing, &old_manifest)?;
+        if edits.replaced != before.replaced {
+            undo(self.write_edits(&before));
+        }
+        std::fs::remove_file(&journal).map_err(cannot("delete", &journal))?;
+        Err(error)
+    }
+
+    /// Moves the files, or those that were not moved yet, and writes down that it is done.
+    fn exchange(&self, edits: &mut EditsFile, replacing: &Replacing) -> Result<(), RecorderError> {
+        for name in &replacing.files {
+            let (new, old, place) = self.exchanged(name)?;
+            if !new.exists() {
+                // It was moved before.
+                continue;
+            }
+            if place.exists() && !old.exists() {
+                rename(&place, &old)?;
+            }
+            rename(&new, &place)?;
+        }
+        for name in &replacing.remove {
+            let (_, old, place) = self.exchanged(name)?;
+            if place.exists() {
+                rename(&place, &old)?;
+            }
+        }
+        replacing.manifest.save(&self.folder)?;
+
+        for version in &mut edits.versions {
+            version.edit = None;
+        }
+        (edits.draft, edits.base) = (Edit::default(), None);
+        edits.replaced += 1;
+        self.write_edits(edits)?;
+
+        // The rest is only to be tidy.
+        for name in &replacing.remove {
+            // Fails while there is something else in it.
+            if let Some(folder) = inside(&self.folder, name).as_deref().and_then(Path::parent)
+                && folder != self.folder
+            {
+                let _ = std::fs::remove_dir(folder);
+            }
+        }
+        for version in &edits.versions {
+            let record = self
+                .folder_of(version)
+                .map(|folder| folder.join(RECORD_FILE));
+            let written = record.and_then(|record| Ok(fs::save_json(record, version)?));
+            if let Err(error) = written {
+                log::warn!("{error}");
+            }
+        }
+        let exchange = self.folder.join(EXCHANGE);
+        let journal = exchange.join(REPLACING_FILE);
+        // Without it the old files are only something to delete. If it stays, all of this is done once more.
+        let done = std::fs::remove_file(&journal).map_err(cannot("delete", &journal));
+        if let Err(error) = done.and_then(|()| remove_folder(&exchange)) {
+            log::warn!("{error}");
+        }
+        Ok(())
+    }
+
+    /// Where a file of [`Replacing`] is before, where the one that it replaces goes, and its place.
+    fn exchanged(&self, name: &str) -> Result<(PathBuf, PathBuf, PathBuf), RecorderError> {
+        let all = self.folder.join(EXCHANGE);
+        let find = |folder: &Path| {
+            inside(folder, name).ok_or_else(|| RecorderError::BadFile {
+                file: all.join(REPLACING_FILE),
+                problem: format!("it names {name:?}"),
+            })
+        };
+        Ok((
+            find(&all.join("new"))?,
+            find(&all.join("old"))?,
+            find(&self.folder)?,
+        ))
+    }
+
+    /// Undoes [`Self::exchange`], however far it came.
+    fn put_back(&self, replacing: &Replacing, manifest: &Manifest) -> Result<(), RecorderError> {
+        for name in &replacing.files {
+            let (new, _, place) = self.exchanged(name)?;
+            if !new.exists() && place.exists() {
+                rename(&place, &new)?;
+            }
+        }
+        for name in replacing.files.iter().chain(&replacing.remove) {
+            let (_, old, place) = self.exchanged(name)?;
+            if old.exists() {
+                rename(&old, &place)?;
+            }
+        }
+        manifest.save(&self.folder)
+    }
+
+    /// The versions that are on the disk, with what their folders say about them.
+    fn found_versions(&self) -> Vec<(u32, PathBuf)> {
+        let entries = std::fs::read_dir(self.folder.join(VERSIONS_FOLDER));
+        let entries = entries.into_iter().flatten().flatten();
+        let found = entries.filter_map(|entry| {
+            let name = entry.file_name();
+            let number = name.to_str()?.strip_prefix('v')?.parse().ok()?;
+            Some((number, entry.path()))
+        });
+        found.collect()
+    }
+
+    /// Finishes or clears away what was interrupted, and finds versions that are not in the list. Returns the
+    /// new contents of the file, if there are some.
+    fn recover(&self, edits: &EditsFile) -> Result<Option<EditsFile>, RecorderError> {
+        // Held to the end, so that nobody begins to save meanwhile.
+        let saving = SAVING.lock();
+        if saving.contains(&self.folder) {
+            return Ok(None);
+        }
+        let _turn = EDITS.lock();
+        let mut edits = edits.clone();
+        let mut has_changed = false;
+        let exchange = self.folder.join(EXCHANGE);
+        match fs::load_json(exchange.join(REPLACING_FILE)) {
+            Ok(replacing) => {
+                self.exchange(&mut edits, &replacing)?;
+                has_changed = true;
+            }
+            Err(error) if error.is_not_found() => remove_folder(&exchange)?,
+            Err(error) => return Err(error.into()),
+        }
+
+        let entries = std::fs::read_dir(self.folder.join(VERSIONS_FOLDER));
+        for entry in entries.into_iter().flatten().flatten() {
+            let (name, path) = (entry.file_name(), entry.path());
+            let Some(name) = name.to_str().and_then(|name| name.strip_prefix('.')) else {
+                continue;
+            };
+            let of = name.strip_prefix('v').and_then(|name| name.split_once('.'));
+            let of = of.and_then(|(number, why)| Some((number.parse::<u32>().ok()?, why)));
+            match of {
+                Some((number, "old")) => {
+                    let place = self.folder.join(VERSIONS_FOLDER).join(format!("v{number}"));
+                    if !place.exists() {
+                        rename(&path, &place)?;
+                    }
+                }
+                Some((number, "deleted")) => {
+                    let count = edits.versions.len();
+                    edits.versions.retain(|version| version.number != number);
+                    has_changed |= edits.versions.len() != count;
+                    edits.base = edits.base.filter(|base| *base != number);
+                }
+                Some((_, "new")) => {}
+                _ if format!(".{name}") == NEW_VERSION => {}
+                // Not ours.
+                _ => continue,
+            }
+            remove_folder(&path)?;
+        }
+        for (number, folder) in self.found_versions() {
+            has_changed |= Self::relist(&mut edits, number, &folder);
+        }
+        edits.versions.sort_by_key(|version| version.number);
+        if has_changed {
+            self.write_edits(&edits)?;
+        }
+        Ok(has_changed.then_some(edits))
+    }
+
+    /// Corrects what the list says about a version that is there. True if something changed.
+    fn relist(edits: &mut EditsFile, number: u32, folder: &Path) -> bool {
+        let record: Option<Version> = fs::load_json(folder.join(RECORD_FILE)).ok();
+        let known = edits
+            .versions
+            .iter_mut()
+            .find(|version| version.number == number);
+        let new = match (known, record) {
+            // Its files were replaced, and the program ended before that was written down.
+            (Some(known), Some(record)) if record.created_unix_ms > known.created_unix_ms => {
+                let name = known.name.take();
+                *known = Version {
+                    number,
+                    name,
+                    folder: known.folder.clone(),
+                    ..record
+                };
+                return true;
+            }
+            (Some(_), _) => return false,
+            (None, Some(record)) => record,
+            (None, None) => {
+                let Ok(manifest) = fs::load_json::<Manifest>(folder.join(VERSION_FILE)) else {
+                    return false;
+                };
+                Version {
+                    number,
+                    name: None,
+                    folder: String::new(),
+                    created_unix_ms: manifest.created_unix_ms,
+                    bytes: manifest.tracks.iter().map(|track| track.bytes).sum(),
+                    duration_ms: manifest.duration_ms,
+                    edit: None,
+                }
+            }
+        };
+        edits.versions.push(Version {
+            number,
+            folder: format!("{VERSIONS_FOLDER}/v{number}"),
+            ..new
+        });
+        edits.next_version = edits.next_version.max(number + 1);
+        true
+    }
+}
+
+/// While this is there, the recording in this folder is saved.
+#[derive(Debug)]
+pub(super) struct Saving(PathBuf);
+
+impl Drop for Saving {
+    fn drop(&mut self) {
+        let mut saving = SAVING.lock();
+        if let Some(at) = saving.iter().position(|folder| *folder == self.0) {
+            saving.swap_remove(at);
+        }
+    }
+}
+
+/// A folder for files that are made. What is still in it when this is dropped is deleted, unless files of the
+/// recording may be among it.
+#[derive(Debug)]
+pub(super) struct Stage {
+    pub folder: PathBuf,
+    /// What is deleted: it, or the folder around it.
+    root: PathBuf,
+}
+
+impl Stage {
+    fn new(folder: PathBuf, root: PathBuf) -> Result<Self, RecorderError> {
+        let journal = root.join(REPLACING_FILE);
+        if journal.exists() {
+            return Err(RecorderError::BadFile {
+                file: journal,
+                problem: "an earlier change was not completed".to_owned(),
+            });
+        }
+        remove_folder(&root)?;
+        let stage = Self { folder, root };
+        std::fs::create_dir_all(&stage.folder).map_err(cannot("make", &stage.folder))?;
+        Ok(stage)
+    }
+
+    /// One beside the place where its files will be.
+    pub fn at(folder: PathBuf) -> Result<Self, RecorderError> {
+        Self::new(folder.clone(), folder)
+    }
+}
+
+impl Drop for Stage {
+    fn drop(&mut self) {
+        if self.root.join(REPLACING_FILE).exists() {
+            return;
+        }
+        if let Err(error) = remove_folder(&self.root) {
+            log::warn!("{error}");
+        }
+        // The folder for versions, if there is none. It fails while there is something in it.
+        if let Some(parent) = self.root.parent()
+            && parent
+                .file_name()
+                .is_some_and(|name| name == VERSIONS_FOLDER)
+        {
+            let _ = std::fs::remove_dir(parent);
+        }
+    }
+}
+
+fn cannot(what: &str, path: &Path) -> impl FnOnce(std::io::Error) -> RecorderError {
+    RecorderError::io(format!("cannot {what} {}", path.display()))
+}
+
+/// Something that goes back after an error, which is the one to be told.
+fn undo(result: Result<(), RecorderError>) {
+    if let Err(error) = result {
+        log::error!("{error}");
+    }
+}
+
+/// Moves a file or folder, over a file if there is one, and makes the folders above its new place.
+pub(super) fn rename(from: &Path, to: &Path) -> Result<(), RecorderError> {
+    if let Some(folder) = to.parent() {
+        std::fs::create_dir_all(folder).map_err(cannot("make", folder))?;
+    }
+    std::fs::rename(from, to).map_err(cannot("replace", to))
+}
+
+/// Deletes a folder with everything in it, if it is there.
+fn remove_folder(folder: &Path) -> Result<(), RecorderError> {
+    match std::fs::remove_dir_all(folder) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+            Err(cannot("delete", folder)(error))
+        }
+        _ => Ok(()),
     }
 }
 
@@ -395,5 +947,272 @@ mod tests {
         assert!(!store.save_view(&TakeView::default()).unwrap());
         assert_eq!(store.update_edits(|_| {}).unwrap(), None);
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+        let error = store.delete_version(2).unwrap_err();
+        assert!(matches!(error, RecorderError::NotKept), "{error}");
+    }
+
+    fn write(path: PathBuf, text: &str) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+
+    fn text(path: PathBuf) -> String {
+        std::fs::read_to_string(&path).unwrap_or_else(|_| "nothing".to_owned())
+    }
+
+    fn manifest(length: u64) -> Manifest {
+        let text = format!(
+            r#"{{"kind": "recording", "call_type": "server", "date": "", "created_unix_ms": 0,
+            "duration_ms": {length}, "full_audio": null, "tracks": []}}"#
+        );
+        serde_json::from_str(&text).unwrap()
+    }
+
+    /// A version as it is saved, with a file whose contents are `what`.
+    fn save(store: &TakeStore, what: &str) -> u32 {
+        let stage = store.stage_version(None).unwrap();
+        write(stage.folder.join("a.mkv"), what);
+        fs::save_json(stage.folder.join(VERSION_FILE), &manifest(5)).unwrap();
+        store.add_version(&stage, version(0)).unwrap()
+    }
+
+    fn numbers(edits: &EditsFile) -> Vec<u32> {
+        edits
+            .versions
+            .iter()
+            .map(|version| version.number)
+            .collect()
+    }
+
+    fn entries(folder: PathBuf) -> usize {
+        std::fs::read_dir(folder).map_or(0, Iterator::count)
+    }
+
+    #[test]
+    fn numbers_count_up_and_are_not_used_twice() {
+        let dir = tempfile::tempdir().unwrap();
+        let versions = dir.path().join(VERSIONS_FOLDER);
+        let store = TakeStore::open(dir.path(), false).store;
+        assert_eq!([save(&store, "two"), save(&store, "three")], [2, 3]);
+        let edits = store.delete_version(3).unwrap().unwrap();
+        // It was being edited, as what was saved last.
+        assert_eq!((numbers(&edits), edits.base), (vec![2], None));
+        assert_eq!(save(&store, "four"), 4);
+        assert_eq!(entries(versions.clone()), 2);
+        assert_eq!(text(versions.join("v4/a.mkv")), "four");
+        let error = store.delete_version(3).unwrap_err();
+        assert!(matches!(error, RecorderError::UnknownVersion(3)), "{error}");
+
+        // Going on with one of them.
+        let begin = |edits: &mut EditsFile| edits.draft.start_ms = 77;
+        store.update_edits(begin).unwrap();
+        let edits = store.edit_version(Some(2)).unwrap().unwrap();
+        assert_eq!((edits.base, edits.draft.start_ms), (Some(2), 0));
+        assert_eq!(store.edit_version(Some(9)).unwrap(), None);
+        store.update_edits(begin).unwrap();
+        // The draft is not that of the version any more.
+        save(&store, "five");
+        let edits = store.edit_version(None).unwrap().unwrap();
+        assert_eq!((edits.base, edits.draft), (None, Edit::default()));
+
+        for number in [2, 4, 5] {
+            store.delete_version(number).unwrap();
+        }
+        assert!(!versions.exists());
+        assert_eq!(save(&store, "six"), 6);
+    }
+
+    #[test]
+    fn versions_are_found_again_without_their_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = TakeStore::open(dir.path(), false).store;
+        save(&store, "two");
+        save(&store, "three");
+        let v3 = dir.path().join("versions/v3");
+        std::fs::remove_file(v3.join(RECORD_FILE)).unwrap();
+        std::fs::write(dir.path().join(EDITS_FILE), "{ not at all").unwrap();
+        let opened = TakeStore::open(dir.path(), false);
+        assert_eq!(opened.set_aside.len(), 1);
+        assert_eq!(text(opened.set_aside[0].kept.clone()), "{ not at all");
+        assert_eq!(
+            (numbers(&opened.edits), opened.edits.next_version),
+            (vec![2, 3], 4)
+        );
+        // Its record had the changes, and that of the other is gone.
+        let edits: Vec<_> = opened
+            .edits
+            .versions
+            .iter()
+            .map(|v| v.edit.is_some())
+            .collect();
+        assert_eq!(edits, [true, false]);
+        let (folder, manifest) = opened.store.version(&opened.edits.versions[1]).unwrap();
+        assert_eq!((folder, manifest.duration_ms), (v3, 5));
+        // They are in the list again, and that is all.
+        let again = TakeStore::open(dir.path(), false);
+        assert_eq!(again.edits, opened.edits);
+        assert_eq!(save(&again.store, "four"), 4);
+
+        // Nobody can lead out of the folder.
+        let mut outside = opened.edits.versions[0].clone();
+        for folder in ["..", "../x", "versions/../..", "/tmp", "versions", "a/b"] {
+            folder.clone_into(&mut outside.folder);
+            assert!(opened.store.version(&outside).is_err(), "{folder}");
+        }
+    }
+
+    #[test]
+    fn a_version_that_was_being_changed_is_the_old_or_the_new_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let versions = dir.path().join(VERSIONS_FOLDER);
+        let store = TakeStore::open(dir.path(), false).store;
+        save(&store, "old");
+        store.rename_version(2, Some("Mine".into())).unwrap();
+        let mut newer = Version {
+            created_unix_ms: 2,
+            bytes: 50,
+            ..version(2)
+        };
+
+        // It ended before the new one was in its place: once before the old one moved, and once after.
+        for has_moved in [false, true] {
+            write(versions.join(".v2.new/a.mkv"), "new");
+            write(versions.join(".new/a.mkv"), "a third");
+            if has_moved {
+                rename(&versions.join("v2"), &versions.join(".v2.old")).unwrap();
+            }
+            let opened = TakeStore::open(dir.path(), false);
+            assert_eq!(opened.edits.versions[0].bytes, 2);
+            assert_eq!(text(versions.join("v2/a.mkv")), "old");
+            assert_eq!(entries(versions.clone()), 1);
+        }
+        // And after that, before it was written down.
+        rename(&versions.join("v2"), &versions.join(".v2.old")).unwrap();
+        write(versions.join("v2/a.mkv"), "new");
+        fs::save_json(versions.join("v2").join(RECORD_FILE), &newer).unwrap();
+        let opened = TakeStore::open(dir.path(), false);
+        let found = &opened.edits.versions[0];
+        assert_eq!((found.bytes, found.title().as_str()), (50, "Mine"));
+        assert_eq!(text(versions.join("v2/a.mkv")), "new");
+        assert_eq!(entries(versions.clone()), 1);
+
+        // The same without an interruption.
+        let stage = store.stage_version(Some(2)).unwrap();
+        write(stage.folder.join("a.mkv"), "newest");
+        newer.created_unix_ms = 3;
+        store.replace_version(&stage, newer).unwrap();
+        drop(stage);
+        assert_eq!(text(versions.join("v2/a.mkv")), "newest");
+        assert_eq!(entries(versions.clone()), 1);
+        let opened = TakeStore::open(dir.path(), false);
+        assert_eq!(opened.edits.versions[0].title(), "Mine");
+
+        // While it was deleted.
+        rename(&versions.join("v2"), &versions.join(".v2.deleted")).unwrap();
+        let opened = TakeStore::open(dir.path(), false);
+        assert_eq!(numbers(&opened.edits), [0; 0]);
+        assert_eq!(entries(versions), 0);
+    }
+
+    #[test]
+    fn a_stage_is_left_alone_while_it_is_filled() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = TakeStore::open(dir.path(), false).store;
+        let saving = store.begin_saving();
+        let stage = store.stage_version(None).unwrap();
+        TakeStore::open(dir.path(), false);
+        assert!(stage.folder.exists());
+        drop(saving);
+        TakeStore::open(dir.path(), false);
+        assert!(!stage.folder.exists());
+    }
+
+    /// However far the exchange of the files came when the program ended, opening the recording finishes it.
+    #[test]
+    fn a_recording_that_was_being_replaced_is_finished() {
+        let names = ["Screen/a.mkv", "Screen 2/b.mkv", "new name.mkv"];
+        for steps in 0..=8 {
+            let dir = tempfile::tempdir().unwrap();
+            let folder = dir.path();
+            for name in [
+                "Screen/a.mkv",
+                "Screen 2/b.mkv",
+                "Music/c.flac",
+                "Mic/d.flac",
+            ] {
+                write(folder.join(name), "old");
+            }
+            manifest(10).save(folder).unwrap();
+            let store = TakeStore::open(folder, false).store;
+            save(&store, "a version");
+            store
+                .update_edits(|edits| edits.draft.start_ms = 9)
+                .unwrap();
+            let stage = store.stage_recording().unwrap();
+            for name in names {
+                write(stage.folder.join(name), "new");
+            }
+            let replacing = Replacing {
+                files: names.map(String::from).into(),
+                remove: vec!["Music/c.flac".into()],
+                manifest: manifest(5),
+            };
+            fs::save_json(stage.root.join(REPLACING_FILE), &replacing).unwrap();
+            let old = |name: &str| (folder.join(name), stage.root.join("old").join(name));
+            let new = |name: &str| (stage.folder.join(name), folder.join(name));
+            let moves = [
+                old(names[0]),
+                new(names[0]),
+                old(names[1]),
+                new(names[1]),
+                new(names[2]),
+                old("Music/c.flac"),
+            ];
+            for (from, to) in moves.iter().take(steps) {
+                rename(from, to).unwrap();
+            }
+            if steps >= 7 {
+                manifest(5).save(folder).unwrap();
+            }
+            if steps >= 8 {
+                // Everything was done but for clearing up.
+                let done = |edits: &mut EditsFile| {
+                    edits.draft = Edit::default();
+                    edits.replaced = 1;
+                };
+                store.update_edits(done).unwrap();
+            }
+            // The files of the recording are safe there, however this ends.
+            let root = stage.root.clone();
+            drop(stage);
+            assert!(root.exists());
+            assert!(store.stage_recording().is_err());
+
+            let opened = TakeStore::open(folder, false);
+            assert!(
+                opened.was_completed && opened.problems.is_empty(),
+                "{steps}"
+            );
+            for name in names {
+                assert_eq!(text(folder.join(name)), "new", "{name} after {steps}");
+            }
+            assert_eq!(text(folder.join("Mic/d.flac")), "old");
+            assert!(!folder.join("Music").exists() && !root.exists());
+            assert_eq!(Manifest::load(folder).unwrap().duration_ms, 5);
+            assert_eq!(opened.edits.draft, Edit::default());
+            assert_eq!(opened.edits.versions[0].edit, None);
+            assert_eq!(text(folder.join("versions/v2/a.mkv")), "a version");
+            // Whoever opened it before cannot write changes to files that are gone.
+            assert_eq!(
+                store
+                    .update_edits(|edits| edits.draft.start_ms = 9)
+                    .unwrap(),
+                None
+            );
+            assert!(!store.is_current().unwrap() && opened.store.is_current().unwrap());
+            let again = TakeStore::open(folder, false);
+            assert!(!again.was_completed);
+            assert_eq!(again.edits, opened.edits);
+        }
     }
 }
