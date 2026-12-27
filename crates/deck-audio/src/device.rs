@@ -6,8 +6,8 @@ use deck_core::media::AudioFormat;
 use serde::{Deserialize, Serialize};
 use std::any::Any;
 use std::fmt;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 /// Names a device across restarts: the audio host, a colon, and the host's own stable name.
@@ -175,6 +175,12 @@ pub trait Backend: Send {
         false
     }
 
+    /// Whether an input is known to deliver audio at the moment, as of the last
+    /// [listing](Self::devices). A recording of it that may pause has died if it gets nothing all the same.
+    fn is_delivering(&self, _: &DeviceId) -> bool {
+        false
+    }
+
     /// The format a stream on this device should use.
     fn format(&mut self, id: &DeviceId, direction: Direction) -> Result<AudioFormat, AudioError>;
 
@@ -248,6 +254,10 @@ pub struct StreamHealth {
     thread: AtomicI64,
     /// Whether it is normal that no audio comes for a while.
     pausing: AtomicBool,
+    /// Whether the system has yet to say that the stream exists.
+    opening: AtomicBool,
+    /// Why it never came to exist.
+    refusal: OnceLock<String>,
 }
 
 impl StreamHealth {
@@ -265,6 +275,32 @@ impl StreamHealth {
     /// stream that has died.
     pub fn set_pausing(&self) {
         self.pausing.store(true, Ordering::Relaxed);
+    }
+
+    /// The stream was asked for, and the answer is still to come: [`Self::set_open`] or
+    /// [`Self::refuse`]. Until then it does not count as running. To be called before the stream is
+    /// handed over.
+    pub fn set_opening(&self) {
+        self.opening.store(true, Ordering::Release);
+    }
+
+    /// The system has opened the stream.
+    pub fn set_open(&self) {
+        self.opening.store(false, Ordering::Release);
+    }
+
+    /// The system did not open the stream, for this reason. Not for a stream that runs: it allocates.
+    pub fn refuse(&self, reason: &AudioError) {
+        let _ = self.refusal.set(reason.to_string());
+        self.report_fault(StreamFault::Error);
+    }
+
+    pub(crate) fn is_opening(&self) -> bool {
+        self.opening.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn refusal(&self) -> Option<&str> {
+        self.refusal.get().map(String::as_str)
     }
 
     pub(crate) fn may_pause(&self) -> bool {
