@@ -15,7 +15,8 @@
 //!
 //! logind also tells when another session is in front and when the computer goes to sleep. "Locked" from
 //! any of them closes; "unlocked" needs all. If one stops to answer, that is not known, which closes
-//! as well.
+//! as well. Hibernation writes all of the memory to the disk, so logind is asked to wait with the sleep
+//! until everything has been wiped.
 //!
 //! Password fields are not told on Linux.
 
@@ -27,7 +28,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use zbus::blocking::{Connection, MessageIterator, connection, fdo::DBusProxy};
 use zbus::message::{Message, Type};
-use zbus::zvariant::{ObjectPath, OwnedObjectPath, OwnedValue, Value};
+use zbus::zvariant::{ObjectPath, OwnedFd, OwnedObjectPath, OwnedValue, Value};
 use zbus::{MatchRule, names::BusName};
 
 /// How long a service may take to answer. It is asked right before a fix.
@@ -172,6 +173,28 @@ struct Buses {
     path: OwnedObjectPath,
     locks: Arc<Mutex<Locks>>,
     reporter: Reporter,
+    delay: Arc<Mutex<Delay>>,
+}
+
+/// While it has the file, the computer waits a moment before it sleeps.
+#[derive(Default)]
+struct Delay {
+    _file: Option<OwnedFd>,
+}
+
+impl Delay {
+    fn take(system: &Connection) -> zbus::Result<Self> {
+        let why = "Forgets what was typed before the computer sleeps";
+        let reply = system.call_method(
+            Some(LOGIND),
+            LOGIND_PATH,
+            Some(MANAGER),
+            "Inhibit",
+            &("sleep", deck_core::APP_NAME, why, "delay"),
+        )?;
+        let file = reply.body().deserialize()?;
+        Ok(Self { _file: Some(file) })
+    }
 }
 
 /// Asks KDE's screen saver service and logind.
@@ -261,6 +284,7 @@ impl Buses {
             path,
             locks: Arc::default(),
             reporter,
+            delay: Arc::default(),
         }))
     }
 
@@ -270,14 +294,28 @@ impl Buses {
             let messages = MessageIterator::from(bus);
             let path = self.path.to_owned();
             let (locks, reporter) = (self.locks.clone(), self.reporter.clone());
+            let (delay, system) = (self.delay.clone(), self.system.clone());
             std::thread::Builder::new()
                 .name("typing-lock".into())
                 .spawn(move || {
                     for message in messages {
                         // The end of the connection comes as an error.
                         let Ok(message) = message else { break };
-                        if let Some(signal) = read(&message, path.as_str()) {
-                            tell(&locks, &reporter, |it| it.signal(signal, Instant::now()));
+                        let Some(signal) = read(&message, path.as_str()) else {
+                            continue;
+                        };
+                        let sleeps = match signal {
+                            Signal::Sleeps(sleeps) => Some(sleeps),
+                            _ => None,
+                        };
+                        // Everything is wiped when this returns.
+                        tell(&locks, &reporter, |it| it.signal(signal, Instant::now()));
+                        match sleeps {
+                            Some(true) => *delay.lock() = Delay::default(),
+                            Some(false) => {
+                                *delay.lock() = Delay::take(&system).unwrap_or_default();
+                            }
+                            None => {}
                         }
                     }
                     tell(&locks, &reporter, |it| {
@@ -349,6 +387,7 @@ impl Guard for LockScreen {
         let buses = Buses::open(reporter).ok().flatten();
         let buses = buses.ok_or(Setup::LockUnknown)?;
         buses.listen().map_err(|error| Setup::from_error(&error))?;
+        *buses.delay.lock() = Delay::take(&buses.system).map_err(|_| Setup::LockUnknown)?;
         // Only after the signals, so that no change is missed.
         buses.ask();
         self.0 = Some(buses);

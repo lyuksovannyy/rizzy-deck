@@ -95,6 +95,9 @@ impl Levels for TableLevels {
             AltGr::Both => held.alt(),
         };
         let is_alt = held.alt() && !alt_gr;
+        // Windows presses the left Ctrl together with AltGr.
+        let is_alt_gr = alt_gr && self.alt_gr == AltGr::Right;
+        let is_ctrl = held.ctrl() && !(is_alt_gr && !self.held.contains(&Key::ControlRight));
         let level = Level::new(held.shift(), alt_gr);
         let character = self.table().and_then(|table| {
             let level = table.level(key, held.shift(), alt_gr, self.caps_lock);
@@ -103,7 +106,7 @@ impl Levels for TableLevels {
         let press = Press {
             level,
             caps_lock: self.caps_lock,
-            is_command: held.ctrl() || held.meta() || is_alt,
+            is_command: is_ctrl || held.meta() || is_alt,
             is_latched: false,
             character,
         };
@@ -197,6 +200,9 @@ mod tests {
         levels.press(Key::AltRight);
         let press = levels.press(Key::E);
         assert!(press.character == Some('€') && !press.is_command);
+        levels.press(Key::ControlLeft);
+        assert!(!levels.press(Key::E).is_command, "as Windows does it");
+        levels.release(Key::ControlLeft);
         levels.release(Key::AltRight);
         assert!(!levels.set_layout(3), "an input method");
     }

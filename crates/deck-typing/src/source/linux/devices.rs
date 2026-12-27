@@ -272,8 +272,7 @@ mod tests {
     #[test]
     #[cfg(target_pointer_width = "64")]
     fn a_readable_gamepad_does_not_hide_that_the_keyboard_is_not() {
-        // SAFETY: always succeeds.
-        if unsafe { libc::geteuid() } == 0 {
+        if sys::groups().contains(&0) {
             return; // Root can read everything.
         }
         // From a real machine: only the first two are open to every program.

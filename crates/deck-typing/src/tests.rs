@@ -680,6 +680,25 @@ fn no_real_keyboard_in_a_test() {
     assert!(matches!(typing.status(), Status::NeedsSetup(_)));
 }
 
+#[test]
+fn it_sleeps_while_there_is_nothing_to_do() {
+    let keyboard = FakeSource::new();
+    let layouts = Arc::new(FakeLayouts::new(vec![us(), ru()]));
+    let (source, guard) = (Box::new(keyboard.clone()), Box::new(keyboard.clone()));
+    // With the time of the computer.
+    let clock = Clock::real();
+    let typing = Typing::with(source, guard, Some(layouts), OwnInput::default(), clock);
+    typing.set_enabled(true);
+    typing.set_situation(at(window("a")));
+    typing.settle();
+    keyboard.tap(Key::G);
+    typing.settle();
+    let rounds = || typing.shared().core.lock().rounds;
+    let before = rounds();
+    std::thread::sleep(millis(500));
+    assert!(rounds() - before < 10, "{}", rounds() - before);
+}
+
 // The deck itself.
 
 #[test]

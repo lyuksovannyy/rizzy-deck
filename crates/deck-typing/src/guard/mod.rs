@@ -10,6 +10,12 @@
 
 #[cfg(target_os = "linux")]
 mod linux;
+#[cfg(target_os = "macos")]
+#[expect(unsafe_code, reason = "calls macOS")]
+mod macos;
+#[cfg(windows)]
+#[expect(unsafe_code, reason = "calls Windows")]
+mod windows;
 
 use crate::Setup;
 use crate::Shared;
@@ -70,15 +76,19 @@ impl Reporter {
 pub(crate) fn open() -> Box<dyn Guard> {
     #[cfg(target_os = "linux")]
     return Box::new(linux::LockScreen::default());
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
+    return Box::new(windows::SessionLock::default());
+    #[cfg(target_os = "macos")]
+    return Box::new(macos::SessionLock::default());
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     Box::new(Missing)
 }
 
 /// Where nothing tells when the screen is locked.
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 struct Missing;
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 impl Guard for Missing {
     fn access(&self) -> Result<(), Setup> {
         Err(Setup::LockUnknown)

@@ -6,12 +6,20 @@
 //! | Windows | raw input | not run on this OS yet |
 //! | macOS | an event tap that only listens | not run on this OS yet |
 
+#[cfg(any(target_os = "macos", windows, test))]
+mod down;
 #[cfg(any(test, feature = "testing"))]
 mod fake;
 #[cfg(target_os = "linux")]
 mod linux;
+#[cfg(target_os = "macos")]
+#[expect(unsafe_code, reason = "calls macOS")]
+mod macos;
 #[cfg(any(target_os = "macos", test))]
 mod macos_events;
+#[cfg(windows)]
+#[expect(unsafe_code, reason = "calls Windows")]
+mod windows;
 #[cfg(any(windows, test))]
 mod windows_events;
 
@@ -102,7 +110,7 @@ pub(crate) enum Input {
     Lost,
 }
 
-#[cfg(any(test, target_os = "macos", windows))]
+#[cfg(test)]
 impl Input {
     pub(crate) fn key(key: Key, down: bool) -> Self {
         Self::Key {
@@ -121,7 +129,11 @@ pub(crate) fn open() -> Box<dyn KeySource> {
     }
     #[cfg(target_os = "linux")]
     return Box::new(linux::Evdev::default());
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
+    return Box::new(windows::RawInput::default());
+    #[cfg(target_os = "macos")]
+    return Box::new(macos::EventTap::default());
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     Box::new(Missing(Setup::Unsupported))
 }
 

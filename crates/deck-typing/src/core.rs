@@ -2,7 +2,7 @@
 //! another crate is asked for something.
 //!
 //! The [worker](crate::worker) brings the keys, the app the window, the [guards](crate::guard) the lock
-//! screen and password fields. Whatever closes the [gate](crate::gate) forgets what was typed at once,
+//! screen and password fields. Whatever closes the [gate] forgets what was typed at once,
 //! in the call that brings the news; the worker then stops the source.
 
 use crate::buffer::{Again, Buffer, Pressed};
@@ -46,6 +46,9 @@ pub(crate) enum News {
     Confirm(bool, Sender<Confirmed>),
     /// Everything that came before this has been worked on.
     CaughtUp(Sender<()>),
+    /// The same, and the worker has nothing to do until time passes.
+    #[cfg(any(test, feature = "testing"))]
+    Idle(Sender<()>),
 }
 
 /// The answer to [`News::Confirm`].
@@ -102,6 +105,15 @@ pub(crate) struct Core {
     epoch: u64,
     /// When the last fix has pressed its last key.
     replayed: Option<u64>,
+    /// Lets a test wait for the changes of the layouts.
+    #[cfg(any(test, feature = "testing"))]
+    pub(crate) layout_events: Option<Sender<crate::worker::Ask>>,
+    /// How often the worker has looked at everything.
+    #[cfg(test)]
+    pub(crate) rounds: usize,
+    /// Tests that wait for [`Self::is_idle`].
+    #[cfg(any(test, feature = "testing"))]
+    pub(crate) waiting: Vec<Sender<()>>,
 }
 
 /// About [`Typed::rest`].
@@ -175,6 +187,13 @@ impl Core {
         self.wake();
     }
 
+    #[cfg(any(test, feature = "testing"))]
+    pub(crate) fn is_idle(&mut self) {
+        for waiting in self.waiting.drain(..) {
+            let _ = waiting.send(());
+        }
+    }
+
     pub(crate) fn is_current(&self, generation: u64) -> bool {
         self.generation == generation && !matches!(self.phase, Phase::Off)
     }
@@ -186,6 +205,8 @@ impl Core {
         self.phase = if on { Phase::Starting } else { Phase::Off };
         self.end_run();
         self.news.clear();
+        #[cfg(any(test, feature = "testing"))]
+        self.waiting.clear();
         self.wake();
     }
 
@@ -204,6 +225,10 @@ impl Core {
         self.was_told = false;
         self.active = None;
         self.layouts = [].into();
+        #[cfg(any(test, feature = "testing"))]
+        {
+            self.layout_events = None;
+        }
         self.pause = None;
     }
 
@@ -739,10 +764,14 @@ impl Core {
             known.protected = Some(false);
         }
         self.pause = gate::pause(&self.situation, &known);
-        if self.reading && !self.wants_to_read(now) {
+        let wants = self.wants_to_read(now);
+        if self.reading && !wants {
             self.close();
         }
-        self.wake();
+        // Not always, as the worker itself comes here each time it is awake.
+        if self.reading != wants || self.asks_field {
+            self.wake();
+        }
     }
 
     /// Nothing that comes from the source counts any more, until the worker has stopped it and started it

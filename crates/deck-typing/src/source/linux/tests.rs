@@ -157,6 +157,7 @@ impl Plug {
             code,
             value,
         };
+        #[expect(unsafe_code, reason = "writes what the kernel would")]
         // SAFETY: plain numbers without gaps between them, read as bytes.
         let bytes: [u8; size_of::<libc::input_event>()] = unsafe { std::mem::transmute(event) };
         let wire = self.0.lock();

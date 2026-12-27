@@ -46,13 +46,10 @@ pub(crate) fn run(shared: &Arc<Shared>, generation: u64) {
         let missing = match prepare(shared, generation) {
             Ok(mut worker) => {
                 let leave = worker.read();
-                worker.stop();
+                drop(worker);
                 match leave {
                     Leave::Off => return,
-                    Leave::Again => {
-                        shared.core.lock().restart(generation);
-                        continue;
-                    }
+                    Leave::Again => continue,
                     Leave::Missing(missing) => missing,
                 }
             }
@@ -84,13 +81,17 @@ fn wait_for_a_change(shared: &Shared, generation: u64) {
                 News::CaughtUp(reply) => drop(reply.send(())),
                 News::Confirm(_, reply) => drop(reply.send(Confirmed::No)),
                 News::Layout(_) => {}
+                #[cfg(any(test, feature = "testing"))]
+                News::Idle(reply) => core.waiting.push(reply),
             }
         }
-        drop(core);
         let left = until.saturating_sub(shared.clock.now());
         if is_asked || left == 0 {
             return;
         }
+        #[cfg(any(test, feature = "testing"))]
+        core.is_idle();
+        drop(core);
         shared.clock.park(Some(left));
     }
 }
@@ -103,7 +104,7 @@ struct Worker<'a> {
     levels: Box<dyn Levels>,
     ring: RingReader,
     /// Its end stops the thread that brings the changes.
-    _layout_events: (LayoutEvents, Sender<()>),
+    _layout_events: (LayoutEvents, Sender<Ask>),
     /// The modifiers that are down.
     held: Vec<Key>,
     /// The source delivers.
@@ -156,6 +157,10 @@ fn prepare(shared: &Arc<Shared>, generation: u64) -> Result<Worker<'_>, Vec<Setu
         if core.is_current(generation) {
             let repeats = source.counts_repeats();
             core.start(memory, spare, layouts.clone(), tells_fields, repeats);
+            #[cfg(any(test, feature = "testing"))]
+            {
+                core.layout_events = Some(events.1.clone());
+            }
         }
     }
     let reporter = Reporter::new(Arc::downgrade(shared), generation);
@@ -191,40 +196,78 @@ fn read_layouts(backend: &dyn LayoutBackend) -> Option<Arc<[Layout]>> {
     is_told.then(|| backend.list().ok().map(Into::into))?
 }
 
+/// Is answered when all changes until then have been brought.
+pub(crate) type Ask = Sender<()>;
+
+enum Next {
+    Event(Result<LayoutEvent, flume::RecvError>),
+    /// The other end is gone when the worker has ended.
+    Ask(Result<Ask, flume::RecvError>),
+}
+
 /// Brings the changes of the layouts to the worker, which waits for keys at the same time.
 fn forward(
     shared: &Arc<Shared>,
     generation: u64,
     events: LayoutEvents,
-) -> Result<(LayoutEvents, Sender<()>), Setup> {
-    let (stop, stopped) = flume::bounded::<()>(0);
+) -> Result<(LayoutEvents, Sender<Ask>), Setup> {
+    let (asks, asked) = flume::unbounded::<Ask>();
     let receiver = events.receiver().clone();
     let shared = Arc::downgrade(shared);
     let thread = std::thread::Builder::new().name("typing-layouts".into());
     let thread = thread.spawn(move || {
-        loop {
-            let event = flume::Selector::new()
-                .recv(&receiver, |event| Some(event.ok()))
-                .recv(&stopped, |_| None)
-                .wait();
-            let (Some(event), Some(shared)) = (event, shared.upgrade()) else {
-                return;
+        let tell = |news| {
+            let Some(shared) = shared.upgrade() else {
+                return false;
             };
             let mut core = shared.core.lock();
-            if !core.is_current(generation) {
+            let is_current = core.is_current(generation);
+            if is_current {
+                core.tell(news);
+            }
+            is_current
+        };
+        loop {
+            let next = flume::Selector::new()
+                .recv(&receiver, Next::Event)
+                .recv(&asked, Next::Ask)
+                .wait();
+            let goes_on = match next {
+                Next::Event(Ok(event)) => tell(News::Layout(event)),
+                Next::Event(Err(_)) => {
+                    // The desktop tells nothing any more.
+                    tell(News::CheckAgain);
+                    false
+                }
+                Next::Ask(Ok(reply)) => {
+                    let mut events = receiver.try_iter();
+                    let goes_on = events.all(|event| tell(News::Layout(event)));
+                    let _ = reply.send(());
+                    goes_on
+                }
+                Next::Ask(Err(_)) => false,
+            };
+            if !goes_on {
                 return;
             }
-            let Some(event) = event else {
-                // The desktop tells nothing any more.
-                core.tell(News::CheckAgain);
-                return;
-            };
-            core.tell(News::Layout(event));
         }
     });
     match thread {
-        Ok(_) => Ok((events, stop)),
+        Ok(_) => Ok((events, asks)),
         Err(error) => Err(Setup::from_error(&error)),
+    }
+}
+
+/// However the thread ends, even in a panic, nothing is read after it and nothing is kept.
+impl Drop for Worker<'_> {
+    fn drop(&mut self) {
+        self.shared.core.lock().restart(self.generation);
+        let mut source = self.shared.source.lock();
+        source.pause();
+        source.stop();
+        drop(source);
+        self.ring.clear();
+        self.shared.guard.lock().stop();
     }
 }
 
@@ -233,6 +276,10 @@ impl Worker<'_> {
         loop {
             if !self.shared.core.lock().is_current(self.generation) {
                 return Leave::Off;
+            }
+            #[cfg(test)]
+            {
+                self.shared.core.lock().rounds += 1;
             }
             self.take_keys();
             if let Some(leave) = self.take_news() {
@@ -259,19 +306,14 @@ impl Worker<'_> {
                 }
                 if has_work { now } else { next }
             };
-            let now = self.shared.clock.now();
+            let left = wait.saturating_sub(self.shared.clock.now());
+            #[cfg(any(test, feature = "testing"))]
+            if left > 0 {
+                self.shared.core.lock().is_idle();
+            }
             // A key that comes in between wakes it as well.
-            self.shared.clock.park(Some(wait.saturating_sub(now)));
+            self.shared.clock.park(Some(left));
         }
-    }
-
-    fn stop(&mut self) {
-        let mut source = self.shared.source.lock();
-        source.pause();
-        source.stop();
-        drop(source);
-        self.ring.clear();
-        self.shared.guard.lock().stop();
     }
 
     /// Everything that has come from the source.
@@ -348,6 +390,11 @@ impl Worker<'_> {
                     self.shared.core.lock().set_layout(Some(layout), now);
                 }
                 News::Confirm(caps_lock, reply) => drop(reply.send(self.confirm(caps_lock))),
+                #[cfg(any(test, feature = "testing"))]
+                News::Idle(reply) => {
+                    self.take_keys();
+                    self.shared.core.lock().waiting.push(reply);
+                }
                 News::CaughtUp(reply) => {
                     if self.follow_the_gate().is_ok() && self.is_open {
                         self.catch_up();

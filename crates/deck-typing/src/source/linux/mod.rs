@@ -13,6 +13,7 @@
 //! `tests.rs`.
 
 mod devices;
+#[expect(unsafe_code, reason = "calls the kernel")]
 mod sys;
 #[cfg(test)]
 mod tests;

@@ -35,8 +35,10 @@
 //!                                  begin -> Fix::run -> replay
 //! ```
 //!
-//! Everything that was typed is in the [vault]; nothing is read before the [gate] is open.
+//! Everything that was typed is in the vault; nothing is read before the gate is open.
 
+// Only the modules that talk to the system allow it, each for itself.
+#![deny(unsafe_code)]
 #![deny(unsafe_op_in_unsafe_fn)]
 #![deny(clippy::disallowed_macros, clippy::disallowed_methods)]
 #![cfg_attr(
@@ -52,12 +54,18 @@ mod fix;
 mod gate;
 mod guard;
 mod levels;
+#[cfg(target_os = "macos")]
+#[expect(unsafe_code, reason = "calls macOS")]
+mod macos;
 mod replay;
 mod source;
 mod status;
 #[cfg(test)]
 mod tests;
 mod vault;
+#[cfg(windows)]
+#[expect(unsafe_code, reason = "calls Windows")]
+mod windows;
 mod worker;
 
 pub use fix::{Fix, NoFix, Origin, Outcome, Partly, Request, Unchanged};
@@ -267,11 +275,24 @@ impl Typing {
     /// Waits until everything that was pressed, switched or let pass so far has had its effect.
     #[cfg(any(test, feature = "testing"))]
     pub fn settle(&self) {
+        let shared = self.shared();
+        let patience = std::time::Duration::from_secs(60);
         // The changes of the layouts take a way of their own.
-        for _ in 0..2 {
-            std::thread::sleep(std::time::Duration::from_millis(5));
-            self.shared().catch_up();
+        let events = shared.core.lock().layout_events.clone();
+        if let Some(events) = events {
+            let (reply, done) = flume::bounded(1);
+            let _ = events.send(reply);
+            let _ = done.recv_timeout(patience);
         }
+        let (reply, done) = flume::bounded(1);
+        {
+            let mut core = shared.core.lock();
+            if core.worker.is_none() {
+                return;
+            }
+            core.tell(News::Idle(reply));
+        }
+        let _ = done.recv_timeout(patience);
     }
 }
 

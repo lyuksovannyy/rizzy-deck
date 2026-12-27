@@ -8,6 +8,7 @@
 //! Outside of the blocks a key exists only in the registers and on the stack of the code that works on
 //! it, one at a time, and in texts that are overwritten while a layout is chosen.
 
+#[expect(unsafe_code, reason = "asks the system for protected memory")]
 mod memory;
 mod ring;
 
