@@ -4,6 +4,8 @@
 //! |---|---|
 //! | [`picture`] | A picture to read: from a frame or an image file, with limits, and parts of it |
 //! | [`selection`] | What part of a picture somebody drew a rectangle over |
+//! | [`payload`] | What is in a code: a link, a Wi-Fi network, a one-time password, text |
+//! | [`language`] | The languages, by tag and by the names the engines have for them |
 //!
 //! Everything blocks, so call it from a worker thread. [`Cancel`] ends a call early.
 //!
@@ -13,6 +15,8 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+pub mod language;
+pub mod payload;
 pub mod picture;
 pub mod selection;
 
