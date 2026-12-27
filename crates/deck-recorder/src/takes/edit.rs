@@ -3,7 +3,9 @@
 //! There is no canvas with all videos: each is saved as a file of its own, with its own crop, look and
 //! texts. Only the trim and the fades are the same for all, so that the files stay in sync.
 //!
-//! To be written: texts and fades in [`scene`] (packages 6 and 4). The signatures are final.
+//! What saving can do so far is the trim and leaving things out; [`Edit::not_yet_saved`] names the rest.
+//!
+//! To be written: texts and fades in [`scene`]. The signatures are final.
 
 use super::take::Tile;
 use crate::pacing::FrameRate;
@@ -24,6 +26,9 @@ pub const SILENT_DB: f32 = -60.0;
 pub const MAX_DB: f32 = 12.0;
 /// How long a new text is seen.
 pub const NEW_TEXT: Duration = Duration::from_secs(5);
+
+/// The shortest that a take can be trimmed to.
+pub const MIN_LENGTH: Duration = Duration::from_millis(100);
 
 /// The factor for a volume in decibels.
 pub fn gain(volume_db: f32) -> f32 {
@@ -166,6 +171,55 @@ impl Edit {
         Duration::from_millis(self.start_ms).min(end)..end
     }
 
+    /// Whether something of a take of this length is cut off.
+    pub fn is_trimmed(&self, length: Duration) -> bool {
+        self.range(length) != (Duration::ZERO..length)
+    }
+
+    /// Lets everything begin at this time, at least [`MIN_LENGTH`] before the end. Where it really begins is
+    /// in [`Self::range`].
+    pub fn set_start(&mut self, at: Duration, length: Duration) {
+        let last = self.range(length).end.saturating_sub(MIN_LENGTH);
+        // To the millisecond before, at which a picture that begins at `at` counts as begun.
+        self.start_ms = millis(at.min(last));
+    }
+
+    /// Lets everything end at this time, at least [`MIN_LENGTH`] after the start.
+    pub fn set_end(&mut self, at: Duration, length: Duration) {
+        let at = at.max(self.range(length).start + MIN_LENGTH);
+        self.end_ms = (at < length).then(|| millis(at));
+    }
+
+    /// Cuts nothing off any more.
+    pub fn clear_trim(&mut self) {
+        self.start_ms = 0;
+        self.end_ms = None;
+    }
+
+    /// The first thing in it that cannot be saved in this version, for the user. Leaving it out of the files
+    /// without a word would be wrong.
+    pub fn not_yet_saved(&self) -> Option<&'static str> {
+        let has = |test: fn(&TrackEdit) -> bool| {
+            let mut kept = self.tracks.values().filter(|track| !track.is_left_out);
+            kept.any(test)
+        };
+        let all = [
+            (!self.texts.is_empty(), "saving texts"),
+            (self.fade_in_ms > 0 || self.fade_out_ms > 0, "saving fades"),
+            (has(|track| track.crop != Crop::default()), "saving a crop"),
+            (
+                has(|track| track.look != Look::default()),
+                "saving effects on a video",
+            ),
+            (
+                has(|track| track.sound != SoundEdit::default()),
+                "saving effects on a sound",
+            ),
+        ];
+        let mut found = all.into_iter().filter(|(is_there, _)| *is_there);
+        found.next().map(|(_, what)| what)
+    }
+
     /// How much of the picture and the sound is there at this time, from 0 to 1, as it fades in and out.
     pub fn fade(&self, length: Duration, at: Duration) -> f32 {
         let Range { start, end } = self.range(length);
@@ -176,6 +230,17 @@ impl Edit {
         let fade_in = share(at.saturating_sub(start), self.fade_in_ms);
         fade_in * share(end.saturating_sub(at), self.fade_out_ms)
     }
+}
+
+/// The time at which a picture begins within the millisecond after this one, or else the same time. Edits count in
+/// milliseconds, and pictures rarely begin with one.
+pub(super) fn picture_within(at: Duration, rate: FrameRate) -> Duration {
+    let last = at + Duration::from_millis(1) - Duration::from_nanos(1);
+    rate.time_of(rate.index_at(last)).max(at)
+}
+
+fn millis(time: Duration) -> u64 {
+    u64::try_from(time.as_millis()).unwrap_or(u64::MAX)
 }
 
 /// The size of a video after cropping, in its own pixels, as it is saved. Even, as encoders need it. `None`
@@ -261,6 +326,62 @@ mod tests {
         assert_eq!(edit.range(9 * SECOND), 2 * SECOND..9 * SECOND);
         edit.end_ms = Some(1000);
         assert!(edit.range(9 * SECOND).is_empty());
+    }
+
+    #[test]
+    fn a_trim_keeps_its_order_and_a_shortest_length() {
+        let mut edit = Edit::default();
+        assert!(!edit.is_trimmed(9 * SECOND));
+        edit.set_start(SECOND + SECOND / 60, 9 * SECOND);
+        edit.set_end(4 * SECOND, 9 * SECOND);
+        assert_eq!((edit.start_ms, edit.end_ms), (1016, Some(4000)));
+        assert!(edit.is_trimmed(9 * SECOND));
+        // One cannot pass the other.
+        edit.set_start(8 * SECOND, 9 * SECOND);
+        assert_eq!(edit.start_ms, 3900);
+        edit.set_end(Duration::ZERO, 9 * SECOND);
+        assert_eq!(edit.end_ms, Some(4000));
+        // The end of the take is no trim, however it is reached.
+        edit.set_end(20 * SECOND, 9 * SECOND);
+        assert_eq!(edit.end_ms, None);
+        edit.clear_trim();
+        assert!(edit.is_empty());
+        // One that is shorter than the shortest is left as it is.
+        edit.set_start(SECOND, SECOND / 20);
+        edit.set_end(SECOND / 40, SECOND / 20);
+        assert!(edit.is_empty());
+    }
+
+    #[test]
+    fn a_picture_begins_within_its_millisecond() {
+        let film = FrameRate::new(24_000, 1001).unwrap();
+        for rate in [FrameRate::FPS_60, FrameRate::FPS_30, film] {
+            for index in 0..5000 {
+                let at = rate.time_of(index);
+                let kept = Duration::from_millis(millis(at));
+                assert_eq!(picture_within(kept, rate), at, "{index} of {rate}");
+            }
+        }
+        // None does here.
+        let at = Duration::from_millis(1010);
+        assert_eq!(picture_within(at, FrameRate::FPS_60), at);
+    }
+
+    #[test]
+    fn what_cannot_be_saved_is_named() {
+        let mut edit = Edit {
+            start_ms: 5,
+            ..Edit::default()
+        };
+        edit.change_track("a", |track| track.is_left_out = true);
+        assert_eq!(edit.not_yet_saved(), None);
+        edit.change_track("b", |track| track.look.blur = 0.5);
+        assert_eq!(edit.not_yet_saved(), Some("saving effects on a video"));
+        // It is not in the files.
+        edit.change_track("b", |track| track.is_left_out = true);
+        assert_eq!(edit.not_yet_saved(), None);
+        edit.fade_in_ms = 1;
+        assert_eq!(edit.not_yet_saved(), Some("saving fades"));
     }
 
     #[test]

@@ -1,13 +1,13 @@
 //! Which application plays where: what plays now, the rules that are kept, and the devices that
 //! applications see.
 
-use super::widgets::{IconToggle, ask_name, note, picker, problem_row, report, text_button, why};
+use super::widgets::{IconToggle, note, picker, problem_row, report, text_button, why};
 use crate::bridge;
 use crate::services::{Diagnostic, Routing, ServiceError, ServiceId, Services};
 use crate::theme::{ActiveTokens as _, radius, text, u};
 use crate::ui::{
     EmptyState, EntryMenu as _, ICON_GAP, ListRow, ROW_INSET, Removed, SectionHeader, UndoBar,
-    confirm, does, icon,
+    ask_name, confirm, does, icon,
 };
 use deck_audio::{ChannelId, DeviceSelection, MixId};
 use deck_routing::{

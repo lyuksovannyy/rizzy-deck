@@ -2,7 +2,6 @@
 
 use super::edit::{self, Line};
 use super::form::{ActionForm, FormChanged};
-use super::history::History;
 use super::list_field::{ListChanged, ListField, ListKind};
 use super::look;
 use super::look::Words as _;
@@ -13,7 +12,7 @@ use crate::builtin_keys::{self, BuiltinKey, Where};
 use crate::services::{BindingHealth, BindingId, Services, Shortcuts, Trial, sentence};
 use crate::theme::{ActiveTokens as _, radius, text, u};
 use crate::ui::{
-    ActionTooltip as _, DISABLED, EntryMenu as _, EntryMenus as _, Keycaps, MoreModifiers,
+    ActionTooltip as _, DISABLED, EntryMenu as _, EntryMenus as _, History, Keycaps, MoreModifiers,
     ROW_INSET, SectionHeader, Segmented, ShortcutField, ShortcutFieldEvent, SteadyTooltip as _,
     Switch, does, icon,
 };
@@ -138,7 +137,7 @@ impl Render for DragLabel {
 /// Edits a macro.
 pub struct MacroEditor {
     draft: Macro,
-    history: History,
+    history: History<Macro>,
     issues: Vec<Issue>,
     name: Entity<InputState>,
     description: Entity<InputState>,
@@ -179,7 +178,7 @@ impl MacroEditor {
     /// An editor for this macro, with what was changed before.
     pub fn new(
         makro: Macro,
-        history: History,
+        history: History<Macro>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -327,7 +326,11 @@ impl MacroEditor {
     /// Takes over what is typed but not confirmed, and ends what goes on. Returns the macro and
     /// its history: when the editor is dropped right after this, its events reach nobody.
     #[must_use]
-    pub fn leave(&mut self, window: &mut Window, cx: &mut Context<Self>) -> (Macro, History) {
+    pub fn leave(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> (Macro, History<Macro>) {
         self.commit_form(window, cx);
         self.adding = None;
         self.recording = None;

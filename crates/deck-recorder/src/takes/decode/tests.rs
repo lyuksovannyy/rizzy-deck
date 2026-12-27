@@ -2,7 +2,6 @@ use super::*;
 use crate::encoder::{AudioCodec, AudioFileFormat, BitDepth, SampleRate};
 use crate::takes::fake::{FakeFile, FakeMedia, picture_number};
 use crate::takes::media::SoundInput;
-use std::io::Write as _;
 
 const SECOND: Duration = Duration::from_secs(1);
 const SIZE: CanvasSize = CanvasSize::new(64, 48);
@@ -536,4 +535,34 @@ fn every_sound_in_a_video_can_be_played() {
             assert!(pictures.next().unwrap().is_some(), "{codec:?} {extension}");
         }
     }
+}
+
+#[test]
+fn only_what_is_read_can_be_damaged() {
+    // As ffmpeg 9.1 and 5.1 say it.
+    for line in [
+        "[in#0/matroska,webm @ 0x560565621e00] File ended prematurely",
+        "[matroska,webm @ 0x560565621e00] File ended prematurely",
+        "[in#0/flac @ 0x558aaedc4ac0] Error during demuxing: Input/output error",
+        "[vist#0:0/h264 @ 0x561f611b6c00] [dec:h264 @ 0x561f61300980] corrupt decoded frame",
+        "[h264 @ 0x56189e4cd240] error while decoding MB 34 15, bytestream 1871",
+        "file:/x.mkv: Input/output error",
+        "something new",
+    ] {
+        assert!(is_about_reading(line), "{line}");
+    }
+    for line in [
+        "",
+        "    Last message repeated 1 times",
+        "x265 [info]: HEVC encoder version 4.1",
+        "Svt[info]: SVT [version]: SVT-AV1",
+        "[hevc_vaapi @ 0x560565621e00] No quality level set",
+        "[vost#0:0/libx264 @ 0x55] [enc:libx264 @ 0x56] something",
+        "[out#0/matroska @ 0x55] something",
+    ] {
+        assert!(!is_about_reading(line), "{line}");
+    }
+    let line =
+        "[vist#0:0/h264 @ 0x561f611b6c00] [dec:h264 @ 0x561f61300980] corrupt decoded frame\n";
+    assert_eq!(without_place(line), "corrupt decoded frame");
 }

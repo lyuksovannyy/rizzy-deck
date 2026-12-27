@@ -1,19 +1,49 @@
-//! Writes how recordings are watched beside them, on a thread of its own: their folder may be on a slow disk, to
-//! which the recorder writes at the same time, and every write waits until it is really there.
+//! Writes how recordings are watched, and what is being changed about them, beside them. That is done on a thread of
+//! its own: their folder may be on a slow disk, to which the recorder writes at the same time, and every write waits
+//! until it is really there.
 
 use crate::services::Notifier;
 use crate::services::state::lock;
 use deck_core::flume::Sender;
 use deck_recorder::RecorderError;
-use deck_recorder::takes::{TakeStore, TakeView};
+use deck_recorder::takes::{Edit, TakeStore, TakeView};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+/// What is kept beside a recording.
+pub enum Kept {
+    /// How it is watched.
+    View(TakeView),
+    /// What the user has changed so far, to go on with it another time, and what it is a change of if that is
+    /// another version than before ([`EditsFile::base`](deck_recorder::takes::EditsFile::base)).
+    Draft(Edit, Option<Option<u32>>),
+}
+
 struct Order {
     store: TakeStore,
-    view: TakeView,
+    view: Option<TakeView>,
+    draft: Option<(Edit, Option<Option<u32>>)>,
     refused: Sender<RecorderError>,
+}
+
+impl Order {
+    fn write(&self) -> Result<(), RecorderError> {
+        if let Some(view) = &self.view {
+            self.store.save_view(view)?;
+        }
+        if let Some((draft, base)) = &self.draft {
+            // It is not kept if the recording was replaced meanwhile, whose files it does not fit.
+            self.store.update_edits(|edits| {
+                edits.draft.clone_from(draft);
+                if let Some(base) = *base {
+                    // It may have been deleted since.
+                    edits.base = base.filter(|base| edits.version(*base).is_some());
+                }
+            })?;
+        }
+        Ok(())
+    }
 }
 
 #[derive(Default)]
@@ -48,13 +78,27 @@ impl Views {
 
     /// Writes it soon, after what was given before. A failure goes to `refused`, or to the user if nobody
     /// listens there any more.
-    pub fn keep(&self, store: TakeStore, view: TakeView, refused: Sender<RecorderError>) {
+    pub fn keep(&self, store: TakeStore, what: Kept, refused: Sender<RecorderError>) {
         let mut queue = lock(&self.shared.0);
-        let folder = store.folder();
-        (queue.waiting).retain(|order| order.store.folder() != folder);
+        let mut all = queue.waiting.iter();
+        let known = all.position(|order| order.store.folder() == store.folder());
+        let known = known.map(|at| queue.waiting.remove(at));
+        // What was opened again since then may be another recording in the same folder.
+        let (mut view, mut draft) = match known {
+            Some(order) if order.store == store => (order.view, order.draft),
+            _ => (None, None),
+        };
+        match what {
+            Kept::View(new) => view = Some(new),
+            Kept::Draft(new, base) => {
+                let before = draft.and_then(|(_, base)| base);
+                draft = Some((new, base.or(before)));
+            }
+        }
         queue.waiting.push(Order {
             store,
             view,
+            draft,
             refused,
         });
         if queue.has_worker {
@@ -91,10 +135,10 @@ impl Views {
             };
             // A folder that was deleted meanwhile must not come back.
             if order.store.folder().is_dir()
-                && let Err(error) = order.store.save_view(&order.view)
+                && let Err(error) = order.write()
                 && let Err(error) = order.refused.send(error)
             {
-                let title = "The layout and volumes were not saved";
+                let title = "What you changed about the recording was not saved";
                 self.notify.error(title, error.into_inner());
             }
         }
@@ -152,24 +196,54 @@ mod tests {
                 layout: Some(mode),
                 ..TakeView::default()
             };
-            views.keep(store.clone(), view, refused.clone());
+            views.keep(store.clone(), Kept::View(view), refused.clone());
         }
         assert!(views.finish(Some(&folder), LIMIT) && views.finish(None, LIMIT));
         let view = TakeStore::open(&folder, false).view;
         assert_eq!(view.layout, LayoutMode::ALL.last().copied());
 
+        // Both are written, and neither takes the place of the other.
+        let edit = Edit {
+            start_ms: 500,
+            ..Edit::default()
+        };
+        views.keep(
+            store.clone(),
+            Kept::Draft(edit.clone(), None),
+            refused.clone(),
+        );
+        views.keep(
+            store.clone(),
+            Kept::View(TakeView::default()),
+            refused.clone(),
+        );
+        assert!(views.finish(Some(&folder), LIMIT));
+        let opened = TakeStore::open(&folder, false);
+        assert_eq!(
+            (opened.view, opened.edits.draft),
+            (TakeView::default(), edit)
+        );
+
         for _ in 0..20 {
-            views.keep(store.clone(), TakeView::default(), refused.clone());
+            views.keep(
+                store.clone(),
+                Kept::View(TakeView::default()),
+                refused.clone(),
+            );
         }
         views.drop_for(&folder);
         std::fs::remove_dir_all(&folder).unwrap();
-        views.keep(store.clone(), TakeView::default(), refused.clone());
+        views.keep(
+            store.clone(),
+            Kept::View(TakeView::default()),
+            refused.clone(),
+        );
         assert!(views.finish(None, LIMIT));
         assert!(!folder.exists() && problems.is_empty());
 
         // Something is in the way of the file.
         std::fs::create_dir_all(folder.join(VIEW_FILE).join("x")).unwrap();
-        views.keep(store, TakeView::default(), refused);
+        views.keep(store, Kept::View(TakeView::default()), refused);
         assert!(problems.recv_timeout(LIMIT).is_ok());
     }
 }

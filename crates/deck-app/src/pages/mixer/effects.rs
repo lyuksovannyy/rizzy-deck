@@ -4,11 +4,11 @@ use super::catalog_view::{CatalogEvent, CatalogView};
 use super::graph::{EqCurve, Graph, GraphEvent, has_gain};
 use super::reduction::{Reduction, has_reading};
 use super::voice::VoiceChanger;
-use super::widgets::{IconToggle, Typing, ask_name, note, report, text_button};
+use super::widgets::{IconToggle, Typing, note, report, text_button};
 use crate::services::{AudioNews, ChainTarget, Services, Spectrum};
 use crate::theme::{ActiveTokens as _, radius, text, u};
 use crate::ui::{
-    EmptyState, EntryMenu as _, EntryMenus as _, Removed, UndoBar, confirm, does, icon,
+    EmptyState, EntryMenu as _, EntryMenus as _, Removed, UndoBar, ask_name, confirm, does, icon,
     keyed_danger, keyed_item,
 };
 use crate::{bridge, builtin_keys};

@@ -30,7 +30,7 @@ use parking_lot::Mutex;
 use std::collections::{HashMap, VecDeque};
 use std::ffi::OsString;
 use std::fmt;
-use std::io::{BufRead as _, BufReader, ErrorKind, Read as _};
+use std::io::{BufRead as _, BufReader, ErrorKind, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Stdio};
 use std::sync::Arc;
@@ -39,7 +39,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, SystemTime};
 
 /// How much later than its turn a picture may be, in microseconds.
-const TOLERANCE: u32 = 1000;
+pub(super) const TOLERANCE: u32 = 1000;
 /// How many threads decode a video. By default ffmpeg takes one per core, each of which needs a picture before
 /// the first one comes out. On 16 cores, going to a time took 230 ms instead of 310 ms with four, which still
 /// decode 3440x1440 five times as fast as it is played.
@@ -146,10 +146,16 @@ impl FfmpegMedia {
                 message: found.message(),
             });
         }
+        let mut damage = None;
         let end = match said.end {
             Some(end) => Some(end),
             None => match ask(scan_args(file), SCAN_LIMIT) {
-                Ok(packets) => last_packet(&packets.stdout),
+                Ok(packets) => {
+                    let mut lines = packets.stderr.lines();
+                    let line = lines.find(|line| is_about_reading(line));
+                    damage = line.map(|line| without_place(line).to_owned());
+                    last_packet(&packets.stdout)
+                }
                 Err(RecorderError::Closed) => return Err(RecorderError::Closed),
                 Err(error) => {
                     log::debug!("the end is not known: {error}");
@@ -161,6 +167,7 @@ impl FfmpegMedia {
             picture,
             sounds: said.sounds,
             end,
+            damage,
         })
     }
 }
@@ -226,13 +233,13 @@ impl Media for FfmpegMedia {
 }
 
 /// `file:` keeps a name with a colon from being taken for an address.
-fn input(file: &Path) -> OsString {
+pub(super) fn input(file: &Path) -> OsString {
     let mut name = OsString::from("file:");
     name.push(file);
     name
 }
 
-fn seconds(time: Duration) -> String {
+pub(super) fn seconds(time: Duration) -> String {
     format!("{}.{:06}", time.as_secs(), time.subsec_micros())
 }
 
@@ -242,7 +249,7 @@ fn strings<const N: usize>(args: [&str; N]) -> impl Iterator<Item = OsString> {
 
 /// Goes to the last key frame that is not later than this, in terms of the timestamps in the file. Before the
 /// start of a file nothing is found, and at its start there is nothing to look for.
-fn seek_args(at: Duration, file_start: Duration) -> Vec<OsString> {
+pub(super) fn seek_args(at: Duration, file_start: Duration) -> Vec<OsString> {
     if at <= file_start {
         return Vec::new();
     }
@@ -322,6 +329,19 @@ fn lookup_args(ask: &KeyAsk, times: &[Duration]) -> Vec<OsString> {
     args
 }
 
+/// The filter for a sound whose times are too late. An encoder for MP3 puts some silence before the sound, which
+/// ffmpeg leaves out, but it goes on counting from its start: 1105 samples with LAME, the one it uses itself.
+pub(super) fn on_time(file: &Path) -> &'static str {
+    let is_mp3 = file
+        .extension()
+        .is_some_and(|own| own.eq_ignore_ascii_case("mp3"));
+    if is_mp3 {
+        "asetpts=PTS-1105/SR/TB,"
+    } else {
+        ""
+    }
+}
+
 fn sound_args(ask: &SoundAsk) -> Vec<OsString> {
     let mut args: Vec<OsString> = Vec::new();
     let mut filter = String::new();
@@ -333,9 +353,10 @@ fn sound_args(ask: &SoundAsk) -> Vec<OsString> {
         args.push(input(&sound.file));
         // What is before the first sample is dropped, and what is missing there is silent.
         filter += &format!(
-            "[{n}:a:{}]aresample=48000:async=1:first_pts={first},\
+            "[{n}:a:{}]{}aresample=48000:async=1:first_pts={first},\
              aformat=sample_fmts=flt:channel_layouts=stereo,apad[a{n}];",
-            sound.stream
+            sound.stream,
+            on_time(&sound.file),
         );
     }
     args.push("-copyts".into());
@@ -466,11 +487,11 @@ fn last_packet(text: &str) -> Option<Duration> {
 
 /// Lets go of a stream from another thread, whichever process it has at the moment.
 #[derive(Clone, Default)]
-struct StopSwitch(Arc<Mutex<(bool, Option<Arc<Tree>>)>>);
+pub(super) struct StopSwitch(Arc<Mutex<(bool, Option<Arc<Tree>>)>>);
 
 impl StopSwitch {
     /// This is the process to stop from now on.
-    fn watch(&self, tree: &Arc<Tree>) {
+    pub(super) fn watch(&self, tree: &Arc<Tree>) {
         let mut state = self.0.lock();
         if state.0 {
             tree.kill();
@@ -482,7 +503,7 @@ impl StopSwitch {
         self.0.lock().0
     }
 
-    fn stopper(&self) -> Stopper {
+    pub(super) fn stopper(&self) -> Stopper {
         let this = self.clone();
         Stopper::new(move || {
             let mut state = this.0.lock();
@@ -495,23 +516,46 @@ impl StopSwitch {
 }
 
 /// An ffmpeg that writes to a pipe. It ends when this is dropped.
-struct Running {
+pub(super) struct Running {
     child: Child,
-    tree: Arc<Tree>,
-    out: Option<ChildStdout>,
+    pub(super) tree: Arc<Tree>,
+    pub(super) out: Option<ChildStdout>,
     words: Arc<Mutex<VecDeque<String>>>,
+    /// The first line about something that could not be read, see [`is_about_reading`].
+    complaint: Arc<Mutex<Option<String>>>,
     listener: Option<JoinHandle<()>>,
     what: String,
 }
 
 impl Running {
     fn start(command: &mut Command, what: String) -> Result<Self, RecorderError> {
+        Self::start_with(command, what, None)
+    }
+
+    /// The same, with something for its standard input.
+    pub(super) fn start_with(
+        command: &mut Command,
+        what: String,
+        input: Option<String>,
+    ) -> Result<Self, RecorderError> {
         command
-            .stdin(Stdio::null())
+            .stdin(match input {
+                Some(_) => Stdio::piped(),
+                None => Stdio::null(),
+            })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         let started = deck_process::spawn(command);
         let (mut child, tree) = started.map_err(RecorderError::io(format!("{what}: ffmpeg")))?;
+        if let (Some(mut pipe), Some(input)) = (child.stdin.take(), input) {
+            // It may be more than the pipe holds, and ffmpeg may stop reading because of an error that it is
+            // about to report.
+            let write = move || drop(pipe.write_all(input.as_bytes()));
+            let thread = std::thread::Builder::new().name("deck-ffmpeg-input".into());
+            if let Err(error) = thread.spawn(write) {
+                log::warn!("nobody writes to ffmpeg: {error}");
+            }
+        }
         let out = child.stdout.take();
         #[cfg(target_os = "linux")]
         if let Some(out) = &out {
@@ -519,17 +563,24 @@ impl Running {
             let _ = rustix::pipe::fcntl_setpipe_size(out, 1 << 20);
         }
         let words = Arc::<Mutex<VecDeque<String>>>::default();
+        let complaint = Arc::<Mutex<Option<String>>>::default();
         let listener = child.stderr.take().and_then(|pipe| {
-            let words = words.clone();
+            let (words, complaint) = (words.clone(), complaint.clone());
             let listen = move || {
                 let mut pipe = BufReader::new(pipe);
                 let mut line = Vec::new();
                 while pipe.read_until(b'\n', &mut line).is_ok_and(|len| len > 0) {
+                    let said = String::from_utf8_lossy(&line).into_owned();
+                    if is_about_reading(&said) {
+                        complaint
+                            .lock()
+                            .get_or_insert_with(|| without_place(&said).to_owned());
+                    }
                     let mut words = words.lock();
                     if words.len() == WORDS {
                         words.pop_front();
                     }
-                    words.push_back(String::from_utf8_lossy(&line).into_owned());
+                    words.push_back(said);
                     line.clear();
                 }
             };
@@ -544,6 +595,7 @@ impl Running {
             tree: Arc::new(tree),
             out,
             words,
+            complaint,
             listener,
             what,
         })
@@ -566,7 +618,7 @@ impl Running {
     }
 
     /// Why it ended, if it did not end well.
-    fn failure(&mut self) -> Option<RecorderError> {
+    pub(super) fn failure(&mut self) -> Option<RecorderError> {
         let status = self.tree.reap(&mut self.child);
         if let Some(listener) = self.listener.take() {
             let _ = listener.join();
@@ -579,6 +631,60 @@ impl Running {
             message: last_words(self.words.lock().iter().map(String::as_str)),
         })
     }
+}
+
+impl Running {
+    /// What it could not read, once [`Self::failure`] has said that it ended well. ffmpeg leaves out what is
+    /// damaged, takes an error of the disk for the end of the file, and calls both a success.
+    pub(super) fn complaint(&self) -> Option<String> {
+        self.complaint.lock().clone()
+    }
+}
+
+/// Whether a line that ffmpeg prints as an error is about the file it reads, and not about the one it writes or
+/// about an encoder. What is not known counts as the former: it is what a recording is not given up for.
+pub(super) fn is_about_reading(line: &str) -> bool {
+    /// The names of whoever says it. A demuxer has all names of its format, such as `matroska,webm`.
+    const WRITERS: &[&str] = &[
+        "matroska",
+        "mp4",
+        "swscaler",
+        "libx264",
+        "libx265",
+        "libsvtav1",
+        "libmp3lame",
+        "libvorbis",
+        "libopus",
+        "AVHWDeviceContext",
+        "AVHWFramesContext",
+    ];
+    const WRITER_STARTS: &[&str] = &["out#", "vost#", "aost#", "enc:", "Parsed_", "fc#"];
+    const WRITER_ENDS: &[&str] = &["_nvenc", "_vaapi", "_qsv", "_amf", "_videotoolbox"];
+    // These print by themselves, whatever ffmpeg is told.
+    const OTHERS: &[&str] = &["x265 [", "Svt", "libva", "Last message repeated"];
+    let line = line.trim();
+    if line.is_empty() || OTHERS.iter().any(|start| line.starts_with(start)) {
+        return false;
+    }
+    let Some((name, _)) = line.strip_prefix('[').and_then(|own| own.split_once(" @ ")) else {
+        return true;
+    };
+    !(WRITERS.contains(&name)
+        || WRITER_STARTS.iter().any(|start| name.starts_with(start))
+        || WRITER_ENDS.iter().any(|end| name.ends_with(end)))
+}
+
+/// A line without who said it, such as `[matroska,webm @ 0x55b9a2ae9b00]`.
+fn without_place(line: &str) -> &str {
+    let mut line = line.trim();
+    while let Some((_, rest)) = line
+        .strip_prefix('[')
+        .and_then(|own| own.split_once("] "))
+        .filter(|(name, _)| name.contains(" @ "))
+    {
+        line = rest.trim();
+    }
+    line
 }
 
 impl Drop for Running {

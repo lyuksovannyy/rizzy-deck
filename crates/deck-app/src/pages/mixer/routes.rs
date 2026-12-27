@@ -5,13 +5,13 @@ use super::meter::MeterView;
 use super::route_choices::{destination_icon, image_of, is_voice, source_icon};
 use super::route_editor::{Done, End, RouteEditor};
 use super::strip::mute_icon;
-use super::widgets::{IconToggle, Name, ask_name, report, text_button, why};
+use super::widgets::{IconToggle, Name, report, text_button, why};
 use crate::bridge;
 use crate::services::{AudioSettings, RouteHealth, RouteInfo, RouteMeters, ServiceError, Services};
 use crate::theme::{ActiveTokens as _, radius, text, u};
 use crate::ui::{
     DISABLED, EmptyState, EntryMenu as _, ICON_GAP, ROW_INSET, Removed, Switch, UndoBar, Weight,
-    does, icon, page_action,
+    ask_name, does, icon, page_action,
 };
 use deck_routing::{
     AppRef, AudioRoute, MAX_ROUTE_VOLUME, RouteDestination, RouteSource, RoutingConfig,

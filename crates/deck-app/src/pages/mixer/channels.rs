@@ -6,12 +6,12 @@ use super::meter::MeterView;
 use super::strip::{
     self, Strip, StripEvent, StripState, active_effects, input_icon, source_name, sources,
 };
-use super::widgets::{ask_name, report};
+use super::widgets::report;
 use crate::bridge;
 use crate::pages::recorder::heard_twice;
 use crate::services::{ChainTarget, Request, Services};
 use crate::theme::{ActiveTokens as _, text, u};
-use crate::ui::{EmptyState, Weight, icon, page_action};
+use crate::ui::{EmptyState, Weight, ask_name, icon, page_action};
 use deck_audio::{
     ChannelConfig, ChannelId, DeviceSelection, Endpoint, Meter, Meters, MixId, MixerConfig,
     MixerHandle, SoloScope, SourceConfig,

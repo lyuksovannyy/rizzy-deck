@@ -12,7 +12,7 @@
 //!
 //! When nothing plays and every picture is there, the thread waits for a command.
 
-use super::edit::{Edit, Look, gain, scene};
+use super::edit::{Edit, Look, gain, picture_within, scene};
 use super::feeds::{PICTURES_BEHIND, PictureFeed, PictureSetup, SoundFeed, Wake};
 use super::look::apply_look;
 use super::media::{Halt, Media};
@@ -35,7 +35,7 @@ use parking_lot::Mutex;
 use std::collections::BTreeMap;
 use std::ops::Range;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -63,6 +63,8 @@ const MAY_MISS: f64 = 0.1;
 const REST_OF_OUTPUT: Duration = Duration::from_secs(10);
 /// The widths in which videos are decoded, so that not every change of the window opens the files again.
 const WIDTHS: [u32; 6] = [320, 640, 960, 1280, 1920, 2560];
+/// With fewer pictures per second than this each is shown more than once. A little less than films have.
+const SLOWEST: f64 = 23.0;
 /// How many key pictures a video has at most, unless they would be closer than [`KEYS_APART`].
 const KEYS: u32 = 120;
 /// The recorder makes a key frame every two seconds.
@@ -89,6 +91,8 @@ pub(super) enum Command {
 #[derive(Default)]
 pub(super) struct Shared {
     pub state: Mutex<PlayerState>,
+    /// How many times it was sent somewhere.
+    pub moves: AtomicU64,
     pub events: Bus<PlayerEvent>,
     pub keys: Mutex<BTreeMap<usize, Arc<KeyPictures>>>,
 }
@@ -254,7 +258,9 @@ pub(super) struct Worker {
     is_loading: bool,
     problems: Vec<PlayerProblem>,
     told: Instant,
-    told_position: Duration,
+    told_position: (Duration, u64),
+    /// How many times it has gone where it was sent, counting those that were passed over.
+    moves: u64,
 
     /// Makes key pictures.
     keys: Option<Job>,
@@ -308,7 +314,8 @@ impl Worker {
             is_loading: false,
             problems: Vec::new(),
             told: now,
-            told_position: Duration::ZERO,
+            told_position: (Duration::ZERO, 0),
+            moves: 0,
             keys: None,
             has_keys: Vec::new(),
             ending: Vec::new(),
@@ -343,6 +350,7 @@ impl Worker {
         for command in commands {
             match command {
                 Command::Seek(at, how) => {
+                    self.moves += 1;
                     seek = Some((at, how));
                     continue;
                 }
@@ -361,7 +369,10 @@ impl Worker {
                 Command::View(view) => self.set_view(view),
                 Command::Play => self.play(),
                 Command::Pause => self.pause(),
-                Command::Step(pictures) => self.step(pictures),
+                Command::Step(pictures) => {
+                    self.moves += 1;
+                    self.step(pictures);
+                }
                 Command::Keys(tile, keys, is_first) => self.take_keys(tile, keys, is_first),
                 Command::Seek(..) | Command::Wake | Command::Close => {}
             }
@@ -413,23 +424,27 @@ impl Worker {
 
     // Times
 
+    /// What is played. An edit counts in milliseconds, so a picture that begins within the one of the start is the
+    /// first, as it is in the saved file.
     fn range(&self) -> Range<Duration> {
-        self.edit.range(self.take.length)
+        let Range { start, end } = self.edit.range(self.take.length);
+        match self.take.picture_rate() {
+            Some(rate) => picture_within(start, rate).min(end)..end,
+            None => start..end,
+        }
     }
 
-    /// Pictures per second: the highest rate among the videos, from 24 to 60, and less if this computer is
-    /// too slow.
+    /// Pictures per second of the videos.
+    fn own_rate(&self) -> FrameRate {
+        self.take.picture_rate().unwrap_or(FrameRate::FPS_30)
+    }
+
+    /// Pictures per second that are shown: [`Self::own_rate`], more if that is lower than that of films, and
+    /// less if this computer is too slow.
     fn rate(&self) -> FrameRate {
-        let parts = self.take.tiles.iter().flat_map(|tile| &tile.parts);
-        let rates = parts.filter_map(|part| part.picture);
-        let rates = rates.map(|picture| picture.fps.unwrap_or(FrameRate::FPS_60));
-        let rate = rates.max_by(|a, b| a.as_f64().total_cmp(&b.as_f64()));
-        let mut rate = rate.unwrap_or(FrameRate::FPS_30);
-        if rate.as_f64() > 60.0 {
-            rate = FrameRate::FPS_60;
-        }
-        // More of the same picture, so that all of them are on for the same time.
-        while rate.as_f64() < 24.0 {
+        let mut rate = self.own_rate();
+        // More of the same picture, so that all of them are on for the same time. Films have 23.976.
+        while rate.as_f64() < SLOWEST {
             rate = FrameRate::new(rate.num() * 2, rate.den()).unwrap_or(FrameRate::FPS_30);
         }
         for _ in 1..self.slowness {
@@ -557,13 +572,15 @@ impl Worker {
         self.dragging = None;
         self.pause();
         self.slowness = 0;
-        let rate = self.rate();
+        // Where each picture is shown more than once, all of it is one step.
+        let rate = self.own_rate();
         let now = rate.index_at(self.shown_time());
         let index = now.saturating_add_signed(pictures.into());
         let first = rate.index_at(self.range().start);
         let last = rate.index_at(self.last_picture());
         let at = rate.time_of(index.clamp(first, last.max(first)));
         // Where the kept pictures end, some more are read, for the next steps back.
+        let rate = self.rate();
         let from = match pictures < 0 {
             true => rate.time_of(rate.index_at(at).saturating_sub(PICTURES_BEHIND as u64 - 1)),
             false => at,
@@ -1068,10 +1085,12 @@ impl Worker {
             is_loading: self.is_loading,
             reduced_fps: (self.slowness > 1).then(|| self.rate().as_f64().round() as u32),
             problems: self.problems.clone(),
+            moves: self.moves,
         };
         let mut shared = self.shared.state.lock();
         let at_old_position = PlayerState {
             position: shared.position,
+            moves: shared.moves,
             ..state.clone()
         };
         let has_changed = *shared != at_old_position;
@@ -1081,9 +1100,9 @@ impl Worker {
             self.shared.events.publish(PlayerEvent::State(state));
         }
         let is_due = self.clock.is_none() || now.saturating_duration_since(self.told) >= TELL;
-        if self.position != self.told_position && is_due {
+        if (self.position, self.moves) != self.told_position && is_due {
             self.told = now;
-            self.told_position = self.position;
+            self.told_position = (self.position, self.moves);
             let position = PlayerEvent::Position(self.position);
             self.shared.events.publish(position);
         }

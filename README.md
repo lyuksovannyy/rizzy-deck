@@ -113,12 +113,19 @@ Arch does not start on Debian 13 or Ubuntu 24.04. The script says so, and instal
 - **Recordings**: a list with moving previews, and a player that shows every video of a recording at once, in a
   spiral, in rows, in a grid, side by side, or where you put them. Every sound has a volume of its own.
   A right click opens the actions of a recording, a video or a sound.
+- **Trimming and versions**: press E in the player to set where a recording begins and ends, on a timeline with
+  pictures, sounds and your marks, or with I and O. It applies to every file of the recording. Saving makes the
+  next version (v2, v3 and so on) and leaves the original alone; the versions are listed with the recording and
+  play like it. "Save in place" overwrites the original after a question, which cannot be undone, and "Save as"
+  puts the files into another folder. Texts and effects are for a later release.
 - **Virtual camera**: other programs see the scene, or another one of your scenes, as a webcam.
 - **AI**: the Anthropic API, any OpenAI-compatible server (OpenAI, OpenRouter, Ollama, LM Studio and others),
   and command line tools such as `claude` and `codex`.
 - **Extensions** in TypeScript, which run in a sandbox. See [Extensions](#extensions).
 
 ![The recordings with their previews, and one with three videos in the player](docs/screenshots/recorder-recordings.png)
+
+![A recording being trimmed on the timeline](docs/screenshots/player-trim.png)
 
 [docs/ROADMAP.md](docs/ROADMAP.md) lists what is planned, Discord sources among it.
 
@@ -159,6 +166,7 @@ Arch does not start on Debian 13 or Ubuntu 24.04. The script says so, and instal
 | Recording, separate files, instant replay | Works, needs ffmpeg | Not run, needs ffmpeg | Not run, needs ffmpeg |
 | Split recording: each screen, window, camera and sound in a file of its own, without a scene | Partly: tested with made-up sources and ffmpeg, no real screen yet | Not run, needs ffmpeg | Not run, needs ffmpeg |
 | Playing recordings, their layouts and moving previews | Partly: the player ran in a nested KDE session (Wayland) with a private sound output and a copy of a real recording; the page is tested without a display, with ffmpeg reading that copy, too; reading every sound format the recorder writes is tested with short files, without the page. Not yet used in a real window or heard through a real device; needs ffmpeg | Not run, needs ffmpeg | Not run, needs ffmpeg |
+| Trimming recordings, versions, saving in place and elsewhere | Partly: saving is tested with ffmpeg and short made-up files, the page without a display and with stand-ins for the files. Nobody has seen it in a real window or saved a long recording with it yet; needs ffmpeg | Not run, needs ffmpeg | Not run, needs ffmpeg |
 | Hardware encoders | NVENC works; others were not used for a recording | Not run | Not run |
 | Virtual camera | Partly: read back with ffmpeg and GStreamer, not tried in a browser or a call | Not run; the installer or a button registers it on Windows 11, Windows 10 needs OBS Studio | Not run; an own camera in a signed app, else OBS Studio 30 or later |
 | AI: command line tools and Ollama | `claude`, `codex`, `omp`, `opencode` and Ollama work; `pi` and `gemini` were not run | Not run | Not run |

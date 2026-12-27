@@ -16,6 +16,7 @@ pub mod settings;
 pub mod shortcuts;
 pub mod soundboard;
 
+use crate::ui::Unsaved;
 use gpui_kit::{AnyView, App, AppContext as _, Context, FocusHandle, Render, Window};
 use std::rc::Rc;
 
@@ -61,6 +62,13 @@ pub trait Page: Render + Sized {
     fn initial_focus(&self) -> Option<FocusHandle> {
         None
     }
+
+    /// What the user has changed here and not saved, and would not find again without looking for it. The user is
+    /// asked about it before the window closes or the application quits.
+    fn unsaved(&self, cx: &mut Context<Self>) -> Option<Unsaved> {
+        let _ = cx;
+        None
+    }
 }
 
 /// The view of a page in a window.
@@ -69,8 +77,11 @@ pub(crate) struct OpenedPage {
     pub focus: Option<FocusHandle>,
     /// [`Page::shown`]
     pub shown: ShownHook,
+    /// [`Page::unsaved`]
+    pub unsaved: UnsavedHook,
 }
 
+type UnsavedHook = Rc<dyn Fn(&mut App) -> Option<Unsaved>>;
 type ShownHook = Rc<dyn Fn(bool, &mut Window, &mut App)>;
 
 /// A page as the shell knows it.
@@ -96,7 +107,9 @@ impl PageEntry {
             install: P::install,
             build: |window, cx| {
                 let page = cx.new(|cx| P::new(window, cx));
+                let asked = page.clone();
                 OpenedPage {
+                    unsaved: Rc::new(move |cx| asked.update(cx, |page, cx| page.unsaved(cx))),
                     focus: page.read(cx).initial_focus(),
                     view: page.clone().into(),
                     shown: Rc::new(move |visible, window, cx| {
