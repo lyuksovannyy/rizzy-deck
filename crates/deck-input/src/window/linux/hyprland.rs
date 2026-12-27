@@ -34,12 +34,37 @@ struct ActiveWindow {
     /// Whether it is on a screen or a workspace.
     #[serde(default)]
     mapped: Option<bool>,
+    #[serde(default)]
+    fullscreen: Option<Fullscreen>,
+    /// Before version 0.42: 0 is full screen and 1 is maximized, if `fullscreen` is true.
+    #[serde(default, rename = "fullscreenMode")]
+    fullscreen_mode: i64,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Fullscreen {
+    /// 1 is maximized, 2 is full screen, 3 is both.
+    Mode(i64),
+    /// Before version 0.42.
+    Any(bool),
 }
 
 impl ActiveWindow {
+    fn is_fullscreen(&self) -> Option<bool> {
+        Some(match self.fullscreen.as_ref()? {
+            Fullscreen::Mode(mode) => mode & 2 != 0,
+            Fullscreen::Any(any) => *any && self.fullscreen_mode == 0,
+        })
+    }
+
     fn describe(self) -> Option<FocusedWindow> {
-        (!self.address.is_empty())
-            .then(|| with_process(self.class, self.title, u32::try_from(self.pid).ok()))
+        let fullscreen = self.is_fullscreen();
+        (!self.address.is_empty()).then(|| FocusedWindow {
+            id: Some(self.address),
+            fullscreen,
+            ..with_process(self.class, self.title, u32::try_from(self.pid).ok())
+        })
     }
 }
 
@@ -64,13 +89,14 @@ impl HyprlandWatcher {
         Ok(watcher)
     }
 
-    fn connect(&self, socket: &str) -> Result<UnixStream> {
+    pub(crate) fn connect(&self, socket: &str) -> Result<UnixStream> {
         let path = self.directory.join(socket);
         UnixStream::connect(&path)
             .map_err(|error| InputError::os(format!("connecting to {}", path.display()), error))
     }
 
-    fn ask(&self, question: &str) -> Result<String> {
+    /// The answer to one question, or to one command.
+    pub(crate) fn ask(&self, question: &str) -> Result<String> {
         let mut socket = self.connect(".socket.sock")?;
         let mut answer = String::new();
         socket
@@ -140,11 +166,16 @@ impl WindowWatcher for HyprlandWatcher {
     }
 }
 
-/// Whether an event can change the focused window or its title.
+/// Whether an event can change the focused window, its title or whether it is full screen.
 fn concerns_focus(line: &[u8]) -> bool {
-    [&b"activewindow>>"[..], b"windowtitle>>", b"closewindow>>"]
-        .iter()
-        .any(|event| line.starts_with(event))
+    [
+        &b"activewindow>>"[..],
+        b"windowtitle>>",
+        b"closewindow>>",
+        b"fullscreen>>",
+    ]
+    .iter()
+    .any(|event| line.starts_with(event))
 }
 
 fn parse(answer: &str) -> Result<Option<FocusedWindow>> {
@@ -181,8 +212,26 @@ mod tests {
         .unwrap();
         assert_eq!((window.app_id.as_str(), window.pid), ("kitty", None));
         assert_eq!(window.title, "a, b");
+        assert_eq!(window.id.as_deref(), Some("0x55"));
         assert_eq!(parse("{}").unwrap(), None);
         assert!(parse("unknown request").is_err());
+    }
+
+    #[test]
+    fn maximized_is_not_full_screen() {
+        let told = |fields: &str| {
+            let answer = format!(r#"{{"address":"0x1"{fields}}}"#);
+            parse(&answer).unwrap().unwrap().fullscreen
+        };
+        assert_eq!(told(""), None);
+        let modes = [0, 1, 2, 3].map(|mode| told(&format!(r#","fullscreen":{mode}"#)));
+        assert_eq!(modes, [false, false, true, true].map(Some));
+        let old =
+            |any: bool, mode| told(&format!(r#","fullscreen":{any},"fullscreenMode":{mode}"#));
+        assert_eq!(old(true, 0), Some(true));
+        assert_eq!(old(true, 1), Some(false));
+        assert_eq!(old(false, 0), Some(false));
+        assert!(concerns_focus(b"fullscreen>>1"));
     }
 
     #[test]

@@ -52,6 +52,8 @@ services! {
     Input = "Simulated input",
     /// The focused window.
     Windows = "Focused window",
+    /// Fixing what was just typed in the wrong keyboard layout.
+    Typing = "Fixing what you type",
     /// Global shortcuts.
     Shortcuts = "Global shortcuts",
     /// Language models and conversations.

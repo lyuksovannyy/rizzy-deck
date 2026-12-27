@@ -2,14 +2,20 @@
 //! needed.
 
 pub(crate) mod clipboard;
+pub(crate) mod keyboard;
 pub(crate) mod typing;
 
 use crate::error::{InputError, Result};
+use parking_lot::Mutex;
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use std::time::Instant;
 use wayland_client::{Connection, DispatchError, EventQueue, backend::WaylandError};
 
 const SERVICE: &str = "the Wayland compositor";
+
+/// Held while text is typed, for which the compositor may show a keymap that was made for that text,
+/// and while the keymap is read, which would get that one.
+pub(crate) static KEYMAP: Mutex<()> = Mutex::new(());
 
 /// Connects to the compositor of the session.
 pub(crate) fn connect() -> Result<Connection> {

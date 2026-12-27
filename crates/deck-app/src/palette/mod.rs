@@ -10,6 +10,7 @@ mod about;
 mod details;
 mod engine;
 mod file_icon;
+mod fix_layout;
 mod icons;
 mod model;
 mod view;
@@ -17,10 +18,11 @@ mod view;
 pub(crate) use about::section_title;
 pub use details::Details;
 pub use engine::{AskHandler, EngineModel, set_ask_handler};
+pub(crate) use fix_layout::search as fix_layout;
 pub(crate) use icons::app_image;
 pub use model::{
-    Accessory, Action, After, Finish, Outcome, PaletteModel, Results, Row, RowIcon, RowKind,
-    Section, SubView, Updates,
+    Accessory, Action, After, Finish, Nothing, Outcome, PaletteModel, Results, Row, RowIcon,
+    RowKind, Search, Section, SubView, Updates,
 };
 pub use view::{PaletteEvent, PaletteView, has_own_footer};
 

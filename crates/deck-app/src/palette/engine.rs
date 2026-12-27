@@ -2,11 +2,14 @@
 
 use super::model::*;
 use super::view::Back;
-use super::{about, icons};
+use super::{about, fix_layout, icons};
 use crate::builtin_keys;
 use crate::commands::TOGGLE_PALETTE;
 use crate::pages::settings::{EntryForm, EntryFormEvent};
-use crate::services::{Chosen, Finder, Prompt, ROW_PREFIX, Request, Services, spawn};
+use crate::services::{
+    Chosen, Delivery, FIX_TEXT, Finder, Prompt, ROW_PREFIX, Request, Services, TextToFix,
+    deliver_fixed, shortcut_setting, spawn,
+};
 use deck_core::command::CommandId;
 use deck_core::flume;
 use deck_math::Evaluation;
@@ -226,6 +229,10 @@ impl PaletteModel for EngineModel {
             // The command finds the desktop as it was: a macro types into the window that was in
             // front, and a recording does not show the palette.
             self.0.finder.engine().record_use(&item);
+            if invocation.command.as_str() == FIX_TEXT {
+                // It is a part of the palette, which is open already.
+                return Outcome::Search(fix_layout::search(TextToFix::default()));
+            }
             let needs_focus = types(&invocation.command);
             let run = move |cx: &mut App| {
                 Services::global(cx).request(Request::Invoke(invocation));
@@ -270,7 +277,7 @@ fn calculation_of(finder: &Finder, query: &str) -> String {
 }
 
 /// What follows for the palette from what the engine did.
-fn conclude(performed: Performed, window: &mut Window, cx: &mut App) -> Outcome {
+pub(super) fn conclude(performed: Performed, window: &mut Window, cx: &mut App) -> Outcome {
     let services = Services::global(cx).clone();
     match performed {
         Performed::Done => Outcome::Hide,
@@ -279,6 +286,15 @@ fn conclude(performed: Performed, window: &mut Window, cx: &mut App) -> Outcome 
             // The palette has the focus, so the clipboard takes it.
             cx.write_to_clipboard(ClipboardItem::new_string(text));
             Outcome::Done("Copied to clipboard".into())
+        }
+        // Our own window goes right after it, and gives the keyboard back.
+        Performed::PasteText(fixed) => {
+            deliver_fixed(fixed.text, fixed.layout, Delivery::Paste, cx);
+            Outcome::Hide
+        }
+        Performed::CopyAndSwitch(fixed) => {
+            deliver_fixed(fixed.text, fixed.layout, Delivery::Copy, cx);
+            Outcome::Hide
         }
         Performed::SetQuery(query) => Outcome::SetQuery(query.into()),
         Performed::PushView(View::Settings { focus }) => {
@@ -331,8 +347,9 @@ fn details(row: &str, services: &Services, cx: &mut App) -> Outcome {
         };
     }
     let id = row.strip_prefix(SETTING).unwrap_or(row);
-    let settings = services.settings.all_descriptors();
-    match settings.into_iter().find(|setting| setting.id == id) {
+    let settings = services.settings.all_descriptors().into_iter();
+    let mut settings = settings.chain([shortcut_setting()]);
+    match settings.find(|setting| setting.id == id) {
         Some(setting) => Outcome::Push(about::setting(&setting, cx)),
         None => Outcome::Failed("This setting is gone.".into()),
     }
@@ -346,7 +363,7 @@ fn results(found: &Found) -> Results {
             .iter()
             // It would close the window it is run from.
             .filter(|item| item.id != toggle)
-            .map(|item| self::row(section, item))
+            .map(|item| item_row(section, item))
             .collect();
         (!rows.is_empty()).then(|| Section {
             title: section.title().to_owned().into(),
@@ -356,10 +373,12 @@ fn results(found: &Found) -> Results {
     Results {
         sections: sections.collect(),
         loading: found.pending,
+        nothing: None,
     }
 }
 
-fn row(section: &Group, item: &Item) -> Row {
+/// A row of the engine as the palette shows it. The ids of its actions are their places.
+pub(super) fn item_row(section: &Group, item: &Item) -> Row {
     let fallback = match section {
         Group::Applications => "app-window",
         Group::Settings => "sliders-horizontal",

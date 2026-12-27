@@ -13,12 +13,13 @@
 //! 3. [`Media`]: the screens, and Discord if [`ExperimentalSettings`] say so, then [`Recorder`], then
 //!    [`VirtualCamera`]. [`Playback`] and [`Exports`] have nothing to start,
 //! 4. [`Input`], then [`Macros`], which press keys through it,
-//! 5. [`Clipboard`], which pastes through [`Input`], too,
+//! 5. [`Typing`], which follows the focused window, and [`Clipboard`], which pastes through
+//!    [`Input`], too,
 //! 6. [`Ai`] and [`Extensions`], then [`Radial`],
 //! 7. [`Shortcuts`], last, because the desktop is told of all of them at once.
 //!
 //! A back end that cannot start adds a [`Diagnostic`] to [`Services::diagnostics`] and nothing else
-//! stops. [`headless`] has back ends for tests, which touch no device.
+//! stops. The module `headless` has back ends for tests, which touch no device.
 
 mod ai;
 mod audio;
@@ -32,12 +33,16 @@ mod experimental;
 mod exports;
 mod extensions;
 mod finder;
+mod fix_layout;
+#[cfg(any(test, feature = "test-support"))]
 pub mod headless;
 pub(crate) mod input;
 mod keybindings;
+mod layouts;
 mod lifecycle;
 mod macros;
 mod media;
+mod nothing;
 mod notify;
 mod overview;
 mod playback;
@@ -52,6 +57,7 @@ mod shortcuts;
 mod soundboard;
 mod state;
 mod system;
+mod typing;
 
 pub use ai::{Ai, AiNews, AiServiceError, Prompt};
 pub use audio::{
@@ -67,6 +73,7 @@ pub use clipboard::{
     PAUSES, deliver_entries, deliver_place, describe_pause, history_shortcut,
 };
 pub(crate) use deck_core::text::sentence;
+pub(crate) use deliver::deliver_fixed;
 pub use deliver::{Delivery, deliver};
 pub use diagnostics::{Diagnostic, Diagnostics, Severity};
 pub use discord_channels::DiscordChannels;
@@ -76,8 +83,12 @@ pub use exports::{Export, ExportId, ExportState, ExportWork, Exports};
 pub use extensions::Extensions;
 pub(crate) use extensions::{Chosen, ROW_PREFIX};
 pub use finder::{Calculator, CalculatorSettings, Finder};
-pub use input::{Copier, Input, InputServiceError, InputSettings};
+pub use fix_layout::TextToFix;
+pub(crate) use fix_layout::{Origin, fix_layout, replace_selection};
+pub use input::{Copier, HeldModifiers, Input, InputServiceError, InputSettings};
 pub use keybindings::{Binding, Bindings, Keybindings};
+pub use layouts::{FIX, FIX_TEXT, LayoutSettings, Layouts, LayoutsError, NotSwitched};
+pub(crate) use layouts::{shortcut_setting, unreadable_languages};
 pub use lifecycle::Stopped;
 pub(crate) use lifecycle::{Lifecycle, STOP_LIMIT};
 pub use macros::{MacroServiceError, MacroSystem, Macros, Trial, raw_input};
@@ -104,6 +115,8 @@ pub use shortcuts::{
 pub use soundboard::Soundboard;
 pub use state::{ServiceError, ServiceId};
 pub use system::Backends;
+pub(crate) use typing::Typed;
+pub use typing::{OwnWindow, ReaderMaker, Recording, Typing};
 
 use crate::cli::RemoteCommand;
 use crate::emoji::EmojiStart;
@@ -143,6 +156,14 @@ pub enum Request {
     PasteEntry(usize),
     /// Open the emoji picker, or close it if it is open and nothing special was asked for.
     ToggleEmoji(EmojiStart),
+    /// Open the palette with the view that fixes the keyboard layout of a text, and this text in it.
+    FixText(TextToFix),
+    /// Fix what was just typed in the focused window, or the text that is selected there, which was
+    /// typed in the wrong keyboard layout.
+    FixLayout,
+    /// A window of ours is closed and the focus is back. This comes behind what was asked for in that
+    /// window.
+    GiveBack(OwnWindow),
     /// Open the main window or bring it to the front.
     ShowWindow,
     /// Close every window and keep running.
@@ -208,6 +229,10 @@ pub struct Services {
     pub input: Input,
     /// The clipboard history.
     pub clipboard: Clipboard,
+    /// The keyboard layouts.
+    pub layouts: Layouts,
+    /// Fixing what was just typed.
+    pub typing: Typing,
     /// Macros.
     pub macros: Macros,
     /// Radial menus.
@@ -237,9 +262,10 @@ impl Global for Services {}
 impl Services {
     /// Services over `settings` with every back end off, and the requests to carry out
     /// ([`crate::shell::install`]). The palette finds no programs and starts none. This is what
-    /// tests of the user interface use, with [`Self::start`] for the back ends they need.
+    /// tests of the user interface use, with [`Self::start`] for the back ends they need, and the window
+    /// that says why the application cannot start.
     pub fn new(paths: Paths, settings: SettingsStore) -> (Self, Receiver<Request>) {
-        Self::build(paths, settings, headless::palette)
+        Self::build(paths, settings, nothing::palette)
     }
 
     /// Services for a real run. [`Self::start`] starts them.
@@ -288,6 +314,16 @@ impl Services {
         );
         let media = Media::new(&settings, &diagnostics, &audio, &states);
         let notify = Notifier::new(requests.clone());
+        let reader = typing::ReaderSlot::default();
+        let input = Input::new(
+            &settings,
+            &diagnostics,
+            requests.clone(),
+            &states,
+            &own_input,
+            &reader,
+        );
+        let layouts = Layouts::new(&settings, &diagnostics);
         let recording = recorder.clone();
         let exports = Exports::new(&notify, move || {
             recording
@@ -300,14 +336,18 @@ impl Services {
             soundboard: Soundboard::new(&settings, &diagnostics, &states),
             camera: VirtualCamera::new(&settings, &diagnostics, &recorder, &media, &states),
             media,
-            input: Input::new(
+            typing: Typing::new(
+                reader,
                 &settings,
-                &diagnostics,
-                requests.clone(),
-                &states,
+                &input,
+                &layouts,
                 &own_input,
+                &diagnostics,
+                &states,
             ),
+            input,
             clipboard: Clipboard::new(&settings, &diagnostics, &states),
+            layouts,
             macros: Macros::new(&diagnostics, &states),
             radial: Radial::new(&settings, &diagnostics, requests.clone(), &states),
             emoji: Emoji::new(&settings, &diagnostics, &states),
@@ -352,6 +392,7 @@ impl Services {
     /// Makes these the services of the application and starts saving the settings.
     pub fn install(self, cx: &mut App) {
         saving::follow(&self, cx);
+        self.layouts.follow_settings(cx);
         cx.set_global(self);
     }
 
@@ -410,6 +451,9 @@ impl Services {
             windows,
             clipboard,
             clipboard_history,
+            layouts,
+            held_modifiers,
+            typing,
             macros,
             radial,
             ai,
@@ -423,6 +467,13 @@ impl Services {
         );
         if let Some(copier) = clipboard {
             self.input.set_copier(copier);
+        }
+        if let Some(held) = held_modifiers {
+            self.input.set_held_modifiers(held);
+        }
+        // Opened with the first use.
+        if let Some(open) = layouts {
+            self.layouts.set(open);
         }
         // Their devices are those of the mixer.
         let carrier = audio.clone();
@@ -499,6 +550,11 @@ impl Services {
         if let Some(open) = windows {
             self.step(ServiceId::Windows, move |all| {
                 all.input.start_watcher(&open, &all.lifecycle);
+            });
+        }
+        if let Some(make) = typing {
+            self.step(ServiceId::Typing, move |all| {
+                all.typing.start(&make, &all.shortcuts, &all.lifecycle);
             });
         }
         if let Some(system) = macros {
@@ -674,6 +730,7 @@ fn register_sections(settings: &SettingsStore, defaults: &SettingsStore) {
         store.register::<CameraSettings>();
         store.register::<InputSettings>();
         store.register::<ClipboardSettings>();
+        store.register::<LayoutSettings>();
         store.register::<deck_radial::RadialSettings>();
         store.register::<deck_ai::AiSettings>();
         store.register::<EmojiSettings>();

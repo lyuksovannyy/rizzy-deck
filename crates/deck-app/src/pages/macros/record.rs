@@ -3,7 +3,9 @@
 use super::look;
 use super::look::Words as _;
 use crate::bridge;
-use crate::services::{CaptureError, Input, ServiceError, Services, raw_input, sentence};
+use crate::services::{
+    CaptureError, Input, Recording, ServiceError, Services, raw_input, sentence,
+};
 use crate::theme::{ActiveTokens as _, text, u};
 use crate::ui::{EntryMenu as _, ROW_INSET, Switch, does, icon};
 use deck_core::flume::{self, Receiver, Selector, Sender};
@@ -60,6 +62,7 @@ enum State {
         /// Keeps the keys that are recorded from doing something in this window.
         _keystrokes: Subscription,
         _updates: Task<()>,
+        _unread: Recording,
     },
     Review(Vec<Recorded>),
 }
@@ -164,6 +167,7 @@ impl RecordPanel {
             count: 0,
             _keystrokes: keystrokes,
             _updates: updates,
+            _unread: Services::global(cx).typing.recording(),
         };
     }
 

@@ -13,6 +13,7 @@ http = ["dep:ureq", "dep:rustls"]
 
 [dependencies]
 deck-core = { path = "../deck-core" }
+deck-layout = { path = "../deck-layout" }
 log = "0.4"
 parking_lot = "0.12"
 percent-encoding = "2.3"
@@ -40,6 +41,7 @@ windows-registry = "0.6"
 plist = "1.11"
 
 [dev-dependencies]
+deck-layout = { path = "../deck-layout", features = ["testing"] }
 # The macOS bundle scanner is tested on every OS.
 plist = "1.11"
 tempfile = "3.27"

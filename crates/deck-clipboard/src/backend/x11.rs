@@ -9,9 +9,9 @@
 
 use super::pipes::{self, Waker, Woken};
 use super::{Backend, Current, MAX_SAVED, Offer, PutId, Received, Selection, Sink, Unread};
-use super::{is_content, offer_of};
+use super::{is_content, offer_of, selected_text, text_wanted};
 use crate::content::{Content, KDE_SECRET};
-use crate::error::{ClipboardError, Result};
+use crate::error::{ClipboardError, Result, Skipped};
 use crate::ignore::Focus;
 use crate::role::Role;
 use deck_core::platform::PlatformError;
@@ -79,6 +79,7 @@ struct Client {
 struct Noticed {
     event: Event,
     source: Focus,
+    at: Instant,
 }
 
 impl Client {
@@ -138,7 +139,11 @@ impl Client {
             (Event::XfixesSelectionNotify(_), Some(sink)) => sink.focus(),
             _ => Focus::default(),
         };
-        Noticed { event, source }
+        Noticed {
+            event,
+            source,
+            at: Instant::now(),
+        }
     }
 
     /// Waits for the event that `find` takes, and keeps the others for later.
@@ -286,6 +291,8 @@ struct Clipboard {
     /// Counts what was put there.
     puts: u64,
     read_at: Option<Instant>,
+    /// How often another application copied something, since this watches.
+    changes: u64,
 }
 
 /// A thread and the way to end it.
@@ -399,6 +406,7 @@ impl Backend for X11 {
         let watcher = Watcher {
             client,
             ours: self.owner_window,
+            shared: self.shared.clone(),
             stopped,
             woken,
             sink: sink.clone(),
@@ -469,6 +477,32 @@ impl Backend for X11 {
         Ok(current)
     }
 
+    fn changes(&self) -> u64 {
+        self.shared.clipboard.lock().changes
+    }
+
+    fn primary_text(&self) -> Result<Option<String>> {
+        let mut client = Client::open()?;
+        let primary = client.selection(Selection::Primary);
+        if client.owner(primary)? == NONE {
+            return Ok(None);
+        }
+        let until = Instant::now() + QUICK_READ_TIMEOUT;
+        let targets = client.targets(primary, until)?;
+        if Client::is_sensitive(&targets) {
+            return Err(ClipboardError::NotKept(Skipped::Sensitive));
+        }
+        let names: Vec<String> = targets.iter().map(|(_, name)| name.clone()).collect();
+        let Some(want) = text_wanted(&names) else {
+            return Ok(None);
+        };
+        let target = targets.iter().find(|(_, name)| *name == want.offered);
+        let Some((target, _)) = target else {
+            return Ok(None);
+        };
+        selected_text(client.convert(primary, *target, want.limit, until)?)
+    }
+
     fn has(&self, put: PutId) -> bool {
         let clipboard = self.shared.clipboard.lock();
         clipboard.ours.is_some() && clipboard.puts == put.0
@@ -505,6 +539,7 @@ struct Watcher {
     client: Client,
     /// The window that owns what this process put on the clipboard.
     ours: Window,
+    shared: Arc<Shared>,
     stopped: Receiver<()>,
     woken: Woken,
     sink: Arc<dyn Sink>,
@@ -512,26 +547,26 @@ struct Watcher {
 
 impl Watcher {
     fn run(mut self) -> Result<()> {
-        let mut primary: Option<(Instant, Focus)> = None;
+        let mut primary: Option<(Instant, Focus, Instant)> = None;
         loop {
-            while let Some(Noticed { event, source }) = self.client.poll()? {
+            while let Some(Noticed { event, source, at }) = self.client.poll()? {
                 let Event::XfixesSelectionNotify(event) = event else {
                     continue;
                 };
                 let is_foreign = event.owner != NONE && event.owner != self.ours;
                 if event.selection == self.client.atoms.CLIPBOARD {
                     if is_foreign {
-                        self.read(Selection::Clipboard, source)?;
+                        self.read(Selection::Clipboard, source, at)?;
                     }
                 } else {
-                    primary = is_foreign.then(|| (Instant::now() + PRIMARY_REST, source));
+                    primary = is_foreign.then(|| (Instant::now() + PRIMARY_REST, source, at));
                 }
             }
-            if let Some((_, source)) = primary.take_if(|(at, _)| *at <= Instant::now()) {
-                self.read(Selection::Primary, source)?;
+            if let Some((_, source, at)) = primary.take_if(|(until, ..)| *until <= Instant::now()) {
+                self.read(Selection::Primary, source, at)?;
                 continue;
             }
-            let until = primary.as_ref().map(|(at, _)| *at);
+            let until = primary.as_ref().map(|(until, ..)| *until);
             pipes::wait([self.client.connection.stream(), &self.woken], until)
                 .map_err(|error| ClipboardError::os("waiting for the X server", error))?;
             self.woken.clear();
@@ -541,7 +576,7 @@ impl Watcher {
         }
     }
 
-    fn read(&mut self, selection: Selection, source: Focus) -> Result<()> {
+    fn read(&mut self, selection: Selection, source: Focus, at: Instant) -> Result<()> {
         let until = Instant::now() + READ_TIMEOUT;
         let atom = self.client.selection(selection);
         let before = self.client.owner(atom)?;
@@ -553,7 +588,11 @@ impl Watcher {
             types: types.filter(|name| is_said(name)).collect(),
             sensitive: Client::is_sensitive(&targets),
             source,
+            at,
         };
+        if selection == Selection::Clipboard && !offer.is_reoffer() {
+            self.shared.clipboard.lock().changes += 1;
+        }
         let mut received = Vec::new();
         for want in self.sink.offered(&offer) {
             let target = targets.iter().find(|(_, name)| *name == want.offered);
@@ -869,5 +908,59 @@ impl Owner {
             .intern_atom(false, name.as_bytes())
             .map_err(error)?;
         Ok(reply.reply().map_err(error)?.atom)
+    }
+}
+
+/// `cargo test -p deck-clipboard --no-run`, then `scripts/clipboard-session.sh env -u WAYLAND_DISPLAY
+/// <the test binary> --ignored --test-threads=1 private_xwayland`
+#[cfg(test)]
+mod private_xwayland {
+    use super::*;
+
+    /// Selects a text as another program, and stays its owner until the end of the process.
+    fn select(content: Content) {
+        let client = Client::open().unwrap();
+        let primary = client.selection(Selection::Primary);
+        let shared = Arc::new(Shared::default());
+        shared.clipboard.lock().ours = Some(Arc::new(content));
+        let (window, connection) = (client.window, &client.connection);
+        connection
+            .set_selection_owner(window, primary, CURRENT_TIME)
+            .unwrap();
+        assert_eq!(client.owner(primary).unwrap(), window);
+        let (_, to_put) = flume::unbounded();
+        let (stop, stopped) = flume::bounded(1);
+        let (waker, woken) = pipes::waker().unwrap();
+        // It answers for the clipboard, so that has to be the primary selection here.
+        let mut client = client;
+        client.atoms.CLIPBOARD = primary;
+        let owner = Owner {
+            client,
+            shared,
+            to_put,
+            stopped,
+            woken,
+            giving: Vec::new(),
+            since: CURRENT_TIME,
+        };
+        std::mem::forget((stop, waker));
+        std::thread::spawn(move || owner.run());
+    }
+
+    #[test]
+    #[ignore = "replaces the selection: run it with scripts/clipboard-session.sh"]
+    fn the_selected_text_is_read_without_a_copy() {
+        let is_private = std::env::var_os("RIZZY_DECK_CLIPBOARD_TEST").is_some_and(|on| on == "1");
+        assert!(is_private, "use scripts/clipboard-session.sh");
+        let clipboard = X11::open().unwrap();
+        select(Content::text("ghbdtn vbh").offered());
+        let text = clipboard.primary_text().unwrap();
+        assert_eq!(text.as_deref(), Some("ghbdtn vbh"));
+        select(offer_of(&Content::text("hunter2"), true));
+        let refused = clipboard.primary_text().unwrap_err();
+        assert!(matches!(
+            refused,
+            ClipboardError::NotKept(Skipped::Sensitive)
+        ));
     }
 }

@@ -14,7 +14,7 @@ use crate::display::{self, Display, Point, Rect};
 use crate::error::{InputError, Result};
 use crate::simulate::{Backend, Remainder, TextOptions};
 use crate::x11::{connect, error};
-use deck_core::injected::{Out, OwnInput};
+use deck_core::injected::{Out, OwnInput, Private};
 use deck_core::keys::{Key, MouseButton};
 use std::time::Duration;
 use x11rb::connection::{Connection, RequestConnection};
@@ -172,6 +172,10 @@ impl Backend for XtestBackend {
 
     fn key(&mut self, key: Key, down: bool) -> Result<()> {
         press_key(&self.own, &self.connection, key, down)
+    }
+
+    fn private(&self) -> Option<Private> {
+        Some(self.own.private())
     }
 
     fn button(&mut self, button: MouseButton, down: bool) -> Result<()> {

@@ -10,9 +10,9 @@
 //! | [`VirtualKeyboard`](TextMethod::VirtualKeyboard) | Sway, Hyprland, other wlroots desktops | all |
 //! | [`KwinFakeInput`](TextMethod::KwinFakeInput) | KDE Plasma 6.6 and later | all |
 //! | [`X11`](TextMethod::X11) | X11 sessions | all |
-//! | [`UsKeys`](TextMethod::UsKeys) | any, while the active layout is US | ASCII |
+//! | [`UsKeys`](TextMethod::UsKeys) | any that tells the active layout | ASCII that this layout has on the keys of the US one |
 //! | [`Portal`](TextMethod::Portal), if allowed | KDE Plasma 6.6 and later | all |
-//! | | GNOME, older KDE Plasma, while the active layout is US | ASCII |
+//! | | GNOME, older KDE Plasma | the same as with US keys |
 //! | [`ClipboardPaste`](TextMethod::ClipboardPaste), if allowed | desktops with `ext-data-control-v1` or `wlr-data-control-v1`; not GNOME | all |
 //!
 //! All of them but the portal were run: the virtual keyboard on Hyprland 0.57, X11 on a separate
@@ -29,7 +29,7 @@
 //! - The portal hands keysyms to the desktop, which on Plasma before 6.6 and on every GNOME up to
 //!   now (read in the source of Mutter 42 to 48 and its main branch) drops what the active layout
 //!   does not have, and the application is not told. There, and where the version of KWin cannot be
-//!   read, this refuses all but ASCII on a US layout instead of losing text. So GNOME on Wayland
+//!   read, this refuses all but what US keys type instead of losing text. So GNOME on Wayland
 //!   has no way to type other characters.
 //! - XTEST lends unused keycodes to the characters, as `xdotool` does. An application that reads its
 //!   input more than 100 ms late can see a keycode after it was given to another character, and then
@@ -157,7 +157,7 @@ impl Typist {
         }
     }
 
-    /// Fails unless the text can be typed with the keys of a US layout and that one is active.
+    /// Fails unless the active layout types the text with the keys of a US keyboard.
     fn check_us(&self, text: &str) -> Result<()> {
         if let Some(character) = text.chars().find(|c| us::us_key(*c).is_none()) {
             return Err(InputError::unsupported(
@@ -168,12 +168,8 @@ impl Typist {
         if self.options.assume_us_layout {
             return Ok(());
         }
-        let found = match us::active_layout(&self.session) {
-            Some(layout) if layout == "us" => return Ok(()),
-            Some(layout) => format!("the active layout is {layout}"),
-            None => "the desktop does not tell the active layout".into(),
-        };
-        Err(InputError::unsupported("typing with US keys", found))
+        us::check_active(text)
+            .map_err(|reason| InputError::unsupported("typing with US keys", reason))
     }
 
     /// Fails if the desktop behind the portal would drop a character of the text.

@@ -454,6 +454,7 @@ impl PaletteModel for Calculator {
                 },
             ],
             loading: false,
+            nothing: None,
         }
     }
 
@@ -504,5 +505,6 @@ fn long_rows() -> Results {
             ],
         }],
         loading: false,
+        nothing: None,
     }
 }

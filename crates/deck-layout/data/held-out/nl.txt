@@ -1,0 +1,502 @@
+# Written by generate.py: not counted in the table, for the tests. Id, author and text.
+# 201954 sentences of Tatoeba, 2026-12-26, CC BY 2.0 FR, see LICENSE-TATOEBA.txt
+377862	Dorenda	Weet je nog?
+378785	Dorenda	Ik ben nieuwsgierig.
+379838	Dorenda	Kom op, Bill.
+380287	Dorenda	Ik kan het ook niet verklaren.
+382522	Dorenda	Die kerel is compleet getikt!
+386216	Dorenda	Wat doe je in je vrije tijd?
+387802	Dorenda	Natuurkunde interesseert me totaal niet.
+402383	Dorenda	Deze koekjes hebben de vorm van sterren.
+414523	Dorenda	Morgenrood, aarde in nood. Avondrood, reactor verkloot.
+423607	phiz	Wij komen beiden uit Tampa.
+438060	javyoze	Markeer de woorden die je niet begrijpt.
+445015	Citrine	Ik ben ondernemer.
+445813	koosscharroo	Kijk je televisie?
+462222	javyoze	Heeft hij opnieuw gefaald?
+466366	javyoze	Het stokbrood is Frans.
+473294	javyoze	Ik ben met Pokémon opgegroeid.
+540519	rabbel	Mijn plan verschilt van het jouwe.
+540526	rabbel	Hij heeft een nieuwe ster ontdekt.
+560779	Dorenda	Dit is het einde.
+597116	martinod	Dave is de snelste zwemmer van mijn klas.
+597185	anders	Ik vermoed dat je gelijk hebt.
+631522	Citrine	Je kunt een lied zingen.
+638437	marcelostockle	Mag ik nu gaan?
+650062	PaulP	Hij onderbrak de spreker telkens met vragen.
+650101	PaulP	Hij is, zo te spreken, een lopende encyclopedie.
+655882	GrizaLeono	Waarom antwoord je me niet?
+674607	martinod	Hij is in het gevecht verwond.
+674927	martinod	Ik heb niet helemaal ongelijk.
+684521	martinod	Hij deed een propere broek aan.
+695464	martinod	Maar ik kan hen niet goed verstaan.
+695497	martinod	Waar is het inlichtingenloket?
+701094	martinod	Ze deed alsof ze mij niet gehoord had.
+702784	martinod	Zij riep de kinderen: 'Kom naar beneden!"
+703969	martinod	Deze dozen zijn van plastiek.
+707367	martinod	Zijt ge al genezen?
+717690	martinod	Ik had nooit gedacht u hier te zien.
+719273	martinod	Waar zijn er maandverbanden?
+737901	LaraCroft	Hij was een deuntje aan het fluiten.
+753125	Citrine	Ik leef mijn droom.
+760067	martinod	Voor het ogenblik ben ik op dieet.
+768316	martinod	Mijn broer heeft mij een schattige pop gegeven.
+782203	martinod	Dit lijkt op een ei.
+791785	martinod	Wat een mooie dag!
+810838	Erik_Warmelink	Zij weten hoe een atoombom gemaakt wordt.
+812806	martinod	De broer schreef een brief aan de zus.
+814000	martinod	De conferentie leidde tot geen enkel resultaat.
+814150	simonbr	Ik ontbijt om zeven uur.
+818475	martinod	Ga niet boven de maximumsnelheid.
+822026	simonbr	Het is een uur geleden opgehouden met sneeuwen.
+822086	Citrine	Hij duwde op de knop en wachtte.
+829288	martinod	Wat leidt ge af uit haar ongewoon gedrag?
+844727	Vulgaris	Mijn natte kleren plakten tegen mijn lichaam.
+846598	Vulgaris	Ik ben achttien jaar oud.
+847894	Vulgaris	Spreek je Arabisch?
+857939	Vulgaris	Dit horloge is van grote waarde.
+926327	martinod	Spijtig genoeg regende het gisteren.
+1033272	Vulgaris	We zijn allemaal vrienden op Tatoeba!
+1040796	martinod	Laat het kind niet met het mes spelen.
+1056718	ReneeMona	Laat me met rust.
+1069808	martinod	Gebrek aan regen heeft wilde planten doen sterven.
+1087965	martinod	Hij zal zeker enkele weken in Tokio blijven.
+1130365	megamanenm	Gisteren zag ze een grote man.
+1144717	martinod	Ze heeft niemand om mee te spreken.
+1329438	wieland	Zij zal waarschijnlijk de prijs niet krijgen.
+1400325	DjWLaan	Op hem kan gerekend worden.
+1401613	DjWLaan	Hoe oud denk je dat Tom is?
+1478332	Citrine	Ik weet waar ze woont.
+1479021	Citrine	Nee... Ik bedoel, ja.
+1479677	Citrine	Het is nooit gebeurd.
+1480424	Citrine	Er kunnen vijftig mensen in de bus.
+1484158	Citrine	Er staat daar een gele roos.
+1496704	Citrine	Heb je thuis een computer?
+1531939	alvi	Ze ontving me met een glimlach.
+1564746	kerbear407	Kan ik eten?
+1593634	Citrine	Kijk wat Mary aan het doen is.
+1613599	martinod	Deze melk heeft een herkenbare geur.
+1660958	vdhummes	Hoe laat vertrekt de trein?
+2087983	martinod	Maria geeft veel geld uit voor kleren.
+2093499	Dorenda	Pas op voor de boze honden.
+2224208	Gentlegoth	Zij stapte in de auto en reed weg.
+2226366	Gentlegoth	Ga je met mij naar het concert?
+2305575	marcelostockle	Er sterven dagelijks goede mensen.
+2586048	martinod	We wilden Tom nog een kans geven.
+2657500	PaulP	De kamer is erg vies!
+2786280	anders	Wat wil je voor je verjaardag?
+2794332	anders	Ze kuste hem op het voorhoofd.
+2801179	Ealdwimor	Ik heb gezaaid, een ander maait.
+2801864	Ealdwimor	Mijn vrouw is Pools.
+2811820	anders	Mijn broer woont in San Diego.
+2918428	DjWLaan	Voor wie is de pizza?
+2974674	martinod	De jongeman redde het meisje van verdrinking.
+2993198	martinod	In april wordt hij tien jaar.
+3010498	martinod	Zeg haar, dat ik de was ophang.
+3037246	Citrine	De hond heeft een scherpe reukzin.
+3042855	Citrine	Ik heb daar nu gewoon geen zin in.
+3077534	carlosalberto	Ik ga te voet.
+3109872	PaulP	Bijvoorbeeld: de zee is nu rustig.
+3231461	PaulP	Zijn ouders zijn ouder dan de mijne.
+3237446	PaulP	Ik nies de hele tijd.
+3249203	PaulP	Waarom hebben ze Tom in een gekkenhuis gestopt?
+3301052	simonbr	Verzamelt u iets?
+3306560	PaulP	Ze maakt zich zorgen over haar toetsen.
+3371401	PaulP	Vrouwen willen ook seks hebben.
+3516715	PaulP	Vul de emmer met water.
+3560019	Lebensfreude	De kinderen spelen met blokjes.
+3569085	vvv123	Iedere minuut vertraging kost levens.
+3593332	vvv123	Ik heb drie kinderen.
+3600355	otterbaskets	Open je boek op bladzijde negen.
+3605137	vvv123	Waarom blijf je daar niet?
+3610838	PaulP	Hoeveel kost deze jurk?
+3614295	PaulP	Laat ons gaan lunchen.
+3621702	PaulP	Ik wil jullie bezoeken.
+3626945	vvv123	De toren is vijftien meter hoog.
+3638508	vvv123	Uiteindelijk wil ik regionaal manager worden.
+3773098	PaulP	Morgen spelen we voetbal.
+3799948	PaulP	Is het te vroeg voor rode wijn?
+3829589	PaulP	Wat spelen jullie op het ogenblik?
+3844878	JNQ	Het spijt me, alles is uitverkocht.
+3970219	kredability	Tom zal er altijd voor je zijn.
+3985298	lonepawn	Kies één persoon.
+3985426	lonepawn	Ik ben een eerlijk mens.
+3994262	Citrine	Er is iets aan Dan veranderd.
+4154583	Flip101	De man gooide zijn fluit in het meer.
+4210219	PaulP	In het weekeind ga ik naar het platteland.
+4218467	megamanenm	Laat ons een beetje wachten.
+4221773	PaulP	Ze zijn beiden dood.
+4278612	Aubrey	De duif symboliseert vrede.
+4278630	Aubrey	De tafel zat onder het stof.
+4278725	Aubrey	Hij houdt erg van sarcasme.
+4300322	Aubrey	Ik doe het liever zelf.
+4328657	Aubrey	Waar ga je in de zomervakantie naartoe?
+4445213	PaulP	Hij maakt nu een tafel voor me.
+4456602	martinod	Dat is maar een voorwendsel voor belastingverhogingen.
+4461563	PaulP	Ik ben Turkse.
+4469524	PaulP	Ik heb een geldstuk op het trottoir gevonden.
+4577825	dirvie	Onze tijd zit er bijna op.
+4635181	Raizin	Ik weet dat dat haar plicht was.
+4654746	doemaar14	Is er een mogelijkheid dat je zwanger bent?
+4677088	doemaar14	Wat is je favoriete hondenras?
+4722801	OpenSystemenHOGent	Wij zijn van Rusland.
+4748147	davidvdb	De rits zit vast.
+4834519	LanguageBreaker	Hij heeft ons zijn geheimpjes verteld.
+4979710	Raizin	Ik weet dat het er is.
+5175644	PaulP	Ik heb niets anders te zeggen.
+5414990	PaulP	Een voor allen en allen voor een.
+5415068	PaulP	Wees niet zo gevoelig.
+5489375	benscheelings	Wij willen weggaan.
+5490238	benscheelings	Ik wist niet dat je nog niet slaapt.
+5774123	simonbr	De stadsmuren zijn hoog.
+5776388	simonbr	Ik dacht dat je Tom niet aardig vond.
+5810805	doemaar14	Ik heb een erg druk schema.
+5856871	PaulP	Ik heb in de geheime dienst gewerkt.
+5965682	Raizin	Bevalt San Fransisco je?
+5965806	Raizin	Het is een beschamende vraag.
+5971123	martinod	Ik wou het delen.
+6010458	RobinvanderVliet	Ik nam contact op met m'n vaders.
+6018792	Ag12x	Mijn broertje woont in Boston.
+6081819	Mandalay	De volgende keer zal ik meer doen.
+6086664	Mandalay	Ik geloofde dat hij een arts was.
+6117255	Raizin	Ga met pensioen.
+6132887	Mandalay	Niet kiezen is al kiezen.
+6196848	Piet_c	Zijn er in de muur ramen?
+6218589	megamanenm	Ik moet naar huis.
+6218817	megamanenm	Volgens mij zei je het andersom.
+6275069	megamanenm	Tom is nogal verlegen.
+6284179	megamanenm	Tom ziet er ongemakkelijk uit.
+6572458	Ag12x	Ik wil graag Tom ontmoeten.
+6623074	Raizin	Misschien zullen we het nooit weten.
+6700821	Micsmithel	Hoelang heb je gisterenavond geslapen?
+6724657	Micsmithel	Ik heb ze bespeeld.
+6776276	Micsmithel	Katten houden niet van chocolade.
+6832875	Ag12x	Waarom ben jij zo verdrietig?
+6887557	McDutchie	Wat moet dit voorstellen?
+6910281	PaulP	Waarmee heeft men je geslagen?
+7040885	PaulP	Er zijn er meer dan achtduizend.
+7058001	Micsmithel	Waar leidt dit pad naartoe?
+7115648	Micsmithel	Hij had veel ervaring.
+7238749	FreekVerkerk	Ik kon niet in slaap komen.
+7268182	Micsmithel	Verroer je niet.
+7277364	Micsmithel	Ik heb cellulitis.
+7305925	MarijnKp	Ik ben de rijkste.
+7308484	Micsmithel	Waar heb ik hem in godsnaam gelegd?
+7416359	Micsmithel	Ik ben het schrijven moe.
+7455870	MarijnKp	Waar is jouw kat?
+7460259	MarijnKp	Ik heb geen cardiogram nodig.
+7465920	megamanenm	Ik dacht dat je wat actie leuk vond.
+7479083	MarijnKp	Wil je ontbijt?
+7486275	martinod	Ik heb de laatste bus gemist.
+7487378	MarijnKp	Tom ademde uit.
+7526669	MarijnKp	Dan zag bloed op de keukenvloer.
+7529930	MarijnKp	Ik haat pindakaas.
+7531316	MarijnKp	Kan je mij beschermen?
+7535707	MarijnKp	Tom eet langzaam.
+7546271	MarijnKp	Dat is mijn favoriet.
+7566822	MarijnKp	Je hoort op een andere planeet.
+7612976	MarijnKp	Onze boot is aan het zinken.
+7669503	MarijnKp	Deze paarden zijn van hen.
+7673695	MarijnKp	Sami rook rook.
+7701034	MarijnKp	Het heeft veel gesneeuwd.
+7745678	PaulP	Ik heb geen angst voor spinnen.
+7770056	MarijnKp	Is deze appel geel?
+7786666	Micsmithel	Ik maak me waarschijnlijk te veel zorgen.
+7795089	MarijnKp	Ik wilde het niet!
+7799062	MarijnKp	Zij hebben ons geholpen.
+7803753	MarijnKp	Ik vraag me af waar hij zich verstopt.
+7803881	MarijnKp	Ik woon in het Verenigd Koninkrijk.
+7811705	MarijnKp	Heeft u ooit zichzelf gegoogeld?
+7893434	megamanenm	Dat hebben we helaas niet op voorraad.
+7894844	MarijnKp	Ann houdt van chocolade.
+7898072	MarijnKp	Ik luister naar de radio.
+7899007	MarijnKp	Hij speelt voetbal.
+7900561	MarijnKp	Ze hield hem voor de gek.
+7900931	MarijnKp	Praat niet tegen mij.
+7902158	MarijnKp	Laten we honkballen.
+7907094	MarijnKp	Hoe werken de hersenen?
+7907490	MarijnKp	Valletta is de hoofdstad van Malta.
+7912360	Elsofie	Tom begon te schrijven.
+7913778	MarijnKp	Ze is bijna 20 jaar oud.
+7914842	MarijnKp	Laat hen met rust.
+7920916	PaulP	Zijn jullie klaar om te gaan eten?
+7924824	MarijnKp	In welke stad ben je?
+7990858	Elsofie	Hij is een wolf in schaapskleren.
+8002200	MarijnKp	Tom denkt dat Maria in Australië is.
+8002212	MarijnKp	Tom en Maria verhuisden naar Australië.
+8064312	Elsofie	Morgen heb ik een examen.
+8078927	Elsofie	Niemand weet dat wij nichten zijn.
+8087848	Elsofie	Tom hoorde de baby huilen.
+8098522	Raizin	Waar is ze?
+8105480	Elsofie	Dat zijn zware beschuldigingen.
+8188591	Elsofie	Ik heb niets anders gepland voor vandaag.
+8229343	meshbags	Dat zal ik later nodig hebben.
+8244649	Elsofie	Mary is thuis met haar man.
+8257667	Elsofie	Ik heb je vriend ontmoet.
+8281192	Elsofie	Dat maakt me helemaal niet bang.
+8328154	Elsofie	Vanmiddag ben ik vrij.
+8364086	MarijnKp	Tafelzout bestaat uit natrium- en chlooratomen.
+8372016	Elsofie	Ik zou graag twee vragen willen stellen.
+8385478	MarijnKp	Ze willen de Koran in Nederland verbieden.
+8425228	Elsofie	De telefoon ging, maar niemand nam op.
+8427498	MarijnKp	Ik ben de hospita van Tom.
+8434172	doemaar14	Ik neem aan dat het een ongeluk was.
+8443112	MarijnKp	U liegt altijd tegen me.
+8462306	doemaar14	Is het een cadeau voor Tom?
+8492982	Elsofie	Van welk jaar is je auto?
+8572958	Elsofie	Hij huilde bittere tranen.
+8573028	Micsmithel	Leer het goed uit je hoofd.
+8608975	Micsmithel	Moeten we op haar wachten?
+8616590	Elsofie	Tom studeert voor arts.
+8618809	Elsofie	Bel een ambulance.
+8640932	Micsmithel	Ik heb xenofobie.
+8656867	Micsmithel	Zij wil komen.
+8661502	Micsmithel	Wil je stemmen?
+8661624	Micsmithel	Willen jullie geld?
+8663197	Micsmithel	Hij is niet komen opdagen.
+8672019	MarijnKp	Zijn jullie geïnteresseerd in het boeddhisme?
+8683282	Micsmithel	Hou van me!
+8704190	Micsmithel	Verbind hem door!
+8738850	MarijnKp	Ik vind het prima.
+8759504	Micsmithel	Hij mist haar.
+8759637	Micsmithel	Hij studeert rechten.
+8759664	Micsmithel	Ik ben mee.
+8764112	handstands	Ik spreek Esperanto en Russisch.
+8772054	Micsmithel	Wat een schat!
+8774619	Micsmithel	Onze ploeg is aan het winnen.
+8780672	Micsmithel	Deze kant op.
+8803110	MarijnKp	Wil je met ons spelen?
+8803186	MarijnKp	Tom gaf me een voetmassage.
+8810537	Micsmithel	Het geeft niet!
+8917741	Micsmithel	Moedig anderen aan.
+8934687	Micsmithel	Jullie zijn opvliegend.
+8941508	PaulP	De vrouw stortte haar hart uit.
+8944774	PaulP	Ik ga je opeten!
+8972769	Micsmithel	Het was onvergeeflijk.
+9022379	Micsmithel	Wat een sul!
+9025444	Nylez	Ik heb niet eens tijd om te lezen.
+9031663	Micsmithel	Dat melodietje is rustgevend.
+9051383	Micsmithel	Hij is goed.
+9051832	Micsmithel	Gooi hem maar weg.
+9059728	PaulP	Het is vloed.
+9072016	MarijnKp	Het is een kunstbloem.
+9126905	megamanenm	Weet je waarom Mary zelfmoord pleegde?
+9131239	megamanenm	We moeten ontsnappen.
+9143404	meshbags	Ik heb maar een paar uur.
+9168614	megamanenm	Tom wou met een advocaat praten.
+9198446	Nylez	Pas op, de hond bijt!
+9259845	Micsmithel	Verdeel en heers.
+9267654	MarijnKp	Krijgen jullie genoeg zuurstof?
+9274568	Nylez	Heb je mij meegeteld?
+9283461	Nylez	Kunnen jullie twee niet met elkaar overweg?
+9292565	Nylez	De landing was perfect.
+9292631	Nylez	Tom bonst op de voordeur.
+9307488	Nylez	Alles wordt voor ons bestwil gedaan.
+9310279	MarijnKp	Mary morste haar koffie.
+9313647	Nylez	Het wordt aardig koud vannacht.
+9314676	Raizin	Zoiets had ik al gedacht.
+9331867	PaulP	Je zus heeft naar je gevraagd.
+9364155	Nylez	Ik wil dat je weer komt.
+9388708	MarijnKp	We hebben Tom ontslagen.
+9388863	MarijnKp	Wij zijn rokers.
+9398007	Micsmithel	Tom is geloofwaardig.
+9411583	Micsmithel	Iedereen vindt Tom aardig.
+9413582	Nylez	De stijging van de vastgoedprijzen zal doorzetten.
+9428359	Micsmithel	Kunt u dit nader toelichten?
+9428735	Micsmithel	Maak dit alsjeblieft in orde.
+9445671	Micsmithel	Mensen willen land bezitten.
+9483779	Nylez	Waarom zijn jullie gekomen?
+9483900	MarijnKp	Tom handelde snel.
+9484293	MarijnKp	Ik heb Tom lunch gekocht.
+9484385	MarijnKp	Wie heeft Tom nog meer geknuffeld?
+9491039	Micsmithel	Wat doe je met Kerstmis?
+9497057	PaulP	Zal ik een kop koffie voor je zetten?
+9499879	Micsmithel	Ik vier geen Kerstmis.
+9593623	Nylez	Deze broek is toe aan een strijkbeurt.
+9669230	Nylez	Je kent mijn mening.
+9672654	megamanenm	Je moet geloven in de wetenschap!
+9681367	Nylez	Weet je Toms volledige naam?
+9698637	Nylez	Waarom draagt Tom die hoed?
+9723868	Micsmithel	Het was allemaal wazig.
+9723900	Micsmithel	Wat een goede speler!
+9728498	Micsmithel	Ik ben vol vertrouwen.
+9735438	megamanenm	Ben je hier zeker van? Helemaal zeker?
+9738555	MarijnKp	Tom voelt zich moe.
+9742430	MarijnKp	Tom bezocht Mary in Australië.
+9742696	Micsmithel	Ik kan niet wachten om thuis te zijn!
+9752069	megamanenm	Thailand heeft twee volksliederen.
+9752275	megamanenm	Ik weet wat Tom zou moeten doen.
+9752295	megamanenm	Roy is geheimzinnig en Ted is eerlijk.
+9752496	megamanenm	Het mocht niet baten.
+9757067	Nylez	Bewijs dat je van me houdt!
+9768486	megamanenm	Hoeveel dagen kan je zonder voedsel overleven?
+9776164	Micsmithel	Tom leerde zijn kinderen Frans.
+9802889	Nylez	Ik accepteer dat niet.
+9806477	Raizin	Hier heb je een gratis proefverpakking.
+9825048	Raizin	Deze auto is van haar.
+9854660	Micsmithel	Sommige mensen houden van gevaar.
+9870532	Nylez	Waarom heeft u me zo lang laten slapen?
+9935222	Nylez	We zijn overal.
+9960180	Nylez	Is het de onze?
+9965306	Micsmithel	Ben je ooit behandeld voor een urineweginfectie?
+10040531	Nylez	De vergadering duurde een uur.
+10040791	MarijnKp	Iedereen is het er mee eens.
+10051675	Nylez	Je was schuldig.
+10067796	Nylez	Tom wilde dat Maria thuis zou blijven.
+10080849	Nylez	Tom schoot zichzelf in zijn voet.
+10096160	Micsmithel	Tom ging weg.
+10217097	Micsmithel	Het lijkt wel een echte!
+10303590	doemaar14	We weten met zekerheid waarom men ouder wordt.
+10320457	doemaar14	Het lijkt alsof hij het nooit koud heeft.
+10320843	doemaar14	Mijn zoon is pas vijftien.
+10326674	doemaar14	Hij is snoep aan het eten.
+10327335	RobinvanderVliet	Mensen hebben liefde nodig.
+10355332	doemaar14	Hij kreeg de boeken als cadeau.
+10355432	doemaar14	Ik ga vanmiddag naar het park.
+10364716	doemaar14	Ik heb Tom nog nooit dronken gezien.
+10371303	Micsmithel	Niemand gelooft haar.
+10633186	rose_d	Tom is niet erg netjes.
+10633568	rose_d	Ik wil dat je hier op mij wacht.
+10634236	rose_d	Ik verbied je daarheen te gaan.
+10634566	rose_d	Tom heeft thee voor me gemaakt.
+10636317	rose_d	We zijn beroofd.
+10640823	rose_d	Het is het hele jaar warm hier.
+10642989	rose_d	Ik zag mijn zus de brief verscheuren.
+10645869	rose_d	Hoeveel weegt jouw hond?
+10648025	rose_d	Ik heb een stiefzus.
+10652207	rose_d	Houd je handen boven de tafel.
+10654983	rose_d	Zing alsjeblieft iets anders.
+10658866	PaulP	Mijn gezin en ik wonen in Boston.
+10669209	rose_d	Ik moet mijn boerderij verkopen.
+10675698	RobinvanderVliet	Waarom mag ik haar niet zien?
+10695602	Slam4	Tom is mijn dokter.
+10704440	Micsmithel	Jullie zullen beter worden met oefening.
+10714847	Micsmithel	We moeten geen grappen maken over liefde.
+10731408	megamanenm	Niet zeggen dat ik je dat heb verteld.
+10731779	megamanenm	Tom zei dat hij zich verantwoordelijk voelde.
+10731786	megamanenm	Tom zei dat hij geen Frans wil leren.
+10731843	megamanenm	Yanni heeft moeite met relaties.
+10734582	megamanenm	Tom probeerde het probleem te negeren.
+10734589	megamanenm	De politie had niets gezegd.
+10734882	megamanenm	De handdoek ziet er leuk uit.
+10735192	doemaar14	Veel mensen hebben daarover geklaagd.
+10735409	doemaar14	Kunstenaars worden in Frankrijk zeer gerespecteerd.
+10736599	megamanenm	Tom vertelde ons over zijn reis.
+10736684	megamanenm	Tom zal dat vandaag waarschijnlijk niet doen.
+10740509	megamanenm	Hij wou oudejaarsavond met haar doorbrengen.
+10740749	megamanenm	Ik werd bijna door een vrachtwagen overreden.
+10745161	megamanenm	Je lijkt wel een idioot.
+10751826	Micsmithel	De zuilen waren gemaakt van marmer.
+10754008	doemaar14	Waarom ben je gisteravond niet thuisgekomen?
+10756835	megamanenm	Het gaat nu beter met Tom.
+10773008	megamanenm	Ziri kreeg zijn baan terug.
+10787707	megamanenm	Je lijkt nergens bang voor te zijn.
+10790213	megamanenm	Ik heb maar één vraag voor je.
+10792921	megamanenm	Tom was er altijd op maandag.
+10797523	Micsmithel	Je zal moeten kiezen.
+10810890	megamanenm	Ik ben niet gewoon om te verliezen.
+10810958	megamanenm	Ze hadden het zelf ook erg druk.
+10846877	Micsmithel	Ik gaf terug.
+10862867	Micsmithel	Een afwijzing is balen.
+10871811	doemaar14	Kunnen we hen niet ontslaan?
+10892673	Micsmithel	Tom heeft de band teruggespoeld.
+10969130	doemaar14	Iemand heeft een tas op het bankje achtergelaten.
+11089186	doemaar14	Ik heb daar niets van binnengekregen.
+11101272	doemaar14	Het was een verschrikkelijk koude winter.
+11160897	doemaar14	Toms kamer is een zooitje.
+11167119	doemaar14	Ligt Tom in het ziekenhuis?
+11173147	doemaar14	Toms telefoon ging en hij nam op.
+11196232	SunnyMoon	Ik weet dat zij een beroemde musica is.
+11211095	SunnyMoon	Tom wist niet hoe de vraag te beantwoorden.
+11271699	SunnyMoon	Het heeft hier al acht jaar niet gesneeuwd.
+11303848	SunnyMoon	Kun je mij wisselgeld geven, alsjeblieft?
+11303996	SunnyMoon	Ik hou van je stijl. Hij is uniek.
+11307453	SunnyMoon	Zal Tom ooit vertrekken?
+11508077	megamanenm	Mary weet dat ze hier kwetsbaar is.
+11515926	megamanenm	Ze ruimde haar kamer op voor het eten.
+11515994	megamanenm	Sommige dieren zijn nachtdieren.
+11522228	megamanenm	De vrouw heeft koorts.
+11522372	megamanenm	Een woeste hond viel het meisje aan.
+11522447	megamanenm	De motorfiets crashte tegen een auto.
+11522491	megamanenm	De vlag is een nationaal symbool.
+11522494	megamanenm	Er is een gevangene uit de gevangenis ontsnapt.
+11524335	megamanenm	Ik wil dat je eerst kalmeert.
+11524683	megamanenm	Tom heeft Mary's brief ongeopend teruggestuurd.
+11537845	doemaar14	Ik loop niet naar school.
+11547836	doemaar14	Iedereen werd stil en keek op zijn horloge.
+11556890	megamanenm	Alle kinderen zullen naar school gaan.
+11561980	PaulP	Het is een fijn gevoel.
+11643352	Adelpa	Lang leve de democratie!
+11666245	Adelpa	Ik spreek geen vloeiend Chinees.
+11753210	PaulP	Waarom sta je zo ver weg geparkeerd?
+11759414	Slam4	Tom zal het echt druk hebben, hè?
+11779512	doemaar14	Men maakt zich zorgen over rassenproblemen.
+11863239	Balamax	De zij-ingang is afgesloten.
+11878175	carlosalberto	Wie heeft deze bal getrapt?
+11903360	purple_ice	Het is een gestoomde aardappel!
+11906149	purple_ice	Heeft hij kans van slagen?
+11907829	purple_ice	De markt moet worden gedereguleerd.
+11908139	purple_ice	Tom wilde naast zijn honden begraven worden.
+11949144	PaulP	Ik weet niet hoe ik piano moet spelen.
+12095328	PaulP	Niets hiervan is reëel.
+12126626	Slam4	Je hebt amper je eten aangeraakt.
+12216797	Ag12x	Sta alsjeblieft op.
+12311084	andie621	Mijn hoofd doet pijn door de luidruchtige kinderen.
+12316006	doemaar14	Ik wil weten of je morgen vrij bent.
+12330274	doemaar14	Dit is mijn kleine broertje, Tom.
+12331971	doemaar14	U verricht hier goed werk.
+12333182	megamanenm	Hopelijk begint het niet te regenen.
+12339421	doemaar14	Tom hypnotiseerde me.
+12347752	megamanenm	Elias stapte uit de takelwagen.
+12349221	megamanenm	Tom is degene die me heeft geslagen.
+12384841	megamanenm	Je moet je gewoon ontspannen.
+12386557	megamanenm	Ik dacht dat het er niet toe deed.
+12493101	PaulP	Neem je het vliegtuig of de trein?
+12493982	Tom9358	Vermijd het tegen elke prijs.
+12540696	PaulP	Tom woonde vlak bij Maria in de straat.
+12735384	martinod	Het is overdacht.
+12770545	PaulP	Ik ben jouw leugens zat.
+12779541	carlosalberto	Zingen is goed voor het hart.
+12802827	kiryopi	Je kan zo nog wel even doorgaan.
+12818601	PaulP	Tom is doofstom.
+12827501	Rovo	Ik ben geen bahá'í.
+12844481	Tom9358	De kunstenaars denken creatief.
+12904096	PaulP	Ik heb het nog aan niemand gevraagd.
+12994409	MarijnKp	Haar zus verhuisde naar Zuid-Afrika.
+12996544	Semaja	Je had je verstopt!
+12997945	MarijnKp	Laat mij de wortels snijden.
+13001338	MarijnKp	Bel mij, alsjeblieft.
+13017303	Tom9358	Hoeveel kinderen heb jij?
+13025975	MarijnKp	Is alles goed met haar?
+13042004	MarijnKp	Zijn vrouw is een van mijn vrienden.
+13049885	MarijnKp	Ben je getrouwd of single?
+13109944	PaulP	We waren naakt.
+13149275	PaulP	Daar moet ik van wenen.
+13173263	Caspe	We hebben het andere schip proberen te bereiken.
+13198884	PaulP	Waarom beef je, Tom?
+13204121	Dozyjones	Tom weet niet wat ik ga doen.
+13204336	Dozyjones	Mag ik je bij je voornaam noemen?
+13267009	PaulP	Hij verloor zijn camera.
+13324300	PaulP	Gekookte wortelen zijn zelfs gezonder dan rauwe wortelen.
+13460526	PaulP	Hij werkt elke dag, behalve op zondag.
+13476372	PaulP	Ze lazen de krant.
+13532069	PaulP	Zijn er zoogdieren die eieren leggen?
+13554089	Ag12x	Je kunt nu lekker slapen.
+13554112	Ag12x	Kies altijd voor het beste.
+13563625	PaulP	Waar zijn mijn kousen?
+13645883	doemaar14	Kinderen spelen graag buiten.
+13663747	PaulP	Zij heeft liever oneven getallen.
+13667009	doemaar14	Ik lees Franstalige romans.
+13678446	martinod	Ik heb een vraag voor u.
+13739113	PaulP	Ik verzamel horloges.
+13759269	kroeckx	De rechter veroordeelde hem ter dood.
+13765146	PaulP	Hij is vandaag in een slechte bui.
+13815964	Jann	In deze familie is iemand doodgegaan.
+13816035	Jann	Tom's naam werd geen enkele keer genoemd.
+13842952	Tom9358	Gisteren was een veel mooiere dag dan vandaag.
+13905433	rul	Het kostbaarste goed is de vrijheid.
+14006281	PaulP	En God schiep de vrouw.
+14017904	doemaar14	Ik snurk niet! Jij snurkt!
+14023026	mraz	Dit is een uitzonderlijk geval.
+14045852	Tom9358	Ik liet je winnen.
+14097578	casperdewith	Manden vlechten is een eitje.

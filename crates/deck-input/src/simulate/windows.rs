@@ -14,10 +14,10 @@
 //! does not say so. Mouse buttons are the physical ones: with swapped buttons in the settings, the
 //! left one is a right click.
 
-use super::{Backend, abs_value};
+use super::{Backend, abs_value, wipe};
 use crate::display::{Point, Rect};
 use crate::error::{InputError, Result};
-use deck_core::injected::{MARKER, Out, OwnInput};
+use deck_core::injected::{MARKER, Out, OwnInput, Private};
 use deck_core::keys::{Key, MouseButton};
 use windows_sys::Win32::System::SystemInformation::GetTickCount;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
@@ -49,27 +49,33 @@ impl SendInputBackend {
 }
 
 fn send(events: &[INPUT]) -> Result<()> {
-    for events in events.chunks(BATCH) {
-        let count = events.len() as u32;
-        // SAFETY: the pointer and the count describe a live slice of initialized structures, and
-        // the size is that of one of them.
-        let sent = unsafe { SendInput(count, events.as_ptr(), size_of::<INPUT>() as i32) };
-        if sent != count {
-            let error = std::io::Error::last_os_error();
-            // ERROR_ACCESS_DENIED: another desktop, such as the lock screen or a UAC prompt.
-            return Err(if error.raw_os_error() == Some(5) {
-                InputError::Permission {
-                    what: "sending input".into(),
-                    fix: "Windows refuses it while the screen is locked or an administrator \
-                          prompt is open. Close it and try again"
-                        .into(),
-                }
-            } else {
-                InputError::os("sending input", error)
-            });
-        }
+    events
+        .chunks(BATCH)
+        .try_for_each(|events| send_at_once(events).1)
+}
+
+/// Sends all of them in one call, between which Windows puts nothing else. Returns how many went out.
+fn send_at_once(events: &[INPUT]) -> (usize, Result<()>) {
+    let count = events.len() as u32;
+    // SAFETY: the pointer and the count describe a live slice of initialized structures, and the size
+    // is that of one of them.
+    let sent = unsafe { SendInput(count, events.as_ptr(), size_of::<INPUT>() as i32) };
+    if sent == count {
+        return (events.len(), Ok(()));
     }
-    Ok(())
+    let error = std::io::Error::last_os_error();
+    // ERROR_ACCESS_DENIED: another desktop, such as the lock screen or a UAC prompt.
+    let error = if error.raw_os_error() == Some(5) {
+        InputError::Permission {
+            what: "sending input".into(),
+            fix: "Windows refuses it while the screen is locked or an administrator prompt is \
+                  open. Close it and try again"
+                .into(),
+        }
+    } else {
+        InputError::os("sending input", error)
+    };
+    (sent as usize, Err(error))
 }
 
 /// The clock of the messages that report a shortcut.
@@ -189,6 +195,29 @@ impl Backend for SendInputBackend {
         }
     }
 
+    fn takes_at_once(&self, keys: &[(Key, bool)]) -> bool {
+        // One at a time, a shortcut can be taken away for the moment of its key.
+        (keys.iter()).all(|(key, down)| key_event(*key, *down).is_ok() && !self.own.could_run(*key))
+    }
+
+    fn keys_at_once(&mut self, keys: &[(Key, bool)]) -> (usize, Result<()>) {
+        let mut events = Vec::with_capacity(keys.len());
+        for (key, down) in keys {
+            match key_event(*key, *down) {
+                Ok(event) => events.push(event),
+                Err(error) => return (0, Err(error)),
+            }
+        }
+        let sent = send_at_once(&events);
+        // They are what somebody typed.
+        wipe(&mut events, keyboard(0, 0, 0));
+        sent
+    }
+
+    fn private(&self) -> Option<Private> {
+        Some(self.own.private())
+    }
+
     fn button(&mut self, button: MouseButton, down: bool) -> Result<()> {
         let (press, release, data) = match button {
             MouseButton::Left => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, 0),
@@ -282,6 +311,22 @@ mod tests {
                 KEYEVENTF_SCANCODE | KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP
             )
         );
+    }
+
+    /// Nothing is sent here.
+    #[test]
+    fn strokes_go_at_once_unless_one_runs_a_shortcut() {
+        use deck_core::injected::{InForce, Keys, Source};
+        let own = OwnInput::default();
+        let backend = SendInputBackend::new(own.clone());
+        let shift = [(Key::ShiftLeft, true), (Key::ShiftLeft, false)];
+        let tap = |key| [shift[0], (key, true), (key, false), shift[1]];
+        assert!(backend.takes_at_once(&tap(Key::B)));
+        assert!(!backend.takes_at_once(&tap(Key::MicMute)), "no code");
+        let keys = Keys::Known(vec!["Ctrl+Shift+B".parse().unwrap()]);
+        own.set_in_force(Source::WindowsHotkey, vec![InForce { token: 1, keys }]);
+        assert!(!backend.takes_at_once(&tap(Key::B)), "Ctrl may be held");
+        assert!(backend.takes_at_once(&tap(Key::A)));
     }
 
     #[test]

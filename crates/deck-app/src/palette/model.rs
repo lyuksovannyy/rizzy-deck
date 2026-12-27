@@ -72,6 +72,19 @@ pub struct Results {
     pub sections: Vec<Section>,
     /// Whether more is on its way.
     pub loading: bool,
+    /// What to say if there are no rows. Without it, that nothing matches.
+    pub nothing: Option<Nothing>,
+}
+
+/// What stands in the place of the rows if there are none.
+#[derive(Debug, Clone)]
+pub struct Nothing {
+    /// An icon of [`crate::assets`], by its Lucide name.
+    pub icon: SharedString,
+    /// Why, in a few words.
+    pub title: SharedString,
+    /// A sentence about what to do.
+    pub text: SharedString,
 }
 
 /// Rows under a common title.
@@ -221,6 +234,8 @@ pub enum Outcome {
     Failed(SharedString),
     /// It shows another view, with a way back.
     Push(SubView),
+    /// It stays with another search in the place of this one, and a way back.
+    Search(Search),
     /// It stays and searches for something else, with the cursor at the end.
     SetQuery(SharedString),
     /// It stays until the work on another thread is done, and then does what that says. If it is
@@ -258,6 +273,18 @@ impl After {
 
 /// What is left to do on the main thread after an [`Outcome::Later`].
 pub type Finish = Box<dyn FnOnce(&mut Window, &mut App) -> Outcome + Send>;
+
+/// Another search in the palette: a field, and rows with actions, over a model of its own.
+///
+/// Escape goes back to the usual search.
+pub struct Search {
+    /// Says what belongs in the field.
+    pub placeholder: SharedString,
+    /// What is in the field at first. One line.
+    pub query: SharedString,
+    /// Finds the rows. [`PaletteModel::closed`] is called when the user goes back.
+    pub model: Box<dyn PaletteModel>,
+}
 
 /// A view inside the palette, below a header with its title and a way back.
 ///

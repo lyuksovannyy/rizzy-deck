@@ -8,15 +8,15 @@ use serde::Deserialize;
 use std::io::{Read, Write};
 use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 const SERVICE: &str = "Sway or i3";
 const MAGIC: &[u8; 6] = b"i3-ipc";
-const SUBSCRIBE: u32 = 2;
+pub(crate) const SUBSCRIBE: u32 = 2;
 const GET_TREE: u32 = 4;
 /// Set in the types of events.
-const EVENT: u32 = 1 << 31;
+pub(crate) const EVENT: u32 = 1 << 31;
 /// Longer messages mean that something is broken.
 const MAX_MESSAGE: u32 = 256 * 1024 * 1024;
 
@@ -28,8 +28,14 @@ pub struct I3Watcher {
 /// The parts of a container that matter here.
 #[derive(Deserialize)]
 struct Node {
+    /// The number of the container, which it keeps.
+    #[serde(default)]
+    id: Option<u64>,
     #[serde(default)]
     focused: bool,
+    /// 1 on its screen, 2 on all of them.
+    #[serde(default)]
+    fullscreen_mode: Option<u8>,
     #[serde(default)]
     name: Option<String>,
     #[serde(default)]
@@ -76,13 +82,8 @@ impl I3Watcher {
 
     /// Every container there is, as JSON.
     fn tree(&self) -> Result<Vec<u8>> {
-        let mut socket = self.connect()?;
-        let (_, tree) = socket
-            .set_read_timeout(Some(Duration::from_secs(2)))
-            .and_then(|()| send(&mut socket, GET_TREE, b""))
-            .and_then(|()| receive(&mut socket))
-            .map_err(|error| InputError::os("asking Sway or i3 for its windows", error))?;
-        Ok(tree)
+        request(&self.socket, GET_TREE, b"")
+            .map_err(|error| InputError::os("asking Sway or i3 for its windows", error))
     }
 }
 
@@ -147,7 +148,15 @@ impl WindowWatcher for I3Watcher {
     }
 }
 
-fn send(socket: &mut impl Write, kind: u32, payload: &[u8]) -> std::io::Result<()> {
+/// Asks one question on a connection of its own.
+pub(crate) fn request(socket: &Path, kind: u32, payload: &[u8]) -> std::io::Result<Vec<u8>> {
+    let mut socket = UnixStream::connect(socket)?;
+    socket.set_read_timeout(Some(Duration::from_secs(2)))?;
+    send(&mut socket, kind, payload)?;
+    Ok(receive(&mut socket)?.1)
+}
+
+pub(crate) fn send(socket: &mut impl Write, kind: u32, payload: &[u8]) -> std::io::Result<()> {
     let mut message = MAGIC.to_vec();
     message.extend((payload.len() as u32).to_ne_bytes());
     message.extend(kind.to_ne_bytes());
@@ -155,7 +164,7 @@ fn send(socket: &mut impl Write, kind: u32, payload: &[u8]) -> std::io::Result<(
     socket.write_all(&message)
 }
 
-fn receive(socket: &mut impl Read) -> std::io::Result<(u32, Vec<u8>)> {
+pub(crate) fn receive(socket: &mut impl Read) -> std::io::Result<(u32, Vec<u8>)> {
     let mut magic = [0; 6];
     let mut length = [0; 4];
     let mut kind = [0; 4];
@@ -212,11 +221,13 @@ fn describe(node: &Node) -> Option<FocusedWindow> {
         .and_then(|p| p.class.clone());
     // i3 does not tell the process, but the X server does.
     let pid = node.pid.or_else(|| super::x11::window_pid(node.window?));
-    Some(with_process(
-        node.app_id.clone().or(class).unwrap_or_default(),
-        node.name.clone().unwrap_or_default(),
-        pid,
-    ))
+    let app_id = node.app_id.clone().or(class).unwrap_or_default();
+    let title = node.name.clone().unwrap_or_default();
+    Some(FocusedWindow {
+        id: node.id.map(|id| id.to_string()),
+        fullscreen: node.fullscreen_mode.map(|mode| mode != 0),
+        ..with_process(app_id, title, pid)
+    })
 }
 
 #[cfg(test)]
@@ -231,8 +242,8 @@ mod tests {
                     {{"type":"workspace","focused":false,"name":"1","nodes":[
                         {{"type":"con","focused":false,"name":"other","app_id":"foot","pid":1}}
                     ],"floating_nodes":[
-                        {{"type":"floating_con","focused":true,"name":"{title}","app_id":null,
-                          "pid":0,"window":7,"window_properties":{{"class":"Gimp"}},"nodes":[]}}
+                        {{"type":"floating_con","id":94,"focused":true,"name":"{title}","app_id":null,
+                          "fullscreen_mode":1,"pid":0,"window":7,"window_properties":{{"class":"Gimp"}},"nodes":[]}}
                     ]}}
                 ]}}
             ]}}"#
@@ -244,7 +255,15 @@ mod tests {
         let window = parse(tree("Layers").as_bytes()).unwrap().unwrap();
         assert_eq!(window.app_id, "Gimp");
         assert_eq!(window.title, "Layers");
+        assert_eq!(window.id.as_deref(), Some("94"));
         assert_eq!(window.pid, None);
+        assert_eq!(window.fullscreen, Some(true));
+        let other = |mode| {
+            let mut window = read(br#"{"app_id":"foot"}"#).unwrap();
+            window.fullscreen_mode = mode;
+            describe(&window).unwrap().fullscreen
+        };
+        assert_eq!((other(Some(0)), other(None)), (Some(false), None));
     }
 
     #[test]

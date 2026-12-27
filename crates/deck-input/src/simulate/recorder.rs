@@ -31,6 +31,7 @@ pub struct Recorder(Arc<Mutex<State>>);
 struct State {
     events: Vec<SimulatedEvent>,
     fail_on: Option<SimulatedEvent>,
+    at_once: Option<usize>,
 }
 
 impl Recorder {
@@ -54,6 +55,12 @@ impl Recorder {
         self.0.lock().fail_on = event;
     }
 
+    /// Makes it take [strokes](crate::InputSimulator::strokes) in one go, as Windows does, and fail
+    /// after this many events.
+    pub fn take_at_once(&self, events: Option<usize>) {
+        self.0.lock().at_once = events;
+    }
+
     fn push(&self, event: SimulatedEvent) -> Result<()> {
         let mut state = self.0.lock();
         if state.fail_on.as_ref() == Some(&event) {
@@ -71,6 +78,23 @@ impl Backend for Recorder {
 
     fn key(&mut self, key: Key, down: bool) -> Result<()> {
         self.push(SimulatedEvent::Key(key, down))
+    }
+
+    fn takes_at_once(&self, _keys: &[(Key, bool)]) -> bool {
+        self.0.lock().at_once.is_some()
+    }
+
+    fn keys_at_once(&mut self, keys: &[(Key, bool)]) -> (usize, Result<()>) {
+        let most = self.0.lock().at_once.unwrap_or_default();
+        for (index, (key, down)) in keys.iter().enumerate() {
+            if index == most {
+                return (index, Err(InputError::service("recorder", "asked to fail")));
+            }
+            if let Err(error) = self.key(*key, *down) {
+                return (index, Err(error));
+            }
+        }
+        (keys.len(), Ok(()))
     }
 
     fn button(&mut self, button: MouseButton, down: bool) -> Result<()> {

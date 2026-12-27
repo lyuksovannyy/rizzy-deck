@@ -2,11 +2,13 @@
 
 use super::diagnostics::Diagnostics;
 use super::state::{ServiceError, ServiceId, Slot, lock};
+use super::typing::ReaderSlot;
 use super::{Factory, Lifecycle, Request, STOP_LIMIT};
 use crate::shell::APP_ID;
 use deck_core::bus::Bus;
 use deck_core::flume::{self, Receiver, Selector, Sender};
 use deck_core::injected::OwnInput;
+use deck_core::keys::Modifiers;
 use deck_core::settings::{Section, SettingDescriptor, SettingKind, SettingsStore};
 use deck_input::{DisplaySelector, FocusedWindow, InputError, InputSimulator, WindowWatcher};
 use deck_macos::{Access, Permission};
@@ -71,6 +73,9 @@ pub enum InputServiceError {
 /// Copies a text without a focused window. [`InputError::Unsupported`] leaves it to the toolkit.
 pub type Copier = Arc<dyn Fn(&str) -> Result<(), InputError> + Send + Sync>;
 
+/// Tells which modifiers are held on the keyboard; `None` if the system does not say.
+pub type HeldModifiers = Arc<dyn Fn() -> Result<Option<Modifiers>, InputError> + Send + Sync>;
+
 /// How long the desktop gets to give the focus to another window after one of ours has closed, at
 /// least. Not all watchers notice our windows without a frame, so the window that had the focus before
 /// may be the focused one all the time. That it has the keyboard again takes a moment even so.
@@ -112,7 +117,13 @@ impl Focus {
     }
 }
 
-type Job = Box<dyn FnOnce(&mut dyn InputSimulator) + Send>;
+type Act = Box<dyn FnOnce(&mut dyn InputSimulator) + Send>;
+
+struct Job {
+    act: Act,
+    /// It types again what the user has typed, and tells the reader of that itself.
+    is_fix: bool,
+}
 
 /// The input service. Clones share it; any thread may use it.
 #[derive(Clone)]
@@ -125,7 +136,10 @@ pub struct Input {
     /// Whether the watcher has said which window has the focus.
     is_reported: Arc<AtomicBool>,
     focus_changes: Bus<Option<FocusedWindow>>,
+    /// Set once the watcher has no more news. It can still list the windows.
+    went_silent: Arc<Mutex<Option<ServiceError>>>,
     copier: Arc<Mutex<Option<Copier>>>,
+    held: Arc<Mutex<Option<HeldModifiers>>>,
     settings: SettingsStore,
     diagnostics: Diagnostics,
     requests: Sender<Request>,
@@ -133,6 +147,8 @@ pub struct Input {
     asked: Arc<AtomicBool>,
     /// Hears when keys are pressed.
     own: OwnInput,
+    /// Reads what the user types, and must not take our keys for that.
+    reader: ReaderSlot,
 }
 
 /// The permission without which a service does not run, if that is why.
@@ -150,6 +166,7 @@ impl Input {
         requests: Sender<Request>,
         states: &Bus<ServiceId>,
         own: &OwnInput,
+        reader: &ReaderSlot,
     ) -> Self {
         Self {
             simulator: Slot::new(ServiceId::Input, states.clone()),
@@ -158,18 +175,33 @@ impl Input {
             recent: Arc::default(),
             is_reported: Arc::default(),
             focus_changes: Bus::new(),
+            went_silent: Arc::default(),
             copier: Arc::default(),
+            held: Arc::default(),
             settings: settings.clone(),
             diagnostics: diagnostics.clone(),
             requests,
             asked: Arc::default(),
             own: own.clone(),
+            reader: reader.clone(),
         }
     }
 
     /// Sets how [`Self::copy`] works.
     pub(super) fn set_copier(&self, copier: Copier) {
         *lock(&self.copier) = Some(copier);
+    }
+
+    /// Sets how [`Self::held_modifiers`] finds out.
+    pub(super) fn set_held_modifiers(&self, held: HeldModifiers) {
+        *lock(&self.held) = Some(held);
+    }
+
+    /// The modifiers that are held on the keyboard now; `None` if the system does not tell. May ask
+    /// the desktop, so not on the main thread.
+    pub fn held_modifiers(&self) -> Result<Option<Modifiers>, InputError> {
+        let held = lock(&self.held).clone();
+        held.map_or(Ok(None), |held| held())
     }
 
     /// Opens the simulator on the thread that uses it. Opening takes a moment, so this returns
@@ -234,10 +266,14 @@ impl Input {
                         }
                         Next::Job(job) => {
                             if let Some(simulator) = &mut simulator {
+                                let unread = match job.is_fix {
+                                    true => None,
+                                    false => this.reader.deck_types(),
+                                };
                                 let sending = this.own.sending();
-                                job(&mut **simulator);
+                                (job.act)(&mut **simulator);
                                 let is_holding = !simulator.held_keys().is_empty();
-                                holding = is_holding.then_some(sending);
+                                holding = is_holding.then_some((sending, unread));
                             }
                             // The status has to say so, and why. Often it was only for a moment, such
                             // as while another user had the screen.
@@ -341,9 +377,14 @@ impl Input {
                     // `None` is the end, `Some(None)` that no window has the focus.
                     let next = Selector::new()
                         .recv(&ended, |_| None)
-                        .recv(events.receiver(), Result::ok)
+                        .recv(events.receiver(), |window| Some(window.ok()))
                         .wait();
                     let Some(window) = next else { break };
+                    let Some(window) = window else {
+                        // What was in front last must not be taken for what is in front now.
+                        this.stopped_watching();
+                        break;
+                    };
                     let before = std::mem::replace(&mut *lock(&this.focused), window.clone());
                     this.remember(before);
                     this.is_reported.store(true, Ordering::Release);
@@ -362,6 +403,17 @@ impl Input {
         });
     }
 
+    /// The desktop tells nothing any more.
+    fn stopped_watching(&self) {
+        let problem = "the desktop has stopped telling which app is in front";
+        let error = ServiceError::unavailable(ServiceId::Windows, problem)
+            .with_fix("Start Rizzy Deck again");
+        self.diagnostics.report_failure(&error);
+        *lock(&self.went_silent) = Some(error);
+        *lock(&self.focused) = None;
+        self.focus_changes.publish(None);
+    }
+
     /// Whether keys can be simulated, and if not, why.
     pub fn status(&self) -> Result<(), ServiceError> {
         self.simulator.get().map(|_| ())
@@ -373,13 +425,31 @@ impl Input {
         &self,
         action: impl FnOnce(&mut dyn InputSimulator) -> Result<T, InputError> + Send + 'static,
     ) -> Result<T, InputServiceError> {
+        Ok(self.wait_for(false, action)??)
+    }
+
+    /// [`Self::simulate`] for a fix of what the user has just typed. It must press nothing else, as the
+    /// reader is not told of it here.
+    pub(super) fn simulate_fix<T: Send + 'static>(
+        &self,
+        fix: impl FnOnce(&mut dyn InputSimulator) -> T + Send + 'static,
+    ) -> Result<T, ServiceError> {
+        self.wait_for(true, fix)
+    }
+
+    fn wait_for<T: Send + 'static>(
+        &self,
+        is_fix: bool,
+        action: impl FnOnce(&mut dyn InputSimulator) -> T + Send + 'static,
+    ) -> Result<T, ServiceError> {
         let (reply, result) = flume::bounded(1);
-        self.queue(Box::new(move |simulator| {
+        let act = Box::new(move |simulator: &mut dyn InputSimulator| {
             // Fails when the caller is gone.
             let _ = reply.send(action(simulator));
-        }))?;
+        });
+        self.queue(Job { act, is_fix })?;
         let result = result.recv();
-        Ok(result.map_err(|_| ServiceError::Stopped(ServiceId::Input))??)
+        result.map_err(|_| ServiceError::Stopped(ServiceId::Input))
     }
 
     /// [`Self::simulate`] without waiting. What goes wrong is in the log.
@@ -387,11 +457,12 @@ impl Input {
         &self,
         action: impl FnOnce(&mut dyn InputSimulator) -> Result<(), InputError> + Send + 'static,
     ) -> Result<(), ServiceError> {
-        self.queue(Box::new(move |simulator| {
+        let act = Box::new(move |simulator: &mut dyn InputSimulator| {
             if let Err(error) = action(simulator) {
                 log::error!("a key or button could not be simulated: {error}");
             }
-        }))
+        });
+        self.queue(Job { act, is_fix: false })
     }
 
     fn queue(&self, job: Job) -> Result<(), ServiceError> {
@@ -410,7 +481,7 @@ impl Input {
 
     /// The window that has the focus; `None` if none has it. Cheap.
     pub fn focused_window(&self) -> Result<Option<FocusedWindow>, ServiceError> {
-        self.watcher.get()?;
+        self.watcher_status()?;
         Ok(lock(&self.focused).clone())
     }
 
@@ -437,7 +508,13 @@ impl Input {
 
     /// Whether [`Self::focused_window`] works here, and if not, why.
     pub fn watcher_status(&self) -> Result<(), ServiceError> {
-        self.watcher.get().map(|_| ())
+        self.watcher.get()?;
+        lock(&self.went_silent).clone().map_or(Ok(()), Err)
+    }
+
+    /// Whether this desktop leaves it to a guess if a window is full screen. Cheap.
+    pub fn guesses_fullscreen(&self) -> bool {
+        (self.watcher.get()).is_ok_and(|watcher| watcher.guesses_fullscreen())
     }
 
     /// Waits until it is known which window has the focus, unless it never will be, but not longer

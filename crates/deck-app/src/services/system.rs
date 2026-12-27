@@ -6,8 +6,8 @@ use super::input::input_error;
 use super::macros::ThisComputer;
 use super::radial::RadialSystem;
 use super::{
-    CameraBackend, CaptureBackend, Copier, Factory, GlobalKeys, InputSettings, MacroSystem,
-    PlaybackSystem, PluginKit, ServiceError, ServiceId, Services,
+    CameraBackend, CaptureBackend, Copier, Factory, GlobalKeys, HeldModifiers, InputSettings,
+    MacroSystem, PlaybackSystem, PluginKit, ReaderMaker, ServiceError, ServiceId, Services,
 };
 use crate::shell::APP_ID;
 use deck_capture::CaptureError;
@@ -15,6 +15,7 @@ use deck_clipboard::backend::Backend as ClipboardBackend;
 use deck_core::paths::HOME_ENV;
 use deck_ext::BuiltIn;
 use deck_hotkeys::{BackendKind, DesktopEntry, HotkeyConfig, HotkeyManager};
+use deck_input::layouts::LayoutBackend;
 use deck_input::{InputSimulator, SimulatorOptions, TextOptions, WindowWatcher};
 use deck_recorder::{Ffmpeg, RecorderError, RecorderSettings};
 use deck_routing::{RouterOptions, RoutingBackend};
@@ -26,7 +27,7 @@ use std::time::Duration;
 pub(super) const DESKTOP_ID: &str = "app.rizzydeck.RizzyDeck";
 
 /// Which back ends [`Services::start`] starts, and how it opens them. What is `None` or false stays
-/// off. Tests take [`Backends::none`] or [`Headless::backends`](super::headless::Headless::backends) and change fields.
+/// off. Tests take [`Backends::none`] or `Headless::backends` and change fields.
 pub struct Backends {
     /// Virtual audio devices.
     pub routing: Option<Factory<Arc<dyn RoutingBackend>>>,
@@ -56,6 +57,13 @@ pub struct Backends {
     pub clipboard: Option<Copier>,
     /// The clipboard, for its history.
     pub clipboard_history: Option<Factory<Arc<dyn ClipboardBackend>>>,
+    /// The keyboard layouts of the system.
+    pub layouts: Option<Factory<Arc<dyn LayoutBackend>>>,
+    /// Which modifiers the user holds. Without it nobody knows.
+    pub held_modifiers: Option<HeldModifiers>,
+    /// The reader of what was just typed. It needs [`Self::windows`], [`Self::input`] and
+    /// [`Self::layouts`], and stays off until the user switches it on.
+    pub typing: Option<ReaderMaker>,
     /// The macro engine, and what it needs besides simulated keys.
     pub macros: Option<Arc<dyn MacroSystem>>,
     /// Radial menus, and what takes the mouse for them.
@@ -86,6 +94,9 @@ impl Backends {
             windows: None,
             clipboard: None,
             clipboard_history: None,
+            layouts: None,
+            held_modifiers: None,
+            typing: None,
             macros: None,
             radial: None,
             ai: None,
@@ -164,6 +175,14 @@ impl Backends {
                 backend
                     .map(Arc::from)
                     .map_err(|error| clipboard_error(&error))
+            })),
+            layouts: Some(Arc::new(|| {
+                let backend = deck_input::layouts::open();
+                (backend.map(Arc::from)).map_err(|error| input_error(ServiceId::Input, &error))
+            })),
+            held_modifiers: Some(Arc::new(deck_input::layouts::held_modifiers)),
+            typing: Some(Arc::new(|layouts, own, shortcuts| {
+                deck_typing::Typing::new(Some(layouts), own, shortcuts)
             })),
             macros: Some(Arc::new(ThisComputer)),
             radial: Some(RadialSystem::system()),

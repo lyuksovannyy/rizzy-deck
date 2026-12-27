@@ -1,11 +1,10 @@
 //! A field for a list of names: applications, rules for the microphone, arguments of a program.
 
 use super::apps;
-use super::look::Words as _;
 use super::picker::{Choice, Picker, PickerEvent, picker_button};
+use super::{EntryMenu as _, Named as _, does, icon};
 use crate::services::Services;
 use crate::theme::{ActiveTokens as _, radius, text, u};
-use crate::ui::{EntryMenu as _, does, icon};
 use deck_core::flume;
 use deck_input::FocusedWindow;
 use gpui_kit::base::TestSupportExt as _;
@@ -273,7 +272,7 @@ impl ListField {
         div()
             .id(("entry", index))
             .test_support()
-            .aria_label(entry)
+            .aria_label(entry.clone())
             .h(u(24.0))
             .max_w_full()
             .flex()
@@ -295,7 +294,7 @@ impl ListField {
                         .xsmall()
                         .icon(icon(icon_name, 12.0, color))
                         .text_color(text_color)
-                        .words(label)
+                        .named(label)
                         .accessibility_label(format!("{name}: {label}. {tooltip}"))
                         .tooltip(tooltip)
                         .on_click(cx.listener(move |this, _, _, cx| this.flip(index, cx))),
@@ -314,18 +313,31 @@ impl ListField {
                 None,
                 |_, _, _| {},
                 move |list, menu, _, _| {
+                    let act = |item, act: fn(&mut Self, usize, &mut Context<Self>)| {
+                        let entry = entry.clone();
+                        does(list, item, move |list, _, cx| {
+                            if let Some(index) = place_of(&list.entries, index, &entry) {
+                                act(list, index, cx);
+                            }
+                        })
+                    };
                     let menu = match flip {
-                        Some((_, _, act)) => {
-                            let item = PopupMenuItem::new(act);
-                            menu.item(does(list, item, move |list, _, cx| list.flip(index, cx)))
-                                .separator()
-                        }
+                        Some((_, _, words)) => menu
+                            .item(act(PopupMenuItem::new(words), Self::flip))
+                            .separator(),
                         None => menu,
                     };
-                    let item = PopupMenuItem::new("Remove").danger();
-                    menu.item(does(list, item, move |list, _, cx| list.remove(index, cx)))
+                    menu.item(act(PopupMenuItem::new("Remove").danger(), Self::remove))
                 },
             )
+    }
+}
+
+/// Where an entry is that was at `index` when its menu opened: another change may have moved it since.
+pub(crate) fn place_of<T: PartialEq>(entries: &[T], index: usize, entry: &T) -> Option<usize> {
+    match entries.get(index) == Some(entry) {
+        true => Some(index),
+        false => entries.iter().position(|it| it == entry),
     }
 }
 
@@ -375,7 +387,7 @@ impl Render for ListField {
                     Button::new("stop-waiting")
                         .ghost()
                         .xsmall()
-                        .words("Cancel")
+                        .named("Cancel")
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.waiting = None;
                             cx.notify();
@@ -388,7 +400,7 @@ impl Render for ListField {
                     .ghost()
                     .xsmall()
                     .icon(icon("plus", 12.0, tokens.text_secondary))
-                    .words("Add app")
+                    .named("Add app")
                     // Its text ends where the row does.
                     .mr(u(if self.at_end { -4.0 } else { 0.0 }))
                     .accessibility_label(format!("Add an app to {}", self.label)),

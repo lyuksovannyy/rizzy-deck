@@ -420,7 +420,20 @@ pub(super) fn show(cx: &mut App) {
         });
         let page = pages::find(cx.global::<Shell>().page).unwrap_or(&pages::all()[0]);
         let view = cx.new(|cx| MainWindow::new(page, window, cx));
-        cx.new(|cx| Root::new(view, window, cx))
+        cx.new(|cx| {
+            // What is typed here is not read.
+            let is_active = window.is_window_active();
+            let mut unread = is_active.then(|| Services::global(cx).typing.main_window());
+            cx.observe_window_activation(window, move |_, window, cx| {
+                if !window.is_window_active() {
+                    unread = None;
+                } else if unread.is_none() {
+                    unread = Some(Services::global(cx).typing.main_window());
+                }
+            })
+            .detach();
+            Root::new(view, window, cx)
+        })
     });
     cx.spawn(async move |cx| {
         let opened = opened.await;

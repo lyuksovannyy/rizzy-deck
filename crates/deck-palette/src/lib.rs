@@ -53,6 +53,10 @@
 //! [`Calculator`](providers::Calculator) of the application), addresses and web search with
 //! suggestions, the AI chat, and quick links. More can be added.
 //!
+//! [`providers::layout`] has the rows for a text that was typed in the wrong keyboard layout. It is no
+//! provider: the palette shows them in a view of their own, whose text is no query and goes nowhere
+//! else.
+//!
 //! # What leaves the machine
 //!
 //! Only the text of a web search, to the engine it names, for suggestions; and only once the user
@@ -99,7 +103,7 @@ pub mod usage;
 pub mod windows_shell;
 
 pub use browsers::BrowserId;
-pub use item::{Accessory, Action, Icon, Item, ItemAction, View};
+pub use item::{Accessory, Action, FixedText, Icon, Item, ItemAction, View};
 pub use palette::{Palette, PaletteDeps, PerformError, Performed, Results};
 pub use provider::{Provider, Sink, StreamProvider, StreamSink};
 pub use query::Query;

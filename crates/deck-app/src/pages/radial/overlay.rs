@@ -16,8 +16,8 @@
 
 use super::ring::{self, Face, Look, Motion};
 use crate::bridge;
-use crate::services::Services;
 use crate::services::radial::{Aimed, OpenMenu, Placement, RadialNews};
+use crate::services::{OwnWindow, Services};
 use crate::shell::APP_ID;
 use crate::theme::Tokens;
 use deck_core::keys::MouseButton as DeckButton;
@@ -37,9 +37,9 @@ const PAGE: f32 = 60.0;
 /// A ring this close to the pointer, in pixels, is at the pointer.
 const SAME_PLACE: f64 = 4.0;
 
-/// The open overlay.
+/// The open overlay, and what keeps the clicks on it from counting as clicks in the app below.
 #[derive(Default)]
-struct Overlay(Slot);
+struct Overlay(Slot, Option<OwnWindow>);
 
 #[derive(Default)]
 enum Slot {
@@ -66,8 +66,18 @@ pub(super) fn install(cx: &mut App) {
 
 fn follow(news: RadialNews, cx: &mut App) {
     match news {
-        RadialNews::Opened(menu) => open(*menu, cx),
-        RadialNews::Closed(_) => close(cx),
+        RadialNews::Opened(menu) => {
+            let unread = Services::global(cx).typing.overlay();
+            // The one of a menu that was open until now goes after it.
+            let _last = cx.global_mut::<Overlay>().1.replace(unread);
+            open(*menu, cx);
+        }
+        RadialNews::Closed(_) => {
+            if let Some(unread) = cx.global_mut::<Overlay>().1.take() {
+                crate::shell::give_back(unread, cx);
+            }
+            close(cx);
+        }
         change => match &mut cx.global_mut::<Overlay>().0 {
             Slot::Closed => {}
             Slot::Opening(_, missed) => missed.push(change),

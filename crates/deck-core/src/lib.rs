@@ -13,6 +13,7 @@
 //! | [`settings`] | The thread-safe settings store, its typed sections and the descriptors a settings UI is generated from |
 //! | [`color`] | sRGB colors, hex parsing, WCAG contrast and perceptual (OKLCH) adjustments |
 //! | [`accent`] | The accent color choices and the button/tint/text palette derived from each |
+//! | [`apps`] | Whether an application is on a list of the user, and the known password managers |
 //! | [`keys`] | Physical keys, mouse buttons and modifiers, with evdev, Windows, macOS, X11 and portal codes |
 //! | [`injected`] | Telling the input the deck simulates from the user's |
 //! | [`shortcut`] | A modifier set plus a key or mouse button: parsing, display per OS, validity as a global hotkey |
@@ -39,6 +40,7 @@
 #![warn(missing_docs)]
 
 pub mod accent;
+pub mod apps;
 pub mod bus;
 pub mod color;
 pub mod command;
