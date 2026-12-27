@@ -6,16 +6,19 @@ use super::linked::{self, DeviceSetting, Owner};
 use crate::commands::TOGGLE_PALETTE;
 use crate::services::{BindError, BindingId, OnConflict, Services};
 use crate::theme::{self, ActiveTokens as _, text, u};
-use crate::ui::{DISABLED, Segmented, ShortcutField, ShortcutFieldEvent, icon, number, percent};
+use crate::ui::{
+    DISABLED, EntryMenu as _, FieldMenu as _, Segmented, ShortcutField, ShortcutFieldEvent, does,
+    icon, number, percent,
+};
 use deck_core::accent::Accent;
 use deck_core::settings::{Appearance, SettingDescriptor, SettingKind};
 use deck_core::shortcut::Shortcut;
 use deck_core::toml::Value;
-use gpui_kit::base::ElementExt as _;
+use gpui_kit::base::{ElementExt as _, TestSupportExt as _};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::color_picker::{ColorPickerEvent, ColorPickerState};
 use gpui_kit::component::input::{Input, InputEvent, InputState, NumberInput};
-use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::searchable_list::SearchableListItem;
 use gpui_kit::component::select::{Select, SelectEvent, SelectState};
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
@@ -37,6 +40,7 @@ const MAX_SEGMENTS: usize = 4;
 const MAX_LETTERS: usize = 48;
 /// The width of text fields and sliders, in design pixels.
 const WIDTH: f32 = 240.0;
+const RESET: &str = "Reset to default";
 const GLASS: &str = "appearance.glass";
 const WINDOW_OPACITY: &str = "appearance.window_opacity";
 /// The shortcut of a command, which is kept here for being a setting of the palette. The shortcuts service
@@ -812,6 +816,7 @@ impl SettingControl {
                 .into_any_element(),
             Kind::Text(field) => div()
                 .w(u(WIDTH))
+                .keeps_field_menu()
                 .child(
                     Input::new(field)
                         .id(id)
@@ -827,10 +832,12 @@ impl SettingControl {
                     .flex()
                     .gap(u(4.0))
                     .child(
-                        Input::new(field)
-                            .id(id)
-                            .aria_label(title)
-                            .text_size(u(text::BODY)),
+                        div().flex_1().min_w_0().keeps_field_menu().child(
+                            Input::new(field)
+                                .id(id)
+                                .aria_label(title)
+                                .text_size(u(text::BODY)),
+                        ),
                     )
                     .child(
                         Button::new("browse")
@@ -884,6 +891,7 @@ impl SettingControl {
                 };
                 div()
                     .w(u(WIDTH - 72.0))
+                    .keeps_field_menu()
                     .child(
                         NumberInput::new(field)
                             .accessibility_label(title)
@@ -937,6 +945,8 @@ impl SettingControl {
                     .children(items.iter().enumerate().map(|(index, item)| {
                         let text = SharedString::from(as_text(item));
                         div()
+                            .id(("item", index))
+                            .test_support()
                             .flex()
                             .items_center()
                             .gap(u(4.0))
@@ -958,16 +968,29 @@ impl SettingControl {
                                         this.remove_item(index, cx);
                                     })),
                             )
+                            .entry_menu_of(
+                                cx.weak_entity(),
+                                None,
+                                |_, _, _| {},
+                                move |this, menu, _, _| {
+                                    let item = PopupMenuItem::new("Remove").danger();
+                                    menu.item(does(this, item, move |this, _, cx| {
+                                        this.remove_item(index, cx);
+                                    }))
+                                },
+                            )
                     }))
                     .child(
                         div()
                             .flex()
                             .gap(u(4.0))
                             .child(
-                                Input::new(field)
-                                    .id(id)
-                                    .aria_label(title)
-                                    .text_size(u(text::BODY)),
+                                div().flex_1().min_w_0().keeps_field_menu().child(
+                                    Input::new(field)
+                                        .id(id)
+                                        .aria_label(title)
+                                        .text_size(u(text::BODY)),
+                                ),
                             )
                             .child(
                                 Button::new("add")
@@ -1062,6 +1085,29 @@ impl SettingControl {
         }
     }
 
+    /// Whether there is something to reset, and the button for it.
+    fn can_reset(&self) -> bool {
+        // Its own page resets a linked one, and to lose a list takes more than a click.
+        let can_reset = !matches!(self.kind, Kind::Linked(_) | Kind::Entries(_));
+        let changed = can_reset && self.values.is_default(&self.setting.id) == Some(false);
+        changed || self.draft && self.error.is_some()
+    }
+
+    /// The menu of the row of the setting. Without something to reset there is none, except for that of
+    /// a shortcut.
+    pub(crate) fn menu(this: &Entity<Self>, menu: PopupMenu, cx: &App) -> PopupMenu {
+        let menu = match &this.read(cx).kind {
+            Kind::Shortcut(field) => ShortcutField::menu(field, menu, cx),
+            _ => menu,
+        };
+        if !this.read(cx).can_reset() {
+            return menu;
+        }
+        menu.item(does(this, PopupMenuItem::new(RESET), |this, _, cx| {
+            this.reset(cx);
+        }))
+    }
+
     /// The number next to a slider. A share of one reads better in percent.
     fn number_label(&self, value: f64) -> String {
         match &self.setting.kind {
@@ -1122,30 +1168,35 @@ impl Render for SettingControl {
                 cx.notify();
             });
         }
-        // Its own page resets a linked one, and to lose a list takes more than a click.
-        let can_reset = !matches!(self.kind, Kind::Linked(_) | Kind::Entries(_));
-        let changed = can_reset && self.values.is_default(&self.setting.id) == Some(false);
+        let can_reset = self.can_reset();
         let control = self.render_kind(value.as_ref(), window, cx);
         let color = cx.tokens().text_secondary;
         div()
+            .id("setting-control")
             .max_w_full()
             .when(self.is_wide(), |this| this.w_full())
             .flex()
             .items_center()
             .gap(u(8.0))
             .text_size(u(text::BODY))
-            .when(changed || self.draft && self.error.is_some(), |this| {
+            .when(can_reset, |this| {
                 this.child(
                     Button::new(SharedString::from(format!("reset-{}", self.setting.id)))
                         .ghost()
                         .small()
                         .icon(icon("rotate-ccw", 14.0, color))
-                        .tooltip("Reset to default")
+                        .tooltip(RESET)
                         .accessibility_label(format!("Reset {} to default", self.setting.title))
                         .on_click(cx.listener(|this, _, _, cx| this.reset(cx))),
                 )
             })
             .child(control)
+            .entry_menu_of(
+                cx.weak_entity(),
+                None,
+                |_, _, _| {},
+                |this, menu, _, cx| Self::menu(this, menu, cx),
+            )
     }
 }
 

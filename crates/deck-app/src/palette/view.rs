@@ -11,11 +11,12 @@ use deck_core::flume;
 use gpui_kit::base::{
     ElementExt as _, TestSupportExt as _, VirtualListScrollHandle, v_virtual_list,
 };
-use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::menu::ShowContextMenu;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::spinner::Spinner;
+use gpui_kit::component::{Sizable as _, window_paddings};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::any::TypeId;
@@ -124,6 +125,8 @@ pub struct PaletteView {
     scroll: VirtualListScrollHandle,
     /// The selected action while the actions panel is open.
     actions: Option<usize>,
+    /// Where the pointer was when a right click opened that panel. It is above its button otherwise.
+    actions_at: Option<Point<Pixels>>,
     actions_focus: FocusHandle,
     actions_scroll: ScrollHandle,
     pushed: Vec<SubView>,
@@ -220,6 +223,7 @@ impl PaletteView {
             chosen: false,
             scroll: VirtualListScrollHandle::new(),
             actions: None,
+            actions_at: None,
             actions_focus: cx.focus_handle(),
             actions_scroll: ScrollHandle::new(),
             pushed: Vec::new(),
@@ -413,10 +417,29 @@ impl PaletteView {
             self.close_actions(window, cx);
         } else if self.selected_row().is_some() {
             self.actions = Some(0);
+            self.actions_at = None;
             self.actions_scroll.scroll_to_item(0);
             self.actions_focus.focus(window, cx);
         }
         cx.notify();
+    }
+
+    /// Selects a row and opens its actions at the pointer. The palette has a panel of its own for them,
+    /// because it closes when another window gets the keyboard, which a menu of the Kit may be.
+    fn right_click(
+        &mut self,
+        place: usize,
+        at: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.actions = None;
+        self.notice = None;
+        self.chosen = true;
+        // Without bringing it into view, so that it stays below the pointer.
+        self.selected = place;
+        self.toggle_actions(window, cx);
+        self.actions_at = Some(at);
     }
 
     fn close_actions(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -626,6 +649,14 @@ impl PaletteView {
             .h(u(self.line_height(line)))
             .w_full()
             .px(u(LIST_PADDING))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                    // What is around it would take the keyboard from the actions.
+                    window.prevent_default();
+                    this.right_click(place, event.position, window, cx);
+                }),
+            )
             .child(element)
             .into_any_element()
     }
@@ -793,72 +824,86 @@ impl PaletteView {
             })
     }
 
-    fn render_actions(&self, selected: usize, cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn render_actions(
+        &self,
+        selected: usize,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
         let row = self.selected_row()?;
         let tokens = cx.tokens();
         let count = row.actions.len();
-        Some(
-            div()
-                .id("palette-actions-panel")
-                .role(Role::ListBox)
-                .aria_label("Actions")
-                .key_context(ACTIONS_CONTEXT)
-                .test_support()
-                .track_focus(&self.actions_focus)
-                .occlude()
-                .absolute()
-                .right(u(8.0))
-                .bottom(u(FOOTER_HEIGHT + 8.0))
-                .w(u(ACTIONS_WIDTH))
-                .flex()
-                .flex_col()
-                .rounded(px(radius::PANEL))
-                .border_1()
-                .border_color(tokens.outline)
-                .bg(tokens.panel)
-                .shadow_lg()
-                .overflow_hidden()
-                .on_mouse_down_out(cx.listener(|this, event: &MouseDownEvent, window, cx| {
-                    // The click on the button closes the actions; closing them now would make it
-                    // open them again.
-                    if !this.actions_button.get().contains(&event.position) {
-                        this.close_actions(window, cx);
-                    }
-                }))
-                .child(
-                    div()
-                        .px(u(LIST_PADDING))
-                        .child(SectionHeader::new(row.title.clone())),
-                )
-                .child(
-                    div()
-                        .id("palette-actions-list")
-                        .track_scroll(&self.actions_scroll)
-                        .overflow_y_scroll()
-                        .max_h(u(ACTION_HEIGHT * 8.5))
-                        .px(u(LIST_PADDING))
-                        .pt(u(4.0))
-                        .pb(u(LIST_PADDING))
-                        .children(row.actions.iter().enumerate().map(|(index, action)| {
-                            let mut element =
-                                ListRow::new(("palette-action", index), action.title.clone())
-                                    .height(ACTION_HEIGHT)
-                                    .selected(index == selected)
-                                    .destructive(action.destructive)
-                                    .position(index, count)
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.perform(index, window, cx);
-                                    }));
-                            if index == 0 {
-                                element = element.trailing(Keycaps::parse("Enter"));
-                            } else if let Some(shortcut) = action.shortcut {
-                                element = element.trailing(Keycaps::builtin(shortcut));
-                            }
-                            element
-                        })),
-                )
-                .into_any_element(),
-        )
+        let at = self.actions_at;
+        let panel = div()
+            .id("palette-actions-panel")
+            .role(Role::ListBox)
+            .aria_label("Actions")
+            .key_context(ACTIONS_CONTEXT)
+            .test_support()
+            .track_focus(&self.actions_focus)
+            .occlude()
+            .when(at.is_none(), |this| {
+                let this = this.absolute().right(u(8.0));
+                this.bottom(u(FOOTER_HEIGHT + 8.0))
+            })
+            .w(u(ACTIONS_WIDTH))
+            .flex()
+            .flex_col()
+            .rounded(px(radius::PANEL))
+            .border_1()
+            .border_color(tokens.outline)
+            .bg(tokens.panel)
+            .shadow_lg()
+            .overflow_hidden()
+            .on_mouse_down_out(cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                // The click on the button closes the actions; closing them now would make it
+                // open them again.
+                if !this.actions_button.get().contains(&event.position) {
+                    this.close_actions(window, cx);
+                }
+            }))
+            .child(
+                div()
+                    .px(u(LIST_PADDING))
+                    .child(SectionHeader::new(row.title.clone())),
+            )
+            .child(
+                div()
+                    .id("palette-actions-list")
+                    .track_scroll(&self.actions_scroll)
+                    .overflow_y_scroll()
+                    .max_h(u(ACTION_HEIGHT * 8.5))
+                    .px(u(LIST_PADDING))
+                    .pt(u(4.0))
+                    .pb(u(LIST_PADDING))
+                    .children(row.actions.iter().enumerate().map(|(index, action)| {
+                        let mut element =
+                            ListRow::new(("palette-action", index), action.title.clone())
+                                .height(ACTION_HEIGHT)
+                                .selected(index == selected)
+                                .destructive(action.destructive)
+                                .position(index, count)
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.perform(index, window, cx);
+                                }));
+                        if index == 0 {
+                            element = element.trailing(Keycaps::parse("Enter"));
+                        } else if let Some(shortcut) = action.shortcut {
+                            element = element.trailing(Keycaps::builtin(shortcut));
+                        }
+                        element
+                    })),
+            );
+        let Some(at) = at else {
+            return Some(panel.into_any_element());
+        };
+        // Moved as far as it takes to be whole. The shadow around the window is a part of it.
+        let margins = window_paddings(window).map(|side| *side + px(8.0));
+        let panel = anchored()
+            .position(at)
+            .snap_to_window_with_margin(margins)
+            .child(panel);
+        Some(deferred(panel).into_any_element())
     }
 
     fn render_pushed(&self, view: &SubView, cx: &mut Context<Self>) -> impl IntoElement {
@@ -928,7 +973,7 @@ impl Render for PaletteView {
         });
         let actions = self
             .actions
-            .and_then(|selected| self.render_actions(selected, cx));
+            .and_then(|selected| self.render_actions(selected, window, cx));
 
         div()
             .id("palette")
@@ -940,6 +985,13 @@ impl Render for PaletteView {
             .on_action(cx.listener(|this, _: &Confirm, window, cx| this.confirm(window, cx)))
             .on_action(cx.listener(|this, _: &ToggleActions, window, cx| {
                 this.toggle_actions(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ShowContextMenu, window, cx| {
+                if this.pushed.is_empty() {
+                    this.toggle_actions(window, cx);
+                } else {
+                    cx.propagate();
+                }
             }))
             .on_action(cx.listener(|this, _: &Back, window, cx| this.back(window, cx)))
             .relative()

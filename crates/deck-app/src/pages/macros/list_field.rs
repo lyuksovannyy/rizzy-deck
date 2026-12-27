@@ -5,13 +5,14 @@ use super::look::Words as _;
 use super::picker::{Choice, Picker, PickerEvent, picker_button};
 use crate::services::Services;
 use crate::theme::{ActiveTokens as _, radius, text, u};
-use crate::ui::icon;
+use crate::ui::{EntryMenu as _, does, icon};
 use deck_core::flume;
 use deck_input::FocusedWindow;
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::menu::PopupMenuItem;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -261,6 +262,14 @@ impl ListField {
             (ListKind::MicRules, name) => name.to_owned(),
             _ => entry.clone(),
         });
+        let is_all = name.as_ref() == EVERYONE_ELSE;
+        // The icon, what the button says, and what a click on it does.
+        let flip = (self.kind == ListKind::MicRules).then_some(match (is_silent, is_all) {
+            (true, true) => ("mic-off", "Silent", "Let everyone else hear you"),
+            (true, false) => ("mic-off", "Silent", "Let this app hear you"),
+            (false, true) => ("mic", "Hears you", "Silence everyone else"),
+            (false, false) => ("mic", "Hears you", "Silence this app"),
+        });
         div()
             .id(("entry", index))
             .test_support()
@@ -274,14 +283,7 @@ impl ListField {
             .rounded(px(radius::SMALL))
             .bg(tokens.keycap)
             .child(div().min_w_0().truncate().child(name.clone()))
-            .when(self.kind == ListKind::MicRules, |this| {
-                let is_all = name.as_ref() == EVERYONE_ELSE;
-                let (icon_name, label, tooltip) = match (is_silent, is_all) {
-                    (true, true) => ("mic-off", "Silent", "Let everyone else hear you"),
-                    (true, false) => ("mic-off", "Silent", "Let this app hear you"),
-                    (false, true) => ("mic", "Hears you", "Silence everyone else"),
-                    (false, false) => ("mic", "Hears you", "Silence this app"),
-                };
+            .when_some(flip, |this, (icon_name, label, tooltip)| {
                 let (color, text_color) = if is_silent {
                     (tokens.text_secondary, tokens.text_secondary)
                 } else {
@@ -306,6 +308,23 @@ impl ListField {
                     .icon(icon("x", 12.0, tokens.text_secondary))
                     .accessibility_label(format!("Remove {name}"))
                     .on_click(cx.listener(move |this, _, _, cx| this.remove(index, cx))),
+            )
+            .entry_menu_of(
+                cx.weak_entity(),
+                None,
+                |_, _, _| {},
+                move |list, menu, _, _| {
+                    let menu = match flip {
+                        Some((_, _, act)) => {
+                            let item = PopupMenuItem::new(act);
+                            menu.item(does(list, item, move |list, _, cx| list.flip(index, cx)))
+                                .separator()
+                        }
+                        None => menu,
+                    };
+                    let item = PopupMenuItem::new("Remove").danger();
+                    menu.item(does(list, item, move |list, _, cx| list.remove(index, cx)))
+                },
             )
     }
 }

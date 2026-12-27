@@ -1,6 +1,6 @@
 //! A field that records a shortcut from the keyboard.
 
-use super::{Keycaps, RevealOnTab as _, icon, replaced_note};
+use super::{Keycaps, RevealOnTab as _, does, icon, replaced_note};
 use crate::services::{
     BindingId, BindingInfo, CaptureError, CaptureUpdate, Keybindings, OnConflict, Services,
 };
@@ -15,6 +15,7 @@ use deck_hotkeys::HotkeyError;
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::time::Duration;
@@ -24,6 +25,8 @@ const PATIENCE: Duration = Duration::from_secs(60);
 
 /// Shown instead of taking the keys of a macro for those of the user.
 const BUSY: &str = "A macro is pressing keys. Stop it to record a shortcut.";
+
+const REMOVE_SHORTCUT: &str = "Remove shortcut";
 
 /// What a [`ShortcutField`] tells its owner.
 #[derive(Debug, Clone, PartialEq)]
@@ -336,6 +339,38 @@ impl ShortcutField {
         self.stop_recording(cx);
     }
 
+    /// Removes the shortcut.
+    fn clear(&mut self, cx: &mut Context<Self>) {
+        self.error = None;
+        self.change(None, cx);
+    }
+
+    /// Adds what can be done with the shortcut to the menu of the row it is in.
+    pub fn menu(this: &Entity<Self>, menu: PopupMenu, cx: &App) -> PopupMenu {
+        let field = this.read(cx);
+        if field.is_recording() {
+            return menu;
+        }
+        let has_one = field.pending.or(field.value).is_some();
+        let record = match has_one {
+            true => "Change shortcut",
+            false => "Record shortcut",
+        };
+        let record = does(this, PopupMenuItem::new(record), |_, window, cx| {
+            let field = cx.entity();
+            // The menu that is closing would take the keyboard, which ends the recording.
+            window.defer(cx, move |window, cx| {
+                field.update(cx, |field, cx| field.start_recording(window, cx));
+            });
+        });
+        let menu = menu.item(record);
+        if !has_one || field.pending.is_some() {
+            return menu;
+        }
+        let remove = PopupMenuItem::new(REMOVE_SHORTCUT);
+        menu.item(does(this, remove, |field, _, cx| field.clear(cx)))
+    }
+
     fn change(&mut self, value: Option<Shortcut>, cx: &mut Context<Self>) {
         if self.value != value {
             self.value = value;
@@ -389,13 +424,12 @@ impl Render for ShortcutField {
                             .ghost()
                             .small()
                             .icon(icon("x", 14.0, tokens.text_secondary))
-                            .tooltip("Remove shortcut")
+                            .tooltip(REMOVE_SHORTCUT)
                             .accessibility_label(format!("Remove the shortcut for {label}"))
                             .on_click(cx.listener(|field, _, window, cx| {
                                 // This button goes away, and must not take the keyboard with it.
                                 field.focus.focus(window, cx);
-                                field.error = None;
-                                field.change(None, cx);
+                                field.clear(cx);
                             })),
                     )
                 },

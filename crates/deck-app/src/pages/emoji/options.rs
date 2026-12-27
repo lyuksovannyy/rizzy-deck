@@ -19,6 +19,7 @@ use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::Disableable as _;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::Button;
+use gpui_kit::component::menu::PopupMenu;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -251,6 +252,10 @@ impl Options {
             SettingRow::new(format!("row-{id}"), title.clone(), about)
                 .error(error)
                 .wide(wide)
+                .menu({
+                    let control = control.clone();
+                    move |menu, cx| SettingControl::menu(&control, menu, cx)
+                })
                 .render(control.clone(), cx)
         })
         .collect()
@@ -260,18 +265,24 @@ impl Options {
 impl Render for Options {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let services = Services::global(cx).clone();
+        let of = |field: &Entity<ShortcutField>| {
+            let field = field.clone();
+            move |menu: PopupMenu, cx: &App| ShortcutField::menu(&field, menu, cx)
+        };
         let shortcuts = vec![
             SettingRow::new(
                 "row-toggle",
                 "Open the picker",
                 "Works in every app. Press it again to close the picker.",
             )
+            .menu(of(&self.toggle))
             .render(self.toggle.clone(), cx),
             SettingRow::new(
                 "row-style_text",
                 "Style the selected or copied text",
                 "Opens the picker with that text in other letters.",
             )
+            .menu(of(&self.style_text))
             .render(self.style_text.clone(), cx),
         ];
         let keys = [

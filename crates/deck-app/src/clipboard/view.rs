@@ -31,6 +31,7 @@ use gpui_kit::base::{
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
+use gpui_kit::component::menu::ShowContextMenu;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{ActiveTheme as _, Sizable as _, window_paddings};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -2296,6 +2297,9 @@ impl Render for HistoryView {
                 this.input.update(cx, |input, cx| input.focus(window, cx));
             }))
             .on_action(cx.listener(|this, _: &ToggleActions, window, cx| {
+                this.toggle_menu(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ShowContextMenu, window, cx| {
                 this.toggle_menu(window, cx);
             }))
             .on_action(cx.listener(|this, _: &Save, window, cx| this.save(window, cx)))

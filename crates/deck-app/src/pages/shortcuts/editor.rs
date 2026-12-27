@@ -8,8 +8,8 @@ use crate::pages::{self, PageEntry};
 use crate::services::{BindError, BindingId, OnConflict, Request, Services};
 use crate::theme::{ActiveTokens as _, radius, text, u};
 use crate::ui::{
-    ListRow, MoreModifiers, ROW_INSET, ShortcutField, ShortcutFieldEvent, SteadyTooltip as _, icon,
-    replaced_note,
+    EntryMenu as _, ListRow, MoreModifiers, ROW_INSET, ShortcutField, ShortcutFieldEvent,
+    SteadyTooltip as _, does, icon, replaced_note,
 };
 use deck_core::command::CommandId;
 use deck_core::platform::Platform;
@@ -17,6 +17,7 @@ use deck_core::shortcut::Shortcut;
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -30,6 +31,8 @@ pub(crate) fn home(owner: &str) -> Option<&'static PageEntry> {
         _ => None,
     })
 }
+
+const RESET: &str = "Reset to default";
 
 /// What an [`Editor`] tells the page.
 pub(super) enum EditorEvent {
@@ -244,6 +247,31 @@ impl Editor {
         self.finish(result, Wish::Bind, window, cx);
     }
 
+    /// Whether there is a button that brings the default back.
+    fn can_reset(&self, cx: &App) -> bool {
+        self.chosen && self.conflict.is_none() && !self.field.read(cx).is_recording()
+    }
+
+    /// What can be done with the row, as with its buttons. While it asks something there is no menu.
+    fn menu(this: &Entity<Self>, menu: PopupMenu, cx: &App) -> PopupMenu {
+        let editor = this.read(cx);
+        if editor.conflict.is_some() {
+            return menu;
+        }
+        let mut menu = ShortcutField::menu(&editor.field, menu, cx);
+        if editor.offered(cx).is_some() {
+            let options = PopupMenuItem::new(editor.options_label());
+            menu = menu.item(does(this, options, |this, _, cx| this.toggle_options(cx)));
+        }
+        if !editor.can_reset(cx) {
+            return menu;
+        }
+        let reset = PopupMenuItem::new(RESET);
+        menu.separator().item(does(this, reset, |this, window, cx| {
+            this.reset(OnConflict::Refuse, window, cx);
+        }))
+    }
+
     fn reset(&mut self, on_conflict: OnConflict, window: &mut Window, cx: &mut Context<Self>) {
         let result = (Services::global(cx).shortcuts).reset(&self.command, on_conflict);
         self.finish(result, Wish::Reset, window, cx);
@@ -319,18 +347,44 @@ impl Editor {
         }
     }
 
-    /// The option to work with more modifiers held, if there is one for this shortcut.
-    fn more_modifiers(&self, cx: &mut Context<Self>) -> Option<MoreModifiers> {
+    /// The option to work with more modifiers held, if there is one for the shortcut that the row shows.
+    /// While it asks something or records there is none.
+    fn offered(&self, cx: &App) -> Option<MoreModifiers> {
+        if self.conflict.is_some() || self.field.read(cx).is_recording() {
+            return None;
+        }
         let own = BindingId::Command(self.command.clone());
         let is_on = (Services::global(cx).shortcuts).has_more_modifiers(&self.command);
         let shortcut = self.field.read(cx).value();
-        let more = MoreModifiers::of(&own, shortcut, is_on, cx)?;
-        Some(more.on_change(cx.listener(|this, on: &bool, _, cx| {
-            let shortcuts = &Services::global(cx).shortcuts;
-            let result = shortcuts.set_more_modifiers(&this.command, *on);
-            this.error = (result.err()).map(|error| format!("Not changed: {error}.").into());
-            cx.notify();
-        })))
+        MoreModifiers::of(&own, shortcut, is_on, cx)
+    }
+
+    /// What the button and the menu call showing the option, or hiding it.
+    fn options_label(&self) -> &'static str {
+        match self.is_open {
+            true => "Hide the option",
+            false => "More modifiers",
+        }
+    }
+
+    fn toggle_options(&mut self, cx: &mut Context<Self>) {
+        self.is_open = !self.is_open;
+        cx.emit(EditorEvent::Grown);
+        cx.notify();
+    }
+
+    /// The option with what it does.
+    fn more_modifiers(&self, cx: &mut Context<Self>) -> Option<MoreModifiers> {
+        Some(
+            self.offered(cx)?
+                .on_change(cx.listener(|this, on: &bool, _, cx| {
+                    let shortcuts = &Services::global(cx).shortcuts;
+                    let result = shortcuts.set_more_modifiers(&this.command, *on);
+                    this.error =
+                        (result.err()).map(|error| format!("Not changed: {error}.").into());
+                    cx.notify();
+                })),
+        )
     }
 
     fn cancel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -625,13 +679,11 @@ impl Render for Editor {
         let replaced = (!is_asking && !is_recording)
             .then(|| builtin_keys::replaced_by(&BindingId::Command(self.command.clone()), cx))
             .flatten();
-        let more = (!is_asking && !is_recording)
-            .then(|| self.more_modifiers(cx))
-            .flatten();
-        let is_open = self.is_open;
-        let (open, sign) = match is_open {
-            true => ("Hide the option", "chevron-up"),
-            false => ("More modifiers", "chevron-down"),
+        let more = self.more_modifiers(cx);
+        let open = self.options_label();
+        let sign = match self.is_open {
+            true => "chevron-up",
+            false => "chevron-down",
         };
         let controls = div()
             .flex()
@@ -645,20 +697,16 @@ impl Render for Editor {
                         .icon(icon(sign, 14.0, color))
                         .tooltip(open)
                         .accessibility_label(format!("{open} for {}", self.title))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.is_open = !this.is_open;
-                            cx.emit(EditorEvent::Grown);
-                            cx.notify();
-                        })),
+                        .on_click(cx.listener(|this, _, _, cx| this.toggle_options(cx))),
                 )
             })
-            .when(self.chosen && !is_asking && !is_recording, |this| {
+            .when(self.can_reset(cx), |this| {
                 this.child(
                     Button::new("reset")
                         .ghost()
                         .small()
                         .icon(icon("rotate-ccw", 14.0, color))
-                        .tooltip("Reset to default")
+                        .tooltip(RESET)
                         .accessibility_label(format!(
                             "Reset the shortcut for {} to its default",
                             self.title
@@ -706,7 +754,13 @@ impl Render for Editor {
                 })
                 .child(line)
                 .children(more)
-                .children(conflict),
+                .children(conflict)
+                .entry_menu_of(
+                    cx.weak_entity(),
+                    None,
+                    |_, _, _| {},
+                    |this, menu, _, cx| Self::menu(this, menu, cx),
+                ),
         )
     }
 }

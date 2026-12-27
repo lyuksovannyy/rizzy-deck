@@ -2,6 +2,8 @@
 //! laid out but not shown. The recorder behind it is the real one, with stand-ins for the screens,
 //! the cameras and Discord.
 
+#[path = "support/menu.rs"]
+mod menu;
 #[path = "support/recorder.rs"]
 mod support;
 
@@ -19,9 +21,10 @@ use deck_sunbird::protocol::TapState;
 use gpui_kit::test::{TestEventExt as _, TestQueryExt as _, TestWindowExt as _};
 use gpui_kit::{
     AnyWindowHandle, App, AppContext as _, Bounds, Entity, Modifiers, MouseButton, MouseDownEvent,
-    MouseUpEvent, Pixels, PlatformInput, Point, ScrollDelta, TestAppContext, Window, point, px,
-    size,
+    MouseUpEvent, Pixels, PlatformInput, Point, ScrollDelta, SharedString, TestAppContext, Window,
+    point, px, size,
 };
+use menu::Menus;
 use rizzy_deck::mod_key;
 use rizzy_deck::pages::mixer::MixerPage;
 use rizzy_deck::pages::recorder::{RecorderPage, Tab, View};
@@ -2866,4 +2869,185 @@ fn a_split_recording_is_made(cx: &mut TestAppContext) {
     }
     test.show(cx, View::Recordings);
     settle(cx, "the list", |cx| test.has(cx, "recording-details"));
+}
+
+const OF_SCENE: [&str; 5] = ["Rename", "Duplicate", "Move left", "Move right", "Delete"];
+
+#[gpui_kit::test]
+fn a_right_click_opens_what_can_be_done_with_a_scene(cx: &mut TestAppContext) {
+    let test = open(cx);
+    let menus = Menus(test.window);
+    test.put_colors(cx, &[("Back", [100.0, 100.0, 1000.0, 600.0])]);
+    menus.take(cx, SharedString::from(test.tab_of("Test")), "Duplicate");
+    let names = test.scene_names();
+    assert_eq!(names.len(), 2);
+    let tabs = [test.tab_of(&names[0]), test.tab_of(&names[1])];
+    for (name, tab) in names.iter().zip(&tabs) {
+        menus.check(cx, SharedString::from(tab), &OF_SCENE);
+        assert_eq!(&test.active(), name, "it is the one that is shown");
+        menus.check_keys(cx, &OF_SCENE);
+    }
+    menus.take(cx, SharedString::from(&tabs[0]), "Move right");
+    assert_eq!(test.scene_names(), [names[1].clone(), names[0].clone()]);
+    menus.take(cx, SharedString::from(&tabs[1]), "Rename");
+    test.type_text(cx, "Second");
+    test.press(cx, &["enter"]);
+    assert_eq!(test.scene_names()[0], "Second");
+    menus.take(cx, SharedString::from(&tabs[1]), "Delete");
+    assert_eq!(test.scene_names(), ["Test"]);
+}
+
+const OF_SOURCE: [&str; 8] = [
+    "Duplicate",
+    "Lock",
+    "Hide",
+    "Move up",
+    "Move down",
+    "Move to top",
+    "Move to bottom",
+    "Remove",
+];
+
+#[gpui_kit::test]
+fn a_right_click_opens_what_can_be_done_with_a_source(cx: &mut TestAppContext) {
+    let test = open(cx);
+    let menus = Menus(test.window);
+    test.put_colors(
+        cx,
+        &[
+            ("Back", [100.0, 100.0, 1000.0, 600.0]),
+            ("Front", [600.0, 400.0, 400.0, 400.0]),
+        ],
+    );
+    let rows = ["Back", "Front"].map(|name| SharedString::from(test.row_of(name)));
+    for (name, row) in ["Back", "Front"].iter().zip(&rows) {
+        menus.check(cx, row.clone(), &OF_SOURCE);
+        assert_eq!(test.selected(cx).as_deref(), Some(*name));
+        menus.check_keys(cx, &OF_SOURCE);
+    }
+
+    // On the canvas it is the one that is on top there.
+    let at = test.on_canvas(cx, 200.0, 200.0);
+    menus.right_click_at(cx, at);
+    assert_eq!(test.selected(cx).as_deref(), Some("Back"));
+    assert_eq!(menus.items(cx), OF_SOURCE);
+    test.act(cx, |window, _| {
+        let place = window.find("popup-menu").bounds().origin;
+        assert!((place.x - at.x).abs() < px(2.0) && (place.y - at.y).abs() < px(2.0));
+    });
+    test.press(cx, &["escape"]);
+    assert!(menus.items(cx).is_empty());
+    menus.check_keys(cx, &OF_SOURCE);
+    let empty = test.on_canvas(cx, 1800.0, 1000.0);
+    menus.right_click_at(cx, empty);
+    assert!(menus.items(cx).is_empty(), "nothing is there");
+    assert_eq!(test.selected(cx).as_deref(), Some("Back"));
+    let place = test.item("Back").position;
+    assert_eq!((place.x, place.y), (100.0, 100.0));
+
+    menus.right_click_at(cx, at);
+    menus.choose(cx, "Lock");
+    assert!(test.item("Back").locked && !test.item("Front").locked);
+    menus.take(cx, rows[0].clone(), "Unlock");
+    assert!(!test.item("Back").locked);
+    menus.take(cx, rows[1].clone(), "Hide");
+    assert!(!test.item("Front").visible && test.item("Back").visible);
+    menus.take(cx, rows[1].clone(), "Show");
+    menus.take(cx, rows[0].clone(), "Move up");
+    assert_eq!(test.item_names(), ["Front", "Back"]);
+    menus.take(cx, rows[0].clone(), "Duplicate");
+    assert_eq!(test.item_names().len(), 3);
+    menus.take(cx, rows[1].clone(), "Remove");
+    assert!(!test.item_names().contains(&"Front".to_owned()));
+}
+
+#[gpui_kit::test]
+fn a_right_click_opens_what_can_be_done_with_a_sound(cx: &mut TestAppContext) {
+    let test = open(cx);
+    let menus = Menus(test.window);
+    test.tab(cx, Tab::Audio);
+    let tracks = || test.recorder().setup().audio;
+    let first = tracks()[0].clone();
+    let count = tracks().len();
+    let row = SharedString::from(format!("track-{}", first.source_id));
+    let of_sound = [
+        "Include in the video",
+        "Also as a separate audio track",
+        "Remove",
+    ];
+    menus.check(cx, row.clone(), &of_sound);
+    // With the keyboard at something in the row.
+    for _ in 0..2 {
+        test.click_in(cx, &row, "in-program");
+    }
+    menus.check_keys(cx, &of_sound);
+    menus.take(cx, row.clone(), of_sound[0]);
+    assert_eq!(tracks()[0].in_program, !first.in_program);
+    assert_eq!(tracks()[0].record_separately, first.record_separately);
+    menus.take(cx, row.clone(), of_sound[1]);
+    assert_eq!(tracks()[0].record_separately, !first.record_separately);
+    menus.take(cx, row, "Remove");
+    assert_eq!(tracks().len(), count - 1);
+}
+
+#[gpui_kit::test]
+fn a_right_click_opens_what_can_be_done_with_what_split_mode_records(cx: &mut TestAppContext) {
+    let test = open(cx);
+    let menus = Menus(test.window);
+    test.app.screens.list(vec![asked()], Vec::new());
+    test.mode(cx, RecorderMode::Split);
+    settle(cx, "the way to a screen", |cx| {
+        test.has(cx, "split-pick-screen")
+    });
+    let chosen = || test.recorder().setup().split.sources;
+    for count in 1..=2 {
+        test.click(cx, "split-pick-screen");
+        settle(cx, "the screen", |_| chosen().len() == count);
+        settle(cx, "the name", |cx| test.has(cx, "split-name"));
+        test.press(cx, &["enter"]);
+    }
+    let ids: Vec<_> = (chosen().iter())
+        .map(|source| source.id().unwrap().to_string())
+        .collect();
+    let (row, card) = (
+        SharedString::from(format!("chosen-{}", ids[1])),
+        SharedString::from(format!("split-{}", ids[1])),
+    );
+    let of_row = ["Rename", "Do not record"];
+    menus.check(cx, row.clone(), &of_row);
+    menus.check_keys(cx, &of_row);
+    menus.take(cx, row.clone(), "Rename");
+    settle(cx, "the name", |cx| test.has(cx, "split-name"));
+    test.type_text(cx, "Chat");
+    test.press(cx, &["enter"]);
+    assert_eq!(chosen()[1].name, "Chat");
+    menus.take(cx, row, "Do not record");
+    let status = |cx: &mut TestAppContext| test.label(cx, "recorder-status");
+    assert_eq!(status(cx), "Records 1 video");
+
+    let of_card = ["Record into its own file", "Remove"];
+    menus.check(cx, card.clone(), &of_card);
+    menus.check_keys(cx, &of_card);
+    menus.take(cx, card.clone(), of_card[0]);
+    assert_eq!(status(cx), "Records 2 videos");
+    menus.take(cx, card.clone(), "Remove");
+    assert!(!test.has(cx, &card));
+    assert_eq!(chosen().len(), 1);
+    test.click(cx, "undo-removal");
+    assert!(test.has(cx, &card));
+}
+
+#[gpui_kit::test]
+fn a_right_click_removes_a_rule_of_split_mode(cx: &mut TestAppContext) {
+    let test = open(cx);
+    let menus = Menus(test.window);
+    test.mode(cx, RecorderMode::Split);
+    settle(cx, "the screens", |cx| test.has(cx, "split-window:test"));
+    // A camera can only be ticked, which is a click.
+    menus.check_none(cx, "split-camera:test");
+    test.click(cx, "rule-windows");
+    test.click_last_label(cx, "Test, 1 window");
+    menus.check(cx, "ruled-Test", &["Remove the rule"]);
+    menus.take(cx, "ruled-Test", "Remove the rule");
+    assert!(!test.recorder().setup().split.rules.is_any());
 }

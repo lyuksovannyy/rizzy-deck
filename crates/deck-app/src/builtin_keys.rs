@@ -126,6 +126,11 @@ impl BuiltinKey {
             .then(|| shortcut.display_for(Platform::current()))
     }
 
+    /// The keys for a menu, unless a shortcut of the user [has them](is_taken_at).
+    pub fn shown(&self, cx: &App) -> Option<&'static str> {
+        self.hint(cx).map(|_| self.keys)
+    }
+
     /// The key binding for an action within a key context.
     pub fn bind(&self, action: impl Action, context: Option<&str>, cx: &App) -> KeyBinding {
         let context = context.map(|context| {

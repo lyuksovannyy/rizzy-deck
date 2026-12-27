@@ -670,7 +670,7 @@ fn the_keys_of_the_player_give_way(cx: &mut TestAppContext) {
     let m = keys::parse("M").unwrap();
     stage.report(move |status| {
         for binding in &mut status.bindings {
-            binding.effective = Some(m);
+            binding.keys = vec![m];
         }
     });
     stage.wait_for_keys(keys::parse("F9").unwrap(), false);

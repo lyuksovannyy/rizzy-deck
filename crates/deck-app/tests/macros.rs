@@ -1,5 +1,8 @@
 //! The Macros page, used as a user does, over stand-ins for the devices.
 
+#[path = "support/menu.rs"]
+mod menu;
+
 use deck_core::command::{Command, Invocation};
 use deck_core::keys::{Key, Modifiers, MouseButton};
 use deck_core::shortcut::{Shortcut, Trigger};
@@ -9,12 +12,13 @@ use deck_input::{
     WindowWatcher,
 };
 use deck_macros::{
-    Action, ActionPath, Macro, MacroId, PathSegment, Phase, RepeatCount, TriggerMode,
+    Action, ActionPath, Macro, MacroId, MicRules, PathSegment, Phase, RepeatCount, TriggerMode,
 };
 use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
 use gpui_kit::{
     AnyWindowHandle, App, AppContext as _, Entity, Focusable as _, TestAppContext, Window, px, size,
 };
+use menu::Menus;
 use rizzy_deck::pages::macros::{MacroEditor, MacrosPage};
 use rizzy_deck::services::Backends;
 use rizzy_deck::services::headless::{Headless, settle};
@@ -1679,4 +1683,125 @@ fn a_desktop_that_asks_about_each_combination_is_not_asked_unasked(cx: &mut Test
     stage.app.keys.set_more_modifiers(MoreModifiers::No);
     assert!(!stage.shows(cx, "more-modifiers"));
     assert!(!stage.shows(cx, "more-modifiers-by-hand"));
+}
+
+const OF_ACTION: [&str; 5] = ["Duplicate", "Turn off", "Move up", "Move down", "Delete"];
+
+#[gpui_kit::test]
+fn a_right_click_opens_what_can_be_done_with_an_action(cx: &mut TestAppContext) {
+    let actions = vec![wait(1), wait(2), wait(3)];
+    let stage = Stage::new(cx, vec![makro("one", "F13", actions)]);
+    let menus = Menus(stage.window);
+    stage.open(cx, "one");
+    stage.select(cx, 0);
+    let selected = |cx: &mut TestAppContext| {
+        let editor = stage.editor(cx);
+        editor.read_with(cx, |editor, _| editor.selected().cloned())
+    };
+    menus.check(cx, "press.1", &OF_ACTION);
+    assert_eq!(selected(cx), Some(top(1)), "it is selected");
+    assert!(stage.is_in_actions(cx));
+    menus.check_keys(cx, &OF_ACTION);
+    assert_eq!(stage.draft(cx).press, [wait(1), wait(2), wait(3)]);
+    // The button has the same.
+    stage.act(cx, |window, cx| {
+        window.click("press.1-menu", cx);
+    });
+    assert_eq!(menus.items(cx), OF_ACTION);
+    stage.press(cx, "escape");
+
+    menus.take(cx, "press.2", "Move up");
+    assert_eq!(stage.draft(cx).press, [wait(1), wait(3), wait(2)]);
+    menus.take(cx, "press.0", "Move down");
+    assert_eq!(stage.draft(cx).press, [wait(3), wait(1), wait(2)]);
+    menus.take(cx, "press.2", "Delete");
+    assert_eq!(stage.draft(cx).press, [wait(3), wait(1)]);
+    menus.take(cx, "press.1", "Duplicate");
+    assert_eq!(stage.draft(cx).press, [wait(3), wait(1), wait(1)]);
+    menus.take(cx, "press.0", "Turn off");
+    menus.right_click(cx, "press.0");
+    assert_eq!(menus.items(cx)[1], "Turn on");
+    menus.choose(cx, "Turn on");
+    assert_eq!(stage.draft(cx).press, [wait(3), wait(1), wait(1)]);
+}
+
+/// The form of an action is below its row, so closing it would move the rows after it.
+#[gpui_kit::test]
+fn a_right_click_leaves_the_form_of_another_action_open(cx: &mut TestAppContext) {
+    let stage = Stage::new(cx, vec![makro("one", "F13", vec![wait(1), wait(2)])]);
+    let menus = Menus(stage.window);
+    stage.open(cx, "one");
+    stage.select(cx, 0);
+    stage.press(cx, "enter");
+    menus.check(cx, "press.1", &OF_ACTION);
+    menus.take(cx, "press.1", "Delete");
+    assert_eq!(stage.draft(cx).press, [wait(1)]);
+}
+
+#[gpui_kit::test]
+fn the_apps_of_a_macro_are_removed_with_a_right_click(cx: &mut TestAppContext) {
+    let mut makro = makro("one", "F13", vec![wait(1)]);
+    makro.target_apps.allow = vec!["Celeste".into(), "Firefox".into()];
+    // What is said about a shortcut comes later, above the apps.
+    makro.trigger.shortcut = None;
+    let stage = Stage::new(cx, vec![makro]);
+    let menus = Menus(stage.window);
+    stage.open(cx, "one");
+    if !stage.shows(cx, "Only in") {
+        stage.click(cx, "trigger-summary");
+    }
+    menus.check(cx, ("entry", 1_usize), &["Remove"]);
+    menus.take(cx, ("entry", 0_usize), "Remove");
+    assert_eq!(stage.draft(cx).target_apps.allow, ["Firefox"]);
+}
+
+#[gpui_kit::test]
+fn what_was_recorded_is_trimmed_with_a_right_click(cx: &mut TestAppContext) {
+    let stage = Stage::new(cx, vec![makro("one", "F13", vec![wait(1)])]);
+    let menus = Menus(stage.window);
+    stage.open(cx, "one");
+    stage.click(cx, "record-actions");
+    for key in [Key::H, Key::I, Key::J] {
+        for down in [true, false] {
+            stage.app.keys.raw(Trigger::Key(key), down);
+            std::thread::sleep(Duration::from_millis(30));
+        }
+    }
+    stage.app.keys.raw(Trigger::Key(Key::Escape), true);
+    settle(cx, "the end of the recording", |cx| {
+        stage.shows(cx, "use-recording")
+    });
+    stage.click(cx, "keep-waits");
+    // The keys, with a wait between them.
+    let of_recorded = ["Keep", "Start here", "End here"];
+    menus.check(cx, ("recorded", 2_usize), &of_recorded);
+    menus.take(cx, ("recorded", 2_usize), "Start here");
+    menus.take(cx, ("recorded", 4_usize), "Keep");
+    stage.click(cx, "use-recording");
+    let press = stage.draft(cx).press;
+    let keys: Vec<_> = (press.iter())
+        .filter_map(|action| match action {
+            Action::KeyTap { key, .. } => Some(*key),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(keys, [Key::I], "{press:?}");
+}
+
+#[gpui_kit::test]
+fn a_microphone_rule_is_changed_with_a_right_click(cx: &mut TestAppContext) {
+    let rules = |rules: &[&str]| Action::MicRules(MicRules::parse(rules, 1.0).unwrap());
+    let actions = vec![rules(&["discord", "zoom"])];
+    let stage = Stage::new(cx, vec![makro("one", "F13", actions)]);
+    let menus = Menus(stage.window);
+    stage.open(cx, "one");
+    stage.select(cx, 0);
+    stage.press(cx, "enter");
+    let hears = ["Silence this app", "Remove"];
+    menus.check(cx, ("entry", 0_usize), &hears);
+    menus.take(cx, ("entry", 0_usize), hears[0]);
+    assert_eq!(stage.draft(cx).press, [rules(&["!discord", "zoom"])]);
+    menus.check(cx, ("entry", 0_usize), &["Let this app hear you", "Remove"]);
+    menus.take(cx, ("entry", 0_usize), "Remove");
+    assert_eq!(stage.draft(cx).press, [rules(&["zoom"])]);
 }

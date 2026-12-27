@@ -11,8 +11,8 @@ use crate::services::{BindingId, Request, Services};
 use crate::shell::page_width;
 use crate::theme::{self, ActiveTokens as _, radius, text, u};
 use crate::ui::{
-    DISABLED, MoreModifiers, Segmented, ShortcutField, ShortcutFieldEvent, SteadyTooltip as _,
-    icon, percent,
+    DISABLED, EntryMenu as _, MoreModifiers, Segmented, ShortcutField, ShortcutFieldEvent,
+    SteadyTooltip as _, does, icon, percent,
 };
 use deck_core::accent::Accent;
 use deck_core::color::Rgb;
@@ -24,7 +24,7 @@ use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::color_picker::{ColorPicker, ColorPickerEvent, ColorPickerState};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::menu::DropdownMenu as _;
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::popover::Popover;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::slider::{SliderEvent, SliderState};
@@ -958,8 +958,10 @@ impl SoundDetails {
             .when(!self.sound.tags.is_empty(), |this| {
                 this.child(div().flex().flex_wrap().gap(u(4.0)).children(
                     self.sound.tags.iter().map(|tag| {
-                        let removed = tag.clone();
+                        let (removed, of) = (tag.clone(), tag.clone());
                         div()
+                            .id(SharedString::from(format!("tag-entry-{tag}")))
+                            .test_support()
                             .h(u(24.0))
                             .max_w_full()
                             .pl(u(8.0))
@@ -977,6 +979,18 @@ impl SoundDetails {
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.remove_tag(&removed, cx);
                                     })),
+                            )
+                            .entry_menu_of(
+                                cx.weak_entity(),
+                                None,
+                                |_, _, _| {},
+                                move |this, menu, _, _| {
+                                    let tag = of.clone();
+                                    let item = PopupMenuItem::new("Remove").danger();
+                                    menu.item(does(this, item, move |this, _, cx| {
+                                        this.remove_tag(&tag, cx);
+                                    }))
+                                },
                             )
                     }),
                 ))

@@ -5,7 +5,7 @@ use super::look::Words as _;
 use crate::bridge;
 use crate::services::{CaptureError, Input, ServiceError, Services, raw_input, sentence};
 use crate::theme::{ActiveTokens as _, text, u};
-use crate::ui::{ROW_INSET, Switch, icon};
+use crate::ui::{EntryMenu as _, ROW_INSET, Switch, does, icon};
 use deck_core::flume::{self, Receiver, Selector, Sender};
 use deck_core::keys::Key;
 use deck_core::shortcut::Trigger;
@@ -15,6 +15,7 @@ use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
+use gpui_kit::component::menu::PopupMenuItem;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::time::Duration;
@@ -277,21 +278,39 @@ impl RecordPanel {
                     .when(recorded.focus.contains_focused(window, cx), |this| {
                         this.opacity(1.0)
                     })
-                    .child(cut(
-                        "from",
-                        "Start here",
-                        "Leave out everything before",
-                        true,
-                    ))
-                    .child(cut(
-                        "until",
-                        "End here",
-                        "Leave out everything after",
-                        false,
-                    )),
+                    .children(
+                        CUTS.map(|(id, label, tooltip, before)| cut(id, label, tooltip, before)),
+                    ),
+            )
+            .entry_menu_of(
+                cx.weak_entity(),
+                None,
+                |_, _, _| {},
+                move |panel, menu, _, _| {
+                    let keep = PopupMenuItem::new("Keep").checked(!is_cut);
+                    let keep = does(panel, keep, move |panel, _, cx| {
+                        panel.keep(index, is_cut, cx);
+                    });
+                    CUTS.iter().fold(
+                        menu.item(keep).separator(),
+                        |menu, (_, label, _, before)| {
+                            let item = PopupMenuItem::new(*label);
+                            menu.item(does(panel, item, move |panel, _, cx| {
+                                panel.cut(index, *before, cx);
+                            }))
+                        },
+                    )
+                },
             )
     }
 }
+
+/// What leaves out one end of a recording: the id of its button, what it says, what that means, and
+/// whether it is the beginning.
+const CUTS: [(&str, &str, &str, bool); 2] = [
+    ("from", "Start here", "Leave out everything before", true),
+    ("until", "End here", "Leave out everything after", false),
+];
 
 /// Whether trying again is of no use: this system has no way to watch the keyboard, or the shortcuts
 /// do not work in this run.

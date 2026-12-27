@@ -27,7 +27,7 @@ mod undo_bar;
 pub use confirm::confirm;
 pub use empty_state::EmptyState;
 pub(crate) use entry_menu::bind_keys;
-pub use entry_menu::{EntryMenu, EntryMenus};
+pub use entry_menu::{EntryMenu, EntryMenus, FieldMenu, does, keyed_danger, keyed_item};
 pub use fade::edge_fades;
 pub use keycap::Keycaps;
 pub use list_row::{ListRow, row_frame};

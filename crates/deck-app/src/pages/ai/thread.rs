@@ -8,12 +8,13 @@ use super::parts::{CopyButton, icon_button, labeled};
 use super::session::{Live, Note, Session, SessionEvent, Tail, Tool};
 use crate::services::Services;
 use crate::theme::{ActiveTokens as _, radius, text, u};
-use crate::ui::{ActionTooltip as _, icon};
+use crate::ui::{ActionTooltip as _, EntryMenu as _, does, icon};
 use deck_ai::{Role as Speaker, ToolStatus, Turn, Usage};
 use gpui_kit::base::ElementExt as _;
 use gpui_kit::base::SelectableText;
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::component::message_scroller::{MessageScroller, MessageScrollerState};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::spinner::Spinner;
@@ -26,6 +27,38 @@ use std::collections::{HashMap, HashSet};
 /// The widest a line of an answer gets, in design pixels.
 const COLUMN: f32 = 720.0;
 const LINE: f32 = 20.0;
+
+const EDIT: &str = "Edit question";
+const COPY: &str = "Copy answer";
+const AGAIN: &str = "Ask again";
+
+/// What can be done with a question or an answer, as with the buttons beside it. In the palette there
+/// are none.
+fn turn_menu(menu: PopupMenu, thread: &Entity<ThreadView>, row: usize, cx: &App) -> PopupMenu {
+    let this = thread.read(cx);
+    let session = this.session.read(cx);
+    let Some(turn) = session.turns().get(row).filter(|_| !this.compact) else {
+        return menu;
+    };
+    match turn.message.role {
+        Speaker::User if session.last_question() == Some(row) => {
+            let edit = PopupMenuItem::new(EDIT);
+            menu.item(does(thread, edit, |_, _, cx| cx.emit(ThreadEvent::Edit)))
+        }
+        Speaker::User => menu,
+        Speaker::Assistant => {
+            let text = turn.message.content.clone();
+            let menu = menu.item(PopupMenuItem::new(COPY).on_click(move |_, _, cx| {
+                cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+            }));
+            if row + 1 != session.row_count() || session.is_answering() {
+                return menu;
+            }
+            let again = PopupMenuItem::new(AGAIN);
+            menu.item(does(thread, again, |this, _, cx| this.retry(cx)))
+        }
+    }
+}
 
 /// What the thread asks of the view around it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -235,6 +268,12 @@ impl ThreadView {
             .justify_center()
             .pb(u(20.0))
             .child(div().w_full().max_w(u(COLUMN)).child(content))
+            .entry_menu_of(
+                cx.weak_entity(),
+                None,
+                |_, _, _| {},
+                move |this, menu, _, cx| turn_menu(menu, this, row, cx),
+            )
             .into_any_element()
     }
 
@@ -262,7 +301,7 @@ impl ThreadView {
                             .small()
                             .icon(icon("pencil", 14.0, tokens.text_secondary))
                             .tooltip("Edit and ask again (Up in an empty field)")
-                            .accessibility_label("Edit question")
+                            .accessibility_label(EDIT)
                             .on_click(cx.listener(|_, _, _, cx| cx.emit(ThreadEvent::Edit))),
                     ),
                 )
@@ -319,11 +358,8 @@ impl ThreadView {
                     .h(u(LINE))
                     // The palette has these in the bar below.
                     .when(!self.compact, |this| {
-                        let copy = CopyButton::new(
-                            ("copy", row),
-                            "Copy answer",
-                            turn.message.content.clone(),
-                        );
+                        let copy =
+                            CopyButton::new(("copy", row), COPY, turn.message.content.clone());
                         // The key copies the last answer.
                         let copy = if last {
                             copy.action(super::CopyAnswer, super::CONTEXT)
@@ -335,13 +371,8 @@ impl ThreadView {
                     })
                     .when(last && !self.compact, |this| {
                         this.child(
-                            icon_button("retry", "rotate-cw", "Ask again", cx)
-                                .tooltip_with_keys(
-                                    "Ask again",
-                                    &super::AskAgain,
-                                    super::CONTEXT,
-                                    cx,
-                                )
+                            icon_button("retry", "rotate-cw", AGAIN, cx)
+                                .tooltip_with_keys(AGAIN, &super::AskAgain, super::CONTEXT, cx)
                                 .on_click(cx.listener(|this, _, _, cx| this.retry(cx))),
                         )
                     })
