@@ -3,8 +3,8 @@
 use super::catalog_view::{CatalogEvent, CatalogView};
 use super::graph::{EqCurve, Graph, GraphEvent, has_gain};
 use super::reduction::{Reduction, has_reading};
-use super::voice::VoiceChanger;
 use super::widgets::{IconToggle, Typing, ask_name, note, report, text_button};
+use crate::services::voice::VoiceChanger;
 use crate::services::{AudioNews, ChainTarget, Services, Spectrum};
 use crate::theme::{ActiveTokens as _, radius, text, u};
 use crate::ui::{

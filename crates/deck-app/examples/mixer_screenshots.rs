@@ -30,9 +30,9 @@ use rizzy_deck::assets::Assets;
 use rizzy_deck::pages;
 use rizzy_deck::pages::mixer::effects::EffectsView;
 use rizzy_deck::pages::mixer::route_editor::End;
-use rizzy_deck::pages::mixer::voice::VoiceChanger;
 use rizzy_deck::pages::mixer::{MixerPage, Tab};
 use rizzy_deck::services::headless::{FakeSound, Headless};
+use rizzy_deck::services::voice::VoiceChanger;
 use rizzy_deck::services::{
     AudioSettings, Backends, ChainTarget, OnConflict, ServiceError, Services,
 };

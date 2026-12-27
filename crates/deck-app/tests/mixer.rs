@@ -17,9 +17,9 @@ use gpui_kit::{
 };
 use menu::Menus;
 use rizzy_deck::pages::mixer::effects::EffectsView;
-use rizzy_deck::pages::mixer::voice::VoiceChanger;
 use rizzy_deck::pages::mixer::{MixerPage, Tab};
 use rizzy_deck::services::headless::{FakeSound, Headless, settle};
+use rizzy_deck::services::voice::VoiceChanger;
 use rizzy_deck::services::{AudioSettings, Backends, ChainTarget, ServiceId, Services};
 use sound::{FakeAudio, no_audio, tone};
 use std::path::Path;

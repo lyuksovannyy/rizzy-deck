@@ -51,6 +51,7 @@ mod shortcuts;
 mod soundboard;
 mod state;
 mod system;
+pub mod voice;
 
 pub use ai::{Ai, AiNews, AiServiceError, Prompt};
 pub use audio::{

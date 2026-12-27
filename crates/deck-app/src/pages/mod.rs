@@ -15,6 +15,7 @@ pub mod recorder;
 pub mod settings;
 pub mod shortcuts;
 pub mod soundboard;
+pub mod voice_changer;
 
 use gpui_kit::{AnyView, App, AppContext as _, Context, FocusHandle, Render, Window};
 use std::rc::Rc;

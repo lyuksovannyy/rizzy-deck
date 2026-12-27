@@ -1,9 +1,9 @@
 //! The voices to choose from.
 
-use super::meter::MeterView;
-use super::voice::VoiceChanger;
-use super::widgets::{picker, report};
 use crate::bridge;
+use crate::pages::mixer::meter::MeterView;
+use crate::pages::mixer::widgets::{picker, report};
+use crate::services::voice::VoiceChanger;
 use crate::services::{AudioNews, Services};
 use crate::theme::{ActiveTokens as _, radius, text, u};
 use crate::ui::{EmptyState, ShortcutField, SteadyTooltip as _};

@@ -19,11 +19,10 @@ pub mod routes;
 pub mod strip;
 pub mod system_microphone;
 mod values;
-pub mod voice;
-pub mod voice_view;
-mod widgets;
+pub(super) mod widgets;
 
 use super::Page;
+use super::voice_changer::voices::VoiceView;
 use crate::bridge;
 use crate::services::{
     AudioNews, AudioSettings, ChainTarget, Diagnostic, ServiceError, ServiceId, Services,
@@ -43,7 +42,6 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use routes::RoutesView;
 use system_microphone::SystemMicrophoneView;
-use voice_view::VoiceView;
 use widgets::{IconToggle, problem_row, report, why};
 
 /// Below this width of the page, in design pixels, the strips lie on their side.
@@ -310,7 +308,7 @@ impl Page for MixerPage {
     const ICON: &'static str = "sliders-vertical";
 
     fn install(cx: &mut App) {
-        voice::install(cx);
+        crate::services::voice::install(cx);
     }
 
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -498,8 +496,8 @@ mod tests {
             include_str!("routes.rs"),
             include_str!("strip.rs"),
             include_str!("system_microphone.rs"),
-            include_str!("voice.rs"),
-            include_str!("voice_view.rs"),
+            include_str!("../../services/voice.rs"),
+            include_str!("../voice_changer/voices.rs"),
             include_str!("widgets.rs"),
         ];
         // Without the tests, which have texts of their own.
