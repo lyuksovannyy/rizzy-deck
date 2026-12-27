@@ -54,6 +54,10 @@ pub struct Recordings {
     pub(super) scroll: ScrollHandle,
 }
 
+/// What an edited recording has above and below its videos: the bar for saving, the timeline and the buttons. In
+/// design pixels.
+const AROUND_STAGE: f32 = 256.0;
+
 /// How a recording is listed.
 #[derive(Clone, Copy)]
 enum Look {
@@ -634,10 +638,12 @@ impl RecorderPage {
                     last = saving;
                 } else if !versions.is_empty() && is_open {
                     // The others are listed below it.
-                    last = format!("Original  \u{b7}  {last}");
+                    last = format!("v1  \u{b7}  {last}");
                 } else if !versions.is_empty() {
                     let versions = count(versions.len() + 1, "version");
-                    last = format!("{last}  \u{b7}  {versions}");
+                    // There is no room for the size as well.
+                    let first = if badge.is_some() { &last } else { &length };
+                    last = format!("{first}  \u{b7}  {versions}");
                 }
                 vec![first, second, last]
             }
@@ -835,6 +841,12 @@ impl RecorderPage {
         let most = (self.room.get() * 0.7).max(160.0);
         let height = (across * 9.0 / 16.0).clamp(120.0, most.max(120.0));
         let player = self.recordings.player.clone();
+        let is_editing = (player.as_ref()).is_some_and(|player| player.read(cx).is_editing());
+        let height = match is_editing {
+            // The videos and the timeline are seen together, if the window is not too low for that.
+            true => height.min((self.room.get() - AROUND_STAGE).max(120.0)),
+            false => height,
+        };
         if let Some(player) = &player {
             player.update(cx, |player, cx| {
                 player.set_standing(Standing::Row(height), cx);

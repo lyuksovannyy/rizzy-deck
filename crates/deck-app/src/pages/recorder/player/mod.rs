@@ -1344,7 +1344,10 @@ impl Render for RecordingPlayer {
                         .children(notes),
                 )
             })
-            .children(edit_bar.map(|bar| div().flex_none().w_full().px(u(PANEL_INSET)).child(bar)))
+            .children(edit_bar.map(|bar| {
+                let inset = div().flex_none().w_full().px(u(PANEL_INSET)).pt(u(4.0));
+                inset.child(bar)
+            }))
             .child(screen)
             .when(tracks.is_none(), |this| this.pb(u(PANEL_INSET)))
             .when_some(tracks, |this, tracks| this.child(line(cx)).child(tracks))
