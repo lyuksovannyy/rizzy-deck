@@ -107,8 +107,12 @@ pub mod category {
     pub const APP: &str = crate::APP_NAME;
     /// How the application looks.
     pub const APPEARANCE: &str = "Appearance";
-    /// Channels, mixes, the microphone and the voice changer.
+    /// Channels, mixes and the microphone.
     pub const MIXER: &str = "Mixer";
+    /// The voices of the voice changer.
+    pub const VOICE: &str = "Voice Changer";
+    /// The routes, which send a sound past the mixer.
+    pub const ROUTER: &str = "App Router";
     /// Scenes, recording, replay and the virtual camera.
     pub const RECORDER: &str = "Recorder";
     /// Sounds and boards.

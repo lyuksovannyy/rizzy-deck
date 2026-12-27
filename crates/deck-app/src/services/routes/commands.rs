@@ -67,7 +67,7 @@ fn wanted(config: &RoutingConfig) -> Vec<(Command, String, Switch)> {
         both.map(|(switch, action, verb, icon)| {
             let id = format!("mixer.route.{}.{action}", route.id);
             let command = Command::new(id, format!("{verb} {}", route.title(config)))
-                .with_category(category::MIXER)
+                .with_category(category::ROUTER)
                 .with_icon(icon)
                 .with_subtitle("Audio route")
                 .with_keywords(["mixer", "route", "send", "switch", "audio"]);

@@ -651,7 +651,7 @@ fn register(commands: &CommandRegistry, voice: &VoiceChanger) {
     let add = |command: Command, action: Action| {
         let voice = voice.clone();
         let handler = move |invocation: &Invocation| action(&voice, invocation);
-        commands.register(command.with_category(category::MIXER), Arc::new(handler));
+        commands.register(command.with_category(category::VOICE), Arc::new(handler));
     };
     add(
         Command::new("voice.set", "Set Voice")
