@@ -37,6 +37,8 @@ struct State {
     locked: Option<bool>,
     /// What the guard answers about the field. `None` if it tells no fields.
     field: Option<Option<bool>>,
+    /// What the input method answers. `None` if the system tells of none.
+    composes: Option<Option<bool>>,
     reporter: Option<Reporter>,
 }
 
@@ -76,6 +78,7 @@ impl FakeSource {
                 tells_lock: true,
                 locked: Some(false),
                 field: None,
+                composes: None,
                 reporter: None,
             })),
             clock: Arc::default(),
@@ -128,6 +131,12 @@ impl FakeSource {
     /// if the app does not answer.
     pub fn set_field(&self, is_protected: Option<bool>) {
         self.state.lock().field = Some(is_protected);
+    }
+
+    /// Makes the system one whose input methods are asked. The value is what they answer from now on:
+    /// whether one composes the text, or `None` if it does not say.
+    pub fn compose(&self, composes: Option<bool>) {
+        self.state.lock().composes = Some(composes);
     }
 
     /// Makes it one that reports each repetition of a held key, as on Windows.
@@ -321,6 +330,14 @@ impl Guard for FakeSource {
         if let (Some(reporter), Some(field)) = (reporter, field) {
             reporter.field(ticket, field);
         }
+    }
+
+    fn tells_input_methods(&self) -> bool {
+        self.state.lock().composes.is_some()
+    }
+
+    fn composes(&mut self) -> Option<bool> {
+        self.state.lock().composes.unwrap_or(Some(false))
     }
 
     fn stop(&mut self) {

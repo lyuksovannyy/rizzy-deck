@@ -21,6 +21,8 @@ struct Desk {
     own: OwnInput,
     typing: Typing,
     recorder: Recorder,
+    /// The shortcuts of the deck.
+    shortcuts: Arc<Mutex<Vec<Shortcut>>>,
 }
 
 fn focused(id: &str) -> FocusedWindow {
@@ -104,8 +106,12 @@ impl Desk {
         let layouts = FakeLayouts::new(layouts);
         let own = OwnInput::default();
         let backend: Arc<dyn LayoutBackend> = Arc::new(layouts.clone());
+        let shortcuts = Arc::new(Mutex::new(Vec::new()));
+        let all = shortcuts.clone();
+        let all: Shortcuts = Arc::new(move || all.lock().clone());
         Self {
-            typing: Typing::with_fake(keyboard.clone(), Some(backend), own.clone()),
+            typing: Typing::with_fake(keyboard.clone(), Some(backend), own.clone(), all),
+            shortcuts,
             keyboard,
             layouts,
             own,
@@ -170,7 +176,7 @@ impl Desk {
 
     fn run_while(&self, fix: Fix, same_window: &mut dyn FnMut() -> bool) -> Outcome {
         let mut input = Simulator::new(self.recorder.clone(), Duration::ZERO);
-        let outcome = fix.run(&mut input, &self.layouts, same_window);
+        let outcome = fix.run(&mut input, same_window);
         assert!(input.held_keys().is_empty());
         self.typing.settle();
         outcome
@@ -553,6 +559,32 @@ fn it_gives_up_when_the_system_keeps_stopping_it() {
 fn a_missing_step_keeps_the_keyboard_closed() {
     let group = || "input".to_owned();
     type Set = Box<dyn Fn(&Desk, Option<Setup>)>;
+    // What the user cannot change comes first, and alone: nobody should open their keyboard to every
+    // program for nothing.
+    for hides in [
+        &(|desk: &Desk| desk.keyboard.tell_lock(false)) as Happens<'_>,
+        &|desk| desk.layouts.refuse_list(true),
+        &|desk| {
+            desk.typing.set_situation(Situation {
+                unwatched: true,
+                ..Situation::default()
+            });
+        },
+    ] {
+        let desk = Desk::closed(vec![us(), ru()]);
+        desk.keyboard
+            .refuse(Some(Setup::NotInGroup { group: group() }));
+        desk.keyboard
+            .refuse_to_press(Some(Setup::CannotPress("no uinput".into())));
+        hides(&desk);
+        desk.typing.set_enabled(true);
+        desk.typing.settle();
+        let Status::NeedsSetup(missing) = desk.typing.status() else {
+            panic!("{:?}", desk.typing.status());
+        };
+        assert_eq!(missing.len(), 1);
+        assert_eq!(missing[0].command(), None);
+    }
     let steps: Vec<(Setup, Set)> = vec![
         (
             Setup::NotInGroup { group: group() },
@@ -598,7 +630,8 @@ fn a_missing_step_keeps_the_keyboard_closed() {
         desk.pass(2_000);
         assert_eq!(desk.keyboard.starts(), 1, "{setup:?}");
     }
-    let no_layouts = Typing::with_fake(FakeSource::new(), None, OwnInput::default());
+    let none: Shortcuts = Arc::new(Vec::new);
+    let no_layouts = Typing::with_fake(FakeSource::new(), None, OwnInput::default(), none);
     no_layouts.set_enabled(true);
     no_layouts.settle();
     let missing = Status::NeedsSetup(vec![Setup::LayoutUnknown]);
@@ -670,7 +703,7 @@ fn the_last_handle_ends_the_thread() {
 #[test]
 fn no_real_keyboard_in_a_test() {
     let layouts = Arc::new(FakeLayouts::new(vec![us(), ru()]));
-    let typing = Typing::new(Some(layouts), OwnInput::default());
+    let typing = Typing::new(Some(layouts), OwnInput::default(), Arc::new(Vec::new));
     typing.set_enabled(true);
     let start = std::time::Instant::now();
     while typing.status() == Status::Paused(Pause::Starting) {
@@ -687,7 +720,8 @@ fn it_sleeps_while_there_is_nothing_to_do() {
     let (source, guard) = (Box::new(keyboard.clone()), Box::new(keyboard.clone()));
     // With the time of the computer.
     let clock = Clock::real();
-    let typing = Typing::with(source, guard, Some(layouts), OwnInput::default(), clock);
+    let own = OwnInput::default();
+    let typing = Typing::with(source, guard, Some(layouts), own, Arc::new(Vec::new), clock);
     typing.set_enabled(true);
     typing.set_situation(at(window("a")));
     typing.settle();
@@ -737,14 +771,21 @@ fn a_command_in_the_palette_fixes_the_window_below() {
             desk.tap(opened_by);
         }
         let palette = desk.typing.own_window();
+        palette.has_keyboard();
         desk.typing.settle();
         assert_eq!(desk.typing.status(), Status::Paused(Pause::OwnWindow));
         // What is typed there is not read.
+        assert!(!desk.keyboard.is_read());
         desk.type_text("fix");
         desk.tap(&[Key::Enter]);
         let request = Request::new(window("a").key, Origin::OwnWindow);
         let fix = desk.typing.begin(request).unwrap();
         // The window of the deck closes while the fix already waits.
+        palette.gives_back();
+        assert!(
+            desk.keyboard.is_read(),
+            "whether something comes is watched"
+        );
         let mut palette = Some(palette);
         let mut looks = 0;
         let outcome = desk.run_while(fix, &mut || {
@@ -756,6 +797,217 @@ fn a_command_in_the_palette_fixes_the_window_below() {
         assert_eq!(desk.sent(), events(6, "ghbdtn"));
         assert!(looks > 1);
     }
+}
+
+/// What is typed or clicked in the app below while a window of the deck opens or closes: the text is
+/// another one then, and the count of its characters would be wrong.
+#[test]
+fn what_comes_while_a_window_of_the_deck_opens_or_closes_is_noticed() {
+    let comes: [(&str, Happens<'_>); 4] = [
+        ("letter", &|desk| desk.keyboard.tap(Key::X)),
+        ("click", &|desk| desk.keyboard.click(MouseButton::Left)),
+        ("shortcut", &|desk| {
+            desk.keyboard.press(Key::ControlLeft);
+            desk.keyboard.tap(Key::V);
+            desk.keyboard.release(Key::ControlLeft);
+        }),
+        ("lost", &|desk| desk.keyboard.lose()),
+    ];
+    let request = || Request::new(window("a").key, Origin::OwnWindow);
+    for (name, comes) in comes {
+        // Before it has the keyboard.
+        let desk = Desk::new();
+        desk.type_text("ghbdtn");
+        let palette = desk.typing.own_window();
+        assert!(!desk.is_blank());
+        comes(&desk);
+        palette.has_keyboard();
+        assert!(desk.is_blank(), "{name}");
+        assert!(matches!(desk.typing.begin(request()), Err(NoFix::Nothing)));
+
+        // While it closes, before and after the command was carried out, and once it is gone.
+        for moment in 0..3 {
+            let desk = Desk::new();
+            desk.type_text("ghbdtn");
+            let palette = desk.typing.own_window();
+            palette.has_keyboard();
+            desk.type_text("fix");
+            palette.gives_back();
+            if moment == 0 {
+                comes(&desk);
+                desk.typing.settle();
+                assert!(desk.is_blank(), "{name}");
+                assert!(matches!(desk.typing.begin(request()), Err(NoFix::Nothing)));
+                continue;
+            }
+            let fix = desk.typing.begin(request()).unwrap();
+            if moment == 1 {
+                comes(&desk);
+            }
+            drop(palette);
+            if moment == 2 {
+                comes(&desk);
+            }
+            let outcome = desk.run(fix);
+            let is_unchanged = matches!(outcome, Outcome::Unchanged(Unchanged::Meanwhile));
+            assert!(is_unchanged, "{name} {moment}: {outcome:?}");
+            assert_eq!(desk.sent(), [], "{name} {moment}");
+            assert!(matches!(desk.layouts.active(), Ok(Some(0))));
+            desk.typing.settle();
+            assert!(
+                desk.keyboard.is_read() && desk.has_nothing(),
+                "{name} {moment}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_window_of_the_deck_that_does_not_say_what_it_does_is_not_trusted() {
+    let request = || Request::new(window("a").key, Origin::OwnWindow);
+    // It never got the keyboard.
+    let desk = Desk::new();
+    desk.type_text("ghbdtn");
+    let palette = desk.typing.own_window();
+    assert!(desk.keyboard.is_read());
+    desk.pass(2_000);
+    assert!(desk.is_blank() && !desk.keyboard.is_read());
+    drop(palette);
+    // The user went to another window, with a click perhaps.
+    let desk = Desk::new();
+    desk.type_text("ghbdtn");
+    let palette = desk.typing.own_window();
+    palette.has_keyboard();
+    palette.lost_keyboard();
+    assert!(desk.is_blank());
+    assert!(matches!(desk.typing.begin(request()), Err(NoFix::Nothing)));
+    // It went without a word.
+    let desk = Desk::new();
+    desk.type_text("ghbdtn");
+    let palette = desk.typing.own_window();
+    palette.has_keyboard();
+    let fix = desk.typing.begin(request()).unwrap();
+    drop(palette);
+    let outcome = desk.run(fix);
+    assert!(matches!(outcome, Outcome::Unchanged(Unchanged::Meanwhile)));
+    assert_eq!(desk.sent(), []);
+}
+
+/// Some systems go on repeating the Enter that ran the command in the app below.
+#[test]
+fn a_key_that_is_held_while_the_palette_closes_counts() {
+    let request = || Request::new(window("a").key, Origin::OwnWindow);
+    for is_begun in [false, true] {
+        let desk = Desk::new();
+        desk.type_text("ghbdtn");
+        desk.keyboard.press(Key::MetaLeft);
+        desk.keyboard.press(Key::K);
+        let palette = desk.typing.own_window();
+        desk.keyboard.repeat(Key::K);
+        desk.typing.settle();
+        assert!(!desk.is_blank(), "the shortcut that opens it");
+        palette.has_keyboard();
+        desk.keyboard.press(Key::Enter);
+        palette.gives_back();
+        let fix = is_begun.then(|| desk.typing.begin(request()).unwrap());
+        desk.keyboard.repeat(Key::Enter);
+        desk.typing.settle();
+        for key in [Key::Enter, Key::K, Key::MetaLeft] {
+            desk.keyboard.release(key);
+        }
+        assert!(desk.is_blank() || is_begun);
+        drop(palette);
+        if let Some(fix) = fix {
+            let outcome = desk.run(fix);
+            assert!(matches!(outcome, Outcome::Unchanged(Unchanged::Meanwhile)));
+            assert_eq!(desk.sent(), []);
+        } else {
+            assert!(desk.is_blank());
+        }
+    }
+}
+
+#[test]
+fn watching_stops_where_nothing_may_be_read() {
+    let listed = || {
+        let mut situation = at(window("b"));
+        situation.window.as_mut().unwrap().listed = true;
+        situation
+    };
+    let recording = || Situation {
+        recording: true,
+        ..at(window("a"))
+    };
+    let stops: [(&str, Happens<'_>); 4] = [
+        ("lock", &|desk| desk.keyboard.lock(Some(true))),
+        ("listed", &|desk| desk.typing.set_situation(listed())),
+        ("recording", &|desk| desk.typing.set_situation(recording())),
+        ("deck", &|desk| drop(desk.typing.deck_types())),
+    ];
+    for (name, stop) in stops {
+        let desk = Desk::new();
+        desk.type_text("ghbdtn");
+        let _palette = desk.typing.own_window();
+        desk.typing.settle();
+        assert!(desk.keyboard.is_read(), "{name}");
+        stop(&desk);
+        assert!(desk.is_blank(), "{name}: in the call itself");
+        desk.typing.settle();
+        assert!(!desk.keyboard.is_read(), "{name}");
+    }
+    // Without anything to keep there is nothing to watch for.
+    let desk = Desk::new();
+    let _palette = desk.typing.own_window();
+    desk.typing.settle();
+    assert!(!desk.keyboard.is_read());
+}
+
+#[test]
+fn a_radial_menu_takes_clicks_and_leaves_the_keys_to_the_app() {
+    let request = || Request::new(window("a").key, Origin::OwnWindow);
+    let desk = Desk::new();
+    desk.type_text("ghbdtn");
+    let menu = desk.typing.window_above();
+    desk.keyboard.click(MouseButton::Left);
+    desk.pass(3_000);
+    assert!(!desk.is_blank(), "it was a click on the menu");
+    let fix = desk.typing.begin(request()).unwrap();
+    menu.gives_back();
+    drop(menu);
+    assert!(is_fixed(&desk.run(fix), "ru"));
+    assert_eq!(desk.sent(), events(6, "ghbdtn"));
+
+    let desk = Desk::new();
+    desk.type_text("ghbdtn");
+    let _menu = desk.typing.window_above();
+    desk.keyboard.tap(Key::X);
+    desk.typing.settle();
+    assert!(desk.is_blank(), "the app has got it");
+}
+
+/// Something that is not known in time counts as something that has happened.
+#[test]
+fn a_worker_that_is_busy_makes_it_forget() {
+    let keyboard = FakeSource::new();
+    let layouts = Arc::new(FakeLayouts::new(vec![us(), ru()]));
+    let (source, guard) = (Box::new(keyboard.clone()), Box::new(keyboard.clone()));
+    let own = OwnInput::default();
+    let none: Shortcuts = Arc::new(Vec::new);
+    let typing = Typing::with(source, guard, Some(layouts), own, none, Clock::real());
+    typing.set_enabled(true);
+    typing.set_situation(at(window("a")));
+    typing.settle();
+    keyboard.tap(Key::G);
+    typing.settle();
+    let is_blank = || typing.shared().core.lock().is_blank();
+    assert!(!is_blank());
+    // The desktop does not answer, and the worker waits for it.
+    let desktop = typing.shared().guard.lock();
+    let source = typing.shared().source.lock();
+    keyboard.tap(Key::H);
+    let palette = typing.own_window();
+    assert!(is_blank(), "the last letter may be missing");
+    drop((source, desktop, palette));
 }
 
 #[test]
@@ -785,6 +1037,157 @@ fn a_palette_that_is_closed_erases_what_was_kept() {
 }
 
 // A fix that does not go well.
+
+#[test]
+fn what_a_fix_waits_with_is_forgotten_as_everything_else() {
+    let forgets: [(&str, Happens<'_>); 5] = [
+        ("lock", &|desk| desk.keyboard.lock(Some(true))),
+        ("not known", &|desk| desk.keyboard.lock(None)),
+        ("off", &|desk| desk.typing.set_enabled(false)),
+        ("time", &|desk| desk.pass(10_000)),
+        ("new layouts", &|desk| {
+            desk.layouts.set_up(vec![us(), ru()]);
+            desk.typing.settle();
+        }),
+    ];
+    for (name, forgets) in forgets {
+        let desk = Desk::new();
+        desk.type_text("ghbdtn");
+        let fix = desk.begin_with_pause().unwrap();
+        assert!(!desk.is_blank());
+        forgets(&desk);
+        assert!(desk.is_blank(), "{name}");
+        let outcome = desk.run(fix);
+        let is_unchanged = matches!(outcome, Outcome::Unchanged(Unchanged::Meanwhile));
+        assert!(is_unchanged, "{name}: {outcome:?}");
+        assert_eq!(desk.sent(), [], "{name}");
+        assert!(desk.is_blank(), "{name}");
+    }
+    // Each key is a minute old at most, also here.
+    let desk = Desk::new();
+    desk.type_text("g");
+    for _ in 0..11 {
+        desk.pass(5_000);
+        desk.type_text("h");
+    }
+    let fix = desk.begin_with_pause().unwrap();
+    assert!(!desk.is_blank());
+    desk.pass(5_000);
+    assert!(desk.is_blank());
+    drop(fix);
+
+    // While it waits for the user to let go, and while it presses keys.
+    for stroke in [0, 3] {
+        let desk = Desk::new();
+        desk.type_text("ghbdtn");
+        let fix = desk.begin_with_pause().unwrap();
+        if stroke == 0 {
+            desk.keyboard.press(Key::ControlLeft);
+        }
+        let reporter = guard::Reporter::new(Arc::downgrade(desk.typing.shared()), 1);
+        let outcome = desk.run_while(
+            fix,
+            &mut at_stroke(&desk, stroke, || {
+                desk.keyboard.lock(Some(true));
+                desk.keyboard.release(Key::ControlLeft);
+                let is_forgetting = desk.typing.shared().core.lock().is_forgetting();
+                assert_eq!(is_forgetting, stroke > 0);
+                true
+            }),
+        );
+        assert!(!matches!(outcome, Outcome::Fixed { .. }));
+        assert_eq!(desk.sent(), events(stroke, ""));
+        // Nothing is left for the disk when the computer may sleep.
+        reporter.wait_until_forgotten();
+        assert!(desk.is_blank());
+    }
+}
+
+#[test]
+fn an_input_method_keeps_it_closed() {
+    let desk = Desk::closed(vec![us(), ru()]);
+    desk.keyboard.compose(Some(false));
+    desk.typing.set_enabled(true);
+    desk.focus("a");
+    assert_eq!(desk.typing.status(), Status::Reading);
+    desk.type_text("nihao");
+    // It is noticed by itself, and right before a fix at the latest.
+    let fix = desk.begin_with_pause().unwrap();
+    desk.keyboard.compose(Some(true));
+    let outcome = desk.run(fix);
+    assert!(matches!(outcome, Outcome::Unchanged(Unchanged::Meanwhile)));
+    assert_eq!(desk.sent(), []);
+    let paused = Status::Paused(Pause::InputMethod);
+    assert_eq!(desk.typing.status(), paused);
+    assert!(!desk.keyboard.is_read());
+    desk.keyboard.compose(Some(false));
+    desk.pass(1_000);
+    assert_eq!(desk.typing.status(), Status::Reading);
+    desk.type_text("nihao");
+    // One that does not say is as bad.
+    desk.keyboard.compose(None);
+    desk.pass(5_000);
+    assert_eq!(desk.typing.status(), paused);
+    assert!(desk.is_blank() && !desk.keyboard.is_read());
+}
+
+/// The focus moves while the worker asks the desktop for the layout: the keys that the source has already
+/// delivered are from the window before.
+#[test]
+fn a_window_that_was_there_only_while_the_source_opened_leaves_no_keys() {
+    /// Calls back when it is asked which layout is active.
+    struct Slow(FakeLayouts, Mutex<Option<Box<dyn FnOnce() + Send>>>);
+
+    impl LayoutBackend for Slow {
+        fn name(&self) -> &'static str {
+            "slow"
+        }
+        fn list(&self) -> deck_input::Result<Vec<Layout>> {
+            self.0.list()
+        }
+        fn active(&self) -> deck_input::Result<Option<usize>> {
+            let act = self.1.lock().take();
+            if let Some(act) = act {
+                act();
+            }
+            self.0.active()
+        }
+        fn activate(&self, index: usize) -> deck_input::Result<()> {
+            self.0.activate(index)
+        }
+        fn watch(&self) -> deck_input::Result<deck_input::LayoutEvents> {
+            self.0.watch()
+        }
+    }
+
+    let keyboard = FakeSource::new();
+    let layouts = Arc::new(Slow(FakeLayouts::new(vec![us(), ru()]), Mutex::new(None)));
+    let typing = Typing::with_fake(
+        keyboard.clone(),
+        Some(layouts.clone()),
+        OwnInput::default(),
+        Arc::new(Vec::new),
+    );
+    typing.set_enabled(true);
+    typing.set_situation(at(window("b")));
+    typing.settle();
+    let (of_test, of_keyboard) = (Arc::downgrade(typing.shared()), keyboard.clone());
+    *layouts.1.lock() = Some(Box::new(move || {
+        // "a" has the keyboard, then "b".
+        of_keyboard.tap(Key::G);
+        let shared = of_test.upgrade().unwrap();
+        let now = shared.clock.now();
+        shared.core.lock().set_situation(at(window("b")), now);
+        of_keyboard.tap(Key::H);
+    }));
+    typing.set_situation(at(window("a")));
+    typing.settle();
+    assert!(layouts.1.lock().is_none() && keyboard.is_read());
+    assert!(typing.shared().core.lock().is_blank());
+    keyboard.tap(Key::J);
+    typing.settle();
+    assert!(!typing.shared().core.lock().is_blank(), "it goes on");
+}
 
 #[test]
 fn nothing_is_deleted_if_something_happened_since() {
@@ -1009,6 +1412,159 @@ fn a_click_or_an_arrow_in_the_middle_stops_it() {
     }
 }
 
+/// Runs a fix of "ghbdtn", in which something happens once before the stroke with this number.
+fn fix_while(desk: &Desk, stroke: usize, happens: Happens<'_>) -> Outcome {
+    desk.type_text("ghbdtn");
+    let fix = desk.begin_with_pause().unwrap();
+    let mut looks = 0;
+    desk.run_while(
+        fix,
+        &mut at_stroke(desk, stroke, || {
+            looks += 1;
+            if looks == 1 {
+                happens(desk);
+                desk.typing.settle();
+            }
+            true
+        }),
+    )
+}
+
+#[test]
+fn an_editing_shortcut_in_the_middle_stops_it() {
+    for key in [Key::A, Key::Z, Key::V, Key::X] {
+        for modifier in [Key::ControlLeft, Key::MetaLeft, Key::AltLeft] {
+            let desk = Desk::new();
+            let outcome = fix_while(&desk, 3, &|desk| {
+                desk.keyboard.press(modifier);
+                desk.keyboard.tap(key);
+                desk.keyboard.release(modifier);
+            });
+            // The next Backspace would delete everything that is selected now.
+            assert!(matches!(outcome, Outcome::Partly(Partly::Moved)));
+            assert!(desk.sent().len() <= 8);
+        }
+    }
+}
+
+#[test]
+fn a_lone_alt_stops_it_as_it_opens_menus() {
+    let alt: Happens<'_> = &|desk| desk.keyboard.tap(Key::AltLeft);
+    let desk = Desk::new();
+    let outcome = fix_while(&desk, 3, alt);
+    assert!(matches!(outcome, Outcome::Partly(Partly::Moved)));
+    assert!(desk.sent().len() <= 8);
+    let desk = Desk::new();
+    desk.type_text("ghbdtn");
+    let fix = desk.begin_with_pause().unwrap();
+    alt(&desk);
+    let outcome = desk.run(fix);
+    assert!(matches!(outcome, Outcome::Unchanged(Unchanged::Meanwhile)));
+    assert_eq!(desk.sent(), []);
+    // It was already down when the command came.
+    let desk = Desk::new();
+    desk.type_text("ghbdtn");
+    desk.keyboard.press(Key::AltLeft);
+    let fix = desk.begin().unwrap();
+    desk.keyboard.release(Key::AltLeft);
+    let outcome = desk.run(fix);
+    assert!(matches!(outcome, Outcome::Unchanged(Unchanged::Meanwhile)));
+    // With another key it is a shortcut, which here is the one of the fix.
+    let desk = Desk::new();
+    desk.type_text("ghbdtn");
+    desk.keyboard.press(Key::AltLeft);
+    desk.keyboard.press(Key::K);
+    let mut request = Desk::request("a");
+    request.trigger = Some(shortcut("Alt+K"));
+    let fix = desk.typing.begin(request).unwrap();
+    desk.keyboard.release(Key::K);
+    desk.keyboard.release(Key::AltLeft);
+    assert!(is_fixed(&desk.run(fix), "ru"));
+}
+
+#[test]
+fn a_switch_of_the_layout_by_hand_stops_it() {
+    let switch: Happens<'_> = &|desk| {
+        desk.keyboard.press(Key::AltLeft);
+        desk.keyboard.tap(Key::ShiftLeft);
+        desk.keyboard.release(Key::AltLeft);
+        desk.layouts.select(0);
+    };
+    let desk = Desk::new();
+    let outcome = fix_while(&desk, 8, switch);
+    assert!(
+        matches!(outcome, Outcome::Partly(Partly::LayoutSwitched)),
+        "{outcome:?}"
+    );
+    assert!(desk.sent().len() <= 18);
+    // The rest is typed in the right one.
+    assert!(is_fixed(&desk.fix(), "ru"));
+    assert!(matches!(desk.layouts.active(), Ok(Some(1))));
+
+    // With the keys that the fix waits for, when the layout had been switched by hand already.
+    let desk = Desk::new();
+    desk.type_text("ghbdtn");
+    desk.tap(&[Key::MetaLeft, Key::Space]);
+    desk.select_layout(1);
+    desk.pass(100);
+    let mut request = Desk::request("a");
+    request.trigger = Some(shortcut("Pause"));
+    desk.tap(&[Key::Pause]);
+    let fix = desk.typing.begin(request).unwrap();
+    desk.keyboard.press(Key::ShiftLeft);
+    let mut looks = 0;
+    let outcome = desk.run_while(fix, &mut || {
+        looks += 1;
+        if looks == 10 {
+            desk.keyboard.release(Key::ShiftLeft);
+            desk.select_layout(0);
+        }
+        true
+    });
+    assert!(matches!(outcome, Outcome::Unchanged(Unchanged::Meanwhile)));
+    assert_eq!(desk.sent(), []);
+    assert!(
+        matches!(desk.layouts.active(), Ok(Some(0))),
+        "as the user left it"
+    );
+}
+
+/// A program such as keyd takes our keys and presses them again under its own name.
+#[test]
+fn a_program_that_repeats_our_keys_does_not_stop_it() {
+    let desk = Desk::new();
+    desk.type_text("Ghbdtn");
+    let fix = desk.begin_with_pause().unwrap();
+    let mut repeated = 0;
+    let outcome = desk.run_while(fix, &mut || {
+        let events = desk.recorder.events();
+        for event in &events[repeated..] {
+            match event {
+                SimulatedEvent::Key(key, true) => desk.keyboard.press(*key),
+                SimulatedEvent::Key(key, false) => desk.keyboard.release(*key),
+                _ => {}
+            }
+        }
+        repeated = events.len();
+        desk.typing.settle();
+        true
+    });
+    assert!(repeated > 20);
+    assert!(is_fixed(&outcome, "ru"), "{outcome:?}");
+    assert_eq!(desk.sent(), events(6, "Ghbdtn"));
+    assert!(
+        desk.has_nothing(),
+        "but nobody knows whether it was only that"
+    );
+    // One that the fix has not pressed is the user's.
+    let desk = Desk::new();
+    let outcome = fix_while(&desk, 8, &|desk| {
+        desk.pass(101);
+        desk.keyboard.tap(Key::Backspace);
+    });
+    assert!(matches!(outcome, Outcome::Partly(Partly::Moved)));
+}
+
 #[test]
 fn a_letter_in_the_middle_ends_the_pressing_again() {
     let desk = Desk::new();
@@ -1048,9 +1604,8 @@ fn keys_that_cannot_be_pressed_are_named_by_the_reason_only() {
 fn a_shortcut_of_the_deck_is_never_pressed() {
     let desk = Desk::new();
     desk.type_text("ghbdtn");
-    let mut request = Desk::request("a");
-    request.shortcuts = vec![shortcut("Ctrl+G"), shortcut("B")];
-    let outcome = desk.run(desk.typing.begin(request).unwrap());
+    *desk.shortcuts.lock() = vec![shortcut("Ctrl+G"), shortcut("B")];
+    let outcome = desk.run(desk.begin().unwrap());
     assert!(matches!(
         outcome,
         Outcome::Unchanged(Unchanged::RunsShortcut)

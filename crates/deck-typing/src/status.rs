@@ -66,7 +66,7 @@ pub enum Pause {
     Protected,
     /// A shortcut or a macro is being recorded.
     Recording,
-    /// Text is composed by an input method, not by a plain layout.
+    /// Text is composed by an input method, not by a plain layout. Or one runs and does not say.
     InputMethod,
     /// Nobody knows which layout is active in this window.
     LayoutUnknown,
@@ -183,9 +183,12 @@ impl Setup {
             ),
             Self::CannotPress(reason) | Self::System(reason) => reason.clone(),
             Self::AppUnknown => "So what you type is not read.".into(),
-            Self::LockUnknown => "Nothing is read, because your password would be read, too. \
-                                  Fixing selected text works."
-                .into(),
+            Self::LockUnknown => {
+                "Nothing is read, because your password would be read, too. Selected text can still be \
+                 fixed where the desktop lets apps read it. Otherwise use \u{201c}Fix Keyboard Layout \
+                 of a Text\u{2026}\u{201d} in the palette."
+                    .into()
+            }
             Self::LayoutUnknown => "Without it, what you typed cannot be typed again.".into(),
             Self::Accessibility => "Allow it under Accessibility.".into(),
             Self::InputMonitoring => "Allow it under Input Monitoring, then start it again. If it \

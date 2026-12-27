@@ -7,7 +7,7 @@
 
 use crate::Setup;
 use crate::Shared;
-use crate::core::{Confirmed, News};
+use crate::core::{Confirmed, Mode, News, Tells};
 use crate::guard::Reporter;
 use crate::levels::Levels;
 use crate::source::Input;
@@ -79,7 +79,7 @@ fn wait_for_a_change(shared: &Shared, generation: u64) {
             match news {
                 News::CheckAgain => is_asked = true,
                 News::CaughtUp(reply) => drop(reply.send(())),
-                News::Confirm(_, reply) => drop(reply.send(Confirmed::No)),
+                News::Confirm(_, _, reply) => drop(reply.send(Confirmed::No)),
                 News::Layout(_) => {}
                 #[cfg(any(test, feature = "testing"))]
                 News::Idle(reply) => core.waiting.push(reply),
@@ -111,31 +111,30 @@ struct Worker<'a> {
     is_open: bool,
     checked: u64,
     asked: u64,
+    /// When the guard was asked about input methods.
+    engine_asked: u64,
 }
 
 /// Makes everything ready, with the source paused. Reads no key.
 fn prepare(shared: &Arc<Shared>, generation: u64) -> Result<Worker<'_>, Vec<Setup>> {
     let mut missing = Vec::new();
-    {
-        let source = shared.source.lock();
-        match source.access() {
-            // Nothing else matters then.
-            Err(setup @ (Setup::Forbidden | Setup::Unsupported)) => return Err(vec![setup]),
-            Err(setup) => missing.push(setup),
-            Ok(()) => {}
-        }
-        missing.extend(source.can_press().err());
+    let access = shared.source.lock().access();
+    if let Err(setup @ (Setup::Forbidden | Setup::Unsupported)) = access {
+        return Err(vec![setup]);
     }
+    // First what the desktop cannot do. The user can do nothing about it, and must not be told to let
+    // every program read their keyboard for something that will not work all the same.
+    shared.guard.lock().access().map_err(|setup| vec![setup])?;
     if shared.core.lock().unwatched() {
-        missing.push(Setup::AppUnknown);
+        return Err(vec![Setup::AppUnknown]);
     }
-    missing.extend(shared.guard.lock().access().err());
     let layouts = shared.layouts.clone();
     let layouts = layouts.filter(|backend| read_layouts(&**backend).is_some());
     let Some(backend) = layouts else {
-        missing.push(Setup::LayoutUnknown);
-        return Err(missing);
+        return Err(vec![Setup::LayoutUnknown]);
     };
+    missing.extend(access.err());
+    missing.extend(shared.source.lock().can_press().err());
     if !missing.is_empty() {
         return Err(missing);
     }
@@ -151,12 +150,18 @@ fn prepare(shared: &Arc<Shared>, generation: u64) -> Result<Worker<'_>, Vec<Setu
     let mut source = shared.source.lock();
     let levels = source.levels(&layouts).map_err(|setup| vec![setup])?;
     let events = forward(shared, generation, events).map_err(|setup| vec![setup])?;
-    let tells_fields = shared.guard.lock().tells_fields();
+    let tells = {
+        let guard = shared.guard.lock();
+        Tells {
+            fields: guard.tells_fields(),
+            input_methods: guard.tells_input_methods(),
+        }
+    };
     {
         let mut core = shared.core.lock();
         if core.is_current(generation) {
             let repeats = source.counts_repeats();
-            core.start(memory, spare, layouts.clone(), tells_fields, repeats);
+            core.start(memory, spare, layouts.clone(), tells, repeats);
             #[cfg(any(test, feature = "testing"))]
             {
                 core.layout_events = Some(events.1.clone());
@@ -186,7 +191,15 @@ fn prepare(shared: &Arc<Shared>, generation: u64) -> Result<Worker<'_>, Vec<Setu
         is_open: false,
         checked: now,
         asked: now,
+        engine_asked: now,
     })
+}
+
+/// How long after the last question the guard has to be asked again about input methods. A fix asks as
+/// well, so this is not to miss when one is switched off.
+fn engine_pause(core: &crate::core::Core) -> Option<u64> {
+    let is_closed_by_it = core.asks_input_method()?;
+    Some(if is_closed_by_it { FIELD } else { CHECK })
 }
 
 /// The layouts, if the system tells which one is active.
@@ -301,12 +314,15 @@ impl Worker<'_> {
                 let core = self.shared.core.lock();
                 let has_work = !core.news.is_empty()
                     || !core.is_current(self.generation)
-                    || self.is_open != core.is_reading()
-                    || core.is_reading() != core.wants_to_read(now);
+                    || self.is_open != (core.mode() != Mode::Closed)
+                    || core.mode() != core.wanted(now);
                 let mut next = core.deadline().unwrap_or(u64::MAX);
                 next = next.min(self.checked + CHECK);
                 if core.ticket().is_some() {
                     next = next.min(self.asked + FIELD);
+                }
+                if let Some(pause) = engine_pause(&core) {
+                    next = next.min(self.engine_asked + pause);
                 }
                 if has_work { now } else { next }
             };
@@ -324,7 +340,7 @@ impl Worker<'_> {
     fn take_keys(&mut self) {
         while let Some(input) = self.ring.pop() {
             // Whatever closes the gate counts for the keys that are still waiting, too.
-            if self.is_open && self.shared.core.lock().is_reading() {
+            if self.is_open && self.shared.core.lock().mode() != Mode::Closed {
                 self.input(input);
             }
         }
@@ -389,11 +405,19 @@ impl Worker<'_> {
                     return Some(Leave::Again);
                 }
                 News::Layout(LayoutEvent::Active(layout)) => {
-                    self.levels.set_layout(layout);
-                    let now = self.shared.clock.now();
-                    self.shared.core.lock().set_layout(Some(layout), now);
+                    // The news can be older than the switch of a fix, which must not stop for it.
+                    let is_replaying = self.shared.core.lock().is_replaying();
+                    if is_replaying {
+                        self.follow_the_layout();
+                    } else {
+                        self.levels.set_layout(layout);
+                        let now = self.shared.clock.now();
+                        self.shared.core.lock().set_layout(Some(layout), now);
+                    }
                 }
-                News::Confirm(caps_lock, reply) => drop(reply.send(self.confirm(caps_lock))),
+                News::Confirm(caps_lock, target, reply) => {
+                    let _ = reply.send(self.confirm(caps_lock, target));
+                }
                 #[cfg(any(test, feature = "testing"))]
                 News::Idle(reply) => {
                     self.take_keys();
@@ -414,16 +438,17 @@ impl Worker<'_> {
     }
 
     /// Looks at everything that has come so far and says whether a fix may start to press keys.
-    fn confirm(&mut self, caps_lock: bool) -> Confirmed {
+    fn confirm(&mut self, caps_lock: bool, target: usize) -> Confirmed {
         // The window of the deck may just have closed.
         if self.follow_the_gate().is_err() {
             return Confirmed::No;
         }
         self.shared.guard.lock().refresh();
+        self.ask_input_method();
         self.catch_up();
         let mut core = self.shared.core.lock();
         core.tick(self.shared.clock.now());
-        core.confirm(caps_lock)
+        core.confirm(caps_lock, target)
     }
 
     /// Looks at everything that the system has so far, and at Caps Lock itself.
@@ -441,7 +466,7 @@ impl Worker<'_> {
     /// Lets the source deliver while the gate is open, and only then.
     fn follow_the_gate(&mut self) -> Result<(), Setup> {
         let now = self.shared.clock.now();
-        if self.is_open && !self.shared.core.lock().is_reading() {
+        if self.is_open && self.shared.core.lock().mode() == Mode::Closed {
             self.shared.source.lock().pause();
             self.ring.clear();
             self.is_open = false;
@@ -454,7 +479,22 @@ impl Worker<'_> {
             // Asked before anything is read. If it is still not known, it is asked again later.
             self.ask_layout();
         }
-        if self.is_open || !self.shared.core.lock().wants_to_read(now) {
+        if self.shared.core.lock().misses_input_method() {
+            self.ask_input_method();
+        }
+        let (wanted, mode, closings) = {
+            let core = self.shared.core.lock();
+            (core.wanted(now), core.mode(), core.closings())
+        };
+        if self.is_open {
+            if (mode, wanted) == (Mode::Watching, Mode::Reading) {
+                // The window of the deck is gone. The other one can have another layout.
+                self.follow_the_layout();
+                self.shared.core.lock().goes_on_reading(now);
+            }
+            return Ok(());
+        }
+        if wanted == Mode::Closed {
             return Ok(());
         }
         let held = self.shared.source.lock().resume()?;
@@ -468,8 +508,22 @@ impl Worker<'_> {
         self.held = held.modifiers;
         let epoch = self.shared.own.epoch();
         let mut core = self.shared.core.lock();
-        core.opened(caps_lock, epoch, self.shared.clock.now());
+        core.opened(caps_lock, epoch, closings, self.shared.clock.now());
         Ok(())
+    }
+
+    /// Asks which layout is active, for the keys from now on.
+    fn follow_the_layout(&mut self) {
+        if let Some(layout) = self.ask_layout() {
+            self.levels.set_layout(layout);
+        }
+    }
+
+    fn ask_input_method(&mut self) {
+        let composes = self.shared.guard.lock().composes();
+        let now = self.shared.clock.now();
+        self.engine_asked = now;
+        self.shared.core.lock().set_input_method(composes, now);
     }
 
     fn ask_layout(&self) -> Option<usize> {
@@ -493,6 +547,10 @@ impl Worker<'_> {
         if let Some(ticket) = question.or_else(again) {
             self.asked = now;
             self.shared.guard.lock().ask_field(ticket);
+        }
+        let pause = engine_pause(&self.shared.core.lock());
+        if pause.is_some_and(|pause| now >= self.engine_asked + pause) {
+            self.ask_input_method();
         }
         Ok(())
     }

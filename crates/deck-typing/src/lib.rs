@@ -5,11 +5,16 @@
 //!
 //! 1. **It only observes.** It never grabs a device, swallows a key or registers a shortcut.
 //! 2. **No key leaves it.** Nothing public gives out a key, a character, a count or a time, and
-//!    nothing takes a callback for them. A [`Fix`] can only be run or dropped.
+//!    nothing takes a callback for them. A [`Fix`] can only be run or dropped. Running it hands the keys
+//!    to an [`InputSimulator`](deck_input::InputSimulator), which in a build for users only `deck-input`
+//!    can implement: they go to the system, as they did the first time. That a fix was refused because it
+//!    [would run a shortcut](Unchanged::RunsShortcut) is all that an outcome tells about them; the
+//!    shortcuts are taken once, when the reader is made.
 //! 3. **It runs only when it can be useful:** the user has switched it on, no [`Setup`] step is
 //!    missing, and [`deck_core::platform::input_devices_allowed`].
 //! 4. **Closed unless proven open.** Every condition starts as unknown, and unknown is [paused](Pause).
-//! 5. **Switching off is immediate** and wipes what was typed.
+//! 5. **Switching off is immediate** and wipes what was typed. Only a fix that is pressing keys at that
+//!    moment has them until it stops, before its next key.
 //! 6. **No key in a message.** Nothing that holds a key has `Debug`, and `clippy.toml` forbids everything
 //!    that logs, prints or makes text.
 //! 7. **What was typed never gets to the disk** and is gone after a moment: it is only in memory that is
@@ -21,7 +26,7 @@
 //! # Use
 //!
 //! The app makes one [`Typing`] and tells it the [`Situation`] whenever the focus changes. It holds
-//! an [`OwnWindow`] while a window of the deck has the keyboard, and a [`DeckTypes`] while the deck
+//! an [`OwnWindow`] while a window of the deck is open, and a [`DeckTypes`] while the deck
 //! presses keys, pastes or clicks. The command calls [`Typing::begin`] and then [`Fix::run`] on the
 //! thread that presses keys.
 //!
@@ -36,6 +41,9 @@
 //! ```
 //!
 //! Everything that was typed is in the vault; nothing is read before the gate is open.
+//!
+//! While a window of the deck opens or closes, the source is open for that moment without anything being
+//! kept: only that a key or a click came, as the text in the app below is another one then.
 
 // Only the modules that talk to the system allow it, each for itself.
 #![deny(unsafe_code)]
@@ -75,10 +83,11 @@ pub use source::FakeSource;
 pub use status::{AppName, Pause, Setup, Status, leave_command};
 
 use crate::clock::Clock;
-use crate::core::{Core, News};
+use crate::core::{Core, News, Stage};
 use crate::guard::Guard;
 use crate::source::KeySource;
 use deck_core::injected::OwnInput;
+use deck_core::shortcut::Shortcut;
 use deck_input::LayoutBackend;
 use parking_lot::Mutex;
 use std::sync::Arc;
@@ -109,23 +118,27 @@ struct Shared {
     layouts: Option<Arc<dyn LayoutBackend>>,
     /// Knows which keys the deck presses.
     own: OwnInput,
+    shortcuts: Shortcuts,
     clock: Clock,
     core: Mutex<Core>,
 }
 
+/// Tells the shortcuts that the deck has registered at the moment. A fix that would press one is refused.
+pub type Shortcuts = Arc<dyn Fn() -> Vec<Shortcut> + Send + Sync>;
+
 impl Shared {
     /// Waits until the worker has looked at every key so far, but not for long: it may itself wait for
-    /// the main thread.
-    fn catch_up(&self) {
+    /// the main thread. False if it did not.
+    fn catch_up(&self) -> bool {
         let (reply, done) = flume::bounded(1);
         {
             let mut core = self.core.lock();
             if core.worker.is_none() {
-                return;
+                return true;
             }
             core.tell(News::CaughtUp(reply));
         }
-        let _ = done.recv_timeout(self.clock.patience(CATCH_UP));
+        done.recv_timeout(self.clock.patience(CATCH_UP)).is_ok()
     }
 }
 
@@ -134,8 +147,13 @@ impl Typing {
     /// is when the system has no backend for them, it says that a step of the setup is missing.
     ///
     /// `own` has to be the one of the simulator that presses the deck's keys.
-    pub fn new(layouts: Option<Arc<dyn LayoutBackend>>, own: OwnInput) -> Self {
-        Self::with(source::open(), guard::open(), layouts, own, Clock::real())
+    pub fn new(
+        layouts: Option<Arc<dyn LayoutBackend>>,
+        own: OwnInput,
+        shortcuts: Shortcuts,
+    ) -> Self {
+        let (source, guard) = (source::open(), guard::open());
+        Self::with(source, guard, layouts, own, shortcuts, Clock::real())
     }
 
     /// A reader of a keyboard that a test plays. Its time stands still until the test lets it
@@ -145,6 +163,7 @@ impl Typing {
         source: FakeSource,
         layouts: Option<Arc<dyn LayoutBackend>>,
         own: OwnInput,
+        shortcuts: Shortcuts,
     ) -> Self {
         let clock = source.clock();
         Self::with(
@@ -152,6 +171,7 @@ impl Typing {
             Box::new(source),
             layouts,
             own,
+            shortcuts,
             clock,
         )
     }
@@ -161,6 +181,7 @@ impl Typing {
         guard: Box<dyn Guard>,
         layouts: Option<Arc<dyn LayoutBackend>>,
         own: OwnInput,
+        shortcuts: Shortcuts,
         clock: Clock,
     ) -> Self {
         Self(Arc::new(Switch(Arc::new(Shared {
@@ -169,6 +190,7 @@ impl Typing {
             guard: Mutex::new(guard),
             layouts,
             own,
+            shortcuts,
             clock,
             core: Mutex::default(),
         }))))
@@ -179,8 +201,9 @@ impl Typing {
     }
 
     /// Switches the reading on or off. Off counts at once: what was typed is overwritten before this
-    /// returns, and nothing is stored from then on. The thread closes everything on its own; this does
-    /// not wait for it.
+    /// returns, and nothing is stored from then on. A fix that is pressing keys at that moment stops before
+    /// the next one, and what it has is overwritten then. The thread closes everything on its own; this
+    /// does not wait for it.
     pub fn set_enabled(&self, on: bool) {
         let shared = self.shared();
         let mut core = shared.core.lock();
@@ -215,20 +238,23 @@ impl Typing {
         shared.core.lock().set_situation(situation, now);
     }
 
-    /// Pauses the reading while a window of the deck has the keyboard. Take it when the window is
-    /// asked for, and drop it when it is closed and the focus has settled.
+    /// Pauses the reading while a window of the deck is open that takes the keyboard. Take it when the
+    /// window is asked for, call [`has_keyboard`](OwnWindow::has_keyboard) once it has the keyboard and
+    /// [`gives_back`](OwnWindow::gives_back) right before it closes, and drop it when the focus has
+    /// settled. Takes 50 ms at most, as do those two.
     ///
     /// What was typed before stays for a command that is run from that window; see
     /// [`Origin::OwnWindow`]. So [`Self::begin`] has to come before the last guard is dropped, which
     /// erases it.
     #[must_use = "it only pauses until it is dropped"]
     pub fn own_window(&self) -> OwnWindow {
-        let shared = self.shared();
-        // What is kept aside has to be complete, or it does not fit the text.
-        shared.catch_up();
-        let now = shared.clock.now();
-        shared.core.lock().own_window(true, now);
-        OwnWindow(shared.clone())
+        OwnWindow::new(self.shared(), Stage::Opening)
+    }
+
+    /// The same for a window that never gets the keyboard and only takes the clicks, such as a radial menu.
+    #[must_use = "it only pauses until it is dropped"]
+    pub fn window_above(&self) -> OwnWindow {
+        OwnWindow::new(self.shared(), Stage::Above)
     }
 
     /// Forgets what was typed and pauses until 100 ms after the guard is dropped. For what the deck
@@ -312,13 +338,71 @@ fn log_pause(pause: Option<&Pause>) {
     }
 }
 
-/// A window of the deck has the keyboard. See [`Typing::own_window`].
-pub struct OwnWindow(Arc<Shared>);
+/// A window of the deck is open. See [`Typing::own_window`].
+pub struct OwnWindow {
+    shared: Arc<Shared>,
+    stage: Mutex<Stage>,
+}
+
+impl OwnWindow {
+    fn new(shared: &Arc<Shared>, stage: Stage) -> Self {
+        // What is kept aside has to be complete, or it does not fit the text.
+        let is_complete = shared.catch_up();
+        let now = shared.clock.now();
+        let mut core = shared.core.lock();
+        core.own_window(None, Some(stage), is_complete, now);
+        drop(core);
+        Self {
+            shared: shared.clone(),
+            stage: Mutex::new(stage),
+        }
+    }
+
+    /// Says that the window has the keyboard now. Until then a key or a click may be for the app below,
+    /// so what was typed there before is forgotten if there is one.
+    pub fn has_keyboard(&self) {
+        let mut stage = self.stage.lock();
+        if *stage == Stage::Opening {
+            self.shared.catch_up();
+            self.goes_to(&mut stage, Stage::HasKeyboard);
+        }
+    }
+
+    /// Says that the window is about to close. A key or a click after this may be for the app below, and
+    /// then nothing is fixed there. Call it before the window goes.
+    pub fn gives_back(&self) {
+        let mut stage = self.stage.lock();
+        if *stage != Stage::Closing {
+            self.goes_to(&mut stage, Stage::Closing);
+            if self.shared.core.lock().needs_a_watch() {
+                let is_complete = self.shared.catch_up();
+                self.shared.core.lock().is_watched(is_complete);
+            }
+        }
+    }
+
+    /// Says that another window has taken the keyboard from it, so that it will close. Whatever the user did
+    /// for that was not seen here, so nothing is fixed in the app below.
+    pub fn lost_keyboard(&self) {
+        let mut stage = self.stage.lock();
+        self.goes_to(&mut stage, Stage::Closing);
+        self.shared.core.lock().miss_something();
+    }
+
+    fn goes_to(&self, stage: &mut Stage, next: Stage) {
+        let from = std::mem::replace(stage, next);
+        let now = self.shared.clock.now();
+        let mut core = self.shared.core.lock();
+        core.own_window(Some(from), Some(next), true, now);
+    }
+}
 
 impl Drop for OwnWindow {
     fn drop(&mut self) {
-        let now = self.0.clock.now();
-        self.0.core.lock().own_window(false, now);
+        let from = *self.stage.lock();
+        let now = self.shared.clock.now();
+        let mut core = self.shared.core.lock();
+        core.own_window(Some(from), None, true, now);
     }
 }
 

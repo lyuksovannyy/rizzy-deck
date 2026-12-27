@@ -223,7 +223,10 @@ unsafe extern "C" fn on_power(
     POWER.with_borrow(|power| {
         let Some(power) = power else { return };
         match message {
-            WILL_SLEEP => power.locks.change(|state| state.sleeps = true),
+            WILL_SLEEP => {
+                power.locks.change(|state| state.sleeps = true);
+                power.locks.reporter.wait_until_forgotten();
+            }
             HAS_POWERED_ON => power.locks.change(|state| state.sleeps = false),
             _ => {}
         }

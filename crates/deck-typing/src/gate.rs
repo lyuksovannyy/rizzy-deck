@@ -67,6 +67,8 @@ pub(crate) struct Known {
     /// Whether a password field has the keyboard, or something protects it.
     pub(crate) protected: Option<bool>,
     pub(crate) layout: ActiveLayout,
+    /// Whether an input method composes the text, so that keys are not characters.
+    pub(crate) composes: Option<bool>,
     /// The system has stopped the source too often.
     pub(crate) stopped: bool,
 }
@@ -114,12 +116,31 @@ pub(crate) fn pause(situation: &Situation, known: &Known) -> Option<Pause> {
     if known.protected != Some(false) {
         return Some(Pause::Protected);
     }
+    if known.composes != Some(false) {
+        return Some(Pause::InputMethod);
+    }
     match known.layout {
         ActiveLayout::Unknown => Some(Pause::LayoutUnknown),
         ActiveLayout::InputMethod => Some(Pause::InputMethod),
         ActiveLayout::Alone => Some(Pause::OneLayout),
         ActiveLayout::Table => None,
     }
+}
+
+/// Whether the source may be open while a window of the deck opens or closes, for noticing that something
+/// was typed or clicked and nothing else. The window may be the deck's, or none for the moment in which
+/// the focus moves. Everything that is known to protect the keyboard closes it all the same.
+pub(crate) fn may_watch(situation: &Situation, known: &Known) -> bool {
+    let is_left_alone = |window: &Window| {
+        !window.own
+            && (window.listed || situation.skip_fullscreen && window.fullscreen == Some(true))
+    };
+    known.locked == Some(false)
+        && known.protected != Some(true)
+        && !known.stopped
+        && !situation.recording
+        && !situation.unwatched
+        && !situation.window.as_ref().is_some_and(is_left_alone)
 }
 
 #[cfg(test)]
@@ -131,6 +152,7 @@ mod tests {
         locked: Some(false),
         protected: Some(false),
         layout: ActiveLayout::Table,
+        composes: Some(false),
         stopped: false,
     };
 
@@ -189,6 +211,11 @@ mod tests {
         assert_eq!(with(|it| it.protected = None), Some(Pause::Protected));
         assert_eq!(with(|it| it.protected = Some(true)), Some(Pause::Protected));
         assert_eq!(with(|it| it.own_window = true), Some(Pause::OwnWindow));
+        assert_eq!(
+            with(|it| it.composes = Some(true)),
+            Some(Pause::InputMethod)
+        );
+        assert_eq!(with(|it| it.composes = None), Some(Pause::InputMethod));
         assert_eq!(with(|it| it.stopped = true), Some(Pause::Stopped));
         for (layout, expected) in [
             (ActiveLayout::Unknown, Pause::LayoutUnknown),
@@ -198,6 +225,32 @@ mod tests {
             let known = Known { layout, ..FINE };
             assert_eq!(pause(&situation(|_| {}), &known), Some(expected));
         }
+    }
+
+    #[test]
+    fn watching_needs_nearly_the_same() {
+        let own = Known {
+            own_window: true,
+            protected: None,
+            ..FINE
+        };
+        let own = |change: fn(&mut Known)| {
+            let mut known = own;
+            change(&mut known);
+            may_watch(&situation(|_| {}), &known)
+        };
+        assert!(own(|_| {}));
+        assert!(!own(|it| it.locked = None) && !own(|it| it.locked = Some(true)));
+        assert!(!own(|it| it.protected = Some(true)) && !own(|it| it.stopped = true));
+        let of = |change: fn(&mut Window)| may_watch(&situation(change), &FINE);
+        assert!(of(|it| it.own = true));
+        assert!(!of(|it| it.listed = true) && !of(|it| it.fullscreen = Some(true)));
+        let mut nobody = situation(|_| {});
+        nobody.window = None;
+        assert!(may_watch(&nobody, &FINE), "the focus is on its way");
+        nobody.recording = true;
+        assert!(!may_watch(&nobody, &FINE));
+        assert!(!may_watch(&Situation::default(), &Known::default()));
     }
 
     #[test]

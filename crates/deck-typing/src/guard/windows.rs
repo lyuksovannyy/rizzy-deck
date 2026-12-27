@@ -8,7 +8,7 @@
 //!
 //! An app that draws its own fields without UI Automation cannot be recognised.
 
-use super::{Guard, Reporter};
+use super::{Field, Guard, Reporter, is_password_field};
 use crate::Setup;
 use crate::windows::MessageWindow;
 use flume::Sender;
@@ -18,6 +18,7 @@ use std::io;
 use std::ptr::null_mut;
 use std::sync::Arc;
 use std::thread::JoinHandle;
+use std::time::Duration;
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
 };
@@ -44,6 +45,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 const WM_END: u32 = WM_APP + 1;
 /// How long an app may take to answer, in milliseconds.
 const PATIENCE: u32 = 1_000;
+/// How long to wait for the field that comes after one that has just gone.
+const NEXT_FIELD: Duration = Duration::from_millis(50);
 
 #[derive(Default)]
 pub(super) struct SessionLock(Option<Running>);
@@ -232,7 +235,11 @@ unsafe extern "system" fn on_message(
             }
             // Another user, or a remote connection.
             (WM_WTSSESSION_CHANGE, _) => locks.change(|state| state.locked = is_locked()),
-            (WM_POWERBROADCAST, PBT_APMSUSPEND) => locks.change(|state| state.sleeps = true),
+            (WM_POWERBROADCAST, PBT_APMSUSPEND) => {
+                locks.change(|state| state.sleeps = true);
+                // Windows waits for this for a moment.
+                locks.reporter.wait_until_forgotten();
+            }
             (WM_POWERBROADCAST, PBT_APMRESUMEAUTOMATIC) => {
                 locks.change(|state| state.sleeps = false);
             }
@@ -252,10 +259,12 @@ fn answer(questions: &flume::Receiver<u64>, reporter: &Reporter) {
         while let Ok(ticket) = questions.recv() {
             // Only the last question matters.
             let ticket = questions.try_iter().last().unwrap_or(ticket);
-            let is_password = match has_password_style() {
-                true => Some(true),
-                false => automation.as_ref().and_then(is_password),
+            let ask = || match (has_password_style(), &automation) {
+                (true, _) => Field::Password(true),
+                (false, Some(automation)) => ask_field(automation),
+                (false, None) => Field::NoAnswer,
             };
+            let is_password = is_password_field(ask, || std::thread::sleep(NEXT_FIELD));
             reporter.field(ticket, is_password);
         }
     }
@@ -276,8 +285,7 @@ fn automation() -> Option<IUIAutomation2> {
     }
 }
 
-/// `None` if the app does not answer.
-fn is_password(automation: &IUIAutomation2) -> Option<bool> {
+fn ask_field(automation: &IUIAutomation2) -> Field {
     // SAFETY: plain calls.
     let answer = unsafe {
         automation
@@ -285,15 +293,12 @@ fn is_password(automation: &IUIAutomation2) -> Option<bool> {
             .and_then(|element| element.CurrentIsPassword())
     };
     match answer {
-        Ok(is_password) => Some(is_password.as_bool()),
-        // It says that it has nothing to say.
-        Err(error)
-            if [UIA_E_NOTSUPPORTED, UIA_E_ELEMENTNOTAVAILABLE]
-                .contains(&(error.code().0 as u32)) =>
-        {
-            Some(false)
-        }
-        Err(_) => None,
+        Ok(is_password) => Field::Password(is_password.as_bool()),
+        Err(error) => match error.code().0 as u32 {
+            UIA_E_NOTSUPPORTED => Field::NoSuchThing,
+            UIA_E_ELEMENTNOTAVAILABLE => Field::Gone,
+            _ => Field::NoAnswer,
+        },
     }
 }
 

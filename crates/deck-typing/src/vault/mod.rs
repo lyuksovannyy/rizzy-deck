@@ -120,6 +120,10 @@ impl Slot {
         Self::new(stroke.key, level, caps_lock, 0, 0)
     }
 
+    pub(crate) fn is(&self, key: Key) -> bool {
+        self.code == key.into()
+    }
+
     pub(crate) fn typed(&self) -> TypedKey {
         TypedKey {
             // Only a blank one has no key, and those are not among the entries.
@@ -231,6 +235,8 @@ pub(crate) struct Typed {
     pub(crate) aside: Keys,
     /// What a fix has deleted and not typed again.
     pub(crate) rest: Keys,
+    /// What a fix has pressed a moment ago, in case another program repeats it.
+    pub(crate) pressed: Keys,
 }
 
 impl Blank for Typed {
@@ -238,6 +244,7 @@ impl Blank for Typed {
         live: Keys::BLANK,
         aside: Keys::BLANK,
         rest: Keys::BLANK,
+        pressed: Keys::BLANK,
     };
 }
 

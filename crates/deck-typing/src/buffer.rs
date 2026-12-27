@@ -5,7 +5,7 @@
 //! everything that could change the text or move the cursor in another way clears it.
 
 use crate::levels::Press;
-use crate::vault::{Code, Keys, Slot};
+use crate::vault::{Keys, Slot};
 use deck_core::keys::{Key, Modifiers, MouseButton};
 use deck_core::platform::Platform;
 use deck_core::shortcut::Shortcut;
@@ -32,9 +32,27 @@ pub(crate) struct Buffer {
     /// The keys were not typed by the user but by the last fix.
     again: Option<Again>,
     /// The key that repeats if it stays down.
-    held: Option<(Code, u64)>,
+    held: Option<Held>,
     /// Alt was pressed, and nothing since.
     lone_alt: bool,
+}
+
+/// A key that is down. Which letter it is stays in the vault, as this is in ordinary memory.
+#[derive(Clone, Copy)]
+struct Held {
+    is_backspace: bool,
+    at: u64,
+}
+
+impl Held {
+    /// Whether it is this key. A letter is the last one among the keys for as long as it is held: each
+    /// key that follows takes its place here, and whatever takes it from there ends this as well.
+    fn is(self, keys: &Keys, key: Key) -> bool {
+        match self.is_backspace {
+            true => key == Key::Backspace,
+            false => keys.as_slice().last().is_some_and(|slot| slot.is(key)),
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -120,7 +138,10 @@ impl Buffer {
             self.clear(keys);
             return;
         }
-        self.held = Some((it.key.into(), it.now));
+        self.held = Some(Held {
+            is_backspace: it.key == Key::Backspace,
+            at: it.now,
+        });
         self.last = Some(it.now);
     }
 
@@ -152,7 +173,7 @@ impl Buffer {
 
     /// The system repeats a key that is held. `is_counted` says that the app gets just these.
     pub(crate) fn repeated(&mut self, keys: &mut Keys, key: Key, is_counted: bool, now: u64) {
-        let is_held = self.held.is_some_and(|(code, _)| code == key.into());
+        let is_held = self.held.is_some_and(|held| held.is(keys, key));
         if key == Key::Backspace || (key.is_typing() && !is_held && self.parked.is_none()) {
             self.clear(keys);
         } else if is_held && is_counted {
@@ -167,7 +188,7 @@ impl Buffer {
     }
 
     pub(crate) fn released(&mut self, keys: &mut Keys, key: Key, is_counted: bool, now: u64) {
-        if let Some((_, at)) = self.held.filter(|(code, _)| *code == key.into()) {
+        if let Some(Held { at, .. }) = self.held.filter(|held| held.is(keys, key)) {
             self.held = None;
             if !is_counted && now.saturating_sub(at) > HOLD {
                 self.clear(keys);
@@ -194,7 +215,7 @@ impl Buffer {
         keys.drop_older_than(now.saturating_sub(OLDEST - 1));
         let is_idle = self.last.is_none_or(|at| is_over(at, IDLE));
         let is_late = self.parked.is_some_and(|parked| is_over(parked.at, PARKED));
-        let is_held = !is_counted && self.held.is_some_and(|(_, at)| is_over(at, HOLD + 1));
+        let is_held = !is_counted && self.held.is_some_and(|held| is_over(held.at, HOLD + 1));
         if keys.is_empty() || is_idle || is_late || is_held {
             self.clear(keys);
         }
@@ -206,7 +227,7 @@ impl Buffer {
         let idle = self.last.map(|at| at + IDLE);
         let parked = self.parked.map(|parked| parked.at + PARKED);
         let held = self.held.filter(|_| !is_counted);
-        let held = held.map(|(_, at)| at + HOLD + 1);
+        let held = held.map(|held| held.at + HOLD + 1);
         [Some(oldest), idle, parked, held]
             .into_iter()
             .flatten()
@@ -240,6 +261,11 @@ impl Buffer {
     /// What the next press goes on with, if the keys are those of a fix.
     pub(crate) fn again(&self) -> Option<&Again> {
         self.again.as_ref()
+    }
+
+    /// Alt was pressed, and nothing since.
+    pub(crate) fn has_lone_alt(&self) -> bool {
+        self.lone_alt
     }
 
     /// The keys are the ones that were taken for a fix, which has changed nothing. `again` and
@@ -560,6 +586,28 @@ mod tests {
         let live = &mut desk.memory.live;
         desk.buffer
             .repeated(live, Key::Backspace, true, desk.now + 600);
+        assert!(desk.is_blank());
+    }
+
+    #[test]
+    fn a_letter_that_is_held_is_known_from_the_vault() {
+        let mut desk = Desk::new();
+        // One goes down before the other is let go, as when somebody types fast.
+        desk.down(Key::A);
+        desk.pass(100);
+        desk.down(Key::B);
+        desk.up(Key::A);
+        desk.pass(150);
+        assert!(desk.len() == 2, "only the second one counts");
+        desk.up(Key::B);
+        desk.pass(300);
+        assert!(desk.len() == 2);
+        desk.down(Key::Backspace);
+        assert!(desk.len() == 1);
+        // The letter before it is not the one that is held.
+        desk.up(Key::A);
+        assert!(desk.buffer.held.is_some_and(|held| held.is_backspace));
+        desk.pass(201);
         assert!(desk.is_blank());
     }
 

@@ -9,7 +9,7 @@ license.workspace = true
 
 [features]
 # `FakeSource`, a keyboard for tests. Never in a build for users.
-testing = []
+testing = ["deck-input/testing"]
 
 [dependencies]
 deck-core = { path = "../deck-core" }
@@ -49,6 +49,7 @@ windows-sys = { version = "0.61", features = [
 ] }
 
 [dev-dependencies]
+deck-input = { path = "../deck-input", features = ["testing"] }
 deck-layout = { path = "../deck-layout", features = ["testing"] }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]

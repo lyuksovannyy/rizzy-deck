@@ -143,20 +143,7 @@ impl Handle {
         let (orders, inbox) = flume::unbounded();
         let down = Arc::new(AtomicUsize::new(0));
         let events = Protected::new().map_err(|_| Setup::NoProtectedMemory)?;
-        let reader = Reader {
-            watch: kernel.watch(),
-            kernel,
-            orders: inbox,
-            woken,
-            ring,
-            events,
-            devices: Vec::new(),
-            is_reading: false,
-            down: down.clone(),
-            failed: None,
-            look_again: None,
-            is_missing: false,
-        };
+        let reader = Reader::new(kernel, inbox, woken, ring, events, down.clone());
         let thread = std::thread::Builder::new()
             .name("typing-evdev".into())
             .spawn(move || reader.run())
@@ -306,6 +293,30 @@ struct Reader {
 }
 
 impl Reader {
+    fn new(
+        kernel: Box<dyn Kernel>,
+        orders: Receiver<Order>,
+        woken: UnixStream,
+        ring: RingWriter,
+        events: Protected<Events>,
+        down: Arc<AtomicUsize>,
+    ) -> Self {
+        Self {
+            watch: kernel.watch(),
+            kernel,
+            orders,
+            woken,
+            ring,
+            events,
+            devices: Vec::new(),
+            is_reading: false,
+            down,
+            failed: None,
+            look_again: None,
+            is_missing: false,
+        }
+    }
+
     fn run(mut self) {
         self.scan();
         loop {
@@ -393,13 +404,16 @@ impl Reader {
             return false;
         }
         // The mask only counts for new events.
-        loop {
+        let is_empty = loop {
             match self.events.read(device.node.fd()) {
-                Ok(0) => return true,
+                Ok(0) => break true,
                 Ok(_) => {}
-                Err(_) => return false,
+                Err(_) => break false,
             }
-        }
+        };
+        // They would stay until the next time that something is read.
+        self.events.wipe();
+        is_empty
     }
 
     fn resume(&mut self) -> Result<Held, Setup> {

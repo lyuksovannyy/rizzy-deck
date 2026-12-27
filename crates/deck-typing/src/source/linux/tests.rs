@@ -263,6 +263,47 @@ fn keys_come_while_it_reads_and_never_otherwise() {
     assert!(desk.source.any_key_down().is_err());
 }
 
+/// A keyboard that connects while nothing is read, as at the lock screen: what is typed between opening it
+/// and setting its mask comes into the block for events.
+#[test]
+fn what_a_new_keyboard_sends_before_its_mask_is_wiped() {
+    /// Its devices have already sent something when they are opened.
+    struct Eager(Computer);
+
+    impl Kernel for Eager {
+        fn access(&self) -> devices::Access {
+            self.0.access()
+        }
+        fn files(&self) -> Vec<PathBuf> {
+            self.0.files()
+        }
+        fn open(&self, path: &Path) -> Option<Box<dyn Node>> {
+            let node = self.0.open(path);
+            let state = self.0.0.lock();
+            for (_, plug) in &state.plugs {
+                plug.raw(EV_KEY, Key::A.to_evdev(), 1, 0);
+            }
+            node
+        }
+        fn watch(&self) -> Option<File> {
+            None
+        }
+    }
+
+    let computer = Computer::default();
+    computer.plug("event0", KEYBOARD);
+    let (_waker, woken) = Waker::new().unwrap();
+    let (_orders, inbox) = flume::unbounded();
+    let (writer, mut events) = ring(std::thread::current()).unwrap();
+    let memory = Protected::new().unwrap();
+    let kernel = Box::new(Eager(computer));
+    let mut reader = Reader::new(kernel, inbox, woken, writer, memory, Arc::default());
+    reader.scan();
+    assert!(reader.devices.len() == 1);
+    assert!(reader.events.is_blank());
+    assert!(events.pop().is_none());
+}
+
 #[test]
 fn a_kernel_without_masks_gets_its_devices_closed() {
     let computer = Computer::default();

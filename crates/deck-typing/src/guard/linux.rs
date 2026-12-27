@@ -18,10 +18,12 @@
 //! as well. Hibernation writes all of the memory to the disk, so logind is asked to wait with the sleep
 //! until everything has been wiped.
 //!
-//! Password fields are not told on Linux.
+//! Password fields are not told on Linux. Input methods are asked here as well, because no desktop has them
+//! among its layouts.
 
 use super::{Guard, Reporter};
 use crate::Setup;
+use deck_input::layouts::linux::InputMethods;
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -61,6 +63,9 @@ struct Locks {
     /// The session is the one in front.
     active: Option<bool>,
     sleeps: Option<bool>,
+    /// logind waits for us before the computer sleeps. Without that, what was typed could still get into
+    /// the image of a hibernation.
+    is_delayed: bool,
     /// When the desktop has announced the lock screen.
     announced: Option<Instant>,
     /// Counts the signals.
@@ -96,7 +101,7 @@ impl Locks {
         let all = [self.shown, self.hint, away, self.sleeps];
         if self.announced.is_some() || all.contains(&Some(true)) {
             Some(true)
-        } else if all.contains(&None) {
+        } else if all.contains(&None) || !self.is_delayed {
             None
         } else {
             Some(false)
@@ -197,9 +202,12 @@ impl Delay {
     }
 }
 
-/// Asks KDE's screen saver service and logind.
+/// Asks KDE's screen saver service, logind and the input method.
 #[derive(Default)]
-pub(super) struct LockScreen(Option<Buses>);
+pub(super) struct LockScreen {
+    buses: Option<Buses>,
+    input_methods: Option<InputMethods>,
+}
 
 fn is_same_owner(session: &Connection) -> zbus::Result<bool> {
     let bus = DBusProxy::new(session)?;
@@ -308,13 +316,15 @@ impl Buses {
                             Signal::Sleeps(sleeps) => Some(sleeps),
                             _ => None,
                         };
-                        // Everything is wiped when this returns.
                         tell(&locks, &reporter, |it| it.signal(signal, Instant::now()));
                         match sleeps {
-                            Some(true) => *delay.lock() = Delay::default(),
-                            Some(false) => {
-                                *delay.lock() = Delay::take(&system).unwrap_or_default();
+                            Some(true) => {
+                                // Everything is wiped then.
+                                reporter.wait_until_forgotten();
+                                tell(&locks, &reporter, |it| it.is_delayed = false);
+                                *delay.lock() = Delay::default();
                             }
+                            Some(false) => take_delay(&system, &delay, &locks, &reporter),
                             None => {}
                         }
                     }
@@ -358,6 +368,19 @@ impl Buses {
     }
 }
 
+/// Asks logind to wait before the next sleep. Nothing is read until it does.
+fn take_delay(
+    system: &Connection,
+    delay: &Mutex<Delay>,
+    locks: &Mutex<Locks>,
+    reporter: &Reporter,
+) {
+    let taken = Delay::take(system).ok();
+    let is_delayed = taken.is_some();
+    *delay.lock() = taken.unwrap_or_default();
+    tell(locks, reporter, |it| it.is_delayed = is_delayed);
+}
+
 /// Changes what is known and reports it, one at a time, so that the reports have the right order.
 fn tell(locks: &Mutex<Locks>, reporter: &Reporter, change: impl FnOnce(&mut Locks)) {
     let mut locks = locks.lock();
@@ -388,20 +411,42 @@ impl Guard for LockScreen {
         let buses = buses.ok_or(Setup::LockUnknown)?;
         buses.listen().map_err(|error| Setup::from_error(&error))?;
         *buses.delay.lock() = Delay::take(&buses.system).map_err(|_| Setup::LockUnknown)?;
+        buses.locks.lock().is_delayed = true;
         // Only after the signals, so that no change is missed.
         buses.ask();
-        self.0 = Some(buses);
+        self.buses = Some(buses);
         Ok(())
     }
 
     fn refresh(&mut self) {
-        if let Some(buses) = &self.0 {
+        if let Some(buses) = &self.buses {
+            // It can fail right after waking up. While the computer goes to sleep, logind refuses.
+            if !buses.locks.lock().is_delayed {
+                take_delay(&buses.system, &buses.delay, &buses.locks, &buses.reporter);
+            }
             buses.ask();
         }
     }
 
+    fn tells_input_methods(&self) -> bool {
+        true
+    }
+
+    fn composes(&mut self) -> Option<bool> {
+        if self.input_methods.is_none() {
+            self.input_methods = InputMethods::open().ok();
+        }
+        let composes = self.input_methods.as_mut()?.compose();
+        if composes.is_err() {
+            // Perhaps the connection is broken.
+            self.input_methods = None;
+        }
+        composes.ok()
+    }
+
     fn stop(&mut self) {
-        self.0 = None;
+        self.buses = None;
+        self.input_methods = None;
     }
 }
 
@@ -416,6 +461,7 @@ mod tests {
             hint: Some(false),
             active: Some(true),
             sleeps: Some(false),
+            is_delayed: true,
             ..Locks::default()
         }
     }
@@ -465,6 +511,20 @@ mod tests {
         locks.signal(Signal::Shown(false), now);
         assert_eq!(locks.verdict(), Some(true), "one of two");
         locks.signal(session(Some(false), None), now);
+        assert_eq!(locks.verdict(), Some(false));
+    }
+
+    #[test]
+    fn without_the_delay_before_sleep_nothing_is_known() {
+        let now = Instant::now();
+        let mut locks = known();
+        locks.signal(Signal::Sleeps(true), now);
+        locks.is_delayed = false;
+        assert_eq!(locks.verdict(), Some(true));
+        // The computer is awake again, and logind did not answer in time.
+        locks.signal(Signal::Sleeps(false), now);
+        assert_eq!(locks.verdict(), None);
+        locks.is_delayed = true;
         assert_eq!(locks.verdict(), Some(false));
     }
 
@@ -550,7 +610,9 @@ mod tests {
         let buses = Buses::open(reporter).unwrap().unwrap();
         buses.listen().unwrap();
         buses.ask();
-        let locks = buses.locks.lock();
+        let mut locks = buses.locks.lock();
+        // This does not ask logind to wait.
+        locks.is_delayed = true;
         assert!(locks.shown.is_some(), "the screen saver service");
         assert!(locks.hint.is_some() && locks.active.is_some(), "logind");
         assert!(locks.sleeps.is_some());

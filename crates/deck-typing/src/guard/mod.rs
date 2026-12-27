@@ -20,6 +20,10 @@ mod windows;
 use crate::Setup;
 use crate::Shared;
 use std::sync::Weak;
+use std::time::{Duration, Instant};
+
+/// How long a system may be kept from sleeping. Linux and macOS wait for longer.
+const FORGETS: Duration = Duration::from_secs(1);
 
 /// Watches what the window watcher cannot know. It reports to the [`Reporter`]; until its first report
 /// nothing is read.
@@ -36,6 +40,15 @@ pub(crate) trait Guard: Send {
     fn refresh(&mut self);
     /// Asks what has the keyboard now. The answer comes to [`Reporter::field`] with the ticket.
     fn ask_field(&mut self, _ticket: u64) {}
+    /// Whether it tells input methods that the layouts do not have. If not, [`Self::composes`] is never
+    /// asked.
+    fn tells_input_methods(&self) -> bool {
+        false
+    }
+    /// Whether an input method composes what is typed now. `None` if one runs and does not say.
+    fn composes(&mut self) -> Option<bool> {
+        Some(false)
+    }
     fn stop(&mut self);
 }
 
@@ -60,6 +73,19 @@ impl Reporter {
         }
     }
 
+    /// Waits until a fix that was pressing keys when they had to be forgotten has given them back, which it
+    /// does before its next key. For a guard that lets the computer sleep after this.
+    pub(crate) fn wait_until_forgotten(&self) {
+        let until = Instant::now() + FORGETS;
+        let is_forgetting = || {
+            let shared = self.shared.upgrade();
+            shared.is_some_and(|shared| shared.core.lock().is_forgetting())
+        };
+        while is_forgetting() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
     /// Whether a password field has the keyboard, or something protects it. `None` if the app did not
     /// answer.
     #[cfg_attr(target_os = "linux", allow(dead_code))]
@@ -70,6 +96,35 @@ impl Reporter {
             core.field(self.generation, ticket, is_protected, now);
         }
     }
+}
+
+/// What an app says about the field that has the keyboard.
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Field {
+    Password(bool),
+    /// The app has no such information.
+    NoSuchThing,
+    /// The field went away while it was asked, as when a page puts another one in its place.
+    Gone,
+    NoAnswer,
+}
+
+/// Whether it is a password field. One that has gone says nothing about the one that came after it, so that
+/// is asked for a few times, with `pause` in between. `None` if it does not become known.
+#[cfg(any(windows, test))]
+fn is_password_field(mut ask: impl FnMut() -> Field, mut pause: impl FnMut()) -> Option<bool> {
+    const TRIES: usize = 5;
+    for try_number in 1..=TRIES {
+        match ask() {
+            Field::Password(is_password) => return Some(is_password),
+            Field::NoSuchThing => return Some(false),
+            Field::NoAnswer => return None,
+            Field::Gone if try_number < TRIES => pause(),
+            Field::Gone => {}
+        }
+    }
+    None
 }
 
 /// The guard of this system.
@@ -101,4 +156,29 @@ impl Guard for Missing {
     fn refresh(&mut self) {}
 
     fn stop(&mut self) {}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_field_that_has_gone_says_nothing_about_the_next() {
+        let look = |answers: &[Field]| {
+            let mut answers = answers.iter().copied();
+            let mut pauses = 0;
+            let ask = || answers.next().unwrap_or(Field::Gone);
+            let is_password = is_password_field(ask, || pauses += 1);
+            (is_password, pauses)
+        };
+        assert_eq!(look(&[Field::Password(true)]), (Some(true), 0));
+        assert_eq!(look(&[Field::NoSuchThing]), (Some(false), 0));
+        assert_eq!(look(&[Field::NoAnswer]), (None, 0));
+        assert_eq!(look(&[Field::Gone, Field::Password(true)]), (Some(true), 1));
+        assert_eq!(
+            look(&[Field::Gone, Field::Gone, Field::Password(false)]),
+            (Some(false), 2)
+        );
+        assert_eq!(look(&[]), (None, 4), "never that it is none");
+    }
 }
