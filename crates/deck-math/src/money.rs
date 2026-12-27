@@ -73,7 +73,8 @@ impl MoneyInput {
     ///
     /// The currency follows the amount, with or without a space. A sign and a code may also come first:
     /// `$5`, `EUR 10`; there a code counts in lower case only if it is one of the most traded or of
-    /// `preferred`, and no word such as `try`. A number alone, a sum, a conversion (`10 usd to uah`) and a unit of measure (`10 min`) are for the calculator.
+    /// `preferred`, and no word such as `try`. A number alone, a sum, a conversion (`10 usd to uah`) and a
+    /// unit of measure (`10 min`) are for the calculator.
     ///
     /// `preferred` has the currencies that the user converts into, which come first among equals, and
     /// `format` is how they write numbers. This is fast enough for every keystroke.
@@ -329,7 +330,8 @@ pub fn amount_text(amount: f64, currency: &Currency, format: NumberFormat) -> St
 }
 
 /// An amount with its code, such as "1,234.50 USD" or "0.00020032 BTC", rounded to the digits of the currency.
-/// Amounts that this would change noticeably keep three digits that count. For the clipboard use [`NumberFormat::PLAIN`].
+/// Amounts that this would change noticeably keep three digits that count. For the clipboard use
+/// [`NumberFormat::PLAIN`].
 #[must_use]
 pub fn money_text(amount: f64, currency: &Currency, format: NumberFormat) -> String {
     format!(
