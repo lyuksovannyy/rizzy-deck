@@ -186,7 +186,7 @@ mod session {
         backends.text_reader = Some(Arc::new(|| Ok(Arc::new(Tesseract::new()))));
         if let Some(name) = std::env::args().nth(2) {
             let mut still = capture.still(&StillRequest::default(), LIMIT).unwrap();
-            still.screen = Some(ScreenPlace { name, corner: None });
+            still.screen = Some(ScreenPlace::named(name));
             app.screens.put_still(Ok(still));
         } else {
             let real = capture.clone();

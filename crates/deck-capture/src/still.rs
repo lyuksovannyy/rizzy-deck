@@ -1,13 +1,19 @@
 //! A single picture of the screen.
 
+use crate::source::Size;
 use deck_core::media::VideoFrame;
 use std::path::PathBuf;
+use std::time::Duration;
+
+/// How long a window that was closed may still be on the screen, as the desktop fades it out.
+pub const FADED: Duration = Duration::from_millis(250);
 
 /// What a still picture is wanted for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct StillRequest {
     /// Leaves the windows of this process out, where the desktop can (KWin). Say so only when none of
-    /// them is open for the user: one that is would be missing in the picture.
+    /// them is open for the user: one that is would be missing in the picture. Where KWin refuses, the
+    /// picture is taken only once those that were closed right before are gone, see [`FADED`].
     pub hide_own_windows: bool,
     /// Lets the desktop's own tool select an area where it has one. [`Still::is_area`] then says whether
     /// it did.
@@ -49,4 +55,18 @@ pub struct ScreenPlace {
     /// Where its upper left corner is on the desktop, in pixels. `None` on Wayland, where a window is put
     /// on a screen by the name.
     pub corner: Option<(i32, i32)>,
+    /// How large the desktop with all its screens is, in the same pixels, where [`Self::corner`] is known.
+    /// A toolkit that counts in others tells their size by it.
+    pub desktop: Option<Size>,
+}
+
+impl ScreenPlace {
+    /// A screen of which only the name is known.
+    pub fn named(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            corner: None,
+            desktop: None,
+        }
+    }
 }

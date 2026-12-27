@@ -98,7 +98,7 @@ pub use source::{
     BackendChoice, CameraEncoding, CameraFormat, CaptureOptions, CaptureSource, FrameRate,
     NotShared, PickTarget, Size, SourceListing, SourceSpec, choose_camera_format,
 };
-pub use still::{ScreenPlace, Still, StillRequest};
+pub use still::{FADED, ScreenPlace, Still, StillRequest};
 pub use stream::{Backend, CaptureStream, Stage, StreamEnder, StreamInfo};
 
 use deck_core::fs::{FsError, SetAside};

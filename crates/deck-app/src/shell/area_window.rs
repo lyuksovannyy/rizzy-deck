@@ -23,7 +23,7 @@ use crate::services::input::HAND_OVER;
 use crate::services::{MediaError, OwnWindow, Services};
 use crate::theme::{ActiveTokens as _, Tokens, radius, text, u};
 use crate::ui::Keycaps;
-use deck_capture::{ScreenPlace, StillRequest};
+use deck_capture::{FADED, ScreenPlace, StillRequest};
 use deck_core::flume::{self, Sender};
 use deck_core::media::VideoFrame;
 use deck_vision::Area;
@@ -35,8 +35,6 @@ use gpui_kit::*;
 use std::sync::Arc;
 use std::time::Duration;
 
-/// How long windows of ours that closed just now may be on the screen, as the desktop fades them out.
-const FADED: Duration = Duration::from_millis(250);
 /// How long the desktop may take, with the time of the user for its questions.
 const PATIENCE: Duration = Duration::from_secs(120);
 /// The longest side of a texture that every graphics card takes.
@@ -109,7 +107,9 @@ pub fn pick(wanted: Wanted, cx: &mut App) -> Task<Result<Option<Picture>, PickEr
     });
     // One that the user has open is a part of what they see.
     let hide_own_windows = matches!(shell.main, Slot::Closed);
-    let is_hidden = hide_own_windows && services.media.can_hide_own_windows();
+    // Plasma on X11 does not. Where KWin refuses, the wait is before the next way to a picture.
+    let is_hidden =
+        hide_own_windows && services.media.can_hide_own_windows() && cx.compositor_name() != "X11";
     let request = StillRequest {
         hide_own_windows,
         can_pick_area: true,
@@ -326,13 +326,14 @@ fn frames(screen: Option<&ScreenPlace>, cx: &App) -> Vec<Frame> {
         use gpui_kit::layer_shell::{Anchor, KeyboardInteractivity, Layer, LayerShellOptions};
 
         let is_wayland = cx.compositor_name() == "Wayland";
-        let corner = screen.and_then(|screen| screen.corner).unwrap_or_default();
-        let corner = point(px(corner.0 as f32), px(corner.1 as f32));
+        let desktop = cx.primary_display().map(|display| display.bounds().size);
+        let corner = screen.zip(desktop);
+        let corner = corner.map(|(screen, desktop)| x11_corner(screen, desktop));
         let normal = Frame {
             kind: WindowKind::Normal,
             display: None,
             // The desktop puts it on the screen where it would be without full screen.
-            bounds: WindowBounds::Fullscreen(Bounds::new(corner, some_size)),
+            bounds: WindowBounds::Fullscreen(Bounds::new(corner.unwrap_or_default(), some_size)),
         };
         if !is_wayland {
             return vec![normal];
@@ -372,6 +373,23 @@ fn frames(screen: Option<&ScreenPlace>, cx: &App) -> Vec<Frame> {
             ),
         }]
     }
+}
+
+/// The corner of a screen as GPUI takes it on X11, where all screens have one scale. `desktop` is GPUI's size
+/// of all of them together, which tells the scale: without a window it cannot be asked for.
+#[cfg(target_os = "linux")]
+fn x11_corner(screen: &ScreenPlace, desktop: Size<Pixels>) -> gpui_kit::Point<Pixels> {
+    let (x, y) = screen.corner.unwrap_or_default();
+    let ratio = |real: u32, ours: Pixels| match f32::from(ours) {
+        ours if ours > 0.0 && real > 0 => real as f32 / ours,
+        _ => 1.0,
+    };
+    // GPUI knows the size from the start of the application. A screen that came since makes the desktop
+    // larger in one direction, and the other still has the scale.
+    let scale = screen.desktop.map_or(1.0, |size| {
+        ratio(size.width, desktop.width).min(ratio(size.height, desktop.height))
+    });
+    point(px(x as f32 / scale), px(y as f32 / scale))
 }
 
 fn open(
@@ -739,6 +757,39 @@ mod tests {
     // GPUI has a `test` of its own.
     use core::prelude::v1::test;
     use deck_core::media::PixelFormat;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_window_opens_on_the_screen_of_the_picture_on_x11() {
+        let at = |corner, (width, height)| ScreenPlace {
+            corner,
+            desktop: Some(deck_capture::Size::new(width, height)),
+            ..ScreenPlace::named("DP-2")
+        };
+        // Three screens of 1920x1080 beside each other, at the scale 2.
+        let scaled = size(px(2880.0), px(540.0));
+        let middle = Some((1920, 0));
+        for (screen, desktop, expected) in [
+            (at(middle, (5760, 1080)), scaled, (960.0, 0.0)),
+            // The third one came later.
+            (
+                at(middle, (5760, 1080)),
+                size(px(1920.0), px(540.0)),
+                (960.0, 0.0),
+            ),
+            (
+                at(middle, (5760, 1080)),
+                size(px(5760.0), px(1080.0)),
+                (1920.0, 0.0),
+            ),
+            (at(None, (5760, 1080)), scaled, (0.0, 0.0)),
+            (at(middle, (5760, 1080)), Size::default(), (1920.0, 0.0)),
+            (ScreenPlace::named("DP-2"), scaled, (0.0, 0.0)),
+        ] {
+            let expected = point(px(expected.0), px(expected.1));
+            assert_eq!(x11_corner(&screen, desktop), expected, "{screen:?}");
+        }
+    }
 
     #[test]
     fn a_picture_is_cut_where_the_graphics_card_wants_it() {

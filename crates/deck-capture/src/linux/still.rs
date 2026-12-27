@@ -19,7 +19,7 @@ use crate::convert::{Layout, RawImage, to_bgra};
 use crate::error::CaptureError;
 use crate::generators::{decode_image, is_image};
 use crate::source::Size;
-use crate::still::{ScreenPlace, Still, StillRequest};
+use crate::still::{FADED, ScreenPlace, Still, StillRequest};
 use deck_core::executables;
 use deck_core::media::{MediaClock, PixelFormat, VideoFrame};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
@@ -111,7 +111,8 @@ pub(super) fn take(
     timeout: Duration,
     cast: impl FnOnce(Duration) -> Result<Still, CaptureError>,
 ) -> Result<Still, CaptureError> {
-    let end = Instant::now() + timeout;
+    let began = Instant::now();
+    let end = began + timeout;
     if desktop.is_one_of(&["KDE"]) {
         match from_kwin(
             desktop.address.as_deref(),
@@ -120,7 +121,13 @@ pub(super) fn take(
         ) {
             Ok(still) => return Ok(still),
             // Before Plasma 6.8 it only serves the programs of KDE.
-            Err(error) => log::info!("KWin gave no picture of the screen: {error}"),
+            Err(error) => {
+                log::info!("KWin gave no picture of the screen: {error}");
+                // Nobody else leaves our windows out, so those that closed just now have to be gone.
+                if request.hide_own_windows {
+                    std::thread::sleep(FADED.saturating_sub(began.elapsed()));
+                }
+            }
         }
     }
     let connected = Portal::connect_to(desktop.address.as_deref()).and_then(|portal| {
@@ -211,7 +218,7 @@ fn from_kwin(
         .map_err(|_| failed("the picture was not read".into()))?
         .map_err(|error| failed(error.to_string()))?;
     let frame = kwin_frame(&about, &data)?;
-    let screen = text(&about, "screen").map(|name| ScreenPlace { name, corner: None });
+    let screen = text(&about, "screen").map(|name| ScreenPlace::named(name));
     Ok(Still::of_screen(frame, screen))
 }
 
@@ -305,20 +312,18 @@ fn from_portal(portal: &Portal, way: Way, until: Until<'_>) -> Result<Still, Cap
     }
     let address = text(&results, "uri").ok_or_else(|| broken("no picture"))?;
     let file = local_file(&address).ok_or_else(|| broken("the picture is not in a file here"))?;
-    let (size, pixels, left_behind) = collect(&file)?;
-    let now = MediaClock::now();
-    let format = PixelFormat::Bgra8;
+    let (frame, left_behind) = collect(&file)?;
     Ok(Still {
-        frame: VideoFrame::packed(size.width, size.height, format, pixels, now)?,
+        frame,
         is_area: way != Way::Whole,
         screen: None,
         left_behind,
     })
 }
 
-/// Reads the picture and deletes its file. Returns the file if that failed. One that is no picture is not
-/// touched.
-fn collect(file: &Path) -> Result<(Size, Vec<u8>, Option<PathBuf>), CaptureError> {
+/// Reads the picture and deletes its file. Returns the file if that failed, also in the error if the picture
+/// is of no use. One that is no picture is not touched.
+fn collect(file: &Path) -> Result<(VideoFrame, Option<PathBuf>), CaptureError> {
     let bad = |reason: String| CaptureError::Image {
         path: file.to_owned(),
         reason,
@@ -335,8 +340,16 @@ fn collect(file: &Path) -> Result<(Size, Vec<u8>, Option<PathBuf>), CaptureError
         log::warn!("the screenshot of the desktop is still there: {error}");
         left_behind = Some(file.to_owned());
     }
-    let (size, pixels, _) = decode_image(&bytes).map_err(bad)?;
-    Ok((size, pixels, left_behind))
+    let frame = decode_image(&bytes).and_then(|(size, pixels, _)| {
+        let (format, now) = (PixelFormat::Bgra8, MediaClock::now());
+        VideoFrame::packed(size.width, size.height, format, pixels, now)
+            .map_err(|error| error.to_string())
+    });
+    match (frame, left_behind) {
+        (Ok(frame), left_behind) => Ok((frame, left_behind)),
+        (Err(reason), Some(path)) => Err(CaptureError::LeftBehind { path, reason }),
+        (Err(reason), None) => Err(bad(reason)),
+    }
 }
 
 /// The path in a `file://` address of this computer.

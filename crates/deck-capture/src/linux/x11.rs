@@ -50,6 +50,16 @@ impl Server {
         Ok(Self { connection, root })
     }
 
+    /// The size of all monitors together.
+    fn size(&self) -> Option<Size> {
+        let mut roots = self.connection.setup().roots.iter();
+        let screen = roots.find(|screen| screen.root == self.root)?;
+        Some(Size::new(
+            screen.width_in_pixels.into(),
+            screen.height_in_pixels.into(),
+        ))
+    }
+
     fn require(&self, extension: &'static str) -> Result<(), CaptureError> {
         match self.connection.extension_information(extension) {
             Ok(Some(_)) => Ok(()),
@@ -271,6 +281,7 @@ pub(super) fn still(timeout: Duration) -> Result<Still, CaptureError> {
     let screen = ScreenPlace {
         name: monitor.name.clone(),
         corner: Some((monitor.area.x, monitor.area.y)),
+        desktop: server.size(),
     };
     Ok(Still::of_screen(frame, Some(screen)))
 }

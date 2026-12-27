@@ -34,6 +34,7 @@ struct State {
     answers: Vec<(u32, Option<String>)>,
     /// The interactive option and the target of each request.
     asked: Vec<(Option<bool>, Option<u32>)>,
+    asked_at: Option<Instant>,
     closed: usize,
     registered: Vec<String>,
 }
@@ -127,6 +128,7 @@ impl Screenshots {
             let mut state = self.0.lock();
             let interactive = options.get("interactive");
             let target = options.get("target");
+            state.asked_at = Some(Instant::now());
             state.asked.push((
                 interactive.map(|it| bool::try_from(it).unwrap()),
                 target.map(|it| u32::try_from(it).unwrap()),
@@ -237,10 +239,7 @@ fn kwin_gives_the_screen_without_the_portal() {
     let pixel = |x: usize, y: usize| &frame.data()[(y * 500 + x) * 4..][..4];
     assert_eq!(pixel(0, 0), [7, 0, 0, 255]);
     assert_eq!(pixel(499, 399), [7, 143, 243, 255]);
-    let screen = ScreenPlace {
-        name: "DP-3".into(),
-        corner: None,
-    };
+    let screen = ScreenPlace::named("DP-3");
     assert_eq!((still.screen, still.is_area), (Some(screen), false));
     assert_eq!(stage.asked(), []);
 
@@ -274,6 +273,22 @@ fn a_kwin_that_refuses_or_hangs_leads_to_the_portal() {
     let (_, address) = stage.picture("2.png", 4);
     stage.answer(0, Some(address));
     assert_eq!(stage.take(true).unwrap().frame.width(), 4);
+}
+
+#[test]
+fn where_kwin_refuses_our_closed_windows_have_to_be_gone_first() {
+    let stage = Stage::new("KDE", 2);
+    stage.state.lock().kwin_error = Some("not authorized");
+    let (_, address) = stage.picture("a.png", 1);
+    stage.answer(0, Some(address));
+    let request = StillRequest {
+        hide_own_windows: true,
+        can_pick_area: true,
+    };
+    let began = Instant::now();
+    take(&stage.desktop, &request, LONG, |_| panic!()).unwrap();
+    let asked = stage.state.lock().asked_at.unwrap();
+    assert!(asked - began >= FADED, "{:?}", asked - began);
 }
 
 #[test]
@@ -318,7 +333,23 @@ fn a_file_that_cannot_be_deleted_is_named() {
     allow(0o755);
     assert_eq!(still.frame.width(), 2);
     if is_stopped {
-        assert_eq!(still.left_behind, Some(file));
+        assert_eq!(still.left_behind, Some(file.clone()));
+    }
+
+    // It is a picture of the screen, too, when only a part of it can be read.
+    let whole = std::fs::read(&file).unwrap_or_else(|_| {
+        stage.picture("fixed/a.png", 2);
+        std::fs::read(&file).unwrap()
+    });
+    std::fs::write(&file, &whole[..whole.len() / 2]).unwrap();
+    allow(0o555);
+    stage.answer(0, Some(format!("file://{}", file.display())));
+    let error = stage.take(false).unwrap_err();
+    allow(0o755);
+    if is_stopped {
+        assert!(matches!(&error, CaptureError::LeftBehind { path, .. } if *path == file));
+        assert!(error.to_string().contains(&*file.to_string_lossy()));
+        assert!(!error.is_unavailable() && error.refusal().is_none());
     }
 }
 

@@ -103,10 +103,7 @@ fn test_screen() -> Result<Still, CaptureError> {
         pixels.collect::<Vec<_>>(),
         Duration::ZERO,
     )?;
-    let screen = ScreenPlace {
-        name: "test".into(),
-        corner: None,
-    };
+    let screen = ScreenPlace::named("test");
     Ok(Still::of_screen(frame, Some(screen)))
 }
 
