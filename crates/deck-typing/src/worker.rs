@@ -290,6 +290,10 @@ impl Worker<'_> {
             if let Err(setup) = self.follow_the_gate() {
                 return Leave::Missing(vec![setup]);
             }
+            let news = self.shared.core.lock().take_news_of_pause();
+            if let Some(pause) = news {
+                crate::log_pause(pause.as_ref());
+            }
             if let Err(setup) = self.check(now) {
                 return Leave::Missing(vec![setup]);
             }

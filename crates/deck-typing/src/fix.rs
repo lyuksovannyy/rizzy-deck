@@ -33,21 +33,17 @@ pub struct Request {
     pub trigger: Option<Shortcut>,
     /// Where the command was run.
     pub from: Origin,
-    /// The user's settings for the layouts, and the last target. [`Context::active`] is ignored: the
-    /// reader asks the system itself.
-    pub context: Context,
     /// The shortcuts that the deck has registered. A fix that would press one is refused.
     pub shortcuts: Vec<Shortcut>,
 }
 
 impl Request {
-    /// A request without a shortcut and without settings.
+    /// A request without a shortcut.
     pub fn new(window: WindowKey, from: Origin) -> Self {
         Self {
             window,
             trigger: None,
             from,
-            context: Context::default(),
             shortcuts: Vec::new(),
         }
     }
@@ -87,6 +83,7 @@ pub struct Fix {
 struct Work {
     shared: Arc<Shared>,
     request: Request,
+    context: Context,
 }
 
 /// Says nothing about the content.
@@ -118,10 +115,21 @@ enum Stop {
 impl Fix {
     pub(crate) fn new(shared: Arc<Shared>, request: Request, started: Started) -> Self {
         Self {
-            work: Work { shared, request },
+            work: Work {
+                shared,
+                request,
+                context: Context::default(),
+            },
             started: Some(started),
             end: End::Nothing,
         }
+    }
+
+    /// Sets the user's settings for the layouts, and the last target. [`Context::active`] is ignored:
+    /// the reader asks the system itself.
+    pub fn with_context(mut self, context: Context) -> Self {
+        self.work.context = context;
+        self
     }
 
     /// Switches the layout, deletes the text with Backspace and presses the same keys again. Takes up
@@ -145,7 +153,17 @@ impl Fix {
         let shared = &self.work.shared;
         shared.core.lock().run_begins(shared.own.epoch());
         let (outcome, end) = self.work.fix(started, input, layouts, same_window);
-        self.end = end;
+        // Nothing was touched, and the user may simply try again.
+        self.end = match (&outcome, &started.kind) {
+            (Outcome::Unchanged(Unchanged::KeysHeld | Unchanged::NotSwitched(_)), Kind::Typed) => {
+                End::Kept(None)
+            }
+            (
+                Outcome::Unchanged(Unchanged::KeysHeld | Unchanged::NotSwitched(_)),
+                Kind::Again(again),
+            ) => End::Kept(Some(again.clone())),
+            _ => end,
+        };
         outcome
     }
 }
@@ -258,7 +276,7 @@ impl Work {
         let job: &mut Protected<Job> = &mut started.memory;
         let (target, again, is_rest) = match &started.kind {
             Kind::Typed => {
-                let plan = decide(job, &started.layouts, active, &self.request.context)?;
+                let plan = decide(job, &started.layouts, active, &self.context)?;
                 let len = job.keys.as_slice().len();
                 job.keys.drop_first(len - plan.last);
                 let again = plan.cycle.map(|cycle| Again { cycle });
@@ -384,7 +402,8 @@ pub enum Outcome {
         /// The layout.
         layout: LayoutId,
     },
-    /// Nothing was deleted or typed.
+    /// Nothing was deleted or typed. After [`Unchanged::KeysHeld`] and [`Unchanged::NotSwitched`] the
+    /// next [`begin`](crate::Typing::begin) can try the same again, if nothing was typed since.
     Unchanged(Unchanged),
     /// Something was deleted and not all of it typed again. The next [`begin`](crate::Typing::begin)
     /// in this window within a minute types the rest.

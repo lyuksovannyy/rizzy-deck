@@ -42,6 +42,10 @@ pub(crate) trait KeySource: Send {
     fn can_press(&self) -> Result<(), Setup> {
         Ok(())
     }
+    /// The group through which this process may read the keyboard, if that is how it works here.
+    fn group(&self) -> Option<String> {
+        None
+    }
     /// Asks for what [`Self::access`] misses, where the system has a dialog for it: macOS.
     fn request_access(&self) {}
     /// Starts to write events to the ring, paused at first.

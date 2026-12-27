@@ -159,6 +159,20 @@ impl Nodes<'_> {
         }
     }
 
+    /// The group that lets this process read the keyboard or the mouse. `None` if it is in none, or is
+    /// root.
+    pub fn group(&self) -> Option<String> {
+        let own = sys::groups();
+        let gid = self.files().iter().find_map(|path| {
+            let (name, keys) = self.describe(path)?;
+            let node = fs::metadata(path).ok()?;
+            let is_it = is_users(&name) && is_main(&keys) && node.mode() & 0o040 != 0;
+            (is_it && node.gid() != 0 && own.contains(&node.gid())).then(|| node.gid())
+        })?;
+        let group_file = fs::read_to_string("/etc/group").ok()?;
+        Some(group_of(&group_file, gid)?.0.to_owned())
+    }
+
     /// Whether udev may not be done with a device: the kernel makes them for root alone.
     fn is_new(&self, node: &fs::Metadata) -> bool {
         let changed = Duration::from_secs(node.ctime().max(0).unsigned_abs());
@@ -171,16 +185,20 @@ const NO_DEVICES: &str = "There are no input devices in /dev/input, which is nor
                           sandboxes.";
 const NOTHING_CONNECTED: &str = "No keyboard or mouse is connected.";
 
+/// The name of a group and its members.
+fn group_of(group_file: &str, gid: u32) -> Option<(&str, &str)> {
+    group_file.lines().find_map(|line| {
+        let mut fields = line.split(':');
+        let (name, _, id, members) = (fields.next()?, fields.next(), fields.next()?, fields.next());
+        (id.parse() == Ok(gid)).then_some((name, members.unwrap_or_default()))
+    })
+}
+
 /// Explains why devices of the group `gid` cannot be read.
 fn no_access(group_file: &str, gid: u32, user: &str, own_groups: &[u32]) -> Setup {
     // What the kernel says for a group that a container does not know.
     const UNKNOWN: u32 = 65534;
-    let mut lines = group_file.lines().filter(|_| gid != UNKNOWN);
-    let group = lines.find_map(|line| {
-        let mut fields = line.split(':');
-        let (name, _, id, members) = (fields.next()?, fields.next(), fields.next()?, fields.next());
-        (id.parse() == Ok(gid)).then_some((name, members.unwrap_or_default()))
-    });
+    let group = group_of(group_file, gid).filter(|_| gid != UNKNOWN);
     let (name, members) = group.unwrap_or(("input", ""));
     let is_member = !user.is_empty() && members.split(',').any(|member| member == user);
     let group = name.to_owned();
@@ -243,14 +261,17 @@ mod tests {
             fs::set_permissions(&node, fs::Permissions::from_mode(mode)).unwrap();
         }
 
-        fn access(&self) -> Result<(), Setup> {
+        fn ask<T>(&self, question: impl FnOnce(&Nodes<'_>) -> T) -> T {
             let (dev, sys) = (self.dir.path().join("dev"), self.dir.path().join("sys"));
-            let nodes = Nodes {
+            question(&Nodes {
                 dev: &dev,
                 sys: &sys,
                 settle: Duration::ZERO,
-            };
-            nodes.access().result
+            })
+        }
+
+        fn access(&self) -> Result<(), Setup> {
+            self.ask(|nodes| nodes.access().result)
         }
     }
 
@@ -310,6 +331,23 @@ mod tests {
         none.add(0, "Power Button", "8000 10000000000000 0", open);
         let only_a_button = Err(Setup::System(NOTHING_CONNECTED.to_owned()));
         assert_eq!(none.access(), only_a_button);
+    }
+
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn the_group_to_leave_is_the_one_that_opens_the_keyboard() {
+        let nodes = FakeNodes::new();
+        nodes.add(0, "Power Button", "8000 10000000000000 0", 0o640);
+        assert_eq!(nodes.ask(|it| it.group()), None, "that is no keyboard");
+        // Everybody can read it without a group.
+        nodes.add(1, "Keyboard", KEYBOARD, 0o604);
+        assert_eq!(nodes.ask(|it| it.group()), None);
+        nodes.add(1, "Keyboard", KEYBOARD, 0o640);
+        let own = fs::metadata(nodes.dir.path().join("dev/event1")).unwrap();
+        let file = fs::read_to_string("/etc/group").unwrap_or_default();
+        let expected = group_of(&file, own.gid()).filter(|_| own.gid() != 0);
+        let expected = expected.map(|(name, _)| name.to_owned());
+        assert_eq!(nodes.ask(|it| it.group()), expected);
     }
 
     #[test]

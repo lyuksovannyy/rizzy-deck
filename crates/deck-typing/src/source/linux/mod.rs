@@ -189,6 +189,10 @@ impl KeySource for Evdev {
         Nodes::system().access().result
     }
 
+    fn group(&self) -> Option<String> {
+        Nodes::system().group()
+    }
+
     fn can_press(&self) -> Result<(), Setup> {
         let Err(error) = deck_input::simulate::linux::uinput::check_access() else {
             return Ok(());

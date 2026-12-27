@@ -213,7 +213,7 @@ impl Setup {
     /// The command that takes back [`Self::command`].
     pub fn undo_command(&self) -> Option<String> {
         match self {
-            Self::NotInGroup { group } => Some(format!("sudo gpasswd -d $USER {group}")),
+            Self::NotInGroup { group } => Some(leave_command(group)),
             _ => None,
         }
     }
@@ -226,6 +226,11 @@ impl Setup {
             _ => None,
         }
     }
+}
+
+/// The command with which the user leaves a group.
+pub fn leave_command(group: &str) -> String {
+    format!("sudo gpasswd -d $USER {group}")
 }
 
 #[cfg(test)]

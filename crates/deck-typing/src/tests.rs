@@ -832,6 +832,11 @@ fn a_layout_that_does_not_switch_deletes_nothing() {
         Outcome::Unchanged(Unchanged::NotSwitched(InputError::Service { .. }))
     ));
     assert_eq!(desk.sent(), []);
+    // The user switches it, and presses the shortcut again.
+    desk.select_layout(1);
+    desk.pass(100);
+    assert!(is_fixed(&desk.fix(), "ru"));
+    assert_eq!(desk.sent(), events(6, "ghbdtn"));
 }
 
 #[test]
@@ -860,6 +865,30 @@ fn it_waits_for_the_user_to_let_go() {
     let outcome = desk.run(fix);
     assert!(matches!(outcome, Outcome::Unchanged(Unchanged::KeysHeld)));
     assert_eq!(desk.sent(), []);
+    // The message says to let go and press again, so that has to work.
+    desk.keyboard.release(Key::Pause);
+    desk.typing.settle();
+    assert!(is_fixed(&desk.fix(), "ru"));
+    assert_eq!(desk.sent(), events(6, "ghbdtn"));
+    // Also in the middle of pressing again.
+    desk.keyboard.press(Key::ControlLeft);
+    let outcome = desk.run(desk.begin().unwrap());
+    assert!(matches!(outcome, Outcome::Unchanged(Unchanged::KeysHeld)));
+    desk.keyboard.release(Key::ControlLeft);
+    assert!(is_fixed(&desk.fix(), "us"));
+
+    // Not if something was typed meanwhile.
+    let desk = Desk::new();
+    desk.type_text("ghbdtn");
+    let fix = desk.begin_with_pause().unwrap();
+    desk.keyboard.press(Key::ControlLeft);
+    desk.keyboard.press(Key::A);
+    let outcome = desk.run(fix);
+    assert!(matches!(outcome, Outcome::Unchanged(Unchanged::KeysHeld)));
+    desk.keyboard.release(Key::A);
+    desk.keyboard.release(Key::ControlLeft);
+    desk.typing.settle();
+    assert!(desk.has_nothing());
 }
 
 /// Does something before the stroke with this number, and at each look after it.

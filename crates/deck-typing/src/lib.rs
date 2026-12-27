@@ -72,7 +72,7 @@ pub use fix::{Fix, NoFix, Origin, Outcome, Partly, Request, Unchanged};
 pub use gate::{Situation, Window};
 #[cfg(any(test, feature = "testing"))]
 pub use source::FakeSource;
-pub use status::{AppName, Pause, Setup, Status};
+pub use status::{AppName, Pause, Setup, Status, leave_command};
 
 use crate::clock::Clock;
 use crate::core::{Core, News};
@@ -266,6 +266,13 @@ impl Typing {
         self.shared().source.lock().request_access();
     }
 
+    /// The group through which this session may read the keyboard, on Linux. It is for telling the user
+    /// how to [leave it](leave_command) once the option is off. Opens no device, but may wait for the
+    /// reader, so not on the main thread.
+    pub fn group(&self) -> Option<String> {
+        self.shared().source.lock().group()
+    }
+
     /// Tries again at once, for the button "Check Again": looks at the setup anew, and starts what
     /// macOS has [stopped too often](Pause::Stopped).
     pub fn check_again(&self) {
@@ -293,6 +300,15 @@ impl Typing {
             core.tell(News::Idle(reply));
         }
         let _ = done.recv_timeout(patience);
+    }
+}
+
+/// Writes down why nothing is read, or that something is. Never the name of an app: `Debug` hides it.
+#[expect(clippy::disallowed_macros, reason = "only why it is paused")]
+fn log_pause(pause: Option<&Pause>) {
+    match pause {
+        Some(pause) => log::debug!("reading what is typed is paused: {pause:?}"),
+        None => log::debug!("reading what is typed, except in password fields that are reported"),
     }
 }
 

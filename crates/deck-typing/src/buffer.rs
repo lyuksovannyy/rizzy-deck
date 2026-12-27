@@ -242,6 +242,17 @@ impl Buffer {
         self.again.as_ref()
     }
 
+    /// The keys are the ones that were taken for a fix, which has changed nothing. `again` and
+    /// `replayed`, the time of the last fix, are for keys that a fix has typed.
+    pub(crate) fn kept(&mut self, keys: &Keys, again: Option<Again>, replayed: Option<u64>) {
+        let typed = keys.as_slice().last().map(|key| key.at);
+        *self = Self {
+            last: if again.is_some() { replayed } else { typed },
+            again,
+            ..Self::default()
+        };
+    }
+
     /// The keys are now what a fix has typed.
     pub(crate) fn fixed(&mut self, again: Again, now: u64) {
         *self = Self {

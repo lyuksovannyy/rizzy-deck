@@ -17,6 +17,7 @@ use deck_input::{LayoutEvent, WindowKey};
 use deck_layout::Layout;
 use flume::Sender;
 use std::collections::VecDeque;
+use std::mem::{Discriminant, discriminant};
 use std::sync::Arc;
 use std::thread::Thread;
 
@@ -105,6 +106,8 @@ pub(crate) struct Core {
     epoch: u64,
     /// When the last fix has pressed its last key.
     replayed: Option<u64>,
+    /// What the log was told last.
+    logged: Option<Discriminant<Pause>>,
     /// Lets a test wait for the changes of the layouts.
     #[cfg(any(test, feature = "testing"))]
     pub(crate) layout_events: Option<Sender<crate::worker::Ask>>,
@@ -165,6 +168,9 @@ pub(crate) enum Halt {
 pub(crate) enum End {
     /// Nothing was changed.
     Nothing,
+    /// Nothing was changed either, and the keys in the memory are still what stands before the cursor.
+    /// With what the next press goes on with, if a fix has typed them.
+    Kept(Option<Again>),
     /// All of the keys in the memory were typed, and can be taken back.
     Again(Again),
     /// The same, but it is not known how.
@@ -331,6 +337,17 @@ impl Core {
             self.aside.tick(&mut memory.aside, true, now);
         }
         self.regate(now);
+    }
+
+    /// What to write into the log: a new reason for not reading, or that there is none any more. A
+    /// password field is no news, as that would tell when somebody presses Tab or Enter.
+    pub(crate) fn take_news_of_pause(&mut self) -> Option<Option<Pause>> {
+        if !matches!(self.phase, Phase::Running) {
+            return None;
+        }
+        let pause = self.pause.clone().filter(|it| *it != Pause::Protected);
+        let now = pause.as_ref().map(discriminant);
+        (std::mem::replace(&mut self.logged, now) != now).then_some(pause)
     }
 
     // What the app and the guards tell.
@@ -679,6 +696,13 @@ impl Core {
         if let Some(typed) = self.memory.as_mut().filter(|_| is_running) {
             match end {
                 End::Nothing => {}
+                End::Kept(again) => {
+                    if self.reading && !job.is_disturbed {
+                        typed.live.clear();
+                        typed.live.extend(memory.keys.as_slice());
+                        self.live.kept(&typed.live, again, self.replayed);
+                    }
+                }
                 End::Done => {
                     typed.rest.clear();
                     self.rest = None;
