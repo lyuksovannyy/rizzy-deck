@@ -52,4 +52,5 @@ windows-sys = { version = "0.61", features = [
 deck-layout = { path = "../deck-layout", features = ["testing"] }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
+serde = "1.0"
 tempfile = "3.27"

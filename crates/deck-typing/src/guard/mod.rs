@@ -8,6 +8,9 @@
 //!
 //! No reader without its guard: where [`Guard::access`] fails, the source is never started.
 
+#[cfg(target_os = "linux")]
+mod linux;
+
 use crate::Setup;
 use crate::Shared;
 use std::sync::Weak;
@@ -65,13 +68,17 @@ impl Reporter {
 
 /// The guard of this system.
 pub(crate) fn open() -> Box<dyn Guard> {
-    // Added with the reader of each system.
+    #[cfg(target_os = "linux")]
+    return Box::new(linux::LockScreen::default());
+    #[cfg(not(target_os = "linux"))]
     Box::new(Missing)
 }
 
 /// Where nothing tells when the screen is locked.
+#[cfg(not(target_os = "linux"))]
 struct Missing;
 
+#[cfg(not(target_os = "linux"))]
 impl Guard for Missing {
     fn access(&self) -> Result<(), Setup> {
         Err(Setup::LockUnknown)
