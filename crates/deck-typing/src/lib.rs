@@ -10,7 +10,11 @@
 //!    missing, and [`deck_core::platform::input_devices_allowed`].
 //! 4. **Closed unless proven open.** Every condition starts as unknown, and unknown is [paused](Pause).
 //! 5. **Switching off is immediate** and wipes what was typed.
-//! 6. **No key in a message.** `clippy.toml` forbids the macros that log and print.
+//! 6. **No key in a message.** Nothing that holds a key has `Debug`, and `clippy.toml` forbids everything
+//!    that logs, prints or makes text.
+//! 7. **What was typed never gets to the disk** and is gone after a moment: it is only in memory that is
+//!    locked and left out of crash dumps, for 10 seconds without typing and 60 at most. If the system
+//!    gives no such memory, nothing is read.
 //!
 //! Only `deck-app` may depend on this crate. It is not a back end for shortcuts.
 //!
@@ -21,19 +25,42 @@
 //! presses keys, pastes or clicks. The command calls [`Typing::begin`] and then [`Fix::run`] on the
 //! thread that presses keys.
 //!
-//! # Status
+//! Everything that the deck itself types is told by [`OwnInput`], which knows it for all of the deck.
 //!
-//! This is the contract only. There is no reader for any system: [`Typing::status`] says so with
-//! [`Setup::Unsupported`], and [`Typing::begin`] never has anything to fix.
+//! # How it works
+//!
+//! ```text
+//! source (the system's thread) -> ring -> worker -> core (buffer, gate) <- app, guards
+//!                                                     |
+//!                                  begin -> Fix::run -> replay
+//! ```
+//!
+//! Everything that was typed is in the [vault]; nothing is read before the [gate] is open.
 
-#![forbid(unsafe_code)]
+#![deny(unsafe_op_in_unsafe_fn)]
+#![deny(clippy::disallowed_macros, clippy::disallowed_methods)]
+#![cfg_attr(
+    test,
+    allow(clippy::disallowed_macros, reason = "tests type made-up words")
+)]
 #![warn(missing_docs)]
+// Until there is a source for a real keyboard.
+#![cfg_attr(not(test), allow(dead_code))]
 
+mod buffer;
+mod clock;
+mod core;
 mod fix;
 mod gate;
+mod guard;
+mod levels;
+mod replay;
 mod source;
 mod status;
+#[cfg(test)]
+mod tests;
 mod vault;
+mod worker;
 
 pub use fix::{Fix, NoFix, Origin, Outcome, Partly, Request, Unchanged};
 pub use gate::{Situation, Window};
@@ -41,72 +68,145 @@ pub use gate::{Situation, Window};
 pub use source::FakeSource;
 pub use status::{AppName, Pause, Setup, Status};
 
+use crate::clock::Clock;
+use crate::core::{Core, News};
+use crate::guard::Guard;
+use crate::source::KeySource;
+use deck_core::injected::OwnInput;
 use deck_input::LayoutBackend;
 use parking_lot::Mutex;
-use source::KeySource;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+/// How long the main thread waits for the worker to look at the last keys, in milliseconds.
+const CATCH_UP: u64 = 50;
 
 /// Reads what is typed in other apps while it is [switched on](Self::set_enabled), and forgets it
-/// after a moment. Off at first. Clones are the same reader.
+/// after a moment. Off at first. Clones are the same reader; with the last one it ends.
 #[derive(Clone)]
-pub struct Typing(Arc<Shared>);
+pub struct Typing(Arc<Switch>);
+
+/// Ends the reading when it is dropped.
+struct Switch(Arc<Shared>);
+
+impl Drop for Switch {
+    fn drop(&mut self) {
+        self.0.core.lock().switch(false);
+    }
+}
 
 struct Shared {
+    /// Locked by the worker while it lives.
+    running: Mutex<()>,
     source: Mutex<Box<dyn KeySource>>,
+    guard: Mutex<Box<dyn Guard>>,
     /// Tells which layout the keys are typed in.
     layouts: Option<Arc<dyn LayoutBackend>>,
-    enabled: AtomicBool,
-    situation: Mutex<Situation>,
-    /// How many [`OwnWindow`]s there are.
-    own_windows: AtomicUsize,
-    /// How many [`DeckTypes`] there are.
-    deck_types: AtomicUsize,
-    /// Whether there is a [`Fix`].
-    fixing: AtomicBool,
+    /// Knows which keys the deck presses.
+    own: OwnInput,
+    clock: Clock,
+    core: Mutex<Core>,
+}
+
+impl Shared {
+    /// Waits until the worker has looked at every key so far, but not for long: it may itself wait for
+    /// the main thread.
+    fn catch_up(&self) {
+        let (reply, done) = flume::bounded(1);
+        {
+            let mut core = self.core.lock();
+            if core.worker.is_none() {
+                return;
+            }
+            core.tell(News::CaughtUp(reply));
+        }
+        let _ = done.recv_timeout(self.clock.patience(CATCH_UP));
+    }
 }
 
 impl Typing {
     /// A reader for this system. It opens nothing before it is switched on. Without `layouts`, which
     /// is when the system has no backend for them, it says that a step of the setup is missing.
-    pub fn new(layouts: Option<Arc<dyn LayoutBackend>>) -> Self {
-        Self::with(source::open(), layouts)
+    ///
+    /// `own` has to be the one of the simulator that presses the deck's keys.
+    pub fn new(layouts: Option<Arc<dyn LayoutBackend>>, own: OwnInput) -> Self {
+        Self::with(source::open(), guard::open(), layouts, own, Clock::real())
     }
 
-    /// A reader of a keyboard that a test plays.
+    /// A reader of a keyboard that a test plays. Its time stands still until the test lets it
+    /// [pass](FakeSource::advance).
     #[cfg(any(test, feature = "testing"))]
-    pub fn with_fake(source: FakeSource, layouts: Option<Arc<dyn LayoutBackend>>) -> Self {
-        Self::with(Box::new(source), layouts)
-    }
-
-    fn with(source: Box<dyn KeySource>, layouts: Option<Arc<dyn LayoutBackend>>) -> Self {
-        Self(Arc::new(Shared {
-            source: Mutex::new(source),
+    pub fn with_fake(
+        source: FakeSource,
+        layouts: Option<Arc<dyn LayoutBackend>>,
+        own: OwnInput,
+    ) -> Self {
+        let clock = source.clock();
+        Self::with(
+            Box::new(source.clone()),
+            Box::new(source),
             layouts,
-            enabled: AtomicBool::new(false),
-            situation: Mutex::default(),
-            own_windows: AtomicUsize::new(0),
-            deck_types: AtomicUsize::new(0),
-            fixing: AtomicBool::new(false),
-        }))
+            own,
+            clock,
+        )
     }
 
-    /// Switches the reading on or off. Off counts at once: nothing is stored from then on, and a
-    /// thread of its own wipes what there is and closes everything. Does not wait for it.
+    fn with(
+        source: Box<dyn KeySource>,
+        guard: Box<dyn Guard>,
+        layouts: Option<Arc<dyn LayoutBackend>>,
+        own: OwnInput,
+        clock: Clock,
+    ) -> Self {
+        Self(Arc::new(Switch(Arc::new(Shared {
+            running: Mutex::new(()),
+            source: Mutex::new(source),
+            guard: Mutex::new(guard),
+            layouts,
+            own,
+            clock,
+            core: Mutex::default(),
+        }))))
+    }
+
+    fn shared(&self) -> &Arc<Shared> {
+        &self.0.0
+    }
+
+    /// Switches the reading on or off. Off counts at once: what was typed is overwritten before this
+    /// returns, and nothing is stored from then on. The thread closes everything on its own; this does
+    /// not wait for it.
     pub fn set_enabled(&self, on: bool) {
-        if self.0.enabled.swap(on, Ordering::SeqCst) != on {
-            #[expect(clippy::disallowed_macros, reason = "only that it was switched")]
-            {
-                log::info!("fixing what is typed: {}", if on { "on" } else { "off" });
+        let shared = self.shared();
+        let mut core = shared.core.lock();
+        if matches!(core.phase, core::Phase::Off) != on {
+            return;
+        }
+        core.switch(on);
+        core.worker = None;
+        if on {
+            let (generation, for_thread) = (core.generation, shared.clone());
+            let thread = std::thread::Builder::new().name("typing".into());
+            match thread.spawn(move || worker::run(&for_thread, generation)) {
+                Ok(thread) => core.worker = Some(thread.thread().clone()),
+                Err(error) => core.miss(vec![Setup::from_error(&error)]),
             }
+        }
+        drop(core);
+        #[expect(clippy::disallowed_macros, reason = "only that it was switched")]
+        {
+            log::info!("fixing what is typed: {}", if on { "on" } else { "off" });
         }
     }
 
     /// Says which window has the keyboard and what else decides whether to read. Until the first
     /// call nothing is known, so nothing is read. When the window watcher ends, pass
     /// [`Situation::default`].
+    ///
+    /// What was typed is forgotten in this call if the window is another one or may not be read.
     pub fn set_situation(&self, situation: Situation) {
-        *self.0.situation.lock() = situation;
+        let shared = self.shared();
+        let now = shared.clock.now();
+        shared.core.lock().set_situation(situation, now);
     }
 
     /// Pauses the reading while a window of the deck has the keyboard. Take it when the window is
@@ -117,63 +217,64 @@ impl Typing {
     /// erases it.
     #[must_use = "it only pauses until it is dropped"]
     pub fn own_window(&self) -> OwnWindow {
-        self.0.own_windows.fetch_add(1, Ordering::SeqCst);
-        OwnWindow(self.0.clone())
+        let shared = self.shared();
+        // What is kept aside has to be complete, or it does not fit the text.
+        shared.catch_up();
+        let now = shared.clock.now();
+        shared.core.lock().own_window(true, now);
+        OwnWindow(shared.clone())
     }
 
-    /// Forgets what was typed and pauses until 100 ms after the guard is dropped. For everything
-    /// that the deck types, pastes or clicks, but not around [`Fix::run`], which does it itself.
+    /// Forgets what was typed and pauses until 100 ms after the guard is dropped. For what the deck
+    /// pastes or clicks, and for keys, but not around [`Fix::run`], which does it itself.
     #[must_use = "it only pauses until it is dropped"]
     pub fn deck_types(&self) -> DeckTypes {
-        self.0.deck_types.fetch_add(1, Ordering::SeqCst);
-        DeckTypes(self.0.clone())
+        let shared = self.shared();
+        let now = shared.clock.now();
+        shared.core.lock().deck_types(true, now);
+        DeckTypes(shared.clone())
     }
 
     /// Takes what there is to fix out of the reader: the rest of a fix that stopped half way in this
     /// window, the next candidate if the last fix was in this window a moment ago, or what was just
     /// typed. There is one fix at a time.
     ///
-    /// Touches neither the keyboard nor the layout. Fast enough for the main thread.
-    pub fn begin(&self, _request: Request) -> Result<Fix, NoFix> {
-        match self.status() {
-            Status::Off => Err(NoFix::Off),
-            Status::NeedsSetup(_) => Err(NoFix::NeedsSetup),
-            _ if self.0.fixing.load(Ordering::SeqCst) => Err(NoFix::Busy),
-            // Nothing is read yet.
-            Status::Reading | Status::Paused(_) => Err(NoFix::Nothing),
-        }
+    /// Touches neither the keyboard nor the layout. Takes 50 ms at most, so the main thread may call it.
+    /// Call it before the deck presses anything, as that would count as something typed.
+    pub fn begin(&self, request: Request) -> Result<Fix, NoFix> {
+        let shared = self.shared();
+        shared.catch_up();
+        let (epoch, now) = (shared.own.epoch(), shared.clock.now());
+        let started = shared.core.lock().begin(&request, epoch, now)?;
+        Ok(Fix::new(shared.clone(), request, started))
     }
 
-    /// Whether it reads, and if not, why. While it is switched on, this looks for missing steps of
-    /// the setup, which reads no key.
+    /// Whether it reads, and if not, why.
     pub fn status(&self) -> Status {
-        if !self.0.enabled.load(Ordering::SeqCst) {
-            return Status::Off;
-        }
-        let mut setup = Vec::new();
-        setup.extend(self.0.source.lock().access().err());
-        if self.0.layouts.is_none() {
-            setup.push(Setup::LayoutUnknown);
-        }
-        if !setup.is_empty() {
-            return Status::NeedsSetup(setup);
-        }
-        let own_window = self.0.own_windows.load(Ordering::SeqCst) > 0;
-        match gate::pause(&self.0.situation.lock(), own_window) {
-            Some(pause) => Status::Paused(pause),
-            None => Status::NeedsSetup(vec![Setup::Unsupported]),
-        }
+        self.shared().core.lock().status()
     }
 
     /// Asks the system for the permissions that are missing, which only macOS has a dialog for. Call
     /// it when the user switches the option on, not at the start.
     pub fn request_access(&self) {
-        self.0.source.lock().request_access();
+        self.shared().source.lock().request_access();
     }
 
     /// Tries again at once, for the button "Check Again": looks at the setup anew, and starts what
     /// macOS has [stopped too often](Pause::Stopped).
-    pub fn check_again(&self) {}
+    pub fn check_again(&self) {
+        self.shared().core.lock().tell(News::CheckAgain);
+    }
+
+    /// Waits until everything that was pressed, switched or let pass so far has had its effect.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn settle(&self) {
+        // The changes of the layouts take a way of their own.
+        for _ in 0..2 {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            self.shared().catch_up();
+        }
+    }
 }
 
 /// A window of the deck has the keyboard. See [`Typing::own_window`].
@@ -181,7 +282,8 @@ pub struct OwnWindow(Arc<Shared>);
 
 impl Drop for OwnWindow {
     fn drop(&mut self) {
-        self.0.own_windows.fetch_sub(1, Ordering::SeqCst);
+        let now = self.0.clock.now();
+        self.0.core.lock().own_window(false, now);
     }
 }
 
@@ -190,88 +292,7 @@ pub struct DeckTypes(Arc<Shared>);
 
 impl Drop for DeckTypes {
     fn drop(&mut self) {
-        self.0.deck_types.fetch_sub(1, Ordering::SeqCst);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use deck_input::{FakeLayouts, FocusedWindow};
-    use deck_layout::testing::{ru, us};
-
-    fn typing(source: &FakeSource) -> Typing {
-        let layouts = FakeLayouts::new(vec![us(), ru()]);
-        Typing::with_fake(source.clone(), Some(Arc::new(layouts)))
-    }
-
-    fn window() -> Window {
-        let kate = FocusedWindow {
-            app_id: "kate".into(),
-            ..FocusedWindow::default()
-        };
-        Window::new(&kate, "Kate").unwrap()
-    }
-
-    fn request() -> Request {
-        Request::new(window().key, Origin::OtherApp)
-    }
-
-    #[test]
-    fn it_can_be_shared_between_threads() {
-        fn is_shared<T: Send + Sync + 'static>() {}
-        fn is_sent<T: Send + 'static>() {}
-        is_shared::<Typing>();
-        is_sent::<OwnWindow>();
-        is_sent::<DeckTypes>();
-        is_sent::<Fix>();
-        is_sent::<Situation>();
-        is_sent::<Outcome>();
-    }
-
-    #[test]
-    fn it_is_off_at_first() {
-        let source = FakeSource::new();
-        let typing = typing(&source);
-        assert_eq!(typing.status(), Status::Off);
-        assert!(matches!(typing.begin(request()), Err(NoFix::Off)));
-        assert_eq!(source.starts(), 0);
-    }
-
-    #[test]
-    fn nothing_known_is_paused() {
-        let typing = typing(&FakeSource::new());
-        typing.set_enabled(true);
-        assert_eq!(typing.status(), Status::Paused(Pause::Recording));
-        typing.set_situation(Situation {
-            recording: false,
-            ..Situation::default()
-        });
-        assert_eq!(typing.status(), Status::Paused(Pause::UnknownApp));
-        let palette = typing.own_window();
-        let menu = typing.own_window();
-        drop(palette);
-        assert_eq!(typing.status(), Status::Paused(Pause::OwnWindow));
-        drop(menu);
-        assert_eq!(typing.status(), Status::Paused(Pause::UnknownApp));
-        assert!(matches!(typing.begin(request()), Err(NoFix::Nothing)));
-    }
-
-    #[test]
-    fn missing_steps_are_named() {
-        let source = FakeSource::new();
-        source.refuse(Some(Setup::NoProtectedMemory));
-        let typing = Typing::with_fake(source, None);
-        typing.set_enabled(true);
-        let missing = vec![Setup::NoProtectedMemory, Setup::LayoutUnknown];
-        assert_eq!(typing.status(), Status::NeedsSetup(missing));
-        assert!(matches!(typing.begin(request()), Err(NoFix::NeedsSetup)));
-    }
-
-    #[test]
-    fn this_version_reads_no_real_keyboard() {
-        let typing = Typing::new(Some(Arc::new(FakeLayouts::new(vec![us(), ru()]))));
-        typing.set_enabled(true);
-        assert!(matches!(typing.status(), Status::NeedsSetup(_)));
+        let now = self.0.clock.now();
+        self.0.core.lock().deck_types(false, now);
     }
 }

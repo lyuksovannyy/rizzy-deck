@@ -1,13 +1,9 @@
-//! Where everything that was typed is kept: for now the ring between the source and the worker.
-//!
-//! The rest of the vault, a block that is locked in memory and left out of crash dumps, has to be
-//! there before any real source is. The ring's slots move into it then.
+//! The way of an event from the source to the worker: a ring in [`Protected`] memory. No lock and no
+//! allocation, and a slot is overwritten as soon as it is read.
 
-// The worker that uses it does not exist yet.
-#![cfg_attr(not(test), allow(dead_code))]
-
+use super::Code;
+use super::memory::{Blank, Protected, Refused};
 use crate::source::Input;
-use deck_core::keys::Key;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::thread::Thread;
@@ -25,24 +21,28 @@ struct Ring {
     overflowed: AtomicBool,
 }
 
-/// A ring for one source and one worker. The source wakes `worker` for each event.
-pub(crate) fn ring(worker: Thread) -> (RingWriter, RingReader) {
-    let ring = Arc::new(Ring {
+impl Blank for Ring {
+    const BLANK: Self = Self {
         slots: [const { AtomicU32::new(EMPTY) }; SLOTS],
         written: AtomicUsize::new(0),
         read: AtomicUsize::new(0),
         overflowed: AtomicBool::new(false),
-    });
+    };
+}
+
+/// A ring for one source and one worker. The source wakes `worker` for each event.
+pub(crate) fn ring(worker: Thread) -> Result<(RingWriter, RingReader), Refused> {
+    let ring = Arc::new(Protected::<Ring>::new()?);
     let writer = RingWriter {
         ring: ring.clone(),
         worker,
     };
-    (writer, RingReader(ring))
+    Ok((writer, RingReader(ring)))
 }
 
 /// The source's end.
 pub(crate) struct RingWriter {
-    ring: Arc<Ring>,
+    ring: Arc<Protected<Ring>>,
     worker: Thread,
 }
 
@@ -50,7 +50,7 @@ impl RingWriter {
     /// Hands an event to the worker. Takes no lock and allocates nothing, so a callback of the system
     /// may call it. If the worker is too slow, it gets [`Input::Lost`] in place of all that waits.
     pub(crate) fn push(&mut self, input: Input) {
-        let ring = &*self.ring;
+        let ring = &**self.ring;
         let written = ring.written.load(Ordering::Relaxed);
         if written.wrapping_sub(ring.read.load(Ordering::Acquire)) < SLOTS {
             ring.slots[written % SLOTS].store(encode(input), Ordering::Relaxed);
@@ -64,7 +64,7 @@ impl RingWriter {
 }
 
 /// The worker's end.
-pub(crate) struct RingReader(Arc<Ring>);
+pub(crate) struct RingReader(Arc<Protected<Ring>>);
 
 impl RingReader {
     /// The next event. Its slot is overwritten.
@@ -82,7 +82,7 @@ impl RingReader {
     }
 
     fn take(&mut self) -> Option<u32> {
-        let ring = &*self.0;
+        let ring = &**self.0;
         let read = ring.read.load(Ordering::Relaxed);
         if read == ring.written.load(Ordering::Acquire) {
             return None;
@@ -101,20 +101,26 @@ const KEY: u32 = 1 << 18;
 const DOWN: u32 = 1 << 19;
 const REPEAT: u32 = 1 << 20;
 const FOREIGN: u32 = 1 << 21;
+/// With the number of the button in the lower bits.
+const SIDE: u32 = 1 << 22;
+/// With whether it is on in the lowest bit.
+const CAPS_LOCK: u32 = 1 << 23;
 
 fn encode(input: Input) -> u32 {
     match input {
         Input::Click => CLICK,
         Input::Lost => LOST,
+        Input::Side(button) => SIDE | u32::from(button),
+        Input::CapsLock(on) => CAPS_LOCK | u32::from(on),
         Input::Key {
-            key,
+            code,
             down,
             repeat,
             foreign,
         } => {
             let flags = [(down, DOWN), (repeat, REPEAT), (foreign, FOREIGN)];
             let flags = flags.map(|(on, flag)| if on { flag } else { 0 });
-            KEY | u32::from(key.to_evdev()) | flags[0] | flags[1] | flags[2]
+            KEY | u32::from(code.0) | flags[0] | flags[1] | flags[2]
         }
     }
 }
@@ -123,30 +129,26 @@ fn decode(slot: u32) -> Option<Input> {
     match slot {
         EMPTY => None,
         CLICK => Some(Input::Click),
+        _ if slot & SIDE != 0 => Some(Input::Side((slot & 0xff) as u8)),
+        _ if slot & CAPS_LOCK != 0 => Some(Input::CapsLock(slot & 1 != 0)),
         // A code that is no key cannot be written; if it were there, something would be lost.
         _ if slot & KEY == 0 => Some(Input::Lost),
-        _ => Some(
-            Key::from_evdev((slot & 0xffff) as u16).map_or(Input::Lost, |key| Input::Key {
-                key,
-                down: slot & DOWN != 0,
-                repeat: slot & REPEAT != 0,
-                foreign: slot & FOREIGN != 0,
-            }),
-        ),
+        _ => Some(Input::Key {
+            code: Code((slot & 0xffff) as u16),
+            down: slot & DOWN != 0,
+            repeat: slot & REPEAT != 0,
+            foreign: slot & FOREIGN != 0,
+        }),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use deck_core::keys::Key;
 
     fn press(key: Key) -> Input {
-        Input::Key {
-            key,
-            down: true,
-            repeat: false,
-            foreign: false,
-        }
+        Input::key(key, true)
     }
 
     /// `Input` has no `Debug`, so no `assert_eq`.
@@ -156,12 +158,12 @@ mod tests {
 
     #[test]
     fn every_event_comes_out_as_it_went_in() {
-        let (mut writer, mut reader) = ring(std::thread::current());
+        let (mut writer, mut reader) = ring(std::thread::current()).unwrap();
         assert!(is_next(&mut reader, None));
         for key in Key::all() {
             for bits in 0..8 {
                 let input = Input::Key {
-                    key,
+                    code: key.into(),
                     down: bits & 1 != 0,
                     repeat: bits & 2 != 0,
                     foreign: bits & 4 != 0,
@@ -170,16 +172,23 @@ mod tests {
                 assert!(is_next(&mut reader, Some(input)));
             }
         }
-        writer.push(Input::Click);
-        writer.push(Input::Lost);
-        assert!(is_next(&mut reader, Some(Input::Click)));
-        assert!(is_next(&mut reader, Some(Input::Lost)));
+        let others = [
+            Input::Click,
+            Input::Lost,
+            Input::Side(16),
+            Input::CapsLock(true),
+            Input::CapsLock(false),
+        ];
+        for input in others {
+            writer.push(input);
+            assert!(is_next(&mut reader, Some(input)));
+        }
         assert!(is_next(&mut reader, None));
     }
 
     #[test]
     fn a_full_ring_is_a_loss() {
-        let (mut writer, mut reader) = ring(std::thread::current());
+        let (mut writer, mut reader) = ring(std::thread::current()).unwrap();
         for _ in 0..=SLOTS {
             writer.push(press(Key::A));
         }
@@ -191,7 +200,7 @@ mod tests {
 
     #[test]
     fn slots_are_overwritten_once_read() {
-        let (mut writer, mut reader) = ring(std::thread::current());
+        let (mut writer, mut reader) = ring(std::thread::current()).unwrap();
         for _ in 0..10 {
             writer.push(press(Key::A));
         }
@@ -205,7 +214,7 @@ mod tests {
     fn events_wake_the_worker_in_order() {
         let (ready, is_ready) = std::sync::mpsc::channel();
         let worker = std::thread::spawn(move || {
-            let (writer, mut reader) = ring(std::thread::current());
+            let (writer, mut reader) = ring(std::thread::current()).unwrap();
             ready.send(writer).unwrap();
             let mut expected = Key::all().cycle();
             let mut seen = 0;

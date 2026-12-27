@@ -1,5 +1,10 @@
 //! What the settings and Diagnostics show.
 
+#![expect(
+    clippy::disallowed_macros,
+    reason = "makes the texts for the screen, and knows no key"
+)]
+
 use deck_macos::Permission;
 use std::fmt;
 
@@ -44,6 +49,8 @@ impl fmt::Debug for AppName {
 /// [`text`](Self::text) is for the screen.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Pause {
+    /// It was switched on a moment ago and has not looked at the system yet.
+    Starting,
     /// A window of the deck has the keyboard.
     OwnWindow,
     /// The app is on a list of apps to leave alone.
@@ -61,6 +68,10 @@ pub enum Pause {
     Recording,
     /// Text is composed by an input method, not by a plain layout.
     InputMethod,
+    /// Nobody knows which layout is active in this window.
+    LayoutUnknown,
+    /// Only one layout is set up, so there is nothing to fix.
+    OneLayout,
     /// macOS has stopped the reader several times. [`check_again`](crate::Typing::check_again)
     /// starts it.
     Stopped,
@@ -70,6 +81,7 @@ impl Pause {
     /// The text for the screen. Never log it: it can have the name of an app.
     pub fn text(&self) -> String {
         let reason = match self {
+            Self::Starting => "starting".into(),
             Self::OwnWindow => format!("{} is in front", deck_core::APP_NAME),
             Self::Listed(app) => format!("{} is on the list", app.as_str()),
             Self::Fullscreen(app) => format!("{} is full screen", app.as_str()),
@@ -78,6 +90,8 @@ impl Pause {
             Self::Protected => "a password field, or an app that protects the keyboard".into(),
             Self::Recording => "recording".into(),
             Self::InputMethod => "an input method is active".into(),
+            Self::LayoutUnknown => "it is not known which keyboard layout is active".into(),
+            Self::OneLayout => "only one keyboard layout is set up".into(),
             Self::Stopped => "macOS keeps stopping it".into(),
         };
         format!("Paused: {reason}")
@@ -125,6 +139,11 @@ pub enum Setup {
 }
 
 impl Setup {
+    /// What the system says.
+    pub(crate) fn from_error(error: &std::io::Error) -> Self {
+        Self::System(format!("The system refused: {error}."))
+    }
+
     /// The problem, as a sentence.
     pub fn heading(&self) -> &'static str {
         match self {

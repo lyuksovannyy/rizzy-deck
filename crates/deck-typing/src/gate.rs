@@ -12,6 +12,9 @@ pub struct Situation {
     pub skip_fullscreen: bool,
     /// A shortcut or a macro is being recorded.
     pub recording: bool,
+    /// The desktop has no way to tell which window has the keyboard, so that the window will never be
+    /// known. This is shown as a missing step of the setup, [`Setup::AppUnknown`](crate::Setup).
+    pub unwatched: bool,
 }
 
 impl Default for Situation {
@@ -20,6 +23,7 @@ impl Default for Situation {
             window: None,
             skip_fullscreen: true,
             recording: true,
+            unwatched: false,
         }
     }
 }
@@ -53,10 +57,40 @@ impl Window {
     }
 }
 
-/// Why nothing may be read, as far as the app can know it. `None` is not enough to read: the lock
-/// screen, password fields and the input method come on top.
-pub(crate) fn pause(situation: &Situation, own_window: bool) -> Option<Pause> {
-    if own_window {
+/// What the reader itself finds out. The default knows nothing, so it is closed.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Known {
+    /// A window of the deck has the keyboard.
+    pub(crate) own_window: bool,
+    /// Whether the screen is locked, or the session is not the one in front.
+    pub(crate) locked: Option<bool>,
+    /// Whether a password field has the keyboard, or something protects it.
+    pub(crate) protected: Option<bool>,
+    pub(crate) layout: ActiveLayout,
+    /// The system has stopped the source too often.
+    pub(crate) stopped: bool,
+}
+
+/// What is known about the active layout.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum ActiveLayout {
+    #[default]
+    Unknown,
+    /// A program composes the text.
+    InputMethod,
+    /// There is no other one to type the text in.
+    Alone,
+    Table,
+}
+
+/// Why nothing may be read. `None` only if everything is known to be fine. Full screen is the one thing
+/// that may be unknown.
+pub(crate) fn pause(situation: &Situation, known: &Known) -> Option<Pause> {
+    // Before all others, as the desktop may go on telling the window that is behind the lock screen.
+    if known.locked != Some(false) {
+        return Some(Pause::Locked);
+    }
+    if known.own_window {
         return Some(Pause::OwnWindow);
     }
     if situation.recording {
@@ -66,19 +100,39 @@ pub(crate) fn pause(situation: &Situation, own_window: bool) -> Option<Pause> {
         return Some(Pause::UnknownApp);
     };
     if window.own {
-        Some(Pause::OwnWindow)
-    } else if window.listed {
-        Some(Pause::Listed(window.app.clone()))
-    } else if situation.skip_fullscreen && window.fullscreen == Some(true) {
-        Some(Pause::Fullscreen(window.app.clone()))
-    } else {
-        None
+        return Some(Pause::OwnWindow);
+    }
+    if window.listed {
+        return Some(Pause::Listed(window.app.clone()));
+    }
+    if situation.skip_fullscreen && window.fullscreen == Some(true) {
+        return Some(Pause::Fullscreen(window.app.clone()));
+    }
+    if known.stopped {
+        return Some(Pause::Stopped);
+    }
+    if known.protected != Some(false) {
+        return Some(Pause::Protected);
+    }
+    match known.layout {
+        ActiveLayout::Unknown => Some(Pause::LayoutUnknown),
+        ActiveLayout::InputMethod => Some(Pause::InputMethod),
+        ActiveLayout::Alone => Some(Pause::OneLayout),
+        ActiveLayout::Table => None,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const FINE: Known = Known {
+        own_window: false,
+        locked: Some(false),
+        protected: Some(false),
+        layout: ActiveLayout::Table,
+        stopped: false,
+    };
 
     fn focused() -> FocusedWindow {
         FocusedWindow {
@@ -96,33 +150,62 @@ mod tests {
             window: Some(window),
             skip_fullscreen: true,
             recording: false,
+            unwatched: false,
         }
     }
 
+    fn reason(change: impl FnOnce(&mut Window)) -> Option<Pause> {
+        pause(&situation(change), &FINE)
+    }
+
     #[test]
-    fn everything_has_to_be_known() {
-        assert_eq!(pause(&situation(|_| {}), false), None);
-        assert_eq!(pause(&situation(|_| {}), true), Some(Pause::OwnWindow));
-        assert!(pause(&Situation::default(), false).is_some());
+    fn the_app_has_to_be_known_and_wanted() {
+        assert_eq!(reason(|_| {}), None);
+        assert!(pause(&Situation::default(), &FINE).is_some());
         assert_eq!(Window::new(&FocusedWindow::default(), ""), None);
         let fresh = Window::new(&focused(), "Kate").unwrap();
         assert!(fresh.listed, "nobody has looked yet");
-        let own = situation(|it| it.own = true);
-        assert_eq!(pause(&own, false), Some(Pause::OwnWindow));
-        let listed = situation(|it| it.listed = true);
-        assert_eq!(pause(&listed, false), Some(Pause::Listed("Kate".into())));
+        assert_eq!(reason(|it| it.own = true), Some(Pause::OwnWindow));
+        let listed = reason(|it| it.listed = true);
+        assert_eq!(listed, Some(Pause::Listed("Kate".into())));
+        let mut unknown = situation(|_| {});
+        unknown.window = None;
+        assert_eq!(pause(&unknown, &FINE), Some(Pause::UnknownApp));
         let mut recording = situation(|_| {});
         recording.recording = true;
-        assert_eq!(pause(&recording, false), Some(Pause::Recording));
+        assert_eq!(pause(&recording, &FINE), Some(Pause::Recording));
+    }
+
+    #[test]
+    fn what_the_reader_does_not_know_keeps_it_closed() {
+        let with = |change: fn(&mut Known)| {
+            let mut known = FINE;
+            change(&mut known);
+            pause(&situation(|_| {}), &known)
+        };
+        assert!(pause(&situation(|_| {}), &Known::default()).is_some());
+        assert_eq!(with(|it| it.locked = None), Some(Pause::Locked));
+        assert_eq!(with(|it| it.locked = Some(true)), Some(Pause::Locked));
+        assert_eq!(with(|it| it.protected = None), Some(Pause::Protected));
+        assert_eq!(with(|it| it.protected = Some(true)), Some(Pause::Protected));
+        assert_eq!(with(|it| it.own_window = true), Some(Pause::OwnWindow));
+        assert_eq!(with(|it| it.stopped = true), Some(Pause::Stopped));
+        for (layout, expected) in [
+            (ActiveLayout::Unknown, Pause::LayoutUnknown),
+            (ActiveLayout::InputMethod, Pause::InputMethod),
+            (ActiveLayout::Alone, Pause::OneLayout),
+        ] {
+            let known = Known { layout, ..FINE };
+            assert_eq!(pause(&situation(|_| {}), &known), Some(expected));
+        }
     }
 
     #[test]
     fn full_screen_counts_when_it_is_known_and_wanted() {
         let mut game = situation(|it| it.fullscreen = Some(true));
-        assert_eq!(pause(&game, false), Some(Pause::Fullscreen("Kate".into())));
+        assert_eq!(pause(&game, &FINE), Some(Pause::Fullscreen("Kate".into())));
         game.skip_fullscreen = false;
-        assert_eq!(pause(&game, false), None);
-        let unknown = situation(|it| it.fullscreen = None);
-        assert_eq!(pause(&unknown, false), None);
+        assert_eq!(pause(&game, &FINE), None);
+        assert_eq!(reason(|it| it.fullscreen = None), None);
     }
 }
