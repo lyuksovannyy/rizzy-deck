@@ -334,7 +334,8 @@ fn a_step_is_one_picture_whatever_the_rate() {
         for n in 1..5 {
             rig.player.step(1);
             rig.shows(n);
-            assert_eq!(rig.position(), fps.time_of(n.into()));
+            // The picture is there a moment before the player says so.
+            until("the time", || rig.position() == fps.time_of(n.into()));
         }
         rig.player.step(-2);
         rig.shows(2);

@@ -106,16 +106,20 @@ impl Texts for Test {
 
     /// Where a text is in the window, once it is drawn as it is now.
     fn boxed(&self, cx: &mut TestAppContext, at: usize) -> Bounds<Pixels> {
-        let mut last = None;
+        let (mut last, mut same) = (None, 0);
         let mut found = Bounds::default();
         settle(cx, "the box of a text", |cx| {
             std::thread::sleep(Duration::from_millis(20));
             self.act(cx, |_, _| {});
             let now = self.place_of(cx, ("text-box", at));
             found = now.unwrap_or_default();
-            let is_same = now.is_some() && now == last;
+            // On a computer with much to do, the picture that it was drawn on last may take a while.
+            same = match now.is_some() && now == last {
+                true => same + 1,
+                false => 0,
+            };
             last = now;
-            is_same
+            same == 5
         });
         found
     }
