@@ -64,6 +64,8 @@ pub enum Where {
     Clipboard,
     /// In the emoji picker.
     Emoji,
+    /// Where an area of the screen is selected.
+    AreaPicker,
 }
 
 impl Where {
@@ -89,6 +91,7 @@ impl Where {
             Self::Palette => "command palette",
             Self::Clipboard => "Clipboard",
             Self::Emoji => "emoji picker",
+            Self::AreaPicker => "area selection",
         }
     }
 
@@ -389,6 +392,9 @@ builtin_keys! {
     PREVIOUS_CATEGORY: Emoji, "Shift+Tab", "Previous category";
     NEXT_EMOJI_PART: Emoji, "F6", "Next part";
     PREVIOUS_EMOJI_PART: Emoji, "Shift+F6", "Previous part";
+
+    WHOLE_SCREEN: AreaPicker, "Enter", "Take the whole screen";
+    CANCEL_AREA: AreaPicker, "Escape", "Cancel";
 }
 
 /// Lets the shortcuts of the user go first, in every window that is open now or later.

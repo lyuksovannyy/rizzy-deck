@@ -63,6 +63,7 @@ deck-soundboard = { path = "../deck-soundboard" }
 deck-sunbird = { path = "../deck-sunbird" }
 deck-typing = { path = "../deck-typing" }
 deck-vcam = { path = "../deck-vcam" }
+deck-vision = { path = "../deck-vision" }
 gpui-kit.workspace = true
 # Pictures for GPUI: frames of the recorder's preview, and avatars, which are PNG.
 image = { version = "0.25", default-features = false, features = ["png"] }

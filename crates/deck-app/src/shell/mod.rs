@@ -3,6 +3,7 @@
 //! GPUI cannot hide a window, so hiding closes it and showing opens a new one. What must survive
 //! that (the page last shown, the size of the window) is kept here.
 
+mod area_window;
 mod clipboard_window;
 mod emoji_window;
 mod leaving;
@@ -11,7 +12,9 @@ mod main_window;
 mod menu;
 mod notices;
 mod palette_window;
+pub(crate) mod screen_window;
 
+pub use area_window::{AreaPicker, PickError, Wanted, pick};
 pub use main_window::{MainWindow, page_width};
 
 use crate::bridge;
@@ -52,6 +55,10 @@ struct Shell {
     palette: Slot,
     clipboard: Slot,
     emoji: Slot,
+    /// The selection of a part of the screen that the user is asked for.
+    area: Option<area_window::Picking>,
+    /// How many there were.
+    selections: u64,
     /// For each popup that is open or on its way, by its name: nothing that is typed is read.
     unread: Vec<(&'static str, OwnWindow)>,
     /// The page the main window shows, or shows next.
@@ -87,6 +94,8 @@ pub fn install(requests: Receiver<Request>, cx: &mut App) {
         palette: Slot::Closed,
         clipboard: Slot::Closed,
         emoji: Slot::Closed,
+        area: None,
+        selections: 0,
         unread: Vec::new(),
         page: pages::all()[0].id,
         direct: false,
@@ -136,7 +145,8 @@ pub fn open_without_tray(cx: &mut App) {
         cx.update(|cx| {
             let shell = cx.global::<Shell>();
             let windows = [&shell.main, &shell.palette, &shell.clipboard, &shell.emoji];
-            let hidden = windows.iter().all(|slot| matches!(slot, Slot::Closed));
+            let hidden = windows.iter().all(|slot| matches!(slot, Slot::Closed))
+                && !area_window::is_open(shell);
             if hidden && tray_status(cx) != Status::Shown {
                 log::warn!("there is no tray icon, so the window opens");
                 main_window::show(cx);
@@ -170,6 +180,7 @@ fn handle(request: Request, cx: &mut App) {
         Request::GiveBack(window) => drop(window),
         Request::ShowWindow => main_window::show(cx),
         Request::HideAll => {
+            area_window::hide(cx);
             palette_window::hide(cx);
             clipboard_window::hide(cx);
             emoji_window::hide(cx);
@@ -295,6 +306,7 @@ fn end_now(cx: &mut App) {
 fn end(cx: &mut App, how: fn(&mut App)) {
     // GPUI's Wayland client panics when quitting itself has to close a window that holds a Native
     // Shell or composition surface (gpui-fast-linux 0.1.24), so they go first.
+    area_window::hide(cx);
     palette_window::hide(cx);
     clipboard_window::hide(cx);
     emoji_window::hide(cx);

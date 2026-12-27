@@ -10,7 +10,7 @@
 //! Closing a window gives the focus back to the previous one on every system, so nothing has to be
 //! remembered for that.
 
-use super::{APP_ID, Shell, Slot, clipboard_window, emoji_window};
+use super::{APP_ID, Shell, Slot, area_window, clipboard_window, emoji_window};
 use crate::palette::{self, After, PaletteEvent, PaletteView, SubView};
 use crate::services::input::{HAND_OVER, LOOK, LOOKS};
 use crate::services::{Services, TextToFix};
@@ -76,6 +76,8 @@ pub(super) fn show(cx: &mut App) {
 
 /// Opens a popup, or brings it to the front if it is open.
 pub(super) fn show_popup(popup: Popup, cx: &mut App) {
+    // It covers the screen and has the keyboard to itself.
+    area_window::hide(cx);
     for other in POPUPS.into_iter().filter(|other| other.name != popup.name) {
         hide_popup(other, cx);
     }
