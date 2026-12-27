@@ -2,7 +2,7 @@
 
 use crate::device::DeviceSpec;
 use crate::graph::Direction;
-use crate::route::{AudioRoute, MixerPath, RouteDestination};
+use crate::route::{AudioRoute, MixerPath, RouteDestination, RouteMaster};
 use crate::rules::{ActiveRule, DeviceRef, RoutingRule, RuleOwner};
 use deck_core::settings::{Section, SettingDescriptor, SettingKind};
 use serde::{Deserialize, Serialize};
@@ -74,6 +74,10 @@ pub struct RoutingConfig {
     pub auto_streaming: bool,
     /// Sounds that are sent from one place to another, next to the mixer.
     pub routes: Vec<AudioRoute>,
+    /// The level of all routes together. Not a setting: whoever has the mixer says so, and changes it with
+    /// [`Router::set_route_master`](crate::Router::set_route_master).
+    #[serde(skip)]
+    pub route_master: RouteMaster,
     /// The ways of sound through the mixer, for telling which routes would feed back. Not a setting:
     /// whoever runs the mixer says so.
     #[serde(skip)]
@@ -142,6 +146,7 @@ impl Default for RoutingConfig {
             auto_capture: false,
             auto_streaming: false,
             routes: Vec::new(),
+            route_master: RouteMaster::default(),
             mixer_paths: Vec::new(),
             desktop_device: false,
             app_devices: Vec::new(),

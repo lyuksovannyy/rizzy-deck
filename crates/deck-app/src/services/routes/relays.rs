@@ -35,11 +35,7 @@ fn is_same_way(a: &CarryJob, b: &CarryJob) -> bool {
 }
 
 fn set_level(relay: &Relay, job: &CarryJob) {
-    let gain = match job.muted {
-        true => 0.0,
-        false => level_to_linear(f32::from(job.volume) / 100.0),
-    };
-    relay.set_level(gain, job.mono);
+    relay.set_level(level_to_linear(job.level()), job.mono);
 }
 
 impl Relays {
@@ -252,7 +248,7 @@ fn explain(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use deck_routing::{AppRef, DeckSound, Direction, RouteDevice};
+    use deck_routing::{AppRef, DeckSound, Direction, RouteDevice, RouteMaster};
 
     #[test]
     fn problems_are_told_by_the_ends_of_the_route() {
@@ -277,6 +273,7 @@ mod tests {
             volume: 100,
             muted: false,
             mono: false,
+            master: RouteMaster::default(),
         };
         let say = |destination, input, is_missing| {
             let route = AudioRoute::new("loop", source.clone(), destination);

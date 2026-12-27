@@ -2,7 +2,7 @@
 
 use super::{
     APP_MICROPHONE, AppRef, AudioRoute, CarryInput, CarryJob, DeckSound, MixerEnd,
-    RouteDestination, RouteDevice, RouteSource, devices, own_sound,
+    RouteDestination, RouteDevice, RouteMaster, RouteSource, devices, own_sound,
 };
 use crate::config::{DeckDevice, RoutingConfig};
 use crate::device::{Capabilities, VirtualCable, detect_cables};
@@ -781,6 +781,7 @@ impl Planner<'_> {
                 volume: 100,
                 muted: false,
                 mono: false,
+                master: RouteMaster::default(),
             });
         }
 
@@ -807,9 +808,10 @@ impl Planner<'_> {
         for node in &direct {
             need.links.extend(out_of_bus(graph, bus, *node, is_folded));
         }
-        let level = f32::from(route.volume) / 100.0;
+        let volume = f32::from(route.volume) / 100.0;
+        let (level, muted) = (self.world.config.route_master).apply(volume, route.muted);
         let level = if is_folded { level * HALF } else { level };
-        need.level = Some((level, route.muted));
+        need.level = Some((level, muted));
         if let RouteDestination::Microphone { .. } = &route.destination {
             let node = microphone.and_then(|id| self.node(id));
             need.microphone = node.map(|node| node.label().to_owned());
@@ -1016,6 +1018,7 @@ impl Planner<'_> {
             volume: route.volume,
             muted: route.muted,
             mono: route.mono,
+            master: self.world.config.route_master,
         });
         Ok(need)
     }

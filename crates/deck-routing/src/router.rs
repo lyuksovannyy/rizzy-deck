@@ -16,7 +16,7 @@ use crate::error::{Result, RoutingError};
 use crate::family::{Families, StreamFamilies};
 use crate::graph::{Direction, Graph, Node, NodeId, PortId, pair_ports};
 use crate::ownership::{DEFAULT_NAMESPACE, process_start};
-use crate::route::{AudioRoute, CarryJob, RouteStatus};
+use crate::route::{AudioRoute, CarryJob, RouteMaster, RouteStatus};
 use crate::rules::{ActiveRule, DeviceRef, PlannedRoute, RouteMode, RuleKind, RuleOwner, decide};
 use deck_core::bus::Bus;
 use deck_core::fs::Loaded;
@@ -504,6 +504,17 @@ impl Router {
         if let Some(route) = config.routes.iter_mut().find(|route| route.id == id) {
             route.volume = volume.min(crate::route::MAX_ROUTE_VOLUME);
             route.muted = muted;
+        }
+        drop(config);
+        self.inner.wake();
+    }
+
+    /// Changes the level and mute of all routes together, without trying again what failed. To all of them it
+    /// is what [`Self::set_route_level`] is to one. Returns at once.
+    pub fn set_route_master(&self, master: RouteMaster) {
+        let mut config = self.inner.config.lock();
+        if std::mem::replace(&mut config.route_master, master) == master {
+            return;
         }
         drop(config);
         self.inner.wake();

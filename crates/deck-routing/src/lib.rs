@@ -118,7 +118,8 @@ pub use mic::{MicControl, MicRules};
 pub use ownership::{DEFAULT_NAMESPACE, OwnerTag, ParseOwnerError, stale_devices};
 pub use route::{
     AppRef, AudioRoute, CarryInput, CarryJob, DeckSound, MAX_ROUTE_VOLUME, MixerEnd, MixerPath,
-    ParseSoundError, RouteDestination, RouteDevice, RouteSource, RouteState, RouteStatus,
+    ParseSoundError, RouteDestination, RouteDevice, RouteMaster, RouteSource, RouteState,
+    RouteStatus,
 };
 pub use router::{
     DirectRecorder, MicrophoneMute, MicrophoneState, RealMicrophone, Router, RouterEvent,
