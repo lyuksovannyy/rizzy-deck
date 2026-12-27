@@ -105,7 +105,11 @@ pub(super) struct Parcel {
     delivery: Delivery,
     /// The keyboard layout to switch to once it is delivered.
     layout: Option<LayoutId>,
+    /// Hears of it once it is where it was wanted, or at least on the clipboard, and not if it failed.
+    done: Option<Done>,
 }
+
+pub(super) type Done = Box<dyn FnOnce() + Send>;
 
 /// What the thread that delivers does.
 pub(super) enum Job {
@@ -177,7 +181,7 @@ pub fn deliver(content: impl Into<Content>, delivery: Delivery, cx: &mut App) {
     {
         return;
     }
-    deliver_made(move || Ok(content), delivery, cx);
+    deliver_made(move || Ok(content), delivery, None, cx);
 }
 
 /// [`deliver`] for a text whose keyboard layout was fixed. Then it switches to this layout, while the
@@ -192,6 +196,7 @@ pub(crate) fn deliver_fixed(
         make: Box::new(move || Ok(Content::text(text))),
         delivery,
         layout,
+        done: None,
     };
     send(parcel, cx);
 }
@@ -200,12 +205,14 @@ pub(crate) fn deliver_fixed(
 pub(super) fn deliver_made(
     make: impl FnOnce() -> Result<Content, String> + Send + 'static,
     delivery: Delivery,
+    done: Option<Done>,
     cx: &mut App,
 ) {
     let parcel = Parcel {
         make: Box::new(make),
         delivery,
         layout: None,
+        done,
     };
     send(parcel, cx);
 }
@@ -226,11 +233,16 @@ fn send(parcel: Parcel, cx: &mut App) {
         make,
         delivery,
         layout,
+        done,
     } = parcel;
     match make() {
         Ok(content) => match content.plain_text() {
             Some(text) => {
                 let delivered = with_toolkit(text, delivery, courier.clone(), cx);
+                // It was copied at once, and nothing says whether that worked.
+                if let Some(done) = done {
+                    done();
+                }
                 let Some(layout) = layout else {
                     return delivered.detach();
                 };
@@ -369,6 +381,9 @@ impl Courier {
                 let is_delivered = self.deliver(&content, parcel.delivery);
                 if let Some(layout) = parcel.layout.filter(|_| is_delivered) {
                     self.switch_to(&layout);
+                }
+                if let Some(done) = parcel.done.filter(|_| is_delivered) {
+                    done();
                 }
             }
             Err(error) => self.notify.error("Nothing was copied", error),
@@ -675,6 +690,7 @@ mod tests {
             make: Box::new(move || Ok(Content::text(text))),
             delivery: Delivery::Paste,
             layout,
+            done: None,
         })
     }
 

@@ -7,7 +7,7 @@
 //!
 //! The windows are in [`crate::scan`].
 
-use super::deliver::{Delivery, deliver_made};
+use super::deliver::{Delivery, Done, deliver_made};
 use super::diagnostics::Diagnostics;
 use super::state::{ServiceError, ServiceId, Slot, lock};
 use super::{Factory, Lifecycle, STOP_LIMIT, Services};
@@ -355,7 +355,9 @@ pub(crate) fn line_count(text: &str) -> String {
 
 /// Delivers a text that was read, see [`deliver`](super::deliver()). If it stays on the clipboard, it is in
 /// the history as well, which does not see by itself what this application copies.
-pub(crate) fn deliver_read(text: String, delivery: Delivery, cx: &mut App) {
+///
+/// `done` hears of it when it is on the clipboard or pasted. If that fails, only the user does.
+pub(crate) fn deliver_read(text: String, delivery: Delivery, done: Option<Done>, cx: &mut App) {
     if text.is_empty() {
         return;
     }
@@ -367,7 +369,7 @@ pub(crate) fn deliver_read(text: String, delivery: Delivery, cx: &mut App) {
         }
         Ok(content)
     };
-    deliver_made(make, delivery, cx);
+    deliver_made(make, delivery, done, cx);
 }
 
 /// Adds a text to the clipboard history, if that would keep a copy of it now.
@@ -389,7 +391,7 @@ fn remember(services: &Services, content: &Content) {
 /// our own history.
 pub(crate) fn deliver_secret(text: String, cx: &mut App) {
     let content = Content::text(text).with(KDE_SECRET, *b"secret");
-    deliver_made(move || Ok(content), Delivery::Copy, cx);
+    deliver_made(move || Ok(content), Delivery::Copy, None, cx);
 }
 
 /// Whether other clipboard managers can be told that something is a secret. Where only the focused window

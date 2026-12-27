@@ -365,6 +365,40 @@ fn without_a_language_the_page_opens_and_no_picture_is_taken(cx: &mut TestAppCon
 }
 
 #[gpui_kit::test]
+fn a_language_of_a_macro_that_is_missing_is_named(cx: &mut TestAppContext) {
+    let mut stage = Stage::new(cx);
+    // English is chosen and ready, which says nothing about Ukrainian.
+    stage.run(SCAN_TEXT, json!({"languages": ["uk"]}));
+    stage.until("the page", |cx| !cx.windows().is_empty());
+    let (page, window) = stage.app.open_page::<ScanPage>(stage.cx);
+    let list = page.read_with(stage.cx, |page, _| page.languages().clone());
+    stage.until("the look at the engine", |cx| {
+        list.read_with(cx, |list, _| list.is_checked())
+    });
+    let missing = stage.label(window, "scan-missing");
+    let expected = "The data to read Ukrainian is not installed.";
+    assert_eq!(missing.as_deref(), Some(expected));
+    assert_eq!(stage.stills(), 0);
+    // What the user changes in the list counts from then on.
+    stage.set(|scan| scan.languages = vec!["en".into(), "de".into()]);
+    stage.until("the change", |cx| {
+        list.read_with(cx, |list, _| list.chosen().len() == 2)
+    });
+    assert_eq!(stage.label(window, "scan-missing"), None);
+}
+
+#[gpui_kit::test]
+fn a_copy_that_failed_is_not_called_one(cx: &mut TestAppContext) {
+    let mut stage = Stage::new(cx);
+    stage.app.clipboard.refuse(true);
+    stage.run(SCAN_TEXT, json!({"delivery": "copy"}));
+    stage.told("Nothing was copied");
+    let shown = stage.cx.shown_system_notifications();
+    let titles: Vec<_> = shown.iter().map(|notice| &*notice.title).collect();
+    assert_eq!(titles, ["Nothing was copied"]);
+}
+
+#[gpui_kit::test]
 fn a_system_without_pictures_of_the_screen_says_so_first(cx: &mut TestAppContext) {
     let mut stage = Stage::new(cx);
     stage.set(|scan| scan.languages.clear());
@@ -640,6 +674,8 @@ fn a_password_is_hidden_marked_and_in_no_history(cx: &mut TestAppContext) {
             "JBSWY3DPEHPK3PXP",
             "otpauth://totp/Example:me?secret=JBSWY3DPEHPK3PXP&issuer=Example",
         ),
+        // Damaged, with a password all the same.
+        ("WIFI:T:WPA;S:;P:hunter3;;", "Password", "hunter3", ""),
     ] {
         let (_, window) = stage.codes(&[code]);
         let hidden = format!("{field}: hidden");
@@ -665,6 +701,9 @@ fn a_password_is_hidden_marked_and_in_no_history(cx: &mut TestAppContext) {
 
         stage.press(window, "enter");
         assert!(stage.arrives(secret), "{field}");
+        if rest.is_empty() {
+            continue;
+        }
         let (_, window) = stage.codes(&[code]);
         stage.press(window, rizzy_deck::mod_key!("shift-c"));
         let is_marked = stage.arrives(rest);

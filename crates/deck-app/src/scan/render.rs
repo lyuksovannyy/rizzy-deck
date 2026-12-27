@@ -213,8 +213,8 @@ impl ScanView {
             .outline()
             .small()
             .named(label)
-            .on_click(cx.listener(|_, _, _, cx| {
-                pages::scan::ask_for_languages(cx);
+            .on_click(cx.listener(|this, _, _, cx| {
+                pages::scan::ask_for_languages(this.session.languages.clone(), cx);
                 cx.emit(ScanEvent::Dismiss);
             }))
     }

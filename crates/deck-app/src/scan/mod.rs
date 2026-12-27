@@ -70,7 +70,7 @@ async fn run(job: ScanJob, cx: &mut AsyncApp) {
             status.is_ok_and(|status| status.is_ok_and(|status| status.is_ready_for(&wanted)))
         });
         if !is_ready.await {
-            return cx.update(pages::scan::ask_for_languages);
+            return cx.update(|cx| pages::scan::ask_for_languages(languages, cx));
         }
     }
     let settings: ScanSettings = services.settings.get();
@@ -135,6 +135,8 @@ async fn read_and_deliver(
     let lines = line_count(&text);
     let left_out = left_out(&read);
     let mut delivery = delivery;
+    // Said once it is true.
+    let mut said = None;
     if delivery != Delivery::Copy {
         // Reading takes seconds, and the user may be in another window by now.
         let now = window_in_front(services, cx).await;
@@ -146,19 +148,18 @@ async fn read_and_deliver(
             };
             let body = format!("{why} {left_out}");
             let body = body.trim_end().to_owned();
-            tell(services, Level::Info, "Copied, not pasted", body);
+            said = Some((Level::Info, "Copied, not pasted".to_owned(), body));
         } else if !left_out.is_empty() {
-            tell(services, Level::Info, format!("Read {lines}"), left_out);
+            said = Some((Level::Info, format!("Read {lines}"), left_out));
         }
     } else {
-        tell(
-            services,
-            Level::Success,
-            format!("Copied {lines}"),
-            left_out,
-        );
+        said = Some((Level::Success, format!("Copied {lines}"), left_out));
     }
-    cx.update(|cx| deliver_read(text, delivery, cx));
+    let services = services.clone();
+    let done = said.map(|(level, title, body)| -> Box<dyn FnOnce() + Send> {
+        Box::new(move || tell(&services, level, title, body))
+    });
+    cx.update(|cx| deliver_read(text, delivery, done, cx));
 }
 
 fn tell(services: &Services, level: Level, title: impl Into<String>, body: String) {

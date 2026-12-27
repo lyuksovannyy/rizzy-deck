@@ -39,15 +39,16 @@ pub const SCAN_CODE: &str = "scan.code";
 /// The category of the commands.
 const CATEGORY: &str = "Scan";
 
-/// Whether somebody wanted to read a text and could not, for want of a language.
+/// The languages somebody wanted to read a text in and could not. It may be that none was chosen.
 #[derive(Default)]
-struct Asked(bool);
+struct Asked(Option<Vec<Tag>>);
 
 impl Global for Asked {}
 
-/// Opens the page and says that a language is needed first.
-pub fn ask_for_languages(cx: &mut App) {
-    cx.set_global(Asked(true));
+/// Opens the page and says what is needed first to read these languages, which need not be those in the
+/// settings.
+pub fn ask_for_languages(wanted: Vec<Tag>, cx: &mut App) {
+    cx.set_global(Asked(Some(wanted)));
     Services::global(cx).request(Request::OpenPage(ScanPage::ID.into()));
 }
 
@@ -133,7 +134,7 @@ impl Page for ScanPage {
     fn shown(&mut self, visible: bool, _: &mut Window, cx: &mut Context<Self>) {
         self.languages.update(cx, |list, cx| match visible {
             true => list.check(cx),
-            false => list.set_asked(false, cx),
+            false => list.set_asked(None, cx),
         });
     }
 
@@ -144,10 +145,11 @@ impl Page for ScanPage {
 
 impl ScanPage {
     fn take_asked(&mut self, _: &mut Window, cx: &mut Context<Self>) {
-        if cx.global::<Asked>().0 {
-            cx.set_global(Asked(false));
+        // Looked at first, as each change of it leads here.
+        if cx.global::<Asked>().0.is_some() {
+            let asked = cx.global_mut::<Asked>().0.take();
             self.languages
-                .update(cx, |list, cx| list.set_asked(true, cx));
+                .update(cx, |list, cx| list.set_asked(asked, cx));
             self.scroll = ScrollHandle::new();
             cx.notify();
         }

@@ -69,8 +69,9 @@ pub struct LanguageList {
     known: Known,
     asking: Option<Task<()>>,
     picker: Option<Entity<Picker>>,
-    /// Whether the user wanted to read a text and could not.
-    asked: bool,
+    /// The languages in which the user wanted to read a text and could not. Empty once they have changed
+    /// the list, as that counts then.
+    asked: Option<Vec<Tag>>,
     selected: usize,
     focus: FocusHandle,
     /// Where the selected language is, for its menu.
@@ -85,7 +86,7 @@ impl LanguageList {
             known: Known::Nothing,
             asking: None,
             picker: None,
-            asked: false,
+            asked: None,
             selected: 0,
             focus: cx.focus_handle().tab_index(0).tab_stop(true),
             current: cx.focus_handle(),
@@ -113,14 +114,21 @@ impl LanguageList {
         let chosen = Services::global(cx).scan.languages();
         if chosen != self.chosen {
             self.chosen = chosen;
+            self.forget_asked();
             self.selected = self.selected.min(self.chosen.len().saturating_sub(1));
             cx.notify();
         }
     }
 
-    pub(super) fn set_asked(&mut self, asked: bool, cx: &mut Context<Self>) {
+    pub(super) fn set_asked(&mut self, asked: Option<Vec<Tag>>, cx: &mut Context<Self>) {
         self.asked = asked;
         cx.notify();
+    }
+
+    fn forget_asked(&mut self) {
+        if let Some(asked) = &mut self.asked {
+            asked.clear();
+        }
     }
 
     /// Asks the engine what it can read, away from the main thread.
@@ -152,6 +160,7 @@ impl LanguageList {
     fn set(&mut self, chosen: Vec<Tag>, cx: &mut Context<Self>) {
         Services::global(cx).scan.set_languages(&chosen);
         self.chosen = chosen;
+        self.forget_asked();
         self.selected = self.selected.min(self.chosen.len().saturating_sub(1));
         cx.notify();
     }
@@ -205,14 +214,14 @@ impl LanguageList {
         }
     }
 
-    /// Those whose data has to be installed.
-    fn missing(&self) -> Vec<Tag> {
+    /// Those of `tags` whose data has to be installed.
+    fn missing(&self, tags: &[Tag]) -> Vec<Tag> {
         let is_missing = |tag: &&Tag| match &self.known {
             Known::Status(status) => status.state(tag) == LanguageState::Missing,
             Known::Problem { is_missing, .. } => *is_missing && tag.language().is_some(),
             Known::Nothing => false,
         };
-        self.chosen.iter().filter(is_missing).cloned().collect()
+        tags.iter().filter(is_missing).cloned().collect()
     }
 
     /// Opens the list of all languages, or closes it.
@@ -259,11 +268,12 @@ impl LanguageList {
 
     /// The command that installs what is missing for one language.
     fn command_for(&self, tag: &Tag) -> Option<String> {
-        if !self.missing().contains(tag) {
+        let tag = std::slice::from_ref(tag);
+        if self.missing(tag).is_empty() {
             return None;
         }
         let is_installed = matches!(self.known, Known::Status(_));
-        ocr::advice(std::slice::from_ref(tag), is_installed).command
+        ocr::advice(tag, is_installed).command
     }
 
     fn menu(this: &Entity<Self>, tag: &Tag, menu: PopupMenu, cx: &App) -> PopupMenu {
@@ -385,7 +395,9 @@ impl LanguageList {
 
     /// What is missing before a text can be read, and how to get it.
     fn render_advice(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let missing = self.missing();
+        // What was asked for may differ from the settings, as a macro can say its own languages.
+        let asked = self.asked.as_ref().filter(|asked| !asked.is_empty());
+        let missing = self.missing(asked.unwrap_or(&self.chosen));
         let (title, more) = match &self.known {
             Known::Nothing => return None,
             Known::Problem {
@@ -395,15 +407,15 @@ impl LanguageList {
                 (title.to_owned(), ocr::advice(&missing, false).to_string())
             }
             Known::Problem { reason, .. } => ("Text cannot be read".to_owned(), reason.to_string()),
-            Known::Status(_) if self.chosen.is_empty() && self.asked => {
-                let title = "Choose the languages to read first.";
-                (title.to_owned(), String::new())
-            }
-            Known::Status(_) if missing.is_empty() => return None,
-            Known::Status(_) => {
+            Known::Status(_) if !missing.is_empty() => {
                 let title = format!("The data to read {} is not installed.", names_of(&missing));
                 (title, ocr::advice(&missing, true).to_string())
             }
+            Known::Status(_) if self.chosen.is_empty() && self.asked.is_some() => {
+                let title = "Choose the languages to read first.";
+                (title.to_owned(), String::new())
+            }
+            Known::Status(_) => return None,
         };
         let tokens = cx.tokens();
         Some(

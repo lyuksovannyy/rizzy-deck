@@ -469,7 +469,7 @@ impl ScanView {
         // focused window copy.
         cx.defer(move |cx| match is_secret {
             true => deliver_secret(text, cx),
-            false => deliver_read(text, Delivery::Copy, cx),
+            false => deliver_read(text, Delivery::Copy, None, cx),
         });
         cx.emit(ScanEvent::Dismiss);
     }
@@ -503,7 +503,7 @@ impl ScanView {
     pub(super) fn hand_over(&mut self, cx: &mut Context<Self>) {
         if let Some(Picked { text, delivery, .. }) = self.picked.take() {
             // As in `copy`.
-            cx.defer(move |cx| deliver_read(text, delivery, cx));
+            cx.defer(move |cx| deliver_read(text, delivery, None, cx));
             cx.emit(ScanEvent::Dismiss);
         }
     }

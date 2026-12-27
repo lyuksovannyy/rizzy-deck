@@ -713,7 +713,7 @@ pub fn deliver_entries(entries: &[Arc<Entry>], form: Form, delivery: Delivery, c
         }
         Ok(content)
     };
-    deliver_made(make, delivery, cx);
+    deliver_made(make, delivery, None, cx);
 }
 
 fn content_of(
