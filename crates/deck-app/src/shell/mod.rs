@@ -60,6 +60,9 @@ const START_PATIENCE: Duration = Duration::from_secs(20);
 /// How long a desktop that is still starting has to come up with a tray.
 const TRAY_PATIENCE: Duration = Duration::from_secs(10);
 
+/// How often the viewer that ran alone looks whether what was copied in it is still wanted.
+const LINGER_STEP: Duration = Duration::from_secs(1);
+
 /// A window that takes a moment to open.
 enum Slot {
     Closed,
@@ -107,6 +110,8 @@ struct Shell {
     rest: Option<Rest>,
     /// How many things go on for the user that have no window right now, such as a file dialog.
     unseen: usize,
+    /// Whether the viewer that ran alone waits until what was copied in it is replaced.
+    lingers: bool,
     /// Whether the process ends in a moment.
     is_ending: bool,
 }
@@ -147,6 +152,7 @@ pub fn install(requests: Receiver<Request>, cx: &mut App) {
         quits: None,
         rest: None,
         unseen: 0,
+        lingers: false,
         is_ending: false,
     });
     song_window::follow(cx);
@@ -244,9 +250,27 @@ fn end_if_unused(cx: &mut App) {
     }
     if Services::global(cx).exports.is_busy() {
         leaving::when_saved(cx, end_if_unused);
+    } else if Services::global(cx).copying.holds() {
+        linger(cx);
     } else {
         end_now(cx);
     }
+}
+
+/// Looks again in a moment whether the viewer that ran alone can end. Until then other programs can paste what was
+/// copied in it.
+fn linger(cx: &mut App) {
+    if std::mem::replace(&mut cx.global_mut::<Shell>().lingers, true) {
+        return;
+    }
+    cx.spawn(async move |cx| {
+        cx.background_executor().timer(LINGER_STEP).await;
+        cx.update(|cx| {
+            cx.global_mut::<Shell>().lingers = false;
+            end_if_unused(cx);
+        });
+    })
+    .detach();
 }
 
 /// Does something for the user that may have no window for a while, such as a file dialog. The viewer that runs alone

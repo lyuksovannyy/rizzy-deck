@@ -4,6 +4,7 @@
 #[path = "support/menu.rs"]
 mod menu;
 
+use deck_clipboard::backend::Backend as _;
 use deck_clipboard::content::{Content, PNG};
 use deck_core::flume;
 use deck_recorder::RecorderError;
@@ -12,7 +13,7 @@ use deck_recorder::takes::{About, AboutSound, SaveEnd, Saved, StillError};
 use gpui_kit::base::Root;
 use gpui_kit::test::{ClickOptions, TestEventExt as _, TestQueryExt as _, TestWindowExt as _};
 use gpui_kit::{
-    AnyWindowHandle, App, AppContext as _, ClipboardEntry, Entity, ExternalPaths, FileDropEvent,
+    AnyWindowHandle, App, AppContext as _, Entity, ExternalPaths, FileDropEvent,
     HeadlessAppContext, Modifiers, MouseButton, PinchEvent, PlatformInput, ScrollDelta,
     TestAppContext, TouchPhase, Window, WindowVisibility, point, px, size,
 };
@@ -261,6 +262,35 @@ impl<'a> Stage<'a> {
         self.read(viewer);
     }
 
+    /// The size of the picture that other programs get now.
+    fn copied(&mut self) -> (u32, u32) {
+        let clipboard = self.app.clipboard.clone();
+        self.until("the picture", |_| clipboard.paste().get(PNG).is_some());
+        let copied = clipboard.paste();
+        let copied = image::load_from_memory(copied.get(PNG).unwrap()).unwrap();
+        (copied.width(), copied.height())
+    }
+
+    /// Whether this has the keyboard.
+    fn is_focused(&mut self, viewer: &Viewer, id: &'static str) -> bool {
+        self.act(viewer.1, |window, _| {
+            window
+                .try_find(id)
+                .is_some_and(|it| it.focused() == Some(true))
+        })
+    }
+
+    /// Presses Tab until this has the keyboard.
+    fn tab_to(&mut self, viewer: &Viewer, id: &'static str) {
+        for _ in 0..30 {
+            if self.is_focused(viewer, id) {
+                return;
+            }
+            self.act(viewer.1, |window, cx| window.press("tab", cx));
+        }
+        panic!("Tab does not come to {id}");
+    }
+
     fn wait(&mut self, time: Duration) {
         self.cx.executor().advance_clock(time);
         self.cx.run_until_parked();
@@ -472,13 +502,10 @@ fn turning_is_only_for_the_eye(cx: &mut TestAppContext) {
     assert_eq!(std::fs::read(&files[0]).unwrap(), before);
     // What is copied is what is seen.
     stage.press(&viewer, mod_key!("c"));
-    stage.until("the picture", |cx| cx.read_from_clipboard().is_some());
-    let copied = stage.cx.read_from_clipboard().unwrap();
-    let [ClipboardEntry::Image(copied)] = &copied.entries[..] else {
-        panic!("a picture");
-    };
-    let copied = image::load_from_memory(&copied.bytes).unwrap();
-    assert_eq!((copied.width(), copied.height()), (300, 400));
+    assert_eq!(stage.copied(), (300, 400));
+    // It is in the history like all that is copied.
+    let history = stage.app.services.clipboard.engine().unwrap();
+    stage.until("the entry", |_| history.snapshot().entries.len() == 1);
     stage.press(&viewer, mod_key!("shift-c"));
     let copied = stage.cx.read_from_clipboard().and_then(|it| it.text());
     assert_eq!(copied, Some(files[0].display().to_string()));
@@ -486,6 +513,273 @@ fn turning_is_only_for_the_eye(cx: &mut TestAppContext) {
     let shown = files[0].display().to_string();
     let opened = stage.app.opened.clone();
     stage.until("the folder", |_| opened.list() == [shown.clone()]);
+}
+
+#[gpui_kit::test]
+fn the_ends_of_a_folder_are_found_from_a_file_that_is_gone(cx: &mut TestAppContext) {
+    let mut stage = Stage::new(cx);
+    let files = stage.pictures(&[
+        ("a.png", 100),
+        ("b.png", 200),
+        ("c.png", 300),
+        ("d.png", 400),
+    ]);
+    for (key, name, at) in [("end", "d.png", 3), ("home", "a.png", 1)] {
+        let viewer = stage.open(&files[2..3]);
+        let gone = std::fs::read(&files[2]).unwrap();
+        std::fs::remove_file(&files[2]).unwrap();
+        // It looks again when somebody comes back to the window.
+        let other = stage.app.open_page::<ScanPage>(stage.cx).1;
+        stage.act(other, |window, _| window.activate_window());
+        stage.act(viewer.1, |window, _| window.activate_window());
+        let view = viewer.0.clone();
+        stage.until("the folder", |cx| {
+            view.read_with(cx, |view, _| view.count() == 3)
+        });
+        stage.read(&viewer);
+        assert_eq!(stage.at(&viewer), ("c.png".into(), 0, 3));
+        stage.press(&viewer, key);
+        assert_eq!(stage.at(&viewer), (name.into(), at, 3));
+        stage.press(&viewer, "escape");
+        std::fs::write(&files[2], gone).unwrap();
+    }
+}
+
+#[gpui_kit::test]
+fn a_file_that_is_given_twice_is_there_once(cx: &mut TestAppContext) {
+    let mut stage = Stage::new(cx);
+    let files = stage.pictures(&[("a.png", 100), ("b.png", 200)]);
+    let given = [&files[0], &files[0], &files[1], &files[0]].map(Clone::clone);
+    let viewer = stage.open(&given);
+    assert_eq!(stage.at(&viewer), ("a.png".into(), 1, 2));
+    stage.press(&viewer, "pagedown");
+    assert_eq!(stage.at(&viewer), ("b.png".into(), 2, 2));
+}
+
+#[gpui_kit::test]
+fn the_arrows_move_along_a_picture_only_where_it_goes_on(cx: &mut TestAppContext) {
+    let mut stage = Stage::new(cx);
+    let high = stage.file("a.png", &png(20, 5000));
+    let wide = stage.file("b.png", &png(5000, 20));
+    let viewer = stage.open(&[high]);
+    stage.press(&viewer, "1");
+    assert_eq!(stage.zoom(&viewer), "100 %");
+    // It has no more to the right, so that is the next file.
+    stage.press(&viewer, "down");
+    assert_eq!(stage.at(&viewer).0, "a.png");
+    stage.press(&viewer, "right");
+    assert_eq!(stage.at(&viewer).0, "b.png");
+    stage.press(&viewer, "1");
+    stage.press(&viewer, "left");
+    assert_eq!(stage.at(&viewer).0, "b.png", "it goes on there");
+    drop(wide);
+}
+
+#[gpui_kit::test]
+fn the_keyboard_stays_when_a_button_goes(cx: &mut TestAppContext) {
+    let mut stage = Stage::new(cx);
+    let files = stage.pictures(&[("a.png", 400), ("d.png", 400)]);
+    stage.media("b.mp4", FakeFile::video(640, 360));
+    stage.file("c.png", b"Dear diary");
+    let viewer = stage.open(&files[..1]);
+    // From the buttons of a picture to those of a video, and from there to a file that has neither.
+    stage.tab_to(&viewer, "next");
+    stage.press(&viewer, "space");
+    stage.player(&viewer);
+    assert_eq!(stage.at(&viewer).0, "b.mp4");
+    stage.press(&viewer, "pagedown");
+    assert_eq!(stage.at(&viewer).0, "c.png");
+    stage.press(&viewer, "pagedown");
+    assert_eq!(stage.at(&viewer).0, "d.png");
+    stage.tab_to(&viewer, "larger");
+    stage.press(&viewer, "pageup");
+    assert_eq!(stage.at(&viewer).0, "c.png");
+    stage.press(&viewer, "pageup");
+    assert_eq!(stage.at(&viewer).0, "b.mp4");
+    stage.press(&viewer, "escape");
+    assert!(!stage.cx.windows().contains(&viewer.1));
+}
+
+#[gpui_kit::test]
+fn the_keys_work_from_every_button(cx: &mut TestAppContext) {
+    let mut stage = Stage::new(cx);
+    let files = stage.pictures(&[("a.png", 400), ("c.png", 400)]);
+    stage.file("b.png", b"Dear diary");
+    let viewer = stage.open(&files[..1]);
+    stage.tab_to(&viewer, "viewer-menu");
+    let menus = Menus(viewer.1);
+    menus.press(stage.cx, "enter");
+    assert!(!menus.items(stage.cx).is_empty());
+    // These are for the menu.
+    stage.press(&viewer, "pagedown");
+    assert_eq!(stage.at(&viewer).0, "a.png");
+    menus.press(stage.cx, "escape");
+    assert!(menus.items(stage.cx).is_empty());
+    assert!(stage.is_focused(&viewer, "viewer-menu"));
+    stage.press(&viewer, "pagedown");
+    assert_eq!(stage.at(&viewer).0, "b.png");
+    // The button of an error, too.
+    stage.tab_to(&viewer, "viewer-help");
+    stage.press(&viewer, "pagedown");
+    assert_eq!(stage.at(&viewer).0, "c.png");
+    stage.tab_to(&viewer, "viewer-menu");
+    stage.press(&viewer, "escape");
+    assert!(!stage.cx.windows().contains(&viewer.1));
+}
+
+#[gpui_kit::test]
+fn a_new_window_has_a_pixel_for_each_of_the_picture(cx: &mut TestAppContext) {
+    let mut stage = Stage::new(cx);
+    // The screen of a test has two pixels for each of a window, and 1920 x 1080 of the latter.
+    let file = stage.file("a.png", &png(2400, 1400));
+    let viewer = stage.open(&[file]);
+    let stage_size = stage.act(viewer.1, |window, _| {
+        assert_eq!(window.scale_factor(), 2.0);
+        window.find("stage").bounds().size
+    });
+    assert_eq!(stage.zoom(&viewer), "Fit");
+    let is_near = |a: f32, b: f32| (a - b).abs() < 50.0;
+    assert!(is_near(stage_size.width.into(), 1200.0), "{stage_size:?}");
+    assert!(is_near(stage_size.height.into(), 700.0), "{stage_size:?}");
+}
+
+#[gpui_kit::test]
+fn an_animation_that_is_turned_twice_stays_where_it_is(cx: &mut TestAppContext) {
+    let mut stage = Stage::new(cx);
+    let file = stage.file("a.gif", &gif(&[60_000; 5]));
+    let viewer = stage.open(&[file]);
+    let view = viewer.0.clone();
+    stage.press(&viewer, "space");
+    let shows = |stage: &mut Stage<'_>, index: usize, size: (u32, u32)| {
+        stage.until("the picture", |cx| {
+            view.read_with(cx, |view, _| {
+                view.playing() == Some((index, false)) && view.picture_size() == Some(size)
+            })
+        });
+    };
+    for index in 1..4 {
+        stage.press(&viewer, ".");
+        shows(&mut stage, index, (40, 30));
+    }
+    // The second key comes before the first one is done.
+    stage.act(viewer.1, |window, cx| {
+        window.press("]", cx);
+        window.press("]", cx);
+        window.press("]", cx);
+    });
+    shows(&mut stage, 3, (30, 40));
+    stage.act(viewer.1, |window, cx| {
+        window.press("]", cx);
+        window.press(",", cx);
+    });
+    shows(&mut stage, 2, (40, 30));
+    stage.act(viewer.1, |window, cx| {
+        window.press("]", cx);
+        window.press(".", cx);
+    });
+    shows(&mut stage, 3, (30, 40));
+}
+
+#[gpui_kit::test]
+fn what_is_left_is_not_read_to_its_end(cx: &mut TestAppContext) {
+    let mut stage = Stage::new(cx);
+    let photo = stage.file("a.heic", b"\0\0\0\x18ftypheic\0\0\0\0mif1heic");
+    stage.pictures(&[("b.png", 100), ("c.png", 200), ("d.png", 300)]);
+    let stills = stage.app.stills.clone();
+    let viewer = stage.open(&[photo]);
+    stage.press(&viewer, "end");
+    assert_eq!(stage.at(&viewer).0, "d.png");
+    // Each key comes before the threads get to do something.
+    let press = |stage: &mut Stage<'_>, keys: &str| {
+        let pressed = stage.cx.update_window(viewer.1, |_, window, cx| {
+            window.render_frame(cx);
+            window.press(keys, cx);
+        });
+        pressed.unwrap();
+    };
+    press(&mut stage, "home");
+    press(&mut stage, "end");
+    stage.read(&viewer);
+    assert_eq!(
+        (stage.at(&viewer).0, stills.given_up()),
+        ("d.png".into(), 1)
+    );
+    // It is read anew when it is wanted again, and is not taken for a broken one.
+    press(&mut stage, "home");
+    press(&mut stage, "end");
+    press(&mut stage, "home");
+    stage.read(&viewer);
+    assert_eq!(stage.size(&viewer), Some((60, 40)));
+    assert_eq!(stills.given_up(), 2);
+    // The same when the window is closed.
+    stage.press(&viewer, "end");
+    press(&mut stage, "home");
+    press(&mut stage, "escape");
+    // The view goes with the next update, once the test has let go of it, too.
+    drop(viewer);
+    stage.cx.update(|_| {});
+    stage.until("the end of it", |_| stills.given_up() == 3);
+}
+
+#[gpui_kit::test]
+fn what_was_copied_outlives_the_viewer_alone(cx: &mut TestAppContext) {
+    let mut stage = Stage::alone(cx, |_| {});
+    let files = stage.pictures(&[("a.png", 400)]);
+    let clipboard = stage.app.clipboard.clone();
+    for (keys, is_text) in [(mod_key!("c"), false), (mod_key!("shift-c"), true)] {
+        let viewer = stage.open(&files);
+        // Closed before the picture is ready.
+        stage.act(viewer.1, |window, cx| {
+            window.press(keys, cx);
+            window.press("escape", cx);
+        });
+        assert!(stage.cx.windows().is_empty());
+        if is_text {
+            let path = files[0].display().to_string();
+            stage.until("the path", |_| {
+                clipboard.paste().plain_text() == Some(path.clone())
+            });
+        } else {
+            assert_eq!(stage.copied(), (400, 300));
+        }
+        stage.wait(SECOND * 600);
+        // It still answers.
+        assert_eq!(
+            stage.send(RemoteCommand::Hide),
+            Some(Ok(())),
+            "nobody could paste it any more"
+        );
+        assert!(stage.cx.windows().is_empty() && !stage.runs_all());
+    }
+    // Something else is copied elsewhere.
+    clipboard.copy(Content::text("other"));
+    stage.wait(SECOND * 2);
+    assert!(stage.is_ending());
+    clipboard.stop();
+}
+
+#[gpui_kit::test]
+fn a_picture_that_is_not_copied_is_not_called_so(cx: &mut TestAppContext) {
+    let mut stage = Stage::alone(cx, |_| {});
+    let files = stage.pictures(&[("a.png", 400)]);
+    stage.app.clipboard.refuse(true);
+    let viewer = stage.open(&files);
+    stage.press(&viewer, mod_key!("c"));
+    let mut said = None;
+    for _ in 0..400 {
+        said = stage.says(&viewer, "viewer-note");
+        if said.is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let said = said.unwrap();
+    assert!(
+        said.starts_with("The picture could not be copied. "),
+        "{said}"
+    );
+    stage.press(&viewer, "escape");
+    assert!(stage.is_ending());
 }
 
 #[gpui_kit::test]
@@ -1083,13 +1377,7 @@ fn a_film_begins_anew_and_turns(cx: &mut TestAppContext) {
 
     // What is copied is the picture in its own size, turned as it is seen.
     stage.press(&viewer, mod_key!("c"));
-    stage.until("the picture", |cx| cx.read_from_clipboard().is_some());
-    let copied = stage.cx.read_from_clipboard().unwrap();
-    let [ClipboardEntry::Image(copied)] = &copied.entries[..] else {
-        panic!("a picture");
-    };
-    let copied = image::load_from_memory(&copied.bytes).unwrap();
-    assert_eq!((copied.width(), copied.height()), (360, 640));
+    assert_eq!(stage.copied(), (360, 640));
 
     stage.until_player("playing", &player, RecordingPlayer::is_playing);
     stage.press(&viewer, "l");
@@ -1164,6 +1452,10 @@ fn a_song_says_what_it_is(cx: &mut TestAppContext) {
     stage.pictures(&[("cover.png", 100)]);
     let viewer = stage.open(&[song]);
     stage.player(&viewer);
+    let has_turn = |stage: &mut Stage<'_>, viewer: &Viewer| {
+        stage.act(viewer.1, |window, _| window.try_find("turn-left").is_some())
+    };
+    assert!(!has_turn(&mut stage, &viewer));
     // Only other sounds are beside it.
     assert_eq!(stage.at(&viewer), ("01.flac".into(), 1, 2));
     let said = stage.says(&viewer, "sound");
@@ -1194,6 +1486,15 @@ fn a_song_says_what_it_is(cx: &mut TestAppContext) {
     stage.press(&viewer, "pagedown");
     stage.player(&viewer);
     assert_eq!(stage.says(&viewer, "sound").as_deref(), Some("02.mp3"));
+    // A file for videos may have only a sound. There is nothing to turn then either.
+    let song = stage.media("03.mp4", FakeFile::sound());
+    let viewer = stage.open(&[song]);
+    stage.player(&viewer);
+    assert!(!has_turn(&mut stage, &viewer));
+    let film = stage.media("04.mp4", FakeFile::video(640, 360));
+    let viewer = stage.open(&[film]);
+    stage.player(&viewer);
+    assert!(has_turn(&mut stage, &viewer));
 }
 
 #[gpui_kit::test]

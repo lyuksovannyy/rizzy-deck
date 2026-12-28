@@ -175,7 +175,9 @@ pub(super) fn fill(
     let groups = view.read(cx).offers(cx);
     let clip = view.read(cx).clip.as_ref();
     let sounds = clip.map_or_else(Vec::new, |clip| clip.player.read(cx).sounds_of_file());
-    let mut menu = menu;
+    // It is longer than the smallest window is high, and what does not fit could not be reached.
+    let room = window.viewport_size().height - px(16.0);
+    let mut menu = menu.max_h(room).scrollable(true);
     for (index, group) in groups.into_iter().enumerate() {
         if index > 0 {
             menu = menu.separator();

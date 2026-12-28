@@ -97,8 +97,14 @@ impl Placement {
 
     /// Whether some of the picture is outside of the stage.
     pub fn is_larger(&self, picture: Pair, stage: Pair) -> bool {
+        let (is_wider, is_higher) = self.overflows(picture, stage);
+        is_wider || is_higher
+    }
+
+    /// Whether some of it is outside of the stage at its sides, and above or below it.
+    pub fn overflows(&self, picture: Pair, stage: Pair) -> (bool, bool) {
         let Place { width, height, .. } = self.place(picture, stage);
-        width > stage.0 + 0.5 || height > stage.1 + 0.5
+        (width > stage.0 + 0.5, height > stage.1 + 0.5)
     }
 
     /// Makes it as large as this. What is at the place `around` of the stage stays there, as far as possible.

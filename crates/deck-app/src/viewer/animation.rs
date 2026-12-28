@@ -26,6 +26,8 @@ pub(super) struct Playing {
     steps: Option<Receiver<Result<Step, PictureError>>>,
     /// The one that is shown.
     now: Option<Step>,
+    /// The place of the one that is read first, until it is shown.
+    from: usize,
     pub is_on: bool,
     pub is_looping: bool,
     /// Goes on to the next picture.
@@ -50,6 +52,7 @@ impl Playing {
             is_complete: false,
             steps: None,
             now: None,
+            from: 0,
             is_on,
             is_looping: true,
             clock: None,
@@ -62,6 +65,7 @@ impl Playing {
         self.bytes = 0;
         self.is_complete = false;
         self.now = None;
+        self.from = index;
         let steps = read_animation(self.animation.clone(), self.turn, index);
         self.steps = Some(steps.map_err(PictureError::Io)?);
         Ok(())
@@ -72,9 +76,9 @@ impl Playing {
         !(self.is_complete && self.kept.len() < 2)
     }
 
-    /// The place of the picture that is shown, counted from 0.
+    /// The place of the picture that is shown or about to be, counted from 0.
     pub fn index(&self) -> usize {
-        self.now.as_ref().map_or(0, |step| step.index)
+        self.now.as_ref().map_or(self.from, |step| step.index)
     }
 
     fn next(&self) -> Next {
@@ -162,7 +166,14 @@ impl ViewerView {
         };
         playing.is_on = false;
         if by > 0 {
-            self.run(cx);
+            match &playing.now {
+                Some(_) => self.run(cx),
+                // Past the end it begins anew.
+                None => {
+                    let next = playing.index() + 1;
+                    self.jump(next, cx);
+                }
+            }
         } else if let Some(before) = playing.index().checked_sub(1) {
             playing.clock = None;
             match playing.kept.get(before).cloned() {

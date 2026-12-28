@@ -27,6 +27,7 @@ mod ai;
 mod audio;
 mod camera;
 mod clipboard;
+mod copying;
 mod deliver;
 mod diagnostics;
 mod discord_channels;
@@ -80,6 +81,8 @@ pub use clipboard::{
     CATEGORY as CLIPBOARD_CATEGORY, Clipboard, ClipboardSettings, ForgetAfter, Form, OPEN_HISTORY,
     PAUSES, deliver_entries, deliver_place, describe_pause, history_shortcut,
 };
+pub use copying::Copying;
+pub(crate) use copying::copy_text;
 pub(crate) use deck_core::text::sentence;
 pub(crate) use deliver::deliver_fixed;
 pub use deliver::{Delivery, deliver};
@@ -278,6 +281,8 @@ pub struct Services {
     pub input: Input,
     /// The clipboard history.
     pub clipboard: Clipboard,
+    /// What is copied in the viewer.
+    pub copying: Copying,
     /// The keyboard layouts.
     pub layouts: Layouts,
     /// Fixing what was just typed.
@@ -409,6 +414,7 @@ impl Services {
             &reader,
         );
         let layouts = Layouts::new(&settings, &diagnostics);
+        let clipboard = Clipboard::new(&settings, &diagnostics, &states);
         let recording = recorder.clone();
         let exports = Exports::new(&notify, move || {
             recording
@@ -431,7 +437,8 @@ impl Services {
                 &states,
             ),
             input,
-            clipboard: Clipboard::new(&settings, &diagnostics, &states),
+            copying: Copying::new(&clipboard),
+            clipboard,
             layouts,
             macros: Macros::new(&diagnostics, &states),
             radial: Radial::new(&settings, &diagnostics, requests.clone(), &states),
@@ -494,7 +501,8 @@ impl Services {
         self.start_rest(backends);
     }
 
-    /// Starts those of the back ends that the viewer needs, in the background, and returns at once. It takes them.
+    /// Starts those of the back ends that the viewer needs, in the background, and returns at once. It takes them,
+    /// but leaves the clipboard, which the others need as well.
     /// Only the first call does something.
     pub fn start_viewing(&self, backends: &mut Backends) {
         let Some(done) = self.begin(|starting| &mut starting.viewing) else {
@@ -510,6 +518,10 @@ impl Services {
                 }
                 playback.finish(STOP_LIMIT);
             });
+        }
+        // The rest opens one of its own, for the history.
+        if let Some(open) = &backends.clipboard_history {
+            self.copying.set(open.clone());
         }
         let text_reader = backends.text_reader.take();
         self.in_background(done, move |all| {

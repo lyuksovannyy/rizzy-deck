@@ -34,17 +34,19 @@ use crate::scan;
 use crate::services::viewer::{
     Item, MOST_HELD, Ready, Shown, Stamp, ViewError, ViewJob, fits, png_of, prepare, stamp, turned,
 };
-use crate::services::{Request, ScanJob, ScanSource, Services};
+use crate::services::{Request, ScanJob, ScanSource, Services, copy_text, sentence};
 use crate::shell;
 use crate::system::activation;
 use crate::theme::{ActiveTokens as _, text, u};
 use crate::ui::{EntryMenus as _, icon};
 use animation::Playing;
 use bar::Bar;
+use deck_clipboard::content::{Content, PNG};
 use deck_clipboard::{Entry, Kind};
 use deck_media::folder;
 use deck_media::kind::{self, FileType};
 use deck_media::{PictureError, Source, Turn};
+use deck_recorder::takes::Halt;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::menu::DropdownMenu as _;
 use gpui_kit::component::{Sizable as _, TitleBar};
@@ -63,6 +65,8 @@ use std::time::Duration;
 const PATIENCE: Duration = Duration::from_millis(300);
 /// How long a note stays.
 const NOTE: Duration = Duration::from_millis(1500);
+/// The same for one that says what went wrong.
+const LONG_NOTE: Duration = Duration::from_secs(6);
 /// How many pictures are read at the same time.
 const MOST_AT_ONCE: usize = 2;
 
@@ -113,6 +117,19 @@ impl Held {
     }
 }
 
+/// Something that is being read.
+struct Reading {
+    source: Source,
+    halt: Halt,
+}
+
+impl Drop for Reading {
+    fn drop(&mut self) {
+        // Nobody waits for it any more. Another program may be at it, and take long.
+        self.halt.set();
+    }
+}
+
 /// The view of the window.
 pub struct ViewerView {
     files: Files,
@@ -133,7 +150,7 @@ pub struct ViewerView {
 
     held: Vec<Held>,
     /// What is being read now.
-    running: Vec<Source>,
+    running: Vec<Reading>,
     /// Neighbors that are too large to be read before they are wanted.
     too_large: Vec<Source>,
     /// Turns the picture that is shown.
@@ -216,6 +233,17 @@ impl ViewerView {
         .detach();
         cx.observe_window_visibility(window, |this, visibility, _, cx| {
             this.seen(visibility.is_visible(), cx);
+        })
+        .detach();
+        // What has the keyboard goes when another file needs other buttons, or none.
+        cx.on_focus_lost(window, |_, window, cx| {
+            let lost = window.focused(cx);
+            // Whoever gets it as planned gets it before this.
+            cx.defer_in(window, move |this, window, cx| {
+                if window.focused(cx) == lost {
+                    this.focus.focus(window, cx);
+                }
+            });
         })
         .detach();
         this.open(items, cx);
@@ -376,6 +404,17 @@ impl ViewerView {
         }
     }
 
+    /// The file at this place, counted from 0.
+    fn file_at(&self, at: usize) -> Option<Item> {
+        match &self.files {
+            Files::Given(items) => items.get(at).cloned(),
+            Files::Folder(files) => {
+                let file = files.as_ref()?.get(at)?;
+                Some(Source::File(file.clone()).into())
+            }
+        }
+    }
+
     fn has_next(&self) -> bool {
         self.neighbor(1).is_some()
     }
@@ -402,18 +441,17 @@ impl ViewerView {
     }
 
     fn go(&mut self, goal: Goal, cx: &mut Context<Self>) {
-        let last = isize::try_from(self.count()).unwrap_or(isize::MAX) - 1;
-        let at = self.position().map_or(0, |at| at as isize - 1);
-        let (by, end) = match goal {
-            Goal::Next => (1, "Last file"),
-            Goal::Previous => (-1, "First file"),
-            Goal::First => (-at, "First file"),
-            Goal::Last => (last - at, "Last file"),
-        };
         if self.count() < 2 && self.position().is_some() {
             return;
         }
-        match self.neighbor(by).filter(|_| by != 0) {
+        // The current file may be gone, and is not among them then.
+        let (item, end) = match goal {
+            Goal::Next => (self.neighbor(1), "Last file"),
+            Goal::Previous => (self.neighbor(-1), "First file"),
+            Goal::First => (self.file_at(0), "First file"),
+            Goal::Last => (self.file_at(self.count().saturating_sub(1)), "Last file"),
+        };
+        match item.filter(|item| self.current.as_ref() != Some(item)) {
             Some(item) => self.go_to(item, cx),
             // Not while the folder is still being read.
             None if self.count() > 0 => self.say(end, cx),
@@ -487,9 +525,15 @@ impl ViewerView {
             .collect();
         self.held.retain(|held| wanted.contains(&held.source));
         self.too_large.retain(|source| wanted.contains(source));
+        for reading in &self.running {
+            if !wanted.contains(&reading.source) {
+                reading.halt.set();
+            }
+        }
         for source in wanted {
             let is_known = self.held.iter().any(|held| held.source == source);
-            if is_known || self.running.contains(&source) || self.too_large.contains(&source) {
+            let is_running = self.running.iter().any(|reading| reading.source == source);
+            if is_known || is_running || self.too_large.contains(&source) {
                 continue;
             }
             let is_current = self.is_current(&source);
@@ -509,18 +553,22 @@ impl ViewerView {
 
     /// Reads this, unless it needs more than this much room.
     fn read(&mut self, source: Source, room: Option<usize>, cx: &mut Context<Self>) {
-        self.running.push(source.clone());
-        let (turn, drawer) = (self.turn_of(&source), cx.svg_renderer());
+        let halt = Halt::default();
+        self.running.push(Reading {
+            source: source.clone(),
+            halt: halt.clone(),
+        });
+        let turn = self.turn_of(&source);
         let playback = Services::global(cx).playback.clone();
         let read = cx.background_spawn({
-            let source = source.clone();
+            let (source, halt) = (source.clone(), halt.clone());
             async move {
                 if room.is_some_and(|room| !fits(&source, room)) {
                     return None;
                 }
                 // Before the contents, so that a change in between is noticed.
                 let stamp = stamp(&source);
-                let ready = prepare(&source, turn, &drawer, &playback).map_err(Arc::new);
+                let ready = prepare(&source, turn, &playback, &halt).map_err(Arc::new);
                 Some(Held {
                     source,
                     turn,
@@ -533,8 +581,12 @@ impl ViewerView {
             let held = read.await;
             // Fails when the viewer is gone.
             let _ = this.update(cx, |this, cx| {
-                this.running.retain(|other| *other != source);
+                // Before it is dropped, which gives it up as well.
+                let is_given_up = halt.is_set();
+                this.running.retain(|other| other.source != source);
                 match held {
+                    // It is read anew if it is wanted again.
+                    Some(held) if held.ready.is_err() && is_given_up => {}
                     Some(held) => this.held.push(held),
                     // It is read once it is the current one.
                     None if !this.is_current(&source) => this.too_large.push(source.clone()),
@@ -692,8 +744,7 @@ impl ViewerView {
             Act::Copy => self.copy(cx),
             Act::CopyPath => {
                 if let Some(file) = self.file() {
-                    let path = file.display().to_string();
-                    cx.write_to_clipboard(ClipboardItem::new_string(path));
+                    copy_text(file.display().to_string(), cx);
                     self.say("Path copied", cx);
                 }
             }
@@ -785,22 +836,39 @@ impl ViewerView {
         png: Task<Result<Vec<u8>, Box<dyn std::error::Error + Send + Sync>>>,
         cx: &mut Context<Self>,
     ) {
-        cx.spawn(async move |this, cx| {
-            let png = png.await;
-            // Fails when the viewer is gone.
-            let _ = this.update(cx, |this, cx| match png {
-                Ok(png) => {
-                    let picture = Image::from_bytes(ImageFormat::Png, png);
-                    cx.write_to_clipboard(ClipboardItem::new_image(&picture));
-                    this.say("Copied", cx);
-                }
-                Err(error) => {
-                    log::warn!("a picture was not copied: {error}");
-                    this.say("The picture could not be copied", cx);
-                }
+        let copying = Services::global(cx).copying.clone();
+        let copy = cx.background_spawn(async move {
+            let png = png.await.map_err(|error| error.to_string())?;
+            if copying.takes_pictures() {
+                copying.copy(&Content::new().with(PNG, png)).map(|()| None)
+            } else {
+                Ok(Some(png))
+            }
+        });
+        let view = cx.weak_entity();
+        // The window may be closed before it is there, and the process would end with it.
+        let done = async move |cx: &mut AsyncApp| {
+            let copied = copy.await;
+            cx.update(|cx| {
+                let (words, time) = match copied {
+                    Ok(png) => {
+                        if let Some(png) = png {
+                            let picture = Image::from_bytes(ImageFormat::Png, png);
+                            cx.write_to_clipboard(ClipboardItem::new_image(&picture));
+                        }
+                        ("Copied".to_owned(), NOTE)
+                    }
+                    Err(error) => {
+                        log::warn!("a picture was not copied: {error}");
+                        let why = sentence(&error);
+                        (format!("The picture could not be copied. {why}"), LONG_NOTE)
+                    }
+                };
+                // Fails when the viewer is gone.
+                let _ = view.update(cx, |view, cx| view.say_for(words, time, cx));
             });
-        })
-        .detach();
+        };
+        shell::spawn_unseen(done, cx);
     }
 
     fn show_in_folder(&mut self, cx: &mut Context<Self>) {
@@ -823,8 +891,12 @@ impl ViewerView {
 
     /// Says something for a moment.
     fn say(&mut self, words: impl Into<SharedString>, cx: &mut Context<Self>) {
+        self.say_for(words, NOTE, cx);
+    }
+
+    fn say_for(&mut self, words: impl Into<SharedString>, time: Duration, cx: &mut Context<Self>) {
         let ends = cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(NOTE).await;
+            cx.background_executor().timer(time).await;
             // Fails when the viewer is gone.
             let _ = this.update(cx, |this, cx| {
                 this.note = None;
@@ -880,11 +952,15 @@ impl ViewerView {
     }
 
     fn on_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        let is_ours = self.focus.is_focused(window);
         // While a menu is open its keys are for it.
-        if !is_ours && !self.bar.focus.contains_focused(window, cx) {
+        if window
+            .context_stack()
+            .iter()
+            .any(|it| it.contains("PopupMenu"))
+        {
             return;
         }
+        let is_ours = self.focus.is_focused(window);
         // On a button Space presses that button, and nothing else.
         if !is_ours && event.keystroke.key == "space" {
             return;

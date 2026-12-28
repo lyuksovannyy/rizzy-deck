@@ -26,8 +26,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::Duration;
 
-/// What the viewer puts before and after the controls of the player, in their row.
-pub type Around = Rc<dyn Fn(&mut Window, &mut App) -> [Vec<AnyElement>; 2]>;
+/// What the viewer puts before and after the controls of the player, in their row. It is told whether there is a video,
+/// as it cannot ask the player meanwhile.
+pub type Around = Rc<dyn Fn(bool, &mut Window, &mut App) -> [Vec<AnyElement>; 2]>;
 
 /// How pictures are turned, for the thread that they come from.
 type SharedTurn = Arc<AtomicU8>;
@@ -72,13 +73,14 @@ pub(super) fn turn_of(shared: &SharedTurn) -> Turn {
 pub(super) fn turned(picture: &Arc<RenderImage>, turn: Turn) -> Arc<RenderImage> {
     use image::imageops::{rotate90, rotate180, rotate270};
     let quarters = quarters(turn);
+    // Every picture of every video comes here, and nearly none is turned.
+    if quarters == 0 {
+        return picture.clone();
+    }
     let size = picture.size(0).map(|side| side.0 as u32);
     let pixels = picture.as_bytes(0).unwrap_or_default().to_vec();
     // The order of the colors does not matter for this.
-    let (1..4, Some(pixels)) = (
-        quarters,
-        image::RgbaImage::from_raw(size.width, size.height, pixels),
-    ) else {
+    let Some(pixels) = image::RgbaImage::from_raw(size.width, size.height, pixels) else {
         return picture.clone();
     };
     let turned = match quarters {
@@ -416,7 +418,7 @@ impl RecordingPlayer {
     /// What the viewer has around the controls.
     pub(super) fn around(&self, window: &mut Window, cx: &mut App) -> Option<[Vec<AnyElement>; 2]> {
         let around = self.file()?.around.clone();
-        Some(around(window, cx))
+        Some(around(!self.is_only_sound(), window, cx))
     }
 
     /// The choice of a sound, and whether it begins anew at its end.

@@ -14,7 +14,8 @@ use deck_media::picture::{self, MOST_DECODED, Opened, PictureError};
 use deck_media::{Levels, Source, Turn};
 use deck_recorder::RecorderError;
 use deck_recorder::takes::{Halt, Media, PictureAsk, StillError, still_size};
-use gpui_kit::{RenderImage, SvgRenderer, SvgSize};
+use gpui_kit::RenderImage;
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
@@ -46,11 +47,12 @@ pub struct ViewJob {
 }
 
 impl ViewJob {
-    /// These files.
+    /// These files, each of them once: a list is gone through by what is in it.
     pub fn of_files(files: impl IntoIterator<Item = std::path::PathBuf>) -> Self {
-        let items = files.into_iter().map(|file| Source::File(file).into());
+        let mut known = HashSet::new();
+        let files = files.into_iter().filter(|file| known.insert(file.clone()));
         Self {
-            items: items.collect(),
+            items: files.map(|file| Source::File(file).into()).collect(),
             activation: None,
         }
     }
@@ -106,27 +108,28 @@ impl Ready {
     pub fn bytes(&self) -> usize {
         match self {
             Self::Still(shown) => shown.bytes(),
-            Self::Animation(_) | Self::Clip(_) => 0,
+            Self::Animation(animation) => animation.bytes(),
+            Self::Clip(_) => 0,
         }
     }
 }
 
-/// The least that a drawing is drawn with on its longer side, in pixels, so that it stays sharp when it is enlarged.
-const DRAWING: f32 = 4096.0;
+/// The size that something may have whose file does not say it: that of a drawing.
+const UNKNOWN: (u32, u32) = (4096, 4096);
 
-/// Reads something and gets it ready to be drawn. Blocks.
+/// Reads something and gets it ready to be drawn. Blocks. `halt` ends it, as far as another program does it.
 pub fn prepare(
     source: &Source,
     turn: Turn,
-    drawer: &SvgRenderer,
     playback: &Playback,
+    halt: &Halt,
 ) -> Result<Ready, ViewError> {
     let opened = match (picture::open(source, turn), source.file()) {
         (Err(PictureError::NotHere(found)), Some(file)) => {
             if matches!(found.kind, Kind::Video | Kind::Sound) {
                 return Ok(Ready::Clip(found.kind));
             }
-            let still = playback.still(file, MOST_DECODED);
+            let still = playback.still(file, MOST_DECODED, halt);
             let still = still.map_err(|error| match error {
                 StillFailed::Still(StillError::TooLarge { width, height }) => {
                     PictureError::TooLarge { width, height }.into()
@@ -142,22 +145,25 @@ pub fn prepare(
     Ok(match opened {
         Opened::Still(levels) => Ready::Still(Arc::new(to_shown(levels))),
         Opened::Animation(animation) => Ready::Animation(animation),
-        Opened::Drawing(drawing) => {
-            let levels = draw(&drawing, drawer)?;
-            let levels = match turn {
-                Turn::NONE => levels,
-                turn => levels.turned(turn, |pixels| pixels),
-            };
-            Ready::Still(Arc::new(to_shown(levels)))
-        }
     })
 }
 
-/// Whether the pixels of something would fit into so many bytes, as far as the start of its file says.
+/// Whether something would fit into so many bytes, as far as the start of its file says: its pixels and the file, which
+/// is there as well while it is read, and for as long as an animation is.
 pub fn fits(source: &Source, room: usize) -> bool {
-    let size = size_of_picture(source).unwrap_or((DRAWING as u32, DRAWING as u32));
+    let size = size_of_picture(source).unwrap_or(UNKNOWN);
     // All the smaller copies are a third of it.
-    u64::from(size.0) * u64::from(size.1) * 16 / 3 <= room as u64
+    let pixels = u64::from(size.0) * u64::from(size.1) * 16 / 3;
+    // Videos and sounds are not read here.
+    let is_read = source
+        .file()
+        .and_then(by_name)
+        .is_none_or(|it| matches!(it.reader, Reader::Here(_)));
+    let file = source
+        .file()
+        .filter(|_| is_read)
+        .and_then(|file| file.metadata().ok());
+    pixels + file.map_or(0, |file| file.len()) <= room as u64
 }
 
 /// The size of a picture, from the start of its file alone, if it says it there.
@@ -189,27 +195,6 @@ pub fn can_be_scanned(file: &std::path::Path) -> bool {
 
 /// The most that the picture on the screen and its neighbors take together, in bytes.
 pub const MOST_HELD: usize = MOST_DECODED as usize;
-
-fn draw(drawing: &[u8], drawer: &SvgRenderer) -> Result<Levels, PictureError> {
-    let damaged = |error: &dyn std::fmt::Display| PictureError::Damaged(error.to_string());
-    let shapes = drawer.parse_svg(drawing).map_err(|error| damaged(&error))?;
-    let at = |scale: f32| {
-        // GPUI draws twice as many pixels as it is asked for.
-        let scale = SvgSize::ScaleFactor(scale / gpui_kit::SMOOTH_SVG_SCALE_FACTOR);
-        let drawn = drawer.render_parsed(&shapes, scale);
-        drawn.map_err(|error| damaged(&error))
-    };
-    // Nothing else tells the size it asks for.
-    let small = at(1.0)?;
-    let size = small.size(0).map(|side| side.0 as u32);
-    let scale = DRAWING / size.width.max(size.height).max(1) as f32;
-    let drawn = if scale > 1.0 { at(scale)? } else { small };
-    let of = drawn.size(0).map(|side| side.0 as u32);
-    let pixels = drawn.as_bytes(0).unwrap_or_default().to_vec();
-    let mut levels = Levels::cut_bgra((of.width, of.height), pixels);
-    levels.size = (size.width.max(1), size.height.max(1));
-    Ok(levels)
-}
 
 /// Makes pictures of GPUI of the pieces. Their bytes are in its order already.
 pub fn to_shown(levels: Levels) -> Shown {
@@ -305,4 +290,41 @@ pub struct Stamp(u64, Option<SystemTime>);
 pub fn stamp(source: &Source) -> Option<Stamp> {
     let about = source.file()?.metadata().ok()?;
     Some(Stamp(about.len(), about.modified().ok()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    // GPUI has a `test` of its own.
+    use core::prelude::v1::test;
+    use image::codecs::gif::GifEncoder;
+    use image::{Frame, RgbaImage};
+
+    /// An animation of two tiny pictures in a file that is far longer than they need.
+    fn long_animation() -> Vec<u8> {
+        let mut data = Vec::new();
+        let mut encoder = GifEncoder::new(&mut data);
+        for _ in 0..2 {
+            encoder
+                .encode_frame(Frame::new(RgbaImage::new(4, 4)))
+                .unwrap();
+        }
+        drop(encoder);
+        data.resize(1 << 20, 0);
+        data
+    }
+
+    #[test]
+    fn the_file_of_an_animation_counts() {
+        let folder = tempfile::tempdir().unwrap();
+        let file = folder.path().join("a.gif");
+        std::fs::write(&file, long_animation()).unwrap();
+        let source = Source::File(file);
+        assert!(!fits(&source, 1 << 20));
+        assert!(fits(&source, (1 << 20) + 1000));
+        let Ok(Opened::Animation(animation)) = picture::open(&source, Turn::NONE) else {
+            panic!("an animation");
+        };
+        assert_eq!(Ready::Animation(animation).bytes(), 1 << 20);
+    }
 }

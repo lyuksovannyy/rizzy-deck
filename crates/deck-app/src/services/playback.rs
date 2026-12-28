@@ -300,16 +300,15 @@ impl Playback {
     }
 
     /// Reads a picture in a format that needs ffmpeg. `most` is how many bytes its pixels may take. Not for the main
-    /// thread.
-    pub fn still(&self, file: &Path, most: u64) -> Result<Still, StillFailed> {
-        let halt = Halt::default();
+    /// thread. `halt` ends it, with [`RecorderError::Closed`].
+    pub fn still(&self, file: &Path, most: u64, halt: &Halt) -> Result<Still, StillFailed> {
         let closed = || StillError::from(RecorderError::Closed);
         // Dropped last, when the file is closed.
         let _reads = (self.0.reading)
-            .begin(folder_of(file), &halt)
+            .begin(folder_of(file), halt)
             .ok_or_else(closed)?;
         let system = self.system()?;
-        Ok((system.still)(file, most, &halt)?)
+        Ok((system.still)(file, most, halt)?)
     }
 
     /// The moving preview of a recording, as soon as it is there: at once if it was made before. Two are made

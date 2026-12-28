@@ -47,9 +47,9 @@ impl ViewerView {
         }
         let services = Services::global(cx).clone();
         let view = cx.weak_entity();
-        let around: Around = Rc::new(move |_, cx| {
+        let around: Around = Rc::new(move |has_video, _, cx| {
             // Fails when the viewer is gone, and this with the next picture.
-            let around = view.update(cx, Self::buttons_around);
+            let around = view.update(cx, |view, cx| view.buttons_around(has_video, cx));
             around.unwrap_or_default()
         });
         let how = (self.turn_of(source), self.loops);
@@ -125,18 +125,15 @@ impl ViewerView {
         player.update(cx, |player, cx| player.press(press, is_held, window, cx))
     }
 
-    /// The buttons before and after those of the player.
-    fn buttons_around(&mut self, cx: &mut Context<Self>) -> [Vec<AnyElement>; 2] {
+    /// The buttons before and after those of the player, which is being drawn and so tells whether it `has_video`.
+    fn buttons_around(&mut self, has_video: bool, cx: &mut Context<Self>) -> [Vec<AnyElement>; 2] {
         let mut before = Vec::new();
         if self.count() > 1 {
             before = self.next_buttons(cx);
         }
         let mut after = Vec::new();
-        if self
-            .clip
-            .as_ref()
-            .is_some_and(|clip| clip.kind == Kind::Video)
-        {
+        let is_video = (self.clip.as_ref()).is_some_and(|clip| clip.kind == Kind::Video);
+        if has_video && is_video {
             after = self.turn_buttons(cx);
         }
         after.push(self.full_screen_button(cx));

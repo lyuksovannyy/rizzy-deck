@@ -33,7 +33,7 @@ impl Kind {
 pub enum Reader {
     /// This crate.
     Here(ImageFormat),
-    /// It is drawn from lines and shapes, which the toolkit of the application does.
+    /// This crate, which draws it from lines and shapes.
     Drawing,
     /// An external program.
     Ffmpeg,

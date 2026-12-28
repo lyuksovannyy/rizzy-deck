@@ -18,14 +18,17 @@ use std::time::{Duration, Instant};
 
 /// The size without a picture, in design pixels.
 const SIZE: (f32, f32) = (900.0, 640.0);
-/// The size with the smallest picture, in pixels of the window.
-const LEAST: Size<Pixels> = size(px(480.0), px(360.0));
+/// The size with the smallest picture, in pixels of the window. The menu of a picture fits into it.
+const LEAST: Size<Pixels> = size(px(480.0), px(420.0));
 /// The smallest that the user can make it, in design pixels.
 const MIN_SIZE: (f32, f32) = (360.0, 260.0);
 /// The most of the screen that a new window takes.
 const SHARE: f32 = 0.8;
 /// How long a window waits for the size of what it shows. Looking into a video may take longer.
 const PATIENCE: Duration = Duration::from_millis(500);
+/// How long after it was asked for a window may still get another size, as Wayland tells late how many pixels of the
+/// screen one of the window has.
+const SETTLES: Duration = Duration::from_secs(3);
 /// The height of the title bar, in pixels of the window.
 const TITLE: Pixels = px(34.0);
 
@@ -196,8 +199,12 @@ pub(super) fn show(job: ViewJob, cx: &mut App) {
         };
         let first_items = items.clone();
         let opened = cx.update(|cx| {
-            let size = size.unwrap_or_else(|| first_size(picture, cx));
-            open(id, items, activation, size, asked, cx)
+            let first = First {
+                size: size.unwrap_or_else(|| first_size(picture, 1.0, cx)),
+                picture: picture.filter(|_| size.is_none()),
+                asked,
+            };
+            open(id, items, activation, first, cx)
         });
         let opened = opened.await;
         cx.update(|cx| {
@@ -224,8 +231,19 @@ pub(super) fn show(job: ViewJob, cx: &mut App) {
     .detach();
 }
 
-/// As large as the picture at full size, within limits.
-fn first_size(picture: Option<(u32, u32)>, cx: &App) -> Size<Pixels> {
+/// How a window begins.
+#[derive(Clone, Copy)]
+struct First {
+    size: Size<Pixels>,
+    /// The size of the picture that it is made for, unless the user has chosen the size of these windows.
+    picture: Option<(u32, u32)>,
+    /// When it was asked for.
+    asked: Instant,
+}
+
+/// As large as the picture at full size, within limits. One pixel of the window has `scale` pixels of the screen, and of
+/// the picture, in each direction.
+fn first_size(picture: Option<(u32, u32)>, scale: f32, cx: &App) -> Size<Pixels> {
     let Some((width, height)) = picture else {
         return theme::window_size(SIZE, cx);
     };
@@ -238,7 +256,7 @@ fn first_size(picture: Option<(u32, u32)>, cx: &App) -> Size<Pixels> {
     let screen = screens.reduce(|a, b| a.min(&b));
     let shadow = palette_window::SHADOW * 2.0;
     let around = size(px(shadow), TITLE + px(shadow));
-    let wanted = size(px(width as f32), px(height as f32)) + around;
+    let wanted = size(px(width as f32 / scale), px(height as f32 / scale)) + around;
     let most = screen.map_or(theme::window_size(SIZE, cx), |screen| {
         screen.map(|side| side * SHARE)
     });
@@ -249,12 +267,11 @@ fn open(
     id: u64,
     items: Vec<Item>,
     activation: Option<String>,
-    size: Size<Pixels>,
-    asked: Instant,
+    begins: First,
     cx: &mut App,
 ) -> Task<Result<WindowHandle<Root>>> {
     let options = WindowOptions {
-        window_bounds: Some(WindowBounds::centered(None, size, cx)),
+        window_bounds: Some(WindowBounds::centered(None, begins.size, cx)),
         window_min_size: Some(theme::window_size(MIN_SIZE, cx)),
         window_background: theme::window_background(cx),
         app_id: Some(APP_ID.to_owned()),
@@ -279,12 +296,25 @@ fn open(
             }
         })
         .detach();
-        log_when_shown(&view, asked, window, cx);
+        log_when_shown(&view, begins.asked, window, cx);
         view.focus_handle(cx).focus(window, cx);
         if activation.is_some() {
             bring_to_front(window, activation.as_deref());
         }
-        let first = window.viewport_size();
+        let mut ours = vec![window.viewport_size()];
+        // One pixel of the picture is one of the screen, and only the window knows how many of these it has.
+        let mut fitted = 1.0;
+        let mut fit = move |ours: &mut Vec<Size<Pixels>>, window: &mut Window, cx: &mut App| {
+            let scale = window.scale_factor();
+            if scale == fitted || begins.picture.is_none() || begins.asked.elapsed() > SETTLES {
+                return;
+            }
+            fitted = scale;
+            let size = first_size(begins.picture, scale, cx);
+            ours.push(size);
+            window.resize(size);
+        };
+        fit(&mut ours, window, cx);
         cx.new(|cx| {
             // What is typed here is not read.
             let is_active = window.is_window_active();
@@ -298,9 +328,12 @@ fn open(
             })
             .detach();
             cx.observe_window_bounds(window, move |_, window, cx| {
-                if let WindowBounds::Windowed(bounds) = window.window_bounds()
-                    && bounds.size != first
-                {
+                let WindowBounds::Windowed(bounds) = window.window_bounds() else {
+                    return;
+                };
+                if ours.contains(&bounds.size) {
+                    fit(&mut ours, window, cx);
+                } else {
                     all(cx).size = Some(bounds.size);
                 }
             })

@@ -7,6 +7,7 @@
 //! | [`picture`] | Reading a picture, upright and with limits |
 //! | [`levels`] | The pixels of a picture in several sizes, cut into pieces that a graphics card takes |
 //! | [`animation`] | The pictures of an animation with their times |
+//! | [`drawing`] | Drawing the shapes of an SVG, which gets nothing but its own file |
 //! | [`recent`] | The files that were opened last |
 //! | [`any_path`] | Paths that need not be Unicode, in a file or a message |
 //!
@@ -17,6 +18,7 @@
 
 pub mod animation;
 pub mod any_path;
+pub mod drawing;
 pub mod folder;
 pub mod kind;
 pub mod levels;

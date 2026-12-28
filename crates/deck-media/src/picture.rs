@@ -1,6 +1,7 @@
 //! Reading pictures.
 
 use crate::animation::Animation;
+use crate::drawing;
 use crate::kind::{self, FileType, HEAD, Reader};
 use crate::levels::{Levels, Turn};
 use image::codecs::png::PngDecoder;
@@ -118,8 +119,9 @@ pub enum PictureError {
     /// The file is longer than any that is read.
     #[error("the file is too long")]
     TooLong,
-    /// It looks like a picture, but is not a whole one.
-    #[error("the picture is damaged: {0}")]
+    /// It looks like a picture, but is not a whole one. What is said about it may quote the file, so it is for the user
+    /// and in no message of this error.
+    #[error("the picture is damaged")]
     Damaged(String),
     /// Something else is wrong with the file.
     #[error("the file cannot be read: {0}")]
@@ -149,16 +151,14 @@ pub enum Opened {
     Still(Levels),
     /// One that moves, which is not read yet.
     Animation(Animation),
-    /// A drawing in the format SVG, whose shapes the toolkit of the application draws.
-    Drawing(Arc<[u8]>),
 }
 
-/// Reads a picture, upright and turned from there. A drawing and an animation are not turned yet.
+/// Reads a picture, upright and turned from there. An animation is not turned yet.
 pub fn open(source: &Source, turn: Turn) -> Result<Opened, PictureError> {
     let (found, data) = source.read()?;
     let format = match found.reader {
         Reader::Here(format) => format,
-        Reader::Drawing => return Ok(Opened::Drawing(data)),
+        Reader::Drawing => return Ok(Opened::Still(drawing::draw(&data)?.turned(turn, |it| it))),
         Reader::Ffmpeg => return Err(PictureError::NotHere(found)),
     };
     let still = match format {
@@ -203,7 +203,7 @@ pub fn measure(source: &Source) -> Option<(u32, u32)> {
     }
 }
 
-fn size_of(contents: impl BufRead + Seek, found: &FileType) -> Option<(u32, u32)> {
+pub(crate) fn size_of(contents: impl BufRead + Seek, found: &FileType) -> Option<(u32, u32)> {
     let Reader::Here(format) = found.reader else {
         return None;
     };
@@ -282,7 +282,7 @@ fn head(file: &mut File) -> io::Result<Vec<u8>> {
 /// Reads a file, but one that cannot be shown only as far as is needed to know that.
 fn read(path: &Path) -> Result<(&'static FileType, Arc<[u8]>), PictureError> {
     let mut file = open_file(path)?;
-    let mut contents = head(&mut file)?;
+    let contents = head(&mut file)?;
     let found = kind::of(&contents, path).ok_or(PictureError::Unknown)?;
     let most = match found.reader {
         Reader::Here(_) => MOST_BYTES,
@@ -293,11 +293,26 @@ fn read(path: &Path) -> Result<(&'static FileType, Arc<[u8]>), PictureError> {
     if length > most {
         return Err(PictureError::TooLong);
     }
-    contents.reserve_exact((length as usize).saturating_sub(contents.len()));
-    // It may be written to at this moment, and grow.
-    let rest = most.saturating_sub(contents.len() as u64);
-    file.take(rest).read_to_end(&mut contents)?;
-    Ok((found, contents.into()))
+    // At its place from the start: the file may be large, and would be here twice while it is moved there.
+    let mut whole: Arc<[u8]> = std::iter::repeat_n(0, length as usize).collect();
+    let mut len = contents.len().min(whole.len());
+    // Nobody else has it yet.
+    if let Some(whole) = Arc::get_mut(&mut whole) {
+        whole[..len].copy_from_slice(&contents[..len]);
+        while len < whole.len() {
+            match file.read(&mut whole[len..]) {
+                Ok(0) => break,
+                Ok(more) => len += more,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
+    if len < whole.len() {
+        // It has become shorter at this moment. What is added to it is seen the next time.
+        whole = whole[..len].into();
+    }
+    Ok((found, whole))
 }
 
 #[cfg(test)]
@@ -462,8 +477,10 @@ pub(crate) mod tests {
         let photo = file("e.png", &photo(6));
         assert_eq!(opened(&photo).unwrap().dimensions(), (32, 48));
         assert_eq!(measure(&photo), Some((32, 48)));
-        let drawing = open(&file("f.svg", b"<svg/>"), Turn::NONE);
-        assert!(matches!(drawing, Ok(Opened::Drawing(data)) if *data == *b"<svg/>"));
+        let long = vec![7; 3 * HEAD];
+        let long = [&b"GIF89a"[..], &long].concat();
+        let (_, read) = file("f.gif", &long).read().unwrap();
+        assert!(*read == *long);
     }
 
     #[cfg(unix)]

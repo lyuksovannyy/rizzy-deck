@@ -100,9 +100,14 @@ impl ViewerView {
         }
     }
 
-    /// Moves along a picture that is larger than the stage. False if it is not.
+    /// Moves along a picture that is larger than the stage in this direction. False if it is not.
     pub(super) fn pan_step(&mut self, (x, y): (i8, i8), cx: &mut Context<Self>) -> bool {
-        let is_larger = self.is_larger();
+        let overflows = self.shown.as_ref().map(|shown| {
+            let (size, room) = (size_of(shown), self.room());
+            self.placement.overflows(size, room)
+        });
+        let is_larger = overflows
+            .is_some_and(|(is_wider, is_higher)| (x != 0 && is_wider) || (y != 0 && is_higher));
         if is_larger {
             let room = self.room();
             let step = |way: i8, room: f32| f32::from(way) * room * KEY_STEP;

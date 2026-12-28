@@ -289,9 +289,9 @@ fn halve(
     let pixels = pixels.as_chunks::<4>().0;
     let width = width as usize;
     let mut smaller = Vec::with_capacity(half.0 as usize * half.1 as usize * 4);
-    let rows: Vec<&[[u8; 4]]> = pixels.chunks_exact(width).collect();
-    for pair in rows.chunks(2) {
-        let (upper, lower) = (pair[0], pair[pair.len() - 1]);
+    // Without a list of the rows, which would take more than the pixels of a picture that is one of them wide.
+    for pair in pixels.chunks(width * 2) {
+        let (upper, lower) = (&pair[..width], &pair[pair.len() - width..]);
         for (up, down) in upper.chunks(2).zip(lower.chunks(2)) {
             let four = [up[0], up[up.len() - 1], down[0], down[down.len() - 1]];
             let mix = match is_transparent {
@@ -441,6 +441,21 @@ mod tests {
         assert_eq!(width(500.0), 500);
         assert_eq!(width(251.0), 500);
         assert_eq!(width(3.0), 125);
+    }
+
+    #[test]
+    fn a_picture_of_one_column_is_halved_like_any_other() {
+        let gray = |y: u32| (y % 200) as u8;
+        let column = RgbaImage::from_fn(1, 301, |_, y| Rgba([gray(y), 0, 0, 255]));
+        let cut = Levels::cut(column);
+        let sizes: Vec<_> = cut.levels.iter().map(|level| level.size).collect();
+        assert_eq!(sizes, [(1, 301), (1, 151), (1, 76)]);
+        let reds: Vec<u8> = (cut.levels[1].pieces[0].pixels.as_chunks::<4>().0.iter())
+            .map(|pixel| pixel[2])
+            .collect();
+        // The sum of both is odd, and is rounded up. The last row counts twice.
+        assert_eq!(reds[..3], [1, 3, 5]);
+        assert_eq!(reds[150], gray(300));
     }
 
     #[test]

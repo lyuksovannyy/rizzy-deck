@@ -841,6 +841,25 @@ mod private_session {
         assert_eq!(formats, Content::text("saved").offered());
     }
 
+    /// As the viewer uses it, which does not watch the clipboard.
+    #[test]
+    #[ignore = "replaces the clipboard: run it with scripts/clipboard-session.sh"]
+    fn a_picture_is_there_until_something_else_is_copied() {
+        let (viewer, other) = (open(), open());
+        let picture = Content::new().with("image/png", *b"a picture");
+        let put = viewer.set(&picture, false).unwrap();
+        let found = open().current().unwrap().content;
+        assert_eq!(
+            found.get("image/png").map(|it| &**it),
+            Some(&b"a picture"[..])
+        );
+        assert!(viewer.has(put));
+        other.set(&Content::text("other"), false).unwrap();
+        // The compositor tells the old owner a moment later.
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!viewer.has(put));
+    }
+
     #[test]
     #[ignore = "replaces the clipboard: run it with scripts/clipboard-session.sh"]
     fn the_program_that_pasted_cannot_offer_it_either() {

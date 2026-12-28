@@ -126,6 +126,12 @@ impl Backends {
                 } = &paths;
                 Ok(Arc::new(Readers::of_this_system(data_dir, cache_dir)))
             })),
+            clipboard_history: Some(Arc::new(|| {
+                let backend = deck_clipboard::backend::open();
+                backend
+                    .map(Arc::from)
+                    .map_err(|error| clipboard_error(&error))
+            })),
             ..Self::none()
         }
     }
@@ -135,6 +141,7 @@ impl Backends {
         let Self {
             playback,
             text_reader,
+            clipboard_history,
             ..
         } = Self::viewing(services);
         let paths = services.paths.clone();
@@ -202,12 +209,7 @@ impl Backends {
             input: Some(Arc::new(input)),
             windows: Some(Arc::new(windows)),
             clipboard: Some(Arc::new(deck_input::copy_without_focus)),
-            clipboard_history: Some(Arc::new(|| {
-                let backend = deck_clipboard::backend::open();
-                backend
-                    .map(Arc::from)
-                    .map_err(|error| clipboard_error(&error))
-            })),
+            clipboard_history,
             layouts: Some(Arc::new(|| {
                 let backend = deck_input::layouts::open();
                 (backend.map(Arc::from)).map_err(|error| input_error(ServiceId::Input, &error))

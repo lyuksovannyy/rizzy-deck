@@ -5,7 +5,9 @@ use crate::picture::{PictureError, check_size, limits};
 use image::codecs::gif::GifDecoder;
 use image::codecs::png::PngDecoder;
 use image::codecs::webp::WebPDecoder;
-use image::{AnimationDecoder as _, DynamicImage, Frames, ImageDecoder as _, ImageFormat, Rgba};
+use image::{
+    AnimationDecoder as _, DynamicImage, Frames, ImageDecoder as _, ImageFormat, Limits, Rgba,
+};
 use std::io::Cursor;
 use std::sync::Arc;
 use std::time::Duration;
@@ -44,6 +46,7 @@ pub struct Frame {
 
 impl Animation {
     pub(crate) fn new(data: Arc<[u8]>, format: ImageFormat) -> Result<Self, PictureError> {
+        // The pictures of a GIF may be larger than the whole, and are only checked while it plays.
         let (width, height) = match format {
             ImageFormat::Gif => GifDecoder::new(Cursor::new(&data))?.dimensions(),
             ImageFormat::WebP => WebPDecoder::new(Cursor::new(&data))?.dimensions(),
@@ -60,6 +63,11 @@ impl Animation {
     /// The size at which it is shown at 100 %.
     pub fn size(&self) -> (u32, u32) {
         self.size
+    }
+
+    /// How much memory it takes before it is played: that of its file.
+    pub fn bytes(&self) -> usize {
+        self.data.len()
     }
 
     /// Hands out the pictures, turned, one after the other and round after round, beginning at the place `from`. It
@@ -107,12 +115,21 @@ impl Animation {
         }
     }
 
+    /// Room for what is seen so far and for the next picture, and for one part of a picture as the file has it, which
+    /// may claim any size.
+    fn limits_of_gif(&self) -> Limits {
+        let whole = u64::from(self.size.0) * u64::from(self.size.1) * 4;
+        let mut limits = limits();
+        limits.max_alloc = Some(2 * whole + MOST_OF_ONE);
+        limits
+    }
+
     fn frames(&self) -> Result<Frames<'_>, PictureError> {
         let data = Cursor::new(&*self.data);
         Ok(match self.format {
             ImageFormat::Gif => {
                 let mut decoder = GifDecoder::new(data)?;
-                decoder.set_limits(limits())?;
+                decoder.set_limits(self.limits_of_gif())?;
                 decoder.into_frames()
             }
             ImageFormat::WebP => {
@@ -213,6 +230,19 @@ mod tests {
         let animation = animation(gif(&[(RED, 50)]));
         assert_eq!(played(&animation, 0, 99), [(0, 50, true)]);
         assert_eq!(played(&animation, 3, 99), [(0, 50, true)]);
+    }
+
+    #[test]
+    fn a_part_that_is_far_larger_than_the_whole_is_not_read() {
+        let side = 19_000_u16.to_le_bytes();
+        let start = b"GIF89a\x01\0\x01\0\x80\0\0\xff\0\0\0\0\0\x2c\0\0\0\0";
+        let end = b"\0\x02\x02\x4c\x01\0\x3b";
+        let large = animation([&start[..], &side, &side, end].concat());
+        assert_eq!(large.size(), (1, 1));
+        let Err(PictureError::Damaged(why)) = large.play(Turn::NONE, 0, |_| true) else {
+            panic!("it was read");
+        };
+        assert!(why.to_lowercase().contains("limit"), "{why}");
     }
 
     #[test]
