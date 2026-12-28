@@ -31,6 +31,7 @@ mod copying;
 mod deliver;
 mod diagnostics;
 mod discord_channels;
+mod edits;
 mod emoji;
 mod experimental;
 mod exports;
@@ -89,6 +90,7 @@ pub(crate) use deliver::deliver_fixed;
 pub use deliver::{Delivery, deliver};
 pub use diagnostics::{Diagnostic, Diagnostics, Severity};
 pub use discord_channels::DiscordChannels;
+pub use edits::{Busy, Edits, Known, RenameError};
 pub use emoji::{Emoji, EmojiSettings, StyleRows};
 pub use experimental::ExperimentalSettings;
 pub use exports::{Export, ExportId, ExportState, ExportWork, Exports};
@@ -300,6 +302,8 @@ pub struct Services {
     pub emoji: Emoji,
     /// The files that were opened in the viewer.
     pub recent: Recent,
+    /// The trash, and what is kept about files that were edited.
+    pub edits: Edits,
     /// Which program the system opens files with.
     pub associations: Arc<dyn Associations>,
     /// Extensions.
@@ -404,6 +408,7 @@ impl Services {
         let extensions = Extensions::new(&diagnostics, requests.clone(), &states);
         // Registers the section "palette", with the engines and browsers there are.
         let (palette, rates) = palette(settings.clone(), commands.clone(), &paths);
+        let edits = Edits::new(&paths, &diagnostics);
         let recent = Recent::new(&settings, &diagnostics, &states);
         let finder = Finder::new(palette, rates, &extensions, &recent, &paths);
         let media = Media::new(&settings, &diagnostics, &audio, &states);
@@ -447,6 +452,7 @@ impl Services {
             radial: Radial::new(&settings, &diagnostics, requests.clone(), &states),
             emoji: Emoji::new(&settings, &diagnostics, &states),
             recent,
+            edits,
             associations: Arc::new(NoAssociations),
             scan: Scan::new(&settings, &states),
             songs: Songs::new(&settings, &audio, &diagnostics, &states),
@@ -522,6 +528,7 @@ impl Services {
                 playback.finish(STOP_LIMIT);
             });
         }
+        self.edits.start(backends.trash.take(), &self.lifecycle);
         // The rest opens one of its own, for the history.
         if let Some(open) = &backends.clipboard_history {
             self.copying.set(open.clone());
@@ -591,6 +598,7 @@ impl Services {
             plugin,
             recorder,
             playback: _,
+            trash: _,
             camera,
             input,
             windows,

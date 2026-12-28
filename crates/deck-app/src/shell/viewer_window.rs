@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 /// The size without a picture, in design pixels.
 const SIZE: (f32, f32) = (900.0, 640.0);
 /// The size with the smallest picture, in pixels of the window. The menu of a picture fits into it.
-const LEAST: Size<Pixels> = size(px(480.0), px(420.0));
+const LEAST: Size<Pixels> = size(px(480.0), px(540.0));
 /// The smallest that the user can make it, in design pixels.
 const MIN_SIZE: (f32, f32) = (360.0, 260.0);
 /// The most of the screen that a new window takes.

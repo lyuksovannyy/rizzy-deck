@@ -63,6 +63,9 @@ pub const KEYS: &[(&BuiltinKey, When, Act)] = &[
     (&all::COPY_FILE_PATH, When::Always, Act::CopyPath),
     (&all::OPEN_FILE, When::Always, Act::Open),
     (&all::SHOW_IN_FOLDER, When::Always, Act::ShowInFolder),
+    (&all::RENAME_SHOWN, When::Always, Act::Rename),
+    (&all::DELETE_SHOWN, When::Always, Act::Delete),
+    (&all::UNDO_SHOWN, When::Always, Act::Undo),
     (&all::CLOSE_VIEWER, When::Always, Act::Close),
     (&all::LEAVE_VIEWER, When::Always, Act::Back),
 ];

@@ -430,6 +430,9 @@ builtin_keys! {
     COPY_FILE_PATH: Viewer, "Mod+Shift+C", "Copy path";
     OPEN_FILE: Viewer, "Mod+O", "Open file";
     SHOW_IN_FOLDER: Viewer, "Mod+Enter", "Show in folder";
+    RENAME_SHOWN: Viewer, "F2", "Rename";
+    DELETE_SHOWN: Viewer, "Delete", "Move to the trash";
+    UNDO_SHOWN: Viewer, "Mod+Z", "Undo";
     CLOSE_VIEWER: Viewer, "Mod+W", "Close window";
     LEAVE_VIEWER: Viewer, "Escape", "One step back";
 
@@ -753,7 +756,7 @@ mod tests {
         let detail = describe(keys::parse("F2").unwrap(), None, ALL).unwrap();
         assert_eq!(
             detail.detail,
-            "In this app F2 was for Rename (Mixer, AI, Soundboard, Recorder, Media). Remove this \
+            "In this app F2 was for Rename (Mixer, AI, Soundboard, Recorder, Media, viewer). Remove this \
              shortcut or choose other keys to get it back."
         );
         assert_eq!(

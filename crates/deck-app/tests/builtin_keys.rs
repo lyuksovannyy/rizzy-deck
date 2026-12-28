@@ -1300,7 +1300,7 @@ fn the_recorder_knows_its_keys_with_their_modifiers(cx: &mut TestAppContext) {
     assert!(stage.shows("scene-name"));
 }
 
-const F2: &str = "In this app F2 was for Rename (Mixer, AI, Soundboard, Recorder, Media). Remove \
+const F2: &str = "In this app F2 was for Rename (Mixer, AI, Soundboard, Recorder, Media, viewer). Remove \
                   this shortcut or choose other keys to get it back.";
 
 #[gpui_kit::test]

@@ -34,6 +34,14 @@ pub enum Act {
     Copy,
     CopyPath,
     ShowInFolder,
+    /// Asks for another name for the file.
+    Rename,
+    /// Moves the file into the trash.
+    Delete,
+    /// Takes back what was done last to a file.
+    Undo,
+    /// Shows the recording that the file belongs to.
+    OpenInMedia,
     /// Reads the text or the code in the picture.
     Read(Wanted),
     /// Makes it larger or smaller by one step.
@@ -70,6 +78,8 @@ pub struct Offer {
     pub key: Option<&'static BuiltinKey>,
     /// Whether it is how things are now, for what can be that.
     pub is_on: bool,
+    /// Why it is impossible now.
+    pub why_not: Option<&'static str>,
 }
 
 impl Offer {
@@ -79,11 +89,16 @@ impl Offer {
             act,
             key: key_of(act),
             is_on: false,
+            why_not: None,
         }
     }
 
     fn on(self, is_on: bool) -> Self {
         Self { is_on, ..self }
+    }
+
+    fn unless(self, why_not: Option<&'static str>) -> Self {
+        Self { why_not, ..self }
     }
 }
 
@@ -151,6 +166,19 @@ impl ViewerView {
             false => "Full Screen",
         };
         groups.push(vec![Offer::new(full, Act::FullScreen)]);
+        let mut change = Vec::new();
+        if self.file().is_some() && !self.is_gone() {
+            let why_not = self.why_not_touch();
+            change.push(Offer::new("Rename\u{2026}", Act::Rename).unless(why_not));
+            change.push(Offer::new("Move to Trash", Act::Delete).unless(why_not));
+            if self.listed_recording(cx).is_some() {
+                change.push(Offer::new("Open in Media", Act::OpenInMedia));
+            }
+        }
+        if let Some(way) = self.ways.last() {
+            change.push(Offer::new(way.title(), Act::Undo));
+        }
+        groups.push(change);
         groups.push(vec![Offer::new(format!("Open {APP_NAME}"), Act::OpenDeck)]);
         groups.retain(|group| !group.is_empty());
         groups
@@ -185,7 +213,9 @@ pub(super) fn fill(
         for offer in group {
             let act = offer.act;
             let key = offer.key.and_then(|key| key.shown(cx));
-            let item = keyed_item(offer.title, key).checked(offer.is_on);
+            let item = keyed_item(offer.title, key)
+                .checked(offer.is_on)
+                .disabled(offer.why_not.is_some());
             menu = menu.item(does(view, item, move |view, window, cx| {
                 view.perform(act, window, cx);
             }));

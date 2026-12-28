@@ -7,6 +7,7 @@
 //! | `picture` | Where the picture is on it, and drawing it |
 //! | `animation` | Which picture of an animation is shown |
 //! | `playing` | Videos and sounds, with the player of the recordings |
+//! | `files` | Deleting and renaming, and the way back |
 //! | `bar` | The buttons over the picture, which go when nobody needs them |
 //! | `menu`, `keys` | Everything that can be done, for the menu, the buttons and the keys |
 //! | `states` | What there is in place of a picture |
@@ -16,6 +17,7 @@
 
 mod animation;
 mod bar;
+mod files;
 mod keys;
 mod menu;
 pub mod picture;
@@ -29,12 +31,13 @@ pub use menu::{Act, Goal};
 pub use picture::Zoom;
 pub(crate) use stage::drop_target;
 
-use crate::pages::media::press_for_file;
+use crate::pages::Page as _;
+use crate::pages::media::{MediaPage, TAKE_PART, press_for_file};
 use crate::scan;
 use crate::services::viewer::{
     Item, MOST_HELD, Ready, Shown, Stamp, ViewError, ViewJob, fits, png_of, prepare, stamp, turned,
 };
-use crate::services::{Request, ScanJob, ScanSource, Services, copy_text, sentence};
+use crate::services::{Known, Request, ScanJob, ScanSource, Services, copy_text, sentence};
 use crate::shell;
 use crate::system::activation;
 use crate::theme::{ActiveTokens as _, text, u};
@@ -45,9 +48,12 @@ use deck_clipboard::content::{Content, PNG};
 use deck_clipboard::{Entry, Kind};
 use deck_media::folder;
 use deck_media::kind::{self, FileType};
-use deck_media::{PictureError, Source, Turn};
+use deck_media::save::is_same_file;
+use deck_media::{PictureError, Source, Turn, names};
 use deck_palette::open::OpenError;
+use deck_recorder::RecorderSettings;
 use deck_recorder::takes::Halt;
+use files::{UNDO_NOTE, WayBack};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::menu::DropdownMenu as _;
 use gpui_kit::component::{Sizable as _, TitleBar};
@@ -76,6 +82,14 @@ const MOST_AT_ONCE: usize = 2;
 pub enum ViewerEvent {
     /// The user is done with it.
     Close,
+}
+
+/// Something that is said for a while.
+struct Note {
+    words: SharedString,
+    /// Whether it is about something that can be taken back.
+    has_undo: bool,
+    _ends: Task<()>,
 }
 
 /// What is on the stage.
@@ -146,6 +160,13 @@ pub struct ViewerView {
     placement: Placement,
     /// The file that somebody wanted, until it is shown and remembered as such. Those that are gone through are not.
     asked: Option<PathBuf>,
+    /// What there is to know about the file that is shown, once somebody has looked.
+    known: Option<(PathBuf, Known)>,
+    looking: Option<Task<()>>,
+    /// What can be taken back, the last thing at the end.
+    ways: Vec<WayBack>,
+    /// A file is being deleted, renamed or brought back.
+    is_moving: bool,
     /// How the user has turned pictures while this window was open. Nothing of it is written to their files.
     turns: Vec<(Source, Turn)>,
 
@@ -160,7 +181,7 @@ pub struct ViewerView {
     listing: Option<Task<()>>,
 
     bar: Bar,
-    note: Option<(SharedString, Task<()>)>,
+    note: Option<Note>,
     is_full: bool,
     /// Whether files are dragged over the window.
     is_target: bool,
@@ -206,6 +227,10 @@ impl ViewerView {
             loops: false,
             placement: Placement::default(),
             asked: None,
+            known: None,
+            looking: None,
+            ways: Vec::new(),
+            is_moving: false,
             turns: Vec::new(),
             held: Vec::new(),
             running: Vec::new(),
@@ -265,6 +290,7 @@ impl ViewerView {
                 self.current = None;
                 self.shown = None;
                 self.state = State::Empty;
+                self.look_up(cx);
                 cx.notify();
             }
             [
@@ -356,6 +382,7 @@ impl ViewerView {
         if let (Files::Folder(Some(_)), Some(file)) = (&self.files, current.source.file()) {
             self.list(file.to_owned(), cx);
         }
+        self.look_up(cx);
         let sources: Vec<_> = self.held.iter().map(|held| held.source.clone()).collect();
         let look = cx.background_spawn(async move {
             let stamps = sources.into_iter().map(|source| {
@@ -479,6 +506,7 @@ impl ViewerView {
         self.held
             .retain(|held| held.ready.is_ok() || held.source != item.source);
         self.current = Some(item);
+        self.look_up(cx);
         self.wait(cx);
         self.show_held(cx);
         self.read_more(cx);
@@ -750,6 +778,10 @@ impl ViewerView {
                 }
             }
             Act::ShowInFolder => self.show_in_folder(cx),
+            Act::Rename => self.ask_new_name(window, cx),
+            Act::Delete => self.delete(window, cx),
+            Act::Undo => self.take_back(cx),
+            Act::OpenInMedia => self.open_in_media(cx),
             Act::Read(wanted) => {
                 let entry = self.current.as_ref().and_then(|current| current.entry);
                 let source = match (entry, self.file()) {
@@ -872,6 +904,23 @@ impl ViewerView {
         shell::spawn_unseen(done, cx);
     }
 
+    /// The name of the folder of the recording that has the file, if the page Media lists it.
+    fn listed_recording(&self, cx: &App) -> Option<String> {
+        let folder = self.known()?.recording.as_ref()?;
+        let settings: RecorderSettings = Services::global(cx).settings.get();
+        let is_listed = is_same_file(folder.parent()?, &settings.output_folder());
+        is_listed.then(|| folder.file_name()?.to_str().map(str::to_owned))?
+    }
+
+    fn open_in_media(&mut self, cx: &mut Context<Self>) {
+        if let Some(name) = self.listed_recording(cx) {
+            Services::global(cx).request(Request::OpenAt {
+                page: MediaPage::ID.to_owned(),
+                part: format!("{TAKE_PART}{name}"),
+            });
+        }
+    }
+
     fn show_in_folder(&mut self, cx: &mut Context<Self>) {
         let Some(file) = self.file().map(Path::to_owned) else {
             return;
@@ -896,6 +945,21 @@ impl ViewerView {
     }
 
     fn say_for(&mut self, words: impl Into<SharedString>, time: Duration, cx: &mut Context<Self>) {
+        self.put_note(words.into(), time, false, cx);
+    }
+
+    /// The same about something that can be taken back.
+    fn say_with_undo(&mut self, words: impl Into<SharedString>, cx: &mut Context<Self>) {
+        self.put_note(words.into(), UNDO_NOTE, true, cx);
+    }
+
+    fn put_note(
+        &mut self,
+        words: SharedString,
+        time: Duration,
+        has_undo: bool,
+        cx: &mut Context<Self>,
+    ) {
         let ends = cx.spawn(async move |this, cx| {
             cx.background_executor().timer(time).await;
             // Fails when the viewer is gone.
@@ -904,7 +968,11 @@ impl ViewerView {
                 cx.notify();
             });
         });
-        self.note = Some((words.into(), ends));
+        self.note = Some(Note {
+            words,
+            has_undo,
+            _ends: ends,
+        });
         cx.notify();
     }
 
@@ -925,6 +993,17 @@ impl ViewerView {
     fn name(&self) -> Option<SharedString> {
         let current = self.current.as_ref()?;
         Some(current.source.name().into())
+    }
+
+    /// What the window says that it shows: "photo v2.jpg", and what that is a version of.
+    pub fn title(&self) -> Option<SharedString> {
+        let name = self.name()?;
+        let known = self.known().filter(|known| known.version.is_some());
+        let Some(doc) = known.and_then(|known| known.doc.as_ref()) else {
+            return Some(name);
+        };
+        let original = names::shown(&doc.path.0);
+        Some(format!("{name} \u{2013} a version of {original}").into())
     }
 
     /// Whether this window is for these things, so that they need no other one.
@@ -993,6 +1072,10 @@ impl ViewerView {
                 | Act::Copy
                 | Act::CopyPath
                 | Act::ShowInFolder
+                | Act::Rename
+                // Or a key that is held would delete the whole folder.
+                | Act::Delete
+                | Act::Undo
                 | Act::Back
                 | Act::Close
         );
@@ -1003,7 +1086,7 @@ impl ViewerView {
 
     fn render_title(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let tokens = cx.tokens();
-        let name = self.name();
+        let name = self.title();
         let place = self.position().filter(|_| self.count() > 1);
         let place = place.map(|at| format!("{at} of {}", self.count()));
         let view = cx.entity();

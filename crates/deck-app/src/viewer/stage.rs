@@ -1,13 +1,16 @@
 //! The place where the picture is, and what the mouse does there.
 
-use super::ViewerView;
+use super::keys::hint;
 use super::menu::{self, Act, Goal};
 use super::picture::{Pair, Squares, Zoom, paint, size_of};
+use super::{Note, ViewerView};
 use crate::system::wheel::lines_per_notch;
 use crate::theme::{ActiveTokens as _, radius, text, u};
 use crate::ui::wheel::notches;
-use crate::ui::{EntryMenu as _, icon};
+use crate::ui::{EntryMenu as _, Named as _, icon};
 use gpui_kit::base::TestSupportExt as _;
+use gpui_kit::component::Sizable as _;
+use gpui_kit::component::button::Button;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -293,8 +296,21 @@ impl ViewerView {
     }
 
     /// A word about what was just done, above the bar.
-    fn render_note(&self, cx: &App) -> Option<impl IntoElement + use<>> {
-        let (words, _) = self.note.as_ref()?;
+    fn render_note(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        let Note {
+            words, has_undo, ..
+        } = self.note.as_ref()?;
+        let undo = has_undo.then(|| {
+            Button::new("viewer-undo")
+                .outline()
+                .small()
+                .named("Undo")
+                .tooltip(hint("Bring it back", Act::Undo, cx))
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.focus.focus(window, cx);
+                    this.perform(Act::Undo, window, cx);
+                }))
+        });
         let tokens = cx.tokens();
         Some(
             div()
@@ -303,6 +319,10 @@ impl ViewerView {
                 .aria_label(words.clone())
                 .test_support()
                 .max_w(u(420.0))
+                .occlude()
+                .flex()
+                .items_center()
+                .gap(u(12.0))
                 .px(u(12.0))
                 .py(u(6.0))
                 .rounded(px(radius::CONTROL))
@@ -310,7 +330,8 @@ impl ViewerView {
                 .border_color(tokens.outline)
                 .bg(tokens.panel)
                 .text_size(u(text::BODY))
-                .child(words.clone()),
+                .child(div().min_w_0().child(words.clone()))
+                .children(undo),
         )
     }
 }

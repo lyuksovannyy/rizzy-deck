@@ -30,6 +30,7 @@ use crate::shell::page_width;
 use crate::theme::{ActiveTokens as _, text as size, u};
 use crate::ui::{ActionTooltip as _, PageScaffold, Segmented, Unsaved, Weight, page_action};
 use crate::{bridge, builtin_keys};
+use deck_recorder::takes::inside;
 use deck_recorder::{Phase, RecorderEvent, RecorderHandle, RecorderSettings, RecorderState};
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::*;
@@ -73,6 +74,9 @@ impl View {
         }
     }
 }
+
+/// The start of the parts that are recordings, for [`Page::go_to`].
+pub(crate) const TAKE_PART: &str = "take/";
 
 /// The page's view.
 pub struct MediaPage {
@@ -232,8 +236,16 @@ impl Page for MediaPage {
         self.follow_view(window, cx);
     }
 
-    /// Its parts are `recordings` and `files`.
+    /// Its parts are `recordings` and `files`, and "take/<name of the folder>" for a recording.
     fn go_to(&mut self, part: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(name) = part.strip_prefix(TAKE_PART) {
+            self.show(View::Recordings, window, cx);
+            if let Some(folder) = inside(&self.settings.output_folder(), name) {
+                // The list may still be read. It opens the recording as soon as that is there.
+                self.go_to(Some(folder), None, window, cx, |_, _, _| {});
+            }
+            return;
+        }
         match View::ALL.into_iter().find(|view| view.part() == part) {
             Some(view) => self.show(view, window, cx),
             None => log::debug!("the page Media has no part {part:?}"),
