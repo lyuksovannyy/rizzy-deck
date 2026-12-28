@@ -99,6 +99,10 @@ then never find it muted, and could not unmute the voice again.
 top what it needs. The installer goes to `C:\Program Files`, because the camera service of Windows cannot
 read the folders of a user.
 
+It also lists the program under "Open with" for the files that the viewer shows (`associations.iss`; `setup.ps1`
+writes the same for one user). That does not change what a double click opens: only the user can, in Settings >
+Apps > Default apps.
+
 ## From a terminal
 
 `rizzy-deck --help` and the commands print to the terminal they were typed in. The terminal does not wait
@@ -106,8 +110,8 @@ for them, as for every windowed program; `start /wait rizzy-deck --help` does.
 
 ## To try on a real Windows
 
-`scripts\setup.ps1` first, on a Windows without any tools: nobody has run it, and it was not even parsed by
-PowerShell. Then a second time, which should change nothing, and `-Uninstall`.
+`scripts\setup.ps1` first, on a Windows without any tools: nobody has run it. PowerShell 7 parsed it on
+Linux, and its part for "Open with" ran there with a made-up registry; Windows PowerShell 5.1 has not seen it. Then a second time, which should change nothing, and `-Uninstall`.
 
 One pass on Windows 10 and one on Windows 11, as unit tests cannot tell:
 
@@ -192,6 +196,11 @@ One pass on Windows 10 and one on Windows 11, as unit tests cannot tell:
     but not on the pages Soundboard and Scan; the page Media lists what was opened, and "Show in Folder" selects it.
     With the deck closed, `rizzy-deck open photo.jpg` shows only the photo, without an icon in the notification area,
     and ends with its window; `rizzy-deck --minimized` beside it starts the rest.
+    "Open with" lists Rizzy Deck with its icon for a photo, an MKV and an MP3, after the installer and after
+    `setup.ps1`, and a double click still opens what it did before. Several selected files open in one window, in the
+    order of their names. "Open Default Apps" in the settings, under Viewer, opens the page of Rizzy Deck on Windows
+    11 and the page for all programs on Windows 10; from there it can be made the default. After removing it, it is
+    gone from "Open with" and from Default apps, and the keys under `Software\Classes\RizzyDeck.Media` are, too.
 20. Fixing what you just typed, after switching it on under Settings, Keyboard layout fixing; see
     [below](#fixing-what-you-just-typed).
 19. The voice changer on other channels: with a game on a channel that has a cable, its switch on the page Voice

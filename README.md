@@ -111,6 +111,12 @@ Arch does not start on Debian 13 or Ubuntu 24.04. The script says so, and instal
   (Ctrl+O), by dropping it on the viewer or the main window, or with `rizzy-deck open`; a right click has the rest.
   If the deck is not running, `rizzy-deck open` starts the viewer alone: no tray icon, no shortcuts, no virtual audio
   devices. It ends with its last window, and "Open Rizzy Deck" in its menu starts the rest.
+- **Open with**: once it is installed, file managers list Rizzy Deck for the pictures, videos and sounds that the
+  viewer shows. Nothing makes it the default by itself. "Default for pictures, videos and sounds" in the settings
+  does that when you ask for it, for all of them or for one kind; on Windows the button opens the page of the system
+  where you choose, and on macOS it says how. Where you never chose a program for a type of files, a Linux desktop
+  takes one that offers itself, often the one that was installed for you alone, and that can be this one.
+  `install.sh` tells you when that happened, with the command that chooses the program from before.
 - **Recent files**: the last 50 files that you opened in the viewer are listed on the page Media, and the palette
   finds them by their name or folder. The list stays on this computer. "Remember opened files" in the settings turns
   it off and deletes it.
@@ -262,6 +268,7 @@ for songs.
 | Viewer: pictures, animations and their folder | Partly: opening files with the command, a second window and closing work in a nested KDE session (Wayland); keys, mouse, zoom and the menu are tested without a display, and nobody has used it with a real mouse or touchpad | Not run | Not run |
 | Viewer alone, while the deck is not running | Works in a nested KDE session (Wayland) with a sound server of its own: no virtual devices and no tray icon until the deck is wanted, and it ends with its last window; not tried in a real session | Not run | Not run |
 | Viewer: videos, sounds, HEIC, AVIF and JPEG XL | Partly: made-up files of each kind open, play and are gone through in it, read by the real ffmpeg 9.1, without a display and without sound; nobody has seen or heard it in a real window yet; needs ffmpeg | Not run, needs ffmpeg | Not run, needs ffmpeg |
+| Open with, and the button that makes it the default | Works in a Debian 13 container with its own X server: a double click in PCManFM opens the viewer alone, two files open in one window, the button makes it the default and removing it gives the files back; not tried on a full desktop such as GNOME or KDE Plasma | Not run; the installer wrote and removed its registry entries under Wine | Not run |
 | Viewer: recent files, and dropping a file on the main window | Partly: tested without a display, with made-up files and drops; not tried with a real file manager | Not run | Not run |
 | Fix Keyboard Layout: the selected text, and a text in the palette [9] | Partly: works on KDE (Wayland) in a nested session, with Kate, Firefox and GTK windows (Wayland and Xwayland), where the command was started from code and not with a shortcut; needs access to `/dev/uinput`, without which the palette copies the text. Not run on GNOME, Sway, Hyprland and X.Org | Not run | Not run, needs Accessibility |
 | Fix Keyboard Layout: what you just typed, off by default [10] | Partly: deleting and typing again works on KDE (Wayland) in a nested session, with Kate, Firefox and GTK windows (Wayland and Xwayland), where a pretended keyboard stood in for the real one. Reading a real keyboard, and stopping before the unlock password, were never run. KDE only; needs the group `input` and access to `/dev/uinput` | Not run | Not run, needs Accessibility, maybe Input Monitoring |
@@ -549,6 +556,7 @@ rest keeps working.
 | Recognizing songs | an internet connection, and PipeWire or PulseAudio. Nothing to install |
 | Capturing displays and windows on Wayland | an XDG desktop portal with screen casting |
 | Recording, playing recordings, videos and sounds in the viewer, HEIC, AVIF and JPEG XL | `ffmpeg` 5.1 or later in the `PATH`. Opus needs a build with `libopus`, and MP3 one with `libmp3lame`, as the usual ones are |
+| Making it the default for pictures, videos and sounds | `xdg-mime`, in the package `xdg-utils` |
 | Virtual camera | the kernel module `v4l2loopback`, loaded with `exclusive_caps=1`. Without it, a PipeWire camera is used, which fewer programs see |
 | Emojis in color | a font with them, such as Noto Color Emoji (`noto-fonts-emoji`). What no font has is left out |
 | Simulated keys and mouse, pasting an emoji or an entry of the clipboard history | write access to `/dev/uinput` |
@@ -752,7 +760,8 @@ To install a download on Linux:
   the file with `--version`, for which an AppImage needs FUSE. It refuses Ubuntu 22.04 as too old: use
   `install.sh` there.
 - `scripts/make-desktop-entry.sh --binary FILE` leaves the program or the AppImage where it is and only adds it
-  to the application menu.
+  to the application menu. Until then file managers do not know an AppImage, so it is not under "Open with" either;
+  `./rizzy-deck.AppImage photo.jpg` works at once.
 
 ffmpeg is in none of them: it is large, has a license of its own, and the program finds the one you install.
 
