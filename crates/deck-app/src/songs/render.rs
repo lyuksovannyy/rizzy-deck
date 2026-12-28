@@ -322,10 +322,17 @@ impl SongView {
         let length = |design: f32| u(design).to_pixels(window.rem_size());
         // One that becomes no cover stays where it is.
         let way = if self.is_cover { share } else { 0.0 };
-        let (at, side) = (self.cover_at.get(), length(DISK));
-        let corner = at.origin - self.begins_at.get();
+        // The first frame of the card comes before anything is known of its places. This is where the cover is
+        // unless the text beside it is higher.
+        let (corner, width) = match self.cover_at.get() {
+            Some(at) => (at.origin - self.begins_at.get(), at.size.width),
+            None => {
+                let top = length(HEADER_HEIGHT + PADDING) + px(1.0);
+                (point(length(PADDING), top), length(COVER))
+            }
+        };
         let between = |bar: Pixels, card: Pixels| bar + (card - bar) * way;
-        let side = between(side, at.size.width);
+        let side = between(length(DISK), width);
         let left = between(length(DISK_LEFT), corner.x);
         let top = between(length((BAR.1 - DISK) / 2.0), corner.y);
         let color = mix_color(tokens.text_secondary, tokens.text_tertiary, way);
@@ -436,7 +443,7 @@ impl SongView {
     /// The cover, or only its place while the disk is on its way there.
     fn render_cover(&mut self, song: &Song, share: f32, cx: &mut Context<Self>) -> AnyElement {
         let at = self.cover_at.clone();
-        let place = canvas(move |bounds, _, _| at.set(bounds), |_, (), _, _| {});
+        let place = canvas(move |bounds, _, _| at.set(Some(bounds)), |_, (), _, _| {});
         let place = place.absolute().inset_0().size_full();
         if share < 1.0 && self.is_cover {
             let empty = div().relative().size(u(COVER)).flex_none();

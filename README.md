@@ -247,7 +247,7 @@ for songs.
 | Copying text from the screen, and scanning QR codes and barcodes [11] | Partly: run once from the command to the result in a headless KDE session (Wayland), with Tesseract, on a made-up screen. Everything else is tested without a display, also copied pictures, files and the download of languages, which was tried only against a stand-in server. **Nobody has seen it in a real window yet**, and on other desktops nothing of it was run | Written, not run; the text recognition of Windows, too | Written, not run; the text recognition of macOS, too |
 | Scanning a code with the camera | Not run with a real camera or in a real window; tested without a display, with made-up pictures in place of a camera | Written, not run | Written, not run, needs Camera |
 | Mixer and soundboard | Works on PipeWire | Not run | Not run |
-| Recognizing songs through Shazam [12] | Partly: one request of a test program with a sound file was answered by Shazam. In the app everything is tested with a pretended Shazam and without a display, and listening in a sound session of its own. **Nobody has recognized a song in the app yet**, seen a real cover there or opened a song in a browser | Not run | Not run, macOS 14.6 or later for what you hear |
+| Recognizing songs through Shazam [12] | Partly: one request of a test program with a sound file was answered by Shazam. In the app everything is tested with a pretended Shazam and without a display, the window also on KDE (Wayland) in a nested session, and listening in a sound session of its own. **Nobody has recognized a song in the app yet**, seen a real cover there or opened a song in a browser | Not run | Not run, macOS 14.6 or later for what you hear |
 | Songs: the page, the history and the music providers | Not run in a real window; tested without a display | Not run | Not run |
 | App Router as a page of its own | Not run in a real window; tested without a display | Not run | Not run |
 | Rules below their device, changed in place | Not run in a real window; tested without a display | Not run | Not run |
@@ -491,7 +491,7 @@ it back after a click elsewhere, also not with the result. A desktop decides wha
 
 | System | Above the other windows |
 |---|---|
-| KDE Plasma, Hyprland, Sway and COSMIC on Wayland | Yes |
+| KDE Plasma, Hyprland, Sway and COSMIC on Wayland | Yes. Tried on KDE in a nested session, not on the others |
 | GNOME on Wayland | No. It stays open, but other windows can cover it: there is no way to ask for more |
 | X11 | If the window manager follows `_NET_WM_STATE_ABOVE`, as most do. Not run |
 | Windows, macOS | Yes. Not run |

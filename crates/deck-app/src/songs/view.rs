@@ -74,8 +74,8 @@ pub struct SongView {
     pub(super) stage: Stage,
     /// Whether the disk becomes the cover, or the other way round.
     pub(super) is_cover: bool,
-    /// Where the cover is in the window, and where the content of the window begins.
-    pub(super) cover_at: Rc<Cell<Bounds<Pixels>>>,
+    /// Where the cover is in the window, once it was laid out, and where the content of the window begins.
+    pub(super) cover_at: Rc<Cell<Option<Bounds<Pixels>>>>,
     pub(super) begins_at: Rc<Cell<Point<Pixels>>>,
     /// The size that the window has or was asked to have.
     size: Size<Pixels>,
@@ -216,24 +216,35 @@ impl SongView {
     /// while something moves.
     pub(super) fn share(&mut self, window: &mut Window, cx: &mut Context<Self>) -> f32 {
         let now = cx.background_executor().now();
+        let end = self.morph.end();
         let share = match cx.reduce_motion() {
-            true => self.morph.end(),
+            true => end,
             false => self.morph.share(now),
         };
         // The shadow is a part of the window where the application draws it.
         let around = window_paddings(window);
         let around = size(around.left + around.right, around.top + around.bottom);
-        let size = theme::window_size(size_at(share), cx) + around;
-        if size != self.size {
-            self.size = size;
+        let wanted = theme::window_size(size_at(share), cx) + around;
+        if wanted != self.size {
+            self.size = wanted;
             // Not while it is being drawn.
-            window.defer(cx, move |window, _| window.resize(size));
+            window.defer(cx, move |window, _| window.resize(wanted));
         }
-        let is_moving = share != self.morph.end() || matches!(self.state, SongState::Running(_));
-        if is_moving && !cx.reduce_motion() {
+        if !cx.reduce_motion() && (share != end || matches!(self.state, SongState::Running(_))) {
             window.request_animation_frame();
         }
-        share
+        if share == end {
+            // Whatever size the desktop gave it.
+            return end;
+        }
+        // The desktop is a moment behind. What is drawn waits for it, or the disk would be outside of the window.
+        let height = |share| theme::window_size(size_at(share), cx).height;
+        let (bar, card) = (height(0.0), height(1.0));
+        let there = (window.viewport_size().height - around.height - bar) / (card - bar);
+        match end > 0.5 {
+            true => share.min(there.max(0.0)),
+            false => share.max(there.min(1.0)),
+        }
     }
 
     fn hear(&mut self, level: f32, now: Instant) {

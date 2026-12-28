@@ -712,6 +712,38 @@ fn the_bar_grows_into_the_card_and_the_disk_into_the_cover(cx: &mut TestAppConte
 }
 
 #[gpui_kit::test]
+fn what_is_drawn_waits_for_the_window_to_be_larger(cx: &mut TestAppContext) {
+    let mut stage = Test::new(cx);
+    let gate = stage.app.songs.hold();
+    stage.run(RECOGNIZE);
+    let asks = |state: &SongState| *state == SongState::Running(Stage::Asking);
+    let window = stage.window_with("asking", asks);
+    let bar = stage.bounds(window, "song-disk");
+    drop(gate);
+    let (view, _) = shown(stage.cx).unwrap();
+    for _ in 0..500 {
+        stage.cx.run_until_parked();
+        if title(stage.cx, &view).is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    stage.pass(Duration::from_millis(60));
+    // The desktop has not made the window larger yet, and the disk must not leave it.
+    let first = (stage.cx)
+        .update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.find("song-disk").bounds()
+        })
+        .unwrap();
+    assert_eq!(first, bar);
+    let then = stage.bounds(window, "song-disk");
+    assert!(then.size.width > bar.size.width, "{then:?}");
+    stage.pass(ANIMATION);
+    assert_eq!(stage.size(window), CARD);
+}
+
+#[gpui_kit::test]
 fn with_less_motion_the_card_is_there_at_once(cx: &mut TestAppContext) {
     let mut stage = Test::new(cx);
     stage.cx.update(|cx| cx.set_reduce_motion(true));
