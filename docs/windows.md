@@ -186,7 +186,10 @@ One pass on Windows 10 and one on Windows 11, as unit tests cannot tell:
     hear", with the mixer on and off, and on headphones that are not the default output but play the monitor mix;
     one application, which Windows can copy from 10 2004 on; a microphone. With nothing playing it says so and sends
     nothing. The result as a notification while a game is in front, and opening the song in each music provider.
-19. Fixing what you just typed, after switching it on under Settings, Keyboard layout fixing; see
+19. Videos, sounds and HEIC photos in the viewer: a photo and a video of a phone are upright; a video pauses when its
+    window is minimized, and a sound goes on; no console window flashes; without FFmpeg the viewer shows the command
+    for it, and "Try Again" finds it afterwards.
+20. Fixing what you just typed, after switching it on under Settings, Keyboard layout fixing; see
     [below](#fixing-what-you-just-typed).
 19. The voice changer on other channels: with a game on a channel that has a cable, its switch on the page Voice
     Changer, the button on its strip and Shift+V change its sound, and give it back without a click. On the

@@ -52,7 +52,7 @@ GPUI. Every other crate is UI-free, so it builds and tests in seconds.
 | `deck-soundboard` | Sound library, decoding, playback voices |
 | `deck-songs` | Song recognition: the signature of a sound (`data/NOTICE.txt` says what it was written from: keep to that, and never look at SongRec's code), the request to Shazam with its limits (no test, script or agent ever sends one: use `deck_songs::fake`), songs, music providers and the addresses they make, the history of recognized songs |
 | `deck-capture` | Screen, window, camera and audio capture per OS, and single pictures of the screen |
-| `deck-recorder` | Scenes, compositor, encoders, per-source recording, instant replay, playing and editing recordings (`takes`) |
+| `deck-recorder` | Scenes, compositor, encoders, per-source recording, instant replay, playing and editing recordings, playing single files of any origin, and pictures that need ffmpeg (`takes`) |
 | `deck-vcam` | Virtual camera output |
 | `deck-media` | Files that the viewer shows: what they are (the one list of extensions and MIME types), the files beside them, pictures with limits and upright, smaller copies in pieces, animations |
 | `deck-vision` | Reading pictures on this machine: QR codes and barcodes and what is in them, text through what Windows and macOS have for it and through the Tesseract program (`ocr::Readers` shares the languages out and merges the lines), its languages, how to install them and the download of their data (`data/tessdata.json` from `data/generate.py`; tests use a local server only). What was read is never logged |

@@ -1,8 +1,8 @@
 # Rizzy Deck
 
 A desktop deck for Linux, Windows and macOS. One program with a command palette, global shortcuts, macros,
-radial menus, a clipboard history, an emoji picker, a picture viewer, reading text and QR codes on the screen, a
-soundboard, song recognition, an audio mixer with effects and routes, and a scene recorder with a virtual camera.
+radial menus, a clipboard history, an emoji picker, a viewer for pictures, videos and sounds, reading text and QR
+codes on the screen, a soundboard, song recognition, an audio mixer with effects and routes, and a scene recorder with a virtual camera.
 
 It is developed and run on Linux. **For Windows and macOS, GitHub's machines build the program and start
 it with `--version`, but nobody has used it on those systems yet.** [Status](#status) has the details.
@@ -100,12 +100,15 @@ Arch does not start on Debian 13 or Ubuntu 24.04. The script says so, and instal
   as secret is shown as dots and forgotten when the app quits, unless you want it saved or not kept at all.
   E-mail addresses, tokens, private keys and card numbers are hidden until you choose Show. Recording can be
   paused, limited, or kept in memory only.
-- **Viewer**: a window for a picture or an animation, and for the others in its folder with the arrow keys. It reads
-  PNG, JPEG, WebP, GIF, BMP, TIFF and SVG. Zoom with the wheel or `+` and `-`, drag to move, `0` fits the picture
-  and `1` shows it in full size, `[` and `]` turn it for the eye only, `F` fills the screen, and in an animation Space
-  stops and `,` and `.` go through its pictures. Nothing changes the file. Open one with "Open File…" in the palette,
-  "Open in Viewer" in the clipboard history (Ctrl+O), by dropping it on the viewer, or with `rizzy-deck open`; a
-  right click has the rest. Videos and sounds do not open there yet.
+- **Viewer**: a window for a picture, an animation, a video or a sound, and for the others in its folder with the
+  arrow keys, or Page Up and Page Down. It reads PNG, JPEG, WebP, GIF, BMP, TIFF and SVG, and with ffmpeg also HEIC,
+  AVIF and JPEG XL, the usual videos (MP4, MOV, MKV, WebM, AVI, MPEG, WMV, FLV) and sounds (MP3, WAV, FLAC, Ogg,
+  Opus, M4A, AAC, AIFF, WMA). Zoom with the wheel or `+` and `-`, drag to move, `0` fits the picture and `1` shows it
+  in full size, `[` and `]` turn it for the eye only, `F` fills the screen, and in an animation Space stops and `,`
+  and `.` go through its pictures. A video or a sound plays at once and has the keys of the player for recordings,
+  `L` begins it anew at its end, and a film with several sounds lets you choose one. Nothing changes the file. Open
+  one with "Open File…" in the palette, "Open in Viewer" in the clipboard history (Ctrl+O), by dropping it on the
+  viewer, or with `rizzy-deck open`; a right click has the rest.
 - **Fix Keyboard Layout**: select a text that was typed in the wrong keyboard layout, such as `ghbdtn vbh` for
   `привет мир`, and press the shortcut you gave the command. The text is replaced and the layout switched. If it
   is not clear what was meant, the palette asks. "Fix Keyboard Layout of a Text…" does the same for a text you
@@ -218,6 +221,8 @@ Arch does not start on Debian 13 or Ubuntu 24.04. The script says so, and instal
 
 ![A photo in the viewer, with the buttons that go when the mouse rests](docs/screenshots/viewer.png)
 
+![A video in the viewer, with its controls and a choice of its sounds](docs/screenshots/viewer-film.png)
+
 [docs/ROADMAP.md](docs/ROADMAP.md) lists what is planned, among it Discord sources, rules for browser tabs and more
 for songs.
 
@@ -248,6 +253,7 @@ for songs.
 | Clipboard history: actions on right click, hidden passwords and sensitive text | Partly: tested with a pretended clipboard and looked at in pictures without a window; not tried with a real password manager | Not run | Not run |
 | Clipboard history: pasting into the app in front | Works on KDE (Wayland), run once into Kate through the command, with Copy, Paste and Copy and paste; needs access to `/dev/uinput` | Not run | Not run, needs Accessibility |
 | Viewer: pictures, animations and their folder | Partly: opening files with the command, a second window and closing work in a nested KDE session (Wayland); keys, mouse, zoom and the menu are tested without a display, and nobody has used it with a real mouse or touchpad | Not run | Not run |
+| Viewer: videos, sounds, HEIC, AVIF and JPEG XL | Partly: made-up files of each kind open, play and are gone through in it, read by the real ffmpeg 9.1, without a display and without sound; nobody has seen or heard it in a real window yet; needs ffmpeg | Not run, needs ffmpeg | Not run, needs ffmpeg |
 | Fix Keyboard Layout: the selected text, and a text in the palette [9] | Partly: works on KDE (Wayland) in a nested session, with Kate, Firefox and GTK windows (Wayland and Xwayland), where the command was started from code and not with a shortcut; needs access to `/dev/uinput`, without which the palette copies the text. Not run on GNOME, Sway, Hyprland and X.Org | Not run | Not run, needs Accessibility |
 | Fix Keyboard Layout: what you just typed, off by default [10] | Partly: deleting and typing again works on KDE (Wayland) in a nested session, with Kate, Firefox and GTK windows (Wayland and Xwayland), where a pretended keyboard stood in for the real one. Reading a real keyboard, and stopping before the unlock password, were never run. KDE only; needs the group `input` and access to `/dev/uinput` | Not run | Not run, needs Accessibility, maybe Input Monitoring |
 | Copying text from the screen, and scanning QR codes and barcodes [11] | Partly: run once from the command to the result in a headless KDE session (Wayland), with Tesseract, on a made-up screen. Everything else is tested without a display, also copied pictures, files and the download of languages, which was tried only against a stand-in server. **Nobody has seen it in a real window yet**, and on other desktops nothing of it was run | Written, not run; the text recognition of Windows, too | Written, not run; the text recognition of macOS, too |
@@ -533,7 +539,7 @@ rest keeps working.
 | Virtual devices, moving applications | a running PipeWire with WirePlumber |
 | Recognizing songs | an internet connection, and PipeWire or PulseAudio. Nothing to install |
 | Capturing displays and windows on Wayland | an XDG desktop portal with screen casting |
-| Recording, playing recordings | `ffmpeg` 5.1 or later in the `PATH`. Opus needs a build with `libopus`, and MP3 one with `libmp3lame`, as the usual ones are |
+| Recording, playing recordings, videos and sounds in the viewer, HEIC, AVIF and JPEG XL | `ffmpeg` 5.1 or later in the `PATH`. Opus needs a build with `libopus`, and MP3 one with `libmp3lame`, as the usual ones are |
 | Virtual camera | the kernel module `v4l2loopback`, loaded with `exclusive_caps=1`. Without it, a PipeWire camera is used, which fewer programs see |
 | Emojis in color | a font with them, such as Noto Color Emoji (`noto-fonts-emoji`). What no font has is left out |
 | Simulated keys and mouse, pasting an emoji or an entry of the clipboard history | write access to `/dev/uinput` |
@@ -591,7 +597,7 @@ Deck; to remove a language, delete its file there. Nothing in the system is chan
 
 | For | Needed |
 |---|---|
-| Recording, playing recordings | `ffmpeg` 5.1 or later in the `PATH` or beside the program: `winget install Gyan.FFmpeg` |
+| Recording, playing recordings, videos and sounds in the viewer, HEIC, AVIF and JPEG XL | `ffmpeg` 5.1 or later in the `PATH` or beside the program: `winget install Gyan.FFmpeg` |
 | Virtual microphone and channels | a virtual audio driver such as VB-CABLE or VoiceMeeter |
 | Virtual camera | Windows 11 and the camera component, which the installer or "Register camera" in the recorder registers, or an installed OBS Studio |
 
@@ -606,7 +612,7 @@ too.
 
 | For | Needed |
 |---|---|
-| Recording, playing recordings | `ffmpeg` 5.1 or later: `brew install ffmpeg` |
+| Recording, playing recordings, videos and sounds in the viewer, HEIC, AVIF and JPEG XL | `ffmpeg` 5.1 or later: `brew install ffmpeg` |
 | Virtual microphone | a virtual audio driver such as BlackHole |
 | Applications on mixer channels, recording what the computer plays, recognizing songs from it | macOS 14.6 or later |
 | Virtual camera | OBS Studio 30 or later, or an app that you signed with a paid Developer ID and a profile for the camera extension |
