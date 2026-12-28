@@ -1192,7 +1192,183 @@ fn without_a_history_the_page_says_so(cx: &mut TestAppContext) {
     stage.app.songs.advance(Duration::from_secs(60));
     stage.app.songs.know(Song::new("Two", "Bob"));
     stage.run(RECOGNIZE_QUIETLY);
-    let (page, _) = stage.page();
+    let (page, window) = stage.page();
     stage.titles_are(&page, &["Two"]);
     assert!(stage.history().entries().is_empty());
+    let about = stage.label(window, "page-about").unwrap();
+    assert!(
+        about.starts_with("The history is off in the settings"),
+        "{about}"
+    );
+    stage.set(|songs| songs.keep_history = true);
+    stage.cx.run_until_parked();
+    assert_eq!(stage.label(window, "page-about"), None);
+}
+
+fn red_picture() -> Vec<u8> {
+    let red = image::RgbImage::from_pixel(8, 8, image::Rgb([200, 0, 0]));
+    let mut file = std::io::Cursor::new(Vec::new());
+    red.write_to(&mut file, image::ImageFormat::Jpeg).unwrap();
+    file.into_inner()
+}
+
+impl Test<'_> {
+    /// Puts songs with a cover each into the history. No cover is asked for yet.
+    fn heard_with_covers(&mut self, count: usize) {
+        for number in 0..count {
+            let mut song = Song::new(format!("Song {number}"), "Ann");
+            song.pictures.cover = Some(format!("https://images.example.com/{number}.jpg"));
+            self.app.songs.advance(Duration::from_secs(60));
+            self.app.songs.know(song);
+            self.run(RECOGNIZE_QUIETLY);
+            self.remembers(number + 1);
+            let songs = self.app.services.songs.clone();
+            self.until("the end", |_| songs.state() == SongState::Idle);
+        }
+        assert!(self.app.songs.fetched().is_empty());
+    }
+
+    /// Draws the window until this is so.
+    fn drawn_until(&mut self, window: AnyWindowHandle, mut done: impl FnMut() -> bool) {
+        for _ in 0..500 {
+            self.act(window, |_, _| {});
+            if done() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("it did not happen");
+    }
+
+    fn cover_files(&self) -> usize {
+        let paths = deck_core::paths::Paths::with_root(self.folder.path());
+        std::fs::read_dir(paths.data_dir.join("songs/covers")).map_or(0, Iterator::count)
+    }
+}
+
+#[gpui_kit::test]
+fn covers_that_wait_are_not_asked_for_after_the_yes_is_taken_back(cx: &mut TestAppContext) {
+    let mut stage = Test::new(cx);
+    stage.app.songs.put_picture(red_picture());
+    stage.heard_with_covers(4);
+    let songs = stage.app.songs.clone();
+    let gate = songs.hold_pictures();
+    let (page, window) = stage.page();
+    stage.titles_are(&page, &["Song 3", "Song 2", "Song 1", "Song 0"]);
+    stage.drawn_until(window, || songs.fetched().len() == 1);
+    stage.set(|songs| songs.answer(QUESTION_VERSION, false));
+    drop(gate);
+    std::thread::sleep(Duration::from_millis(300));
+    stage.act(window, |_, _| {});
+    assert_eq!(songs.fetched().len(), 1);
+    // They come after another yes.
+    stage.set(|songs| songs.answer(QUESTION_VERSION, true));
+    stage.drawn_until(window, || songs.fetched().len() >= 4);
+}
+
+#[gpui_kit::test]
+fn a_smaller_history_has_fewer_covers(cx: &mut TestAppContext) {
+    let mut stage = Test::new(cx);
+    stage.app.songs.put_picture(red_picture());
+    stage.heard_with_covers(3);
+    let (_, window) = stage.page();
+    let songs = stage.app.songs.clone();
+    stage.drawn_until(window, || songs.fetched().len() == 3);
+    for _ in 0..500 {
+        if stage.cover_files() == 3 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(stage.cover_files(), 3);
+    stage.set(|songs| songs.history_limit = 2);
+    stage.remembers(2);
+    assert_eq!(stage.cover_files(), 2);
+    // One that comes on top pushes the oldest out.
+    stage.app.songs.advance(Duration::from_secs(60));
+    stage.app.songs.know(Song::new("New", "Bob"));
+    stage.run(RECOGNIZE_QUIETLY);
+    let service = stage.app.services.songs.clone();
+    stage.until("the song", |_| service.history()[0].song.title == "New");
+    assert_eq!(stage.cover_files(), 1);
+}
+
+#[gpui_kit::test]
+fn listen_again_on_the_page_takes_the_source_it_names(cx: &mut TestAppContext) {
+    let mut stage = Test::new(cx);
+    let (page, window) = stage.page();
+    let gone = SoundError::Gone("firefox is not playing now".into());
+    stage.app.songs.refuse(Some(gone));
+    stage.run_with(RECOGNIZE, json!({"source": "mixer:app:firefox"}));
+    let fails = |state: Option<SongState>| matches!(state, Some(SongState::Failed { .. }));
+    stage.until("the error", |cx| {
+        fails(page.read_with(cx, |page, cx| Some(page.now()?.read(cx).state().clone())))
+    });
+    stage.app.songs.refuse(None);
+    stage.click(window, "song-source");
+    stage.act(window, |window, cx| {
+        for key in ["w", "h", "a", "t"] {
+            window.press(key, cx);
+        }
+    });
+    stage.press(window, "enter");
+    assert!(fails(stage.now(&page)), "nothing starts by itself");
+    assert_eq!(
+        stage.label(window, "song-primary").as_deref(),
+        Some("Listen Again")
+    );
+    stage.click(window, "song-primary");
+    stage.remembers(1);
+    assert_eq!(stage.app.songs.opened(), ["mixer:app:firefox", ""]);
+    let label = stage.label(window, "song-source").unwrap();
+    assert_eq!(label, "Listen to: What I hear");
+}
+
+#[gpui_kit::test]
+fn the_page_takes_over_from_the_window(cx: &mut TestAppContext) {
+    let mut stage = Test::new(cx);
+    let (page, main) = stage.page();
+    VisualTestContext::from_window(main, stage.cx).deactivate_window();
+    let gate = stage.app.songs.hold();
+    stage.run(RECOGNIZE);
+    let asks = |state: &SongState| *state == SongState::Running(Stage::Asking);
+    let window = stage.window_with("asking", asks);
+    assert_eq!(stage.now(&page), None, "only in one place");
+    VisualTestContext::from_window(window, stage.cx).deactivate_window();
+    stage.gone();
+    // The stage is the same as before, and nothing else has to happen first.
+    assert_eq!(stage.now(&page), Some(SongState::Running(Stage::Asking)));
+    stage.act(main, |window, _| window.activate_window());
+    stage.click(main, "song-cancel");
+    assert_eq!((stage.now(&page), stage.state()), (None, SongState::Idle));
+    drop(gate);
+}
+
+#[gpui_kit::test]
+fn escape_ends_the_listening_from_anywhere_on_the_page(cx: &mut TestAppContext) {
+    let mut stage = Test::new(cx);
+    stage.heard(&HEARD);
+    let (page, window) = stage.page();
+    stage.titles_are(&page, &["Three", "Two", "One"]);
+    for place in ["list", "search"] {
+        stage.app.songs.advance(Duration::from_secs(60));
+        stage.app.songs.know(fake::song());
+        let gate = stage.app.songs.hold();
+        stage.press(window, mod_key!("r"));
+        let songs = stage.app.songs.clone();
+        stage.until("asking", |_| songs.asked() == 1);
+        match place {
+            "list" => stage.act(window, |window, cx| window.click(("song", 1usize), cx)),
+            _ => stage.press(window, mod_key!("f")),
+        }
+        assert!(stage.now(&page).is_some());
+        stage.press(window, "escape");
+        assert_eq!(
+            (stage.now(&page), stage.state()),
+            (None, SongState::Idle),
+            "{place}"
+        );
+        drop(gate);
+    }
+    assert_eq!(stage.app.services.songs.history().len(), 3);
 }
