@@ -274,6 +274,20 @@ impl Shortcut {
         }
     }
 
+    /// These keys as far as the system tells them apart, to see whether two shortcuts are for the same: on
+    /// Linux the microphone key is F20, as
+    /// [`Key::from_linux_keysym_name`](crate::keys::Key::from_linux_keysym_name) says.
+    pub fn distinct(self) -> Self {
+        self.distinct_on(Platform::current())
+    }
+
+    fn distinct_on(self, platform: Platform) -> Self {
+        match (platform, self.key()) {
+            (Platform::Linux, Some(Key::MicMute)) => Self::new(self.modifiers, Key::F20),
+            _ => self,
+        }
+    }
+
     /// Whether the system takes these keys before any shortcut: Ctrl+Alt+F1 to F12 on Linux, which
     /// switch to another terminal.
     pub fn switches_terminal(self, platform: Platform) -> bool {
@@ -351,8 +365,10 @@ impl Shortcut {
         match platform {
             // Which more modifiers still switch to a terminal depends on the layout.
             Platform::Linux if holds(ctrl | alt) && is_terminal(key) => true,
-            // What the Copilot key and the touchpad key of many laptops send. The usual key map of Linux
-            // makes other keys of them.
+            // The touchpad key of many laptops, which sends Ctrl+Meta+F24: the usual key map of Linux makes
+            // F21 with these modifiers of it.
+            Platform::Linux if key == Key::F21 && holds(ctrl | meta) => true,
+            // What that key and the Copilot key send.
             Platform::Linux | Platform::Windows => {
                 (key == Key::F23 && holds(shift | meta)) || (key == Key::F24 && holds(ctrl | meta))
             }
@@ -409,14 +425,16 @@ fn is_free_of_modifiers(key: Key) -> bool {
 /// 2. of those that want more, the one with more modifiers of its own;
 /// 3. the first of them.
 pub fn share_out(wanted: &[(Shortcut, bool)]) -> Vec<Vec<Shortcut>> {
-    let mut taken: HashSet<Shortcut> = wanted.iter().map(|(own, _)| *own).collect();
+    let mut taken: HashSet<Shortcut> = wanted.iter().map(|(own, _)| own.distinct()).collect();
     let mut order: Vec<usize> = (0..wanted.len()).filter(|index| wanted[*index].1).collect();
     // A stable sort: among equals the order stays.
     order.sort_by_key(|index| Reverse(wanted[*index].0.modifiers.iter().count()));
     let mut shares = vec![Vec::new(); wanted.len()];
     for index in order {
         let more = wanted[index].0.with_more_modifiers();
-        shares[index] = more.into_iter().filter(|it| taken.insert(*it)).collect();
+        shares[index] = (more.into_iter())
+            .filter(|it| taken.insert(it.distinct()))
+            .collect();
     }
     shares
 }
@@ -772,9 +790,29 @@ mod tests {
             assert!(touchpad.len() == 4 && touchpad[0] == "Ctrl+Meta+F24");
         }
         assert_eq!(left_out("F23", MacOs), [""; 0]);
+        // Linux makes F21 of the one for the touchpad.
+        let touchpad = [
+            "Ctrl+Meta+F21",
+            "Ctrl+Shift+Meta+F21",
+            "Ctrl+Alt+Meta+F21",
+            "Ctrl+Alt+Shift+Meta+F21",
+        ];
+        assert_eq!(left_out("F21", Linux), touchpad);
+        assert_eq!(left_out("F21", Windows), [""; 0]);
         // VoiceOver.
         assert_eq!(left_out("F5", MacOs), ["Meta+F5", "Alt+Meta+F5"]);
         assert_eq!(parse("Ctrl+A").more_modifiers_left_out_on(Linux), []);
+    }
+
+    #[test]
+    fn linux_does_not_tell_the_microphone_key_from_f20() {
+        let on = |text, platform| parse(text).distinct_on(platform).to_string();
+        assert_eq!(on("Ctrl+MicMute", Platform::Linux), "Ctrl+F20");
+        assert_eq!(on("F20", Platform::Linux), "F20");
+        assert_eq!(on("VolumeMute", Platform::Linux), "VolumeMute");
+        for platform in [Platform::Windows, Platform::MacOs] {
+            assert_eq!(on("MicMute", platform), "MicMute");
+        }
     }
 
     #[test]

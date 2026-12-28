@@ -1039,7 +1039,8 @@ impl Shortcuts {
     /// combination gives way.
     pub fn taken_by(&self, shortcut: Shortcut, except: Option<&BindingId>) -> Option<BindingInfo> {
         let mut wanted = self.wanted().into_iter();
-        let is_it = |it: &Wanted| it.shortcut == shortcut && Some(&it.id) != except;
+        let is_it =
+            |it: &Wanted| it.shortcut.distinct() == shortcut.distinct() && Some(&it.id) != except;
         wanted.find(is_it).map(Wanted::into_info)
     }
 
@@ -1102,7 +1103,8 @@ impl Shortcuts {
                 continue;
             }
             let default = default_of(&command);
-            let holder = (owned.iter()).find(|wanted| Some(wanted.shortcut) == default);
+            let default = default.map(Shortcut::distinct);
+            let holder = (owned.iter()).find(|it| Some(it.shortcut.distinct()) == default);
             if let Some(holder) = holder.cloned() {
                 left.push((command.clone(), holder.into_info()));
                 choices.push((command, Some(Binding::Unbound)));
@@ -1124,7 +1126,7 @@ impl Shortcuts {
     ) -> Result<Vec<(Command, Option<Binding>)>, BindError> {
         let mut losers = Vec::new();
         for wanted in self.wanted() {
-            if wanted.shortcut != shortcut {
+            if wanted.shortcut.distinct() != shortcut.distinct() {
                 continue;
             }
             let Wanted { id, title, .. } = wanted;
@@ -1332,6 +1334,7 @@ struct Plan {
 /// Gives each shortcut to the first binding that wants it, and then the further combinations as
 /// [`share_out`] says.
 fn plan(wanted: Vec<Wanted>, can_have_more: bool) -> Plan {
+    // By the keys as far as the system tells them apart.
     let mut taken: BTreeMap<Shortcut, String> = BTreeMap::new();
     let mut rejected = BTreeMap::new();
     let mut specs = Vec::new();
@@ -1345,10 +1348,10 @@ fn plan(wanted: Vec<Wanted>, can_have_more: bool) -> Plan {
         } = wanted;
         if let Err(error) = shortcut.is_valid_global() {
             rejected.insert(id, BindingHealth::Refused(error.to_string()));
-        } else if let Some(with) = taken.get(&shortcut) {
+        } else if let Some(with) = taken.get(&shortcut.distinct()) {
             rejected.insert(id, BindingHealth::Conflict { with: with.clone() });
         } else {
-            taken.insert(shortcut, title.clone());
+            taken.insert(shortcut.distinct(), title.clone());
             let spec = HotkeySpec::new(id.to_string(), shortcut, title);
             specs.push((id, spec));
             own.push((shortcut, more && can_have_more));
@@ -1356,7 +1359,9 @@ fn plan(wanted: Vec<Wanted>, can_have_more: bool) -> Plan {
     }
     let shares = share_out(&own);
     for (share, (_, spec)) in shares.iter().zip(&specs) {
-        let share = share.iter().map(|keys| (*keys, spec.description.clone()));
+        let share = share
+            .iter()
+            .map(|keys| (keys.distinct(), spec.description.clone()));
         taken.extend(share);
     }
     let mut elsewhere = BTreeMap::new();
@@ -1364,7 +1369,7 @@ fn plan(wanted: Vec<Wanted>, can_have_more: bool) -> Plan {
         if more {
             let all = shortcut.with_more_modifiers().into_iter();
             let lost = all.filter(|keys| !share.contains(keys));
-            let lost = lost.filter_map(|keys| Some((keys, taken.get(&keys)?.clone())));
+            let lost = lost.filter_map(|keys| Some((keys, taken.get(&keys.distinct())?.clone())));
             elsewhere.insert(id.clone(), lost.collect());
         }
         spec.also = share;
@@ -1530,6 +1535,35 @@ mod tests {
         let without = plan(list(), false);
         assert!(without.specs.iter().all(|(_, spec)| spec.also.is_empty()));
         assert!(without.elsewhere.is_empty());
+    }
+
+    /// "MicMute" can be in the settings of an earlier version. A window records that key as F20.
+    #[test]
+    fn a_twin_of_a_key_is_the_same_key() {
+        let id = |id: &str| BindingId::Command(id.into());
+        let twins = vec![
+            wanted(&id("a"), "Mute", "MicMute", false),
+            wanted(&id("b"), "Talk", "F20", true),
+            wanted(&id("c"), "Deafen", "Ctrl+MicMute", false),
+        ];
+        let plan = plan(twins, true);
+        let is_linux = Platform::current() == Platform::Linux;
+        assert_eq!(plan.specs.len(), if is_linux { 2 } else { 3 });
+        assert_eq!(plan.rejected.contains_key(&id("b")), is_linux);
+
+        let shortcuts = Shortcuts::new(
+            &SettingsStore::in_memory(),
+            &CommandRegistry::new(),
+            flume::unbounded().0,
+            &Diagnostics::default(),
+            &Bus::new(),
+            &OwnInput::default(),
+        );
+        let owner = shortcuts.owner("macros");
+        owner.register("mute", keys("MicMute"), "Mute").unwrap();
+        let taken = shortcuts.taken_by(keys("F20"), None);
+        assert_eq!(taken.map(|it| it.title), is_linux.then(|| "Mute".into()));
+        assert_eq!(shortcuts.taken_by(keys("Ctrl+F20"), None), None);
     }
 
     #[test]
