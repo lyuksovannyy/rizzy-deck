@@ -116,7 +116,9 @@ Arch does not start on Debian 13 or Ubuntu 24.04. The script says so, and instal
   is read on your computer, and Rizzy Deck keeps no picture
   [11]. "Copy Text from the Screen" and "Scan a QR Code on the Screen" are commands: use them from the
   palette, or give them a shortcut on the page Scan. The same works on a picture that you copied, on one in the
-  clipboard history (Ctrl+Shift+T and Ctrl+Shift+S, or its menu), and on a file that you choose or drop on the page. Codes need nothing else; text needs [Tesseract](#text-on-the-screen).
+  clipboard history (Ctrl+Shift+T and Ctrl+Shift+S, or its menu), and on a file that you choose or drop on the page.
+  "Scan a QR Code with the Camera" shows what the camera sees until there is a code in it; the camera is on only
+  while that window is open. Codes need nothing else; for text, see [below](#text-on-the-screen).
 - **Soundboard**: boards of sounds, played to your headphones, your microphone or both. Reads MP3, WAV, AIFF,
   FLAC, Ogg Vorbis, Opus, ALAC and AAC-LC. The page says who hears sounds, and repairs what keeps somebody
   from hearing them. Its volumes for you and for others come before its channel in the Mixer, where the
@@ -206,6 +208,8 @@ Arch does not start on Debian 13 or Ubuntu 24.04. The script says so, and instal
 
 ![A text that was read on the screen, with a word that may be wrong](docs/screenshots/scan-text.png)
 
+![The window that looks for a code in front of the camera](docs/screenshots/scan-camera.png)
+
 [docs/ROADMAP.md](docs/ROADMAP.md) lists what is planned, among it Discord sources, rules for browser tabs and more
 for songs.
 
@@ -237,7 +241,8 @@ for songs.
 | Clipboard history: pasting into the app in front | Works on KDE (Wayland), run once into Kate through the command, with Copy, Paste and Copy and paste; needs access to `/dev/uinput` | Not run | Not run, needs Accessibility |
 | Fix Keyboard Layout: the selected text, and a text in the palette [9] | Partly: works on KDE (Wayland) in a nested session, with Kate, Firefox and GTK windows (Wayland and Xwayland), where the command was started from code and not with a shortcut; needs access to `/dev/uinput`, without which the palette copies the text. Not run on GNOME, Sway, Hyprland and X.Org | Not run | Not run, needs Accessibility |
 | Fix Keyboard Layout: what you just typed, off by default [10] | Partly: deleting and typing again works on KDE (Wayland) in a nested session, with Kate, Firefox and GTK windows (Wayland and Xwayland), where a pretended keyboard stood in for the real one. Reading a real keyboard, and stopping before the unlock password, were never run. KDE only; needs the group `input` and access to `/dev/uinput` | Not run | Not run, needs Accessibility, maybe Input Monitoring |
-| Copying text from the screen, and scanning QR codes and barcodes [11] | Partly: run once from the command to the result in a headless KDE session (Wayland), with Tesseract, on a made-up screen. Everything else is tested without a display, also copied pictures, files and the download of languages, which was tried only against a stand-in server. **Nobody has seen it in a real window yet**, and on other desktops nothing of it was run | Written, not run | Written, not run |
+| Copying text from the screen, and scanning QR codes and barcodes [11] | Partly: run once from the command to the result in a headless KDE session (Wayland), with Tesseract, on a made-up screen. Everything else is tested without a display, also copied pictures, files and the download of languages, which was tried only against a stand-in server. **Nobody has seen it in a real window yet**, and on other desktops nothing of it was run | Written, not run; the text recognition of Windows, too | Written, not run; the text recognition of macOS, too |
+| Scanning a code with the camera | Not run with a real camera or in a real window; tested without a display, with made-up pictures in place of a camera | Written, not run | Written, not run, needs Camera |
 | Mixer and soundboard | Works on PipeWire | Not run | Not run |
 | Recognizing songs through Shazam [12] | Partly: one request of a test program with a sound file was answered by Shazam. In the app everything is tested with a pretended Shazam and without a display, and listening in a sound session of its own. **Nobody has recognized a song in the app yet**, seen a real cover there or opened a song in a browser | Not run | Not run, macOS 14.6 or later for what you hear |
 | Songs: the page, the history and the music providers | Not run in a real window; tested without a display | Not run | Not run |
@@ -554,6 +559,7 @@ sudo gpasswd -d $USER input
 #### Text on the screen
 
 Text is read by [Tesseract](https://github.com/tesseract-ocr/tesseract), a free program that runs on your computer.
+Windows and macOS can also read text themselves; see [Windows](#windows) and [macOS](#macos).
 Each language needs its data. For English and Ukrainian:
 
 | | |
@@ -580,6 +586,10 @@ Deck; to remove a language, delete its file there. Nothing in the system is chan
 | Virtual microphone and channels | a virtual audio driver such as VB-CABLE or VoiceMeeter |
 | Virtual camera | Windows 11 and the camera component, which the installer or "Register camera" in the recorder registers, or an installed OBS Studio |
 
+Windows reads text in the languages whose packs with "Optical character recognition" are installed; the page Scan
+shows the command for one that is missing. For all other languages, such as Ukrainian, it takes Tesseract, which has
+an installer: `winget install --id tesseract-ocr.tesseract --exact --interactive`. Both work together.
+
 Windows of programs that run as administrator ignore simulated input, unless Rizzy Deck runs as administrator
 too.
 
@@ -591,6 +601,8 @@ too.
 | Virtual microphone | a virtual audio driver such as BlackHole |
 | Applications on mixer channels, recording what the computer plays, recognizing songs from it | macOS 14.6 or later |
 | Virtual camera | OBS Studio 30 or later, or an app that you signed with a paid Developer ID and a profile for the camera extension |
+
+macOS reads text in many languages with nothing to install. For the others: `brew install tesseract tesseract-lang`.
 
 macOS asks for these permissions: Screen Recording to capture displays and windows, System Audio Recording for
 the sound of applications and for recognizing songs, Camera, Microphone, Accessibility for macros, radial menus

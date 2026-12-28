@@ -172,6 +172,16 @@ One pass on Windows 10 and one on Windows 11, as unit tests cannot tell:
     part that is read; there is no pointer in the picture, and no yellow frame stays. With Tesseract installed, the
     page Scan downloads a language and then reads it, also when the name of the user's folder has letters that are
     not ASCII. A picture copied with Win+Shift+S, one from the clipboard history, and a file dropped on the page.
+    - The text recognition of Windows itself, of which only the types were checked: without Tesseract, a text is read
+      with no language chosen and with English. The page Scan names Windows as what reads. For German without its
+      pack it shows `Add-WindowsCapability` with the name of the pack; that command works in PowerShell as
+      administrator, and "Check Again" then finds the language. For Ukrainian it shows how to get Tesseract. With
+      English and German chosen, umlauts are right and no line is there twice; the same with English from Windows and
+      Ukrainian from Tesseract. `cargo test -p deck-vision -- --ignored the_system_has`
+    - "Scan a QR Code with the Camera": the picture is a mirror; a code opens the result and the light of the camera
+      goes off, as it does on Escape and on a click elsewhere. A camera that another program uses says so, and one that
+      the privacy settings of Windows forbid, too. With two cameras, Ctrl+L chooses. Our own virtual camera is not in
+      the list.
 18. Recognize Song, after your own yes to the question, as each try asks Shazam: a song in a browser with "What I
     hear", with the mixer on and off, and on headphones that are not the default output but play the monitor mix;
     one application, which Windows can copy from 10 2004 on; a microphone. With nothing playing it says so and sends
