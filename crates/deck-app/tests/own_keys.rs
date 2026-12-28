@@ -721,6 +721,47 @@ fn a_field_takes_no_keys_of_a_macro(cx: &mut gpui_kit::TestAppContext) {
     });
 }
 
+/// Under Wayland a field only hears of keys through its window, by the names that the key map has.
+#[gpui_kit::test]
+fn a_field_records_the_extra_function_keys_in_its_window(cx: &mut gpui_kit::TestAppContext) {
+    let stage = Stage::new(Profile::Kde, Vec::new());
+    stage.app.install(cx);
+    let (_page, _window) = stage.app.open_page::<MacrosPage>(cx);
+    let window = cx.add_window(|window, cx| ShortcutField::new("this", None, window, cx));
+    let field = window.root(cx).unwrap();
+    for (pressed, expected) in [
+        ("xf86tools", "F13"),
+        ("xf86launch5", "F14"),
+        ("xf86launch6", "F15"),
+        ("ctrl-xf86launch7", "Ctrl+F16"),
+        ("xf86launch8", "F17"),
+        ("xf86launch9", "F18"),
+        ("f19", "F19"),
+        ("xf86audiomicmute", "F20"),
+        ("xf86touchpadtoggle", "F21"),
+        ("xf86touchpadon", "F22"),
+        ("xf86touchpadoff", "F23"),
+        ("f24", "F24"),
+    ] {
+        cx.update_window(window.into(), |_, window, cx| {
+            window.activate_window();
+            field.update(cx, |field, cx| field.start_recording(window, cx));
+        })
+        .unwrap();
+        cx.run_until_parked();
+        // A key that no shortcut can have is not met with silence.
+        cx.simulate_keystrokes(window.into(), "xf86launch0");
+        field.read_with(cx, |field, _| {
+            assert!(field.is_recording() && field.error().is_some());
+        });
+        cx.simulate_keystrokes(window.into(), pressed);
+        field.read_with(cx, |field, _| {
+            assert_eq!(field.value(), expected.parse().ok(), "{pressed}");
+            assert!(!field.is_recording() && field.error().is_none());
+        });
+    }
+}
+
 /// Whoever watches keys knows that they are the deck's, also between the press and the release.
 #[test]
 fn watchers_know_while_a_macro_holds_a_key() {

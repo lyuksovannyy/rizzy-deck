@@ -314,6 +314,11 @@ impl ShortcutField {
     fn record(&mut self, recorded: Recorded, window: &mut Window, cx: &mut Context<Self>) {
         match recorded {
             Recorded::Nothing => return,
+            Recorded::Unknown => {
+                self.error = Some("Shortcuts cannot use this key.".into());
+                cx.notify();
+                return;
+            }
             Recorded::Cancel => {}
             Recorded::Clear => self.change(None, cx),
             Recorded::Shortcut(shortcut) => {
@@ -593,6 +598,8 @@ enum Recorded {
     Shortcut(Shortcut),
     /// Not a complete shortcut; go on.
     Nothing,
+    /// A key that shortcuts do not know.
+    Unknown,
 }
 
 fn read(keystroke: &Keystroke) -> Recorded {
@@ -600,7 +607,17 @@ fn read(keystroke: &Keystroke) -> Recorded {
     match keystroke.key.as_str() {
         "escape" if plain => Recorded::Cancel,
         "backspace" | "delete" if plain => Recorded::Clear,
-        _ => keys::shortcut_of(keystroke).map_or(Recorded::Nothing, Recorded::Shortcut),
+        _ => match keys::shortcut_of(keystroke) {
+            Some(shortcut) => Recorded::Shortcut(shortcut),
+            None if keystroke.key.parse::<Key>().is_ok() => Recorded::Nothing,
+            None => {
+                // Nothing that writes, as this goes to the log.
+                if keystroke.key_char.is_none() && keystroke.key.starts_with("xf86") {
+                    log::info!("shortcuts do not know the key {:?}", keystroke.key);
+                }
+                Recorded::Unknown
+            }
+        },
     }
 }
 
@@ -621,6 +638,16 @@ mod tests {
             Recorded::Shortcut("Ctrl+Alt+K".parse().unwrap())
         );
         assert!(matches!(read("ctrl-escape"), Recorded::Shortcut(_)));
+        // F13 and F15, as Linux names them.
+        assert_eq!(
+            read("xf86tools"),
+            Recorded::Shortcut("F13".parse().unwrap())
+        );
+        assert_eq!(
+            read("ctrl-xf86launch6"),
+            Recorded::Shortcut("Ctrl+F15".parse().unwrap())
+        );
+        assert_eq!(read("xf86launch0"), Recorded::Unknown);
     }
 
     #[test]

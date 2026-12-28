@@ -202,6 +202,21 @@ mod tests {
         assert_eq!(comparable(layouts), comparable(expected));
     }
 
+    /// The keymap is one that KWin gave out. `deck-core` has these names in a table of its own, for what
+    /// a window and the desktop's shortcuts hear of the keys.
+    #[test]
+    fn the_extra_function_keys_are_what_deck_core_says() {
+        let state = xkb::State::new(&parse(SAVED.into()).unwrap());
+        for number in 13..=24 {
+            let key: Key = format!("F{number}").parse().unwrap();
+            let keysym = state.key_get_one_sym(keycode(key));
+            assert_eq!(keysym.raw(), key.to_linux_keysym(), "{key}");
+            // As GPUI passes it on.
+            let name = xkb::keysym_get_name(keysym).to_lowercase();
+            assert_eq!(Key::from_linux_keysym_name(&name), Some(key), "{name}");
+        }
+    }
+
     #[test]
     fn broken_keymaps_are_errors() {
         assert!(parse(String::new()).is_err());

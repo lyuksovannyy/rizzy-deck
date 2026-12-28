@@ -257,7 +257,11 @@ Arch does not start on Debian 13 or Ubuntu 24.04. The script says so, and instal
 7. On Wayland only the desktop sees the keyboard and mouse. Its portal reports when the keys of a registered
    shortcut go down and up, so holding a shortcut works, but it has no mouse buttons and no single modifier keys,
    it always keeps the keys from the app in front, and it tells of no other key. A new shortcut is recorded only
-   while the window of Rizzy Deck has the keyboard.
+   while the window of Rizzy Deck has the keyboard, and not if the desktop has given its keys to something: then
+   that runs instead. Most Linux key maps call F13 to F18 and F20 to F23 something else, so look for these names
+   in the desktop's settings: Tools, Launch 5 to 9, Microphone Mute, Touchpad Toggle, On and Off. KDE opens System
+   Settings with F13 from the start, and mutes the microphone and switches the touchpad with F20 to F23. Take the
+   key away there first, under Keyboard, Shortcuts. The desktop does not tell F20 from a microphone key.
 8. The microphone key of the desktop, its applet and the command of Rizzy Deck all switch the same mute, and
    so may a button on the microphone. Rizzy Deck Microphone shows as muted, and lets everything but the voices
    through. Windows and macOS have no such device: there the mute of Rizzy Deck mutes your real microphone, and

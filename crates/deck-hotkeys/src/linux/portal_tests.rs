@@ -240,17 +240,13 @@ impl Desktop {
     }
 }
 
-/// The keys that a program asked for. Most layouts have other names for F13 to F18, and a test may run
+/// The keys that a program asked for. Most layouts have other names for F13 to F23, and a test may run
 /// with one of them.
 fn understood(trigger: &str) -> Shortcut {
-    let names = [
-        "Tools", "Launch5", "Launch6", "Launch7", "Launch8", "Launch9",
-    ];
-    let names = names.iter().zip(13..);
-    let trigger = names.fold(trigger.to_owned(), |trigger, (name, number)| {
-        trigger.replace(&format!("XF86{name}"), &format!("F{number}"))
-    });
-    Shortcut::from_portal_accelerator(&trigger).unwrap()
+    let key = trigger.rfind('+').map_or(0, |plus| plus + 1);
+    let (held, name) = trigger.split_at(key);
+    let held = Shortcut::from_portal_accelerator(&format!("{held}F1")).unwrap();
+    Shortcut::new(held.modifiers, Key::from_linux_keysym_name(name).unwrap())
 }
 
 /// The bits of Qt.
@@ -924,6 +920,17 @@ fn tells_a_refusal_from_keys_the_user_removed() {
         app.expect("a", BindingState::Active, Some("Ctrl+F2"));
         bus.edit("a", "");
         app.expect("a", BindingState::Disabled, None);
+        // The desktop's settings list F13 under the name that the key map has for it.
+        app.bind("b", "F13");
+        app.expect("b", BindingState::Failed, None);
+        let status = app.settle();
+        let reason = &status.binding("b").unwrap().reason;
+        let is_renamed = Layout::read().is_renamed(Key::F13);
+        assert_eq!(
+            reason.contains("calls F13 \"Tools\""),
+            is_renamed,
+            "{reason}"
+        );
     }
     bus.asked();
     let app = bus.app();

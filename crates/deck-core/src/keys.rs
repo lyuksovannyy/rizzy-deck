@@ -325,6 +325,22 @@ const KEYSYM_ALIASES: &[(u32, &str, Key)] = &[
     (0x1008ff31, "XF86AudioPause", Key::MediaPlayPause),
 ];
 
+/// What the usual key map of Linux makes of F13 to F24 (`symbols/inet`, section "evdev", of
+/// xkeyboard-config). F19 and F24 are left as they are. It is the same in X11 and Wayland, for nearly
+/// every keyboard and layout.
+const LINUX_FUNCTION_KEYS: &[(Key, u32, &str)] = &[
+    (Key::F13, 0x1008ff81, "XF86Tools"),
+    (Key::F14, 0x1008ff45, "XF86Launch5"),
+    (Key::F15, 0x1008ff46, "XF86Launch6"),
+    (Key::F16, 0x1008ff47, "XF86Launch7"),
+    (Key::F17, 0x1008ff48, "XF86Launch8"),
+    (Key::F18, 0x1008ff49, "XF86Launch9"),
+    (Key::F20, 0x1008ffb2, "XF86AudioMicMute"),
+    (Key::F21, 0x1008ffa9, "XF86TouchpadToggle"),
+    (Key::F22, 0x1008ffb0, "XF86TouchpadOn"),
+    (Key::F23, 0x1008ffb1, "XF86TouchpadOff"),
+];
+
 /// Windows scan codes (set 1) with the extended flag, for the keys where they are not the evdev
 /// code. The evdev codes 1 to 88 were taken from the same set.
 const WINDOWS_SCANCODES: &[(Key, u16, bool)] = &[
@@ -725,6 +741,29 @@ impl Key {
                 .find(|(_, alias, _)| *alias == name)
                 .map(|(.., key)| *key)
         })
+    }
+
+    /// The X11 keysym that the usual key map of Linux gives the key: [`Self::to_keysym`], but for most
+    /// of F13 to F24.
+    pub fn to_linux_keysym(self) -> u32 {
+        let renamed = LINUX_FUNCTION_KEYS.iter().find(|(key, ..)| *key == self);
+        renamed.map_or_else(|| self.to_keysym(), |(_, keysym, _)| *keysym)
+    }
+
+    /// The key that a program under Linux hears of by the name of its keysym, in any case: F13 for
+    /// "XF86Tools".
+    ///
+    /// "XF86AudioMicMute" is F20 as well as the microphone key, and nothing in the name tells them
+    /// apart. It is taken for F20: X11 gives both the key code of F20, and the desktops take them for one.
+    pub fn from_linux_keysym_name(name: &str) -> Option<Self> {
+        let renamed = LINUX_FUNCTION_KEYS
+            .iter()
+            .map(|(key, _, name)| (*key, *name));
+        let usual = TABLE.iter().map(|info| (info.key, info.keysym_name));
+        let aliases = KEYSYM_ALIASES.iter().map(|(_, name, key)| (*key, *name));
+        (renamed.chain(usual).chain(aliases))
+            .find(|(_, known)| known.eq_ignore_ascii_case(name))
+            .map(|(key, _)| key)
     }
 
     /// The modifier this key holds down, if it is a modifier key.
@@ -1303,6 +1342,37 @@ mod tests {
         assert_eq!(Key::from_keysym(0xfe20), Some(Key::Tab));
         assert_eq!(Key::from_portal_name("A"), Some(Key::A));
         assert_eq!(Key::from_portal_name("Prior"), Some(Key::PageUp));
+    }
+
+    #[test]
+    fn linux_has_other_names_for_most_extra_function_keys() {
+        for (key, name) in [
+            (Key::F12, "F12"),
+            (Key::F13, "XF86Tools"),
+            (Key::F14, "XF86Launch5"),
+            (Key::F15, "XF86Launch6"),
+            (Key::F16, "XF86Launch7"),
+            (Key::F17, "XF86Launch8"),
+            (Key::F18, "XF86Launch9"),
+            (Key::F19, "F19"),
+            (Key::F20, "XF86AudioMicMute"),
+            (Key::F21, "XF86TouchpadToggle"),
+            (Key::F22, "XF86TouchpadOn"),
+            (Key::F23, "XF86TouchpadOff"),
+            (Key::F24, "F24"),
+            (Key::MediaPlayPause, "XF86AudioPlay"),
+            (Key::Enter, "Return"),
+        ] {
+            assert_eq!(Key::from_linux_keysym_name(name), Some(key));
+            let name = name.to_lowercase();
+            assert_eq!(Key::from_linux_keysym_name(&name), Some(key));
+        }
+        // Where the key map was changed to give the plain names.
+        assert_eq!(Key::from_linux_keysym_name("f13"), Some(Key::F13));
+        assert_eq!(Key::from_linux_keysym_name("xf86launch0"), None);
+        assert_eq!(Key::F15.to_linux_keysym(), 0x1008_ff46);
+        assert_eq!(Key::F19.to_linux_keysym(), Key::F19.to_keysym());
+        assert_eq!(Key::A.to_linux_keysym(), Key::A.to_keysym());
     }
 
     #[test]
