@@ -179,7 +179,7 @@ Arch does not start on Debian 13 or Ubuntu 24.04. The script says so, and instal
 
 ![A text that was read on the screen, with a word that may be wrong](docs/screenshots/scan-text.png)
 
-[docs/ROADMAP.md](docs/ROADMAP.md) lists what is planned, Discord sources among it.
+[docs/ROADMAP.md](docs/ROADMAP.md) lists what is planned, Discord sources and rules for browser tabs among it.
 
 ## Status
 
@@ -692,6 +692,22 @@ Which language a text is in comes from the frequencies of words and letters in t
 [Tatoeba](https://tatoeba.org) (CC BY 2.0 FR), and the names and languages of keyboard layouts from
 [xkeyboard-config](https://www.freedesktop.org/wiki/Software/XKeyboardConfig/). Their licenses are in
 [crates/deck-layout/data](crates/deck-layout/data), and the packages install them, too.
+
+## Credits and notices
+
+Song recognition has no page in the program yet, and the program is still built without the part that asks
+Shazam. The code for it is in [crates/deck-songs](crates/deck-songs).
+
+- It uses the service of Shazam. Rizzy Deck is not affiliated with or endorsed by Shazam or Apple. Shazam is a
+  trademark of Apple Inc.
+- The code is this project's own. The description of the method that it was written from was made from:
+  - "An Industrial-Strength Audio Search Algorithm" by Avery Li-Chun Wang (2003)
+  - [shazam-for-real](https://github.com/AlekseyMartynov/shazam-for-real) by AlekseyMartynov (ISC license)
+  - [shazamio-core](https://github.com/shazamio/shazamio-core) and
+    [ShazamIO](https://github.com/shazamio/ShazamIO) (MIT license)
+
+The full notice, with what was taken from each, is
+[crates/deck-songs/data/NOTICE.txt](crates/deck-songs/data/NOTICE.txt).
 
 ## License
 
