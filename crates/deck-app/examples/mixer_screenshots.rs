@@ -21,7 +21,7 @@ use deck_palette::apps::{App, Launch};
 use deck_palette::open::CommandLine;
 use deck_routing::{
     AppRef, AudioRoute, DeckSound, DeviceRef, Direction, MatchField, RouteDestination, RouteDevice,
-    RouteMode, RouteSource, RoutingBackend as _, RoutingConfig, RoutingRule,
+    RouteMode, RouteSource, RoutingBackend as _, RoutingConfig, RoutingRule, RuleOwner,
 };
 use gpui_kit::base::Root;
 use gpui_kit::{
@@ -84,6 +84,7 @@ impl Studio {
         audio: impl Fn() -> Result<Box<dyn deck_audio::Backend>, ServiceError> + Send + Sync + 'static,
     ) -> Result<Self> {
         let mut app = Headless::prepare(folder)?;
+        app.without_default_rules()?;
         // The one that the mixer records, under the same name.
         system.plug_in_microphone("shure", "Shure MV7");
         system.choose_microphone("shure");
@@ -453,6 +454,9 @@ fn rules(folder: &Path, out: &Path) -> Result<()> {
     services
         .settings
         .update(|routing: &mut RoutingConfig| routing.rules = list)?;
+    // The question whether the default rules are wanted, as somebody with a mixer sees it.
+    let ask = |routing: &mut RoutingConfig| routing.default_rules.enabled = None;
+    services.settings.update(ask)?;
     system.play("Spotify");
     let song = system.play("Firefox");
     system.title(song, "Night Drive | SoundCloud");
@@ -491,27 +495,48 @@ fn rules(folder: &Path, out: &Path) -> Result<()> {
         let (page, window) = studio.window_at::<AppRouterPage>(size)?;
         page.update(&mut studio.cx, |page, cx| page.show(View::Apps, cx));
         studio.shoot(window, names[0])?;
+        let answer = |routing: &mut RoutingConfig| routing.default_rules.enabled = Some(true);
+        services.settings.update(answer)?;
+        studio.wait(Duration::from_millis(500));
         let view = page.read_with(&studio.cx, |page, _| page.apps().clone());
         // The devices of these are open then.
         for index in [2, 8] {
             studio.cx.update_window(window, |_, window, cx| {
-                view.update(cx, |view, cx| view.show_rule(index, window, cx));
+                view.update(cx, |view, cx| {
+                    view.show_rule(RuleOwner::User(index), window, cx)
+                });
             })?;
         }
         studio.shoot(window, names[1])?;
         studio.cx.update_window(window, |_, window, cx| {
-            view.update(cx, |view, cx| view.edit(8, window, cx));
+            view.update(cx, |view, cx| view.edit(RuleOwner::User(8), window, cx));
         })?;
         studio.shoot(window, names[2])?;
         studio.close(window)?;
+        services.settings.update(ask)?;
     }
+    // Those for games, before anybody has decided.
+    let (page, window) = studio.window_at::<AppRouterPage>(tall)?;
+    page.update(&mut studio.cx, |page, cx| page.show(View::Apps, cx));
+    let view = page.read_with(&studio.cx, |page, _| page.apps().clone());
+    studio.wait(Duration::from_millis(500));
+    studio.cx.update_window(window, |_, window, cx| {
+        let steam = RuleOwner::Default("game.steam");
+        view.update(cx, |view, cx| view.show_rule(steam, window, cx));
+    })?;
+    studio.shoot(window, "app-router-defaults-off")?;
+    studio.close(window)?;
+    let answer = |routing: &mut RoutingConfig| routing.default_rules.enabled = Some(true);
+    services.settings.update(answer)?;
     studio.wear(Accent::Orange, Theme::Light, 1.0)?;
     let (page, window) = studio.window_at::<AppRouterPage>(tall)?;
     page.update(&mut studio.cx, |page, cx| page.show(View::Apps, cx));
     let view = page.read_with(&studio.cx, |page, _| page.apps().clone());
     studio.wait(Duration::from_millis(500));
     studio.cx.update_window(window, |_, window, cx| {
-        view.update(cx, |view, cx| view.show_rule(2, window, cx));
+        view.update(cx, |view, cx| {
+            view.show_rule(RuleOwner::User(2), window, cx)
+        });
     })?;
     studio.shoot(window, "app-router-rules-light")?;
     studio.close(window)

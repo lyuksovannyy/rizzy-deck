@@ -1,6 +1,7 @@
 //! Which application plays where: what plays now and why it is there, and the devices that applications
 //! see, each with the rules that lead to it.
 
+mod defaults;
 mod devices;
 mod rule_editor;
 mod tile;
@@ -17,7 +18,7 @@ use deck_audio::DeviceSelection;
 use deck_routing::{
     Capabilities, DeckDevice, DeviceRef, Direction, Graph, MatchField, MovedBy, Node, NodeId,
     RouteMode, RoutingConfig, RoutingRule, RuleKind, RuleOwner, StreamFamilies, Subject,
-    is_routable, launcher_of, strip_exe,
+    default_rule, is_routable, launcher_of, strip_exe,
 };
 use devices::Section;
 pub(crate) use devices::is_of_route;
@@ -30,7 +31,7 @@ use gpui_kit::*;
 use rule_editor::RuleEditor;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
-use tile::RuleState;
+use tile::States;
 
 /// The width of the button with the device of an application, in design pixels.
 const PICKER: f32 = 168.0;
@@ -82,8 +83,8 @@ pub struct Part {
 /// What has put a stream where it is. Without any it is the system, or the application itself.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Reason {
-    /// A rule, by its place in the list.
-    Rule(usize),
+    /// A rule, the user's or one that comes with the program.
+    Rule(RuleOwner),
     /// A route that takes it from where it was.
     Route,
     /// Somebody has moved it.
@@ -214,13 +215,17 @@ impl Known {
             Some(MovedBy::Hand) => return Some(Reason::Hand),
             None => {}
         }
-        let Some(RuleOwner::User(index)) = self.why.get(&stream.id) else {
-            return None;
+        let owner = *self.why.get(&stream.id)?;
+        let subject = Subject::new(stream, &self.families);
+        // The configuration may be newer than what the router says, and another rule at this place.
+        let is_it = match owner {
+            RuleOwner::User(index) => config.rules.get(index)?.matches(subject),
+            RuleOwner::Default(id) => {
+                let rule = default_rule(id)?;
+                config.default_rules.is_on(rule) && rule.matches(subject)
+            }
         };
-        // The list may be newer than what the router says, and another rule at this place.
-        let rule = config.rules.get(*index)?;
-        let is_it = rule.matches(Subject::new(stream, &self.families));
-        is_it.then_some(Reason::Rule(*index))
+        is_it.then_some(Reason::Rule(owner))
     }
 
     /// The name of the launcher that has started the application, unless it is that itself.
@@ -249,8 +254,8 @@ pub struct Apps {
     down: Option<ServiceError>,
     problems: Vec<Diagnostic>,
     streams: Vec<AppStreams>,
-    /// How the rules of the list are doing, in the same order.
-    states: Vec<RuleState>,
+    /// How the rules are doing.
+    states: States,
     /// The devices with their rules, by what rules call them.
     sections: HashMap<DeviceRef, Section>,
     editor: Option<RuleEditor>,
@@ -269,8 +274,8 @@ pub struct Apps {
 enum Place {
     /// The row of a device.
     Device(DeviceRef),
-    /// A rule by its place in the list, below its device.
-    Rule(usize),
+    /// A rule, below its device.
+    Rule(RuleOwner),
     /// What adds a rule to a device.
     Add(DeviceRef),
     /// The rule that is being edited.
@@ -376,7 +381,10 @@ fn collect(
             };
             // A rule of its own that another one goes before keeps nothing, and to change it would not help.
             let by_another = reasons.iter().any(|reason| match reason {
-                Some(Reason::Rule(index)) => !is_pin(&config.rules[*index], &name, direction),
+                Some(Reason::Rule(RuleOwner::User(index))) => {
+                    !is_pin(&config.rules[*index], &name, direction)
+                }
+                Some(Reason::Rule(RuleOwner::Default(_))) => true,
                 _ => false,
             });
             let is_same = reasons.iter().all(|reason| *reason == reasons[0]);
@@ -417,11 +425,12 @@ fn in_background(
 /// for many applications makes necessary.
 fn by_default(known: &Known, config: &RoutingConfig, app: &AppStreams) -> Option<DeviceRef> {
     let graph = &known.graph;
-    let rules = config.effective_rules();
+    let (rules, defaults) = (config.effective_rules(), config.active_defaults());
     let is_ruled = |stream: &NodeId| {
         graph.node(*stream).is_some_and(|node| {
             let subject = Subject::new(node, &known.families);
             (rules.iter()).any(|rule| rule.mode == RouteMode::Move && rule.matches(subject))
+                || defaults.iter().any(|active| active.rule.matches(subject))
         })
     };
     if !app.streams.iter().any(is_ruled) {
@@ -443,6 +452,29 @@ fn move_all(
             .map_err(|error| error.to_string())?;
     }
     Ok(())
+}
+
+/// A rule of either kind as one of the user's.
+fn rule_in(config: &RoutingConfig, owner: RuleOwner) -> Option<RoutingRule> {
+    match owner {
+        RuleOwner::User(index) => config.rules.get(index).cloned(),
+        RuleOwner::Default(id) => {
+            let rule = default_rule(id)?;
+            let known = &config.default_rules;
+            Some(RoutingRule {
+                enabled: known.is_on(rule),
+                ..rule.as_rule(known.target_of(rule))
+            })
+        }
+    }
+}
+
+/// What a rule of either kind is called.
+fn title_in(config: &RoutingConfig, owner: RuleOwner) -> Option<SharedString> {
+    Some(match owner {
+        RuleOwner::User(index) => title_of(config.rules.get(index)?),
+        RuleOwner::Default(id) => SharedString::from(default_rule(id)?.title.as_str()),
+    })
 }
 
 /// Which applications a rule is for.
@@ -484,7 +516,7 @@ impl Apps {
             down: None,
             problems: Vec::new(),
             streams: Vec::new(),
-            states: Vec::new(),
+            states: States::default(),
             sections: HashMap::new(),
             editor: None,
             columns: 1,
@@ -704,7 +736,7 @@ impl Apps {
             }
         });
         if let Some(at) = at {
-            self.show_rule(at, window, cx);
+            self.show_rule(RuleOwner::User(at), window, cx);
         }
     }
 
@@ -717,7 +749,7 @@ impl Apps {
         self.configure("The rule was not brought back", cx, |config| {
             config.rules.insert(at.min(config.rules.len()), rule);
         });
-        self.show_rule(at, window, cx);
+        self.show_rule(RuleOwner::User(at), window, cx);
         cx.notify();
     }
 
@@ -838,7 +870,13 @@ impl Apps {
     /// What has put it there, in words.
     fn reason_text(&self, reason: Option<Reason>) -> Option<String> {
         Some(match reason? {
-            Reason::Rule(index) => format!("Rule: {}", title_of(self.config.rules.get(index)?)),
+            Reason::Rule(owner) => {
+                let title = title_in(&self.config, owner)?;
+                match owner {
+                    RuleOwner::User(_) => format!("Rule: {title}"),
+                    RuleOwner::Default(_) => format!("Default rule: {title}"),
+                }
+            }
             Reason::Route => "Sent by a route".into(),
             Reason::Hand => "Moved by hand, until it ends".into(),
         })
@@ -953,11 +991,11 @@ impl Apps {
         let launcher = app.launcher.zip(steered).map(|(launcher, device)| {
             let is_kept = view.config.rules.iter().any(|rule| {
                 rule.enabled && is_for_launcher(rule, launcher) && rule.target == device
-            });
+            }) || defaults::keeps(&view.config, launcher, &device);
             (launcher, device, is_kept)
         });
         let rule = match app.reason {
-            Some(Reason::Rule(index)) => Some(index),
+            Some(Reason::Rule(owner)) => Some(owner),
             _ => None,
         };
         let menu = match can_move {
@@ -990,10 +1028,10 @@ impl Apps {
             None => menu,
         };
         match rule {
-            Some(index) => menu.item(does(
+            Some(owner) => menu.item(does(
                 this,
                 PopupMenuItem::new("Show its rule"),
-                move |this, window, cx| this.show_rule(index, window, cx),
+                move |this, window, cx| this.show_rule(owner, window, cx),
             )),
             None => menu,
         }
@@ -1126,7 +1164,8 @@ impl Render for Apps {
             };
             return EmptyState::new("app-window", title, text).into_any_element();
         }
-        let mut rows = self.render_streams(Direction::Playback, cx);
+        let mut rows: Vec<AnyElement> = self.render_offer(cx).into_iter().collect();
+        rows.extend(self.render_streams(Direction::Playback, cx));
         rows.extend(self.render_streams(Direction::Recording, cx));
         for device in self.listed() {
             self.section(&device, cx);

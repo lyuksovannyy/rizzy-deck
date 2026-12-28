@@ -49,6 +49,7 @@ fn backends(app: &Headless, sound: &FakeSound) -> Backends {
 /// The application with the channel of the routes, and with a game that a call can hear.
 fn start_with(folder: &Path, sound: &FakeSound) -> Headless {
     let mut app = Headless::prepare(folder).unwrap();
+    app.without_default_rules().unwrap();
     let backends = backends(&app, sound);
     app.run(backends).unwrap();
     eventually("the channels", || {

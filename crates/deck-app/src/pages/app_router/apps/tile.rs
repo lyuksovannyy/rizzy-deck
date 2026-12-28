@@ -1,19 +1,20 @@
 //! One rule as a tile in the grid below its device: what it is about, whose it is and how it does.
 
 use super::devices::Cell;
-use super::{Apps, Known, Reason, title_of};
+use super::{Apps, Known, Reason, rule_in, title_in};
 use crate::builtin_keys;
 use crate::pages::mixer::widgets::Name;
 use crate::theme::{ActiveTokens as _, radius, text, u};
 use crate::ui::{EntryMenu as _, RevealOnTab as _, Switch, does, keyed_danger, keyed_item};
 use deck_routing::{
-    DeviceRef, Direction, MatchField, Node, RouteMode, RoutingConfig, RoutingRule, RuleKind,
-    Subject, is_routable,
+    DefaultRule, DeviceRef, Direction, MatchField, Node, RouteMode, RoutingConfig, RoutingRule,
+    RuleKind, RuleOwner, Subject, default_rule, default_rules, is_routable,
 };
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use std::collections::BTreeMap;
 
 /// The height of a tile, in design pixels.
 pub(super) const HEIGHT: f32 = 72.0;
@@ -27,21 +28,41 @@ pub(super) struct RuleState {
     pub trouble: Option<Trouble>,
 }
 
+const CANNOT_MOVE: &str = "This system cannot move what applications play.";
+
 /// Why a rule never does anything.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Trouble {
-    /// The rule at this place takes everything that it is about.
-    Behind(usize),
+    /// This rule takes everything that it is about.
+    Behind(RuleOwner),
     /// The system cannot do it.
     Impossible(&'static str),
 }
 
-/// How each rule of the list is doing. While the devices are off, or nobody knows yet, there is nothing
-/// to say about any.
-pub(super) fn states(known: &Known, config: &RoutingConfig) -> Vec<RuleState> {
+/// How the rules are doing.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) struct States {
+    /// Those of the user, in the order of the list.
+    own: Vec<RuleState>,
+    /// The others, by their ids. One that is not here is off.
+    defaults: BTreeMap<&'static str, RuleState>,
+}
+
+impl States {
+    fn of(&self, owner: RuleOwner) -> RuleState {
+        let state = match owner {
+            RuleOwner::User(index) => self.own.get(index),
+            RuleOwner::Default(id) => self.defaults.get(id),
+        };
+        state.cloned().unwrap_or_default()
+    }
+}
+
+/// How each rule is doing. While the devices are off, or nobody knows yet, there is nothing to say about any.
+pub(super) fn states(known: &Known, config: &RoutingConfig) -> States {
     let rules = &config.rules;
     let Some(able) = known.capabilities.as_ref().filter(|_| config.enabled) else {
-        return vec![RuleState::default(); rules.len()];
+        return States::default();
     };
     let own = std::process::id();
     let streams = known.graph.nodes.values();
@@ -56,9 +77,7 @@ pub(super) fn states(known: &Known, config: &RoutingConfig) -> Vec<RuleState> {
             (RouteMode::Copy, _) if !able.port_links => {
                 Some("This system cannot send a sound to several devices.")
             }
-            (RouteMode::Move, Direction::Playback) if !able.move_playback => {
-                Some("This system cannot move what applications play.")
-            }
+            (RouteMode::Move, Direction::Playback) if !able.move_playback => Some(CANNOT_MOVE),
             (RouteMode::Move, Direction::Recording) if !able.move_recording => {
                 Some("This system cannot change what applications record.")
             }
@@ -83,15 +102,16 @@ pub(super) fn states(known: &Known, config: &RoutingConfig) -> Vec<RuleState> {
             .map(|stream| known.reason_of(stream, config))
             .collect();
         let in_use = match rule.mode {
-            RouteMode::Move => deciding.contains(&Some(Reason::Rule(index))),
+            RouteMode::Move => deciding.contains(&Some(Reason::Rule(RuleOwner::User(index)))),
             RouteMode::Copy => !about.is_empty() && known.has_device(&rule.target, rule.direction),
         };
         // The two rules alone tell it, or what plays now shows it.
         let earlier = || {
             let mut earlier = rules[..index].iter();
-            earlier.position(|first| {
+            let found = earlier.position(|first| {
                 first.hides(rule) && known.has_device(&first.target, first.direction)
-            })
+            });
+            found.map(RuleOwner::User)
         };
         let shown = || {
             let mut others = deciding.iter().map(|reason| match reason {
@@ -99,7 +119,9 @@ pub(super) fn states(known: &Known, config: &RoutingConfig) -> Vec<RuleState> {
                 _ => None,
             });
             let first = others.next().flatten()?;
-            others.all(|other| other.is_some()).then_some(first)
+            // One for everything gets what is left, which may play later.
+            let is_told = !rule.is_for_all() && others.all(|other| other.is_some());
+            is_told.then_some(first)
         };
         let behind = match in_use || rule.mode == RouteMode::Copy {
             true => None,
@@ -110,7 +132,45 @@ pub(super) fn states(known: &Known, config: &RoutingConfig) -> Vec<RuleState> {
             trouble: behind.map(Trouble::Behind),
         }
     };
-    rules.iter().enumerate().map(state).collect()
+    let default = |default: &'static DefaultRule| {
+        let id = default.id.as_str();
+        let about = (streams.iter())
+            .filter(|stream| default.matches(Subject::new(stream, &known.families)))
+            .map(|stream| known.reason_of(stream, config));
+        let deciding: Vec<_> = about.collect();
+        let in_use = deciding.contains(&Some(Reason::Rule(RuleOwner::Default(id))));
+        let own = default.as_rule(config.default_rules.target_of(default));
+        // One for every application comes behind.
+        let earlier = || {
+            let first = rules.iter().position(|first| {
+                !first.is_for_all()
+                    && first.hides(&own)
+                    && known.has_device(&first.target, first.direction)
+            });
+            first.map(RuleOwner::User)
+        };
+        // That another default comes first is how they were made.
+        let shown = || match deciding.first()? {
+            Some(Reason::Rule(first @ RuleOwner::User(_))) => {
+                let is_same = |reason: &Option<Reason>| *reason == Some(Reason::Rule(*first));
+                deciding.iter().all(is_same).then_some(*first)
+            }
+            _ => None,
+        };
+        let trouble = match able.move_playback {
+            false => Some(Trouble::Impossible(CANNOT_MOVE)),
+            true if in_use => None,
+            true => earlier().or_else(shown).map(Trouble::Behind),
+        };
+        (id, RuleState { in_use, trouble })
+    };
+    States {
+        own: rules.iter().enumerate().map(state).collect(),
+        defaults: default_rules()
+            .filter(|rule| config.default_rules.is_on(rule))
+            .map(default)
+            .collect(),
+    }
 }
 
 /// What a rule compares, and what else is special about it.
@@ -133,56 +193,91 @@ fn kind_text(rule: &RoutingRule) -> String {
     all.join(" \u{b7} ")
 }
 
+/// The same for a rule that comes with the program.
+fn default_kind_text(rule: &DefaultRule) -> &'static str {
+    match rule.kind() {
+        RuleKind::Launcher if rule.channel == "game" => "and its games",
+        RuleKind::Launcher => "and what it starts",
+        RuleKind::Role => "Media role",
+        _ => "Application",
+    }
+}
+
 /// Whose rule it is and how it does.
-fn state_text(rule: &RoutingRule, state: &RuleState, rules: &[RoutingRule]) -> String {
-    let behind = |index: usize| {
-        let first = rules.get(index).map(title_of).unwrap_or_default();
-        format!("Another rule comes first: {first}")
+fn state_text(
+    owner: RuleOwner,
+    rule: &RoutingRule,
+    state: &RuleState,
+    config: &RoutingConfig,
+) -> String {
+    let whose = match owner {
+        RuleOwner::User(_) => "Your rule",
+        RuleOwner::Default(_) => "Default",
     };
-    match &state.trouble {
-        Some(Trouble::Behind(index)) => behind(*index),
-        Some(Trouble::Impossible(why)) => (*why).to_owned(),
-        None if !rule.enabled => "Your rule, off".into(),
-        None if !state.in_use => "Your rule".into(),
+    let how = match &state.trouble {
+        Some(Trouble::Behind(first)) => {
+            let first = title_in(config, *first).unwrap_or_default();
+            return match owner {
+                RuleOwner::User(_) => format!("Another rule comes first: {first}"),
+                RuleOwner::Default(_) => format!("Your rule comes first: {first}"),
+            };
+        }
+        Some(Trouble::Impossible(why)) => return (*why).to_owned(),
+        None if !rule.enabled => "off",
+        None if !state.in_use => return whose.to_owned(),
         None => match rule.direction {
-            Direction::Playback => "Your rule, plays".into(),
-            Direction::Recording => "Your rule, records".into(),
+            Direction::Playback => "plays",
+            Direction::Recording => "records",
         },
+    };
+    format!("{whose}, {how}")
+}
+
+/// The element of a rule: "rule" with its place in the list, or "rule-game.steam".
+fn element_id(part: &'static str, owner: RuleOwner) -> ElementId {
+    match owner {
+        RuleOwner::User(index) => (part, index).into(),
+        RuleOwner::Default(id) => SharedString::from(format!("{part}-{id}")).into(),
     }
 }
 
 impl Apps {
     /// How a rule is doing.
-    pub(super) fn state_of(&self, index: usize) -> RuleState {
-        self.states.get(index).cloned().unwrap_or_default()
+    pub(super) fn state_of(&self, owner: RuleOwner) -> RuleState {
+        self.states.of(owner)
     }
 
     /// A rule. `is_current` is the one that the keyboard goes to.
     pub(super) fn render_tile(
         &self,
         device: &DeviceRef,
-        index: usize,
+        owner: RuleOwner,
         is_current: bool,
         cx: &Context<Self>,
     ) -> AnyElement {
-        let Some(rule) = self.config.rules.get(index) else {
+        let Some(rule) = rule_in(&self.config, owner) else {
             return div().into_any_element();
         };
         let tokens = cx.tokens();
-        let state = self.state_of(index);
-        let title = title_of(rule);
-        let (kind, how) = (
-            kind_text(rule),
-            state_text(rule, &state, &self.config.rules),
-        );
+        let state = self.state_of(owner);
+        let title = title_in(&self.config, owner).unwrap_or_default();
+        let kind = match owner {
+            RuleOwner::User(_) => kind_text(&rule),
+            RuleOwner::Default(id) => default_rule(id).map_or("", default_kind_text).to_owned(),
+        };
+        let how = state_text(owner, &rule, &state, &self.config);
         let is_on = rule.enabled && self.config.enabled;
         let how_color = match (&state.trouble, state.in_use) {
+            // That is what a rule of the user's is for.
+            (Some(Trouble::Behind(_)), _) if matches!(owner, RuleOwner::Default(_)) => {
+                tokens.text_tertiary
+            }
             (Some(_), _) => tokens.warning,
             (None, true) => tokens.accent_text,
             (None, false) => tokens.text_tertiary,
         };
         let handle = self.sections.get(device).map(|section| &section.tiles);
-        let (enabled, changed) = (rule.enabled, rule.clone());
+        let enabled = rule.enabled;
         let switch = Switch::new("enabled")
             .small()
             // Space does it.
@@ -190,8 +285,8 @@ impl Apps {
             .checked(enabled)
             .accessibility_label(format!("Use the rule for {title}"))
             .on_click(cx.listener(move |this, on: &bool, window, cx| {
-                this.set_rule_enabled(index, *on, cx);
-                this.focus_rule(index, window, cx);
+                this.set_rule_enabled(owner, *on, cx);
+                this.focus_rule(owner, window, cx);
             }));
         let small = |id: &'static str, text: String, color: Hsla| {
             div()
@@ -203,7 +298,7 @@ impl Apps {
         };
         let of = device.clone();
         let tile = div()
-            .id(("rule", index))
+            .id(element_id("rule", owner))
             .role(Role::ListItem)
             .aria_label(format!("{title}, {kind}. {how}"))
             .test_support()
@@ -263,25 +358,23 @@ impl Apps {
                 // The key has switched the rule already.
                 let is_space = matches!(event, ClickEvent::Keyboard(key) if key.button == KeyboardButton::Space);
                 if !is_space {
-                    this.edit(index, window, cx);
+                    this.edit(owner, window, cx);
                 }
             }))
             .reveal_on_tab();
         div()
-            .id(("rule-entry", index))
+            .id(element_id("rule-entry", owner))
             .child(tile)
             .entry_menu_of(
                 cx.weak_entity(),
                 None,
                 move |this, window, cx| {
-                    this.select(&of, Cell::Rule(index), cx);
+                    this.select(&of, Cell::Rule(owner), cx);
                     if let Some(section) = this.sections.get(&of) {
                         section.tiles.focus(window, cx);
                     }
                 },
-                move |this, menu, window, cx| {
-                    Self::rule_menu(this, menu, index, &changed, window, cx)
-                },
+                move |this, menu, window, cx| Self::rule_menu(this, menu, owner, &rule, window, cx),
             )
             .into_any_element()
     }
@@ -290,7 +383,7 @@ impl Apps {
     fn rule_menu(
         this: &Entity<Self>,
         menu: PopupMenu,
-        index: usize,
+        owner: RuleOwner,
         rule: &RoutingRule,
         window: &mut Window,
         cx: &mut Context<PopupMenu>,
@@ -302,35 +395,53 @@ impl Apps {
         };
         let switch = keyed_item(switch, builtin_keys::TOGGLE_RULE.shown(cx));
         let edit = keyed_item("Edit\u{2026}", builtin_keys::EDIT_RULE.shown(cx));
-        let remove = keyed_danger("Remove", builtin_keys::REMOVE_RULE.shown(cx));
-        menu.item(does(this, switch, move |this, _, cx| {
-            this.set_rule_enabled(index, !enabled, cx);
-        }))
-        .item(does(this, edit, move |this, window, cx| {
-            this.edit(index, window, cx);
-        }))
-        .submenu("Move to", window, cx, move |menu, _, cx| {
-            Self::rule_targets(&moved, menu, index, cx)
-        })
-        .item(does(
-            this,
-            PopupMenuItem::new("Check this rule first").disabled(index == 0),
-            move |this, window, cx| this.put_first(index, window, cx),
-        ))
-        .item(does(
+        let menu = menu
+            .item(does(this, switch, move |this, _, cx| {
+                this.set_rule_enabled(owner, !enabled, cx);
+            }))
+            .item(does(this, edit, move |this, window, cx| {
+                this.edit(owner, window, cx);
+            }))
+            .submenu("Move to", window, cx, move |menu, _, cx| {
+                Self::rule_targets(&moved, menu, owner, cx)
+            });
+        let menu = match owner {
+            RuleOwner::User(index) => menu.item(does(
+                this,
+                PopupMenuItem::new("Check this rule first").disabled(index == 0),
+                move |this, window, cx| this.put_first(index, window, cx),
+            )),
+            RuleOwner::Default(_) => menu,
+        };
+        let menu = menu.item(does(
             this,
             PopupMenuItem::new("Duplicate\u{2026}"),
-            move |this, window, cx| this.duplicate(index, window, cx),
-        ))
-        .separator()
-        .item(does(this, remove, move |this, window, cx| {
-            this.remove_rule(index, &removed, window, cx);
-        }))
+            move |this, window, cx| this.duplicate(owner, window, cx),
+        ));
+        let index = match owner {
+            RuleOwner::User(index) => index,
+            // It cannot be removed, only switched off.
+            RuleOwner::Default(id) if this.read(cx).is_moved(id) => {
+                let item = PopupMenuItem::new("Reset to default");
+                return menu.item(does(this, item, move |this, window, cx| {
+                    if let Some(rule) = default_rule(id) {
+                        this.move_default(id, rule.target(), cx);
+                    }
+                    this.show_rule(owner, window, cx);
+                }));
+            }
+            RuleOwner::Default(_) => return menu,
+        };
+        let remove = keyed_danger("Remove", builtin_keys::REMOVE_RULE.shown(cx));
+        menu.separator()
+            .item(does(this, remove, move |this, window, cx| {
+                this.remove_rule(index, &removed, window, cx);
+            }))
     }
 
     /// The devices that a rule can lead to.
-    fn rule_targets(this: &Entity<Self>, menu: PopupMenu, index: usize, cx: &App) -> PopupMenu {
-        let Some(rule) = this.read(cx).config.rules.get(index) else {
+    fn rule_targets(this: &Entity<Self>, menu: PopupMenu, owner: RuleOwner, cx: &App) -> PopupMenu {
+        let Some(rule) = rule_in(&this.read(cx).config, owner) else {
             return menu;
         };
         Self::target_menu(
@@ -340,8 +451,13 @@ impl Apps {
             Some(&rule.target),
             cx,
             move |this, device, window, cx| {
-                this.change_rule(index, cx, |rule| rule.target = device);
-                this.show_rule(index, window, cx);
+                match owner {
+                    RuleOwner::User(index) => {
+                        this.change_rule(index, cx, |rule| rule.target = device);
+                    }
+                    RuleOwner::Default(id) => this.move_default(id, device, cx),
+                }
+                this.show_rule(owner, window, cx);
             },
         )
     }
@@ -359,8 +475,11 @@ impl Apps {
         });
     }
 
-    pub(super) fn set_rule_enabled(&mut self, index: usize, on: bool, cx: &mut Context<Self>) {
-        self.change_rule(index, cx, |rule| rule.enabled = on);
+    pub(super) fn set_rule_enabled(&mut self, owner: RuleOwner, on: bool, cx: &mut Context<Self>) {
+        match owner {
+            RuleOwner::User(index) => self.change_rule(index, cx, |rule| rule.enabled = on),
+            RuleOwner::Default(id) => self.switch_default(id, on, cx),
+        }
     }
 
     /// Puts a rule before all others, as the first one that fits decides.
@@ -371,7 +490,7 @@ impl Apps {
                 config.rules.insert(0, rule);
             }
         });
-        self.show_rule(0, window, cx);
+        self.show_rule(RuleOwner::User(0), window, cx);
     }
 }
 
@@ -399,22 +518,29 @@ mod tests {
             in_use,
             trouble: None,
         };
-        let rules = [rule("*"), records.clone()];
+        let config = RoutingConfig {
+            rules: vec![rule("*"), records.clone()],
+            ..RoutingConfig::default()
+        };
+        let state_text = |owner, state: &RuleState| {
+            state_text(owner, &rule_in(&config, owner).unwrap(), state, &config)
+        };
+        let (every, discord) = (RuleOwner::User(0), RuleOwner::User(1));
+        assert_eq!(state_text(every, &state(true)), "Your rule, plays");
+        assert_eq!(state_text(discord, &state(true)), "Your rule, records");
+        assert_eq!(state_text(discord, &state(false)), "Your rule");
+        let steam = RuleOwner::Default("game.steam");
+        assert_eq!(state_text(steam, &state(false)), "Default, off");
         assert_eq!(
-            state_text(&rules[0], &state(true), &rules),
-            "Your rule, plays"
+            default_rule("game.steam").map(default_kind_text),
+            Some("and its games")
         );
-        assert_eq!(
-            state_text(&records, &state(true), &rules),
-            "Your rule, records"
-        );
-        assert_eq!(state_text(&records, &state(false), &rules), "Your rule");
         let behind = RuleState {
             in_use: false,
-            trouble: Some(Trouble::Behind(0)),
+            trouble: Some(Trouble::Behind(every)),
         };
         assert_eq!(
-            state_text(&records, &behind, &rules),
+            state_text(discord, &behind),
             "Another rule comes first: Every application"
         );
     }

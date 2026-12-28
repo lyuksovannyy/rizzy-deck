@@ -45,6 +45,7 @@ fn start_with(
     change: impl FnOnce(&mut Backends),
 ) -> (Headless, FakeSound) {
     let mut app = Headless::prepare(folder).unwrap();
+    app.without_default_rules().unwrap();
     app.offer_discord().unwrap();
     let sound = FakeSound::default();
     let system = sound.clone();

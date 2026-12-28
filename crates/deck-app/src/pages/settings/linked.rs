@@ -6,7 +6,7 @@ use crate::services::{Request, Services, names_of};
 use deck_ai::AiSettings;
 use deck_core::command::Invocation;
 use deck_core::toml::Value;
-use deck_routing::{DeviceRef, Direction, RoutingConfig};
+use deck_routing::{DeviceRef, Direction, RoutingConfig, default_rules};
 use gpui_kit::{App, SharedString};
 
 /// A page that has the editor of a setting.
@@ -24,7 +24,9 @@ impl Owner {
             "ai.providers" | "ai.default_provider" | "ai.default_model" | "ai.system_prompt" => {
                 Self::AiProviders
             }
-            "routing.channels" | "routing.rules" | "routing.routes" => Self::AppRouter,
+            "routing.channels" | "routing.rules" | "routing.default_rules" | "routing.routes" => {
+                Self::AppRouter
+            }
             "scan.languages" => Self::Scan,
             _ => return None,
         })
@@ -90,6 +92,14 @@ pub(super) fn summary(setting: &str, cx: &App) -> SharedString {
         "routing.channels" => count(routing().channels.len(), "channel"),
         "routing.routes" => count(routing().routes.len(), "route"),
         "routing.rules" => count(routing().rules.len(), "rule"),
+        "routing.default_rules" => {
+            let known = routing().default_rules;
+            let on = default_rules().filter(|rule| known.is_on(rule)).count();
+            match on {
+                0 => "Off".to_owned(),
+                on => format!("{on} of {} on", default_rules().count()),
+            }
+        }
         "scan.languages" => match &Services::global(cx).scan.languages()[..] {
             [] => "None chosen".to_owned(),
             chosen => names_of(chosen),

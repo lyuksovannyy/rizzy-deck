@@ -381,6 +381,9 @@ impl Audio {
             }
         };
         let mut is_new = !self.0.mixer_file.exists();
+        if is_new {
+            self.0.routing.begin_with_defaults();
+        }
         let (mut config, version) = match MixerConfig::load_versioned(&self.0.mixer_file) {
             Ok(loaded) => loaded,
             Err(error) => {

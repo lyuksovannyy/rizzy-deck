@@ -50,8 +50,8 @@ const MOST_NAMED: usize = 4;
 
 /// A rule that is being made or changed. Nothing is kept before it is saved.
 pub(super) struct RuleEditor {
-    /// The rule that is changed, with its place in the list. `None` for a new one.
-    of: Option<(usize, RoutingRule)>,
+    /// The rule that is changed, which is `first` then. `None` for a new one.
+    of: Option<RuleOwner>,
     /// How it was at the start.
     first: RoutingRule,
     draft: RoutingRule,
@@ -68,17 +68,30 @@ impl RuleEditor {
         &self.home
     }
 
-    /// The place of the rule that is changed.
-    pub fn index(&self) -> Option<usize> {
-        self.of.as_ref().map(|(index, _)| *index)
+    /// The rule that is changed.
+    pub fn owner(&self) -> Option<RuleOwner> {
+        self.of
+    }
+
+    /// The default rule that this is, for as long as nothing but its device was changed.
+    fn default(&self) -> Option<&'static str> {
+        let Some(RuleOwner::Default(id)) = self.of else {
+            return None;
+        };
+        let is_same = self.draft
+            == RoutingRule {
+                target: self.draft.target.clone(),
+                ..self.first.clone()
+            };
+        is_same.then_some(id)
     }
 
     /// Another rule is gone from this place.
     pub fn removed(&mut self, at: usize) {
         match &mut self.of {
-            Some((index, _)) if *index > at => *index -= 1,
+            Some(RuleOwner::User(index)) if *index > at => *index -= 1,
             // It is made anew when it is saved.
-            Some((index, _)) if *index == at => self.of = None,
+            Some(RuleOwner::User(index)) if *index == at => self.of = None,
             _ => {}
         }
     }
@@ -188,23 +201,30 @@ impl Apps {
         self.open_editor(None, rule, window, cx);
     }
 
-    /// Opens the editor for a rule, by its place in the list.
-    pub fn edit(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(rule) = self.config.rules.get(index).cloned() {
-            self.open_editor(Some(index), rule, window, cx);
+    /// Opens the editor for a rule.
+    pub fn edit(&mut self, owner: RuleOwner, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(rule) = rule_in(&self.config, owner) {
+            self.open_editor(Some(owner), rule, window, cx);
         }
     }
 
     /// Opens the editor for a new rule that begins like this one.
-    pub(super) fn duplicate(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(rule) = self.config.rules.get(index).cloned() {
+    pub(super) fn duplicate(
+        &mut self,
+        owner: RuleOwner,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(mut rule) = rule_in(&self.config, owner) {
+            // That the defaults are off says nothing about a rule of the user's.
+            rule.enabled |= matches!(owner, RuleOwner::Default(_));
             self.open_editor(None, rule, window, cx);
         }
     }
 
     fn open_editor(
         &mut self,
-        index: Option<usize>,
+        of: Option<RuleOwner>,
         rule: RoutingRule,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -234,7 +254,7 @@ impl Apps {
             cx.notify();
         });
         self.editor = Some(RuleEditor {
-            of: index.map(|index| (index, rule.clone())),
+            of,
             home: rule.target.clone(),
             first: rule.clone(),
             draft: rule,
@@ -261,7 +281,7 @@ impl Apps {
         let Some(editor) = self.editor.take() else {
             return;
         };
-        let cell = editor.index().map_or(Cell::Add, Cell::Rule);
+        let cell = editor.owner().map_or(Cell::Add, Cell::Rule);
         match self.listed().contains(&editor.home) {
             true => self.focus_cell(&editor.home, cell, window, cx),
             // It was only there for the editor.
@@ -282,16 +302,31 @@ impl Apps {
         let Some(editor) = self.editor.take() else {
             return;
         };
-        let (rule, mut at) = (editor.draft, None);
+        if let (Some(owner @ RuleOwner::Default(id)), Some(_)) = (editor.of, editor.default()) {
+            if editor.is_changed() {
+                self.move_default(id, editor.draft.target, cx);
+            }
+            return self.show_rule(owner, window, cx);
+        }
+        let (mut rule, mut at) = (editor.draft, None);
         self.configure("The rule was not saved", cx, |config| {
             let rules = &mut config.rules;
             // It may stand somewhere else by now, or be gone.
-            let known = editor.of.and_then(|(index, first)| {
-                let is_here = rules.get(index) == Some(&first);
-                is_here
-                    .then_some(index)
-                    .or_else(|| rules.iter().position(|known| *known == first))
-            });
+            let known = match editor.of {
+                Some(RuleOwner::User(index)) => {
+                    let is_here = rules.get(index) == Some(&editor.first);
+                    is_here
+                        .then_some(index)
+                        .or_else(|| rules.iter().position(|known| *known == editor.first))
+                }
+                // The new one takes its place, also when all of them are switched on later.
+                Some(RuleOwner::Default(id)) => {
+                    config.default_rules.off.insert(id.to_owned());
+                    rule.enabled = true;
+                    None
+                }
+                None => None,
+            };
             let index = match known {
                 Some(index) if rules[index].kind() == rule.kind() => {
                     rules[index] = rule;
@@ -310,7 +345,7 @@ impl Apps {
             at = Some(index);
         });
         if let Some(at) = at {
-            self.show_rule(at, window, cx);
+            self.show_rule(RuleOwner::User(at), window, cx);
         }
         cx.notify();
     }
@@ -386,16 +421,22 @@ impl Apps {
     }
 
     /// The applications that the rule is about now, each once.
-    fn matching(&self, rule: &RoutingRule) -> Vec<String> {
+    fn matching(&self, rule: &RoutingRule, default: Option<&'static str>) -> Vec<String> {
+        // It knows more names than the one in the field.
+        let default = default.and_then(default_rule);
         let rule = RoutingRule {
             enabled: true,
             ..rule.clone()
+        };
+        let is_about = |stream: Subject| match default {
+            Some(default) => default.matches(stream),
+            None => rule.matches(stream),
         };
         let mut names: Vec<String> = Vec::new();
         for stream in self.known.graph.streams(rule.direction) {
             let name = program_name(app_name(stream));
             if is_routable(stream, std::process::id())
-                && rule.matches(Subject::new(stream, &self.known.families))
+                && is_about(Subject::new(stream, &self.known.families))
                 && !names.iter().any(|known| known == name)
             {
                 names.push(name.to_owned());
@@ -405,11 +446,11 @@ impl Apps {
         names
     }
 
-    fn matches_text(&self, rule: &RoutingRule) -> Option<String> {
+    fn matches_text(&self, rule: &RoutingRule, default: Option<&'static str>) -> Option<String> {
         if rule.pattern.trim().is_empty() {
             return None;
         }
-        let names = self.matching(rule);
+        let names = self.matching(rule, default);
         Some(match (names.len(), rule.direction) {
             (0, Direction::Playback) => "Nothing that plays now matches.".into(),
             (0, Direction::Recording) => "Nothing that records now matches.".into(),
@@ -532,6 +573,11 @@ impl Apps {
             }
             _ => None,
         };
+        let is_default = matches!(editor.of, Some(RuleOwner::Default(_)));
+        let whose = is_default.then(|| match editor.default() {
+            Some(_) => "This is a default. It stays one with another device.",
+            None => "This is a default. Saving makes it your rule.",
+        });
         let this = cx.weak_entity();
         let (direction, target) = (draft.direction, draft.target.clone());
         let device_label = match direction {
@@ -589,7 +635,7 @@ impl Apps {
                 )
                 .child(div().min_w_0().child(label))
         });
-        let matches = self.matches_text(draft).map(|text| {
+        let matches = self.matches_text(draft, editor.default()).map(|text| {
             note(text.clone(), cx)
                 .id("rule-matches")
                 .role(Role::Status)
@@ -627,6 +673,7 @@ impl Apps {
             .children(sound.map(|sound| field("Sound", sound.into_any_element())))
             .child(field(label, name.into_any_element()))
             .children(compared.map(|text| note(text, cx)))
+            .children(whose.map(|text| note(text, cx)))
             .child(field(device_label, device.into_any_element()))
             .children(copy)
             .child(

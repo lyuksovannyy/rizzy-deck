@@ -268,6 +268,21 @@ impl Routing {
         self.tell_obstacle();
     }
 
+    /// Turns the rules that come with the program on, for somebody who has not had a mixer before. Everybody
+    /// else is asked on the page App Router: it moves sound that has its place.
+    pub(super) fn begin_with_defaults(&self) {
+        let is_decided = |config: &RoutingConfig| config.default_rules.enabled.is_some();
+        if is_decided(&self.settings.get()) {
+            return;
+        }
+        let result = self.settings.update::<RoutingConfig>(|config| {
+            config.default_rules.enabled = Some(true);
+        });
+        if let Err(error) = result {
+            log::warn!("the default rules stay off: {error}");
+        }
+    }
+
     /// Creates the devices when the mixer runs, and removes them when it does not.
     pub(super) fn follow_mixer(&self, runs: bool) {
         self.demand(|demand| {

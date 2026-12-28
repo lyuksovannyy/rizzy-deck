@@ -51,16 +51,18 @@ pub(super) struct Section {
 /// Where the keyboard is among the rules of a device.
 enum Cursor {
     First,
-    /// A rule with its place in the list. It is found again when that has changed.
+    /// A rule of the user's with its place in the list. It is found again when that has changed.
     Rule(usize, RoutingRule),
+    /// One that comes with the program.
+    Default(&'static str),
     Add,
 }
 
 /// What is in a grid.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Cell {
-    /// A rule by its place in the list.
-    Rule(usize),
+    /// A rule.
+    Rule(RuleOwner),
     /// The button for another one.
     Add,
 }
@@ -89,9 +91,9 @@ fn step(key: &str, at: usize, count: usize, columns: usize) -> Option<Step> {
     })
 }
 
-/// "8 rules, 1 off". What is at the default of the system is only left alone.
-fn count_text(device: &DeviceRef, rules: &[&RoutingRule]) -> String {
-    let off = rules.iter().filter(|rule| !rule.enabled).count();
+/// "8 rules, 1 off", by which of them are on. What is at the default of the system is only left alone.
+fn count_text(device: &DeviceRef, rules: &[bool]) -> String {
+    let off = rules.iter().filter(|is_on| !**is_on).count();
     let count = match (device, rules.len()) {
         (_, 0) => return "No rules".into(),
         (DeviceRef::Default, 1) => "1 application left alone".into(),
@@ -145,11 +147,15 @@ impl Apps {
         let home = self.editor.as_ref().map(RuleEditor::home);
         if !self.config.enabled {
             let is_used = |device: &DeviceRef| {
-                home == Some(device) || self.config.rules.iter().any(|rule| rule.target == *device)
+                home == Some(device)
+                    || self.config.rules.iter().any(|rule| rule.target == *device)
+                    || (self.config.default_rules.moved.values()).any(|target| target == device)
             };
             all.retain(is_used);
         }
-        let targets = self.config.rules.iter().map(|rule| &rule.target);
+        let rules = self.config.rules.iter().map(|rule| &rule.target);
+        // The channels of the defaults are above, or gone; where the user has sent one is told.
+        let targets = rules.chain(self.config.default_rules.moved.values());
         let mut others: Vec<DeviceRef> = Vec::new();
         for target in targets.chain(home) {
             if !all.contains(target) && !others.contains(target) {
@@ -179,12 +185,15 @@ impl Apps {
             .is_some_and(|section| section.open)
     }
 
-    /// The rules that lead to a device: those that do something now, then the others in their order.
-    pub(super) fn rules_of(&self, device: &DeviceRef) -> Vec<usize> {
+    /// The rules that lead to a device: those that do something now, then those of the user in their order,
+    /// then the defaults by name.
+    pub(super) fn rules_of(&self, device: &DeviceRef) -> Vec<RuleOwner> {
         let rules = self.config.rules.iter().enumerate();
         let of_device = rules.filter(|(_, rule)| rule.target == *device);
-        let mut found: Vec<usize> = of_device.map(|(index, _)| index).collect();
-        found.sort_by_key(|index| !self.state_of(*index).in_use);
+        let mut found: Vec<_> = of_device.map(|(at, _)| RuleOwner::User(at)).collect();
+        let defaults = self.defaults_of(device).into_iter();
+        found.extend(defaults.map(|rule| RuleOwner::Default(&rule.id)));
+        found.sort_by_key(|owner| !self.state_of(*owner).in_use);
         found
     }
 
@@ -196,8 +205,8 @@ impl Apps {
             .as_ref()
             .filter(|editor| editor.home() == device);
         let edited = editor.map(|editor| {
-            let at = editor.index();
-            at.and_then(|at| rules.iter().position(|index| *index == at))
+            let owner = editor.owner();
+            owner.and_then(|owner| rules.iter().position(|known| *known == owner))
         });
         let mut cells: Vec<Cell> = rules.into_iter().map(Cell::Rule).collect();
         match edited {
@@ -227,11 +236,13 @@ impl Apps {
         let cell = match &section.cursor {
             Cursor::First => return 0,
             Cursor::Add => Cell::Add,
+            Cursor::Default(id) => Cell::Rule(RuleOwner::Default(id)),
             Cursor::Rule(at, rule) => {
                 let rules = &self.config.rules;
                 let is_here = rules.get(*at) == Some(rule);
                 let moved = || rules.iter().position(|known| known == rule);
-                Cell::Rule(if is_here { *at } else { moved().unwrap_or(*at) })
+                let at = if is_here { *at } else { moved().unwrap_or(*at) };
+                Cell::Rule(RuleOwner::User(at))
             }
         };
         cells.iter().position(|known| *known == cell).unwrap_or(0)
@@ -241,7 +252,8 @@ impl Apps {
     pub(super) fn select(&mut self, device: &DeviceRef, cell: Cell, cx: &mut Context<Self>) {
         let cursor = match cell {
             Cell::Add => Cursor::Add,
-            Cell::Rule(index) => match self.config.rules.get(index) {
+            Cell::Rule(RuleOwner::Default(id)) => Cursor::Default(id),
+            Cell::Rule(RuleOwner::User(index)) => match self.config.rules.get(index) {
                 Some(rule) => Cursor::Rule(index, rule.clone()),
                 None => Cursor::First,
             },
@@ -265,23 +277,27 @@ impl Apps {
         // A menu that is closing would take it back.
         cx.defer_in(window, move |_, window, cx| tiles.focus(window, cx));
         self.wanted = Some(match cell {
-            Cell::Rule(index) => Place::Rule(index),
+            Cell::Rule(owner) => Place::Rule(owner),
             Cell::Add => Place::Add(device.clone()),
         });
         cx.notify();
     }
 
     /// Gives the keyboard to a rule in the grid that is open.
-    pub(super) fn focus_rule(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(rule) = self.config.rules.get(index) {
-            let device = rule.target.clone();
-            self.focus_cell(&device, Cell::Rule(index), window, cx);
+    pub(super) fn focus_rule(
+        &mut self,
+        owner: RuleOwner,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(rule) = rule_in(&self.config, owner) {
+            self.focus_cell(&rule.target, Cell::Rule(owner), window, cx);
         }
     }
 
     /// Opens the device of a rule and leads to the rule.
-    pub fn show_rule(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        self.focus_rule(index, window, cx);
+    pub fn show_rule(&mut self, owner: RuleOwner, window: &mut Window, cx: &mut Context<Self>) {
+        self.focus_rule(owner, window, cx);
     }
 
     pub(super) fn focus_row(
@@ -309,7 +325,7 @@ impl Apps {
             let (cells, _) = self.cells(device);
             let at = self.cursor(device, &cells);
             self.wanted = cells.get(at).map(|cell| match cell {
-                Cell::Rule(index) => Place::Rule(*index),
+                Cell::Rule(owner) => Place::Rule(*owner),
                 Cell::Add => Place::Add(device.clone()),
             });
         } else if self
@@ -410,29 +426,37 @@ impl Apps {
         };
         let stroke = &event.keystroke;
         let rule = match cell {
-            Cell::Rule(index) => self.config.rules.get(index).cloned().map(|r| (index, r)),
+            Cell::Rule(owner) => rule_in(&self.config, owner).map(|rule| (owner, rule)),
             Cell::Add => None,
         };
-        if let Some((index, rule)) = rule {
+        if let Some((owner, rule)) = rule {
             // Once, however long it is held.
             let is_first = !event.is_held;
             if builtin_keys::EDIT_RULE.pressed(stroke) {
                 if is_first {
-                    self.edit(index, window, cx);
+                    self.edit(owner, window, cx);
                 }
                 return cx.stop_propagation();
             }
             if builtin_keys::TOGGLE_RULE.pressed(stroke) {
                 if is_first {
-                    self.set_rule_enabled(index, !rule.enabled, cx);
+                    self.set_rule_enabled(owner, !rule.enabled, cx);
                     // It may stand somewhere else now.
-                    self.focus_rule(index, window, cx);
+                    self.focus_rule(owner, window, cx);
                 }
                 return cx.stop_propagation();
             }
             if builtin_keys::REMOVE_RULE.pressed(stroke) {
-                if is_first {
-                    self.remove_rule(index, &rule, window, cx);
+                match owner {
+                    RuleOwner::User(index) if is_first => {
+                        self.remove_rule(index, &rule, window, cx);
+                    }
+                    // It stays in sight, and can be switched on again.
+                    RuleOwner::Default(_) if is_first && rule.enabled => {
+                        self.set_rule_enabled(owner, false, cx);
+                        self.focus_rule(owner, window, cx);
+                    }
+                    _ => {}
                 }
                 return cx.stop_propagation();
             }
@@ -463,7 +487,9 @@ impl Apps {
     ) {
         let device = rule.target.clone();
         let (cells, _) = self.cells(&device);
-        let place = cells.iter().position(|cell| *cell == Cell::Rule(at));
+        let place = cells
+            .iter()
+            .position(|cell| *cell == Cell::Rule(RuleOwner::User(at)));
         let had_keyboard = (self.sections.get(&device))
             .is_some_and(|section| section.tiles.contains_focused(window, cx));
         let mut gone = None;
@@ -519,9 +545,9 @@ impl Apps {
                         let is_current = at == current;
                         at += 1;
                         let (place, tile) = match cell {
-                            Cell::Rule(index) => (
-                                Place::Rule(*index),
-                                self.render_tile(device, *index, is_current, cx),
+                            Cell::Rule(owner) => (
+                                Place::Rule(*owner),
+                                self.render_tile(device, *owner, is_current, cx),
                             ),
                             Cell::Add => (
                                 Place::Add(device.clone()),
@@ -613,8 +639,9 @@ impl Apps {
         cx: &Context<Self>,
     ) -> AnyElement {
         let is_open = self.is_open(device);
-        let rules: Vec<_> = (self.config.rules.iter())
-            .filter(|rule| rule.target == *device)
+        let rules = self.rules_of(device).into_iter();
+        let rules: Vec<bool> = rules
+            .filter_map(|owner| Some(rule_in(&self.config, owner)?.enabled))
             .collect();
         let subtitle: Vec<_> = std::iter::once(count_text(device, &rules))
             .chain(notes)
@@ -668,6 +695,7 @@ impl Apps {
                             PopupMenuItem::new("Add rule\u{2026}"),
                             move |this, window, cx| this.add_to(&added, window, cx),
                         ));
+                    let popup = Self::defaults_item(this, popup, &of, cx);
                     menu(this, popup, window, cx)
                 },
             )
@@ -1180,6 +1208,7 @@ impl Apps {
         );
         if enabled {
             rows.extend(self.render_catch_all(cx));
+            rows.extend(self.render_defaults(cx));
         }
         for device in self.listed() {
             places.push((Place::Device(device.clone()), rows.len()));
@@ -1374,17 +1403,13 @@ mod tests {
 
     #[test]
     fn rules_are_counted() {
-        let on = RoutingRule::playback("Spotify", DeviceRef::Stream);
-        let off = RoutingRule {
-            enabled: false,
-            ..on.clone()
-        };
-        let say = |rules: &[&RoutingRule]| count_text(&DeviceRef::Stream, rules);
+        let (on, off) = (true, false);
+        let say = |rules: &[bool]| count_text(&DeviceRef::Stream, rules);
         assert_eq!(say(&[]), "No rules");
-        assert_eq!(say(&[&on]), "1 rule");
-        assert_eq!(say(&[&off]), "1 rule, off");
-        assert_eq!(say(&[&on, &off, &on]), "3 rules, 1 off");
-        let left = count_text(&DeviceRef::Default, &[&on, &on]);
+        assert_eq!(say(&[on]), "1 rule");
+        assert_eq!(say(&[off]), "1 rule, off");
+        assert_eq!(say(&[on, off, on]), "3 rules, 1 off");
+        let left = count_text(&DeviceRef::Default, &[on, on]);
         assert_eq!(left, "2 applications left alone");
     }
 

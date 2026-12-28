@@ -10,7 +10,10 @@ use deck_core::command::Invocation;
 use deck_routing::{
     AppRef, AudioRoute, DeckSound, DeviceRef, RouteDestination, RouteDevice, RouteSource,
 };
-use deck_routing::{Direction, MatchField, RouteMode, RoutingConfig, RoutingRule};
+use deck_routing::{
+    DefaultRules, Direction, MatchField, RouteMode, RoutingConfig, RoutingRule, RuleOwner,
+    default_rules,
+};
 use gpui_kit::base::Root;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AnyWindowHandle, App, AppContext as _, Entity, TestAppContext, Window, px, size};
@@ -439,10 +442,14 @@ struct Apps {
 impl Apps {
     fn open(cx: &mut TestAppContext, folder: &Path, rules: Vec<RoutingRule>) -> Self {
         let stage = Stage::open(cx, folder);
-        let set = |config: &mut RoutingConfig| config.rules = rules;
+        let set = |config: &mut RoutingConfig| {
+            config.rules = rules;
+            // Most tests are about the rules of the user.
+            config.default_rules.enabled = Some(false);
+        };
         stage.services().settings.update(set).unwrap();
         stage.go_to(cx, "apps");
-        cx.simulate_window_resize(stage.window, size(px(1080.0), px(2400.0)));
+        cx.simulate_window_resize(stage.window, size(px(1080.0), px(4800.0)));
         stage.wait_for(cx, "device-music");
         let menus = Menus(stage.window);
         Self { stage, menus }
@@ -736,12 +743,12 @@ fn an_application_says_why_it_is_where_it_is(cx: &mut TestAppContext) {
         apps.stage.sound.play(app);
     }
     let tidal = apps.wait_for(cx, "Tidal", |app| app.reason.is_some());
-    assert_eq!(tidal.reason, Some(Reason::Rule(1)));
+    assert_eq!(tidal.reason, Some(Reason::Rule(RuleOwner::User(1))));
     assert_eq!(tidal.device, Some(channel("music")));
     // Its own rule stands behind another one, so it keeps nothing.
     assert!(!tidal.pinned);
     let alarm = apps.wait_for(cx, "Alarm", |app| app.reason.is_some());
-    assert_eq!(alarm.reason, Some(Reason::Rule(0)));
+    assert_eq!(alarm.reason, Some(Reason::Rule(RuleOwner::User(0))));
     assert_eq!(apps.wait_for(cx, "Celeste", |_| true).reason, None);
     let says = |cx: &mut TestAppContext, index: usize| apps.label(cx, ("rule", index)).unwrap();
     assert!(says(cx, 1).ends_with("Your rule, plays"), "{}", says(cx, 1));
@@ -790,7 +797,13 @@ fn streams_at_several_devices_have_a_row_each(cx: &mut TestAppContext) {
     assert_eq!(firefox.target, "2 devices");
     assert_eq!((firefox.device, firefox.reason), (None, None));
     let reasons: Vec<_> = firefox.parts.iter().map(|part| part.reason).collect();
-    assert_eq!(reasons, [Some(Reason::Rule(0)), Some(Reason::Rule(1))]);
+    assert_eq!(
+        reasons,
+        [
+            Some(Reason::Rule(RuleOwner::User(0))),
+            Some(Reason::Rule(RuleOwner::User(1)))
+        ]
+    );
     let row = |cx: &mut TestAppContext, id: u64| apps.label(cx, ("stream", id));
     assert_eq!(row(cx, song.0).as_deref(), Some("Night Drive | SoundCloud"));
 
@@ -830,7 +843,7 @@ fn what_a_launcher_starts_is_kept_in_a_channel(cx: &mut TestAppContext) {
     let other = sound.start_program("Celeste", Some(steam));
     sound.play_from(other, "Celeste");
     let celeste = apps.wait_for(cx, "Celeste", |app| app.reason.is_some());
-    assert_eq!(celeste.reason, Some(Reason::Rule(0)));
+    assert_eq!(celeste.reason, Some(Reason::Rule(RuleOwner::User(0))));
     assert_eq!(celeste.device, Some(channel("game")));
 }
 
@@ -868,25 +881,30 @@ fn the_page_scrolls_to_the_rule_that_the_keyboard_is_at(cx: &mut TestAppContext)
         .map(|n| RoutingRule::playback(format!("Game {n}"), channel("game")))
         .collect();
     let apps = Apps::open(cx, folder.path(), rules);
+    // The defaults stand behind them, by name.
+    let games = default_rules().filter(|rule| rule.channel == "game");
+    let last = games.max_by_key(|rule| rule.title.to_lowercase()).unwrap();
+    let last = gpui_kit::SharedString::from(format!("rule-{}", last.id));
     // The second one is a narrow page, with one rule below the other.
     for width in [900.0, 420.0] {
         cx.simulate_window_resize(apps.stage.window, size(px(width), px(360.0)));
         apps.stage.go_to(cx, "apps/device/channel:game");
         apps.stage.press(cx, "down");
-        let is_in_sight = |cx: &mut TestAppContext, index: usize| {
+        let is_in_sight = |cx: &mut TestAppContext, id: gpui_kit::ElementId| {
+            let index = id.clone();
             apps.stage.act(cx, |window, _| {
-                let (list, rule) = (window.find("apps-list"), window.find(("rule", index)));
+                let (list, rule) = (window.find("apps-list"), window.find(id));
                 let (list, place) = (list.bounds(), rule.bounds());
-                assert_eq!(rule.focused(), Some(true), "{width}: {index}");
+                assert_eq!(rule.focused(), Some(true), "{width}: {index:?}");
                 place.top() >= list.top() - px(1.0) && place.bottom() <= list.bottom() + px(1.0)
             })
         };
-        assert!(is_in_sight(cx, 0), "{width}");
+        assert!(is_in_sight(cx, ("rule", 0_usize).into()), "{width}");
         apps.stage.press(cx, "end");
         apps.stage.press(cx, "left");
-        assert!(is_in_sight(cx, 11), "{width}");
+        assert!(is_in_sight(cx, last.clone().into()), "{width}");
         apps.stage.press(cx, "home");
-        assert!(is_in_sight(cx, 0), "{width}");
+        assert!(is_in_sight(cx, ("rule", 0_usize).into()), "{width}");
     }
 }
 
@@ -896,7 +914,9 @@ fn a_route_goes_before_a_rule(cx: &mut TestAppContext) {
     let rules = vec![RoutingRule::playback("Celeste", channel("game"))];
     let apps = Apps::open(cx, folder.path(), rules);
     apps.stage.sound.play("Celeste");
-    apps.wait_for(cx, "Celeste", |app| app.reason == Some(Reason::Rule(0)));
+    apps.wait_for(cx, "Celeste", |app| {
+        app.reason == Some(Reason::Rule(RuleOwner::User(0)))
+    });
     let source = RouteSource::App {
         app: AppRef {
             name: "Celeste".into(),
@@ -912,7 +932,231 @@ fn a_route_goes_before_a_rule(cx: &mut TestAppContext) {
     let id = apps.stage.services().routes.save(route).unwrap();
     apps.wait_for(cx, "Celeste", |app| app.reason == Some(Reason::Route));
     apps.stage.services().routes.remove(&id).unwrap();
-    apps.wait_for(cx, "Celeste", |app| app.reason == Some(Reason::Rule(0)));
+    apps.wait_for(cx, "Celeste", |app| {
+        app.reason == Some(Reason::Rule(RuleOwner::User(0)))
+    });
+}
+
+impl Apps {
+    fn defaults(&self) -> DefaultRules {
+        self.stage.config().default_rules
+    }
+
+    fn set_defaults(&self, cx: &mut TestAppContext, enabled: Option<bool>) {
+        let set = |config: &mut RoutingConfig| config.default_rules.enabled = enabled;
+        self.stage.services().settings.update(set).unwrap();
+        cx.run_until_parked();
+        self.stage.act(cx, |_, _| {});
+    }
+
+    /// How many default rules are on.
+    fn count(&self) -> usize {
+        let known = self.defaults();
+        default_rules().filter(|rule| known.is_on(rule)).count()
+    }
+}
+
+#[gpui_kit::test]
+fn the_default_rules_are_offered_once(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let apps = Apps::open(cx, folder.path(), Vec::new());
+    apps.set_defaults(cx, None);
+    let sound = &apps.stage.sound;
+    let steam = sound.start_program("steam", None);
+    sound.play_from(steam, "Steam");
+    let own = apps.wait_for(cx, "Steam", |_| true);
+    assert_eq!(
+        (own.device, own.reason),
+        (Some(DeviceRef::Device("test.speakers".into())), None)
+    );
+    apps.stage.wait_for(cx, "defaults-offer");
+    // They are in sight, and off.
+    assert!(!apps.stage.shows(cx, "default-rules"));
+    apps.click(cx, "device-game");
+    let says = |cx: &mut TestAppContext, id: &'static str| apps.label(cx, id).unwrap();
+    assert_eq!(
+        says(cx, "rule-game.steam"),
+        "Steam, and its games. Default, off"
+    );
+
+    apps.click(cx, "defaults-on");
+    assert_eq!(apps.count(), default_rules().count());
+    assert!(!apps.stage.shows(cx, "defaults-offer"));
+    assert!(apps.has_focus(cx, "device-game"));
+    // What it says itself counts as a game, too.
+    let steam = apps.wait_for(cx, "Steam", |app| app.device == Some(channel("game")));
+    let by = Some(Reason::Rule(RuleOwner::Default("game.steam")));
+    assert_eq!(steam.reason, by);
+    settle(cx, "the rule at work", |cx| {
+        says(cx, "rule-game.steam").ends_with("Default, plays")
+    });
+
+    // The answer "no" is kept as well, and there is a switch for another one.
+    apps.set_defaults(cx, None);
+    apps.click(cx, "defaults-later");
+    assert_eq!(apps.defaults().enabled, Some(false));
+    assert!(!apps.stage.shows(cx, "defaults-offer"));
+    assert_eq!(apps.count(), 0);
+    apps.stage.act(cx, |window, cx| {
+        window.within("default-rules").click("default-rules-on", cx);
+    });
+    assert_eq!(apps.count(), default_rules().count());
+
+    // Without devices they could do nothing, so nobody asks.
+    apps.set_defaults(cx, None);
+    assert!(apps.stage.shows(cx, "defaults-offer"));
+    let turn_off = |config: &mut RoutingConfig| config.enabled = false;
+    apps.stage.services().settings.update(turn_off).unwrap();
+    settle(cx, "the end of the offer", |cx| {
+        !apps.stage.shows(cx, "defaults-offer")
+    });
+}
+
+#[gpui_kit::test]
+fn default_rules_are_changed_like_others(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let apps = Apps::open(cx, folder.path(), Vec::new());
+    apps.set_defaults(cx, Some(true));
+    let all = apps.count();
+    let press = |cx: &mut TestAppContext, keys: &[&str]| {
+        for key in keys {
+            apps.stage.press(cx, key);
+        }
+    };
+    apps.click(cx, "device-music");
+    let spotify = "rule-music.spotify";
+    apps.click(cx, spotify);
+    assert!(apps.has_focus(cx, "rule-name"));
+    // Nothing is changed, so it stays what it is.
+    press(cx, &["enter"]);
+    assert_eq!(
+        apps.defaults(),
+        DefaultRules {
+            enabled: Some(true),
+            ..DefaultRules::default()
+        }
+    );
+    assert!(apps.rules().is_empty() && apps.has_focus(cx, spotify));
+
+    // Off and on again. It is not removed.
+    for keys in [["space", "space"], ["delete", "space"]] {
+        press(cx, &keys[..1]);
+        assert!(apps.defaults().off.contains("music.spotify") && apps.count() == all - 1);
+        assert!(apps.label(cx, spotify).unwrap().ends_with("Default, off"));
+        assert!(apps.has_focus(cx, spotify));
+        press(cx, &["delete"]);
+        press(cx, &keys[1..]);
+        assert_eq!(apps.count(), all);
+    }
+
+    // Another device, and back.
+    let items = ["Turn off", "Edit\u{2026}", "Move to", "Duplicate\u{2026}"];
+    apps.menus.check_keys(cx, &items);
+    press(cx, &["shift-f10", "down", "down", "down", "right"]);
+    apps.menus.choose(cx, "Game");
+    let moved = || apps.defaults().moved.get("music.spotify").cloned();
+    assert_eq!(moved(), Some(channel("game")));
+    assert!(apps.has_focus(cx, spotify));
+    apps.menus.take(cx, spotify, "Reset to default");
+    assert_eq!(moved(), None);
+    assert!(apps.has_focus(cx, spotify));
+    press(cx, &["enter"]);
+    apps.click(cx, "rule-device");
+    apps.menus.choose(cx, "Browser");
+    apps.click(cx, "rule-save");
+    assert_eq!(moved(), Some(channel("browser")));
+    assert!(apps.rules().is_empty());
+
+    // Another name makes it a rule of the user's.
+    press(cx, &["enter", "end"]);
+    apps.stage.act(cx, |window, cx| window.input("*", cx));
+    press(cx, &["enter"]);
+    assert_eq!(
+        apps.rules(),
+        [RoutingRule::playback("Spotify*", channel("browser"))]
+    );
+    assert!(apps.has_focus(cx, ("rule", 0_usize)));
+    assert!(apps.defaults().off.contains("music.spotify"));
+
+    // Those of one device, by its menu.
+    let off = "Turn off its default rules";
+    apps.menus.take(cx, "device-game", off);
+    let games = default_rules()
+        .filter(|rule| rule.channel == "game")
+        .count();
+    assert_eq!(apps.count(), all - 1 - games);
+    // When all are off, only what was switched on is.
+    apps.set_defaults(cx, Some(false));
+    apps.menus
+        .take(cx, "device-game", "Turn on its default rules");
+    assert_eq!(apps.count(), games);
+    apps.menus.take(cx, "default-rules", "Turn on each of them");
+    assert_eq!(apps.count(), all);
+}
+
+#[gpui_kit::test]
+fn a_rule_of_the_user_goes_before_a_default(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let rules = vec![
+        RoutingRule::playback("Spotify", channel("game")),
+        RoutingRule::playback("*", channel("system")),
+    ];
+    let apps = Apps::open(cx, folder.path(), rules);
+    apps.set_defaults(cx, Some(true));
+    for app in ["Spotify", "Brave", "Alarm"] {
+        apps.stage.sound.play(app);
+    }
+    let at = |cx: &mut TestAppContext, name: &str, device: &str| {
+        let app = apps.wait_for(cx, name, |app| app.device == Some(channel(device)));
+        app.reason
+    };
+    let own = |index| Some(Reason::Rule(RuleOwner::User(index)));
+    assert_eq!(at(cx, "Spotify", "game"), own(0));
+    let brave = Some(Reason::Rule(RuleOwner::Default("browser.brave")));
+    assert_eq!(at(cx, "Brave", "browser"), brave);
+    assert_eq!(at(cx, "Alarm", "system"), own(1));
+    apps.click(cx, "device-music");
+    let says = |cx: &mut TestAppContext, id: &'static str| apps.label(cx, id).unwrap();
+    let behind = "Your rule comes first: Spotify";
+    assert!(says(cx, "rule-music.spotify").ends_with(behind));
+
+    // From an application to the default that has put it there.
+    let index = apps.streams(cx).iter().position(|app| app.name == "Brave");
+    let app = ("app", index.unwrap());
+    apps.menus.take(cx, app, "Show its rule");
+    assert!(apps.has_focus(cx, "rule-browser.brave"));
+    // The default of the system has to be chosen by hand then.
+    apps.stage
+        .act(cx, |window, cx| window.within(app).click("target", cx));
+    apps.menus.choose(cx, "System default");
+    let moved = apps.wait_for(cx, "Brave", |app| app.reason == Some(Reason::Hand));
+    assert_eq!(
+        moved.device,
+        Some(DeviceRef::Device("test.speakers".into()))
+    );
+}
+
+/// Somebody new has the default rules, and somebody who had a mixer is asked.
+#[gpui_kit::test]
+fn only_a_new_installation_starts_with_the_default_rules(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let first = Stage::open(cx, folder.path());
+    let enabled = |stage: &Stage| stage.config().default_rules.enabled;
+    settle(cx, "the first start", |_| enabled(&first).is_some());
+    assert_eq!(enabled(&first), Some(true));
+
+    let folder = tempfile::tempdir().unwrap();
+    let paths = deck_core::paths::Paths::with_root(folder.path());
+    let mixer = deck_audio::MixerConfig::file(&paths);
+    std::fs::create_dir_all(mixer.parent().unwrap()).unwrap();
+    std::fs::write(
+        &mixer,
+        serde_json::to_string(&deck_audio::MixerConfig::default()).unwrap(),
+    )
+    .unwrap();
+    let old = Stage::open(cx, folder.path());
+    settle(cx, "the mixer", |_| old.services().audio.mixer().is_ok());
+    assert_eq!(enabled(&old), None);
 }
 
 /// Copies the files of a version that had the routes in the Mixer.
