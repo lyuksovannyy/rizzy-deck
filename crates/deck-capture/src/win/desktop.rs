@@ -4,6 +4,7 @@ use super::text;
 use crate::error::CaptureError;
 use crate::ffmpeg::{Area, FfmpegInput};
 use crate::source::{CaptureSource, Size, SourceSpec, match_window};
+use crate::still::screen_at;
 use deck_core::platform::windows_display_name;
 use std::path::Path;
 use windows::Win32::Devices::Display::{
@@ -13,7 +14,7 @@ use windows::Win32::Devices::Display::{
     GetDisplayConfigBufferSizes, QDC_ONLY_ACTIVE_PATHS, QueryDisplayConfig,
 };
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, HWND, LPARAM, RECT,
+    CloseHandle, ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, HWND, LPARAM, POINT, RECT,
 };
 use windows::Win32::Graphics::Dwm::{
     DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
@@ -26,7 +27,7 @@ use windows::Win32::System::Threading::{
     OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GWL_EXSTYLE, GetShellWindow, GetWindowLongW, GetWindowTextW,
+    EnumWindows, GWL_EXSTYLE, GetCursorPos, GetShellWindow, GetWindowLongW, GetWindowTextW,
     GetWindowThreadProcessId, IsWindowVisible, MONITORINFOF_PRIMARY, WS_EX_TOOLWINDOW,
 };
 use windows::core::{BOOL, PWSTR};
@@ -40,8 +41,13 @@ pub(super) struct Monitor {
 }
 
 impl Monitor {
-    fn id(&self) -> String {
+    pub fn id(&self) -> String {
         text(&self.device)
+    }
+
+    /// Where it is on the desktop, in pixels.
+    pub fn corner(&self) -> (i32, i32) {
+        (self.area.x, self.area.y)
     }
 }
 
@@ -180,6 +186,23 @@ pub(super) fn find_monitor(id: &str) -> Result<Monitor, CaptureError> {
         .into_iter()
         .find(|monitor| monitor.id() == id)
         .ok_or_else(|| CaptureError::NotFound(format!("the display {id}")))
+}
+
+/// The display that the pointer is on. The primary one if Windows does not say where it is, as while the
+/// screen is locked.
+pub(super) fn monitor_of_pointer() -> Result<Monitor, CaptureError> {
+    let mut at = POINT::default();
+    // SAFETY: a valid place for the answer.
+    if let Err(error) = unsafe { GetCursorPos(&mut at) } {
+        log::debug!("Windows does not say where the pointer is: {error}");
+    }
+    let mut monitors = monitors();
+    let screens: Vec<_> = (monitors.iter())
+        .map(|monitor| (monitor.area, monitor.primary))
+        .collect();
+    screen_at(&screens, (at.x, at.y))
+        .map(|index| monitors.swap_remove(index))
+        .ok_or_else(|| CaptureError::NotFound("a display".into()))
 }
 
 pub(super) fn windows() -> Result<Vec<CaptureSource>, CaptureError> {

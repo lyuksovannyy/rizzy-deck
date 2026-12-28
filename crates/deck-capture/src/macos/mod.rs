@@ -17,6 +17,7 @@ use crate::convert::{Crop, Layout, RawImage};
 use crate::error::CaptureError;
 use crate::ffmpeg::FfmpegInput;
 use crate::source::{CaptureOptions, Size, SourceListing, SourceSpec};
+use crate::still::{Still, StillRequest};
 use crate::stream::{CaptureStream, Sink, pts_from};
 use crate::{Platform, unsupported};
 use objc2_core_foundation::CFRetained;
@@ -66,6 +67,14 @@ impl Platform for MacPlatform {
             SourceSpec::Camera { id } => av_foundation::ffmpeg_input(id, options),
             _ => Err(unsupported("this kind of source")),
         }
+    }
+
+    fn can_take_still(&self) -> Result<(), CaptureError> {
+        Ok(())
+    }
+
+    fn still(&self, request: &StillRequest, timeout: Duration) -> Result<Still, CaptureError> {
+        screen_capture_kit::still(request, timeout)
     }
 }
 
