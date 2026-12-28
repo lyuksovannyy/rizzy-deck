@@ -62,6 +62,15 @@ pub enum SoundStatus {
     Failed(SoundError),
 }
 
+/// What a system can forbid.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Access {
+    /// To record a microphone or another input.
+    Input,
+    /// To record what other applications play.
+    OtherApps,
+}
+
 /// Why there is no sound to recognize. The texts of the variants are whole messages.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum SoundError {
@@ -71,9 +80,9 @@ pub enum SoundError {
     /// The chosen source is not there now.
     #[error("{0}")]
     Gone(String),
-    /// The system does not allow it.
-    #[error("{0}")]
-    NoPermission(String),
+    /// The system does not allow this to the program.
+    #[error("{1}")]
+    NoPermission(Access, String),
     /// This system cannot record this source, whoever asks. Another source may work.
     #[error("{0}")]
     Unsupported(String),
@@ -132,6 +141,9 @@ pub enum Stage {
     Asking,
     /// The first request was not enough.
     ListeningOn,
+    /// There was a request only a moment ago, so it waits before it asks. It has what it needs for that and does
+    /// not listen.
+    Waiting,
 }
 
 /// News of a recognition.
@@ -399,10 +411,13 @@ impl Job {
     }
 
     fn ask_again(&self, signature: Signature) -> Outcome {
-        self.send(Event::Stage(Stage::Asking));
+        if !self.may_ask() {
+            self.send(Event::Stage(Stage::Waiting));
+        }
         while !self.may_ask() && !self.cancel.is_cancelled() {
             self.inner.clock.wait(TICK, None);
         }
+        self.send(Event::Stage(Stage::Asking));
         let result = self.ask(&signature);
         outcome(result, Some(signature))
     }
@@ -955,8 +970,14 @@ mod tests {
         // The user asks for it.
         let again = again.unwrap();
         let recognition = setup.recognizer.try_again(&setup.settings, again).unwrap();
-        assert_eq!(finish(recognition), (vec![Stage::Asking], found()));
+        // The last request was only a moment ago.
+        let stages = vec![Stage::Waiting, Stage::Asking];
+        assert_eq!(finish(recognition), (stages, found()));
         assert_eq!(setup.asked()[4], 12.0);
+
+        setup.clock.advance(10 * SECOND);
+        let again = setup.recognizer.try_again(&setup.settings, signature());
+        assert_eq!(finish(again.unwrap()).0, [Stage::Asking]);
     }
 
     #[test]

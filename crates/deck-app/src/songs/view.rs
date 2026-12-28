@@ -7,9 +7,8 @@ use crate::builtin_keys::{self, BuiltinKey};
 use crate::pages::settings;
 use crate::services::{Began, Cover, CoverSize, Request, Services, SongNews, SongState, songs};
 use crate::system::permissions;
-use deck_core::media::SourceKind;
 use deck_macos::Permission;
-use deck_songs::{Song, SongSettings};
+use deck_songs::{Access, Song, SongSettings};
 use gpui_kit::component::menu::ShowContextMenu;
 use gpui_kit::*;
 use std::collections::VecDeque;
@@ -37,6 +36,8 @@ pub enum SongPlace {
 pub enum SongEvent {
     /// There is nothing to see any longer.
     Dismiss,
+    /// The user wants to recognize a song again, from what the page says. Only on the page.
+    ListenAgain,
 }
 
 /// Asks whether songs may be recognized, listens, and shows the song.
@@ -63,6 +64,14 @@ pub struct SongView {
 }
 
 impl EventEmitter<SongEvent> for SongView {}
+
+/// What the user has to allow on macOS.
+pub(super) fn permission(access: Access) -> Permission {
+    match access {
+        Access::Input => Permission::Microphone,
+        Access::OtherApps => Permission::SystemAudio,
+    }
+}
 
 impl SongView {
     /// Shows what is going on, from now on.
@@ -202,7 +211,11 @@ impl SongView {
                 let said = song.and_then(|song| actions::copy(&song, act, cx));
                 self.said = said.map(Into::into);
             }
-            Act::ListenAgain => services.songs.listen_to(services.songs.source()),
+            Act::ListenAgain => match self.place {
+                SongPlace::Window => services.songs.listen_to(services.songs.source()),
+                // It has the button that says what is listened to.
+                SongPlace::Page => cx.emit(SongEvent::ListenAgain),
+            },
             Act::TryAgain => {
                 services.songs.try_again();
             }
@@ -210,14 +223,7 @@ impl SongView {
                 settings::focus(songs::PROVIDERS, cx);
                 self.close_window(cx);
             }
-            Act::Permission => {
-                let is_input = self.is_microphone(cx);
-                let permission = match is_input {
-                    true => Permission::Microphone,
-                    false => Permission::SystemAudio,
-                };
-                permissions::open_settings(permission, cx);
-            }
+            Act::Permission(access) => permissions::open_settings(permission(*access), cx),
             Act::Diagnostics => {
                 services.request(Request::OpenPage("diagnostics".into()));
                 self.close_window(cx);
@@ -225,11 +231,6 @@ impl SongView {
             // The song is not an entry of a list here.
             Act::Remove => {}
         }
-    }
-
-    pub(super) fn is_microphone(&self, cx: &App) -> bool {
-        let source = Services::global(cx).songs.source();
-        crate::services::Audio::kind_of(&source) == SourceKind::Microphone
     }
 
     fn open_in(&mut self, id: &str, cx: &mut Context<Self>) {

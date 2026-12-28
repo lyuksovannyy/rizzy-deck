@@ -44,8 +44,8 @@ pub use providers::{Listed, MusicProvider, Origin, ProviderError};
 pub use sample::Sample;
 pub use service::{Answer, CancelToken, Ids, RecognitionService, ServiceError};
 pub use session::{
-    ASK_THREAD, Clock, Event, Outcome, Recognition, RecognizeError, Recognizer, Sound, SoundError,
-    SoundStatus, Stage, THREAD,
+    ASK_THREAD, Access, Clock, Event, Outcome, Recognition, RecognizeError, Recognizer, Sound,
+    SoundError, SoundStatus, Stage, THREAD,
 };
 pub use settings::{RemovedProvider, SongSettings, WHAT_I_HEAR, register};
 #[cfg(feature = "shazam")]

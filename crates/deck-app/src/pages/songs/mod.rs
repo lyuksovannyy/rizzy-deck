@@ -67,6 +67,8 @@ actions!(
         Undo,
         /// Opens the menu of the song.
         ShowActions,
+        /// Ends the listening.
+        Stop,
     ]
 );
 
@@ -106,6 +108,7 @@ impl Page for SongsPage {
                 builtin_keys::SEARCH_SONGS.bind(Search, context, cx),
                 builtin_keys::LISTEN_AGAIN.bind(Recognize, context, cx),
                 builtin_keys::SONG_PAGE_ACTIONS.bind(ShowActions, context, cx),
+                builtin_keys::CLOSE_SONG.bind(Stop, context, cx),
             ]);
         }
         // The field has an undo of its own.
@@ -294,6 +297,7 @@ impl SongsPage {
             let now = cx.new(|cx| SongView::new(SongPlace::Page, window, cx));
             cx.subscribe_in(&now, window, |this, _, event, window, cx| match event {
                 SongEvent::Dismiss => this.close_now(window, cx),
+                SongEvent::ListenAgain => this.recognize(cx),
             })
             .detach();
             // Nobody loses the field that they type in.
@@ -373,7 +377,7 @@ impl SongsPage {
             Act::Providers => settings::focus(service::PROVIDERS, cx),
             Act::Remove => self.remove(id, cx),
             // These are about a recognition.
-            Act::ListenAgain | Act::TryAgain | Act::Permission | Act::Diagnostics => {}
+            Act::ListenAgain | Act::TryAgain | Act::Permission(_) | Act::Diagnostics => {}
         }
     }
 
@@ -916,6 +920,15 @@ impl Render for SongsPage {
             }))
             .on_action(cx.listener(|this, _: &Recognize, _, cx| this.recognize(cx)))
             .on_action(cx.listener(|this, _: &Undo, _, cx| this.undo(cx)))
+            // Wherever the keyboard is on the page, as the button names the key.
+            .on_action(cx.listener(|_, _: &Stop, _, cx| {
+                let songs = &Services::global(cx).songs;
+                match songs.is_running() {
+                    true => drop(songs.cancel()),
+                    // It means something else then.
+                    false => cx.propagate(),
+                }
+            }))
             .on_action(cx.listener(|this, _: &ShowActions, window, cx| {
                 this.show_actions(window, cx);
             }))

@@ -32,7 +32,7 @@ use deck_audio::{
 };
 use deck_core::media::{AudioRx, SourceId, SourceInfo, SourceKind};
 use deck_core::platform::Platform;
-use deck_songs::{Sound, SoundError, SoundStatus, WHAT_I_HEAR};
+use deck_songs::{Access, Sound, SoundError, SoundStatus, WHAT_I_HEAR};
 
 /// How the engine begins when the system refuses a device. Behind it is what to do.
 const DENIED: &str = "access to the audio device was denied: ";
@@ -147,12 +147,17 @@ impl Audio {
         let system = Box::new(self.audio_system()?);
         let engine = AudioEngine::start_with(EngineConfig::default(), system).map_err(failed)?;
         let mixer = engine.handle();
+        let access = match watched {
+            Watched::Microphone(_) => Access::Input,
+            _ => Access::OtherApps,
+        };
         let tap = mixer.capture_device(device).map_err(failed)?;
         Ok(Listener {
             endpoint: tap.endpoint(),
             taps: vec![tap.into_receiver()],
             mixer,
             watched,
+            access,
             _engine: Some(engine),
             _copy: None,
         })
@@ -225,11 +230,15 @@ impl Audio {
         let mixer = self.mixer().map_err(|_| mixer_is_off())?;
         let mut watched = Watched::Other;
         let mut has_device = false;
+        let mut access = Access::OtherApps;
         if let TapPoint::ChannelPreFader(id) = point {
             let channel = mixer.channel(id).ok_or_else(unknown)?;
             if channel.muted {
                 let text = format!("\"{}\" is muted in the mixer", channel.name);
                 return Err(SoundError::Device(text));
+            }
+            if channel.source.is_microphone() {
+                access = Access::Input;
             }
             has_device = match &channel.source {
                 SourceConfig::Device { device } => *device != DeviceSelection::None,
@@ -250,6 +259,7 @@ impl Audio {
             taps: vec![tap.into_receiver()],
             mixer,
             watched,
+            access,
             _engine: None,
             _copy: None,
         })
@@ -311,6 +321,8 @@ struct Listener {
     /// The device behind the first tap, if there is one.
     endpoint: Option<Endpoint>,
     watched: Watched,
+    /// What the system has to allow for that device.
+    access: Access,
     _engine: Option<AudioEngine>,
     _copy: Option<SoundCopy>,
 }
@@ -340,13 +352,13 @@ impl Listener {
     fn waiting(&self, reason: String) -> SoundStatus {
         // The engine tells its errors as texts.
         if let Some(advice) = reason.strip_prefix(DENIED) {
-            let what = match self.watched {
-                Watched::Everything => "hear other applications",
-                _ => "use this input",
+            let what = match self.access {
+                Access::OtherApps => "hear other applications",
+                Access::Input => "use this input",
             };
             let system = Platform::current();
             let text = format!("{system} does not let Rizzy Deck {what}: {advice}");
-            return SoundStatus::Failed(SoundError::NoPermission(text));
+            return SoundStatus::Failed(SoundError::NoPermission(self.access, text));
         }
         if !matches!(self.watched, Watched::Everything) {
             return SoundStatus::Opening(reason);

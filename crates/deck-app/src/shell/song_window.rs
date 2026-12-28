@@ -55,6 +55,8 @@ fn build(window: &mut Window, cx: &mut App) -> Entity<Root> {
     let view = cx.new(|cx| SongView::new(SongPlace::Window, window, cx));
     cx.subscribe(&view, |_, event, cx| match event {
         SongEvent::Dismiss => hide(cx),
+        // Only on the page.
+        SongEvent::ListenAgain => {}
     })
     .detach();
     view.update(cx, |view, cx| view.focus(window, cx));

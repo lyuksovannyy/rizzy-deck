@@ -1,7 +1,7 @@
 //! How the window in which a song is recognized looks.
 
 use super::actions::{self, Act, Item};
-use super::view::{BARS, SongPlace, SongView};
+use super::view::{BARS, SongPlace, SongView, permission};
 use super::{FAILED_TITLE, NOT_FOUND, NOT_FOUND_TITLE, about, why};
 use crate::builtin_keys::{self, Where};
 use crate::pages::settings::provider_icon;
@@ -12,7 +12,6 @@ use crate::ui::{
     EntryMenu as _, EntryMenus as _, ICON_GAP, Named as _, ROW_INSET, does, edge_fades, icon,
     key_button,
 };
-use deck_macos::Permission;
 use deck_songs::service::{QUESTION, QUESTION_TITLE};
 use deck_songs::{RecognizeError, Song, Stage, WHAT_I_HEAR};
 use gpui_kit::base::TestSupportExt as _;
@@ -154,6 +153,7 @@ impl SongView {
             Stage::Listening => format!("Listening to {}\u{2026}", songs.name_of(&source)),
             Stage::Asking => "Asking Shazam\u{2026}".to_owned(),
             Stage::ListeningOn => "Listening a little longer\u{2026}".to_owned(),
+            Stage::Waiting => "Waiting a few seconds before asking again\u{2026}".to_owned(),
         };
         let words = SharedString::from(words);
         div()
@@ -467,13 +467,7 @@ impl SongView {
                 let (act, key) = (item.act, item.key?);
                 let color = if index == 0 { strong } else { quiet };
                 let title = match act {
-                    Act::Permission if cfg!(target_os = "macos") => {
-                        let is_input = self.is_microphone(cx);
-                        permissions::button_label(match is_input {
-                            true => Permission::Microphone,
-                            false => Permission::SystemAudio,
-                        })
-                    }
+                    Act::Permission(access) => permissions::button_label(permission(access)),
                     _ => item.title.to_string(),
                 };
                 let id = match index {

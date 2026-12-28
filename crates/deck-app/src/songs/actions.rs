@@ -5,7 +5,8 @@ use crate::builtin_keys::{self, BuiltinKey};
 use crate::services::SongState;
 use crate::services::{Services, songs};
 use crate::ui::{keyed_danger, keyed_item};
-use deck_songs::{RecognizeError, ServiceError, Song, SongSettings, SoundError};
+use deck_core::platform::Platform;
+use deck_songs::{Access, RecognizeError, ServiceError, Song, SongSettings, SoundError};
 use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::{App, AppContext as _, ClipboardItem, SharedString, Task};
 
@@ -24,8 +25,8 @@ pub(crate) enum Act {
     TryAgain,
     /// Opens the settings at the music providers.
     Providers,
-    /// Opens the system's settings where the permission is given.
-    Permission,
+    /// Opens the system's settings where this is allowed.
+    Permission(Access),
     /// Opens the page Diagnostics.
     Diagnostics,
     /// Removes the song from the history. Only its entry there has this.
@@ -62,7 +63,7 @@ pub(crate) fn items(state: &SongState, settings: &SongSettings) -> Vec<Item> {
         SongState::Failed {
             error,
             can_try_again,
-        } => for_error(error, *can_try_again),
+        } => for_error(error, *can_try_again, Platform::current()),
         SongState::Idle | SongState::Question | SongState::Running(_) => Vec::new(),
     }
 }
@@ -122,14 +123,17 @@ fn with_song(settings: &SongSettings) -> Vec<Item> {
     items
 }
 
-fn for_error(error: &RecognizeError, can_try_again: bool) -> Vec<Item> {
+fn for_error(error: &RecognizeError, can_try_again: bool, system: Platform) -> Vec<Item> {
     let again = |key| item(Act::ListenAgain, "Listen Again", key);
     match error {
         _ if can_try_again => vec![item(Act::TryAgain, "Try Again", FIRST), again(AGAIN)],
-        RecognizeError::Sound(SoundError::NoPermission(_)) => vec![
-            item(Act::Permission, "Open System Settings", FIRST),
-            again(AGAIN),
-        ],
+        // Elsewhere there is no page for it, and the error says what to do.
+        RecognizeError::Sound(SoundError::NoPermission(access, _)) if system == Platform::MacOs => {
+            vec![
+                item(Act::Permission(*access), "Open System Settings", FIRST),
+                again(AGAIN),
+            ]
+        }
         // Another request would come to the same.
         RecognizeError::Service(ServiceError::Refused { .. } | ServiceError::Changed(_)) => {
             vec![item(Act::Diagnostics, "Open Diagnostics", FIRST)]
@@ -261,11 +265,19 @@ mod tests {
             ["Try Again", "Listen Again"]
         );
         assert_eq!(of(failed(RecognizeError::Silent, false)), ["Listen Again"]);
-        let denied = SoundError::NoPermission("no".into());
-        assert_eq!(
-            of(failed(denied, false)),
-            ["Open System Settings", "Listen Again"]
-        );
+        for access in [Access::Input, Access::OtherApps] {
+            let denied = SoundError::NoPermission(access, "no".into()).into();
+            let acts = |system| {
+                let items = for_error(&denied, false, system).into_iter();
+                items.map(|item| item.act).collect::<Vec<_>>()
+            };
+            let settings = Act::Permission(access);
+            assert_eq!(acts(Platform::MacOs), [settings, Act::ListenAgain]);
+            // Only macOS has such a page.
+            for system in [Platform::Linux, Platform::Windows] {
+                assert_eq!(acts(system), [Act::ListenAgain]);
+            }
+        }
         assert_eq!(
             of(failed(ServiceError::Changed("x".into()), false)),
             ["Open Diagnostics"]
