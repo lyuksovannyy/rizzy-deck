@@ -7,7 +7,7 @@
 //! The services are the application's own. The audio devices and the applications that play are
 //! made up: the inputs produce tones that rise and fall, and the outputs swallow what they get.
 //! With `ONLY=channels,app-router-routes` it renders only those pictures, though it goes through all states.
-//! With `--routes` it renders only the view of the routes, and with `--measure` it prints what a frame
+//! With `--routes` it renders only the view of the routes, with `--rules` only that of the applications, and with `--measure` it prints what a frame
 //! costs with twelve channels instead.
 
 #[path = "../tests/support/sound.rs"]
@@ -235,7 +235,13 @@ fn main() -> Result<()> {
     let mut arguments: Vec<_> = std::env::args_os().skip(1).collect();
     let measured = arguments.iter().any(|argument| argument == "--measure");
     let only_routes = arguments.iter().any(|argument| argument == "--routes");
-    arguments.retain(|argument| argument != "--measure" && argument != "--routes");
+    let only_rules = arguments.iter().any(|argument| argument == "--rules");
+    let is_option = |argument: &std::ffi::OsString| {
+        ["--measure", "--routes", "--rules"]
+            .iter()
+            .any(|option| argument == option)
+    };
+    arguments.retain(|argument| !is_option(argument));
     let mut arguments = arguments.into_iter();
     let out = PathBuf::from(
         arguments
@@ -246,6 +252,12 @@ fn main() -> Result<()> {
     let folder = tempfile::tempdir()?;
     if measured {
         return measure(folder.path(), &out);
+    }
+    if !only_routes {
+        rules(&folder.path().join("rules"), &out)?;
+    }
+    if only_rules {
+        return Ok(());
     }
     routes(&folder.path().join("routes"), &out)?;
     if only_routes {
@@ -277,7 +289,6 @@ fn main() -> Result<()> {
     settings.set_value("soundboard.microphone_volume", 1.0)?;
     mixer.set_send_muted(soundboard, MixId::Microphone, false)?;
     studio.shoot_system_microphone(&page, window, &system)?;
-    apps(&mut studio, WINDOW, "app-router-apps")?;
     voice_changer(&mut studio)?;
     fill_chain(&studio.app.services)?;
     let microphone = find_channel(&studio.app.services, "Microphone")?;
@@ -319,7 +330,6 @@ fn main() -> Result<()> {
     let narrow = size(px(406.0), px(720.0));
     let (page, window) = studio.window(narrow)?;
     studio.shoot(window, "narrow")?;
-    apps(&mut studio, narrow, "app-router-narrow-apps")?;
     let effects = studio.open_effects(&page, window, microphone)?;
     effects.update(&mut studio.cx, |effects, cx| effects.select(second, cx));
     studio.shoot(window, "narrow-effects")?;
@@ -389,11 +399,97 @@ fn voice_changer(studio: &mut Studio) -> Result<()> {
     studio.close(window)
 }
 
-/// The applications on the page App Router.
-fn apps(studio: &mut Studio, size: Size<Pixels>, name: &str) -> Result<()> {
-    let (page, window) = studio.window_at::<AppRouterPage>(size)?;
+/// The applications and the rules on the page App Router.
+fn rules(folder: &Path, out: &Path) -> Result<()> {
+    let system = FakeSound::with_links();
+    let mut studio = Studio::with(folder, out, &system, || {
+        Ok(Box::new(RoutesAudio::default()))
+    })?;
+    let to = |id: &str| DeviceRef::Channel(id.into());
+    let title = |pattern: &str, device| {
+        RoutingRule::playback(pattern, device).with_field(MatchField::Media)
+    };
+    let off = RoutingRule {
+        enabled: false,
+        ..RoutingRule::playback("Minecraft*", to("game"))
+    };
+    let list = vec![
+        title("*soundcloud*", to("music")),
+        RoutingRule::playback("Celeste", to("game")),
+        RoutingRule::playback("Spotify", to("music")),
+        RoutingRule::playback("Firefox", to("browser")),
+        off,
+        RoutingRule::playback("celeste", to("music")),
+        RoutingRule::playback("Alarm Clock", DeviceRef::Default),
+        RoutingRule::recording("*discord*", DeviceRef::Microphone),
+        RoutingRule::playback("Steam", to("game")).with_children(),
+        RoutingRule::playback("Game", to("game")).with_field(MatchField::Role),
+    ];
+    let services = studio.app.services.clone();
+    services
+        .settings
+        .update(|routing: &mut RoutingConfig| routing.rules = list)?;
+    system.play("Spotify");
+    let song = system.play("Firefox");
+    system.title(song, "Night Drive | SoundCloud");
+    let news = system.play("Firefox");
+    system.title(news, "News - YouTube");
+    let steam = system.start_program("steam", None);
+    let game = system.start_program("PEAK.exe", Some(steam));
+    system.play_from(game, "PEAK.exe");
+    let video = system.play("VLC");
+    system.record("Discord");
+    studio.wait(Duration::from_millis(500));
+    services
+        .routing
+        .with_router(|router| router.move_stream(video, Some(&DeviceRef::Stream)))??;
+
+    let tall = size(WINDOW.width, px(1240.0));
+    let narrow = size(px(406.0), px(1240.0));
+    for (size, names) in [
+        (
+            tall,
+            [
+                "app-router-apps",
+                "app-router-rules",
+                "app-router-rules-edit",
+            ],
+        ),
+        (
+            narrow,
+            [
+                "app-router-narrow-apps",
+                "app-router-narrow-rules",
+                "app-router-narrow-rules-edit",
+            ],
+        ),
+    ] {
+        let (page, window) = studio.window_at::<AppRouterPage>(size)?;
+        page.update(&mut studio.cx, |page, cx| page.show(View::Apps, cx));
+        studio.shoot(window, names[0])?;
+        let view = page.read_with(&studio.cx, |page, _| page.apps().clone());
+        // The devices of these are open then.
+        for index in [2, 8] {
+            studio.cx.update_window(window, |_, window, cx| {
+                view.update(cx, |view, cx| view.show_rule(index, window, cx));
+            })?;
+        }
+        studio.shoot(window, names[1])?;
+        studio.cx.update_window(window, |_, window, cx| {
+            view.update(cx, |view, cx| view.edit(8, window, cx));
+        })?;
+        studio.shoot(window, names[2])?;
+        studio.close(window)?;
+    }
+    studio.wear(Accent::Orange, Theme::Light, 1.0)?;
+    let (page, window) = studio.window_at::<AppRouterPage>(tall)?;
     page.update(&mut studio.cx, |page, cx| page.show(View::Apps, cx));
-    studio.shoot(window, name)?;
+    let view = page.read_with(&studio.cx, |page, _| page.apps().clone());
+    studio.wait(Duration::from_millis(500));
+    studio.cx.update_window(window, |_, window, cx| {
+        view.update(cx, |view, cx| view.show_rule(2, window, cx));
+    })?;
+    studio.shoot(window, "app-router-rules-light")?;
     studio.close(window)
 }
 

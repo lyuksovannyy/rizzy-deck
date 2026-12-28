@@ -696,8 +696,13 @@ fn a_rule_for_a_launcher_takes_its_games(cx: &mut TestAppContext) {
 
     // The list says what the rule is for, and brings it back whole.
     act(cx, mixer.window, |window, cx| {
-        click_label(window, "Remove the rule for Steam and what it starts", cx);
+        window.click("device-game", cx);
     });
+    act(cx, mixer.window, |window, _| {
+        let label = window.find(("rule", 0_usize)).label().map(str::to_owned);
+        assert!(label.is_some_and(|label| label.starts_with("Steam, and what it starts.")));
+    });
+    Menus(mixer.window).take(cx, ("rule", 0_usize), "Remove");
     assert!(settings.get::<RoutingConfig>().rules.is_empty());
     act(cx, mixer.window, |window, cx| {
         window.click("undo-removal", cx);
@@ -720,8 +725,9 @@ fn a_removed_rule_comes_back_to_its_place(cx: &mut TestAppContext) {
     mixer.sound.play("Spotify");
     mixer.show_applications(cx);
     act(cx, mixer.window, |window, cx| {
-        click_label(window, "Remove the rule for Firefox", cx);
+        window.click("device-game", cx)
     });
+    Menus(mixer.window).take(cx, ("rule", 1_usize), "Remove");
     assert_eq!(settings.get::<RoutingConfig>().rules.len(), 2);
     act(cx, mixer.window, |window, cx| {
         window.click("undo-removal", cx);
@@ -3082,11 +3088,19 @@ fn a_right_click_opens_what_can_be_done_with_an_application_and_its_rule(cx: &mu
     menus.right_click(cx, ("app", 0_usize));
     let of_app = menus.items(cx);
     press(cx, window, &["escape"]);
-    assert_eq!(of_app.len(), 2, "{of_app:?}");
+    assert_eq!(of_app, ["Plays into", "Choose a channel first"]);
     let of_app: Vec<_> = of_app.iter().map(String::as_str).collect();
     menus.check(cx, ("app", 0_usize), &of_app);
 
-    let of_rule = ["Use the rule", "Device", "Remove the rule"];
+    act(cx, window, |window, cx| window.click("device-game", cx));
+    let of_rule = [
+        "Turn off",
+        "Edit\u{2026}",
+        "Move to",
+        "Check this rule first",
+        "Duplicate\u{2026}",
+        "Remove",
+    ];
     menus.check(cx, ("rule", 1_usize), &of_rule);
     let config = || settings.get::<RoutingConfig>();
     for _ in 0..2 {
@@ -3095,12 +3109,12 @@ fn a_right_click_opens_what_can_be_done_with_an_application_and_its_rule(cx: &mu
         });
     }
     menus.check_keys(cx, &of_rule);
-    menus.take(cx, ("rule", 1_usize), "Use the rule");
+    menus.take(cx, ("rule", 1_usize), "Turn off");
     assert!(!config().rules[1].enabled && config().rules[0].enabled);
-    menus.take(cx, ("rule", 1_usize), "Use the rule");
+    menus.take(cx, ("rule", 1_usize), "Turn on");
     assert_eq!(config().rules, rules);
     menus.right_click(cx, ("rule", 0_usize));
-    press(cx, window, &["down", "down", "right"]);
+    press(cx, window, &["down", "down", "down", "right"]);
     let devices = menus.items(cx);
     assert!(
         devices.iter().any(|name| name.contains("Music")),
@@ -3109,7 +3123,7 @@ fn a_right_click_opens_what_can_be_done_with_an_application_and_its_rule(cx: &mu
     let music = devices.iter().find(|name| name.contains("Music")).unwrap();
     menus.choose(cx, music);
     assert_eq!(config().rules[0].target, DeviceRef::Channel("music".into()));
-    menus.take(cx, ("rule", 0_usize), "Remove the rule");
+    menus.take(cx, ("rule", 0_usize), "Remove");
     assert_eq!(config().rules, rules[1..]);
     act(cx, window, |window, cx| window.click("undo-removal", cx));
     assert_eq!(config().rules.len(), 2);
@@ -3127,13 +3141,14 @@ fn a_right_click_opens_what_can_be_done_with_an_application_and_its_rule(cx: &mu
     assert_eq!(mixer.names().len(), count);
     act(cx, window, |window, cx| click_label(window, "Remove", cx));
     settle(cx, "the end of the output", |_| mixer.names().len() < count);
-    // The rows below it move up when the page has heard of it.
-    settle(cx, "the end of its row", |cx| {
-        let mut is_gone = false;
+    // A rule leads there still, so it has a row until that is gone.
+    settle(cx, "the row of what was removed", |cx| {
+        let mut is_told = false;
         act(cx, window, |window, _| {
-            is_gone = window.try_find("device-music").is_none();
+            let label = window.find("device-music").label().map(str::to_owned);
+            is_told = label.as_deref() == Some("music (removed)");
         });
-        is_gone
+        is_told
     });
     settle_quietly(cx, Duration::from_millis(300));
 

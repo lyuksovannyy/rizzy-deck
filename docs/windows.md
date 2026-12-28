@@ -63,6 +63,13 @@ to the destination, which adds some tens of milliseconds, and only while the dec
   each route, so they work without a cable. To try: move that fader with a program on a second output, then mute
   it, start the deck again, and hear nothing until the strip is unmuted.
 
+## Rules for applications
+
+On the page App Router, view Apps, each device shows its rules. A rule moves the whole program, and needs an
+installed cable for its channel. Windows does not tell the media role of a sound, and cannot send a program to
+several devices by a rule: a rule that asks for that says so on its tile. To try: a rule for Steam and what it
+starts, with a game; "Started by Steam" beside the game; the tile of the rule says that it plays.
+
 ## The system microphone
 
 Windows lets no program create an audio device, so the microphone of the deck is the output side of a cable.

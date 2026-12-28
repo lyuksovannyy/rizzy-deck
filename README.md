@@ -133,11 +133,12 @@ Arch does not start on Debian 13 or Ubuntu 24.04. The script says so, and instal
 - **App Router**: which sound goes where, on a page of its own under the Soundboard, with two views.
   - **Routes**: the sound of an application, a microphone or a device sent live to another output, into the
     microphone of another application, or to a virtual microphone with a name of your choice.
-  - **Apps**: what plays and records now and in which channel, the devices that applications see, and the rules
-    that send applications to channels by their name or their program, with or without ".exe": a rule for "PEAK"
-    also finds the "PEAK.exe" of Wine. A rule can also be for a launcher and everything that it starts, such as
-    Steam and its games, also after the launcher was closed. For now that is a line in the settings file,
-    `with_children = true` in a rule below `[[routing.rules]]`: no page makes such rules yet.
+  - **Apps**: what plays and records now, in which channel and why, and the devices that applications see. Each
+    device opens to its rules, which send applications there: they are added, changed, switched and removed in
+    place, with the mouse or the keyboard, and one that never does anything says why. A rule goes by the name of
+    the application or of its program, with `*` and `?`, and with or without ".exe": a rule for "PEAK" also finds
+    the "PEAK.exe" of Wine. It can also be for a launcher and everything that it starts, such as Steam and its
+    games, also after the launcher was closed.
 - **Recorder**: scenes of displays, windows, cameras and images. It records the scene, each
   source in a file of its own, or both. Split mode needs no scene: every display, window, camera and sound
   you tick gets a file of its own, all on one timeline. The last seconds can be kept as an instant replay.
@@ -215,6 +216,7 @@ Arch does not start on Debian 13 or Ubuntu 24.04. The script says so, and instal
 | Copying text from the screen, and scanning QR codes and barcodes [11] | Partly: run once from the command to the result in a headless KDE session (Wayland), with Tesseract, on a made-up screen. Everything else is tested without a display. **Nobody has seen it in a real window yet**, and on other desktops nothing of it was run | No: it cannot take the picture of the screen yet, and says so | No: it cannot take the picture of the screen yet, and says so |
 | Mixer and soundboard | Works on PipeWire | Not run | Not run |
 | App Router as a page of its own | Not run in a real window; tested without a display | Not run | Not run |
+| Rules below their device, changed in place | Not run in a real window; tested without a display | Not run | Not run |
 | One level and mute for all routes, in the Mixer | Works on PipeWire, tested in a session of its own; the strip for it was not run in a real window | Not run | Not run |
 | Voice Changer as a page of its own | Not run in a real window; tested without a display | Not run | Not run |
 | Voice Changer in several channels of the mixer | Works on PipeWire, tested in a session of its own | Not run | Not run |

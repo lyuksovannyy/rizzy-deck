@@ -268,6 +268,11 @@ builtin_keys! {
     MOVE_SOUND_DOWN: Soundboard, "Alt+Down", "Move";
 
     ADD_ROUTE: AppRouter, "Mod+N", "Add route";
+    // The view of the applications has this in its place.
+    ADD_RULE: AppRouter, "Mod+N", "Add rule";
+    EDIT_RULE: AppRouter, "Enter", "Edit";
+    TOGGLE_RULE: AppRouter, "Space", "Turn on or off";
+    REMOVE_RULE: AppRouter, "Delete", "Remove";
 
     TOGGLE_RECORDING: Recorder, "Mod+R", "Record", "recorder.toggle";
     TOGGLE_PAUSE: Recorder, "Mod+P", "Pause", "recorder.pause";
@@ -660,7 +665,7 @@ mod tests {
         );
         assert_eq!(
             text("Mod+N", None).as_deref(),
-            Some("Replaces New macro, New chat, Add board and 1 more in this app.")
+            Some("Replaces New macro, New chat, Add board and 2 more in this app.")
         );
         assert_eq!(text("F9", None), None);
         let more = describe_more(keys::parse("Shift+F6").unwrap(), None, ALL).unwrap();
