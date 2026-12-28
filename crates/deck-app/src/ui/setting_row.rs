@@ -13,15 +13,15 @@ const LONG: usize = 100;
 /// The place of the title and the description in a row that wraps, beside a control or above it.
 ///
 /// The control goes below where it does not fit beside the least width of this. For a long description that is half
-/// of the row, or a wide control would leave it a narrow column of many lines.
+/// of the row, or a wide control would leave it a narrow column of many lines. In a narrow row half would be less
+/// than what every description gets.
 pub(crate) fn setting_text(description: &str) -> Div {
     let is_long = description.chars().nth(LONG).is_some();
     div()
         .flex_1()
-        .map(|this| match is_long {
-            true => this.min_w(relative(0.5)),
-            false => this.min_w(u(200.0)),
-        })
+        .min_w(u(200.0))
+        // The row wraps by the larger of the two.
+        .when(is_long, |this| this.flex_basis(relative(0.5)))
         .line_height(u(20.0))
 }
 

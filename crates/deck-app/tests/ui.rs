@@ -13,11 +13,12 @@ use deck_core::settings::{
     Theme,
 };
 use deck_core::shortcut::Shortcut;
-use gpui_kit::base::Root;
+use gpui_kit::base::{Root, TestSupportExt as _};
 use gpui_kit::test::{TestEventExt as _, TestWindowExt as _};
 use gpui_kit::{
-    AnyWindowHandle, App, AppContext as _, Context, Entity, Render, SharedString, TestAppContext,
-    Window, point, px, size,
+    AnyWindowHandle, App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
+    ParentElement as _, Render, SharedString, Styled as _, TestAppContext, Window, div, point, px,
+    size,
 };
 use menu::Menus;
 use rizzy_deck::pages::Page as _;
@@ -28,6 +29,7 @@ use rizzy_deck::palette::{
 };
 use rizzy_deck::services::{Request, Services};
 use rizzy_deck::shell::MainWindow;
+use rizzy_deck::ui::SettingRow;
 use rizzy_deck::{app, mod_key, pages, palette};
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
@@ -1021,7 +1023,8 @@ fn no_control_squeezes_a_long_description(cx: &mut TestAppContext) {
     sections.dedup();
     let (page, window) = open(cx, SettingsPage::new);
     let mut below = Vec::new();
-    for across in [880.0, 600.0, 420.0] {
+    // The last is what a page gets at the largest interface scale.
+    for across in [880.0, 600.0, 420.0, 350.0] {
         for section in &sections {
             act(cx, window, |window, cx| {
                 page.update(cx, |page, cx| page.show_section(section, window, cx));
@@ -1039,6 +1042,8 @@ fn no_control_squeezes_a_long_description(cx: &mut TestAppContext) {
                     let is_long = text.label().is_some_and(|text| text.chars().count() > 100);
                     let share = text.bounds().size.width / row.size.width;
                     assert!(!is_long || share > 0.45, "{}: {share}", setting.id);
+                    let width = text.bounds().size.width;
+                    assert!(width >= px(200.0), "{} in {across}: {width:?}", setting.id);
                     if control.top() >= text.bounds().bottom() {
                         below.push((across as u32, setting.id.clone()));
                     } else {
@@ -1054,6 +1059,46 @@ fn no_control_squeezes_a_long_description(cx: &mut TestAppContext) {
     assert!(!is_below(880, "radial.open_at") && !is_below(880, "radial.pointer_speed"));
     // A switch stays where it is.
     assert!(!is_below(420, "radial.show_cursor") && !is_below(420, "currency.download_rates"));
+}
+
+/// Rows of this width with a control that is neither short nor wide: with a long description and a short one.
+struct MiddlingRows(f32);
+
+impl Render for MiddlingRows {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let long = "What this setting does, in more words than fit into two lines. ".repeat(3);
+        let row = |id: &'static str, about: String| {
+            let control = div().id("middling").test_support().w(px(120.0)).h(px(20.0));
+            SettingRow::new(id, "Title", about).render(control, cx)
+        };
+        div().w(px(self.0)).child(row("long", long)).child(row(
+            "short",
+            "What this setting does, briefly said here.".into(),
+        ))
+    }
+}
+
+/// Half of a narrow row is less than what every description gets.
+#[gpui_kit::test]
+fn a_long_description_never_gets_less_than_a_short_one(cx: &mut TestAppContext) {
+    setup(cx);
+    for (across, is_long_beside) in [(310.0, false), (360.0, false), (400.0, true)] {
+        let (_, window) = open(cx, |_, _| MiddlingRows(across));
+        act(cx, window, |window, _| {
+            for name in ["long", "short"] {
+                let row = window.find(name).bounds();
+                let control = window.within(name).find("middling").bounds();
+                let before = control.left() - row.left();
+                let is_below =
+                    control.top() - row.top() > row.bottom() - control.bottom() + px(8.0);
+                assert!(
+                    is_below || before >= px(224.0),
+                    "{name} in {across}: {before:?}"
+                );
+                assert!(name == "short" || is_below != is_long_beside, "{across}");
+            }
+        });
+    }
 }
 
 fn palette_settings(services: &Services) -> deck_palette::PaletteSettings {
