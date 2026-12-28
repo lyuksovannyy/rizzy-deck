@@ -14,6 +14,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
 /// The format of the file. Raise it when an older version would lose something by saving.
+///
+/// Pictures, genre and the like came to [`Song`] without a new number, as the app did not write a
+/// history before.
 const VERSION: u64 = 1;
 
 const FILE: &str = "history.json";
@@ -346,13 +349,13 @@ mod tests {
         let dir = root.path().join("songs");
         let mut history = open(&dir);
         assert!(!dir.exists());
-        let mut song = Song::new("One", "Artist");
-        song.ids.insert("apple-music".into(), "1".into());
+        let song = crate::fake::song();
+        let title = song.title.clone();
         history.add(song, SourceKind::Microphone, at(0)).1.unwrap();
         add(&mut history, "Two", 1);
         let again = open(&dir);
         assert!(again.entries() == history.entries());
-        assert_eq!(titles(&again), ["Two", "One"]);
+        assert_eq!(titles(&again), ["Two", &title]);
         assert_eq!(again.entries()[1].time(), at(0));
         #[cfg(unix)]
         {
@@ -360,6 +363,29 @@ mod tests {
             let mode = dir.join(FILE).metadata().unwrap().permissions().mode();
             assert_eq!(mode & 0o777, 0o600);
         }
+    }
+
+    #[test]
+    fn a_file_from_before_the_pictures_is_read() {
+        let root = tempfile::tempdir().unwrap();
+        let content = r#"{"version": 1, "entries": [{
+            "id": "5f0c3f4e-5b0a-4f6e-9a53-0d0f6f3a7f11",
+            "song": {
+                "title": "One", "artist": "Artist", "album": "Two", "year": "1990",
+                "ids": {"apple-music": "1"}, "page": "https://example.com/1"
+            },
+            "heard": 1000000, "source": "SOURCE"
+        }]}"#;
+        let source = serde_json::to_value(HEARD).unwrap();
+        let content = content.replace("\"SOURCE\"", &source.to_string());
+        std::fs::write(root.path().join(FILE), content).unwrap();
+        let mut song = Song::new("One", "Artist");
+        song.album = Some("Two".into());
+        song.year = Some("1990".into());
+        song.ids.insert("apple-music".into(), "1".into());
+        song.page = Some("https://example.com/1".into());
+        let history = open(root.path());
+        assert!(history.entries()[0].song == song);
     }
 
     #[test]

@@ -27,6 +27,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
+/// The name of the thread of a recognition. What a panic says on it may be private.
+pub const THREAD: &str = "songs";
+/// The same of the thread that asks the service.
+pub const ASK_THREAD: &str = "songs-ask";
+
 /// The sound of the first request.
 const FIRST: Duration = Duration::from_secs(5);
 /// How much more sound the second one has at least.
@@ -300,7 +305,7 @@ impl Recognizer {
             drop(running);
             job.send(Event::Done(outcome));
         };
-        spawn("songs", listen)?;
+        spawn(THREAD, listen)?;
         Ok(Recognition {
             events: received,
             cancel,
@@ -375,7 +380,7 @@ impl Job {
         self.send(Event::Stage(Stage::Asking));
         let (sender, asked) = flume::bounded(1);
         let job = self.clone();
-        spawn("songs-ask", move || {
+        spawn(ASK_THREAD, move || {
             let signature = sample.signature();
             // It is all that is needed from here on.
             drop(sample);

@@ -4,13 +4,14 @@
 //! location, no name of a source or application, and nothing about the computer but the version of this
 //! app. The path has the name of a phone system in it, as no route without one is known.
 //!
-//! The form of the answer is known from a description only (see `data/NOTICE.txt`). So whatever is not
-//! as described is [`ServiceError::Changed`], and never "not found".
+//! The form of the answer is known from a description (see `data/NOTICE.txt`) and from one real answer;
+//! `data/answer.json` has the same form. A match without a title and an artist where they were then is
+//! [`ServiceError::Changed`], and never "not found". Everything else may be missing.
 
 use crate::fingerprint::Signature;
 use crate::limits::LONGEST_PAUSE;
 use crate::service::{Answer, CancelToken, Ids, RecognitionService, ServiceError};
-use crate::song::Song;
+use crate::song::{Pictures, Song, is_plain_page};
 use deck_core::serde_json::{self, Value, json};
 use std::collections::BTreeMap;
 use std::io::{ErrorKind, Read as _};
@@ -291,8 +292,11 @@ impl Reply {
             Some(_) => return Err(changed("the matches are not a list")),
         };
         let Some(first) = matches.first() else {
-            let hint = results.pointer("/retry/retryInMilliseconds");
-            let listen_more = hint.and_then(Value::as_u64).map(Duration::from_millis);
+            // The second name was seen together with a match; what comes without one is not known.
+            let hint = |name| results.get("retry")?.get(name)?.as_u64();
+            let hint =
+                hint("retryInMilliseconds").or_else(|| hint("recordingIntermissionInMilliseconds"));
+            let listen_more = hint.map(Duration::from_millis);
             return Ok(Answer::NoMatch { listen_more });
         };
         let id = text(first, "/id").ok_or_else(|| changed("a match has no id"))?;
@@ -301,15 +305,33 @@ impl Reply {
             .and_then(|songs| songs.get(id))
             .ok_or_else(|| changed("the song of the match is missing"))?;
         let owned = |pointer| text(song, pointer).map(str::to_owned);
+        let milliseconds = |pointer| milliseconds(song.pointer(pointer)?);
         let apple = owned("/relationships/songs/data/0/id");
+        let album = text(song, "/relationships/albums/data/0/id")
+            .and_then(|id| answer.pointer("/resources/albums")?.get(id));
+        let in_album = |pointer| text(album?, pointer);
+        // The address for sharing has nothing in it that only counts visits.
+        let page = owned("/attributes/share/href").filter(|page| is_plain_page(page));
         let song = Song {
             title: owned("/attributes/title").unwrap_or_default(),
             artist: owned("/attributes/artist").unwrap_or_default(),
-            // Nobody knows where they are, or whether they are there at all.
-            album: None,
-            year: None,
+            album: in_album("/attributes/name").map(str::to_owned),
+            year: in_album("/attributes/releaseDate").and_then(year),
             ids: BTreeMap::from_iter(apple.map(|id| ("apple-music".to_owned(), id))),
-            page: owned("/attributes/webUrl"),
+            genre: owned("/attributes/genres/primary"),
+            record_label: owned("/attributes/label"),
+            isrc: owned("/attributes/isrc"),
+            is_explicit: song.pointer("/attributes/explicit") == Some(&Value::Bool(true)),
+            length_ms: milliseconds("/attributes/meta/duration"),
+            place_ms: milliseconds("/attributes/meta/matchOffset"),
+            pictures: Pictures {
+                cover: owned("/attributes/images/coverArt"),
+                large_cover: owned("/attributes/images/coverArtHq"),
+                any_cover: owned("/attributes/artwork/url"),
+                artist: owned("/attributes/images/artistAvatar"),
+            },
+            preview: owned("/attributes/streaming/preview"),
+            page: page.or_else(|| owned("/attributes/webUrl")),
         };
         let song = song.cleaned();
         let song = song.ok_or_else(|| changed("the song has no title or no artist"))?;
@@ -319,6 +341,20 @@ impl Reply {
 
 fn text<'a>(value: &'a Value, pointer: &str) -> Option<&'a str> {
     value.pointer(pointer)?.as_str()
+}
+
+/// Reads a time in seconds, which may have a fraction.
+fn milliseconds(seconds: &Value) -> Option<u64> {
+    let seconds = seconds.as_f64().filter(|seconds| *seconds >= 0.0)?;
+    // A number that is far too large becomes the largest one, which `Song::cleaned` drops.
+    Some((seconds * 1000.0).round() as u64)
+}
+
+/// The year that a date begins with. Only the year was seen there so far.
+fn year(date: &str) -> Option<String> {
+    let (year, rest) = date.trim().split_at_checked(4)?;
+    let is_year = year.bytes().all(|b| b.is_ascii_digit());
+    (is_year && !rest.starts_with(|c: char| c.is_ascii_digit())).then(|| year.to_owned())
 }
 
 fn changed(reason: &str) -> ServiceError {
@@ -433,6 +469,94 @@ mod tests {
         );
     }
 
+    /// Reads [`fake::ANSWER`] after a change of its song.
+    fn read_changed(change: impl FnOnce(&mut Value)) -> Song {
+        let mut answer: Value = serde_json::from_str(fake::ANSWER).unwrap();
+        change(&mut answer);
+        match read(200, &answer.to_string()) {
+            Ok(Answer::Song(song)) => *song,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn everything_known_of_a_song_is_read() {
+        // Not with `assert_eq`, which would only say that both are songs.
+        let song = read_changed(|_| ());
+        let json = |song: &Song| serde_json::to_value(song).unwrap();
+        assert_eq!(json(&song), json(&fake::song()));
+    }
+
+    #[test]
+    fn whatever_else_is_missing_or_odd_a_song_is_a_song() {
+        const ROOT: &str = "/resources/shazam-songs/1100000001";
+        let whole = fake::song();
+        for odd in [
+            json!(null),
+            json!([]),
+            json!({}),
+            json!(-1),
+            json!("é"),
+            json!(1e300),
+        ] {
+            for pointer in [
+                "/results/retry",
+                "/resources/albums",
+                "/resources/albums/1900000002/attributes",
+                "/resources/albums/1900000002/attributes/name",
+                "/resources/albums/1900000002/attributes/releaseDate",
+            ] {
+                let song =
+                    read_changed(|answer| *answer.pointer_mut(pointer).unwrap() = odd.clone());
+                assert!(song.is_same(&whole), "{pointer} {odd}");
+            }
+            let song: Value = serde_json::from_str(fake::ANSWER).unwrap();
+            let attributes = song.pointer(&format!("{ROOT}/attributes")).unwrap();
+            let names = attributes.as_object().unwrap().keys();
+            for name in names.filter(|name| !["title", "artist"].contains(&name.as_str())) {
+                let song = read_changed(|answer| {
+                    let attributes = answer.pointer_mut(&format!("{ROOT}/attributes")).unwrap();
+                    attributes[name] = odd.clone();
+                });
+                assert!(song.is_same(&whole), "{name} {odd}");
+            }
+            let song = read_changed(|answer| {
+                answer.pointer_mut(ROOT).unwrap()["relationships"] = odd.clone();
+            });
+            assert!(song.album.is_none() && song.ids.is_empty(), "{odd}");
+        }
+    }
+
+    #[test]
+    fn the_page_is_the_one_for_sharing_if_it_is_there() {
+        const SONG: &str = "/resources/shazam-songs/1100000001/attributes";
+        for href in [json!(null), json!("shazam:track")] {
+            let song = read_changed(|answer| {
+                answer.pointer_mut(SONG).unwrap()["share"]["href"] = href;
+            });
+            let page = song.page.unwrap();
+            assert!(page.ends_with("?co=US&utm_source=example"), "{page}");
+        }
+    }
+
+    #[test]
+    fn years_and_times() {
+        for (date, expected) in [
+            ("2026", Some("2026")),
+            ("1999-12-31", Some("1999")),
+            ("19991231", None),
+            ("99", None),
+            ("ééé", None),
+            ("soon!", None),
+        ] {
+            assert_eq!(year(date).as_deref(), expected, "{date}");
+        }
+        assert_eq!(milliseconds(&json!(187)), Some(187_000));
+        assert_eq!(milliseconds(&json!(0.0004)), Some(0));
+        assert_eq!(milliseconds(&json!(-0.5)), None);
+        assert_eq!(milliseconds(&json!("187")), None);
+    }
+
     #[test]
     fn only_title_and_artist_are_needed() {
         let answer = r#"{"results": {"matches": [{"id": "1"}]}, "resources": {"shazam-songs":
@@ -450,6 +574,10 @@ mod tests {
             (
                 r#"{"results": {"retry": {"retryInMilliseconds": 8000}}}"#,
                 Some(8000),
+            ),
+            (
+                r#"{"results": {"retry": {"recordingIntermissionInMilliseconds": 3000}}}"#,
+                Some(3000),
             ),
         ] {
             assert_eq!(read(200, answer), no_match(hint), "{answer}");

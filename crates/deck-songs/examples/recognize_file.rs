@@ -108,10 +108,11 @@ fn run(file: &Path) -> Result<bool, String> {
             println!("  Artist:         {}", song.artist);
             let apple = song.ids.get("apple-music");
             println!("  Apple Music id: {}", apple.map_or("none", |id| id));
-            println!(
-                "  Page:           {}",
-                song.page.as_deref().unwrap_or("none")
-            );
+            println!("  Page:           {}", or_none(&song.page));
+            println!("  Album:          {}", or_none(&song.album));
+            println!("  Year:           {}", or_none(&song.year));
+            println!("  ISRC:           {}", or_none(&song.isrc));
+            println!("  Cover:          {}", or_none(&song.pictures.cover));
             println!("Compare it with the song in the file.");
             Ok(true)
         }
@@ -137,6 +138,10 @@ fn run(file: &Path) -> Result<bool, String> {
             Ok(false)
         }
     }
+}
+
+fn or_none(text: &Option<String>) -> &str {
+    text.as_deref().unwrap_or("none")
 }
 
 fn sign(sound: &AudioChunk) -> Result<(Signature, f64), String> {

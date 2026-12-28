@@ -1,0 +1,63 @@
+{
+  "results": {
+    "matches": [{ "id": "1100000001", "type": "shazam-songs" }],
+    "retry": { "recordingIntermissionInMilliseconds": 3000 }
+  },
+  "resources": {
+    "shazam-songs": {
+      "1100000001": {
+        "id": "1100000001",
+        "type": "shazam-songs",
+        "attributes": {
+          "type": "MUSIC",
+          "title": "Paper Boats (feat. Nobody)",
+          "artist": "The Example & Nobody",
+          "primaryArtist": "The Example",
+          "isrc": "QZXYZ2600001",
+          "label": "Example Records",
+          "explicit": true,
+          "genres": { "primary": "Alternative" },
+          "webUrl": "https://www.shazam.com/track/1100000001/paper-boats?co=US&utm_source=example",
+          "share": { "href": "https://www.shazam.com/track/1100000001/paper-boats" },
+          "images": {
+            "coverArt": "https://images.example.com/paper-boats/400x400cc.jpg",
+            "coverArtHq": "https://images.example.com/paper-boats/800x800cc.jpg",
+            "artistAvatar": "https://images.example.com/the-example/800x800cc.jpg"
+          },
+          "artwork": {
+            "url": "https://images.example.com/paper-boats/{w}x{h}cc.jpg",
+            "bgColor": "102030",
+            "textColor1": "f0f0f0",
+            "textColor2": "e0e0e0",
+            "textColor3": "d0d0d0",
+            "textColor4": "c0c0c0"
+          },
+          "streaming": { "preview": "https://audio.example.com/paper-boats.p.m4a" },
+          "meta": { "duration": 187.5, "matchOffset": 61.25 }
+        },
+        "relationships": {
+          "songs": { "data": [{ "id": "1900000001", "type": "songs" }] },
+          "albums": { "data": [{ "id": "1900000002", "type": "albums" }] }
+        }
+      }
+    },
+    "songs": {
+      "1900000001": {
+        "id": "1900000001",
+        "type": "songs",
+        "attributes": { "hasLyrics": true }
+      }
+    },
+    "albums": {
+      "1900000002": {
+        "id": "1900000002",
+        "type": "albums",
+        "attributes": {
+          "name": "Paper Boats - Single",
+          "artistName": "The Example",
+          "releaseDate": "2026"
+        }
+      }
+    }
+  }
+}

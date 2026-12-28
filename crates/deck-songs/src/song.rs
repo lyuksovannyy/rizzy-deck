@@ -3,6 +3,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt;
+use std::time::Duration;
 
 /// The most characters kept of a text that a service sent.
 const LONGEST_TEXT: usize = 300;
@@ -10,6 +11,8 @@ const LONGEST_TEXT: usize = 300;
 const LONGEST_ADDRESS: usize = 2000;
 /// The same for the id of a song.
 const LONGEST_ID: usize = 100;
+/// The same for the length of a song, which no real one has.
+const LONGEST_SONG: u64 = 24 * 60 * 60 * 1000;
 
 /// A recognized song. Only the title and the artist are always known.
 ///
@@ -31,9 +34,100 @@ pub struct Song {
     /// "apple-music".
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub ids: BTreeMap<String, String>,
+    /// The main genre.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub genre: Option<String>,
+    /// The record label.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub record_label: Option<String>,
+    /// The international number of the recording: 12 letters and digits.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub isrc: Option<String>,
+    /// Whether it is marked as explicit. False also if nobody said so.
+    #[serde(skip_serializing_if = "is_false")]
+    pub is_explicit: bool,
+    /// Its length in milliseconds; see [`Self::length`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub length_ms: Option<u64>,
+    /// Where in the song the sound that it was recognized by is, in milliseconds; see
+    /// [`Self::place`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub place_ms: Option<u64>,
+    /// Its pictures.
+    #[serde(skip_serializing_if = "Pictures::is_empty")]
+    pub pictures: Pictures,
+    /// A piece of it to listen to, https only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preview: Option<String>,
     /// Its page at the service that recognized it, https only.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub page: Option<String>,
+}
+
+/// The addresses of the pictures of a song, https only. Getting one tells its site, by the address,
+/// which song was heard.
+#[derive(Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Pictures {
+    /// The cover with 400 x 400 pixels.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cover: Option<String>,
+    /// The cover with 800 x 800 pixels.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub large_cover: Option<String>,
+    /// The cover in any size, with `{w}` and `{h}` in the address; see [`Self::cover_for`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub any_cover: Option<String>,
+    /// The artist.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub artist: Option<String>,
+}
+
+impl fmt::Debug for Pictures {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Pictures").finish_non_exhaustive()
+    }
+}
+
+impl Pictures {
+    /// Whether there are none.
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// The address of the cover for a square of `pixels`: in that size if it can be had, or else the
+    /// nearest that is known.
+    pub fn cover_for(&self, pixels: u32) -> Option<String> {
+        if let Some(any) = &self.any_cover {
+            let size = pixels.max(1).to_string();
+            let address = any.replace("{w}", &size).replace("{h}", &size);
+            // There may be something else to fill in that is not known here.
+            if !address.contains(['{', '}']) {
+                return Some(address);
+            }
+        }
+        let (small, large) = (self.cover.as_ref(), self.large_cover.as_ref());
+        let best = match pixels {
+            0..=400 => small.or(large),
+            _ => large.or(small),
+        };
+        best.cloned()
+    }
+
+    fn cleaned(self) -> Self {
+        let plain = |address: Option<String>| address.filter(|address| is_plain_page(address));
+        let has_size = |address: &String| address.contains("{w}") && address.contains("{h}");
+        Self {
+            cover: plain(self.cover),
+            large_cover: plain(self.large_cover),
+            any_cover: plain(self.any_cover).filter(has_size),
+            artist: plain(self.artist),
+        }
+    }
+}
+
+fn is_false(value: &bool) -> bool {
+    !value
 }
 
 impl fmt::Debug for Song {
@@ -60,12 +154,24 @@ impl Song {
         let artist = clean(&self.artist)?;
         let mut ids = self.ids;
         ids.retain(|_, id| is_plain_id(id));
+        let length = self.length_ms;
+        let length = length.filter(|length| (1..=LONGEST_SONG).contains(length));
+        let place = self.place_ms;
+        let place = place.filter(|place| *place <= length.unwrap_or(LONGEST_SONG));
         Some(Self {
             title,
             artist,
             album: self.album.as_deref().and_then(clean),
             year: self.year.as_deref().and_then(clean),
             ids,
+            genre: self.genre.as_deref().and_then(clean),
+            record_label: self.record_label.as_deref().and_then(clean),
+            isrc: self.isrc.as_deref().and_then(clean_isrc),
+            is_explicit: self.is_explicit,
+            length_ms: length,
+            place_ms: place,
+            pictures: self.pictures.cleaned(),
+            preview: self.preview.filter(|preview| is_plain_page(preview)),
             page: self.page.filter(|page| is_plain_page(page)),
         })
     }
@@ -73,6 +179,16 @@ impl Song {
     /// "Artist - Title", for the clipboard.
     pub fn label(&self) -> String {
         format!("{} - {}", self.artist, self.title)
+    }
+
+    /// How long it is.
+    pub fn length(&self) -> Option<Duration> {
+        self.length_ms.map(Duration::from_millis)
+    }
+
+    /// Where in the song the sound that it was recognized by is.
+    pub fn place(&self) -> Option<Duration> {
+        self.place_ms.map(Duration::from_millis)
     }
 
     /// Whether both are the same song: the same title and artist, in any case.
@@ -106,7 +222,14 @@ pub(crate) fn is_plain_id(id: &str) -> bool {
     (1..=LONGEST_ID).contains(&id.len()) && id.bytes().all(is_plain)
 }
 
-fn is_plain_page(page: &str) -> bool {
+/// An ISRC as 12 letters and digits: it is also written in groups, as in "QZ-XYZ-26-00001".
+fn clean_isrc(isrc: &str) -> Option<String> {
+    let isrc = isrc.trim().replace('-', "").to_ascii_uppercase();
+    let is_isrc = isrc.len() == 12 && isrc.bytes().all(|b| b.is_ascii_alphanumeric());
+    is_isrc.then_some(isrc)
+}
+
+pub(crate) fn is_plain_page(page: &str) -> bool {
     let site = page.strip_prefix("https://");
     site.is_some_and(|site| site.starts_with(|c: char| c.is_ascii_alphanumeric()))
         && page.len() <= LONGEST_ADDRESS
@@ -130,6 +253,18 @@ mod tests {
                 ("empty".into(), String::new()),
             ]),
             page: Some("https://example.com/track/1?a=b".into()),
+            genre: Some("Rock\n".into()),
+            isrc: Some(" qz-xyz-26-00001".into()),
+            length_ms: Some(1000),
+            place_ms: Some(1001),
+            pictures: Pictures {
+                cover: Some("http://example.com/a.jpg".into()),
+                any_cover: Some("https://example.com/{w}.jpg".into()),
+                artist: Some("https://example.com/b.jpg".into()),
+                ..Pictures::default()
+            },
+            preview: Some("file:///etc/passwd".into()),
+            ..Song::default()
         };
         let song = song.cleaned().unwrap();
         assert_eq!(song.title, "One Two");
@@ -138,6 +273,37 @@ mod tests {
         assert_eq!(song.year.as_deref(), Some("1990"));
         assert_eq!(song.ids.keys().collect::<Vec<_>>(), ["apple-music"]);
         assert!(song.page.is_some());
+        assert_eq!(song.genre.as_deref(), Some("Rock"));
+        assert_eq!(song.isrc.as_deref(), Some("QZXYZ2600001"));
+        assert_eq!(song.length(), Some(Duration::from_secs(1)));
+        // It cannot be behind the end.
+        assert_eq!(song.place(), None);
+        assert_eq!((song.pictures.cover, song.preview), (None, None));
+        assert_eq!(song.pictures.any_cover, None);
+        assert!(song.pictures.artist.is_some());
+
+        let mut song = Song::new("a", "b");
+        song.isrc = Some("12345".into());
+        (song.length_ms, song.place_ms) = (Some(0), Some(5));
+        let song = song.cleaned().unwrap();
+        assert_eq!((song.isrc, song.length_ms), (None, None));
+        assert_eq!(song.place_ms, Some(5));
+    }
+
+    #[test]
+    fn the_cover_comes_in_the_size_that_is_needed() {
+        let mut pictures = Pictures::default();
+        assert!(pictures.is_empty());
+        assert_eq!(pictures.cover_for(64), None);
+        pictures.large_cover = Some("https://x.org/800".into());
+        assert_eq!(pictures.cover_for(64).unwrap(), "https://x.org/800");
+        pictures.cover = Some("https://x.org/400".into());
+        assert_eq!(pictures.cover_for(400).unwrap(), "https://x.org/400");
+        assert_eq!(pictures.cover_for(401).unwrap(), "https://x.org/800");
+        pictures.any_cover = Some("https://x.org/{w}x{h}.{f}".into());
+        assert_eq!(pictures.cover_for(64).unwrap(), "https://x.org/400");
+        pictures.any_cover = Some("https://x.org/{w}x{h}.jpg".into());
+        assert_eq!(pictures.cover_for(64).unwrap(), "https://x.org/64x64.jpg");
     }
 
     #[test]
@@ -169,7 +335,9 @@ mod tests {
     fn debug_output_has_no_title() {
         let mut song = Song::new("SECRET", "SECRET");
         song.page = Some("https://SECRET".into());
+        song.pictures.cover = Some("https://SECRET".into());
         assert_eq!(format!("{song:?}"), "Song { .. }");
+        assert_eq!(format!("{:?}", song.pictures), "Pictures { .. }");
         assert_eq!(Song::new("Title", "Artist").label(), "Artist - Title");
     }
 
