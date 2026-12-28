@@ -483,16 +483,26 @@ impl Scan {
         })
     }
 
-    /// The same for one of many pictures of a camera, with [less effort](codes::glance).
+    /// The same for one of many pictures of a camera, with [less effort](codes::glance). It has a thread of
+    /// its own, as nobody has asked for this one picture: it neither ends what is being read nor waits for it.
     pub fn glance<T: Send + 'static>(
         &self,
         picture: Picture,
         then: impl FnOnce(&Picture, Vec<Code>) -> T + Send + 'static,
     ) -> Result<Reading<T>, ServiceError> {
-        self.submit(move |cancel| {
-            let found = codes::glance(&picture, cancel)?;
-            Ok(then(&picture, found))
-        })
+        self.slot.get()?;
+        let cancel = Cancel::new();
+        let (sender, result) = flume::bounded(1);
+        let ours = cancel.clone();
+        let work = move || {
+            let found = codes::glance(&picture, &ours).map_err(ScanError::from);
+            // Nobody waits any more if the window has closed.
+            let _ = sender.send(found.map(|found| then(&picture, found)));
+        };
+        // A panic there is kept out of the log by this name as well.
+        let thread = std::thread::Builder::new().name(SCAN_THREAD.to_owned());
+        (thread.spawn(work)).map_err(|error| ServiceError::unavailable(ServiceId::Scan, error))?;
+        Ok(Reading { cancel, result })
     }
 
     fn submit<T: Send + 'static>(
