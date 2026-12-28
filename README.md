@@ -117,6 +117,10 @@ Arch does not start on Debian 13 or Ubuntu 24.04. The script says so, and instal
   where you choose, and on macOS it says how. Where you never chose a program for a type of files, a Linux desktop
   takes one that offers itself, often the one that was installed for you alone, and that can be this one.
   `install.sh` tells you when that happened, with the command that chooses the program from before.
+  On Linux a copy stays with the program that made it, so after a copy the viewer alone goes on without a window
+  until something else is copied. Copying a picture there needs a desktop that lets programs in the background use
+  the clipboard, as the clipboard history does: GNOME on Wayland does not. An SVG file gets nothing but itself: the
+  pictures that it names by a path or an address stay empty.
 - **Recent files**: the last 50 files that you opened in the viewer are listed on the page Media, and the palette
   finds them by their name or folder. The list stays on this computer. "Remember opened files" in the settings turns
   it off and deletes it.
