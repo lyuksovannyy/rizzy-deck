@@ -1,8 +1,8 @@
 # Rizzy Deck
 
 A desktop deck for Linux, Windows and macOS. One program with a command palette, global shortcuts, macros,
-radial menus, a clipboard history, an emoji picker, reading text and QR codes on the screen, a soundboard, song
-recognition, an audio mixer with effects and routes, and a scene recorder with a virtual camera.
+radial menus, a clipboard history, an emoji picker, a picture viewer, reading text and QR codes on the screen, a
+soundboard, song recognition, an audio mixer with effects and routes, and a scene recorder with a virtual camera.
 
 It is developed and run on Linux. **For Windows and macOS, GitHub's machines build the program and start
 it with `--version`, but nobody has used it on those systems yet.** [Status](#status) has the details.
@@ -100,6 +100,12 @@ Arch does not start on Debian 13 or Ubuntu 24.04. The script says so, and instal
   as secret is shown as dots and forgotten when the app quits, unless you want it saved or not kept at all.
   E-mail addresses, tokens, private keys and card numbers are hidden until you choose Show. Recording can be
   paused, limited, or kept in memory only.
+- **Viewer**: a window for a picture or an animation, and for the others in its folder with the arrow keys. It reads
+  PNG, JPEG, WebP, GIF, BMP, TIFF and SVG. Zoom with the wheel or `+` and `-`, drag to move, `0` fits the picture
+  and `1` shows it in full size, `[` and `]` turn it for the eye only, `F` fills the screen, and in an animation Space
+  stops and `,` and `.` go through its pictures. Nothing changes the file. Open one with "Open File…" in the palette,
+  "Open in Viewer" in the clipboard history (Ctrl+O), by dropping it on the viewer, or with `rizzy-deck open`; a
+  right click has the rest. Videos and sounds do not open there yet.
 - **Fix Keyboard Layout**: select a text that was typed in the wrong keyboard layout, such as `ghbdtn vbh` for
   `привет мир`, and press the shortcut you gave the command. The text is replaced and the layout switched. If it
   is not clear what was meant, the palette asks. "Fix Keyboard Layout of a Text…" does the same for a text you
@@ -210,6 +216,8 @@ Arch does not start on Debian 13 or Ubuntu 24.04. The script says so, and instal
 
 ![The window that looks for a code in front of the camera](docs/screenshots/scan-camera.png)
 
+![A photo in the viewer, with the buttons that go when the mouse rests](docs/screenshots/viewer.png)
+
 [docs/ROADMAP.md](docs/ROADMAP.md) lists what is planned, among it Discord sources, rules for browser tabs and more
 for songs.
 
@@ -239,6 +247,7 @@ for songs.
 | Clipboard history: recording and copying | Works on KDE (Wayland); X11 only under Xwayland [4] | Not run | Not run |
 | Clipboard history: actions on right click, hidden passwords and sensitive text | Partly: tested with a pretended clipboard and looked at in pictures without a window; not tried with a real password manager | Not run | Not run |
 | Clipboard history: pasting into the app in front | Works on KDE (Wayland), run once into Kate through the command, with Copy, Paste and Copy and paste; needs access to `/dev/uinput` | Not run | Not run, needs Accessibility |
+| Viewer: pictures, animations and their folder | Partly: opening files with the command, a second window and closing work in a nested KDE session (Wayland); keys, mouse, zoom and the menu are tested without a display, and nobody has used it with a real mouse or touchpad | Not run | Not run |
 | Fix Keyboard Layout: the selected text, and a text in the palette [9] | Partly: works on KDE (Wayland) in a nested session, with Kate, Firefox and GTK windows (Wayland and Xwayland), where the command was started from code and not with a shortcut; needs access to `/dev/uinput`, without which the palette copies the text. Not run on GNOME, Sway, Hyprland and X.Org | Not run | Not run, needs Accessibility |
 | Fix Keyboard Layout: what you just typed, off by default [10] | Partly: deleting and typing again works on KDE (Wayland) in a nested session, with Kate, Firefox and GTK windows (Wayland and Xwayland), where a pretended keyboard stood in for the real one. Reading a real keyboard, and stopping before the unlock password, were never run. KDE only; needs the group `input` and access to `/dev/uinput` | Not run | Not run, needs Accessibility, maybe Input Monitoring |
 | Copying text from the screen, and scanning QR codes and barcodes [11] | Partly: run once from the command to the result in a headless KDE session (Wayland), with Tesseract, on a made-up screen. Everything else is tested without a display, also copied pictures, files and the download of languages, which was tried only against a stand-in server. **Nobody has seen it in a real window yet**, and on other desktops nothing of it was run | Written, not run; the text recognition of Windows, too | Written, not run; the text recognition of macOS, too |
@@ -754,6 +763,7 @@ A second start talks to the running one:
 ```sh
 rizzy-deck toggle-palette
 rizzy-deck settings appearance.accent
+rizzy-deck open photo.jpg
 rizzy-deck --help
 ```
 
