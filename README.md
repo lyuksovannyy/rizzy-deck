@@ -126,7 +126,8 @@ Arch does not start on Debian 13 or Ubuntu 24.04. The script says so, and instal
   while sounds and routes stay on; a setting silences them with it [8]. The mute button of the call itself
   always silences everything: the deck cannot get around that.
 - **Voice Changer**: a robot, a ghost, a radio and more voices for your microphone, on a page of their own under
-  the Mixer. Each can have a shortcut, and you can hear yourself while you try them.
+  the Mixer. Each can have a shortcut, and you can hear yourself while you try them. The commands "Toggle Voice
+  Changer on Game" and so on turn it on in other channels of the Mixer as well, with the same voice for all.
 - **App Router**: which sound goes where, on a page of its own under the Soundboard, with two views.
   - **Routes**: the sound of an application, a microphone or a device sent live to another output, into the
     microphone of another application, or to a virtual microphone with a name of your choice.
@@ -213,6 +214,7 @@ Arch does not start on Debian 13 or Ubuntu 24.04. The script says so, and instal
 | Mixer and soundboard | Works on PipeWire | Not run | Not run |
 | App Router as a page of its own | Not run in a real window; tested without a display | Not run | Not run |
 | Voice Changer as a page of its own | Not run in a real window; tested without a display | Not run | Not run |
+| Voice Changer in several channels of the mixer | Works on PipeWire, tested in a session of its own | Not run | Not run |
 | Sliders with Ctrl and the wheel | Not run with a real mouse or touchpad; tested without a display | Not run | Not run |
 | Being the system microphone: calls hear effects and sounds with nothing to choose [5] | Works on PipeWire, tested in a session of its own | Not run, needs a driver such as VB-CABLE | Not run, needs a driver such as BlackHole |
 | Muting the microphone mutes the voice, and calls still hear sounds [8] | Works on PipeWire, tested in a session of its own; not yet tried with the microphone key of a desktop or in a call | Not run; only with the mute of Rizzy Deck | Not run; only with the mute of Rizzy Deck |
