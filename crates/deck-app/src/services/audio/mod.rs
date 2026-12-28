@@ -24,6 +24,10 @@
 //! ([outside](SourceConfig::is_outside)): it has no processor, no tap and no part in a mix. Whoever moves
 //! its fader or mutes it calls [`Audio::tell_route_master`] right after that.
 //!
+//! Its effects are edited like those of any channel, with [`Audio::with_chain`]. Each route has a copy of
+//! them, which [`Routes`](super::Routes) runs: mixed first, the sound of one route would come out at the
+//! destination of another. The readings and the spectrum are those of one route.
+//!
 //! # For the Soundboard page
 //!
 //! [`super::Soundboard`] is all it needs. The player has two outputs, with a volume for each: what the
@@ -154,6 +158,8 @@ pub enum AudioNews {
     MixerChanged,
     /// The effects of a channel or a mix were changed.
     ChainChanged(ChainTarget),
+    /// The readings and the spectrum of a chain come from another place now: ask for them again.
+    ChainMoved(ChainTarget),
     /// There is a new engine, so [`Audio::mixer`] gives another handle, and taps ended.
     EngineRestarted,
     /// The output of a mix is there now, or is not there any more.
@@ -346,6 +352,61 @@ impl Audio {
         self.0.routing.set_route_master(read);
     }
 
+    /// Tells the routing whether the routes have effects. Before the mixer runs these are the ones of the
+    /// last time.
+    fn tell_route_effects(&self) {
+        let is_active = self.routes_channel().is_some_and(|id| {
+            let target = ChainTarget::Channel(id);
+            let chains = lock(&self.0.chains);
+            let edited = chains.get(&target).map(Entry::stored);
+            let stored = edited.unwrap_or_else(|| lock(&self.0.extras).chain(target));
+            stored.is_active()
+        });
+        self.0.routing.set_route_effects(is_active);
+    }
+
+    /// The effects of all routes for one more of them, which has them until it drops this. `None` as long as
+    /// there is no channel for the routes. It is for the format of [`EngineConfig::default`].
+    pub(super) fn route_processor(&self) -> Option<Box<dyn deck_audio::Processor>> {
+        let target = ChainTarget::Channel(self.routes_channel()?);
+        let spec = spec_for(EngineConfig::default().format);
+        let (processor, is_read) = {
+            let mut chains = lock(&self.0.chains);
+            self.entry(&mut chains, target, spec).route_processor(spec)
+        };
+        if is_read {
+            self.0.news.publish(AudioNews::ChainMoved(target));
+        }
+        Some(Box::new(processor))
+    }
+
+    /// Switches the effects of the routes off, because one of them has crashed.
+    pub(super) fn drop_route_effects(&self) {
+        if let Some(id) = self.routes_channel() {
+            self.on_crashed_chain(ChainTarget::Channel(id), "it was on the routes");
+        }
+    }
+
+    /// Switches a chain off and says why.
+    fn on_crashed_chain(&self, target: ChainTarget, reason: &str) {
+        if let Some(entry) = lock(&self.0.chains).get_mut(&target) {
+            entry.handle.set_enabled(false);
+            entry.follow();
+            entry.attached = false;
+        }
+        self.0.dirty.store(true, Ordering::Release);
+        self.0.diagnostics.report(
+            Diagnostic::warning(
+                ServiceId::Audio,
+                format!("chain:{target:?}"),
+                format!("an effect crashed, so the effects there are off now: {reason}"),
+            )
+            .with_fix("Remove the effect that was added or changed last, then switch them on."),
+        );
+        self.tell_route_effects();
+        self.0.news.publish(AudioNews::ChainChanged(target));
+    }
+
     /// The level and mute of the routes in the file, for the time before the mixer runs. What is wrong with
     /// the file is told when it is loaded.
     pub(super) fn saved_route_master(&self) -> Option<RouteMaster> {
@@ -426,6 +487,8 @@ impl Audio {
         }
         *lock(&self.0.extras) = extras;
         *lock(&self.0.known) = Some(config.clone());
+        // Before there are routes, like their level.
+        self.tell_route_effects();
         let awaits_desktop = is_new && layout::HAS_DESKTOP;
         (self.0.awaits_desktop).store(awaits_desktop, Ordering::Release);
         let mut commands = commands::Commands::new(self.clone(), registry, notifier);
@@ -638,6 +701,7 @@ impl Audio {
         };
         if changed {
             self.0.dirty.store(true, Ordering::Release);
+            self.tell_route_effects();
             self.0.news.publish(AudioNews::ChainChanged(target));
         }
         Ok(result)
@@ -686,11 +750,11 @@ impl Audio {
         let entry = self.entry(chains, target, spec);
         if !entry.attached {
             match target {
-                // It would only work on silence.
+                // It would only work on silence. See `route_processor`.
                 ChainTarget::Channel(id) if is_outside(mixer, id) => {}
                 ChainTarget::Channel(id) if is_soundboard(mixer, id) => {
                     let others = entry.processor(spec, self.renderer(Target::Microphone));
-                    let user = entry.twin_processor(spec, self.renderer(Target::Monitor));
+                    let user = entry.another_processor(spec, self.renderer(Target::Monitor));
                     for (side, processor) in [(Side::User, user), (Side::Others, others)] {
                         mixer.set_side_processor(id, side, Some(Box::new(processor)))?;
                     }
@@ -1318,6 +1382,10 @@ impl Audio {
 
     /// The names under which the deck's own devices may appear in a list of devices.
     fn own_names(&self, config: &RoutingConfig) -> Vec<String> {
+        let config = RoutingConfig {
+            route_effects: true,
+            ..config.clone()
+        };
         let mut own: Vec<String> = config
             .device_specs(deck_routing::DEFAULT_NAMESPACE)
             .into_iter()
@@ -1756,20 +1824,7 @@ impl Keeper {
             MeterPoint::Channel(id) => ChainTarget::Channel(id),
             MeterPoint::Mix(mix) => ChainTarget::Mix(mix),
         };
-        if let Some(entry) = lock(&self.service.0.chains).get_mut(&target) {
-            entry.handle.set_enabled(false);
-            entry.attached = false;
-        }
-        self.service.0.dirty.store(true, Ordering::Release);
-        self.service.0.diagnostics.report(
-            Diagnostic::warning(
-                ServiceId::Audio,
-                format!("chain:{target:?}"),
-                format!("an effect crashed, so the effects there are off now: {reason}"),
-            )
-            .with_fix("Remove the effect that was added or changed last, then switch them on."),
-        );
-        self.service.0.news.publish(AudioNews::ChainChanged(target));
+        self.service.on_crashed_chain(target, reason);
         if let Some(engine) = &self.engine {
             self.attach_chains(&engine.handle());
         }
@@ -1985,8 +2040,14 @@ impl Keeper {
         if self.restart_at.is_some_and(|at| Instant::now() >= at) {
             self.start_engine();
         }
-        for entry in lock(&self.service.0.chains).values_mut() {
-            entry.maintain();
+        let mut moved = Vec::new();
+        for (target, entry) in &mut *lock(&self.service.0.chains) {
+            if entry.maintain() {
+                moved.push(*target);
+            }
+        }
+        for target in moved {
+            self.service.0.news.publish(AudioNews::ChainMoved(target));
         }
         if !lock(&self.service.0.voiced).is_empty() {
             self.service.update_rests();
@@ -2004,6 +2065,8 @@ impl Keeper {
     fn look(&mut self) {
         if self.service.0.dirty.swap(false, Ordering::AcqRel) {
             self.changed_at = Some(Instant::now());
+            // Of two edits at once the routing may have heard in the wrong order.
+            self.service.tell_route_effects();
         }
         let Some(engine) = &self.engine else {
             return;

@@ -4,7 +4,7 @@ use super::catalog_view::{CatalogEvent, CatalogView};
 use super::graph::{EqCurve, Graph, GraphEvent, has_gain};
 use super::reduction::{Reduction, has_reading};
 use super::widgets::{IconToggle, Typing, note, report, text_button};
-use crate::services::{AudioNews, ChainTarget, Services, Spectrum, VoiceChanger};
+use crate::services::{AudioNews, ChainTarget, EFFECTS_DELAY_MS, Services, Spectrum, VoiceChanger};
 use crate::theme::{ActiveTokens as _, radius, text, u};
 use crate::ui::{
     EmptyState, EntryMenu as _, EntryMenus as _, Removed, UndoBar, ask_name, confirm, does, icon,
@@ -184,7 +184,12 @@ impl EffectsView {
                 services.audio.subscribe(),
                 cx,
                 |this: &mut Self, news, cx| {
-                    let restarted = |news: &AudioNews| matches!(news, AudioNews::EngineRestarted);
+                    let target = this.target;
+                    let restarted = |news: &AudioNews| match news {
+                        AudioNews::EngineRestarted => true,
+                        AudioNews::ChainMoved(moved) => *moved == target,
+                        _ => false,
+                    };
                     if news.iter().any(restarted) && this.ticks.is_some() {
                         // The chain runs somewhere else now, with another analyzer.
                         this.spectrum = None;
@@ -316,8 +321,14 @@ impl EffectsView {
     fn read(&self) -> State {
         let voice = self.voice.nodes(self.target);
         let config = self.services.audio.config().unwrap_or_default();
+        let mut is_for_routes = false;
         let (exists, name, input_db) = match self.target {
             ChainTarget::Channel(id) => match config.channel(id) {
+                // It has no input: each route has a volume of its own.
+                Some(channel) if channel.source.is_outside() => {
+                    is_for_routes = true;
+                    (true, channel.name.clone(), None)
+                }
                 Some(channel) => (true, channel.name.clone(), Some(channel.input_gain_db)),
                 None => (false, String::new(), None),
             },
@@ -327,6 +338,11 @@ impl EffectsView {
         };
         let state = self.services.audio.with_chain(self.target, |chain| {
             let sample_rate = chain.spec().sample_rate;
+            let mut delay_ms = chain.latency_samples() as f32 * 1000.0 / sample_rate.max(1) as f32;
+            let is_active = chain.is_enabled() && chain.nodes().iter().any(|node| !node.bypassed);
+            if is_for_routes && is_active {
+                delay_ms += EFFECTS_DELAY_MS.unwrap_or_default() as f32;
+            }
             State {
                 exists,
                 name: name.into(),
@@ -341,7 +357,7 @@ impl EffectsView {
                     .collect(),
                 enabled: chain.is_enabled(),
                 sample_rate,
-                delay_ms: chain.latency_samples() as f32 * 1000.0 / sample_rate.max(1) as f32,
+                delay_ms,
             }
         });
         state.unwrap_or_default()

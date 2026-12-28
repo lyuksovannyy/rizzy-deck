@@ -475,7 +475,9 @@ fn spawn_follower(
                     }
                 }
                 AudioNews::Engine(event) => voice.watch(&mut watch, &event),
-                AudioNews::EngineRestarted | AudioNews::OutputsChanged => {}
+                AudioNews::EngineRestarted
+                | AudioNews::OutputsChanged
+                | AudioNews::ChainMoved(_) => {}
             }
         }
     };

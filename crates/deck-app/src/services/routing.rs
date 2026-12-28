@@ -89,6 +89,8 @@ struct Demand {
     paths: Vec<MixerPath>,
     /// The level and mute of all routes, as the mixer has them.
     route_master: RouteMaster,
+    /// Whether all routes have effects.
+    route_effects: bool,
 }
 
 /// What the microphone mix gets from the inputs of the system.
@@ -241,6 +243,7 @@ impl Routing {
         config.desktop_device = demand.desktop > 0;
         config.mixer_paths.clone_from(&demand.paths);
         config.route_master = demand.route_master;
+        config.route_effects = demand.route_effects;
         // A call would hear nothing at all, or nothing of the user.
         config.system_microphone &=
             demand.feed == Some(true) && (demand.had_microphone || config.sounds_only);
@@ -427,6 +430,18 @@ impl Routing {
         demand.route_master = master;
         if let Ok(router) = self.slot.get() {
             router.set_route_master(master);
+        }
+    }
+
+    /// Notes whether all routes have effects. As with [`Self::set_route_master`], nothing that failed is
+    /// tried again for it.
+    pub(super) fn set_route_effects(&self, on: bool) {
+        let mut demand = lock(&self.demand);
+        if std::mem::replace(&mut demand.route_effects, on) == on {
+            return;
+        }
+        if let Ok(router) = self.slot.get() {
+            router.set_route_effects(on);
         }
     }
 

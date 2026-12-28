@@ -269,8 +269,7 @@ impl Page for MixerPage {
             return;
         };
         let target = ChainTarget::Channel(channel.id);
-        // That of the routes has none.
-        if with_effects && !channel.source.is_outside() {
+        if with_effects {
             return self.open_effects(target, window, cx);
         }
         self.close_effects(window, cx);

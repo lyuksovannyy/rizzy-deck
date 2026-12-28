@@ -64,7 +64,7 @@ fn a_hundred_reopened_streams_leave_nothing_behind() {
 mod pipewire {
     use super::*;
     use deck_audio::{
-        AudioEvent, ChannelConfig, DeviceId, PushSpec, Relay, RelayInput, SourceConfig,
+        AudioEvent, ChannelConfig, DeviceId, PushSpec, Relay, RelayInput, RelayLevel, SourceConfig,
         SystemBackend, TapPoint,
     };
     use deck_core::media::{AudioChunk, AudioFormat, audio_channel};
@@ -336,7 +336,8 @@ mod pipewire {
         sink("test.to");
         let start = |inputs, output| {
             let backend = Box::new(SystemBackend::new());
-            Relay::start(backend, inputs, Vec::new(), output, 1.0, false).unwrap()
+            let level = RelayLevel::default();
+            Relay::start(backend, inputs, Vec::new(), output, level, &mut || None).unwrap()
         };
         let (tx, rx) = audio_channel();
         let samples = vec![0.25; 960];
@@ -358,7 +359,12 @@ mod pipewire {
             RelayInput::Fed(rx),
         ];
         let relay = start(inputs, id("test.to"));
-        relay.set_level(0.5, false);
+        let at = |before, mono| RelayLevel {
+            before,
+            mono,
+            ..RelayLevel::default()
+        };
+        relay.set_level(at(0.5, false));
         let heard = start(
             vec![RelayInput::Device(id("test.to.monitor"))],
             DeviceSelection::None,
@@ -372,9 +378,10 @@ mod pipewire {
         };
         wait_for("both are heard", || is(0.25));
         assert_eq!(relay.problem(), None);
+        assert!(relay.is_open());
         drop(player);
         wait_for("the program alone", || is(0.125));
-        relay.set_level(1.0, true);
+        relay.set_level(at(1.0, true));
         wait_for("the full volume", || is(0.25));
         assert!(!relay.has_ended());
         drop(stop);
@@ -387,6 +394,7 @@ mod pipewire {
         wait_for("the problem", || nowhere.problem().is_some());
         let problem = nowhere.problem().unwrap();
         assert!(problem.is_missing && problem.input.is_none(), "{problem:?}");
+        assert!(!nowhere.is_open());
     }
 
     /// What the engine costs while nothing happens; run it with `--release` and look at the output.

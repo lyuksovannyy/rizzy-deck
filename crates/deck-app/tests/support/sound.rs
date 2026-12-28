@@ -168,7 +168,11 @@ impl Backend for RoutesAudio {
             id: DeviceId::new("pulseaudio:test.speakers"),
             ..device("", "Test Speakers", Direction::Output, false)
         });
-        for route in ROUTES {
+        // With the second output, which a route has while there are effects.
+        let outputs = ROUTES
+            .iter()
+            .flat_map(|route| [(*route).to_owned(), format!("{route}.effects")]);
+        for route in outputs {
             let id = format!("pulseaudio:{NAMESPACE}.route.{route}");
             devices.0.push(DeviceInfo {
                 id: DeviceId::new(&id),

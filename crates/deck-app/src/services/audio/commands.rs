@@ -17,7 +17,7 @@
 //! The soundboard is one channel with two sides. Its `<id>` is `soundboard`: the numbers of the two
 //! channels it had before still work, as do their names, and are each about its own side.
 //!
-//! The channel of the routes has neither solo nor a part in a mix, and no effects yet. Its `<id>` is
+//! The channel of the routes has neither solo nor a part in a mix. Its effects are on every route. Its `<id>` is
 //! `app-router`, by which the commands with arguments find it, too, whatever the user calls it.
 //!
 //! The commands of the channels follow the mixer: [`Commands::sync`] is called when it changed.
@@ -314,7 +314,6 @@ fn impossible(config: &MixerConfig, place: Place, change: Change) -> Option<&'st
         (Place::Mix(_), Change::Solo(_)) => Some("a mix has no solo"),
         (Place::Channel(id, mix), change) if is_outside(id) => match change {
             Change::Solo(_) => Some("the App Router has no solo"),
-            Change::Effects(_) => Some("the App Router has no effects yet"),
             _ if mix.is_some() => Some("the App Router is in no mix"),
             _ => None,
         },

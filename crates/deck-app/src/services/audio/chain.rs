@@ -6,7 +6,7 @@ use deck_soundboard::Renderer;
 use serde::{Deserialize, Serialize};
 use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 /// Where an effect chain sits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -62,6 +62,11 @@ impl StoredChain {
         *self == Self::default()
     }
 
+    /// Whether it does anything to a sound.
+    pub fn is_active(&self) -> bool {
+        self.enabled && self.effects.iter().any(|slot| !slot.bypassed)
+    }
+
     /// Whether the two do the same to a sound: what is switched off does nothing.
     pub fn sounds_like(&self, other: &Self) -> bool {
         let active = |chain: &Self| -> Vec<ChainSlot> {
@@ -78,14 +83,27 @@ pub(super) type SharedAnalyzer = Arc<Mutex<Option<SpectrumAnalyzer>>>;
 /// The editing side of a chain that is in the mixer, or will be.
 pub(super) struct Entry {
     pub handle: ChainHandle,
-    /// The same effects for what the user hears, in a [split](deck_audio::SourceConfig::is_split)
-    /// channel. `handle` has those for the others there, and the readings come from it.
-    twin: Option<ChainHandle>,
+    /// Lives as long as the other side of `handle` does.
+    running: Weak<()>,
+    /// The same effects for other sounds, which follow every edit. In a
+    /// [split](deck_audio::SourceConfig::is_split) channel that is what the user hears, and `handle` has
+    /// those for the others. In the channel of the routes there is one for each route but the first. The
+    /// readings come from `handle`.
+    followers: Vec<Follower>,
+    /// Whether each side comes and goes by itself, as with the routes.
+    is_for_routes: bool,
     pub analyzer: SharedAnalyzer,
     /// Whether the mixer that runs now has the other side.
     pub attached: bool,
     /// Whether the chain ends a while after its input: see [`Silencer`].
     pub rests: Arc<AtomicBool>,
+}
+
+/// The effects of an [`Entry`] for one more sound.
+struct Follower {
+    handle: ChainHandle,
+    /// See [`Entry::running`].
+    running: Weak<()>,
 }
 
 impl Entry {
@@ -98,7 +116,9 @@ impl Entry {
         handle.set_enabled(stored.enabled);
         Self {
             handle,
-            twin: None,
+            running: Weak::new(),
+            followers: Vec::new(),
+            is_for_routes: false,
             analyzer: Arc::default(),
             attached: false,
             rests: Arc::default(),
@@ -116,36 +136,63 @@ impl Entry {
     pub fn processor(&mut self, spec: ProcessSpec, soundboard: Option<Renderer>) -> ChainProcessor {
         let chain = self.handle.rebuild(spec);
         *super::lock(&self.analyzer) = self.handle.take_spectrum();
-        ChainProcessor::new(chain, soundboard, self.rests.clone())
+        let processor = ChainProcessor::new(chain, soundboard, self.rests.clone());
+        self.running = Arc::downgrade(&processor.running);
+        processor
     }
 
-    /// The same for a split channel: the effects for what the user hears. [`Self::processor`] has those
-    /// for the others.
-    pub fn twin_processor(
+    /// The same effects for another sound. In a split channel that is what the user hears, and
+    /// [`Self::processor`] has those for the others.
+    pub fn another_processor(
         &mut self,
         spec: ProcessSpec,
         soundboard: Option<Renderer>,
     ) -> ChainProcessor {
-        let mut twin = Chain::new(spec).1;
-        twin.follow(&self.handle);
-        let chain = twin.rebuild(spec);
-        self.twin = Some(twin);
-        ChainProcessor::new(chain, soundboard, self.rests.clone())
+        let mut handle = Chain::new(spec).1;
+        handle.follow(&self.handle);
+        let processor = ChainProcessor::new(handle.rebuild(spec), soundboard, self.rests.clone());
+        self.followers.push(Follower {
+            handle,
+            running: Arc::downgrade(&processor.running),
+        });
+        processor
     }
 
-    /// Hands an edit of `handle` to the other side. Call it after each one.
+    /// The effects for one more route, and whether the readings come from that one now.
+    pub fn route_processor(&mut self, spec: ProcessSpec) -> (ChainProcessor, bool) {
+        self.is_for_routes = true;
+        // The readings may go on with one that runs.
+        self.maintain();
+        match self.running.strong_count() {
+            0 => (self.processor(spec, None), true),
+            _ => (self.another_processor(spec, None), false),
+        }
+    }
+
+    /// Hands an edit of `handle` to the others. Call it after each one.
     pub fn follow(&mut self) {
-        if let Some(twin) = &mut self.twin {
-            twin.follow(&self.handle);
+        for follower in &mut self.followers {
+            follower.handle.follow(&self.handle);
         }
     }
 
-    /// See [`ChainHandle::maintain`].
-    pub fn maintain(&mut self) {
-        self.handle.maintain();
-        if let Some(twin) = &mut self.twin {
-            twin.maintain();
+    /// See [`ChainHandle::maintain`]. Returns whether the readings come from another route now, because the
+    /// one that they came from has ended.
+    pub fn maintain(&mut self) -> bool {
+        (self.followers).retain(|follower| follower.running.strong_count() > 0);
+        let has_ended = self.is_for_routes && self.running.strong_count() == 0;
+        let is_moved = has_ended && !self.followers.is_empty();
+        if is_moved {
+            // It has the same effects with the same ids.
+            let Follower { handle, running } = self.followers.remove(0);
+            (self.handle, self.running) = (handle, running);
+            *super::lock(&self.analyzer) = self.handle.take_spectrum();
         }
+        self.handle.maintain();
+        for follower in &mut self.followers {
+            follower.handle.maintain();
+        }
+        is_moved
     }
 }
 
@@ -209,6 +256,8 @@ pub(super) struct ChainProcessor {
     soundboard: Option<Renderer>,
     sample_rate: u32,
     channels: u16,
+    /// Tells the [`Entry`] that this is still there.
+    running: Arc<()>,
 }
 
 impl ChainProcessor {
@@ -223,6 +272,7 @@ impl ChainProcessor {
             channels: 2,
             chain,
             soundboard,
+            running: Arc::default(),
         }
     }
 }
@@ -315,6 +365,55 @@ mod tests {
         // On a microphone it sounds as ever.
         entry.rests.store(false, Ordering::Relaxed);
         assert!(levels(&mut processor, 60, 0.0)[59] > SILENCE);
+    }
+
+    /// Each route has effects of its own, all of them follow the edits, and the readings go on with another
+    /// one when the first has ended.
+    #[test]
+    fn the_effects_of_the_routes_are_edited_as_one() {
+        let spec = super::super::spec_for(deck_audio::EngineConfig::default().format);
+        let gain = |gain_db| deck_dsp::EffectConfig::from(deck_dsp::GainParams { gain_db });
+        let mut entry = Entry::new(&StoredChain::default(), spec);
+        let id = entry.handle.add(gain(-20.0)).unwrap();
+        let level = |processor: &mut ChainProcessor| {
+            let mut block = [0.5; 480];
+            for _ in 0..40 {
+                block = [0.5; 480];
+                processor.process(&mut block);
+            }
+            (block[479] * 1000.0).round() / 1000.0
+        };
+        let (mut first, is_read) = entry.route_processor(spec);
+        assert!(is_read);
+        let (mut second, is_read) = entry.route_processor(spec);
+        assert!(!is_read);
+        assert_eq!([level(&mut first), level(&mut second)], [0.05; 2]);
+        entry.handle.set_config(id, gain(-40.0)).unwrap();
+        entry.follow();
+        assert_eq!([level(&mut first), level(&mut second)], [0.005; 2]);
+
+        assert!(!entry.maintain());
+        drop(first);
+        super::super::lock(&entry.analyzer).take();
+        assert!(entry.maintain());
+        assert!(!entry.maintain(), "once");
+        assert!(super::super::lock(&entry.analyzer).is_some());
+        entry.handle.set_config(id, gain(-20.0)).unwrap();
+        entry.follow();
+        assert_eq!(level(&mut second), 0.05);
+        let (mut third, is_read) = entry.route_processor(spec);
+        assert!(!is_read);
+        entry.handle.set_enabled(false);
+        entry.follow();
+        assert_eq!([level(&mut second), level(&mut third)], [0.5; 2]);
+
+        // Without any, the edits are there for the next one.
+        drop((second, third));
+        assert!(!entry.maintain());
+        entry.handle.set_enabled(true);
+        let (mut fourth, is_read) = entry.route_processor(spec);
+        assert!(is_read);
+        assert_eq!(level(&mut fourth), 0.05);
     }
 
     #[test]

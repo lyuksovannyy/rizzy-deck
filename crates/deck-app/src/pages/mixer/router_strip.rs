@@ -3,7 +3,7 @@
 
 use super::level::{Fader, Scale, decibels, parse_level};
 use super::meter::{self, MeterView};
-use super::strip::mute_icon;
+use super::strip::{active_effects, mute_icon};
 use super::strip_parts::{
     FLAT_LEVEL, HEAD, OfChannel, Place, StripEvent, axis_of, color_of, frame, header, look_items,
     move_items, tall_header, title,
@@ -13,7 +13,9 @@ use crate::bridge;
 use crate::builtin_keys;
 use crate::pages::Page as _;
 use crate::pages::app_router::AppRouterPage;
-use crate::services::{Request, RouteHealth, RouteInfo, ServiceError, Services};
+use crate::services::{
+    ChainTarget, EFFECTS_DELAY_MS, Request, RouteHealth, RouteInfo, ServiceError, Services,
+};
 use crate::theme::{ActiveTokens as _, text, u};
 use crate::ui::SteadyTooltip as _;
 use crate::ui::{EntryMenu as _, FieldMenu as _, ask_name, does, icon, keyed_item};
@@ -124,6 +126,8 @@ pub struct RouterStrip {
     config: ChannelConfig,
     place: Place,
     routes: Routes,
+    /// How many effects are active on every route.
+    effects: usize,
     meter: Entity<MeterView>,
     focus: FocusHandle,
     narrow: bool,
@@ -199,6 +203,7 @@ impl RouterStrip {
         });
         let this = Self {
             routes: Routes::read(&services),
+            effects: active_effects(&services, ChainTarget::Channel(config.id)),
             services,
             config,
             place,
@@ -226,6 +231,11 @@ impl RouterStrip {
         &self.meter
     }
 
+    /// How many effects are active on every route.
+    pub fn effects(&self) -> usize {
+        self.effects
+    }
+
     /// Whether the routes are measured for it now.
     pub fn is_measuring(&self) -> bool {
         self.levels.is_some()
@@ -236,6 +246,10 @@ impl RouterStrip {
         if self.config != config || self.place != place {
             (self.config, self.place) = (config, place);
             self.dim_meter(cx);
+            cx.notify();
+        }
+        let effects = active_effects(&self.services, ChainTarget::Channel(self.config.id));
+        if std::mem::replace(&mut self.effects, effects) != effects {
             cx.notify();
         }
         self.look(cx);
@@ -398,6 +412,8 @@ impl RouterStrip {
         }
         if builtin_keys::MUTE_MONITOR.pressed(stroke) {
             self.toggle_mute(cx);
+        } else if builtin_keys::OPEN_EFFECTS.pressed(stroke) {
+            cx.emit(StripEvent::OpenEffects);
         } else if !self.on_strip_key(stroke, window, cx) {
             return;
         }
@@ -485,6 +501,15 @@ impl RouterStrip {
             .on_click(cx.listener(|this, _, _, cx| this.toggle_mute(cx)))
     }
 
+    fn effects_button(&self, cx: &Context<Self>) -> IconToggle {
+        IconToggle::new("effects", "audio-waveform", effects_tip())
+            .name("Effects")
+            .builtin_key(&builtin_keys::OPEN_EFFECTS, cx)
+            .count(self.effects)
+            .tab_index(7)
+            .on_click(cx.listener(|_, _, _, cx| cx.emit(StripEvent::OpenEffects)))
+    }
+
     fn menu_button(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
         let this = cx.weak_entity();
         Button::new("channel-menu")
@@ -515,6 +540,7 @@ impl RouterStrip {
             PopupMenuItem::new(title).icon(icon(name, 14.0, quiet))
         };
         let rename = keyed_item("Rename\u{2026}", builtin_keys::RENAME_CHANNEL.shown(cx));
+        let effects = keyed_item("Effects", builtin_keys::OPEN_EFFECTS.shown(cx));
         let mute = keyed_item("Mute", builtin_keys::MUTE_MONITOR.shown(cx));
         let menu = menu
             .item(does(this, entry("Open App Router", ICON), |this, _, _| {
@@ -535,6 +561,9 @@ impl RouterStrip {
             ));
         let menu = look_items(this, Some((ICON, "App Router")), menu, window, cx)
             .separator()
+            .item(does(this, effects, |_, _, cx| {
+                cx.emit(StripEvent::OpenEffects);
+            }))
             .item(does(this, mute.checked(muted), |this, _, cx| {
                 this.toggle_mute(cx);
             }))
@@ -662,8 +691,7 @@ impl RouterStrip {
             )
             .child(row().h(u(18.0)).items_center().child(self.readout(cx)))
             .child(row().mt(u(2.0)).child(self.mute_button(cx)))
-            // The others have a second row.
-            .child(div().mt(u(8.0)).h(u(IconToggle::SIZE)).flex_none())
+            .child(row().mt(u(8.0)).child(self.effects_button(cx)))
     }
 
     /// Lying above the others, for a narrow page.
@@ -696,6 +724,7 @@ impl RouterStrip {
                             .child(self.title(cx).truncate().flex_none().max_w(relative(0.6)))
                             .child(self.line(cx)),
                     )
+                    .child(self.effects_button(cx))
                     .child(self.menu_button(cx)),
             )
             .child(
@@ -719,6 +748,15 @@ impl RouterStrip {
                     .pr(u(FLAT_LEVEL + IconToggle::SIZE + 22.0))
                     .child(self.meter.clone()),
             })
+    }
+}
+
+/// What the effects are for, and what they cost.
+fn effects_tip() -> String {
+    let what = "Effects for every route";
+    match EFFECTS_DELAY_MS {
+        Some(delay) => format!("{what}. While there are any, routes are about {delay} ms late"),
+        None => what.to_owned(),
     }
 }
 

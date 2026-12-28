@@ -803,7 +803,10 @@ impl Apps {
             DeckDevice::MicrophoneFeed | DeckDevice::Microphone => "mic",
             DeckDevice::Desktop => "monitor",
             DeckDevice::App(_) => "app-window",
-            DeckDevice::Silence | DeckDevice::Route(_) | DeckDevice::RouteMicrophone(_) => "route",
+            DeckDevice::Silence
+            | DeckDevice::Route(_)
+            | DeckDevice::RouteEffects(_)
+            | DeckDevice::RouteMicrophone(_) => "route",
         };
         let device_picker = (wanted && !can_create).then(|| self.device_picker(device, cx));
         let (of, title) = (device.clone(), SharedString::from(title));
@@ -860,9 +863,10 @@ impl Apps {
             DeckDevice::Stream | DeckDevice::Desktop | DeckDevice::App(_) => {
                 capabilities.virtual_sinks && !capabilities.private_sinks
             }
-            DeckDevice::Channel(_) | DeckDevice::Silence | DeckDevice::Route(_) => {
-                capabilities.virtual_sinks
-            }
+            DeckDevice::Channel(_)
+            | DeckDevice::Silence
+            | DeckDevice::Route(_)
+            | DeckDevice::RouteEffects(_) => capabilities.virtual_sinks,
         }
     }
 
@@ -1085,7 +1089,10 @@ impl Apps {
             // It comes and goes by itself.
             DeckDevice::Desktop | DeckDevice::App(_) => false,
             // The view of the routes has those.
-            DeckDevice::Silence | DeckDevice::Route(_) | DeckDevice::RouteMicrophone(_) => false,
+            DeckDevice::Silence
+            | DeckDevice::Route(_)
+            | DeckDevice::RouteEffects(_)
+            | DeckDevice::RouteMicrophone(_) => false,
         }
     }
 
@@ -1262,7 +1269,12 @@ pub(crate) fn is_of_route(problem: &Diagnostic, config: &RoutingConfig) -> bool 
     action.contains("audio route")
         || matches!(
             device,
-            Some(DeckDevice::Silence | DeckDevice::Route(_) | DeckDevice::RouteMicrophone(_))
+            Some(
+                DeckDevice::Silence
+                    | DeckDevice::Route(_)
+                    | DeckDevice::RouteEffects(_)
+                    | DeckDevice::RouteMicrophone(_)
+            )
         )
 }
 
@@ -1366,6 +1378,7 @@ fn use_device(
         | DeckDevice::App(_)
         | DeckDevice::Silence
         | DeckDevice::Route(_)
+        | DeckDevice::RouteEffects(_)
         | DeckDevice::RouteMicrophone(_) => {}
     }
 }

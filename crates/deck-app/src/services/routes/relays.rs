@@ -2,11 +2,13 @@
 
 use super::{RouteHealth, RouteMeters};
 use crate::services::{Audio, Factory, sentence};
-use deck_audio::{DeviceId, DeviceSelection, Relay, RelayInput, RelayProblem};
-use deck_routing::{
-    AudioRoute, CarryInput, CarryJob, RouteDestination, RouteSource, RoutingConfig, level_to_linear,
+use deck_audio::{
+    DeviceId, DeviceSelection, Processor, Relay, RelayInput, RelayLevel, RelayProblem,
 };
-use std::collections::BTreeMap;
+use deck_routing::{
+    AudioRoute, CarryEffects, CarryInput, CarryJob, RouteDestination, RouteSource, RoutingConfig,
+};
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
 /// How long to wait before something that did not start is tried again.
@@ -19,24 +21,52 @@ struct Carried {
     job: CarryJob,
     since: Instant,
     relay: Result<Relay, (RelayProblem, Instant)>,
+    /// The sound has got through the relay.
+    was_open: bool,
+}
+
+impl Carried {
+    fn problem(&self) -> Option<RelayProblem> {
+        match &self.relay {
+            Ok(relay) => relay.problem(),
+            Err((problem, _)) => Some(problem.clone()),
+        }
+    }
+
+    /// Whether the sound gets through.
+    fn works(&self) -> bool {
+        self.was_open && self.problem().is_none()
+    }
+}
+
+/// The id of a route, and whether it is the detour through the effects: a route may have both.
+type Key = (String, bool);
+
+fn is_detour(job: &CarryJob) -> bool {
+    job.effects == CarryEffects::Detour
 }
 
 /// The relays that run.
 pub(super) struct Relays {
     open: Option<Factory<Box<dyn deck_audio::Backend>>>,
-    carried: BTreeMap<String, Carried>,
+    carried: BTreeMap<Key, Carried>,
     /// What only measures: the output of a route that the audio system carries.
     measured: BTreeMap<String, (String, Option<Relay>, Instant)>,
 }
 
 /// Whether two jobs differ in their levels at most.
 fn is_same_way(a: &CarryJob, b: &CarryJob) -> bool {
-    a.inputs == b.inputs && a.besides == b.besides && a.output == b.output
+    let is_same = a.inputs == b.inputs && a.besides == b.besides && a.output == b.output;
+    is_same && a.effects == b.effects
 }
 
-/// The volume of what a job carries, as a linear factor, and whether both sides are the same.
-fn level_of(job: &CarryJob) -> (f32, bool) {
-    (level_to_linear(job.level()), job.mono)
+fn level_of(job: &CarryJob) -> RelayLevel {
+    let (before, behind) = job.factors();
+    RelayLevel {
+        before,
+        behind,
+        mono: job.mono,
+    }
 }
 
 impl Relays {
@@ -62,31 +92,50 @@ impl Relays {
         buses: BTreeMap<String, String>,
         watched: bool,
     ) {
-        self.carried.retain(|id, carried| {
+        self.carried.retain(|(id, _), carried| {
             let mut jobs = jobs.iter();
             jobs.any(|job| job.route == *id && is_same_way(job, &carried.job))
         });
+        let is_broken = |carried: &Carried| {
+            let relay = carried.relay.as_ref();
+            relay.is_ok_and(Relay::has_broken_effects)
+        };
+        if self.carried.values().any(is_broken) {
+            // First, so that the next relay does not have them.
+            audio.drop_route_effects();
+            self.carried.retain(|_, carried| !is_broken(carried));
+        }
         for job in jobs {
-            let known = self.carried.remove(&job.route);
+            let key = (job.route.clone(), is_detour(&job));
+            let known = self.carried.remove(&key);
             let since = known
                 .as_ref()
                 .map_or_else(Instant::now, |known| known.since);
+            let mut was_open = known.as_ref().is_some_and(|known| known.was_open);
             let relay = match known.map(|known| known.relay) {
                 // What has ended is asked for again: a channel of the mixer is another one after it
                 // was switched off and on.
                 Some(Ok(relay)) if !relay.has_ended() => Ok(relay),
                 Some(Err((problem, at))) if at.elapsed() < RETRY => Err((problem, at)),
-                _ => self
-                    .carry(audio, &job)
-                    .map_err(|problem| (problem, Instant::now())),
+                _ => {
+                    was_open = false;
+                    self.carry(audio, &job)
+                        .map_err(|problem| (problem, Instant::now()))
+                }
             };
             if let Ok(relay) = &relay {
-                let (gain, mono) = level_of(&job);
-                relay.set_level(gain, mono);
-                relay.set_metering(watched);
+                relay.set_level(level_of(&job));
+                // What the detour plays is measured behind it.
+                relay.set_metering(watched && !is_detour(&job));
+                was_open |= relay.is_open();
             }
-            let carried = Carried { job, since, relay };
-            self.carried.insert(carried.job.route.clone(), carried);
+            let carried = Carried {
+                job,
+                since,
+                relay,
+                was_open,
+            };
+            self.carried.insert(key, carried);
         }
 
         (self.measured).retain(|id, (bus, ..)| buses.get(id) == Some(bus));
@@ -95,8 +144,13 @@ impl Relays {
             if known.is_none_or(|(_, relay, at)| relay.is_none() && at.elapsed() > RETRY) {
                 let device = DeviceId::new(format!("pulseaudio:{bus}.monitor"));
                 let input = RelayInput::Device(DeviceSelection::Id(device));
-                let relay =
-                    self.relay(vec![input], Vec::new(), DeviceSelection::None, (1.0, false));
+                let relay = self.relay(
+                    vec![input],
+                    Vec::new(),
+                    DeviceSelection::None,
+                    RelayLevel::default(),
+                    &mut || None,
+                );
                 let relay = relay
                     .inspect_err(|error| log::warn!("a route has no meter: {error}"))
                     .ok();
@@ -110,11 +164,12 @@ impl Relays {
         inputs: Vec<RelayInput>,
         besides: Vec<RelayInput>,
         output: DeviceSelection,
-        (gain, mono): (f32, bool),
+        level: RelayLevel,
+        effects: &mut dyn FnMut() -> Option<Box<dyn Processor>>,
     ) -> Result<Relay, String> {
         let open = self.open.as_ref().ok_or("there are no audio devices")?;
         let backend = open().map_err(|error| error.to_string())?;
-        Relay::start(backend, inputs, besides, output, gain, mono)
+        Relay::start(backend, inputs, besides, output, level, effects)
             .map_err(|error| error.to_string())
     }
 
@@ -146,7 +201,17 @@ impl Relays {
         let mut inputs: Vec<RelayInput> = all.map(input).collect::<Result<_, _>>()?;
         let besides = inputs.split_off(job.inputs.len());
         let output = audio.output_of(&job.output).ok_or_else(|| missing(None))?;
-        let relay = self.relay(inputs, besides, DeviceSelection::Id(output), level_of(job));
+        let mut effects = || match job.effects {
+            CarryEffects::None => None,
+            CarryEffects::Inside | CarryEffects::Detour => audio.route_processor(),
+        };
+        let relay = self.relay(
+            inputs,
+            besides,
+            DeviceSelection::Id(output),
+            level_of(job),
+            &mut effects,
+        );
         relay.map_err(|reason| RelayProblem {
             input: None,
             is_missing: false,
@@ -156,11 +221,8 @@ impl Relays {
 
     /// What does not work, by the id of the route.
     pub(super) fn problems(&self, config: &RoutingConfig) -> BTreeMap<String, RouteHealth> {
-        let problem = |(id, carried): (&String, &Carried)| {
-            let problem = match &carried.relay {
-                Ok(relay) => relay.problem()?,
-                Err((problem, _)) => problem.clone(),
-            };
+        let problem = |((id, is_detour), carried): (&Key, &Carried)| {
+            let problem = carried.problem().filter(|_| !is_detour)?;
             let route = config.routes.iter().find(|route| route.id == *id)?;
             // The devices of a route are made a moment before they can be opened.
             let health = match carried.since.elapsed() < PATIENCE {
@@ -175,12 +237,45 @@ impl Relays {
         self.carried.iter().filter_map(problem).collect()
     }
 
+    fn detours(&self) -> impl Iterator<Item = (&String, &Carried)> {
+        let detours = self.carried.iter().filter(|((_, is_detour), _)| *is_detour);
+        detours.map(|((id, _), carried)| (id, carried))
+    }
+
+    /// The routes whose sound gets through the effects on a way of its own.
+    pub(super) fn effects_ready(&self) -> BTreeSet<String> {
+        let ready = self.detours().filter(|(_, carried)| carried.works());
+        ready.map(|(id, _)| id.clone()).collect()
+    }
+
+    /// Whether one of these ways should be there in a moment.
+    pub(super) fn has_effects_soon(&self) -> bool {
+        let mut detours = self.detours();
+        detours.any(|(_, carried)| !carried.works() && carried.since.elapsed() < PATIENCE)
+    }
+
+    /// Why a route has no effects although there are some, by its id.
+    pub(super) fn effect_problems(&self) -> BTreeMap<String, String> {
+        let late = (self.detours()).filter(|(_, carried)| carried.since.elapsed() >= PATIENCE);
+        let problem = |(id, carried): (&String, &Carried)| {
+            let problem = carried.problem()?;
+            let text = format!(
+                "The effects of the App Router do not work here, so this is heard without them: {}",
+                problem.reason
+            );
+            Some((id.clone(), sentence(&text)))
+        };
+        late.filter_map(problem).collect()
+    }
+
     /// The levels now.
     pub(super) fn meters(&self) -> RouteMeters {
         let measured = self.measured.iter();
         let measured = measured.filter_map(|(id, (_, relay, _))| Some((id, relay.as_ref()?)));
         let carried = self.carried.iter();
-        let carried = carried.filter_map(|(id, carried)| Some((id, carried.relay.as_ref().ok()?)));
+        let carried = carried.filter(|((_, is_detour), _)| !is_detour);
+        let carried =
+            carried.filter_map(|((id, _), carried)| Some((id, carried.relay.as_ref().ok()?)));
         // The output of a route has its volume in it, which a relay into it has not.
         let all = carried.chain(measured);
         all.map(|(id, relay)| (id.clone(), relay.meter())).collect()
@@ -279,6 +374,7 @@ mod tests {
             muted: false,
             mono: false,
             master: RouteMaster::default(),
+            effects: CarryEffects::Inside,
         };
         let say = |destination, input, is_missing| {
             let route = AudioRoute::new("loop", source.clone(), destination);

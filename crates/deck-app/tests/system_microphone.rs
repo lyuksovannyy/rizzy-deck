@@ -14,13 +14,16 @@ use deck_audio::{
     ChannelId, DeviceId, DeviceSelection, Endpoint, MixId, SourceConfig, StreamState,
 };
 use deck_core::command::Invocation;
+use deck_dsp::{ChainHandle, GainParams};
 use deck_routing::{
     AppRef, AudioRoute, DeckSound, DeviceRef, MicrophoneState, RouteDestination, RouteDevice,
     RouteSource, RoutingConfig, RoutingRule,
 };
 use rizzy_deck::services::headless::Headless;
-use rizzy_deck::services::{AudioSettings, Backends, RouteHealth, ServiceId};
-use std::path::Path;
+use rizzy_deck::services::{
+    AudioSettings, Backends, ChainTarget, RouteHealth, RouteInfo, ServiceId,
+};
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -822,4 +825,251 @@ fn private_a_voice_changes_a_game() {
     println!("the noise has {noise}, and later {silence}");
     assert!(noise > 1e-4 && silence < 1e-6, "{noise}, {silence}");
     app.services.shutdown();
+}
+
+/// The effects of the channel of the routes, switched while two routes play: one that the audio server carries
+/// and one that the application plays into its output. No hole that is long, nothing while they are muted, and
+/// the two do not come out at each other's destination. It prints how late the effects are.
+#[test]
+#[ignore = "needs the session of private-pipewire.sh"]
+fn private_the_routes_have_effects() {
+    let _devices = Devices::with(&[("test.far", "Audio/Sink"), ("test.near", "Audio/Sink")]);
+    let folder = tempfile::tempdir().unwrap();
+    let folder = folder.path();
+    let to = |name: &str| RouteDestination::Output {
+        device: RouteDevice {
+            name: Some(name.into()),
+            label: name.into(),
+        },
+    };
+    let talk = RouteSource::App {
+        app: AppRef {
+            name: "Talk".into(),
+            ..AppRef::default()
+        },
+        title: None,
+    };
+    let sounds = RouteSource::Deck {
+        sound: DeckSound::Soundboard,
+    };
+    let app = start(folder);
+    let services = &app.services;
+    services
+        .settings
+        .update::<RoutingConfig>(|routing| {
+            routing.routes = vec![
+                AudioRoute::new("talk", talk, to("test.far")),
+                AudioRoute::new("sounds", sounds, to("test.near")),
+            ];
+        })
+        .unwrap();
+    let playing = application(folder, "Talk");
+    play(&app, folder, 120);
+    let is_active = || {
+        let routes = services.routes.list();
+        let is_well =
+            |route: &RouteInfo| route.health == RouteHealth::Active && route.warning.is_none();
+        routes.len() == 2 && routes.iter().all(is_well)
+    };
+    eventually("the routes", is_active);
+    std::thread::sleep(Duration::from_secs(1));
+
+    let target = ChainTarget::Channel(services.audio.routes_channel().unwrap());
+    let set = |gain_db: f32, on: bool| {
+        let edit = |chain: &mut ChainHandle| {
+            let effect = GainParams { gain_db };
+            match chain.nodes().first().map(|node| node.id) {
+                Some(id) => chain.set_config(id, effect.into()).unwrap(),
+                None => {
+                    chain.add(effect).unwrap();
+                }
+            }
+            chain.set_enabled(on);
+        };
+        services.audio.with_chain(target, edit).unwrap();
+    };
+    // Both destinations over a change.
+    let hear = |name: &str, change: &dyn Fn()| {
+        let files = ["far", "near"].map(|end| folder.join(format!("{name}-{end}.raw")));
+        let recorders = [("test.far", &files[0]), ("test.near", &files[1])]
+            .map(|(output, file)| record_output(output, file));
+        std::thread::sleep(Duration::from_millis(1_500));
+        change();
+        std::thread::sleep(Duration::from_secs(4));
+        drop(recorders);
+        files.map(|file| {
+            let (frequency, level) = analyze(&file);
+            let left = left_of(&file);
+            // The recording begins in the middle of the tone.
+            let left = &left[RATE as usize / 2..];
+            let steps = left.windows(2).map(|w| (w[1] - w[0]).abs());
+            let step = steps.fold(0.0f32, f32::max);
+            let mut hole = 0;
+            let mut longest = 0;
+            for sample in left {
+                hole = if sample.abs() < 1e-4 { hole + 1 } else { 0 };
+                longest = longest.max(hole);
+            }
+            let hole = longest as f32 * 1_000.0 / RATE as f32;
+            println!("{name}: {frequency} Hz at {level}, a step of {step}, {hole} ms of silence");
+            (file, level, hole)
+        })
+    };
+    // A computer that is busy leaves gaps in any recording, so this is less strict than it could be.
+    let near = |a: f32, b: f32| (a - b).abs() < 0.1 * b;
+    let check = |heard: [(PathBuf, f32, f32); 2], level: f32| {
+        for ((file, _, hole), [own, other]) in
+            heard.into_iter().zip([[440.0, 660.0], [660.0, 440.0]])
+        {
+            let (own, other) = (usual_level(&file, own), usual_level(&file, other));
+            assert!(near(own, level), "{own} instead of {level}");
+            assert!(other < 0.1 * level, "{other} of the other route");
+            assert!(hole < 300.0, "{hole} ms");
+        }
+    };
+    check(hear("none", &|| {}), 0.4);
+    check(hear("on", &|| set(-12.0, true)), 0.1);
+    check(hear("edited", &|| set(-6.0, true)), 0.2);
+    let run = |id: &str| {
+        let invocation = Invocation::new(format!("mixer.channel.app-router.{id}"));
+        services.commands.invoke(&invocation).unwrap();
+    };
+    for _ in 0..3 {
+        run("volume_down");
+    }
+    check(hear("quieter", &|| {}), 0.1);
+    run("mute");
+    std::thread::sleep(Duration::from_millis(500));
+    for (_, level, _) in hear("muted", &|| {}) {
+        assert!(level < 1e-6, "{level}");
+    }
+    run("unmute");
+    for _ in 0..3 {
+        run("volume_up");
+    }
+    check(hear("off", &|| set(-6.0, false)), 0.4);
+    check(hear("on again", &|| set(-6.0, true)), 0.2);
+    assert!(is_active());
+
+    // How late the effects are: both ways of one sound in one recording, on its two sides.
+    drop(playing);
+    let bursts = folder.join("bursts.wav");
+    write_bursts(&bursts, 20);
+    let _playing = Recorder(
+        Command::new("paplay")
+            .arg("--client-name=Talk")
+            .arg(&bursts)
+            .stdin(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    eventually("the route", is_active);
+    for on in [false, true] {
+        set(0.0, on);
+        std::thread::sleep(Duration::from_secs(3));
+        let file = folder.join(format!("delay-{on}.raw"));
+        let probe = r#"{ "node.name": "Probe", "node.autoconnect": false }"#;
+        let recorder = Recorder(
+            Command::new("pw-cat")
+                .args(["--record", "--raw", "--format", "f32", "--channels", "2"])
+                .args(["--rate", "48000", "-P", probe])
+                .arg(&file)
+                .stdin(Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        let ports = || run_quietly("pw-link", &["--input"]);
+        eventually("the probe", || ports().contains("Probe:input_FR"));
+        run_quietly("pw-link", &["Talk:output_FL", "Probe:input_FL"]);
+        run_quietly("pw-link", &["test.far:monitor_FL", "Probe:input_FR"]);
+        std::thread::sleep(Duration::from_secs(5));
+        drop(recorder);
+        let bytes = std::fs::read(&file).unwrap();
+        let sides = [0, 4].map(|at| {
+            let frames = bytes.as_chunks::<8>().0.iter();
+            let side: Vec<f32> = frames
+                .map(|frame| f32::from_le_bytes(frame[at..at + 4].try_into().unwrap()))
+                .collect();
+            onsets(&side)
+        });
+        // Each burst with the nearest one on the other side.
+        let delays: Vec<f32> = (sides[0].iter())
+            .filter_map(|start| {
+                let late = sides[1].iter().map(|other| *other as f32 - *start as f32);
+                let late = late.min_by(|a, b| a.abs().total_cmp(&b.abs()))?;
+                Some(late * 1_000.0 / RATE as f32)
+            })
+            .collect();
+        println!("effects {on}: late by {delays:?} ms");
+        assert!(delays.len() >= 3);
+        let highest = delays.iter().copied().fold(0.0f32, f32::max);
+        match on {
+            false => assert!(highest < 15.0, "{highest}"),
+            true => assert!(highest < 100.0, "{highest}"),
+        }
+    }
+    app.services.shutdown();
+}
+
+fn run_quietly(program: &str, args: &[&str]) -> String {
+    let output = Command::new(program).args(args).output().unwrap();
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+/// How loud a tone usually is in the last second, which a few gaps do not change.
+fn usual_level(file: &Path, frequency: f32) -> f32 {
+    // Whole waves of every tone here.
+    let part = RATE as usize / 20;
+    let left = left_of(file);
+    let last = &left[left.len() - part * 20..];
+    let mut levels: Vec<f32> = (last.chunks(part))
+        .map(|part| {
+            let waves = part.iter().enumerate().map(|(at, sample)| {
+                let phase = at as f32 * frequency / RATE as f32;
+                let (sin, cos) = (phase.fract() * std::f32::consts::TAU).sin_cos();
+                (sample * sin, sample * cos)
+            });
+            let (re, im) = waves.fold((0.0, 0.0), |a, b| (a.0 + b.0, a.1 + b.1));
+            f32::hypot(re, im) * 2.0 / part.len() as f32
+        })
+        .collect();
+    levels.sort_by(f32::total_cmp);
+    levels[levels.len() / 2]
+}
+
+fn left_of(file: &Path) -> Vec<f32> {
+    let bytes = std::fs::read(file).unwrap();
+    let frames = bytes.as_chunks::<8>().0.iter();
+    frames
+        .map(|frame| f32::from_le_bytes(frame[..4].try_into().unwrap()))
+        .collect()
+}
+
+/// Where a sound begins after a tenth of a second of silence.
+fn onsets(samples: &[f32]) -> Vec<usize> {
+    let mut quiet = 0;
+    let mut found = Vec::new();
+    for (at, sample) in samples.iter().enumerate() {
+        if sample.abs() < 0.01 {
+            quiet += 1;
+            continue;
+        }
+        if quiet > RATE / 10 {
+            found.push(at);
+        }
+        quiet = 0;
+    }
+    found
+}
+
+/// A tone for a tenth of each second.
+fn write_bursts(file: &Path, seconds: u32) {
+    write_tone(file, 1_000.0, seconds);
+    let mut wav = std::fs::read(file).unwrap();
+    for (at, frame) in wav[44..].chunks_mut(4).enumerate() {
+        if at as u32 % RATE > RATE / 10 {
+            frame.fill(0);
+        }
+    }
+    std::fs::write(file, wav).unwrap();
 }

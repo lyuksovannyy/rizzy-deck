@@ -112,7 +112,7 @@ pub use playback::{
 pub use radial::Radial;
 pub use rates::{FetchNow, RateCredit, RatesReport, SourceReport, rate_credits};
 pub use recorder::{Recorder, Use, ffmpeg_command, is_matched, pictures_of, split_source};
-pub use routes::{RouteError, RouteHealth, RouteInfo, RouteMeters, Routes};
+pub use routes::{EFFECTS_DELAY_MS, RouteError, RouteHealth, RouteInfo, RouteMeters, Routes};
 pub use routing::{PlayingApp, Routing, RoutingServiceError};
 pub use scan::{Reading, SCAN_THREAD, Scan, ScanError, ScanJob, ScanSettings};
 pub(crate) use scan::{can_mark_secrets, deliver_read, deliver_secret, line_count, names_of};

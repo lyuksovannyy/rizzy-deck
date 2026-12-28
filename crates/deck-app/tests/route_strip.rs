@@ -15,6 +15,7 @@ use deck_core::flume;
 use deck_core::fs::load_json;
 use deck_core::paths::Paths;
 use deck_core::serde_json::{Value, json};
+use deck_dsp::{ChainHandle, EffectConfig, EffectKind, GainParams};
 use deck_routing::{
     AppRef, AudioRoute, CarryInput, DeckSound, DeviceRef, Graph, RouteDestination, RouteDevice,
     RouteSource, RoutingBackend as _, RoutingConfig, RoutingRule,
@@ -364,6 +365,153 @@ fn what_is_carried_into_a_bus_has_the_level_once() {
     assert_eq!(jobs[0].level(), 1.0);
 }
 
+fn gain(gain_db: f32) -> EffectConfig {
+    GainParams { gain_db }.into()
+}
+
+const BEHIND: &str = "rizzy_deck.route.celeste_to_discord.effects";
+
+/// Whether something hears the output with this name.
+fn is_heard(sound: &FakeSound, name: &str) -> bool {
+    let graph = sound.graph();
+    let node = graph.node_by_name(name).map(|node| node.id);
+    node.is_some_and(|id| graph.links.iter().any(|link| link.output_node == id))
+}
+
+/// While there are any, a route takes the way through them, also after a restart. Otherwise it has none of
+/// the delay.
+#[test]
+fn the_effects_of_the_channel_are_on_every_route() {
+    let folder = tempfile::tempdir().unwrap();
+    let (app, sound) = start(folder.path());
+    app.services.routes.save(into_the_call()).unwrap();
+    eventually("the route", || is_heard(&sound, BUS));
+    assert!(sound.graph().node_by_name(BEHIND).is_none());
+    let target = ChainTarget::Channel(channel(&app, ROUTES_KEY).id);
+    let chain = |app: &Headless, edit: &dyn Fn(&mut ChainHandle)| {
+        app.services.audio.with_chain(target, edit).unwrap();
+    };
+    chain(&app, &|chain| {
+        chain.add(gain(-6.0)).unwrap();
+    });
+    let through = |sound: &FakeSound| is_heard(sound, BEHIND) && !is_heard(sound, BUS);
+    let past = |sound: &FakeSound| is_heard(sound, BUS) && !is_heard(sound, BEHIND);
+    eventually("the way through the effects", || through(&sound));
+    let route = &app.services.routes.list()[0];
+    assert_eq!(
+        (&route.health, &route.warning),
+        (&RouteHealth::Active, &None)
+    );
+
+    // Each kind of off.
+    let bypass = |on| {
+        move |chain: &mut ChainHandle| {
+            let id = chain.nodes()[0].id;
+            chain.set_bypassed(id, on).unwrap();
+        }
+    };
+    chain(&app, &bypass(true));
+    eventually("the direct way", || past(&sound));
+    chain(&app, &bypass(false));
+    eventually("the way through the effects again", || through(&sound));
+    run(&app, "toggle_effects");
+    eventually("the direct way", || past(&sound));
+    let args = json!({"channel": "App Router", "on": true});
+    invoke(&app, "mixer.set_effects", args).unwrap();
+    eventually("the way through the effects again", || through(&sound));
+    app.services.save_settings();
+    drop(app);
+
+    let (app, sound) = start(folder.path());
+    eventually("the way after a restart", || through(&sound));
+    assert_eq!(channel(&app, ROUTES_KEY).id, routes_id(target));
+}
+
+fn routes_id(target: ChainTarget) -> deck_audio::ChannelId {
+    match target {
+        ChainTarget::Channel(id) => id,
+        ChainTarget::Mix(_) => unreachable!(),
+    }
+}
+
+/// The second output of this route is not among the audio devices. The route is heard and says what is missing.
+#[test]
+fn effects_that_do_not_work_leave_the_route_as_it_was() {
+    let folder = tempfile::tempdir().unwrap();
+    let (app, sound) = start(folder.path());
+    let mut route = into_the_call();
+    route.id = "unknown".into();
+    app.services.routes.save(route).unwrap();
+    let id = channel(&app, ROUTES_KEY).id;
+    let audio = &app.services.audio;
+    audio
+        .with_chain(ChainTarget::Channel(id), |chain| chain.add(gain(-6.0)))
+        .unwrap()
+        .unwrap();
+    let route = || app.services.routes.list().remove(0);
+    eventually("the warning", || route().warning.is_some());
+    let warning = route().warning.unwrap();
+    assert!(warning.contains("heard without them"), "{warning}");
+    assert_eq!(route().health, RouteHealth::Active);
+    assert!(is_heard(&sound, "rizzy_deck.route.unknown"));
+    run(&app, "toggle_effects");
+    eventually("the end of the warning", || route().warning.is_none());
+}
+
+/// Where the application carries a route, the effects are a part of that, and nothing starts anew for them.
+#[test]
+fn carried_routes_pass_the_effects() {
+    let folder = tempfile::tempdir().unwrap();
+    let app = start_with(folder.path(), &FakeSound::default());
+    let sound = DeckSound::Channel("music".into());
+    let destination = RouteDestination::Output {
+        device: RouteDevice::default(),
+    };
+    let route = AudioRoute::new("music", RouteSource::Deck { sound }, destination);
+    let services = &app.services;
+    services.routes.save(route).unwrap();
+    let meters = services.routes.subscribe_strip_meter();
+    // The sound rises and falls, all of it within some seconds.
+    let loudest = || {
+        // The meter falls slowly from what was before.
+        std::thread::sleep(Duration::from_secs(2));
+        meters.try_iter().for_each(drop);
+        let until = Instant::now() + Duration::from_secs(3);
+        let mut loudest = 0.0f32;
+        while Instant::now() < until {
+            let level = meters.recv_timeout(Duration::from_secs(5)).unwrap();
+            loudest = loudest.max(level.peak[0]);
+        }
+        loudest
+    };
+    eventually("a sound", || {
+        meters
+            .try_iter()
+            .last()
+            .is_some_and(|level| level.peak[0] > 0.01)
+    });
+    let open = loudest();
+    let target = ChainTarget::Channel(channel(&app, ROUTES_KEY).id);
+    let edit = |gain_db| {
+        services.audio.with_chain(target, |chain| {
+            let id = chain.nodes().first().map(|node| node.id);
+            match id {
+                Some(id) => chain.set_config(id, gain(gain_db)).unwrap(),
+                None => {
+                    chain.add(gain(gain_db)).unwrap();
+                }
+            }
+        })
+    };
+    edit(-20.0).unwrap();
+    let quiet = loudest();
+    assert!((quiet / open - 0.1).abs() < 0.04, "{quiet} of {open}");
+    edit(0.0).unwrap();
+    let again = loudest();
+    assert!((again / open - 1.0).abs() < 0.3, "{again} of {open}");
+    assert!(services.routes.list()[0].warning.is_none());
+}
+
 /// What a channel of the mixes has and this one has not is neither offered nor done.
 #[test]
 fn it_takes_no_part_in_the_mixes() {
@@ -378,7 +526,14 @@ fn it_takes_no_part_in_the_mixes() {
     own.sort_unstable();
     assert_eq!(
         own,
-        ["mute", "toggle_mute", "unmute", "volume_down", "volume_up"]
+        [
+            "mute",
+            "toggle_effects",
+            "toggle_mute",
+            "unmute",
+            "volume_down",
+            "volume_up"
+        ]
     );
     let by_number = format!("mixer.channel.{id}.");
     assert!(!all.iter().any(|c| c.id.as_str().starts_with(&by_number)));
@@ -386,11 +541,6 @@ fn it_takes_no_part_in_the_mixes() {
     let before = services.audio.config().unwrap();
     for (command, args, why) in [
         ("mixer.set_solo", json!({}), "the App Router has no solo"),
-        (
-            "mixer.set_effects",
-            json!({}),
-            "the App Router has no effects yet",
-        ),
         (
             "mixer.set_mute",
             json!({"mix": "stream"}),
@@ -429,12 +579,13 @@ fn it_takes_no_part_in_the_mixes() {
             .any(|(known, _)| *known == id)
     );
 
-    // Effects can be put down for later, and do not run.
+    // Its effects run on the routes, and not in the mixer.
     let mixer = services.audio.mixer().unwrap();
     let target = ChainTarget::Channel(id);
     services
         .audio
-        .with_chain(target, |chain| chain.is_enabled())
+        .with_chain(target, |chain| chain.add(gain(-6.0)))
+        .unwrap()
         .unwrap();
     assert_eq!(mixer.processor_latency(id), Some(0));
 }
@@ -659,7 +810,8 @@ fn the_strip_stands_behind_the_soundboard(cx: &mut TestAppContext) {
         ("link", false),
         ("solo", false),
         ("to-microphone", false),
-        ("effects", false),
+        ("effects", true),
+        ("voice", false),
         ("add-route", false),
     ] {
         assert_eq!(stage.has(cx, id), is_there, "{id}");
@@ -692,7 +844,7 @@ fn the_strip_stands_behind_the_soundboard(cx: &mut TestAppContext) {
     // No key does what the strip cannot.
     let before = stage.app.services.audio.config().unwrap();
     stage.focus(cx);
-    stage.press(cx, &["shift-m", "v", "s", "l", "e", "delete"]);
+    stage.press(cx, &["shift-m", "v", "shift-v", "s", "l", "delete"]);
     assert_eq!(stage.app.services.audio.config().unwrap(), before);
     assert!(stage.page.read_with(cx, |page, _| page.effects().is_none()));
 }
@@ -842,6 +994,7 @@ fn a_right_click_opens_what_can_be_done_with_the_strip(cx: &mut TestAppContext) 
             "Rename\u{2026}",
             "Icon",
             "Color",
+            "Effects",
             "Mute",
             "Set to 0 dB",
             "Move left",
@@ -951,12 +1104,55 @@ fn a_hidden_strip_comes_back(cx: &mut TestAppContext) {
     assert!(!stage.channel().hidden && stage.channel().muted);
     assert_eq!(stage.focused(cx).as_deref(), Some("App Router"));
 
-    // It has no effects yet, so a link to them leads to the strip.
-    stage.press(cx, &["right"]);
     link(format!("channel/{}/effects", stage.channel().id));
     cx.run_until_parked();
-    assert_eq!(stage.focused(cx).as_deref(), Some("App Router"));
-    assert!(stage.page.read_with(cx, |page, _| page.effects().is_none()));
+    assert!(stage.page.read_with(cx, |page, _| page.effects().is_some()));
+}
+
+/// The button, the key and the menu open the same, and the button says how many there are.
+#[gpui_kit::test]
+fn the_effects_are_opened_from_the_strip(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let (app, _sound) = start(folder.path());
+    app.services.routes.save(into_the_call()).unwrap();
+    let stage = show(app, cx);
+    let (strip, menus) = (stage.strip(), Menus(stage.window));
+    let target = ChainTarget::Channel(stage.channel().id);
+    let close = |cx: &mut TestAppContext| {
+        let effects = stage.page.read_with(cx, |page, _| page.effects().cloned());
+        let effects = effects.expect("the effects are open");
+        assert_eq!(effects.read_with(cx, |effects, _| effects.target()), target);
+        stage.press(cx, &["escape"]);
+        assert!(stage.page.read_with(cx, |page, _| page.effects().is_none()));
+        assert_eq!(stage.focused(cx).as_deref(), Some("App Router"));
+    };
+    for width in [1080.0, 600.0] {
+        stage.resize(cx, width, 1400.0);
+        stage.click(cx, "effects");
+        close(cx);
+        stage.press(cx, &["e"]);
+        close(cx);
+        menus.take(cx, strip, "Effects");
+        close(cx);
+    }
+
+    stage.click(cx, "effects");
+    let effects = stage.page.read_with(cx, |page, _| page.effects().cloned());
+    let effects = effects.unwrap();
+    effects.update(cx, |effects, cx| effects.add(EffectKind::Gain, cx));
+    // The level before the effects is that of each route.
+    let has_input = stage.act(cx, |window, _| window.try_find("input").is_some());
+    assert!(!has_input);
+    let audio = &stage.app.services.audio;
+    let count = audio.with_chain(target, |chain| chain.nodes().len());
+    assert_eq!(count.unwrap(), 1);
+    stage.press(cx, &["escape"]);
+    let router = stage.router(cx).unwrap();
+    assert_eq!(router.read_with(cx, |router, _| router.effects()), 1);
+    run(&stage.app, "toggle_effects");
+    settle(cx, "no effects", |cx| {
+        router.read_with(cx, |router, _| router.effects()) == 0
+    });
 }
 
 /// The strip may be hidden, so the page of the routes says why there is no sound.
