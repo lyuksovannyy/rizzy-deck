@@ -4,12 +4,15 @@
 #[path = "support/screens.rs"]
 mod screens;
 
+use deck_clipboard::content::{Content, PNG};
 use deck_core::command::Invocation;
 use deck_vision::ocr::OcrError;
 use gpui_kit::base::Root;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AnyWindowHandle, AppContext as _, Entity, TestAppContext};
-use rizzy_deck::pages::scan::{SCAN_CODE, SCAN_TEXT};
+use rizzy_deck::pages::scan::{
+    SCAN_CAMERA_CODE, SCAN_CODE, SCAN_COPIED_CODE, SCAN_COPIED_TEXT, SCAN_FILE_CODE, SCAN_TEXT,
+};
 use rizzy_deck::scan::ScanView;
 use rizzy_deck::services::headless::{Headless, settle};
 use serde_json::{Value, json};
@@ -133,6 +136,42 @@ fn nothing_that_was_read_is_logged() {
     show(cx, SCAN_CODE, &[link], &[open]);
     app.opened.refuse();
     show(cx, SCAN_CODE, &[link], &[open, "escape"]);
+
+    // Other pictures: copied, in a file with a telling name, and one that is no picture.
+    let mail = "mailto:canary@example.org?subject=nest";
+    let png = screens::png(&screens::with_codes(&[mail]));
+    app.clipboard.copy(Content::new().with(PNG, png.clone()));
+    show(cx, SCAN_COPIED_CODE, &[], &["escape"]);
+    show(cx, SCAN_COPIED_CODE, &[], &[open, "escape"]);
+    app.reader.fail(None);
+    show(cx, SCAN_COPIED_TEXT, &[], &["escape"]);
+    let file = folder.path().join("canary.png");
+    std::fs::write(&file, png).unwrap();
+    scan(cx, SCAN_FILE_CODE, json!({"path": file}), &[]);
+    settle(cx, "the result", |cx| {
+        cx.executor().advance_clock(Duration::from_millis(50));
+        result(cx).is_some()
+    });
+    std::fs::write(&file, "canary").unwrap();
+    scan(cx, SCAN_FILE_CODE, json!({"path": file}), &[]);
+    settle(cx, "the notice", |cx| {
+        cx.executor().advance_clock(Duration::from_millis(50));
+        is_logged("not a picture")
+    });
+
+    settle(cx, "closing", |cx| {
+        if let Some((_, window)) = result(cx) {
+            let _ = cx.update_window(window, |_, window, _| window.remove_window());
+        }
+        cx.run_until_parked();
+        result(cx).is_none()
+    });
+
+    // In front of the camera.
+    let camera = deck_capture::SourceSpec::Camera { id: "test".into() };
+    let frames = app.screens.feed(&camera);
+    frames.send(screens::with_codes(&[wifi]).frame).unwrap();
+    show(cx, SCAN_CAMERA_CODE, &[], &["escape"]);
 
     // It does listen.
     assert!(!LOG.0.lock().unwrap().is_empty());

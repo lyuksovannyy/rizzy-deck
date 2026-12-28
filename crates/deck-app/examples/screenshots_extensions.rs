@@ -157,8 +157,16 @@ impl<'a> Studio<'a> {
     }
 }
 
+/// A folder with a plain name, because pages show it. It is the same for every run, so that the pictures are.
+fn plain_folder() -> std::io::Result<tempfile::TempDir> {
+    tempfile::Builder::new()
+        .prefix("rizzy-deck")
+        .rand_bytes(0)
+        .tempdir()
+}
+
 fn populated(out: &Path) -> Result {
-    let folder = tempfile::tempdir()?;
+    let folder = plain_folder()?;
     let app = Headless::start(folder.path())?;
     let host = app.services.extensions.host()?;
     let sources = folder.path().join("sources");
@@ -376,7 +384,7 @@ fn populated(out: &Path) -> Result {
 }
 
 fn empty(out: &Path) -> Result {
-    let folder = tempfile::tempdir()?;
+    let folder = plain_folder()?;
     let mut app = Headless::prepare(folder.path())?;
     let mut backends = app.backends();
     backends.extensions = Some(Vec::new());
@@ -388,7 +396,7 @@ fn empty(out: &Path) -> Result {
 }
 
 fn unavailable(out: &Path) -> Result {
-    let folder = tempfile::tempdir()?;
+    let folder = plain_folder()?;
     let mut app = Headless::prepare(folder.path())?;
     // A file is in the way of the folder.
     std::fs::write(app.services.paths.data_dir.join("extensions"), "")?;

@@ -4,6 +4,7 @@
 //! that (the page last shown, the size of the window) is kept here.
 
 mod area_window;
+mod camera_window;
 mod clipboard_window;
 mod emoji_window;
 mod leaving;
@@ -17,6 +18,7 @@ pub(crate) mod screen_window;
 mod song_window;
 
 pub use area_window::{AreaPicker, PickError, Wanted, pick};
+pub use camera_window::show_camera;
 pub use main_window::{MainWindow, page_width};
 pub use scan_window::show_scan;
 pub use song_window::{show_songs, shows_songs};
@@ -62,6 +64,7 @@ struct Shell {
     clipboard: Slot,
     emoji: Slot,
     scan: Slot,
+    camera: Slot,
     songs: Slot,
     /// What the window with a scan result that is opening shows.
     session: Option<scan_window::Waiting>,
@@ -107,6 +110,7 @@ pub fn install(requests: Receiver<Request>, cx: &mut App) {
         clipboard: Slot::Closed,
         emoji: Slot::Closed,
         scan: Slot::Closed,
+        camera: Slot::Closed,
         songs: Slot::Closed,
         session: None,
         area: None,
@@ -166,6 +170,7 @@ pub fn open_without_tray(cx: &mut App) {
                 &shell.clipboard,
                 &shell.emoji,
                 &shell.scan,
+                &shell.camera,
                 &shell.songs,
             ];
             let is_closed = |slot: &Slot| matches!(slot, Slot::Closed);
@@ -210,6 +215,7 @@ fn handle(request: Request, cx: &mut App) {
             clipboard_window::hide(cx);
             emoji_window::hide(cx);
             scan_window::hide(cx);
+            camera_window::hide(cx);
             song_window::hide(cx);
             main_window::hide(cx);
         }
@@ -358,6 +364,7 @@ fn end(cx: &mut App, how: fn(&mut App)) {
     clipboard_window::hide(cx);
     emoji_window::hide(cx);
     scan_window::hide(cx);
+    camera_window::hide(cx);
     song_window::hide(cx);
     main_window::hide(cx);
     // Fails when it does not run, and then no menu is open.

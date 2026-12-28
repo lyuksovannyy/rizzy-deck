@@ -69,6 +69,8 @@ fi
 [[ "$(uname -s)" == Darwin ]] || fail "an app can only be linked and signed on a Mac"
 xcrun --find clang >/dev/null 2>&1 ||
   fail "the compiler of Apple is missing; run: xcode-select --install"
+# The command line tools bring it. Better known before the long build than after it.
+python3 -c '' 2>/dev/null || fail "python3 is missing, which collects the notices; run: xcode-select --install"
 # GPUI Kit turns on "runtime_shaders", which compiles the shaders when the program starts, so the
 # command line tools should do. Not tried on a Mac yet.
 xcrun --find metal >/dev/null 2>&1 ||
@@ -109,14 +111,8 @@ rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$PACKAGING/Info.plist" "$APP/Contents/Info.plist"
 cp "$PACKAGING/AppIcon.icns" "$APP/Contents/Resources/AppIcon.icns"
-# The names and aliases in the emoji picker, and what recognizes texts typed in the wrong keyboard layout,
-# are under these, which ask to come along.
-mkdir -p "$APP/Contents/Resources/licenses"
-cp "$ROOT/LICENSE" "$APP/Contents/Resources/licenses/rizzy-deck.txt"
-cp "$ROOT/crates/deck-emoji/data/LICENSE-UNICODE.txt" "$APP/Contents/Resources/licenses/emoji-unicode.txt"
-cp "$ROOT/crates/deck-emoji/data/LICENSE-ALIASES.txt" "$APP/Contents/Resources/licenses/emoji-aliases.txt"
-cp "$ROOT/crates/deck-layout/data/LICENSE-TATOEBA.txt" "$APP/Contents/Resources/licenses/layout-tatoeba.txt"
-cp "$ROOT/crates/deck-layout/data/LICENSE-XKB.txt" "$APP/Contents/Resources/licenses/layout-xkb.txt"
+# The notices of others: the crates in the program, Rust, emojis, keyboard layouts and songs.
+scripts/make-notices.py --target "$TARGET" "$APP/Contents/Resources/licenses"
 cp "$BUILT/rizzy-deck" "$APP/Contents/MacOS/rizzy-deck"
 
 WORK="$(mktemp -d)"

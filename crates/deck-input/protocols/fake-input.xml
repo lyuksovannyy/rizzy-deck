@@ -1,6 +1,8 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!-- The wire interface of KWin's fake input protocol, version 6. The copy in
-     wayland-protocols-plasma stops at version 5, which has no keyboard_keysym. -->
+     wayland-protocols-plasma stops at version 5, which has no keyboard_keysym.
+     The protocol is KDE's, under LGPL-2.1-or-later: https://invent.kde.org/libraries/plasma-wayland-protocols
+     COPYLEFT in scripts/make-notices.py has what that means for a package. -->
 <protocol name="fake_input">
   <interface name="org_kde_kwin_fake_input" version="6">
     <request name="authenticate">

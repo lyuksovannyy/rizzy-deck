@@ -1,16 +1,17 @@
-//! The languages to read, in the order of their importance, and how to get what is missing.
+//! The languages to read, in the order of their importance, and how to get what is missing: with a command
+//! that the user runs, or as a download, which starts only after a question.
 
-use crate::builtin_keys;
 use crate::pages::shortcuts::Advice;
-use crate::services::{Services, names_of, sentence};
+use crate::services::{Download, Services, names_of, sentence};
 use crate::theme::{ActiveTokens as _, radius, text, u};
 use crate::ui::picker::{Choice, Picker, PickerEvent, picker_button};
 use crate::ui::{
     EntryMenu as _, EntryMenus as _, ICON_GAP, ListRow, Named as _, ROW_INSET, SectionHeader, does,
     icon, keyed_danger, keyed_item,
 };
+use crate::{bridge, builtin_keys};
 use deck_vision::language::{Language, Tag, suggestions};
-use deck_vision::ocr::{self, EngineStatus, LanguageState, OcrError};
+use deck_vision::ocr::{self, Engine, EngineStatus, LanguageState, OcrError};
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -49,6 +50,9 @@ pub(super) fn bind_keys(cx: &mut App) {
     ]);
 }
 
+/// Something to do with a language.
+type Act = fn(&mut LanguageList, &Tag, &mut Context<LanguageList>);
+
 /// What is known about the engine.
 #[derive(Clone)]
 enum Known {
@@ -72,6 +76,9 @@ pub struct LanguageList {
     /// The languages in which the user wanted to read a text and could not. Empty once they have changed
     /// the list, as that counts then.
     asked: Option<Vec<Tag>>,
+    /// What the user is asked to download, and how large all of it is.
+    offer: Option<(Vec<Tag>, u64)>,
+    downloads: Vec<Download>,
     selected: usize,
     focus: FocusHandle,
     /// Where the selected language is, for its menu.
@@ -80,7 +87,20 @@ pub struct LanguageList {
 
 impl LanguageList {
     pub(super) fn new(cx: &mut Context<Self>) -> Self {
+        let scan = Services::global(cx).scan.clone();
+        bridge::deliver(scan.download_changes(), cx, |this: &mut Self, _, cx| {
+            let before = std::mem::take(&mut this.downloads);
+            this.downloads = Services::global(cx).scan.downloads();
+            // One that is gone may be there now.
+            if before.len() != this.downloads.len() {
+                this.check(cx);
+            }
+            cx.notify();
+        })
+        .detach();
         Self {
+            offer: None,
+            downloads: scan.downloads(),
             chosen: Services::global(cx).scan.languages(),
             suggested: suggestions(),
             known: Known::Nothing,
@@ -114,6 +134,7 @@ impl LanguageList {
         let chosen = Services::global(cx).scan.languages();
         if chosen != self.chosen {
             self.chosen = chosen;
+            self.offer = None;
             self.forget_asked();
             self.selected = self.selected.min(self.chosen.len().saturating_sub(1));
             cx.notify();
@@ -207,6 +228,16 @@ impl LanguageList {
         cx.notify();
     }
 
+    /// Whether Tesseract is there. Windows and macOS read some languages without it.
+    fn has_tesseract(&self) -> bool {
+        matches!(&self.known, Known::Status(status) if status.has(Engine::Tesseract))
+    }
+
+    /// Whether a text can be read without a choice.
+    fn finds_languages(&self) -> bool {
+        matches!(&self.known, Known::Status(status) if status.finds_languages)
+    }
+
     fn state(&self, tag: &Tag) -> Option<LanguageState> {
         match &self.known {
             Known::Status(status) => Some(status.state(tag)),
@@ -266,14 +297,71 @@ impl LanguageList {
         self.picker = Some(picker);
     }
 
+    /// Those of `tags` that are missing and can be downloaded, and how large they are together. Without
+    /// Tesseract itself they are of no use.
+    fn offered(&self, tags: &[Tag], cx: &App) -> Option<(Vec<Tag>, u64)> {
+        if !self.has_tesseract() {
+            return None;
+        }
+        let scan = &Services::global(cx).scan;
+        let is_idle = |tag: &Tag| !self.is_downloading(tag);
+        let missing = self.missing(tags).into_iter().filter(is_idle);
+        let (tags, sizes): (Vec<Tag>, Vec<u64>) = missing
+            .filter_map(|tag| {
+                let size = scan.download_size(&tag)?;
+                Some((tag, size))
+            })
+            .unzip();
+        (!tags.is_empty()).then(|| (tags, sizes.iter().sum()))
+    }
+
+    fn download_of(&self, tag: &Tag) -> Option<&Download> {
+        self.downloads.iter().find(|it| it.language == *tag)
+    }
+
+    fn is_downloading(&self, tag: &Tag) -> bool {
+        self.download_of(tag).is_some_and(Download::is_running)
+    }
+
+    /// Asks whether these may be downloaded.
+    fn offer(&mut self, tags: &[Tag], cx: &mut Context<Self>) {
+        self.offer = self.offered(tags, cx);
+        cx.notify();
+    }
+
+    /// Downloads what the user was asked about.
+    fn accept_offer(&mut self, cx: &mut Context<Self>) {
+        let scan = Services::global(cx).scan.clone();
+        for tag in self.offer.take().into_iter().flat_map(|(tags, _)| tags) {
+            if let Err(error) = scan.download(&tag) {
+                log::warn!("no language can be downloaded: {error}");
+            }
+        }
+        cx.notify();
+    }
+
+    fn cancel_download(&mut self, tag: &Tag, cx: &mut Context<Self>) {
+        Services::global(cx).scan.cancel_download(tag);
+    }
+
+    /// What gets the data of a language, or ends that. Its button and its menu both take it from here.
+    fn way_to_get(&self, tag: &Tag, cx: &App) -> Option<(&'static str, Act)> {
+        if self.is_downloading(tag) {
+            return Some(("Cancel Download", Self::cancel_download));
+        }
+        self.offered(std::slice::from_ref(tag), cx)?;
+        Some(("Download\u{2026}", |list, tag, cx| {
+            list.offer(std::slice::from_ref(tag), cx);
+        }))
+    }
+
     /// The command that installs what is missing for one language.
     fn command_for(&self, tag: &Tag) -> Option<String> {
         let tag = std::slice::from_ref(tag);
         if self.missing(tag).is_empty() {
             return None;
         }
-        let is_installed = matches!(self.known, Known::Status(_));
-        ocr::advice(tag, is_installed).command
+        ocr::advice(tag, self.has_tesseract()).command
     }
 
     fn menu(this: &Entity<Self>, tag: &Tag, menu: PopupMenu, cx: &App) -> PopupMenu {
@@ -283,7 +371,7 @@ impl LanguageList {
         // The keys are for the one that is selected.
         let is_selected = place == Some(list.selected);
         let key = |key: &builtin_keys::BuiltinKey| key.shown(cx).filter(|_| is_selected);
-        let act = |item: PopupMenuItem, act: fn(&mut Self, &Tag, &mut Context<Self>)| {
+        let act = |item: PopupMenuItem, act: Act| {
             let tag = tag.clone();
             does(this, item, move |list, _, cx| act(list, &tag, cx))
         };
@@ -295,9 +383,13 @@ impl LanguageList {
                 cx.write_to_clipboard(ClipboardItem::new_string(command.clone()));
             })
         });
-        let menu = match copy {
-            Some(copy) => menu.item(copy).separator(),
-            None => menu,
+        let get = list.way_to_get(tag, cx);
+        let get = get.map(|(title, of)| act(PopupMenuItem::new(title), of));
+        let menu = match (get, copy) {
+            (None, None) => menu,
+            (get, copy) => (get.into_iter().chain(copy))
+                .fold(menu, PopupMenu::item)
+                .separator(),
         };
         let menu = match place {
             Some(place) if place > 0 => {
@@ -323,7 +415,13 @@ impl LanguageList {
     ) -> impl IntoElement + use<> {
         let tokens = cx.tokens();
         let is_selected = index == self.selected && self.focus.is_focused(window);
+        let download = self.download_of(tag);
+        let is_downloading = self.is_downloading(tag);
         let (state, name, color) = match self.state(tag) {
+            _ if is_downloading => ("Downloading", "download", tokens.text_secondary),
+            Some(LanguageState::Missing) if download.is_some() => {
+                ("Not downloaded", "triangle-alert", tokens.warning)
+            }
             Some(LanguageState::Ready) => ("Ready", "check", tokens.accent_text),
             Some(LanguageState::Missing) => ("Not installed", "triangle-alert", tokens.warning),
             Some(LanguageState::Unsupported) => ("Not supported", "triangle-alert", tokens.warning),
@@ -332,6 +430,26 @@ impl LanguageList {
         let own = tag.language().map(|language| language.own_name);
         let own = own.filter(|own| *own != tag.name()).unwrap_or_default();
         let (removed, on_right, of_menu) = (tag.clone(), index, tag.clone());
+        let state = match download.filter(|_| is_downloading) {
+            Some(download) => format!("{state} {}%", download.percent()),
+            None => state.to_owned(),
+        };
+        let label = match state.as_str() {
+            "" => tag.name().to_owned(),
+            state => format!("{}: {state}", tag.name()),
+        };
+        let get = self.way_to_get(tag, cx);
+        let get = get.map(|(title, act)| {
+            let tag = tag.clone();
+            Button::new(("get-language", index))
+                .outline()
+                .xsmall()
+                .named(title)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    act(this, &tag, cx);
+                }))
+        });
         let trailing = div()
             .flex()
             .items_center()
@@ -342,6 +460,7 @@ impl LanguageList {
                     .text_color(tokens.text_secondary)
                     .child(state),
             )
+            .children(get)
             .child(
                 Button::new(("remove-language", index))
                     .ghost()
@@ -353,10 +472,6 @@ impl LanguageList {
                         this.remove(&removed, cx);
                     })),
             );
-        let label = match state {
-            "" => tag.name().to_owned(),
-            state => format!("{}: {state}", tag.name()),
-        };
         div()
             .id(("language-row", index))
             .test_support()
@@ -387,7 +502,7 @@ impl LanguageList {
         cx.notify();
     }
 
-    fn act(&mut self, act: fn(&mut Self, &Tag, &mut Context<Self>), cx: &mut Context<Self>) {
+    fn act(&mut self, act: Act, cx: &mut Context<Self>) {
         if let Some(tag) = self.chosen.get(self.selected).cloned() {
             act(self, &tag, cx);
         }
@@ -409,7 +524,8 @@ impl LanguageList {
             Known::Problem { reason, .. } => ("Text cannot be read".to_owned(), reason.to_string()),
             Known::Status(_) if !missing.is_empty() => {
                 let title = format!("The data to read {} is not installed.", names_of(&missing));
-                (title, ocr::advice(&missing, true).to_string())
+                let advice = ocr::advice(&missing, self.has_tesseract());
+                (title, advice.to_string())
             }
             Known::Status(_) if self.chosen.is_empty() && self.asked.is_some() => {
                 let title = "Choose the languages to read first.";
@@ -417,6 +533,14 @@ impl LanguageList {
             }
             Known::Status(_) => return None,
         };
+        let missing: Vec<Tag> = missing;
+        let download = self.offered(&missing, cx).map(|_| {
+            Button::new("download-missing")
+                .outline()
+                .small()
+                .named("Download\u{2026}")
+                .on_click(cx.listener(move |this, _, _, cx| this.offer(&missing, cx)))
+        });
         let tokens = cx.tokens();
         Some(
             div()
@@ -449,6 +573,7 @@ impl LanguageList {
                             this.child(Advice::new("scan-advice", &sentence(&more)))
                         }),
                 )
+                .children(download)
                 .child(
                     Button::new("check-languages")
                         .outline()
@@ -458,6 +583,102 @@ impl LanguageList {
                 )
                 .into_any_element(),
         )
+    }
+
+    /// The question before a download.
+    fn render_offer(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (tags, size) = self.offer.as_ref()?;
+        let words = format!(
+            "Download {} ({}) from GitHub?",
+            names_of(tags),
+            megabytes(*size)
+        );
+        let about = "This is the data that the makers of Tesseract publish. GitHub sees which language \
+                     you get, and nothing that you read.";
+        let tokens = cx.tokens();
+        Some(
+            div()
+                .id("scan-offer")
+                .role(Role::Alert)
+                .aria_label(words.clone())
+                .test_support()
+                .mx(u(ROW_INSET))
+                .my(u(8.0))
+                .p(u(12.0))
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(u(8.0))
+                .rounded(px(radius::CONTROL))
+                .border_1()
+                .border_color(tokens.separator)
+                .bg(tokens.raised)
+                .line_height(u(20.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(u(200.0))
+                        .child(words)
+                        .child(div().text_color(tokens.text_secondary).child(about)),
+                )
+                .child(
+                    Button::new("accept-download")
+                        .primary()
+                        .small()
+                        .named("Download")
+                        .on_click(cx.listener(|this, _, _, cx| this.accept_offer(cx))),
+                )
+                .child(
+                    Button::new("refuse-download")
+                        .outline()
+                        .small()
+                        .named("Cancel")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.offer = None;
+                            cx.notify();
+                        })),
+                )
+                .into_any_element(),
+        )
+    }
+
+    /// The downloads that failed. Each is there until it is tried again or put away.
+    fn render_failures(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let failed = self.downloads.iter().enumerate();
+        let failed = failed.filter_map(|(index, download)| {
+            let error = download.error.as_ref()?;
+            Some((index, download.language.clone(), error))
+        });
+        let warning = cx.tokens().warning;
+        failed
+            .map(|(index, tag, error)| {
+                let why = sentence(&error.to_string());
+                let words = format!("{} was not downloaded. {why}", tag.name());
+                div()
+                    .id(("scan-download-failed", index))
+                    .role(Role::Alert)
+                    .aria_label(words.clone())
+                    .test_support()
+                    .flex()
+                    .items_center()
+                    .gap(u(ICON_GAP))
+                    .px(u(ROW_INSET))
+                    .py(u(8.0))
+                    .line_height(u(20.0))
+                    .child(icon("triangle-alert", 16.0, warning))
+                    .child(div().flex_1().min_w_0().child(words))
+                    .child(
+                        Button::new(("hide-failure", index))
+                            .outline()
+                            .small()
+                            .named("OK")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.cancel_download(&tag, cx);
+                            })),
+                    )
+                    .into_any_element()
+            })
+            .collect()
     }
 
     /// The languages of the system, to be taken with one click.
@@ -496,12 +717,7 @@ impl LanguageList {
     fn about(&self) -> String {
         let mut about = match &self.known {
             Known::Status(status) => {
-                let version = status.version.as_deref();
-                let version = version.map_or_else(String::new, |version| format!(" {version}"));
-                format!(
-                    "Read with {}{version}, on this computer.",
-                    status.engine.name()
-                )
+                format!("Read with {}, on this computer.", status.engine_names())
             }
             Known::Nothing => "Looking for what is installed\u{2026}".to_owned(),
             Known::Problem { .. } => String::new(),
@@ -513,6 +729,12 @@ impl LanguageList {
     }
 }
 
+/// "3.8 MB".
+fn megabytes(size: u64) -> String {
+    // It is never less than that, and nobody needs more digits.
+    format!("{:.1} MB", (size as f64 / 1e6).max(0.1))
+}
+
 impl Render for LanguageList {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let rows: Vec<_> = (self.chosen.iter().enumerate())
@@ -521,6 +743,8 @@ impl Render for LanguageList {
         let is_empty = rows.is_empty();
         let advice = self.render_advice(cx);
         let suggestion = self.render_suggestion(cx);
+        let offer = self.render_offer(cx);
+        let failures = self.render_failures(cx);
         let about = self.about();
         let tokens = cx.tokens();
         let ring = tokens.accent;
@@ -544,13 +768,23 @@ impl Render for LanguageList {
             .pb(u(16.0))
             .child(SectionHeader::new("Languages of texts"))
             .children(advice)
+            .children(offer)
+            .children(failures)
             .when(is_empty, |this| {
                 this.child(
                     div()
                         .px(u(ROW_INSET))
                         .py(u(8.0))
                         .text_color(tokens.text_secondary)
-                        .child("None yet. A text is read only in the languages that you choose."),
+                        .child(match self.finds_languages() {
+                            true => {
+                                "None chosen. Texts are read in the language of your system, or in the \
+                                 one that they seem to be in."
+                            }
+                            false => {
+                                "None yet. A text is read only in the languages that you choose."
+                            }
+                        }),
                 )
             })
             .children(suggestion)

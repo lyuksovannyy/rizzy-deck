@@ -135,6 +135,10 @@ jobs:
           save-if: ${{ github.ref_type != 'tag' }}
       - name: Build
         run: cargo build --release --locked -p rizzy-deck --bin rizzy-deck
+      - name: Notices of others, and check of their licenses
+        run: |
+          python3 scripts/test-notices.py
+          scripts/make-notices.py target/release/licenses
       - name: Check that it starts, and what it needs
         run: |
           program=target/release/rizzy-deck
@@ -283,10 +287,8 @@ jobs:
           Copy-Item target\release\rizzy-deck.exe, packaging\windows\README.txt $folder
           Copy-Item target\release\examples\rizzy_deck_camera_source.dll $folder
           Copy-Item LICENSE "$folder\LICENSE.txt"
-          Copy-Item crates\deck-emoji\data\LICENSE-UNICODE.txt "$folder\licenses\emoji-unicode.txt"
-          Copy-Item crates\deck-emoji\data\LICENSE-ALIASES.txt "$folder\licenses\emoji-aliases.txt"
-          Copy-Item crates\deck-layout\data\LICENSE-TATOEBA.txt "$folder\licenses\layout-tatoeba.txt"
-          Copy-Item crates\deck-layout\data\LICENSE-XKB.txt "$folder\licenses\layout-xkb.txt"
+          Copy-Item target\release\licenses\* "$folder\licenses"
+          if (-not (Test-Path "$folder\licenses\third-party.txt")) { throw "there are no notices" }
           Compress-Archive $folder "dist\$env:NAME.zip"
           $installer = @(Get-ChildItem target\release\rizzy-deck-*-setup.exe)
           if ($installer.Count -ne 1) { throw "there are $($installer.Count) installers" }

@@ -2,7 +2,7 @@
 # Stands in for Tesseract in the tests. What it does depends on the first language.
 case "$1" in
 --list-langs)
-  printf 'List of available languages in "/data/" (5):\neng\ndeu\nfra\nspa\nosd\n'
+  printf 'List of available languages in "/data/" (6):\neng\ndeu\nfra\nspa\nnld\nosd\n'
   exit 0
   ;;
 --version)
@@ -10,7 +10,31 @@ case "$1" in
   exit 0
   ;;
 esac
+# Finds what comes after an option.
+after() {
+  wanted=$1
+  shift
+  while [ $# -gt 1 ]; do
+    [ "$1" = "$wanted" ] && echo "$2"
+    shift
+  done
+}
+# A word on a line of its own, with how sure it is.
+word() {
+  printf '5\t1\t1\t1\t%s\t1\t10\t10\t20\t20\t%s\t%s\n' "$1" "$2" "$3"
+}
 case "$4" in
+ukr*)
+  cat >/dev/null
+  word 1 90 "$(after --tessdata-dir "$@")"
+  ;;
+nld*)
+  cat >/dev/null
+  case "$(after --psm "$@")" in
+  6) word 1 41 poor ;;
+  3) word 1 90 one && word 2 40 two && word 3 90 three ;;
+  esac
+  ;;
 eng*)
   bytes=$(od -An -tx1 -v | tr -d ' \n')
   kind=other whole=cut

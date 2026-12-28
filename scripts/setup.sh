@@ -277,6 +277,7 @@ The build needs:
   - Rust $CHANNEL through rustup (https://rustup.rs)
   - a C and C++ compiler, make, pkg-config, git
   - clang with libclang
+  - Python 3.8 or later, for the notices about the software in the program
   - the development files of PipeWire 0.3.68 or later with SPA, ALSA, xkbcommon, xkbcommon-x11, xcb and
     fontconfig. pkg-config calls them: $LIBRARIES
 At run time:
@@ -301,16 +302,16 @@ LIBRARIES="libpipewire-0.3 libspa-0.2 alsa xkbcommon xkbcommon-x11 xcb fontconfi
 build_packages() {
   case "$FAMILY" in
     arch) echo base-devel git curl clang libpipewire alsa-lib libxkbcommon libxkbcommon-x11 libxcb \
-      fontconfig freetype2 ;;
+      fontconfig freetype2 python ;;
     debian) echo build-essential git curl pkg-config clang libclang-dev libpipewire-0.3-dev \
       libspa-0.2-dev libasound2-dev libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev \
-      libfontconfig-dev libfreetype-dev ;;
+      libfontconfig-dev libfreetype-dev python3 ;;
     fedora) echo gcc gcc-c++ make git curl pkgconf-pkg-config clang clang-devel pipewire-devel \
       alsa-lib-devel libxkbcommon-devel libxkbcommon-x11-devel libxcb-devel fontconfig-devel \
-      freetype-devel ;;
+      freetype-devel python3 ;;
     suse) echo gcc gcc-c++ make git curl pkgconf-pkg-config clang clang-devel pipewire-devel \
       alsa-devel libxkbcommon-devel libxkbcommon-x11-devel libxcb-devel fontconfig-devel \
-      freetype2-devel ;;
+      freetype2-devel python3 ;;
   esac
 }
 
@@ -623,6 +624,9 @@ do_build() {
     stop "cargo is missing. $SELF --deps installs it."
   fi
   check_libraries
+  if [[ "$DRY" == no ]] && ! command -v python3 >/dev/null; then
+    stop "python3 is missing. $SELF --deps installs it."
+  fi
   if [[ "$OS" == macos ]]; then
     [[ "$DRY" == yes || "$STANDARD" == yes ]] ||
       stop "Rust has no standard library for $(mac_target). $SELF --deps installs it."
@@ -636,6 +640,8 @@ do_build() {
   else
     run cargo build --release --locked -p rizzy-deck
   fi
+  # The app for macOS has them inside already.
+  [[ "$OS" == macos ]] || run scripts/make-notices.py "$(target_dir)/$PROFILE/licenses"
   BUILD=no
 }
 

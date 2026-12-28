@@ -1,20 +1,22 @@
-//! Reads text and codes from pictures, on this machine. No picture, text or code leaves it.
+//! Reads text and codes from pictures, on this machine. No picture, text or code leaves it. The only thing
+//! that uses the network is [`ocr::TextReader::download`], which gets the data for a language.
 //!
 //! | Module | What it is for |
 //! |---|---|
 //! | [`picture`] | A picture to read: from a frame or an image file, with limits, and parts of it |
 //! | [`selection`] | What part of a picture somebody drew a rectangle over |
 //! | [`codes`] | QR codes and barcodes, with nothing to install |
-//! | [`payload`] | What is in a code: a link, a Wi-Fi network, a one-time password, text |
+//! | [`payload`] | What is in a code: a link, a password, a contact, a place, text and more |
 //! | [`language`] | The languages, by tag and by the names the engines have for them |
-//! | [`ocr`] | Text, through Tesseract; the recognition of Windows and macOS comes later |
+//! | [`ocr`] | Text, with what Windows and macOS have for it, and with Tesseract |
 //!
 //! Everything blocks, so call it from a worker thread. [`Cancel`] ends a call early.
 //!
 //! What was read is private: no type here shows it in its `Debug`, no error quotes it, and nothing
 //! is logged.
 
-#![forbid(unsafe_code)]
+// Only `ocr::macos` has some.
+#![deny(unsafe_code)]
 #![warn(missing_docs)]
 
 pub mod codes;

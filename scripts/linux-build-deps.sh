@@ -29,6 +29,7 @@ packages=(
   libxkbcommon-x11-dev
   libxcb1-dev
   libfontconfig-dev # font-kit; not linked in the end
+  python3 # scripts/make-notices.py
 )
 export DEBIAN_FRONTEND=noninteractive
 $SUDO apt-get update

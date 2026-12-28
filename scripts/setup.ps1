@@ -211,6 +211,18 @@ function Test-Libclang {
     (-not $isArm) -or [bool](Get-ProgramPath "clang") -or (Test-Path (Join-Path $found[0] "clang.exe"))
 }
 
+# As build.ps1 has it. The "python" that Windows has by itself only opens the Store.
+function Test-Python {
+    foreach ($found in Get-Command py, python, python3 -CommandType Application -All -ErrorAction SilentlyContinue) {
+        $before = $ErrorActionPreference
+        $ErrorActionPreference = "Continue"
+        $answer = & $found.Source -c "import sys; print(sys.version_info >= (3, 8))" 2>$null
+        $ErrorActionPreference = $before
+        if ("$answer".Trim() -eq "True") { return $true }
+    }
+    $false
+}
+
 function Find-InnoSetup {
     if (Get-ProgramPath "iscc") { return $true }
     $places = $programFiles86, $env:ProgramFiles, (Join-Path $env:LOCALAPPDATA "Programs")
@@ -264,6 +276,11 @@ $tools = @(
     @{
         Name = "LLVM, for libclang"; Id = "LLVM.LLVM"; Admin = $true
         Test = { Test-Libclang }
+    },
+    @{
+        Name = "Python, which collects the notices of others"; Id = "Python.Python.3.13"; Admin = $false
+        More = @("--scope", "user")
+        Test = { Test-Python }
     }
 )
 if ($Installer) {
@@ -407,19 +424,37 @@ function Invoke-InstallerProgram {
     if ($process.ExitCode -ne 0) { throw "The installer ended with code $($process.ExitCode)." }
 }
 
-# The names and aliases in the emoji picker, and what recognizes texts typed in the wrong keyboard layout, are
-# under these, which ask to come along.
-$notices = @(
-    @("deck-emoji", "LICENSE-UNICODE.txt", "emoji-unicode.txt"),
-    @("deck-emoji", "LICENSE-ALIASES.txt", "emoji-aliases.txt"),
-    @("deck-layout", "LICENSE-TATOEBA.txt", "layout-tatoeba.txt"),
-    @("deck-layout", "LICENSE-XKB.txt", "layout-xkb.txt")
-)
+# The notices of others for the program at $from: file, name in the folder "licenses". build.ps1 puts them beside
+# the program, and the zip file has them there, too.
+function Get-Notices($from) {
+    $beside = Join-Path (Split-Path -Parent $from) "licenses"
+    if (Test-Path -LiteralPath (Join-Path $beside "third-party.txt")) {
+        Get-ChildItem -LiteralPath $beside -File | ForEach-Object { , @($_.FullName, $_.Name) }
+        return
+    }
+    # Of a program that was copied by hand. Those of an older one would be wrong. What this project has of its own
+    # can still come along.
+    foreach ($name in "third-party.txt", "rust-standard-library.html") {
+        $old = Join-Path $folder "licenses\$name"
+        if (Test-Path -LiteralPath $old) {
+            Say "  > Remove-Item ""$old"""
+            if (-not $DryRun) { Remove-Item -LiteralPath $old -Force }
+        }
+    }
+    foreach ($line in Get-Content (Join-Path $root "packaging\licenses\files.txt")) {
+        $name, $file = -split ($line -replace '#.*', '')
+        if ($name) { , @((Join-Path $root ($file -replace '/', '\')), $name) }
+    }
+    if (-not $DryRun) {
+        $script:notes += "The notices about the software in the program are not in $beside. Without them, do not pass the program on to others."
+    }
+}
 
 # Only what this script put there. The folder goes if nothing else is in it.
 function Remove-UserCopy {
     Stop-RizzyDeck $program
-    $files = @($program) + @($notices | ForEach-Object { Join-Path $folder "licenses\$($_[2])" }) + @($shortcut)
+    $notices = Get-ChildItem (Join-Path $folder "licenses\*") -Include "*.txt", "*.html" -ErrorAction SilentlyContinue
+    $files = @($program) + @($notices | ForEach-Object { $_.FullName }) + @($shortcut)
     foreach ($file in $files) {
         Say "  > Remove-Item ""$file"""
         if (-not $DryRun -and (Test-Path $file)) { Remove-Item $file -Force }
@@ -463,9 +498,8 @@ function Invoke-Install {
         New-Item -ItemType Directory -Force (Join-Path $folder "licenses") | Out-Null
     }
     $changed = Copy-Changed $from $program
-    foreach ($notice in $notices) {
-        $source = Join-Path $root "crates\$($notice[0])\data\$($notice[1])"
-        $changed = (Copy-Changed $source (Join-Path $folder "licenses\$($notice[2])")) -or $changed
+    foreach ($notice in @(Get-Notices $from)) {
+        $changed = (Copy-Changed $notice[0] (Join-Path $folder "licenses\$($notice[1])")) -or $changed
     }
     if ($DryRun -or -not (Test-Path $shortcut)) {
         Say "  > create the shortcut ""$shortcut"""

@@ -1,0 +1,12 @@
+# The notices of this project's own files and of the data in it: name in a package, then the file. They go
+# into every package, beside third-party.txt, which scripts/make-notices.py generates for the Rust crates.
+# That script, packaging/linux/install.sh and scripts/setup.ps1 read this list. No spaces in the names.
+rizzy-deck.txt      LICENSE
+# Names, keywords and aliases in the emoji picker.
+emoji-unicode.txt   crates/deck-emoji/data/LICENSE-UNICODE.txt
+emoji-aliases.txt   crates/deck-emoji/data/LICENSE-ALIASES.txt
+# What recognizes texts typed in the wrong keyboard layout.
+layout-tatoeba.txt  crates/deck-layout/data/LICENSE-TATOEBA.txt
+layout-xkb.txt      crates/deck-layout/data/LICENSE-XKB.txt
+# What the recognition of songs was written from.
+songs-notice.txt    crates/deck-songs/data/NOTICE.txt

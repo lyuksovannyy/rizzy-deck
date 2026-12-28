@@ -23,6 +23,10 @@ has the status of each feature per OS: update it when something is run on an OS 
 through the scripts in `packaging/` and `scripts/bundle-macos.sh`, and offer the optional steps. When a crate
 needs a new system library or program, add its package there and in the README.
 
+`scripts/make-notices.py` writes the notices of others for a package and fails at a license that is not allowed:
+run it with `--check` after a change of the dependencies. A new file in `crates/*/data` with a license gets a line in
+`packaging/licenses/files.txt`; `scripts/test-notices.py` checks that.
+
 `crates/*` are the workspace members. Only `deck-app` (the `rizzy-deck` binary) and `deck-ext` depend on
 GPUI. Every other crate is UI-free, so it builds and tests in seconds.
 
@@ -50,7 +54,7 @@ GPUI. Every other crate is UI-free, so it builds and tests in seconds.
 | `deck-capture` | Screen, window, camera and audio capture per OS, and single pictures of the screen |
 | `deck-recorder` | Scenes, compositor, encoders, per-source recording, instant replay, playing and editing recordings (`takes`) |
 | `deck-vcam` | Virtual camera output |
-| `deck-vision` | Reading pictures on this machine: QR codes and barcodes and what is in them, text through the Tesseract program, its languages and how to install them. What was read is never logged |
+| `deck-vision` | Reading pictures on this machine: QR codes and barcodes and what is in them, text through what Windows and macOS have for it and through the Tesseract program (`ocr::Readers` shares the languages out and merges the lines), its languages, how to install them and the download of their data (`data/tessdata.json` from `data/generate.py`; tests use a local server only). What was read is never logged |
 | `deck-sunbird` | Protocol and receiver for Discord sources; the Sunbird plugin is in `sunbird-plugin/` |
 | `deck-sunbird-native` | The plugin's native library, loaded into Discord: taps the decoded media and serves `deck-sunbird`. It must never panic, block or write outside its own folders there; see its crate documentation. `deck-app` builds and includes it only with `RIZZY_DECK_BUNDLE_PLUGIN=1` (`crates/deck-app/build.rs`), and `sunbird-plugin/scripts/install.sh` builds and installs it alone |
 | `deck-ext` | Native Shell extension host |

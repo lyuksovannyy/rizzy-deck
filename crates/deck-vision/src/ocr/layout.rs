@@ -60,6 +60,16 @@ impl Line {
     }
 }
 
+/// The words of a line that is known only as a whole, each with where it begins, in UTF-16 units.
+#[cfg(any(target_os = "macos", test))]
+pub(super) fn words_in(line: &str) -> impl Iterator<Item = (usize, &str)> {
+    line.split_whitespace().map(|word| {
+        // Both are in the same text.
+        let start = word.as_ptr() as usize - line.as_ptr() as usize;
+        (line[..start].encode_utf16().count(), word)
+    })
+}
+
 /// The whole text. `found` hears of each word and where in the text it is, in bytes.
 pub(super) fn write(
     lines: &[Line],
@@ -178,6 +188,13 @@ mod tests {
         }
         let lines = [line("\u{65e5}\u{672c}", true), line("\u{8a9e}", false)];
         assert_eq!(text(&lines, false), "\u{65e5}\u{672c}\u{8a9e}");
+    }
+
+    #[test]
+    fn words_are_found_in_a_line() {
+        let words: Vec<_> = words_in(" \u{1f600}\u{e4}  b\u{a0}c").collect();
+        assert_eq!(words, [(1, "\u{1f600}\u{e4}"), (6, "b"), (8, "c")]);
+        assert_eq!(words_in(" ").count(), 0);
     }
 
     #[test]

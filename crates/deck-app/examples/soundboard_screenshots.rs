@@ -285,9 +285,17 @@ fn empty_and_full(out: &Path) -> Done {
     shot.close(cx)
 }
 
+/// A folder with a plain name, because pages show it. It is the same for every run, so that the pictures are.
+fn plain_folder() -> std::io::Result<tempfile::TempDir> {
+    tempfile::Builder::new()
+        .prefix("rizzy-deck")
+        .rand_bytes(0)
+        .tempdir()
+}
+
 /// A library that cannot be read.
 fn broken(out: &Path) -> Done {
-    let folder = tempfile::tempdir()?;
+    let folder = plain_folder()?;
     let mut app = Headless::prepare(folder.path())?;
     let library = app
         .services

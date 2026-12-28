@@ -28,8 +28,40 @@ rxing = { version = "0.9.4", default-features = false, features = [
     "pdf417",
     "oned",
 ] }
+sha2 = "0.11"
 thiserror = "2.0"
+# As in `deck-ai`: with the smaller `ring`, which the `rustls` feature would not take.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+ureq = { version = "3.5.2", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = [
+    "Foundation_Collections",
+    "Globalization",
+    "Graphics_Imaging",
+    "Media_Ocr",
+    "Security_Cryptography",
+    "Storage_Streams",
+] }
+# What a reading that goes on is, which `windows` does not pass on.
+windows-future = "0.3"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-core-foundation = "0.3"
+objc2-foundation = "0.3"
+objc2-vision = { version = "0.3", default-features = false, features = [
+    "std",
+    "objc2-core-foundation",
+    "VNObservation",
+    "VNRequest",
+    "VNRequestHandler",
+    "VNRecognizeTextRequest",
+    "VNRequestRevisionProviding",
+    "VNTypes",
+] }
 
 [dev-dependencies]
 ab_glyph = "0.2"
 qrcode = { version = "0.15", default-features = false, features = ["std"] }
+tempfile = "3.27"

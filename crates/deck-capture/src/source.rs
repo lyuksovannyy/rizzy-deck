@@ -332,6 +332,8 @@ pub struct SourceListing {
     pub sources: Vec<CaptureSource>,
     /// Problems that hide sources, such as a missing permission.
     pub problems: Vec<CaptureError>,
+    /// The one of them that hides cameras.
+    pub camera_problem: Option<CaptureError>,
 }
 
 impl SourceListing {
@@ -340,6 +342,11 @@ impl SourceListing {
             Ok(sources) => self.sources.extend(sources),
             Err(error) => self.problems.push(error),
         }
+    }
+
+    pub(crate) fn add_cameras(&mut self, result: Result<Vec<CaptureSource>, CaptureError>) {
+        self.camera_problem = result.as_ref().err().cloned();
+        self.add(result);
     }
 }
 
@@ -514,6 +521,22 @@ mod tests {
             frame_rate: FrameRate::new(fps, 1),
             encoding,
         }
+    }
+
+    #[test]
+    fn a_problem_with_cameras_is_told_from_others() {
+        let mut listing = SourceListing::default();
+        let screens = CaptureError::NotFound("the display".into());
+        listing.add(Err(screens.clone()));
+        listing.add_cameras(Ok(Vec::new()));
+        assert_eq!(listing.camera_problem, None);
+        let denied = CaptureError::PermissionDenied {
+            what: "/dev/video0".into(),
+            hint: "ask".into(),
+        };
+        listing.add_cameras(Err(denied.clone()));
+        assert_eq!(listing.camera_problem, Some(denied.clone()));
+        assert_eq!(listing.problems, [screens, denied]);
     }
 
     #[test]

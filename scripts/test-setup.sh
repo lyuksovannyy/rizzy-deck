@@ -23,7 +23,7 @@ CHECKS=0
 CASE=""
 mkdir "$BIN"
 
-for tool in bash env sed grep head tr cat dirname mkdir rm rmdir mktemp basename cmp cp cut install mv chmod sleep; do
+for tool in bash env sed grep head tr cat dirname mkdir rm rmdir mktemp basename cmp cp cut install mv chmod sleep sha256sum; do
   ln -s "$(command -v "$tool")" "$BIN/$tool"
 done
 
@@ -134,7 +134,7 @@ distribution() { # case, package command, then other texts
   expect_code 0
   expect "$ $2" "${@:3}" "https://sh.rustup.rs | sh" \
     "$ rustup toolchain install $CHANNEL --profile minimal" \
-    "$ cargo build --release --locked -p rizzy-deck" "$ packaging/linux/install.sh " \
+    "$ cargo build --release --locked -p rizzy-deck" "$ scripts/make-notices.py " "$ packaging/linux/install.sh " \
     "/etc/udev/rules.d/60-rizzy-deck-uinput.rules" 'TAG+="uaccess"' \
     "$ sudo usermod -aG input tester" "$ sudo modprobe v4l2loopback" \
     "sudo gpasswd -d tester input" "nothing was changed"
@@ -542,7 +542,7 @@ CASE="a debug build"
 system ID=debian
 installed yes
 setup --dry-run --build --install --debug
-expect "$ cargo build --locked -p rizzy-deck" "target/debug/rizzy-deck"
+expect "$ cargo build --locked -p rizzy-deck" "target/debug/licenses" "target/debug/rizzy-deck"
 refute "--release"
 
 CASE="an option that does not exist"
@@ -631,6 +631,14 @@ installed yes
 mkdir -p "$WORK/target/release"
 printf '#!%s\necho pretended\n' "$BASH_PATH" >"$WORK/target/release/rizzy-deck"
 chmod +x "$WORK/target/release/rizzy-deck"
+notices() { # folder, content: what scripts/make-notices.py writes beside a program
+  mkdir -p "$1/licenses"
+  echo "$2" >"$1/licenses/third-party.txt"
+  echo Rust >"$1/licenses/rust-standard-library.html"
+  echo songs >"$1/licenses/songs-notice.txt"
+}
+notices "$WORK/target/release" crates
+PLACED="$WORK/prefix dir/share/licenses/rizzy-deck"
 place() {
   CODE=0
   env -i PATH="$BIN" HOME="$WORK/person" PREFIX="$WORK/prefix dir" CARGO_TARGET_DIR="$WORK/target" \
@@ -645,6 +653,16 @@ CHECKS=$((CHECKS + 2))
 [[ "$("$WORK/prefix dir/bin/rizzy-deck")" == pretended ]] || problem "the program is not there"
 grep -qF "Exec=\"$WORK/prefix dir/bin/rizzy-deck\"" \
   "$WORK/prefix dir/share/applications/rizzy-deck.desktop" || problem "the entry has another program"
+CHECKS=$((CHECKS + 1))
+diff -r "$WORK/target/release/licenses" "$PLACED" || problem "the notices are not those beside the program"
+expect "are not of the Cargo.lock here"
+refute "do not pass it on"
+LOCK="$(sha256sum <"$ROOT/Cargo.lock")"
+CRATES="Cargo.lock: ${LOCK%% *}"
+notices "$WORK/target/release" "$CRATES"
+place --install --yes
+expect_code 0
+refute "are not of the Cargo.lock here"
 CASE="installing twice"
 place --install --yes
 expect_code 0
@@ -661,6 +679,17 @@ CASE="removing twice"
 place --uninstall --yes
 expect_code 0
 expect "nothing to remove"
+CASE="a program without its notices"
+place --install --yes
+place --install --yes --binary "$READY"
+expect_code 0
+expect "do not pass it on"
+CHECKS=$((CHECKS + 3))
+[[ ! -e "$PLACED/third-party.txt" ]] || problem "it has the notices of another program"
+cmp -s "$ROOT/crates/deck-songs/data/NOTICE.txt" "$PLACED/songs-notice.txt" || problem "no notice about songs"
+[[ "$(find "$PLACED" -type f | wc -l)" == "$(grep -c '^[a-z]' "$ROOT/packaging/licenses/files.txt")" ]] ||
+  problem "not the notices of files.txt"
+place --uninstall --yes
 CASE="removing takes along what belongs to it"
 stand_in update-desktop-database ": >\"\$1/mimeinfo.cache\""
 place --install --yes --binary "$READY"
@@ -691,6 +720,14 @@ grep -qxF "Exec=nice -n 0 \"$ESCAPED/deck.AppImage\" quit" "$WORK/entries/.local
 
 CASE="installing from the unpacked archive"
 ARCHIVE="$WORK/rizzy-deck-9-linux-x86_64"
+CHECKS=$((CHECKS + 1))
+if "$ROOT/scripts/build-tarball.sh" "$READY" "$ARCHIVE.tar.gz" >"$OUT" 2>&1; then problem "packed without notices"; fi
+expect "there are no notices in"
+notices "$(dirname "$READY")" "Cargo.lock: of older crates"
+CHECKS=$((CHECKS + 1))
+if "$ROOT/scripts/build-tarball.sh" "$READY" "$ARCHIVE.tar.gz" >"$OUT" 2>&1; then problem "packed with old notices"; fi
+expect "are not of this Cargo.lock"
+notices "$(dirname "$READY")" "$CRATES"
 "$ROOT/scripts/build-tarball.sh" "$READY" "$ARCHIVE.tar.gz" >"$OUT" 2>&1 || problem "build-tarball.sh failed"
 tar --extract --file "$ARCHIVE.tar.gz" --directory "$WORK"
 archive() { # arguments of install.sh
@@ -701,7 +738,9 @@ archive
 expect "Installed."
 CHECKS=$((CHECKS + 5))
 [[ "$("$WORK/unpacked/.local/bin/rizzy-deck")" == "rizzy-deck 9" ]] || problem "the program is not there"
-[[ "$(find "$WORK/unpacked" -type f | wc -l)" == 7 ]] || problem "not seven files"
+[[ "$(find "$WORK/unpacked" -type f | wc -l)" == 6 ]] || problem "not six files"
+CHECKS=$((CHECKS + 1))
+[[ "$(cat "$WORK/unpacked/.local/share/licenses/rizzy-deck/third-party.txt")" == "$CRATES" ]] || problem "no notices"
 archive
 expect "nothing was changed"
 archive --uninstall

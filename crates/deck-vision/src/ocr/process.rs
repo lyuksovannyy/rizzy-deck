@@ -7,6 +7,7 @@ use std::ffi::OsStr;
 use std::io::{ErrorKind, Read, Write as _};
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// How often a cancellation is looked for.
@@ -22,7 +23,7 @@ pub(super) struct Output {
 pub(super) fn run<S: AsRef<OsStr>>(
     program: &Path,
     args: impl IntoIterator<Item = S>,
-    input: Vec<u8>,
+    input: Arc<[u8]>,
     deadline: Instant,
     cancel: &Cancel,
 ) -> Result<Output, OcrError> {

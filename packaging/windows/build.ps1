@@ -2,10 +2,10 @@
 #
 #   packaging\windows\build.ps1
 #
-# Needs Rust with the MSVC tools, LLVM (libclang), and Inno Setup 6.3 or later for the
-# installer:
+# Needs Rust with the MSVC tools, LLVM (libclang), Python 3.8 or later for the notices of others, and Inno
+# Setup 6.3 or later for the installer:
 #
-#   winget install Rustlang.Rustup LLVM.LLVM JRSoftware.InnoSetup
+#   winget install Rustlang.Rustup LLVM.LLVM Python.Python.3.13 JRSoftware.InnoSetup
 #
 # -SkipInstaller only builds and checks the files. -Debug makes a debug build. scripts\setup.ps1 installs
 # all of this and then runs this script.
@@ -33,6 +33,20 @@ if ($arm -and -not (Get-Command clang -CommandType Application -ErrorAction Sile
         throw "clang.exe was not found, which a build on ARM needs. Install LLVM (winget install LLVM.LLVM)."
     }
     $env:Path += ";$env:LIBCLANG_PATH"
+}
+# Better known before the long build than after it. The "python" that Windows has by itself only opens the
+# Store, so the version is asked for.
+$python = $null
+foreach ($found in Get-Command py, python, python3 -CommandType Application -All -ErrorAction SilentlyContinue) {
+    if ($python) { break }
+    # Windows PowerShell makes an error of what a program writes to stderr, and that would stop here.
+    $ErrorActionPreference = "Continue"
+    $answer = & $found.Source -c "import sys; print(sys.version_info >= (3, 8))" 2>$null
+    $ErrorActionPreference = "Stop"
+    if ("$answer".Trim() -eq "True") { $python = $found.Source }
+}
+if (-not $python) {
+    throw "Python 3.8 or later was not found. It collects the notices of others. Install it (winget install Python.Python.3.13)."
 }
 # Without this the program needs the Visual C++ runtime, which a new Windows does not have, and
 # neither does the camera service that loads the component.
@@ -68,6 +82,10 @@ if ($imported.Count -gt 0) {
     $names = ($imported | ForEach-Object { $_.Value.Trim([char]0) } | Sort-Object -Unique) -join ", "
     throw "rizzy-deck.exe imports $names, so it does not start on the N editions of Windows"
 }
+# The notices of others, for the installer, the zip file and setup.ps1.
+$licenses = Join-Path $release "licenses"
+& $python (Join-Path $root "scripts\make-notices.py") $licenses
+if ($LASTEXITCODE -ne 0) { throw "the notices of others were not collected" }
 Write-Host "Built $program"
 Write-Host "Built $camera"
 if ($SkipInstaller) { return }
@@ -82,7 +100,7 @@ if (-not $iscc) {
     throw "Inno Setup was not found. Install it with: winget install JRSoftware.InnoSetup"
 }
 $version = [regex]::Match((Get-Content (Join-Path $root "Cargo.toml") -Raw), '(?m)^version = "([^"]+)"').Groups[1].Value
-$options = "/DVersion=$version", "/DProgram=$program", "/DCamera=$camera", "/O$release"
+$options = "/DVersion=$version", "/DProgram=$program", "/DCamera=$camera", "/DLicenses=$licenses", "/O$release"
 if ($arm) { $options += "/DArm64" }
 & $iscc @options (Join-Path $PSScriptRoot "rizzy-deck.iss")
 if ($LASTEXITCODE -ne 0) { throw "Inno Setup failed" }

@@ -3,7 +3,8 @@
 #
 #   scripts/build-tarball.sh BINARY FILE.tar.gz
 #
-# Everything is in one folder, named like the file.
+# Everything is in one folder, named like the file. The notices of others are taken from the folder "licenses"
+# beside BINARY, which scripts/make-notices.py writes.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -13,6 +14,16 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 }
 [[ -x "$1" ]] || {
   echo "error: there is no program at $1" >&2
+  exit 1
+}
+LICENSES="$(dirname "$1")/licenses"
+[[ -f "$LICENSES/third-party.txt" ]] || {
+  echo "error: there are no notices in $LICENSES. Make them with: scripts/make-notices.py $LICENSES" >&2
+  exit 1
+}
+LOCK="$(sha256sum <"$ROOT/Cargo.lock")"
+grep -qF "Cargo.lock: ${LOCK%% *}" "$LICENSES/third-party.txt" || {
+  echo "error: the notices in $LICENSES are not of this Cargo.lock. Make them again with: scripts/make-notices.py $LICENSES" >&2
   exit 1
 }
 
@@ -26,10 +37,8 @@ install -Dm644 "$ROOT/packaging/linux/README.txt" "$FOLDER/README.txt"
 install -Dm644 "$ROOT/packaging/linux/rizzy-deck.desktop" "$FOLDER/rizzy-deck.desktop"
 install -Dm644 "$ROOT/packaging/rizzy-deck.svg" "$FOLDER/rizzy-deck.svg"
 install -Dm644 "$ROOT/LICENSE" "$FOLDER/LICENSE"
-for file in "$ROOT"/crates/deck-emoji/data/LICENSE-{UNICODE,ALIASES}.txt \
-  "$ROOT"/crates/deck-layout/data/LICENSE-{TATOEBA,XKB}.txt; do
-  install -Dm644 "$file" "$FOLDER/licenses/$(basename "$file")"
-done
+install -d "$FOLDER/licenses"
+install -m644 "$LICENSES"/* "$FOLDER/licenses"
 
 mkdir -p "$(dirname "$2")"
 tar --create --gzip --file "$2" --directory "$WORK" --owner=0 --group=0 --sort=name "$NAME"

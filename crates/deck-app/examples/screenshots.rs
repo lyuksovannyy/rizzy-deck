@@ -11,7 +11,7 @@
 //! Most images are of solid windows. Those named "glass" have the default look: the window is drawn
 //! translucent, and what a desktop would put behind it (a white, a black and a busy picture,
 //! blurred here as a compositor does) is added afterwards. The round corners, the outline and the
-//! shadow belong to a window of a real desktop and are missing here; see "kwin-*.png".
+//! shadow belong to a window of a real desktop and are missing here; see "kwin-palette.png".
 
 use deck_ai::AiSettings;
 use deck_core::accent::Accent;

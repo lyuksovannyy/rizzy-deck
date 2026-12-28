@@ -1,7 +1,7 @@
 //! The window with what was read; see [`ScanView`]. How it looks is in [`super::render`].
 
 use super::actions::{Act, CodeSituation, Item, Part, TextSituation, for_code, for_text};
-use super::why;
+use super::{source, why};
 use crate::builtin_keys;
 use crate::clipboard::unopened;
 use crate::services::{
@@ -10,6 +10,8 @@ use crate::services::{
 };
 use crate::shell::Wanted;
 use crate::ui::picker::{Choice, Picker, PickerEvent};
+use deck_clipboard::EntryId;
+use deck_palette::query::Config;
 use deck_vision::codes::Code;
 use deck_vision::language::Tag;
 use deck_vision::ocr::TextResult;
@@ -64,7 +66,10 @@ pub enum ScanEvent {
 #[derive(Clone)]
 pub struct Session {
     pub(super) wanted: Wanted,
-    picture: Picture,
+    /// `None` until this window has the keyboard and can see what was copied.
+    picture: Option<Picture>,
+    /// The entry of the clipboard history that the picture is in.
+    entry: Option<EntryId>,
     pub(super) languages: Vec<Tag>,
     /// In place of the one in the settings.
     delivery: Option<Delivery>,
@@ -104,7 +109,26 @@ pub(super) struct FoundCodes {
     pub size: (u32, u32),
 }
 
+impl FoundCodes {
+    /// These, which were found in this picture.
+    pub fn of(picture: &Picture, codes: Vec<Code>) -> Self {
+        Self {
+            thumbnail: (codes.len() > 1).then(|| thumbnail(picture)).flatten(),
+            size: (picture.width(), picture.height()),
+            codes,
+        }
+    }
+}
+
 impl Session {
+    /// Codes that were read already.
+    pub(super) fn of_codes(picture: Picture, found: FoundCodes, languages: Vec<Tag>) -> Self {
+        Self {
+            codes: CodesState::Read(Arc::new(found)),
+            ..Self::new(Wanted::Code, picture, languages, None)
+        }
+    }
+
     /// A picture in which nothing was read yet. `delivery` is what Enter does with a text, if it is not
     /// what the settings say.
     pub fn new(
@@ -114,8 +138,18 @@ impl Session {
         delivery: Option<Delivery>,
     ) -> Self {
         Self {
+            picture: Some(picture),
+            ..Self::of_clipboard(wanted, languages, delivery)
+        }
+    }
+
+    /// The picture that was copied, where only a window of ours that has the keyboard may look at the
+    /// clipboard.
+    pub fn of_clipboard(wanted: Wanted, languages: Vec<Tag>, delivery: Option<Delivery>) -> Self {
+        Self {
             wanted,
-            picture,
+            picture: None,
+            entry: None,
             languages,
             delivery,
             text: TextState::Waiting,
@@ -123,6 +157,11 @@ impl Session {
             keep_lines: None,
             selected: 0,
         }
+    }
+
+    /// Says in which entry of the clipboard history the picture is, if it is in one.
+    pub fn of_entry(self, entry: Option<EntryId>) -> Self {
+        Self { entry, ..self }
     }
 
     pub(super) fn codes(&self) -> &[Code] {
@@ -156,6 +195,19 @@ impl Session {
                 _ => None,
             },
         }
+    }
+
+    /// The file to save, of what is shown now, and the name to suggest for it.
+    pub fn file(&self, cx: &App) -> Option<(&'static str, Vec<u8>)> {
+        let code = self.code().filter(|_| self.wanted == Wanted::Code);
+        Some(match code.map(|code| (&code.payload, &code.bytes)) {
+            Some((Payload::Contact(contact), _)) => {
+                ("Contact.vcf", contact.file.clone().into_bytes())
+            }
+            Some((Payload::Event(event), _)) => ("Event.ics", event.file.clone().into_bytes()),
+            Some((Payload::Binary, bytes)) => ("Scanned data.bin", bytes.clone()),
+            _ => ("Scanned text.txt", self.to_save(cx)?.into_bytes()),
+        })
     }
 }
 
@@ -194,6 +246,8 @@ pub struct ScanView {
     pub(super) problem: Option<SharedString>,
     pub(super) is_revealed: bool,
     pub(super) is_raw: bool,
+    /// Whether the picture was removed from the clipboard history.
+    pub(super) is_removed: bool,
     picked: Option<Picked>,
     pub(super) focus: FocusHandle,
     /// Where the menu of what is selected opens. It never has the keyboard.
@@ -205,7 +259,7 @@ impl EventEmitter<ScanEvent> for ScanView {}
 
 impl ScanView {
     /// Shows a session, and reads what was not read yet.
-    pub fn new(session: Session, _: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(session: Session, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let mut this = Self {
             session,
             shown: SharedString::default(),
@@ -218,6 +272,7 @@ impl ScanView {
             problem: None,
             is_revealed: false,
             is_raw: false,
+            is_removed: false,
             picked: None,
             focus: cx.focus_handle(),
             current: cx.focus_handle(),
@@ -232,13 +287,55 @@ impl ScanView {
             }
         })
         .detach();
-        match (this.session.wanted, &this.session.text, &this.session.codes) {
-            (Wanted::Text, TextState::Waiting, _) => this.read(cx),
-            (_, _, CodesState::Waiting) => this.look(cx),
-            _ => {}
+        match this.session.picture {
+            Some(_) => this.begin(cx),
+            None if window.is_window_active() => this.take_copied(cx),
+            None => {
+                cx.observe_window_activation(window, |this, window, cx| {
+                    let is_waiting = this.session.picture.is_none() && this.reading.is_none();
+                    if is_waiting && window.is_window_active() {
+                        this.take_copied(cx);
+                    }
+                })
+                .detach();
+            }
         }
         this.update_text(cx);
         this
+    }
+
+    /// Reads what was not read yet.
+    fn begin(&mut self, cx: &mut Context<Self>) {
+        match (self.session.wanted, &self.session.text, &self.session.codes) {
+            (Wanted::Text, TextState::Waiting, _) => self.read(cx),
+            (_, _, CodesState::Waiting) => self.look(cx),
+            _ => {}
+        }
+    }
+
+    /// Takes the picture that was copied, and reads it.
+    fn take_copied(&mut self, cx: &mut Context<Self>) {
+        let item = cx.read_from_clipboard();
+        let picture = cx.background_spawn(async move { source::of_item(item) });
+        self.reading = Some(cx.spawn(async move |this, cx| {
+            let picture = picture.await;
+            // Fails when the window was closed meanwhile.
+            let _ = this.update(cx, |this, cx| match picture {
+                Ok(picture) => {
+                    this.session.picture = Some(picture);
+                    this.begin(cx);
+                }
+                Err(reason) => {
+                    let reason = SharedString::from(reason);
+                    this.session.codes = CodesState::Failed(reason.clone());
+                    this.session.text = TextState::Failed {
+                        reason,
+                        needs_setup: false,
+                    };
+                    cx.notify();
+                }
+            });
+        }));
     }
 
     /// Gives it the keyboard.
@@ -274,10 +371,13 @@ impl ScanView {
     }
 
     fn read(&mut self, cx: &mut Context<Self>) {
+        let Some(picture) = self.session.picture.clone() else {
+            return;
+        };
         self.session.text = TextState::Waiting;
         self.problem = None;
         self.looking = None;
-        let (picture, languages) = (self.session.picture.clone(), self.session.languages.clone());
+        let languages = self.session.languages.clone();
         let reading = Services::global(cx).scan.read_text(picture, languages);
         self.reading = follow(reading, cx, |this, read, cx| {
             this.session.text = match read {
@@ -300,13 +400,10 @@ impl ScanView {
     }
 
     fn look(&mut self, cx: &mut Context<Self>) {
-        let picture = self.session.picture.clone();
-        let reading =
-            (Services::global(cx).scan).read_codes(picture, |picture, codes| FoundCodes {
-                thumbnail: (codes.len() > 1).then(|| thumbnail(picture)).flatten(),
-                size: (picture.width(), picture.height()),
-                codes,
-            });
+        let Some(picture) = self.session.picture.clone() else {
+            return;
+        };
+        let reading = (Services::global(cx).scan).read_codes(picture, FoundCodes::of);
         self.looking = follow(reading, cx, |this, found, cx| {
             this.session.codes = match found {
                 Ok(found) => CodesState::Read(Arc::new(found)),
@@ -364,7 +461,7 @@ impl ScanView {
                     delivery,
                     has_text: !text.is_empty(),
                     keeps_lines: joined,
-                    is_reading: self.is_reading(),
+                    can_read: self.can_read_again(),
                     has_code: !self.session.codes().is_empty(),
                 })
             }
@@ -374,11 +471,17 @@ impl ScanView {
                     is_revealed: self.is_revealed,
                     is_raw: self.is_raw,
                     has_text: !matches!(self.session.text, TextState::Waiting),
+                    has_entry: self.session.entry.is_some(),
                 };
                 let code = self.session.code();
                 code.map_or_else(Vec::new, |code| for_code(code, now))
             }
         }
+    }
+
+    /// Whether there is a picture that is not being read now.
+    pub(super) fn can_read_again(&self) -> bool {
+        self.session.picture.is_some() && !self.is_reading()
     }
 
     pub(super) fn perform(&mut self, act: Act, window: &mut Window, cx: &mut Context<Self>) {
@@ -406,16 +509,21 @@ impl ScanView {
                 }
                 self.copy(part, cx);
             }
-            Act::OpenLink => {
-                let Some(Payload::Link(link)) = self.session.code().map(|code| &code.payload)
+            Act::Open => {
+                if let Some(address) = self.session.code().and_then(address_of) {
+                    self.open(&address, cx);
+                }
+            }
+            Act::Search => {
+                let Some(Payload::Product(number)) = self.session.code().map(|code| &code.payload)
                 else {
                     return;
                 };
-                match Services::global(cx).finder.opener().open_url(&link.url) {
-                    Ok(()) => cx.emit(ScanEvent::Dismiss),
-                    // Without the address, which may have a password in it.
-                    Err(error) => {
-                        self.problem = Some(crate::services::sentence(&unopened(error)).into());
+                let config = Config::new(Services::global(cx).settings.get());
+                match config.default_engine() {
+                    Some(engine) => self.open(&engine.search_url(number), cx),
+                    None => {
+                        self.problem = Some("Every search engine is off in the settings.".into());
                     }
                 }
             }
@@ -433,6 +541,14 @@ impl ScanView {
             }
             Act::ReadAgain => self.open_picker(true, window, cx),
             Act::SaveAs => cx.emit(ScanEvent::Save),
+            Act::RemoveEntry => {
+                let engine = Services::global(cx).clipboard.engine();
+                if let (Some(entry), Ok(engine)) = (self.session.entry.take(), engine) {
+                    // Its file goes with what is returned, as nobody brings it back.
+                    drop(engine.remove(&[entry]));
+                    self.is_removed = true;
+                }
+            }
             Act::ShowCode => self.show(Wanted::Code, window, cx),
             Act::ShowText => self.show(Wanted::Text, window, cx),
         }
@@ -460,11 +576,20 @@ impl ScanView {
         }
     }
 
+    fn open(&mut self, address: &str, cx: &mut Context<Self>) {
+        match Services::global(cx).finder.opener().open_url(address) {
+            Ok(()) => cx.emit(ScanEvent::Dismiss),
+            // Without the address, which may have a password in it.
+            Err(error) => {
+                self.problem = Some(crate::services::sentence(&unopened(error)).into());
+            }
+        }
+    }
+
     fn copy(&mut self, part: Part, cx: &mut Context<Self>) {
         let Some((text, is_secret)) = part_of(self.session.code(), part) else {
             return;
         };
-        let text = text.to_owned();
         // In front of the closing of the window, which is deferred, too: some desktops let only the
         // focused window copy.
         cx.defer(move |cx| match is_secret {
@@ -725,16 +850,43 @@ fn follow<T: 'static>(
 }
 
 /// A part of a code, and whether it is a secret.
-fn part_of(code: Option<&Code>, part: Part) -> Option<(&str, bool)> {
+fn part_of(code: Option<&Code>, part: Part) -> Option<(String, bool)> {
     let code = code?;
-    Some(match (&code.payload, part) {
-        (Payload::Link(link), Part::Whole) => (&link.url, false),
-        (Payload::Wifi(wifi), Part::Secret) => (wifi.password.as_ref()?.reveal(), true),
-        (Payload::Wifi(wifi), Part::Network) => (&wifi.network, false),
-        (Payload::OneTimePassword(otp), Part::Secret) => (otp.key.as_ref()?.reveal(), true),
-        (_, Part::Whole) => (&code.text, code.payload.is_secret()),
+    let secret = match (&code.payload, part) {
+        (Payload::Wifi(wifi), Part::Secret) => Some(wifi.password.as_ref()?),
+        (Payload::OneTimePassword(otp), Part::Secret) => Some(otp.key.as_ref()?),
+        _ => None,
+    };
+    if let Some(secret) = secret {
+        return Some((secret.reveal().to_owned(), true));
+    }
+    let text = match (&code.payload, part) {
+        (Payload::Link(link), Part::Whole) => link.url.clone(),
+        (Payload::Wifi(wifi), Part::Network) => wifi.network.clone(),
+        (Payload::Mail(mail), Part::Whole) => mail.to.join(", "),
+        (Payload::Mail(mail), Part::Body) => mail.body.clone(),
+        (Payload::Phone(phone), Part::Whole) => phone.number.clone(),
+        (Payload::Message(message), Part::Whole) => message.number.clone(),
+        (Payload::Message(message), Part::Body) => message.body.clone(),
+        (Payload::Place(place), Part::Whole) => place.coordinates(),
+        (Payload::Contact(contact), Part::Whole) => contact.text(),
+        (Payload::Event(event), Part::Whole) => event.text(),
+        (_, Part::Whole) => return Some((code.text.clone(), code.payload.is_secret())),
         _ => return None,
-    })
+    };
+    Some((text, false))
+}
+
+/// What opens the application that a code is for. Never an address of a kind that is not known here.
+fn address_of(code: &Code) -> Option<String> {
+    match &code.payload {
+        Payload::Link(link) => Some(link.url.clone()),
+        Payload::Mail(mail) => Some(mail.address()),
+        Payload::Phone(phone) => Some(phone.address()),
+        Payload::Message(message) => Some(message.address()),
+        Payload::Place(place) => Some(place.address()),
+        _ => None,
+    }
 }
 
 /// The languages to read in: one of those that are ready alone, or one more.
