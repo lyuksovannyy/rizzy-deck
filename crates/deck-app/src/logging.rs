@@ -107,13 +107,19 @@ pub fn init(paths: &Paths) {
 }
 
 /// Whether the message of a panic on this thread stays out of the log, because it may quote what was
-/// read in a picture of the user.
+/// read in a picture of the user, or a song they listen to.
 fn is_private(thread: Option<&str>) -> bool {
-    thread.is_some_and(|name| [deck_vision::codes::THREAD, SCAN_THREAD].contains(&name))
+    const PRIVATE: [&str; 4] = [
+        deck_vision::codes::THREAD,
+        SCAN_THREAD,
+        deck_songs::THREAD,
+        deck_songs::ASK_THREAD,
+    ];
+    thread.is_some_and(|name| PRIVATE.contains(&name))
 }
 
 fn private_panic(place: &str) -> String {
-    format!("the reader of pictures failed at {place}; what it said is left out")
+    format!("something that reads private content failed at {place}; what it said is left out")
 }
 
 /// Whether [`init`] was called, so that errors reach the error output through the log.
@@ -212,6 +218,12 @@ mod tests {
     fn what_was_read_in_a_picture_is_in_no_message() {
         assert!(is_private(Some(deck_vision::codes::THREAD)) && is_private(Some(SCAN_THREAD)));
         assert!(!is_private(Some("main")) && !is_private(None));
+    }
+
+    #[test]
+    fn a_song_that_is_recognized_is_in_no_message() {
+        // By their names in the design, so that a renamed thread is noticed.
+        assert!(is_private(Some("songs")) && is_private(Some("songs-ask")));
     }
 
     #[test]
