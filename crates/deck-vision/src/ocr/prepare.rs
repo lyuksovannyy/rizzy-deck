@@ -1,12 +1,16 @@
 //! Making a picture of a screen one that Tesseract reads well: dark letters on light ground, about as
 //! large as in a scan of a page.
+//!
+//! Tesseract could decide by itself what is ink in each place (its `thresholding_method`). With both dark
+//! and light parts in a picture it still reads one of them only, so that is done here.
 
 use super::OcrError;
 use crate::Area;
 use crate::codes::with_border;
 use image::codecs::png::{CompressionType, FilterType as PngFilter, PngEncoder};
 use image::imageops::{self, FilterType};
-use image::{ExtendedColorType, GrayImage, ImageEncoder as _};
+use image::{ExtendedColorType, GrayImage, ImageEncoder as _, Luma};
+use std::sync::Arc;
 
 /// The border around the picture: letters at the very edge are missed.
 const BORDER: u32 = 10;
@@ -16,7 +20,7 @@ const LONGEST: u32 = 32_767 - 2 * BORDER;
 /// A picture for Tesseract.
 pub(super) struct Prepared {
     /// The file.
-    pub png: Vec<u8>,
+    pub png: Arc<[u8]>,
     scale: u32,
     size: (u32, u32),
 }
@@ -39,8 +43,11 @@ pub(super) fn prepare(mut grey: GrayImage) -> Result<Prepared, OcrError> {
     if size.0.max(size.1) > LONGEST {
         return Err(failed("the picture is too long".into()));
     }
+    if is_mixed(&grey) {
+        grey = even(&flat(&grey));
+    }
     // There is more ground than letters.
-    let mut ground = median(&grey);
+    let mut ground = median(grey.as_raw().iter().copied());
     if ground < 128 {
         imageops::invert(&mut grey);
         ground = 255 - ground;
@@ -60,7 +67,108 @@ pub(super) fn prepare(mut grey: GrayImage) -> Result<Prepared, OcrError> {
             ExtendedColorType::L8,
         )
         .map_err(|error| failed(error.to_string()))?;
-    Ok(Prepared { png, scale, size })
+    Ok(Prepared {
+        png: png.into(),
+        scale,
+        size,
+    })
+}
+
+/// Puts everything on a white ground: how dark a pixel is then says how different it is from what is around
+/// it. So bright letters on a dark window and dark ones on a light page both become dark ones on white.
+fn flat(grey: &GrayImage) -> GrayImage {
+    /// The ground is looked for once for so many pixels in each direction, in this distance around them, and
+    /// in every so many of those. A line of a letter has to be thinner than the distance.
+    const STEP: u32 = 4;
+    const AROUND: u32 = 16;
+    const EVERY: usize = 2;
+    let (width, height) = grey.dimensions();
+    let (columns, rows) = (width.div_ceil(STEP), height.div_ceil(STEP));
+    let ground: Vec<u8> = (0..rows)
+        .flat_map(|row| (0..columns).map(move |column| (column, row)))
+        .map(|(column, row)| {
+            let span = |at: u32, side: u32| {
+                let middle = (at * STEP + STEP / 2).min(side - 1);
+                (middle.saturating_sub(AROUND)..(middle + AROUND + 1).min(side)).step_by(EVERY)
+            };
+            let across = span(column, width);
+            let pixels = span(row, height)
+                .flat_map(|y| across.clone().map(move |x| (x, y)))
+                .map(|(x, y)| grey.get_pixel(x, y).0[0]);
+            median(pixels)
+        })
+        .collect();
+    GrayImage::from_fn(width, height, |x, y| {
+        let value = grey.get_pixel(x, y).0[0];
+        let (column, row) = (x / STEP, y / STEP);
+        // Where two grounds meet, the nearer one in brightness is that of the pixel. Otherwise the border
+        // between them would be a line of ink.
+        let differences = [
+            (column, row),
+            (column.saturating_sub(1), row),
+            ((column + 1).min(columns - 1), row),
+            (column, row.saturating_sub(1)),
+            (column, (row + 1).min(rows - 1)),
+        ]
+        .map(|(column, row)| value.abs_diff(ground[(row * columns + column) as usize]));
+        Luma([255 - differences.into_iter().min().unwrap_or(0)])
+    })
+}
+
+/// Makes the letters equally dark everywhere, or the faint ones of one part would be ground beside the
+/// black ones of another.
+fn even(flat: &GrayImage) -> GrayImage {
+    /// How large the parts are that are looked at together with those around them.
+    const PART: u32 = 32;
+    /// What is fainter than this stays faint: it is no letter.
+    const LEAST: u8 = 48;
+    let (width, height) = flat.dimensions();
+    let (columns, rows) = (width.div_ceil(PART), height.div_ceil(PART));
+    let mut darkest = GrayImage::new(columns, rows);
+    for (x, y, value) in flat.enumerate_pixels() {
+        let part = darkest.get_pixel_mut(x / PART, y / PART);
+        part.0[0] = part.0[0].max(255 - value.0[0]);
+    }
+    let around = GrayImage::from_fn(columns, rows, |column, row| {
+        let span = |at: u32, count: u32| at.saturating_sub(1)..(at + 2).min(count);
+        let parts = span(row, rows).flat_map(|y| span(column, columns).map(move |x| (x, y)));
+        let values = parts.map(|(x, y)| darkest.get_pixel(x, y).0[0]);
+        Luma([values.max().unwrap_or(0).max(LEAST)])
+    });
+    GrayImage::from_fn(width, height, |x, y| {
+        let ink = u32::from(255 - flat.get_pixel(x, y).0[0]);
+        let most = u32::from(around.get_pixel(x / PART, y / PART).0[0]);
+        // Never more than 255, as it is a part of the most.
+        Luma([255 - (ink * 255 / most) as u8])
+    })
+}
+
+/// Whether a good part of the picture has a dark ground and another one a light one, such as a window in
+/// front of another, or a page with a dark bar.
+fn is_mixed(grey: &GrayImage) -> bool {
+    /// How many fields there are at most in a row and in a column, and how small they may be.
+    const FIELDS: u32 = 12;
+    const LEAST: u32 = 16;
+    /// How much of the picture has to be of either kind: one field of this many.
+    const PART: usize = 8;
+    let (width, height) = grey.dimensions();
+    let count = |side: u32| (side / LEAST).clamp(1, FIELDS);
+    let (columns, rows) = (count(width), count(height));
+    let (mut dark, mut light) = (0, 0);
+    for row in 0..rows {
+        for column in 0..columns {
+            let (x, y) = (column * width / columns, row * height / rows);
+            let (right, bottom) = ((column + 1) * width / columns, (row + 1) * height / rows);
+            let field = imageops::crop_imm(grey, x, y, right - x, bottom - y).to_image();
+            // In a field, too, there is more ground than letters.
+            match median(field.into_raw().into_iter()) {
+                0..=100 => dark += 1,
+                156..=255 => light += 1,
+                _ => {}
+            }
+        }
+    }
+    dark.min(light) * PART >= (columns * rows) as usize
 }
 
 impl Prepared {
@@ -83,12 +191,14 @@ impl Prepared {
     }
 }
 
-fn median(grey: &GrayImage) -> u8 {
-    let mut counts = [0_u64; 256];
-    for value in grey.as_raw() {
-        counts[usize::from(*value)] += 1;
+/// White if there is nothing.
+fn median(values: impl Iterator<Item = u8>) -> u8 {
+    let (mut counts, mut all) = ([0_u32; 256], 0_u32);
+    for value in values {
+        counts[usize::from(value)] += 1;
+        all += 1;
     }
-    let half = grey.as_raw().len() as u64 / 2;
+    let half = all / 2;
     let mut sum = 0;
     let found = counts.iter().position(|count| {
         sum += count;
@@ -100,7 +210,6 @@ fn median(grey: &GrayImage) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use image::Luma;
 
     fn read(png: &[u8]) -> GrayImage {
         image::load_from_memory(png).unwrap().into_luma8()
@@ -120,6 +229,39 @@ mod tests {
         );
         assert_eq!(image.get_pixel(100, 60).0, [225]);
         assert!(image.get_pixel(10 + 16, 10 + 16).0[0] < 60, "the letter");
+    }
+
+    #[test]
+    fn dark_beside_light_is_noticed() {
+        let halves = |share: u32| {
+            GrayImage::from_fn(400, 300, |_, y| {
+                Luma([if y * 100 < 300 * share { 30 } else { 240 }])
+            })
+        };
+        assert!(is_mixed(&halves(50)) && is_mixed(&halves(20)));
+        // A line at the edge, or nothing of it.
+        assert!(!is_mixed(&halves(5)) && !is_mixed(&halves(0)) && !is_mixed(&halves(100)));
+        assert!(!is_mixed(&GrayImage::new(1, 1)));
+
+        // A letter on each half. The border between the halves disappears.
+        let mut page = halves(50);
+        page.put_pixel(100, 40, Luma([130]));
+        page.put_pixel(100, 260, Luma([130]));
+        let page = flat(&page);
+        for y in [40, 260] {
+            assert!(page.get_pixel(100, y).0[0] < 160);
+        }
+        let ground = page.as_raw().iter().filter(|value| **value == 255).count();
+        assert_eq!(ground, 400 * 300 - 2);
+        // Now both letters are black, and what is hardly there is not.
+        let mut page = GrayImage::from_pixel(400, 300, Luma([255]));
+        page.put_pixel(100, 40, Luma([0]));
+        page.put_pixel(100, 260, Luma([195]));
+        page.put_pixel(300, 150, Luma([250]));
+        let page = even(&page);
+        let of = |x, y| page.get_pixel(x, y).0[0];
+        assert_eq!((of(100, 40), of(100, 260), of(0, 0)), (0, 0, 255));
+        assert!(of(300, 150) > 220);
     }
 
     #[test]

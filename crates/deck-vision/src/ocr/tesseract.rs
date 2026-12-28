@@ -2,17 +2,23 @@
 //!
 //! It gets the picture as a file on its input and answers with a table of words, so nothing is
 //! written to the disk. On Windows and macOS this was not run yet.
+//!
+//! It is first told that there is one block of text, which is best for a part of a screen. If that gives
+//! little, it is asked to find the blocks itself, and the better answer counts.
 
 use super::layout::{Line, Word};
 use super::prepare::{Prepared, prepare};
 use super::process::{Output, run};
+use super::tessdata::{self, DownloadError, Folders, SOURCE};
 use super::{
     Engine, EngineStatus, LanguageState, Languages, OcrError, TextReader, TextResult, advice,
 };
 use crate::language::{Language, Tag};
 use crate::picture::Picture;
 use crate::{Area, Cancel};
-use std::path::PathBuf;
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// How long reading may take.
@@ -21,14 +27,50 @@ const READ_LIMIT: Duration = Duration::from_secs(30);
 const ASK_LIMIT: Duration = Duration::from_secs(10);
 /// A word alone on its line that the program is less sure of was an icon or a line.
 const LEAST_CONFIDENCE: f32 = 30.0;
+/// If it is less sure than this on average, it is asked again in another way.
+const GOOD_CONFIDENCE: f32 = 60.0;
 /// The most characters of its messages that are passed on.
 const MOST_DETAIL: usize = 200;
+
+/// How Tesseract is to take a page apart (`--psm`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Page {
+    /// It is one block of text.
+    OneBlock = 6,
+    /// It has blocks that are to be found, such as columns.
+    Blocks = 3,
+}
 
 /// Reads text with Tesseract.
 #[derive(Debug, Clone, Default)]
 pub struct Tesseract {
     /// `None` to look for it each time.
     program: Option<PathBuf>,
+    /// Where the data is that this application gets itself; `None` if it gets none.
+    folders: Option<Folders>,
+    /// Where it gets it, instead of [`SOURCE`].
+    source: Option<String>,
+}
+
+/// What is there of Tesseract.
+struct Installed {
+    program: PathBuf,
+    /// The languages that it finds the data of itself.
+    system: Vec<Tag>,
+    /// Those that are in the folder of this application.
+    own: Vec<Tag>,
+    /// Where Tesseract has its data, if it says so.
+    folder: Option<PathBuf>,
+}
+
+impl Installed {
+    fn ready(&self) -> Vec<Tag> {
+        let is_there = |tag: &Tag| self.system.contains(tag) || self.own.contains(tag);
+        let all = Language::all()
+            .iter()
+            .map(|language| Tag::new(language.tag));
+        all.filter(is_there).collect()
+    }
 }
 
 impl Tesseract {
@@ -41,6 +83,25 @@ impl Tesseract {
     pub fn at(program: PathBuf) -> Self {
         Self {
             program: Some(program),
+            ..Self::default()
+        }
+    }
+
+    /// Lets it [download](TextReader::download) data for languages into a folder "tessdata" in `data`. In
+    /// `cache` it puts together what comes from there and from the system, as Tesseract looks into one
+    /// folder only.
+    pub fn with_folders(self, data: &Path, cache: &Path) -> Self {
+        Self {
+            folders: Some(Folders::new(data, cache)),
+            ..self
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_source(self, source: String) -> Self {
+        Self {
+            source: Some(source),
+            ..self
         }
     }
 
@@ -55,15 +116,40 @@ impl Tesseract {
         }
     }
 
-    /// The program, and the languages it has data for.
-    fn look(&self, wanted: &[Tag], cancel: &Cancel) -> Result<(PathBuf, Vec<Tag>), OcrError> {
+    /// The program, and the languages there is data for.
+    fn look(&self, wanted: &[Tag], cancel: &Cancel) -> Result<Installed, OcrError> {
         let program = self.program().ok_or_else(|| self.missing(wanted))?;
         let deadline = Instant::now() + ASK_LIMIT;
-        let output = run(&program, ["--list-langs"], Vec::new(), deadline, cancel)?;
-        if !output.is_success {
+        let output = run(&program, ["--list-langs"], Arc::default(), deadline, cancel)?;
+        let own = self.folders.as_ref().map_or_else(Vec::new, Folders::own);
+        // One that has no data at all may take this for a failure.
+        if !output.is_success && own.is_empty() {
             return Err(failure(&output));
         }
-        Ok((program, languages(&output)))
+        Ok(Installed {
+            system: languages(&output),
+            own,
+            folder: folder(&output),
+            program,
+        })
+    }
+
+    /// The folder to look for these languages in, unless it is where Tesseract looks anyway.
+    fn data_for(&self, used: &[Tag], installed: &Installed) -> Result<Option<PathBuf>, OcrError> {
+        let is_all_in = |there: &[Tag]| used.iter().all(|tag| there.contains(tag));
+        let Some(folders) = &self.folders else {
+            return Ok(None);
+        };
+        if is_all_in(&installed.system) {
+            return Ok(None);
+        }
+        if is_all_in(&installed.own) {
+            return Ok(Some(folders.own.clone()));
+        }
+        let together = folders.together(used, installed.folder.as_deref(), &installed.program);
+        together.map(Some).map_err(|error| OcrError::Failed {
+            detail: format!("the data of the languages could not be put together: {error}"),
+        })
     }
 }
 
@@ -89,6 +175,16 @@ fn languages(output: &Output) -> Vec<Tag> {
     let languages = Language::all().iter();
     let ready = languages.filter(|language| installed.contains(&language.tesseract));
     ready.map(|language| Tag::new(language.tag)).collect()
+}
+
+/// The folder in `List of available languages in "/usr/share/tessdata/" (5):`. Version 4 does not say it.
+fn folder(output: &Output) -> Option<PathBuf> {
+    let text = [&output.stdout[..], b"\n", &output.stderr].concat();
+    let text = String::from_utf8_lossy(&text);
+    let title = text.lines().find(|line| line.starts_with("List of"))?;
+    let (_, rest) = title.split_once(" in \"")?;
+    let (folder, _) = rest.rsplit_once('"')?;
+    Some(folder.into())
 }
 
 /// `tesseract 5.5.6`, or `tesseract v5.3.0.20221214`.
@@ -120,13 +216,14 @@ impl TextReader for Tesseract {
 
     fn status(&self) -> Result<EngineStatus, OcrError> {
         let cancel = Cancel::new();
-        let (program, ready) = self.look(&[], &cancel)?;
+        let installed = self.look(&[], &cancel)?;
         let deadline = Instant::now() + ASK_LIMIT;
-        let output = run(&program, ["--version"], Vec::new(), deadline, &cancel)?;
+        let program = &installed.program;
+        let output = run(program, ["--version"], Arc::default(), deadline, &cancel)?;
         Ok(EngineStatus {
             engine: Engine::Tesseract,
             version: version(&output),
-            ready,
+            ready: installed.ready(),
         })
     }
 
@@ -141,21 +238,70 @@ impl TextReader for Tesseract {
             _ => return Err(OcrError::NoLanguageChosen),
         };
         let deadline = Instant::now() + READ_LIMIT;
-        let (program, ready) = self.look(wanted, cancel)?;
-        let (used, left_out) = sort_out(wanted, &ready)?;
-        let mut prepared = prepare(picture.grey())?;
-        let args = arguments(&used);
-        let png = std::mem::take(&mut prepared.png);
-        let output = run(&program, args, png, deadline, cancel)?;
-        if !output.is_success {
-            return Err(failure(&output));
-        }
+        let installed = self.look(wanted, cancel)?;
+        let (used, left_out) = sort_out(wanted, &installed.ready())?;
+        let data = self.data_for(&used, &installed)?;
+        let prepared = prepare(picture.grey())?;
+        let pass = |page| {
+            let mut args = arguments(&used, page);
+            if let Some(data) = &data {
+                args.extend(["--tessdata-dir".into(), data.into()]);
+            }
+            let png = prepared.png.clone();
+            let output = run(&installed.program, args, png, deadline, cancel)?;
+            match output.is_success {
+                true => Ok(lines(&String::from_utf8_lossy(&output.stdout), &prepared)),
+                false => Err(failure(&output)),
+            }
+        };
+        let first = pass(Page::OneBlock)?;
+        let lines = match is_good(&first) {
+            true => first,
+            false => better(first, pass(Page::Blocks))?,
+        };
         Ok(TextResult {
             engine: Engine::Tesseract,
-            lines: lines(&String::from_utf8_lossy(&output.stdout), &prepared),
+            lines,
             used,
             left_out,
         })
+    }
+
+    fn download_size(&self, language: &Tag) -> Option<u64> {
+        self.folders.as_ref()?;
+        tessdata::published(language).map(|file| file.size)
+    }
+
+    fn download(
+        &self,
+        language: &Tag,
+        progress: &mut dyn FnMut(u64),
+        cancel: &Cancel,
+    ) -> Result<(), DownloadError> {
+        let folders = self.folders.as_ref().ok_or(DownloadError::NotOffered)?;
+        let source = self.source.as_deref().unwrap_or(SOURCE);
+        folders.download(source, language, progress, cancel)
+    }
+}
+
+/// Whether an answer needs no other one.
+fn is_good(lines: &[Line]) -> bool {
+    let words = lines.iter().flat_map(|line| &line.words);
+    // A word without a number is as sure as it can be told.
+    let sure: Vec<f32> = words.map(|word| word.confidence.unwrap_or(100.0)).collect();
+    !sure.is_empty() && sure.iter().sum::<f32>() / sure.len() as f32 >= GOOD_CONFIDENCE
+}
+
+/// The answer with more words that are likely right. The first one is still there if the second fails.
+fn better(first: Vec<Line>, second: Result<Vec<Line>, OcrError>) -> Result<Vec<Line>, OcrError> {
+    let sure = |lines: &[Line]| {
+        let words = lines.iter().flat_map(|line| &line.words);
+        words.filter(|word| !word.is_doubtful()).count()
+    };
+    match second {
+        Ok(second) if first.is_empty() || sure(&second) > sure(&first) => Ok(second),
+        Err(error) if first.is_empty() || error == OcrError::Cancelled => Err(error),
+        _ => Ok(first),
     }
 }
 
@@ -192,7 +338,7 @@ fn sort_out(
     })
 }
 
-fn arguments(languages: &[Tag]) -> Vec<String> {
+fn arguments(languages: &[Tag], page: Page) -> Vec<OsString> {
     // Only names from our table get here, never what somebody typed.
     let mut languages: Vec<&Language> = languages.iter().filter_map(Tag::language).collect();
     // The first one decides how the page is taken apart. The sort keeps the order of the others.
@@ -202,19 +348,20 @@ fn arguments(languages: &[Tag]) -> Vec<String> {
         .map(|language| language.tesseract)
         .collect();
     let codes = codes.join("+");
+    let page = (page as u8).to_string();
     let args = [
         "-",
         "-",
         "-l",
         &codes,
         "--psm",
-        "6",
+        &page,
         "--dpi",
         "300",
         "-c",
         "tessedit_create_tsv=1",
     ];
-    args.map(str::to_owned).to_vec()
+    args.into_iter().map(OsString::from).collect()
 }
 
 /// The words in Tesseract's table. Its columns are: level, page, block, paragraph, line, word, left,
@@ -310,6 +457,11 @@ mod tests {
         let old = "List of available languages (2):\r\neng\r\nukr\r\n";
         assert_eq!(languages(&output("", old)), tags(&["en", "uk"]));
         assert_eq!(languages(&output("", "")), []);
+        assert_eq!(
+            folder(&output(new, "")),
+            Some("/usr/share/tessdata/".into())
+        );
+        assert_eq!(folder(&output("", old)), None);
         for (text, expected) in [
             ("tesseract 5.5.6\n leptonica-1.87.0\n", Some("5.5.6")),
             ("tesseract v5.3.0.20221214\n", Some("5.3.0.20221214")),
@@ -345,8 +497,48 @@ mod tests {
 
     #[test]
     fn chinese_and_japanese_are_first() {
-        let args = arguments(&tags(&["en", "uk", "ja", "de"]));
+        let args = arguments(&tags(&["en", "uk", "ja", "de"]), Page::OneBlock);
         assert_eq!(args[3], "jpn+eng+ukr+deu");
+        assert_eq!(args[5], "6");
+        assert_eq!(arguments(&tags(&["en"]), Page::Blocks)[5], "3");
+    }
+
+    #[test]
+    fn the_answer_with_more_sure_words_counts() {
+        let answer = |sure: &[f32]| -> Vec<Line> {
+            let area = Area {
+                x: 0,
+                y: 0,
+                width: 1,
+                height: 1,
+            };
+            let word = |confidence: &f32| Word {
+                text: "x".into(),
+                area,
+                confidence: Some(*confidence),
+            };
+            let line = |confidence| Line {
+                words: vec![word(confidence)],
+                starts_paragraph: false,
+            };
+            sure.iter().map(line).collect()
+        };
+        assert!(is_good(&answer(&[90.0, 31.0])));
+        assert!(!is_good(&answer(&[90.0, 20.0])) && !is_good(&[]));
+        let (poor, fine) = (answer(&[90.0, 10.0]), answer(&[70.0, 70.0]));
+        assert!(better(poor.clone(), Ok(fine.clone())) == Ok(fine.clone()));
+        assert!(better(fine.clone(), Ok(poor.clone())) == Ok(fine));
+        // Something is better than nothing, but not than being told to stop.
+        assert!(better(Vec::new(), Ok(answer(&[10.0]))) == Ok(answer(&[10.0])));
+        assert!(better(poor.clone(), Err(OcrError::TimedOut)) == Ok(poor.clone()));
+        assert_eq!(
+            better(Vec::new(), Err(OcrError::TimedOut)),
+            Err(OcrError::TimedOut)
+        );
+        assert_eq!(
+            better(poor, Err(OcrError::Cancelled)),
+            Err(OcrError::Cancelled)
+        );
     }
 
     #[test]

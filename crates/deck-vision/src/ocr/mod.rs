@@ -12,12 +12,14 @@ mod install;
 mod layout;
 mod prepare;
 mod process;
+mod tessdata;
 mod tesseract;
 #[cfg(test)]
 pub(crate) mod tests;
 
 pub use install::{Advice, advice};
 pub use layout::{Line, Word};
+pub use tessdata::{DownloadError, SOURCE};
 pub use tesseract::Tesseract;
 
 use crate::Cancel;
@@ -44,6 +46,23 @@ pub trait TextReader: Send + Sync {
         languages: &Languages,
         cancel: &Cancel,
     ) -> Result<TextResult, OcrError>;
+
+    /// How many bytes [`Self::download`] gets for this language. `None` if it cannot get any.
+    fn download_size(&self, _: &Tag) -> Option<u64> {
+        None
+    }
+
+    /// Gets the data for a language from the internet, checks it, and puts it where the next reading finds
+    /// it, which nothing else does. Only for a user who has just asked for it. `progress` hears how many
+    /// bytes there are so far. After an error or a cancellation nothing is left of it.
+    fn download(
+        &self,
+        _: &Tag,
+        _progress: &mut dyn FnMut(u64),
+        _: &Cancel,
+    ) -> Result<(), DownloadError> {
+        Err(DownloadError::NotOffered)
+    }
 }
 
 /// A program or a part of the system that reads text.

@@ -28,8 +28,13 @@ rxing = { version = "0.9.4", default-features = false, features = [
     "pdf417",
     "oned",
 ] }
+sha2 = "0.11"
 thiserror = "2.0"
+# As in `deck-ai`: with the smaller `ring`, which the `rustls` feature would not take.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+ureq = { version = "3.5.2", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
 
 [dev-dependencies]
 ab_glyph = "0.2"
 qrcode = { version = "0.15", default-features = false, features = ["std"] }
+tempfile = "3.27"

@@ -1,4 +1,5 @@
-//! Reads text and codes from pictures, on this machine. No picture, text or code leaves it.
+//! Reads text and codes from pictures, on this machine. No picture, text or code leaves it. The only thing
+//! that uses the network is [`ocr::TextReader::download`], which gets the data for a language.
 //!
 //! | Module | What it is for |
 //! |---|---|
