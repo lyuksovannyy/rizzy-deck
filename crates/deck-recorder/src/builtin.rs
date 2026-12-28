@@ -18,6 +18,8 @@ use deck_core::media::{
     AudioChunk, AudioFormat, MediaClock, PixelFormat, SourceId, VideoFrame, premultiply_alpha,
     video_channel,
 };
+use image::metadata::Orientation;
+use image::{DynamicImage, ImageDecoder as _};
 use parking_lot::Mutex;
 use std::path::Path;
 use std::sync::LazyLock;
@@ -118,7 +120,18 @@ fn load_image(path: &Path) -> Result<VideoFrame, SourceError> {
     let reader = image::ImageReader::open(path)
         .and_then(image::ImageReader::with_guessed_format)
         .map_err(|error| failed(error.to_string()))?;
-    let mut image = reader.decode().map_err(|error| failed(error.to_string()))?;
+    let mut decoder = reader
+        .into_decoder()
+        .map_err(|error| failed(error.to_string()))?;
+    // Only `ImageReader::decode` looks at this itself.
+    image::Limits::default()
+        .reserve(decoder.total_bytes())
+        .map_err(|error| failed(error.to_string()))?;
+    // A photo from a phone says how it is to be turned.
+    let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
+    let mut image =
+        DynamicImage::from_decoder(decoder).map_err(|error| failed(error.to_string()))?;
+    image.apply_orientation(orientation);
     if image.width().max(image.height()) > MAX_IMAGE_SIDE {
         let filter = image::imageops::FilterType::Triangle;
         image = image.resize(MAX_IMAGE_SIDE, MAX_IMAGE_SIDE, filter);
@@ -400,6 +413,20 @@ mod tests {
         std::fs::write(&broken, "no picture").unwrap();
         let broken = SourceSpec::Image { path: broken };
         assert!(matches!(open(&broken), Err(SourceError::Failed(_))));
+    }
+
+    #[test]
+    fn photos_are_upright() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.jpg");
+        image::RgbImage::new(6, 2).save(&path).unwrap();
+        let mut photo = std::fs::read(&path).unwrap();
+        // A note that it is to be turned to the right.
+        let note = b"\xff\xe1\0\x22Exif\0\0MM\0\x2a\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0\x06\0\0\0\0\0\0";
+        photo.splice(2..2, *note);
+        std::fs::write(&path, photo).unwrap();
+        let frame = open(&SourceSpec::Image { path }).unwrap();
+        assert_eq!((frame.width(), frame.height()), (2, 6));
     }
 
     #[test]

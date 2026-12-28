@@ -345,6 +345,20 @@ impl MusicProvider {
         let icon = self.icon.as_deref().map(str::trim);
         icon.filter(|icon| !icon.is_empty()).unwrap_or("music")
     }
+
+    /// The id of the built-in provider whose mark stands for this one. `None` for the user's own providers,
+    /// and for a built-in one that the user gave another icon or another site.
+    pub fn mark(&self) -> Option<&'static str> {
+        let known = BUILT_IN.iter().find(|known| known.0 == self.id)?;
+        let is_same = self.icon_name() == known.3 && site(&self.url) == site(known.2);
+        is_same.then_some(known.0)
+    }
+}
+
+/// The part of an address that says where it leads, such as `https://example.com`.
+fn site(url: &str) -> &str {
+    let end = url.match_indices('/').nth(2);
+    end.map_or(url, |(end, _)| &url[..end])
 }
 
 /// A built-in provider: id, name, address of the search, icon, and whether it is on.
@@ -453,6 +467,28 @@ pub fn is_on_at_first(id: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_built_in_provider_has_a_mark() {
+        for provider in built_in() {
+            assert_eq!(provider.mark(), Some(provider.id.as_str()));
+        }
+        let spotify = built_in().remove(0);
+        let changed = |change: fn(&mut MusicProvider)| {
+            let mut provider = spotify.clone();
+            change(&mut provider);
+            provider.mark()
+        };
+        let other_search =
+            |it: &mut MusicProvider| it.url = "https://open.spotify.com/x/{query}".into();
+        assert_eq!(changed(other_search), Some("spotify"));
+        assert_eq!(changed(|it| it.icon = Some("radio".into())), None);
+        assert_eq!(
+            changed(|it| it.url = "https://example.com/{query}".into()),
+            None
+        );
+        assert_eq!(changed(|it| it.id = "own-spotify".into()), None);
+    }
     use deck_core::text::sentence;
 
     fn built(id: &str) -> MusicProvider {

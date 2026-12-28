@@ -1,6 +1,26 @@
-//! The window in which a song is recognized: the same kind of window as the one of the palette, and it goes
-//! the same way, with Escape or when it loses the focus. The recognition goes on without it then, and the
-//! result comes as a notification.
+//! The window in which a song is recognized. It is a small bar while it listens, and grows into a card with
+//! the result; [`SongView`] does that.
+//!
+//! Unlike the other popups it stays when the user clicks elsewhere or another window gets the focus, and it
+//! stays above the other windows. It goes with Escape, its close button, an action that leads elsewhere, "Stop
+//! Listening", or when the whole application hides its windows. Only if it is gone while the recognition goes
+//! on does the result come as a notification.
+//!
+//! **The keyboard**: it gets it once, when the user opens it, so that Escape and the keys of the result work
+//! at once, as in the other popups. A click elsewhere takes it away, and the window never takes it back by
+//! itself, not even with a result: only a click on it or the command does that. Escape is for it only while it
+//! has the keyboard. There is no global shortcut for that, as it would take the key from the program that the
+//! user is in.
+//!
+//! | System | Above the other windows |
+//! |---|---|
+//! | Wayland with layers (KDE Plasma, Hyprland, Sway, COSMIC) | yes, on the overlay layer, full screen windows included |
+//! | Wayland without (GNOME) | **no**: a normal window, which stays open but can get behind others. Wayland has no way to ask for more |
+//! | X11 | as the window manager likes: it is asked with `_NET_WM_STATE_ABOVE`. Not run yet |
+//! | Windows | yes, a topmost window. A game in exclusive full screen covers it. Not run yet |
+//! | macOS | yes, a panel on the level of popups, on every space. Not run yet |
+//!
+//! It cannot be moved, as a layer has no way for that.
 
 use super::palette_window::{self, Popup};
 use super::{Shell, Slot};
@@ -10,20 +30,19 @@ use crate::songs::{self, SongEvent, SongPlace, SongView};
 use gpui_kit::base::Root;
 use gpui_kit::*;
 
-/// The size, in design pixels.
-const SIZE: (f32, f32) = (520.0, 344.0);
-
 pub(super) const POPUP: Popup = Popup {
     name: "the song window",
     title: "Rizzy Deck song recognition",
-    size: SIZE,
+    size: songs::CARD,
     slot: |shell| &mut shell.songs,
     build,
+    stays: Some(songs::CARD),
 };
 
 /// Opens the window unless it is open. It shows whatever is going on.
 pub fn show_songs(cx: &mut App) {
-    palette_window::show_popup(POPUP, cx);
+    let size = songs::size_for(&Services::global(cx).songs.state());
+    palette_window::show_popup(Popup { size, ..POPUP }, cx);
 }
 
 /// Closes the window if it is open.

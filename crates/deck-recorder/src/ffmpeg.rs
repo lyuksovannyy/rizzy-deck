@@ -57,6 +57,30 @@ impl Finished {
     }
 }
 
+/// The files that a command is told of, as [`without_names`] takes them.
+pub(crate) fn names_in(command: &Command) -> Vec<String> {
+    let args = command.get_args().map(OsStr::to_string_lossy);
+    let names = args.filter_map(|arg| arg.strip_prefix("file:").map(str::to_owned));
+    let mut names: Vec<String> = names.filter(|name| !name.is_empty()).collect();
+    names.sort_unstable_by_key(|name| std::cmp::Reverse(name.len()));
+    names.dedup();
+    names
+}
+
+/// What ffmpeg says, without the names of its files: they are nobody's business in a log, and beside the point for
+/// somebody who has just opened one.
+pub(crate) fn without_names(text: &str, names: &[String]) -> String {
+    let mut text = text.to_owned();
+    for name in names {
+        for kind in ["input file ", "output file ", ""] {
+            for start in ["file:", ""] {
+                text = text.replace(&format!("{kind}{start}{name}"), "the file");
+            }
+        }
+    }
+    text
+}
+
 /// The end of ffmpeg's messages in one line.
 pub(crate) fn last_words<'a>(lines: impl DoubleEndedIterator<Item = &'a str>) -> String {
     let noise = ["SvtMalloc", "Svt[info]", "Conversion failed", "Exiting"];
@@ -263,6 +287,7 @@ fn run(
     )?;
     let tree = Arc::new(tree);
     started(&tree);
+    let names = names_in(command);
     let stdin = child.stdin.take();
     let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
     let end = Instant::now() + limit;
@@ -302,7 +327,7 @@ fn run(
         Ok(Finished {
             ok: status.success(),
             stdout,
-            stderr,
+            stderr: without_names(&stderr, &names),
         })
     })
 }
@@ -384,6 +409,30 @@ mod tests {
             matches!(&error, RecorderError::FfmpegTooOld { version, .. } if version.starts_with("4.4.2"))
         );
         assert!(error.to_string().contains("5.1 or newer"), "{error}");
+    }
+
+    #[test]
+    fn files_are_not_named() {
+        let mut command = command(Path::new("/usr/bin/ffmpeg"));
+        command.args([
+            "-i",
+            "file:/home/you/a.mp4",
+            "-i",
+            "file:/home/you/a.mp4.srt",
+            "-i",
+            "pipe:0",
+        ]);
+        let names = names_in(&command);
+        assert_eq!(names, ["/home/you/a.mp4.srt", "/home/you/a.mp4"]);
+        let without = |text: &str| without_names(text, &names);
+        assert_eq!(
+            without("Error opening input file file:/home/you/a.mp4.srt."),
+            "Error opening the file."
+        );
+        assert_eq!(
+            without("file:/home/you/a.mp4: Invalid data; /home/you/a.mp4: x"),
+            "the file: Invalid data; the file: x"
+        );
     }
 
     #[test]

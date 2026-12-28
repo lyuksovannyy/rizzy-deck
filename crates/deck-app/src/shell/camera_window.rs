@@ -16,6 +16,7 @@ pub(super) const POPUP: Popup = Popup {
     size: SIZE,
     slot: |shell| &mut shell.camera,
     build,
+    stays: None,
 };
 
 /// Opens the window, and the camera with it.

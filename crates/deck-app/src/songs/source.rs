@@ -17,6 +17,8 @@ pub(crate) struct SourceChosen(pub String);
 pub(crate) struct SourceButton {
     chosen: String,
     picker: Option<Entity<Picker>>,
+    /// The most room for the name, in design pixels.
+    room: f32,
 }
 
 impl EventEmitter<SourceChosen> for SourceButton {}
@@ -26,6 +28,7 @@ impl SourceButton {
         let this = Self {
             chosen,
             picker: None,
+            room: 180.0,
         };
         // Its name is known only from the list.
         if this.chosen != WHAT_I_HEAR {
@@ -39,6 +42,12 @@ impl SourceButton {
             .detach();
         }
         this
+    }
+
+    /// Leaves room for what is beside it.
+    pub fn narrow(mut self) -> Self {
+        self.room = 120.0;
+        self
     }
 
     pub fn set_chosen(&mut self, chosen: String, cx: &mut Context<Self>) {
@@ -152,7 +161,7 @@ impl Render for SourceButton {
                     .items_center()
                     .gap(u(8.0))
                     .text_size(u(text::BODY))
-                    .child(div().max_w(u(180.0)).truncate().child(name))
+                    .child(div().max_w(u(self.room)).truncate().child(name))
                     .child(icon("chevron-down", 12.0, tokens.text_tertiary)),
             );
         picker_button(

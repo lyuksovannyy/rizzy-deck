@@ -22,6 +22,7 @@ use choices::Action;
 use deck_core::color::Rgb;
 use deck_core::command::Invocation;
 use deck_core::serde_json::{self, Value};
+use deck_core::settings::{Section, SettingDescriptor};
 use deck_radial::cursor::Shape;
 use deck_radial::{
     Appearance, Cursor, EditError, Icon, ItemId, LibraryChange, MAX_SLOTS, MenuId, PageId, Point,
@@ -31,6 +32,7 @@ use gpui_kit::component::color_picker::{ColorPickerEvent, ColorPickerState};
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::slider::{SliderEvent, SliderState};
 use gpui_kit::*;
+use serde::{Deserialize, Serialize};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -42,6 +44,25 @@ const TYPING_PAUSE: Duration = Duration::from_millis(400);
 const COLUMNS: usize = 6;
 /// How many rows of a list the page keys pass.
 const ROWS: usize = 8;
+
+/// The section "radial_editor" of the settings: how the page was left. It has no descriptors, as it is changed on
+/// the page.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EditorSettings {
+    /// How wide the user made the panel for a slot, in design pixels. A window without that much room shows it
+    /// narrower.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub panel_width: Option<f32>,
+}
+
+impl Section for EditorSettings {
+    const NAME: &'static str = "radial_editor";
+
+    fn descriptors() -> Vec<SettingDescriptor> {
+        Vec::new()
+    }
+}
 
 /// What the panel for the selected slot shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -147,6 +168,11 @@ pub struct RadialPage {
     /// Where the ring is in the window.
     ring_bounds: Rc<Cell<Bounds<Pixels>>>,
     panel: Panel,
+    /// How wide the user made it, and how wide it is drawn, in design pixels.
+    panel_width: Option<f32>,
+    panel_drawn: f32,
+    /// Saves the width after a pause.
+    widening: Option<Task<()>>,
     /// Without room next to the ring, the panel takes the whole page, which somebody has to ask
     /// for: the arrow keys only select.
     is_sheet: bool,
@@ -173,6 +199,7 @@ pub struct RadialPage {
     /// Of the ring, for the arrow keys.
     focus: FocusHandle,
     /// Of the swatches.
+    edge_focus: FocusHandle,
     menu_color_focus: FocusHandle,
     item_color_focus: FocusHandle,
     /// Of the selected menu in the list. The arrow keys take it along.
@@ -311,6 +338,9 @@ impl Page for RadialPage {
             pressed: Rc::default(),
             ring_bounds: Rc::default(),
             panel: Panel::Closed,
+            panel_width: services.settings.get::<EditorSettings>().panel_width,
+            panel_drawn: view::PANEL,
+            widening: None,
             is_sheet: false,
             is_renaming: false,
             removed: None,
@@ -325,6 +355,7 @@ impl Page for RadialPage {
             choice: 0,
             list: UniformListScrollHandle::new(),
             focus: cx.focus_handle(),
+            edge_focus: cx.focus_handle(),
             menu_color_focus: cx.focus_handle(),
             item_color_focus: cx.focus_handle(),
             menu_focus: cx.focus_handle(),
@@ -778,7 +809,30 @@ impl RadialPage {
         self.library = Services::global(cx).radial.library();
     }
 
+    /// The user makes the panel as wide as this.
+    fn widen(&mut self, width: f32, cx: &mut Context<Self>) {
+        self.panel_width = Some(width);
+        self.widening = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(TYPING_PAUSE).await;
+            // Fails when the page is gone, which has saved it then.
+            let _ = this.update(cx, |this, cx| this.save_width(cx));
+        }));
+        cx.notify();
+    }
+
+    fn save_width(&mut self, cx: &App) {
+        if self.widening.take().is_none() {
+            return;
+        }
+        let width = self.panel_width;
+        let settings = &Services::global(cx).settings;
+        if let Err(error) = settings.update::<EditorSettings>(|editor| editor.panel_width = width) {
+            log::error!("the width of the panel is not kept: {error}");
+        }
+    }
+
     fn flush_quietly(&mut self, cx: &mut App) {
+        self.save_width(cx);
         if let Some(((size, _), id)) = self.sizing.take().zip(self.menu.clone()) {
             let sized = Appearance::default().scaled(size);
             let result = change(cx, |library| {

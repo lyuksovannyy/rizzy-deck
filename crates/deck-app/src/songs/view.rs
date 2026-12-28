@@ -1,19 +1,24 @@
 //! The window in which a song is recognized; see [`SongView`]. How it looks is in [`super::render`].
 
 use super::actions::{self, Act, Item, items};
+use super::morph::{Morph, Spin, size_at};
 use super::source::{SourceButton, SourceChosen};
 use crate::bridge;
 use crate::builtin_keys::{self, BuiltinKey};
 use crate::pages::settings;
 use crate::services::{Began, Cover, CoverSize, Request, Services, SongNews, SongState, songs};
 use crate::system::permissions;
+use crate::theme;
 use deck_macos::Permission;
-use deck_songs::{Access, Song, SongSettings};
+use deck_songs::{Access, Song, SongSettings, Stage};
 use gpui_kit::component::menu::ShowContextMenu;
+use gpui_kit::component::window_paddings;
 use gpui_kit::*;
+use std::cell::Cell;
 use std::collections::VecDeque;
+use std::rc::Rc;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// How many bars show how loud it was.
 pub(super) const BARS: usize = 48;
@@ -25,7 +30,8 @@ const FLOOR: f32 = -60.0;
 /// Where it is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SongPlace {
-    /// In a window of its own, which goes as soon as something was done.
+    /// In a window of its own, which goes as soon as the user went elsewhere from it. It is a small bar while it
+    /// listens, and grows into a card for everything else.
     Window,
     /// At the top of the page Songs, which says what is listened to.
     Page,
@@ -61,6 +67,18 @@ pub struct SongView {
     /// Where the menu of the song opens. It never has the keyboard.
     pub(super) current: FocusHandle,
     pub(super) scroll: ScrollHandle,
+    /// Between the bar and the card. Only in the window.
+    pub(super) morph: Morph,
+    pub(super) spin: Spin,
+    /// What was or is being done, also for the bar that is on its way out.
+    pub(super) stage: Stage,
+    /// Whether the disk becomes the cover, or the other way round.
+    pub(super) is_cover: bool,
+    /// Where the cover is in the window, once it was laid out, and where the content of the window begins.
+    pub(super) cover_at: Rc<Cell<Option<Bounds<Pixels>>>>,
+    pub(super) begins_at: Rc<Cell<Point<Pixels>>>,
+    /// The size that the window has or was asked to have.
+    size: Size<Pixels>,
 }
 
 impl EventEmitter<SongEvent> for SongView {}
@@ -77,7 +95,13 @@ impl SongView {
     /// Shows what is going on, from now on.
     pub fn new(place: SongPlace, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let songs = Services::global(cx).songs.clone();
-        let source = cx.new(|cx| SourceButton::new(songs.source(), cx));
+        let source = cx.new(|cx| {
+            let button = SourceButton::new(songs.source(), cx);
+            match place {
+                SongPlace::Window => button.narrow(),
+                SongPlace::Page => button,
+            }
+        });
         cx.subscribe_in(&source, window, |this, _, SourceChosen(id), window, cx| {
             Services::global(cx).songs.listen_to(id.clone());
             this.focus(window, cx);
@@ -102,9 +126,18 @@ impl SongView {
             Services::global(cx).songs.leave(this.turn);
         })
         .detach();
+        let state = songs.state();
+        let running = match state {
+            SongState::Running(stage) => Some(stage),
+            _ => None,
+        };
+        let mut spin = Spin::default();
+        if running.is_some() {
+            spin.start(cx.background_executor().now());
+        }
         Self {
             place,
-            state: songs.state(),
+            state,
             turn: songs.turn(),
             source,
             levels: VecDeque::with_capacity(BARS),
@@ -115,6 +148,13 @@ impl SongView {
             focus: cx.focus_handle(),
             current: cx.focus_handle(),
             scroll: ScrollHandle::new(),
+            morph: Morph::at(if running.is_some() { 0.0 } else { 1.0 }),
+            spin,
+            stage: running.unwrap_or(Stage::Opening),
+            is_cover: false,
+            cover_at: Rc::default(),
+            begins_at: Rc::default(),
+            size: window.viewport_size(),
         }
     }
 
@@ -132,10 +172,29 @@ impl SongView {
     fn look(&mut self, cx: &mut Context<Self>) {
         let songs = Services::global(cx).songs.clone();
         let state = songs.state();
-        let begins = |state: &SongState| matches!(state, SongState::Running(_));
-        if begins(&state) && !begins(&self.state) {
-            self.levels.clear();
-            self.scroll = ScrollHandle::new();
+        let now = cx.background_executor().now();
+        let runs = |state: &SongState| matches!(state, SongState::Running(_));
+        let has_song = |state: &SongState| matches!(state, SongState::Found(_));
+        match (runs(&self.state), runs(&state)) {
+            (false, true) => {
+                self.levels.clear();
+                self.scroll = ScrollHandle::new();
+                self.is_cover = has_song(&self.state);
+                self.spin.start(now);
+            }
+            (true, false) => {
+                self.is_cover = has_song(&state);
+                self.spin.stop(now);
+            }
+            _ => {}
+        }
+        if let SongState::Running(stage) = state {
+            self.stage = stage;
+        }
+        // One that closes stays as it is.
+        if state != SongState::Idle {
+            let share = if runs(&state) { 0.0 } else { 1.0 };
+            self.morph.go_to(share, now, !cx.reduce_motion());
         }
         if state != self.state {
             (self.problem, self.said) = (None, None);
@@ -147,6 +206,41 @@ impl SongView {
             .update(cx, |button, cx| button.set_chosen(source, cx));
         if self.state == SongState::Idle {
             cx.emit(SongEvent::Dismiss);
+        }
+    }
+
+    /// How much of the card there is now. It makes the window as large as that, and sees to the next frame
+    /// while something moves.
+    pub(super) fn share(&mut self, window: &mut Window, cx: &mut Context<Self>) -> f32 {
+        let now = cx.background_executor().now();
+        let end = self.morph.end();
+        let share = match cx.reduce_motion() {
+            true => end,
+            false => self.morph.share(now),
+        };
+        // The shadow is a part of the window where the application draws it.
+        let around = window_paddings(window);
+        let around = size(around.left + around.right, around.top + around.bottom);
+        let wanted = theme::window_size(size_at(share), cx) + around;
+        if wanted != self.size {
+            self.size = wanted;
+            // Not while it is being drawn.
+            window.defer(cx, move |window, _| window.resize(wanted));
+        }
+        if !cx.reduce_motion() && (share != end || matches!(self.state, SongState::Running(_))) {
+            window.request_animation_frame();
+        }
+        if share == end {
+            // Whatever size the desktop gave it.
+            return end;
+        }
+        // The desktop is a moment behind. What is drawn waits for it, or the disk would be outside of the window.
+        let height = |share| theme::window_size(size_at(share), cx).height;
+        let (bar, card) = (height(0.0), height(1.0));
+        let there = (window.viewport_size().height - around.height - bar) / (card - bar);
+        match end > 0.5 {
+            true => share.min(there.max(0.0)),
+            false => share.max(there.min(1.0)),
         }
     }
 
@@ -241,7 +335,7 @@ impl SongView {
         let services = Services::global(cx).clone();
         cx.spawn(async move |this, cx| {
             let Err(error) = opened.await else {
-                // Fails when the browser took the focus, which closes the window as well.
+                // Fails when the user closed it meanwhile.
                 let _ = this.update(cx, |this, cx| this.close_window(cx));
                 return;
             };

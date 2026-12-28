@@ -12,9 +12,9 @@ use crate::shell::page_width;
 use crate::theme::{ActiveTokens as _, color, radius, text, u};
 use crate::ui::{
     DISABLED, EmptyState, EntryMenu as _, EntryMenus as _, Keycaps, ListRow, MoreModifiers,
-    Named as _, PageScaffold, RevealOnTab as _, SearchField, SectionHeader, Segmented,
-    SteadyTooltip as _, Swatches, Switch, Unavailable, UndoBar, Weight, color_button, confirm,
-    does, icon, keyed_danger, keyed_item, page_action, percent,
+    Named as _, PageScaffold, PaneEdge, PaneSide, RevealOnTab as _, SearchField, SectionHeader,
+    Segmented, SteadyTooltip as _, Swatches, Switch, Unavailable, UndoBar, Weight, color_button,
+    confirm, does, icon, keyed_danger, keyed_item, page_action, pane_edge, percent,
 };
 use deck_core::accent::Accent;
 use deck_core::platform::Platform;
@@ -37,13 +37,16 @@ use gpui_kit::component::{Disableable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::cell::Cell;
+use std::ops::RangeInclusive;
 use std::rc::Rc;
 use std::sync::Arc;
 
 /// The width of the column with the menus or the settings of one, in design pixels.
 const MENUS: f32 = 240.0;
-/// The width of the panel for the selected slot, in design pixels.
-const PANEL: f32 = 256.0;
+/// The width of the panel for the selected slot until the user changes it, in design pixels.
+pub(super) const PANEL: f32 = 256.0;
+/// The least and the greatest that the user can make of it. A window may have less room.
+const PANEL_LIMITS: (f32, f32) = (240.0, 520.0);
 /// The space inside the column and the panel, in design pixels.
 const INSET: f32 = 20.0;
 /// The space around the ring, in design pixels.
@@ -103,8 +106,7 @@ enum Room {
 
 impl Room {
     fn of(width: f32) -> Self {
-        // One pixel for each line between two parts.
-        let ring = 2.0 * (ring_side() / 2.0 + f64::from(MARGIN)) as f32 + 1.0;
+        let ring = ring_room();
         if width >= MENUS + PANEL + ring + 1.0 {
             Self::Panel
         } else if width >= MENUS + ring {
@@ -114,10 +116,33 @@ impl Room {
         }
     }
 
-    /// How wide the panel is, in design pixels, if there is something beside it.
-    fn panel(self) -> f32 {
+    /// How wide the panel is until the user changes it, in design pixels, if there is something beside it.
+    fn usual(self) -> f32 {
         if self == Self::Panel { PANEL } else { MENUS }
     }
+}
+
+/// The width that the ring needs with one of the lines beside it, in design pixels.
+fn ring_room() -> f32 {
+    2.0 * (ring_side() / 2.0 + f64::from(MARGIN)) as f32 + 1.0
+}
+
+/// How wide the panel can be in a page of this width. The ring always keeps its room, and the menus do not.
+fn panel_limits(page: f32) -> RangeInclusive<f32> {
+    let (least, greatest) = PANEL_LIMITS;
+    least..=greatest.min(page - ring_room()).max(least)
+}
+
+/// How wide the panel is drawn, and whether the menus are beside the ring as well.
+fn panel_in(room: Room, page: f32, wanted: Option<f32>) -> (f32, bool) {
+    if room == Room::Ring {
+        // As wide as the page, and what is in it as wide as ever.
+        return (room.usual(), false);
+    }
+    let limits = panel_limits(page);
+    let width = (wanted.unwrap_or(room.usual())).clamp(*limits.start(), *limits.end());
+    let has_menus = room == Room::Panel && width + MENUS + ring_room() + 1.0 <= page;
+    (width, has_menus)
 }
 
 /// Whether everything is below the ring and scrolls with it.
@@ -347,6 +372,7 @@ impl RadialPage {
             let is_selected = self.menu.as_ref() == Some(&menu.id);
             let row = ListRow::new(("menu", index), menu.name.clone())
                 .height(ROW)
+                .reveals()
                 .selected(is_selected)
                 .position(index, count)
                 .track_focus(is_selected.then_some(&self.menu_focus))
@@ -1228,9 +1254,9 @@ impl RadialPage {
         let content = match (self.panel, self.item()) {
             (Panel::Actions, _) => self.action_list(cx),
             (Panel::Icons, Some(_)) => self.icon_list(cx),
-            (Panel::Center, _) => self.center_panel(menu, room, cx),
-            (_, Some(item)) => self.item_panel(menu, item, room, cx),
-            _ => self.empty_panel(room, cx),
+            (Panel::Center, _) => self.center_panel(menu, cx),
+            (_, Some(item)) => self.item_panel(menu, item, cx),
+            _ => self.empty_panel(cx),
         };
         let is_beside = room > Room::Ring;
         // A list scrolls by itself and needs a height for that.
@@ -1257,7 +1283,7 @@ impl RadialPage {
             .child(panel)
             .map(|this| {
                 if is_beside {
-                    this.w(u(room.panel())).flex_none()
+                    this.w(u(self.panel_drawn)).flex_none()
                 } else {
                     this.w_full()
                 }
@@ -1266,19 +1292,25 @@ impl RadialPage {
             .when(scrolls, |this| this.vertical_scrollbar(&self.panel_scroll))
     }
 
-    /// The panel beside the ring, which moves over to make room for it. It is also there without
-    /// one, to move the ring back.
-    fn panel_beside(&self, panel: Option<Div>, line: Div, cx: &App) -> impl IntoElement + use<> {
+    /// The panel or the menus beside the ring, which moves over to make room for them. This is also there
+    /// without them, to move the ring back.
+    fn beside_ring(
+        &self,
+        id: &'static str,
+        width: f32,
+        part: Option<Div>,
+        cx: &App,
+    ) -> impl IntoElement + use<> {
         let rem = cx.global::<gpui_kit::component::Theme>().font_size;
-        let wide = u(PANEL).to_pixels(rem) + px(1.0);
-        let share = if panel.is_some() { 1.0 } else { 0.0 };
+        let wide = u(width).to_pixels(rem) + px(1.0);
+        let share = if part.is_some() { 1.0 } else { 0.0 };
         div()
             .flex_none()
             .h_full()
             .overflow_hidden()
-            .children(panel.map(|panel| div().flex().h_full().w(wide).child(line).child(panel)))
+            .children(part.map(|part| part.flex().h_full().w(wide)))
             .with_spring(
-                "panel-room",
+                id,
                 SpringAnimation::new(MAKE_ROOM).to(share),
                 move |this, share| this.w(wide * share.clamp(0.0, 1.0)),
             )
@@ -1317,8 +1349,8 @@ impl RadialPage {
     }
 
     /// The button with the action of an item or the middle.
-    fn action_button(&self, title: String, room: Room, cx: &mut Context<Self>) -> Button {
-        let width = room.panel() - 2.0 * INSET;
+    fn action_button(&self, title: String, cx: &mut Context<Self>) -> Button {
+        let width = self.panel_drawn - 2.0 * INSET;
         choice_button("action", "Action", title.into(), width, cx).on_click(cx.listener(
             |this, _, window, cx| {
                 this.show(Panel::Actions, window, cx);
@@ -1327,8 +1359,8 @@ impl RadialPage {
     }
 
     /// A slot without an item, which the arrow keys can be on.
-    fn empty_panel(&self, room: Room, cx: &mut Context<Self>) -> Div {
-        let button = self.action_button("Choose an action".to_owned(), room, cx);
+    fn empty_panel(&self, cx: &mut Context<Self>) -> Div {
+        let button = self.action_button("Choose an action".to_owned(), cx);
         div()
             .flex()
             .flex_col()
@@ -1337,7 +1369,7 @@ impl RadialPage {
             .child(row("Action", button, None, cx))
     }
 
-    fn center_panel(&self, menu: &RadialMenu, room: Room, cx: &mut Context<Self>) -> Div {
+    fn center_panel(&self, menu: &RadialMenu, cx: &mut Context<Self>) -> Div {
         let commands = &Services::global(cx).commands;
         let title = match &menu.center {
             None => choices::cancel().title,
@@ -1347,7 +1379,7 @@ impl RadialPage {
             Activation::Hold => "Runs when you let go without pointing at an item.",
             Activation::Tap => "Runs when you click in the middle of the ring.",
         };
-        let button = self.action_button(title, room, cx);
+        let button = self.action_button(title, cx);
         div()
             .flex()
             .flex_col()
@@ -1356,13 +1388,7 @@ impl RadialPage {
             .child(row("Action", button, Some(when.into()), cx))
     }
 
-    fn item_panel(
-        &self,
-        menu: &RadialMenu,
-        item: &RadialItem,
-        room: Room,
-        cx: &mut Context<Self>,
-    ) -> Div {
+    fn item_panel(&self, menu: &RadialMenu, item: &RadialItem, cx: &mut Context<Self>) -> Div {
         let tokens = cx.tokens().clone();
         let services = Services::global(cx);
         let command = services.commands.get(item.action.command.as_str());
@@ -1396,9 +1422,8 @@ impl RadialPage {
             let input = self.input(Field::Arguments, "Arguments").font_family(mono);
             row("Arguments", input, None, cx).children(error)
         });
-        let action = self.action_button(title, room, cx);
-        let page =
-            (menu.pages.len() > 1).then(|| row("Page", self.page_of(menu, room, cx), None, cx));
+        let action = self.action_button(title, cx);
+        let page = (menu.pages.len() > 1).then(|| row("Page", self.page_of(menu, cx), None, cx));
         div()
             .flex()
             .flex_col()
@@ -1464,16 +1489,11 @@ impl RadialPage {
     }
 
     /// The page of the selected item. Another one moves it there.
-    fn page_of(
-        &self,
-        menu: &RadialMenu,
-        room: Room,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement + use<> {
+    fn page_of(&self, menu: &RadialMenu, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let this = cx.weak_entity();
         let index = self.page.as_ref().and_then(|page| menu.page_index(page));
         let shown = page_name(menu, index.unwrap_or(0));
-        let width = room.panel() - 2.0 * INSET;
+        let width = self.panel_drawn - 2.0 * INSET;
         choice_button("move-to-page", "Move to page", shown, width, cx).dropdown_menu(
             move |popup, _, cx| match this.upgrade() {
                 Some(this) => pages_menu(popup, &this, cx),
@@ -1797,6 +1817,7 @@ impl RadialPage {
                         .subtitle(action.detail.clone())
                         .icon(action.icon.clone().unwrap_or_else(|| "zap".into()))
                         .height(ROW)
+                        .reveals()
                         .selected(index == choice)
                         .position(index, actions.len())
                         .on_click(move |_, window, cx| {
@@ -2080,6 +2101,8 @@ impl Render for RadialPage {
             }));
 
         let room = Room::of(page_width(window));
+        let (width, has_menus) = panel_in(room, page_width(window), self.panel_width);
+        self.panel_drawn = width;
         let page = if room == Room::Ring {
             page.action(self.menu_picker(&menu, cx))
         } else {
@@ -2155,20 +2178,47 @@ impl Render for RadialPage {
         let stage = stage.child(ring.my_auto()).children(self.warning(cx));
         let bar = self.undo_bar(cx);
         let line = || div().w(px(1.0)).h_full().flex_none().bg(separator);
-        // Without room for both, the ring stays where it is, and the panel is in the column.
-        let (column, panel) = match panel {
-            Some(panel) if room == Room::Column => (panel.into_any_element(), None),
-            panel => (self.column(&menu, room, cx), panel),
+        let this = cx.weak_entity();
+        let edge = |side, cx: &App| {
+            let this = this.clone();
+            let edge = PaneEdge {
+                id: "panel-edge".into(),
+                label: "Width of the panel".into(),
+                focus: self.edge_focus.clone(),
+                side,
+                width,
+                limits: panel_limits(page_width(window)),
+                usual: room.usual(),
+            };
+            let resize = move |width, _: &mut Window, cx: &mut App| {
+                // Fails when the window is closing.
+                let _ = this.update(cx, |this, cx| this.widen(width, cx));
+            };
+            pane_edge(edge, resize, cx)
         };
+        // Without room for both, the ring stays where it is, and the panel is in the column.
+        if room == Room::Column {
+            let (column, line) = match panel {
+                Some(panel) => (panel.into_any_element(), edge(PaneSide::Left, cx)),
+                None => (self.column(&menu, room, cx), line().into_any_element()),
+            };
+            return page.content(
+                (whole.flex())
+                    .child(column)
+                    .child(line)
+                    .child(with_undo(stage.into_any_element(), bar)),
+            );
+        }
+        // A wide panel takes the room of the menus, which are back once it is closed.
+        let column = (panel.is_none() || has_menus)
+            .then(|| div().child(self.column(&menu, room, cx)).child(line()));
+        let panel = panel.map(|panel| div().child(edge(PaneSide::Right, cx)).child(panel));
         page.content(
             whole
                 .flex()
-                .child(column)
-                .child(line())
+                .child(self.beside_ring("menus-room", MENUS, column, cx))
                 .child(with_undo(stage.into_any_element(), bar))
-                .when(room == Room::Panel, |this| {
-                    this.child(self.panel_beside(panel, line(), cx))
-                }),
+                .child(self.beside_ring("panel-room", width, panel, cx)),
         )
     }
 }
@@ -2300,7 +2350,7 @@ impl RenderOnce for SwatchRow {
 
 #[cfg(test)]
 mod tests {
-    use super::{MOVE_KEY, Room, item_hints};
+    use super::{MOVE_KEY, Room, item_hints, panel_in, panel_limits};
     use crate::builtin_keys::{MOVE_ITEM_LEFT, MOVE_ITEM_RIGHT, MOVE_ITEM_TO_NEXT};
     // GPUI has a `test` of its own.
     use core::prelude::v1::test;
@@ -2315,6 +2365,21 @@ mod tests {
         // The window as it opens at first, and the smallest one, without the sidebar.
         assert_eq!(Room::of(880.0), Room::Panel);
         assert_eq!(Room::of(620.0), Room::Column);
+    }
+
+    #[test]
+    fn the_panel_takes_the_room_of_the_menus_but_never_of_the_ring() {
+        // As the window opens at first.
+        assert_eq!(panel_in(Room::Panel, 880.0, None), (256.0, true));
+        assert_eq!(panel_in(Room::Panel, 880.0, Some(400.0)), (400.0, false));
+        assert_eq!(panel_in(Room::Panel, 880.0, Some(900.0)), (503.0, false));
+        assert_eq!(panel_in(Room::Panel, 1400.0, Some(500.0)), (500.0, true));
+        assert_eq!(panel_in(Room::Panel, 1400.0, Some(900.0)), (520.0, true));
+        assert_eq!(panel_in(Room::Panel, 1400.0, Some(20.0)), (240.0, true));
+        // The panel in the column.
+        assert_eq!(panel_in(Room::Column, 700.0, None), (240.0, false));
+        assert_eq!(panel_in(Room::Column, 700.0, Some(400.0)), (323.0, false));
+        assert_eq!(panel_limits(617.0), 240.0..=240.0);
     }
 
     #[test]

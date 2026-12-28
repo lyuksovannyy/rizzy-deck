@@ -15,7 +15,9 @@ use deck_songs::service::QUESTION_VERSION;
 use deck_songs::{History, MusicProvider, ServiceError, Song, SongSettings, fake};
 use gpui_kit::base::Root;
 use gpui_kit::test::TestWindowExt as _;
-use gpui_kit::{App, AppContext as _, HeadlessAppContext, Pixels, Size, Window, px, size};
+use gpui_kit::{
+    AnyWindowHandle, App, AppContext as _, HeadlessAppContext, Pixels, Size, Window, px, size,
+};
 use rizzy_deck::app;
 use rizzy_deck::assets::Assets;
 use rizzy_deck::pages;
@@ -31,6 +33,7 @@ use std::time::{Duration, SystemTime};
 
 type Outcome<T = ()> = Result<T, Box<dyn Error>>;
 
+const FRAME: Duration = Duration::from_millis(20);
 const WINDOW: Size<Pixels> = size(px(1080.0), px(800.0));
 const NARROW: Size<Pixels> = size(px(520.0), px(900.0));
 const SMALL: Size<Pixels> = size(px(560.0), px(620.0));
@@ -81,6 +84,9 @@ fn main() -> Outcome {
     songs.take_time(true);
     popup(&mut cx, &out, "song-listening", &[], begin)?;
     songs.take_time(false);
+    growing(&mut cx, &out, &headless, begin)?;
+    songs.advance(Duration::from_secs(60));
+    songs.know(fake::song());
     popup(&mut cx, &out, "song-found", &[], begin)?;
     let actions = &[rizzy_deck::mod_key!("k")];
     songs.know(fake::song());
@@ -248,6 +254,47 @@ fn popup(
     if !is_wanted(name) {
         return Ok(());
     }
+    let window = open_popup(cx, begin)?;
+    frames(cx, window, 150)?;
+    for key in keys {
+        cx.update_window(window, |_, window, cx| window.press(key, cx))?;
+        frames(cx, window, 75)?;
+    }
+    save_popup(cx, window, out, name)
+}
+
+/// The same window while the bar becomes the card.
+fn growing(
+    cx: &mut HeadlessAppContext,
+    out: &Path,
+    headless: &Headless,
+    begin: impl FnOnce(&mut App),
+) -> Outcome {
+    let name = "song-growing";
+    if !is_wanted(name) {
+        return Ok(());
+    }
+    // The song before, so that its cover is known.
+    let window = open_popup(cx, |cx| begin(cx))?;
+    frames(cx, window, 75)?;
+    headless.songs.advance(Duration::from_secs(60));
+    headless.songs.know(fake::song());
+    let gate = headless.songs.hold();
+    let songs = &headless.services.songs;
+    songs.listen_to(String::new());
+    frames(cx, window, 75)?;
+    drop(gate);
+    while songs.is_running() {
+        std::thread::sleep(FRAME);
+    }
+    frames(cx, window, 5)?;
+    save_popup(cx, window, out, name)
+}
+
+fn open_popup(
+    cx: &mut HeadlessAppContext,
+    begin: impl FnOnce(&mut App),
+) -> Outcome<AnyWindowHandle> {
     cx.update(begin);
     // The window of the application itself: a result that is in none becomes a notification.
     cx.update(shell::show_songs);
@@ -261,19 +308,38 @@ fn popup(
         })
     });
     let window = window.ok_or("no window")?;
-    let settle = |cx: &mut HeadlessAppContext| -> Outcome {
-        for _ in 0..75 {
-            std::thread::sleep(Duration::from_millis(20));
-            cx.run_until_parked();
-            cx.update_window(window, |_, window, cx| window.render_frame(cx))?;
-        }
-        Ok(())
-    };
-    settle(cx)?;
-    for key in keys {
-        cx.update_window(window, |_, window, cx| window.press(key, cx))?;
-        settle(cx)?;
+    cx.update_window(window, |_, window, _| window.activate_window())?;
+    Ok(window)
+}
+
+/// Draws this many frames, and lets what other threads do arrive.
+fn frames(cx: &mut HeadlessAppContext, window: AnyWindowHandle, count: usize) -> Outcome {
+    for _ in 0..count {
+        std::thread::sleep(FRAME);
+        // What moves goes by it.
+        cx.advance_clock(FRAME);
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| {
+            // The desktop would tell of a new size by itself.
+            window.bounds_changed(cx);
+            window.render_frame(cx);
+        })?;
     }
+    Ok(())
+}
+
+/// Takes the picture and closes the window.
+fn save_popup(
+    cx: &mut HeadlessAppContext,
+    window: AnyWindowHandle,
+    out: &Path,
+    name: &str,
+) -> Outcome {
+    // At the size that it asked for last.
+    cx.update_window(window, |_, window, cx| {
+        window.bounds_changed(cx);
+        window.render_frame(cx);
+    })?;
     let path = out.join(format!("{name}.png"));
     cx.capture_screenshot(window)?.save(&path)?;
     cx.update(|cx| {

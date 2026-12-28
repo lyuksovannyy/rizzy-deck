@@ -27,7 +27,7 @@ pub(super) mod studio;
 pub(super) mod text;
 mod thumbs;
 mod undo;
-pub(super) mod widgets;
+pub(crate) mod widgets;
 
 pub(crate) use text::avatar_hash;
 
@@ -1106,11 +1106,6 @@ impl Render for RecorderPage {
             true => content,
             false => self.below_banners(content, cx),
         };
-        let content = div()
-            .size_full()
-            .relative()
-            .child(content)
-            .children(self.render_undo(cx));
         page.child(
             scaffold
                 .toolbar(self.render_toolbar(window, cx))

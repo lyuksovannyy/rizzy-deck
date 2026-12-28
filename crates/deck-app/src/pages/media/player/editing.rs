@@ -23,7 +23,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::ops::Range;
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 /// How many sounds are drawn below the pictures. More would leave no room for the videos.
 const SOUNDS: usize = 6;
@@ -136,6 +136,9 @@ impl RecordingPlayer {
     pub fn why_not_edit(&self) -> Option<&'static str> {
         if self.has_failed() {
             return Some("It cannot be played");
+        }
+        if self.session().is_none() {
+            return Some("Only recordings can be edited");
         }
         let watched = self.watched.and_then(|number| self.edits.version(number));
         let is_lost = watched.is_some_and(|version| version.edit.is_none());
@@ -262,7 +265,7 @@ impl RecordingPlayer {
 
     /// What becomes of the changes.
     fn question(&self, cx: &mut Context<Self>) -> Unsaved {
-        let title = self.session.title(SystemTime::now());
+        let title = self.title();
         let what = match self.edits.base {
             Some(base) => format!("{} of \u{201c}{title}\u{201d}", self.title_of(base)),
             None => format!("\u{201c}{title}\u{201d}"),
@@ -297,7 +300,7 @@ impl RecordingPlayer {
     /// Whether nothing can be changed now: the files that every change counts from are being overwritten, and what
     /// is changed meanwhile would be for files that are gone.
     pub(super) fn is_locked(&self) -> bool {
-        self.is_locked || self.services.exports.is_overwriting(&self.session.folder)
+        self.is_locked || self.services.exports.is_overwriting(self.folder())
     }
 
     /// Locks or unlocks the timeline.
@@ -323,6 +326,7 @@ impl RecordingPlayer {
     pub(super) fn fill_timeline(&mut self, cx: &mut Context<Self>) {
         let marks = self.marks();
         let sounds = self.drawn_sounds();
+        let folder = self.folder().to_owned();
         let (Some(editing), Some(take)) = (&mut self.editing, &self.take) else {
             return;
         };
@@ -337,7 +341,7 @@ impl RecordingPlayer {
             timeline.set_sounds(rows.collect(), cx);
         });
         let (playback, length) = (self.services.playback.clone(), take.length);
-        let (folder, halt) = (self.session.folder.clone(), editing.halt.clone());
+        let halt = editing.halt.clone();
         let timeline = editing.timeline.downgrade();
         editing._sounds = Some(cx.spawn(async move |_, cx| {
             let mut rows: Vec<Sound> = Vec::new();

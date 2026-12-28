@@ -13,8 +13,8 @@ use deck_songs::{Answer, History, ServiceError, Song, SongSettings, SoundError, 
 use gpui_kit::base::Root;
 use gpui_kit::test::{TestEventExt as _, TestWindowExt as _};
 use gpui_kit::{
-    AnyWindowHandle, App, AppContext as _, ElementId, Entity, MouseButton, TestAppContext,
-    VisualTestContext, Window, px, size,
+    AnyWindowHandle, App, AppContext as _, Bounds, ElementId, Entity, MouseButton, Pixels,
+    TestAppContext, VisualTestContext, Window, px, size,
 };
 use menu::Menus;
 use rizzy_deck::mod_key;
@@ -30,6 +30,11 @@ use rizzy_deck::shell::MainWindow;
 use rizzy_deck::songs::SongView;
 use serde_json::json;
 use std::time::Duration;
+
+/// Longer than the bar takes to become the card.
+const ANIMATION: Duration = Duration::from_millis(400);
+const BAR: (f32, f32) = (440.0, 126.0);
+const CARD: (f32, f32) = (520.0, 344.0);
 
 const PICTURE: &str = "https://images.example.com/paper-boats/400x400cc.jpg";
 
@@ -99,7 +104,33 @@ impl<'a> Test<'a> {
     }
 
     fn found(&mut self) -> AnyWindowHandle {
-        self.window_with("the song", |state| matches!(state, SongState::Found(_)))
+        let window = self.window_with("the song", |state| matches!(state, SongState::Found(_)));
+        self.pass(ANIMATION);
+        self.act(window, |_, _| {});
+        window
+    }
+
+    /// Lets time pass for what is drawn.
+    fn pass(&mut self, time: Duration) {
+        self.cx.executor().advance_clock(time);
+        self.cx.run_until_parked();
+    }
+
+    /// The desktop closes the window, for example with its screen. That is no action of the user.
+    fn lose(&mut self, window: AnyWindowHandle) {
+        self.act(window, |window, _| window.remove_window());
+        self.gone();
+    }
+
+    /// The place of an element.
+    fn bounds(&mut self, window: AnyWindowHandle, id: &'static str) -> Bounds<Pixels> {
+        self.act(window, |window, _| window.find(id).bounds())
+    }
+
+    /// The size of the window. It has no shadow here.
+    fn size(&mut self, window: AnyWindowHandle) -> (f32, f32) {
+        let size = self.act(window, |window, _| window.viewport_size());
+        (size.width.into(), size.height.into())
     }
 
     /// Waits until the window is gone.
@@ -116,14 +147,22 @@ impl<'a> Test<'a> {
         window: AnyWindowHandle,
         act: impl FnOnce(&mut Window, &mut App) -> T,
     ) -> T {
+        // It may ask for another size in the first frame.
+        self.draw(window);
         let result = self.cx.update_window(window, |_, window, cx| {
+            // The desktop would tell of a new size by itself.
+            window.bounds_changed(cx);
             window.render_frame(cx);
             act(window, cx)
         });
-        // It may have closed.
-        let _ = (self.cx).update_window(window, |_, window, cx| window.render_frame(cx));
+        self.draw(window);
         self.cx.run_until_parked();
         result.unwrap()
+    }
+
+    /// Draws a frame, unless the window has closed.
+    fn draw(&mut self, window: AnyWindowHandle) {
+        let _ = (self.cx).update_window(window, |_, window, cx| window.render_frame(cx));
     }
 
     fn press(&mut self, window: AnyWindowHandle, key: &str) {
@@ -234,12 +273,12 @@ fn nothing_is_recorded_or_sent_before_the_yes(cx: &mut TestAppContext) {
 fn a_no_holds_until_the_user_asks_again(cx: &mut TestAppContext) {
     let mut stage = Test::unasked(cx);
     // Closing it is no answer, so also the quiet command asks once more.
-    for how in ["escape", "focus"] {
+    for how in ["escape", "button"] {
         stage.run(RECOGNIZE_QUIETLY);
         let window = stage.window_with("the question", |state| *state == SongState::Question);
         match how {
             "escape" => stage.press(window, "escape"),
-            _ => VisualTestContext::from_window(window, stage.cx).deactivate_window(),
+            _ => stage.click(window, "song-close"),
         }
         stage.gone();
         assert_eq!(
@@ -458,7 +497,7 @@ fn escape_and_the_command_end_the_listening(cx: &mut TestAppContext) {
         assert!(stage.app.songs.is_listening());
         match how {
             "escape" => stage.press(window, "escape"),
-            "button" => stage.click(window, "song-cancel"),
+            "button" => stage.click(window, "song-close"),
             _ => stage.run(STOP_LISTENING),
         }
         stage.gone();
@@ -487,14 +526,13 @@ fn an_answer_after_the_end_is_dropped(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-fn a_result_that_nobody_looks_at_is_a_notification(cx: &mut TestAppContext) {
+fn a_result_without_the_window_is_a_notification(cx: &mut TestAppContext) {
     let mut stage = Test::new(cx);
     let gate = stage.app.songs.hold();
     stage.run(RECOGNIZE);
     let asks = |state: &SongState| *state == SongState::Running(Stage::Asking);
     let window = stage.window_with("asking", asks);
-    VisualTestContext::from_window(window, stage.cx).deactivate_window();
-    stage.gone();
+    stage.lose(window);
     assert_eq!(
         stage.state(),
         SongState::Running(Stage::Asking),
@@ -503,8 +541,7 @@ fn a_result_that_nobody_looks_at_is_a_notification(cx: &mut TestAppContext) {
     // Again: the window is back, and nothing begins anew.
     stage.run(RECOGNIZE);
     let window = stage.window_with("asking", asks);
-    VisualTestContext::from_window(window, stage.cx).deactivate_window();
-    stage.gone();
+    stage.lose(window);
     assert_eq!(stage.app.songs.opened().len(), 1);
     drop(gate);
     let body = stage.is_told("Paper Boats (feat. Nobody)");
@@ -516,6 +553,223 @@ fn a_result_that_nobody_looks_at_is_a_notification(cx: &mut TestAppContext) {
     assert_eq!(stage.history().entries().len(), 1);
     assert_eq!(stage.state(), SongState::Idle, "it was told");
     assert!(shown(stage.cx).is_none());
+}
+
+#[gpui_kit::test]
+fn the_window_stays_when_the_user_goes_elsewhere(cx: &mut TestAppContext) {
+    let mut stage = Test::new(cx);
+    let gate = stage.app.songs.hold();
+    stage.run(RECOGNIZE);
+    let asks = |state: &SongState| *state == SongState::Running(Stage::Asking);
+    let window = stage.window_with("asking", asks);
+    VisualTestContext::from_window(window, stage.cx).deactivate_window();
+    stage.pass(Duration::from_secs(5));
+    assert!(shown(stage.cx).is_some());
+    assert_eq!(stage.state(), SongState::Running(Stage::Asking));
+
+    // Another popup has the keyboard to itself, and closes as ever.
+    stage.app.services.request(Request::ShowPalette);
+    let is_palette = |cx: &mut TestAppContext| cx.windows().len() == 2;
+    stage.until("the palette", is_palette);
+    stage.app.services.request(Request::HidePalette);
+    stage.until("the palette closing", |cx| cx.windows().len() == 1);
+    assert!(shown(stage.cx).is_some());
+
+    // The result is there, without a notification and without taking the keyboard.
+    drop(gate);
+    let (view, _) = shown(stage.cx).unwrap();
+    stage.until("the song", |cx| title(cx, &view).is_some());
+    stage.pass(ANIMATION);
+    let is_active = |stage: &mut Test| stage.act(window, |window, _| window.is_window_active());
+    assert!(!is_active(&mut stage));
+    assert!(stage.label(window, "song-found").is_some());
+    assert!(stage.told().is_empty());
+
+    // Another program and back.
+    stage.act(window, |window, _| window.activate_window());
+    VisualTestContext::from_window(window, stage.cx).deactivate_window();
+    stage.act(window, |window, _| window.activate_window());
+    assert!(is_active(&mut stage));
+    stage.press(window, "escape");
+    stage.gone();
+    assert_eq!(stage.state(), SongState::Idle);
+}
+
+#[gpui_kit::test]
+fn the_bar_says_what_goes_on_and_shows_how_loud_it_is(cx: &mut TestAppContext) {
+    let mut stage = Test::new(cx);
+    stage.app.songs.take_time(true);
+    stage.run(RECOGNIZE);
+    let listens = |state: &SongState| *state == SongState::Running(Stage::Listening);
+    let window = stage.window_with("listening", listens);
+    assert_eq!(stage.size(window), BAR);
+    // A window that opens later says at once what goes on.
+    stage.lose(window);
+    stage.run(RECOGNIZE);
+    let window = stage.window_with("listening", listens);
+    let status = stage.label(window, "song-status").unwrap();
+    assert!(status.starts_with("Listening"), "{status}");
+
+    // One line, and the sound below it from side to side.
+    let line = ["song-disk", "song-status", "song-source", "song-close"];
+    let line = line.map(|id| stage.bounds(window, id));
+    for pair in line.windows(2) {
+        assert!(pair[0].right() <= pair[1].left(), "{pair:?}");
+        assert!(
+            (pair[0].center().y - pair[1].center().y).abs() < px(1.0),
+            "{pair:?}"
+        );
+    }
+    let levels = stage.bounds(window, "song-levels");
+    assert!(line.iter().all(|it| it.bottom() < levels.top()));
+    assert_eq!(
+        (levels.left(), levels.right()),
+        (px(12.0), px(BAR.0 - 12.0))
+    );
+    assert_eq!(levels.bottom(), px(BAR.1 - 12.0));
+
+    let gate = stage.app.songs.hold();
+    stage.app.songs.take_time(false);
+    let asks = |state: &SongState| *state == SongState::Running(Stage::Asking);
+    stage.window_with("asking", asks);
+    let status = stage.label(window, "song-status");
+    assert_eq!(status.as_deref(), Some("Asking Shazam\u{2026}"));
+    drop(gate);
+    stage.found();
+
+    // The fingerprint is sent again without listening, after the pause between two requests.
+    let song = Ok(Answer::Song(Box::new(fake::song())));
+    stage.app.songs.advance(Duration::from_secs(60));
+    stage.app.songs.answer([Err(ServiceError::Timeout), song]);
+    stage.press(window, mod_key!("r"));
+    stage.window_with("the error", |state| {
+        matches!(state, SongState::Failed { .. })
+    });
+    stage.app.songs.take_time(true);
+    stage.press(window, "enter");
+    let waits = |state: &SongState| *state == SongState::Running(Stage::Waiting);
+    stage.window_with("waiting", waits);
+    let status = stage.label(window, "song-status").unwrap();
+    assert_eq!(status, "Waiting to ask again\u{2026}");
+}
+
+#[gpui_kit::test]
+fn the_bar_grows_into_the_card_and_the_disk_into_the_cover(cx: &mut TestAppContext) {
+    let mut stage = Test::new(cx);
+    stage.app.songs.put_picture(red_picture());
+    let gate = stage.app.songs.hold();
+    stage.run(RECOGNIZE);
+    let asks = |state: &SongState| *state == SongState::Running(Stage::Asking);
+    let window = stage.window_with("asking", asks);
+    assert_eq!(stage.size(window), BAR);
+    let disk = stage.bounds(window, "song-disk");
+    drop(gate);
+    // Without the clock, which `until` moves.
+    let (view, _) = shown(stage.cx).unwrap();
+    for _ in 0..500 {
+        stage.cx.run_until_parked();
+        if title(stage.cx, &view).is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let begin = stage.bounds(window, "song-disk");
+    assert_eq!(begin, disk, "it begins where the disk was");
+    stage.pass(Duration::from_millis(60));
+    let middle = stage.bounds(window, "song-disk");
+    let (width, height) = stage.size(window);
+    assert!(width > BAR.0 && width < CARD.0, "{width}");
+    assert!(height > BAR.1 && height < CARD.1, "{height}");
+    stage.pass(ANIMATION);
+    assert_eq!(stage.size(window), CARD);
+    let songs = stage.app.songs.clone();
+    stage.drawn_until(window, || songs.fetched().len() == 1);
+    for _ in 0..200 {
+        if stage.label(window, "song-cover").is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let cover = stage.bounds(window, "song-cover");
+    assert_eq!(cover.size, size(px(120.0), px(120.0)));
+    assert!(middle.size.width > disk.size.width && middle.size.width < cover.size.width);
+    assert!(middle.top() > disk.top() && middle.top() < cover.top());
+    let disk = stage.act(window, |window, _| window.try_find("song-disk").is_some());
+    assert!(!disk, "the cover is in its place");
+
+    // And back, turning around on the way.
+    let gate = stage.app.songs.hold();
+    stage.app.songs.advance(Duration::from_secs(60));
+    stage.press(window, mod_key!("r"));
+    let back = stage.bounds(window, "song-disk");
+    assert_eq!(back, cover);
+    stage.pass(ANIMATION);
+    assert_eq!(stage.size(window), BAR);
+    assert_eq!(stage.bounds(window, "song-disk"), begin);
+    drop(gate);
+}
+
+#[gpui_kit::test]
+fn what_is_drawn_waits_for_the_window_to_be_larger(cx: &mut TestAppContext) {
+    let mut stage = Test::new(cx);
+    let gate = stage.app.songs.hold();
+    stage.run(RECOGNIZE);
+    let asks = |state: &SongState| *state == SongState::Running(Stage::Asking);
+    let window = stage.window_with("asking", asks);
+    let bar = stage.bounds(window, "song-disk");
+    drop(gate);
+    let (view, _) = shown(stage.cx).unwrap();
+    for _ in 0..500 {
+        stage.cx.run_until_parked();
+        if title(stage.cx, &view).is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    stage.pass(Duration::from_millis(60));
+    // The desktop has not made the window larger yet, and the disk must not leave it.
+    let first = (stage.cx)
+        .update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.find("song-disk").bounds()
+        })
+        .unwrap();
+    assert_eq!(first, bar);
+    let then = stage.bounds(window, "song-disk");
+    assert!(then.size.width > bar.size.width, "{then:?}");
+    stage.pass(ANIMATION);
+    assert_eq!(stage.size(window), CARD);
+}
+
+#[gpui_kit::test]
+fn with_less_motion_the_card_is_there_at_once(cx: &mut TestAppContext) {
+    let mut stage = Test::new(cx);
+    stage.cx.update(|cx| cx.set_reduce_motion(true));
+    let gate = stage.app.songs.hold();
+    stage.run(RECOGNIZE);
+    let asks = |state: &SongState| *state == SongState::Running(Stage::Asking);
+    let window = stage.window_with("asking", asks);
+    assert_eq!(stage.size(window), BAR);
+    let frames = |stage: &mut Test| {
+        stage.act(window, |_, _| {});
+        let next = |window: &mut Window, cx: &mut App| window.simulate_next_frame(cx);
+        (stage.cx).update_window(window, |_, window, cx| next(window, cx))
+    };
+    assert_eq!(frames(&mut stage).unwrap(), 0, "nothing turns");
+    drop(gate);
+    let (view, _) = shown(stage.cx).unwrap();
+    for _ in 0..500 {
+        stage.cx.run_until_parked();
+        if title(stage.cx, &view).is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // No time has passed.
+    assert_eq!(stage.size(window), CARD);
+    let disk = stage.act(window, |window, _| window.try_find("song-disk").is_some());
+    assert!(!disk);
+    assert_eq!(frames(&mut stage).unwrap(), 0);
 }
 
 #[gpui_kit::test]
@@ -703,6 +957,15 @@ fn the_yes_can_be_given_and_taken_back_in_the_settings(cx: &mut TestAppContext) 
     assert!(state.ends_with("Not allowed"), "{state}");
     let credits = [0usize, 1].map(|part| stage.label(settings, ("song-credits", part)).unwrap());
     assert_eq!(credits.join("\n\n"), deck_songs::NOTICE_SUMMARY);
+    // This is a checkout.
+    let place = stage.label(settings, "song-notice").unwrap();
+    assert_eq!(place, format!("Full notice: {}", deck_songs::NOTICE_FILE));
+    stage.click(settings, "song-notice-folder");
+    let opened = stage.app.opened.clone();
+    stage.until("the folder", |_| !opened.list().is_empty());
+    let folder = opened.list().remove(0);
+    let notice = std::fs::read_to_string(std::path::Path::new(&folder).join("NOTICE.txt"));
+    assert_eq!(notice.unwrap(), deck_songs::NOTICE);
     stage.click(settings, "song-service");
     let window = stage.window_with("the question", |state| *state == SongState::Question);
     stage.click(window, "song-allow");
@@ -1334,8 +1597,7 @@ fn the_page_takes_over_from_the_window(cx: &mut TestAppContext) {
     let asks = |state: &SongState| *state == SongState::Running(Stage::Asking);
     let window = stage.window_with("asking", asks);
     assert_eq!(stage.now(&page), None, "only in one place");
-    VisualTestContext::from_window(window, stage.cx).deactivate_window();
-    stage.gone();
+    stage.lose(window);
     // The stage is the same as before, and nothing else has to happen first.
     assert_eq!(stage.now(&page), Some(SongState::Running(Stage::Asking)));
     stage.act(main, |window, _| window.activate_window());

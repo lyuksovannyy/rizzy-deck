@@ -631,10 +631,7 @@ impl Engine {
         let Some(data) = self.image(entry)? else {
             return Ok(None);
         };
-        let image = image::ImageReader::new(std::io::Cursor::new(&*data))
-            .with_guessed_format()
-            .map_err(ClipboardError::Content)?
-            .decode()
+        let image = upright(&data)
             .map_err(|error| ClipboardError::Content(std::io::Error::other(error)))?;
         let image = match (image.width(), image.height()) == (width, height) {
             true => image,
@@ -1195,11 +1192,7 @@ impl Shared {
     /// Measures an image and makes its thumbnail. `None` if it is of a kind that cannot be decoded
     /// here, or damaged; it can be pasted all the same.
     fn picture(&self, data: &[u8]) -> Result<Option<Picture>> {
-        let decoded = image::ImageReader::new(std::io::Cursor::new(data))
-            .with_guessed_format()
-            .map_err(image::ImageError::IoError)
-            .and_then(image::ImageReader::decode);
-        let image = match decoded {
+        let image = match upright(data) {
             Ok(image) => image,
             Err(error) => {
                 log::debug!("an image on the clipboard cannot be shown: {error}");
@@ -1228,6 +1221,21 @@ impl Shared {
             thumbnail,
         }))
     }
+}
+
+/// Decodes an image and turns it as it says, which photos from a phone do.
+fn upright(data: &[u8]) -> image::ImageResult<image::DynamicImage> {
+    use image::ImageDecoder as _;
+    let reader = image::ImageReader::new(std::io::Cursor::new(data)).with_guessed_format()?;
+    let mut decoder = reader.into_decoder()?;
+    // Only `ImageReader::decode` looks at this itself.
+    image::Limits::default().reserve(decoder.total_bytes())?;
+    let orientation = decoder
+        .orientation()
+        .unwrap_or(image::metadata::Orientation::NoTransforms);
+    let mut image = image::DynamicImage::from_decoder(decoder)?;
+    image.apply_orientation(orientation);
+    Ok(image)
 }
 
 /// A text with the mark of a secret.

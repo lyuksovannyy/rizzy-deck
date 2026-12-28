@@ -13,11 +13,12 @@ use deck_core::settings::{
     Theme,
 };
 use deck_core::shortcut::Shortcut;
-use gpui_kit::base::Root;
-use gpui_kit::test::TestWindowExt as _;
+use gpui_kit::base::{Root, TestSupportExt as _};
+use gpui_kit::test::{TestEventExt as _, TestWindowExt as _};
 use gpui_kit::{
-    AnyWindowHandle, App, AppContext as _, Context, Entity, Render, SharedString, TestAppContext,
-    Window, point, px, size,
+    AnyWindowHandle, App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
+    ParentElement as _, Render, SharedString, Styled as _, TestAppContext, Window, div, point, px,
+    size,
 };
 use menu::Menus;
 use rizzy_deck::pages::Page as _;
@@ -28,6 +29,7 @@ use rizzy_deck::palette::{
 };
 use rizzy_deck::services::{Request, Services};
 use rizzy_deck::shell::MainWindow;
+use rizzy_deck::ui::SettingRow;
 use rizzy_deck::{app, mod_key, pages, palette};
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
@@ -893,6 +895,208 @@ fn search_finds_the_settings_of_sound(cx: &mut TestAppContext) {
         act(cx, window, |window, _| {
             let row = format!("setting-{setting}");
             assert!(window.try_find(row).is_some(), "{text}");
+        });
+    }
+}
+
+/// Whether the entry of a section is all within what can be seen of the list of sections.
+fn section_is_in_view(cx: &mut TestAppContext, window: AnyWindowHandle, section: &str) -> bool {
+    let mut is_in_view = false;
+    act(cx, window, |window, _| {
+        let list = window.find("settings-sections").bounds();
+        let entry = window.find(format!("section-{section}")).bounds();
+        is_in_view = entry.top() >= list.top()
+            && entry.bottom() <= list.bottom()
+            && entry.left() >= list.left()
+            && entry.right() <= list.right();
+    });
+    is_in_view
+}
+
+/// In the smallest usual window the sections are longer than the page, and in a narrow one they are a row.
+#[gpui_kit::test]
+fn the_selected_section_is_brought_into_view(cx: &mut TestAppContext) {
+    let (services, _) = setup(cx);
+    let (page, window) = open(cx, SettingsPage::new);
+    for (across, down) in [(880.0, 620.0), (420.0, 700.0)] {
+        act(cx, window, |window, cx| {
+            page.update(cx, |page, cx| page.show_section("general", window, cx));
+        });
+        cx.simulate_window_resize(window, size(px(across), px(down)));
+        assert!(section_is_in_view(cx, window, "general"), "{across}");
+        assert!(!section_is_in_view(cx, window, "ai"), "it all fits");
+        for section in ["ai", "currency", "sample", "general"] {
+            act(cx, window, |window, cx| {
+                page.update(cx, |page, cx| page.show_section(section, window, cx));
+            });
+            assert!(section_is_in_view(cx, window, section), "{section}");
+        }
+        // It stays there in a window of another shape.
+        act(cx, window, |window, cx| {
+            page.update(cx, |page, cx| page.show_section("ai", window, cx));
+        });
+        cx.simulate_window_resize(window, size(px(across), px(down - 200.0)));
+        assert!(section_is_in_view(cx, window, "ai"), "{across}");
+    }
+    cx.simulate_window_resize(window, size(px(880.0), px(620.0)));
+    assert!(section_is_in_view(cx, window, "ai"), "beside the settings");
+    drop(services);
+}
+
+/// The system reports a move the same way as a change of the size.
+#[gpui_kit::test]
+fn moving_the_window_leaves_the_list_of_sections_alone(cx: &mut TestAppContext) {
+    setup(cx);
+    let (page, window) = open(cx, SettingsPage::new);
+    let small = size(px(880.0), px(420.0));
+    cx.simulate_window_resize(window, small);
+    act(cx, window, |window, cx| {
+        page.update(cx, |page, cx| page.show_section("general", window, cx));
+    });
+    assert!(section_is_in_view(cx, window, "general"));
+    act(cx, window, |window, cx| {
+        let position = window.find("settings-sections").bounds().center();
+        window.pointer_move(position, None, cx);
+        let turn = gpui_kit::ScrollEvent {
+            position,
+            delta: gpui_kit::ScrollDelta::Lines(point(0.0, -100.0)),
+            ..Default::default()
+        };
+        window.dispatch_event(gpui_kit::InputEvent::to_platform_input(turn), cx);
+    });
+    assert!(!section_is_in_view(cx, window, "general"));
+    cx.simulate_window_resize(window, small);
+    assert!(!section_is_in_view(cx, window, "general"), "moved");
+    cx.simulate_window_resize(window, size(px(880.0), px(400.0)));
+    assert!(section_is_in_view(cx, window, "general"), "resized");
+}
+
+#[gpui_kit::test]
+fn a_link_to_a_setting_brings_its_section_into_view(cx: &mut TestAppContext) {
+    let _services = setup_with_shell(cx);
+    // Once with a new window, then with the one that is open.
+    for (setting, section) in [
+        ("sample.name", "sample"),
+        ("general.start_minimized", "general"),
+        ("sample.level", "sample"),
+    ] {
+        let window = open_setting(cx, setting);
+        cx.simulate_window_resize(window, size(px(1080.0), px(720.0)));
+        assert!(section_is_in_view(cx, window, section), "{setting}");
+    }
+}
+
+#[gpui_kit::test]
+fn the_row_of_sections_turns_with_the_wheel(cx: &mut TestAppContext) {
+    setup(cx);
+    let (page, window) = open(cx, SettingsPage::new);
+    act(cx, window, |window, cx| {
+        page.update(cx, |page, cx| page.show_section("currency", window, cx));
+    });
+    cx.simulate_window_resize(window, size(px(420.0), px(700.0)));
+    assert!(section_is_in_view(cx, window, "currency"));
+    // Down is to the right, as there is nothing below.
+    for (by, section) in [(-1.0, "sample"), (1.0, "general")] {
+        for _ in 0..60 {
+            act(cx, window, |window, cx| {
+                let position = window.find("settings-sections").bounds().center();
+                window.pointer_move(position, None, cx);
+                let turn = gpui_kit::ScrollEvent {
+                    position,
+                    delta: gpui_kit::ScrollDelta::Lines(point(0.0, 3.0 * by)),
+                    ..Default::default()
+                };
+                window.dispatch_event(gpui_kit::InputEvent::to_platform_input(turn), cx);
+            });
+        }
+        assert!(section_is_in_view(cx, window, section), "{section}");
+    }
+}
+
+/// A long description is read in lines that are not much shorter than the row, with the control below them if
+/// it is wide. No window of the application is so narrow that a short control has no place beside it.
+#[gpui_kit::test]
+fn no_control_squeezes_a_long_description(cx: &mut TestAppContext) {
+    let (services, _) = setup(cx);
+    let all = services.settings.all_descriptors();
+    let mut sections: Vec<&str> = all.iter().map(|setting| &*setting.section).collect();
+    sections.dedup();
+    let (page, window) = open(cx, SettingsPage::new);
+    let mut below = Vec::new();
+    // The last is what a page gets at the largest interface scale.
+    for across in [880.0, 600.0, 420.0, 350.0] {
+        for section in &sections {
+            act(cx, window, |window, cx| {
+                page.update(cx, |page, cx| page.show_section(section, window, cx));
+            });
+            cx.simulate_window_resize(window, size(px(across), px(9000.0)));
+            act(cx, window, |window, _| {
+                for setting in all.iter().filter(|setting| setting.section == *section) {
+                    let name = SharedString::from(format!("setting-{}", setting.id));
+                    let row = window.find(name.clone()).bounds();
+                    let scope = window.within(name);
+                    let Some(text) = scope.try_find("description") else {
+                        continue;
+                    };
+                    let control = scope.find("setting-control").bounds();
+                    let is_long = text.label().is_some_and(|text| text.chars().count() > 100);
+                    let share = text.bounds().size.width / row.size.width;
+                    assert!(!is_long || share > 0.45, "{}: {share}", setting.id);
+                    let width = text.bounds().size.width;
+                    assert!(width >= px(200.0), "{} in {across}: {width:?}", setting.id);
+                    if control.top() >= text.bounds().bottom() {
+                        below.push((across as u32, setting.id.clone()));
+                    } else {
+                        let gap = control.left() - text.bounds().right();
+                        assert!(gap >= px(12.0), "{}: {gap:?}", setting.id);
+                    }
+                }
+            });
+        }
+    }
+    let is_below = |across, id: &str| below.contains(&(across, id.to_owned()));
+    assert!(is_below(880, "radial.capture"));
+    assert!(!is_below(880, "radial.open_at") && !is_below(880, "radial.pointer_speed"));
+    // A switch stays where it is.
+    assert!(!is_below(420, "radial.show_cursor") && !is_below(420, "currency.download_rates"));
+}
+
+/// Rows of this width with a control that is neither short nor wide: with a long description and a short one.
+struct MiddlingRows(f32);
+
+impl Render for MiddlingRows {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let long = "What this setting does, in more words than fit into two lines. ".repeat(3);
+        let row = |id: &'static str, about: String| {
+            let control = div().id("middling").test_support().w(px(120.0)).h(px(20.0));
+            SettingRow::new(id, "Title", about).render(control, cx)
+        };
+        div().w(px(self.0)).child(row("long", long)).child(row(
+            "short",
+            "What this setting does, briefly said here.".into(),
+        ))
+    }
+}
+
+/// Half of a narrow row is less than what every description gets.
+#[gpui_kit::test]
+fn a_long_description_never_gets_less_than_a_short_one(cx: &mut TestAppContext) {
+    setup(cx);
+    for (across, is_long_beside) in [(310.0, false), (360.0, false), (400.0, true)] {
+        let (_, window) = open(cx, |_, _| MiddlingRows(across));
+        act(cx, window, |window, _| {
+            for name in ["long", "short"] {
+                let row = window.find(name).bounds();
+                let control = window.within(name).find("middling").bounds();
+                let before = control.left() - row.left();
+                let is_below =
+                    control.top() - row.top() > row.bottom() - control.bottom() + px(8.0);
+                assert!(
+                    is_below || before >= px(224.0),
+                    "{name} in {across}: {before:?}"
+                );
+                assert!(name == "short" || is_below != is_long_beside, "{across}");
+            }
         });
     }
 }

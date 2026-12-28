@@ -6,6 +6,7 @@
 pub(crate) mod apps;
 mod ask_name;
 mod confirm;
+pub(crate) mod cut_text;
 mod drag;
 mod empty_state;
 mod entry_menu;
@@ -17,6 +18,7 @@ pub(crate) mod list_field;
 mod list_row;
 mod more_modifiers;
 mod page_action;
+mod pane_edge;
 pub(crate) mod picker;
 mod replaced_note;
 mod scaffold;
@@ -47,11 +49,13 @@ pub use list_row::{ListRow, row_frame};
 pub use more_modifiers::MoreModifiers;
 pub(crate) use more_modifiers::modifiers;
 pub use page_action::{Weight, page_action};
+pub use pane_edge::{PaneEdge, PaneSide, pane_edge};
 pub use replaced_note::replaced_note;
 pub use scaffold::PageScaffold;
 pub use search_field::SearchField;
 pub use section_header::SectionHeader;
 pub use segmented::{Segmented, step};
+pub(crate) use setting_row::setting_text;
 pub use setting_row::{SettingRow, setting_group};
 pub use shortcut_field::{ShortcutField, ShortcutFieldEvent};
 pub use swatches::{Swatches, color_button};
@@ -62,8 +66,8 @@ pub use undo_bar::{Removed, UndoBar};
 pub use unsaved::{Act, Left, Unsaved, choose};
 pub(crate) use wheel::wheel_slider;
 
-use crate::assets::icon_path;
-use crate::theme::{text, u};
+use crate::assets::{Mark, icon_path};
+use crate::theme::{ActiveTokens as _, text, u};
 use gpui_kit::base::A11yDisabledExt;
 use gpui_kit::component::Icon;
 use gpui_kit::component::button::Button;
@@ -95,6 +99,14 @@ pub fn icon(name: &str, size: f32, color: Hsla) -> Icon {
         // Not the Kit's `with_size`, which has five sizes and overrules this one.
         .size(u(size))
         .text_color(color)
+}
+
+/// The mark of somebody else in its own color, `size` design pixels large.
+pub fn mark_icon(mark: Mark, size: f32, cx: &App) -> Icon {
+    Icon::empty()
+        .path(mark.path())
+        .size(u(size))
+        .text_color(cx.tokens().brand(mark.color()))
 }
 
 /// A button with a label in the size of the text around it.

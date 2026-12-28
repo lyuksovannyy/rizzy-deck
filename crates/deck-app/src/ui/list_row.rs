@@ -1,7 +1,8 @@
+use super::cut_text::{Arranged, natural_width, use_cut};
 use super::{DISABLED, ICON_GAP, ROW_INSET, RevealOnTab as _, icon};
 use crate::theme::{ActiveTokens as _, Tokens, radius, text, u};
 use crate::ui::SteadyTooltip as _;
-use gpui_kit::base::TestSupportExt as _;
+use gpui_kit::base::{ElementExt as _, TestSupportExt as _};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -59,6 +60,7 @@ pub struct ListRow {
     compact: bool,
     tab_stop: bool,
     has_outline: bool,
+    reveals: bool,
     focus: Option<FocusHandle>,
     height: f32,
     role: Role,
@@ -97,6 +99,7 @@ impl ListRow {
             compact: false,
             tab_stop: false,
             has_outline: false,
+            reveals: false,
             focus: None,
             height: Self::HEIGHT,
             role: Role::ListBoxOption,
@@ -217,6 +220,14 @@ impl ListRow {
         self
     }
 
+    /// For a narrow list: a title without enough room can be read in a tooltip, and moves sideways while the
+    /// pointer is on the row or the keyboard has come to it. A short subtitle stays beside it. Not for a title with
+    /// other [fonts](Self::title_fonts), and not in a [compact](Self::compact) row, which has a tooltip already.
+    pub fn reveals(mut self) -> Self {
+        self.reveals = true;
+        self
+    }
+
     /// Another height, in design pixels.
     pub fn height(mut self, height: f32) -> Self {
         self.height = height;
@@ -286,6 +297,52 @@ impl RenderOnce for ListRow {
             font_weight: Some(FontWeight::BOLD),
             ..Default::default()
         };
+        let reveals = self.reveals && !compact && self.fonts.is_empty();
+        let cut = reveals.then(|| use_cut(self.id.clone(), window, cx));
+        let mut offset = px(0.0);
+        let arranged: Option<Arranged> = cut.as_ref().and_then(|cut| {
+            let style = window.text_style();
+            let mut runs = Vec::new();
+            let mut at = 0;
+            for range in &self.highlights {
+                runs.push(style.to_run(range.start - at));
+                let run = style.to_run(range.len());
+                let font = run.font.clone().bold();
+                runs.push(TextRun { font, ..run });
+                at = range.end;
+            }
+            runs.push(style.to_run(self.title.len() - at));
+            runs.retain(|run| run.len > 0);
+            let size = u(text::BODY);
+            let title = natural_width(&self.title, &runs, size, window);
+            let quiet = [style.to_run(self.subtitle.len())];
+            let quiet = match self.subtitle.is_empty() {
+                true => px(0.0),
+                false => natural_width(&self.subtitle, &quiet, size, window),
+            };
+            // One pixel more, or rounding would cut a text that has its room.
+            let more = |width: Pixels| match width > px(0.0) {
+                true => width.ceil() + px(1.0),
+                false => width,
+            };
+            let arranged = cut.read(cx).arrange(more(title), more(quiet), window)?;
+            // In a list that gives the keyboard to its row, a selected one may have been so for long.
+            let is_looked_at = match &self.focus {
+                Some(focus) => focus.is_focused(window),
+                None => selected,
+            };
+            offset = cut.update(cx, |cut, cx| {
+                cut.offset(&self.title, arranged.hidden, is_looked_at, window, cx)
+            });
+            Some(arranged)
+        });
+        let whole = arranged
+            .filter(|it| it.hidden > px(0.0) || it.is_quiet_cut)
+            .map(|_| match self.subtitle.is_empty() {
+                true => self.title.clone(),
+                false => format!("{} \u{b7} {}", self.title, self.subtitle).into(),
+            });
+        let tokens = cx.tokens();
         let title = StyledText::new(self.title.clone());
         let title = if self.fonts.is_empty() {
             title.with_highlights(self.highlights.into_iter().map(|range| (range, highlight)))
@@ -397,26 +454,46 @@ impl RenderOnce for ListRow {
                     .h(u(LINE_HEIGHT))
                     .overflow_hidden()
                     .flex()
-                    .flex_wrap()
-                    .content_start()
-                    .gap_x(u(ICON_GAP))
-                    .child(
-                        div()
-                            .max_w_full()
-                            .truncate()
-                            .text_color(title_color)
-                            .child(title),
-                    )
-                    .when(!self.subtitle.is_empty(), |this| {
-                        this.child(
-                            div()
-                                .flex_1()
-                                .min_w(u(MIN_SUBTITLE))
-                                .truncate()
-                                .text_color(color)
-                                .child(self.subtitle),
-                        )
-                    });
+                    .gap_x(u(ICON_GAP));
+                let title_box = div().text_color(title_color).overflow_hidden();
+                let subtitle = (!self.subtitle.is_empty())
+                    .then(|| div().truncate().text_color(color).child(self.subtitle));
+                let line = match arranged {
+                    None => line
+                        .flex_wrap()
+                        .content_start()
+                        .child(title_box.max_w_full().truncate().child(title))
+                        .children(subtitle.map(|it| it.flex_1().min_w(u(MIN_SUBTITLE)))),
+                    Some(at) => line
+                        .child(title_box.id("title").flex_none().w(at.title).map(|this| {
+                            match offset > px(0.0) {
+                                true => this.child(
+                                    div()
+                                        .id("moving")
+                                        .test_support()
+                                        .relative()
+                                        .left(-offset)
+                                        .w(at.title + at.hidden)
+                                        .whitespace_nowrap()
+                                        .child(title),
+                                ),
+                                false => this.truncate().child(title),
+                            }
+                        }))
+                        .children(
+                            subtitle
+                                .filter(|_| at.quiet > px(0.0))
+                                .map(|it| it.flex_none().w(at.quiet)),
+                        ),
+                };
+                let line = match cut.clone() {
+                    None => line.into_any_element(),
+                    Some(cut) => line
+                        .on_prepaint(move |bounds, _, cx| {
+                            cut.update(cx, |cut, cx| cut.measured(bounds.size.width, cx));
+                        })
+                        .into_any_element(),
+                };
                 this.child(
                     div()
                         .flex_1()
@@ -436,6 +513,14 @@ impl RenderOnce for ListRow {
                         .flex()
                         .child(trailing)
                 }))
+            })
+            .when_some(whole, |this, whole| {
+                this.steady_tooltip(move |window, cx| Tooltip::new(whole.clone()).build(window, cx))
+            })
+            .when_some(cut, |this, cut| {
+                this.on_hover(move |is_hovered, _, cx| {
+                    cut.update(cx, |cut, cx| cut.hovered(*is_hovered, cx));
+                })
             })
             .when_some(self.on_click.filter(|_| !disabled), |this, handler| {
                 this.on_click(handler)

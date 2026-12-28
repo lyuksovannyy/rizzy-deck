@@ -1,0 +1,29 @@
+[package]
+name = "deck-media"
+description = "Files that rizzy-deck shows: what they are, the ones beside them, and their pixels"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+image = { version = "0.25", default-features = false, features = [
+    "bmp",
+    "gif",
+    "jpeg",
+    "png",
+    "tiff",
+    "webp",
+] }
+# The versions that gpui-fast has. Without "svgz", which would unpack without a limit.
+resvg = { version = "0.49", default-features = false, features = [
+    "memmap-fonts",
+    "raster-images",
+    "system-fonts",
+    "text",
+] }
+serde = { version = "1.0", features = ["derive"] }
+thiserror = "2.0"
+
+[dev-dependencies]
+serde_json = "1.0"
+tempfile = "3.27"

@@ -18,6 +18,7 @@ struct State {
     fail: Option<CaptureError>,
     level: Option<CaptureLevel>,
     delay: Duration,
+    end_delay: Duration,
 }
 
 /// Pretends to capture. Made together with the [`FakePointer`] that moves it.
@@ -73,9 +74,17 @@ impl PointerCapture for FakeCapture {
     }
 
     fn end(&mut self) {
+        let state = self.state.lock();
+        if !state.is_captured {
+            return;
+        }
+        let delay = state.end_delay;
+        drop(state);
+        // Until then nobody else has the mouse.
+        std::thread::sleep(delay);
         let mut state = self.state.lock();
-        if state.is_captured {
-            state.is_captured = false;
+        // It may have been lost meanwhile.
+        if std::mem::take(&mut state.is_captured) {
             state.ended += 1;
         }
     }
@@ -119,6 +128,11 @@ impl FakePointer {
     /// Makes the next captures take this long to begin.
     pub fn delay(&self, delay: Duration) {
         self.state.lock().delay = delay;
+    }
+
+    /// Makes the captures take this long to end, as the kernel does with several mice.
+    pub fn end_delay(&self, delay: Duration) {
+        self.state.lock().end_delay = delay;
     }
 
     /// Makes the next captures report this level.

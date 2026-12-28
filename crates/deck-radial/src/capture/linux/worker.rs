@@ -5,6 +5,7 @@ use super::guard::{Guard, watch_signals};
 use super::hardware::Hardware;
 use super::lost;
 use super::mouse::Mouse;
+use super::together::together;
 use crate::capture::{
     CaptureError, CaptureLevel, CaptureReport, LostReason, SkippedDevice, TimedEvent, releases,
 };
@@ -375,9 +376,14 @@ impl Worker {
         if self.held_until.take().is_none() {
             return;
         }
-        for mouse in &mut self.mice {
-            mouse.let_go(&mut self.unsent);
-        }
+        // One after the other would add up: the kernel waits for every processor twice for each, which
+        // is most of a second for the seven that a mouse, a keyboard and a controller can come as.
+        let left = together(&mut self.mice, |mouse| {
+            let mut left = Vec::new();
+            mouse.let_go(&mut left);
+            left
+        });
+        self.unsent.extend(left.into_iter().flatten());
         self.guard.set_deadline(None);
         self.send();
     }
@@ -394,6 +400,11 @@ impl Drop for Worker {
                 self.release();
             }
             lost(&self.events, LostReason::System);
+        }
+        if !std::thread::panicking() {
+            // Closing a file waits as well, and the next menu for that.
+            let mut mice: Vec<_> = self.mice.drain(..).map(Some).collect();
+            together(&mut mice, |mouse| drop(mouse.take()));
         }
         self.mice.clear();
         self.guard.finish();

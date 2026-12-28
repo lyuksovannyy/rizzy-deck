@@ -15,6 +15,7 @@ pub(super) const POPUP: Popup = Popup {
     size: SIZE,
     slot: |shell| &mut shell.clipboard,
     build,
+    stays: None,
 };
 
 /// Opens the history unless it is open.

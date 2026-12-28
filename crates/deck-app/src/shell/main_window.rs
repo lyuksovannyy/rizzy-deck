@@ -5,17 +5,21 @@ use crate::builtin_keys::{self, Where};
 use crate::pages::diagnostics::{DiagnosticsPage, Indicator};
 use crate::pages::shortcuts::{self, Welcome, WelcomeDone};
 use crate::pages::{self, FOOTER_PAGES, OpenedPage, Page as _, PageEntry};
+use crate::services::viewer::ViewJob;
 use crate::services::{Request, Services};
 use crate::system::foreground;
 use crate::theme::{self, ActiveTokens as _, text, u};
 use crate::ui::{ICON_GAP, Keycaps, ListRow, ROW_INSET, Unsaved, icon};
-use gpui_kit::base::Root;
+use crate::viewer::drop_target;
+use gpui_kit::base::{ElementExt as _, Root};
 use gpui_kit::component::button::Button;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{Sizable as _, Theme, TitleBar};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use std::cell::Cell;
 use std::collections::HashMap;
+use std::rc::Rc;
 
 /// The first size of the window, in design pixels.
 const SIZE: (f32, f32) = (1080.0, 720.0);
@@ -84,6 +88,10 @@ pub struct MainWindow {
     sidebar: ScrollHandle,
     /// In place of the page until the user closes it, which any page that opens does, too.
     welcome: Option<Entity<Welcome>>,
+    /// Whether files are dragged over the window, and not over a page that takes them itself.
+    is_target: bool,
+    /// Where the page is, as it was drawn last.
+    page_bounds: Rc<Cell<Bounds<Pixels>>>,
 }
 
 impl MainWindow {
@@ -98,6 +106,8 @@ impl MainWindow {
             problems,
             sidebar: ScrollHandle::new(),
             welcome: None,
+            is_target: false,
+            page_bounds: Rc::default(),
         };
         let mut least = min_size(cx);
         cx.observe_global_in::<Theme>(window, move |_, window, cx| {
@@ -193,6 +203,13 @@ impl MainWindow {
     #[cfg(test)]
     pub(super) fn is_greeting(&self) -> bool {
         self.welcome.is_some()
+    }
+
+    /// Whether files that are dropped here are for the page, such as sounds for the soundboard.
+    fn is_for_page(&self, at: Point<Pixels>) -> bool {
+        self.welcome.is_none()
+            && pages::find(self.page).is_some_and(|page| page.takes_files)
+            && self.page_bounds.get().contains(&at)
     }
 
     fn step(&mut self, by: isize, window: &mut Window, cx: &mut Context<Self>) {
@@ -337,6 +354,9 @@ impl MainWindow {
 impl Render for MainWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (text_color, separator) = (cx.tokens().text, cx.tokens().separator);
+        // The end of a drag outside of the window is not told.
+        let is_target = self.is_target && cx.has_active_drag();
+        let page_bounds = self.page_bounds.clone();
         div()
             .key_context(CONTEXT)
             .track_focus(&self.focus)
@@ -350,6 +370,28 @@ impl Render for MainWindow {
             .on_action(|_: &CloseWindow, window, cx| close(window, cx))
             .on_action(cx.listener(|this, _: &NextPage, window, cx| this.step(1, window, cx)))
             .on_action(cx.listener(|this, _: &PreviousPage, window, cx| this.step(-1, window, cx)))
+            .on_drag_move(
+                cx.listener(|this, event: &DragMoveEvent<ExternalPaths>, _, cx| {
+                    let at = event.event.position;
+                    let is_target = event.bounds.contains(&at) && !this.is_for_page(at);
+                    if std::mem::replace(&mut this.is_target, is_target) != is_target {
+                        cx.notify();
+                    }
+                }),
+            )
+            // They left the window, about which no move tells.
+            .on_file_drop_exit(cx.listener(|this, _, _, cx| {
+                this.is_target = false;
+                cx.notify();
+            }))
+            // A page that takes files gets them before this.
+            .on_drop(cx.listener(|this, files: &ExternalPaths, _, cx| {
+                this.is_target = false;
+                let job = ViewJob::of_files(files.paths().iter().cloned());
+                Services::global(cx).request(Request::View(job));
+                cx.notify();
+            }))
+            .relative()
             .size_full()
             .flex()
             .flex_col()
@@ -368,12 +410,14 @@ impl Render for MainWindow {
                             .flex_1()
                             .min_w_0()
                             .h_full()
+                            .on_prepaint(move |bounds, _, _| page_bounds.set(bounds))
                             .map(|this| match &self.welcome {
                                 Some(welcome) => this.child(welcome.clone()),
                                 None => this.children(self.current_view()),
                             }),
                     ),
             )
+            .when(is_target, |this| this.child(drop_target(cx)))
     }
 }
 
@@ -488,7 +532,11 @@ pub(super) fn close(window: &mut Window, cx: &mut App) {
         if cx.global::<Shell>().greeted && shortcuts::welcome_is_due(cx) {
             shortcuts::close_welcome(cx);
         }
-        if super::closing_quits(cx) {
+        let viewers = &mut cx.global_mut::<Shell>().viewers;
+        let has_viewers = !viewers.is_empty();
+        // The application goes on for them, and may end with the last one.
+        viewers.end_with_last |= has_viewers;
+        if super::closing_quits(cx) && !has_viewers {
             leaving::finish_saving(left, window, cx, super::end_now);
         } else {
             cx.global_mut::<Shell>().main = Slot::Closed;

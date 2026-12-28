@@ -7,6 +7,7 @@
 mod appearance;
 mod control;
 mod currencies;
+mod default_app;
 mod entries;
 mod layout;
 mod linked;
@@ -26,7 +27,7 @@ use crate::shell::page_width;
 use crate::theme::{ActiveTokens as _, radius, text, u};
 use crate::ui::{
     DISABLED, EmptyState, EntryMenu as _, ListRow, PageScaffold, ROW_INSET, SearchField,
-    SectionHeader,
+    SectionHeader, setting_text,
 };
 use crate::{bridge, builtin_keys};
 use deck_core::settings::{General, Section as _, SettingDescriptor};
@@ -46,7 +47,7 @@ const HIGHLIGHT: Duration = Duration::from_secs(2);
 const STACKED_BELOW: f32 = 560.0;
 
 /// The sections in the order of the page: the application, then the features as in the sidebar.
-const SECTIONS: [&str; 20] = [
+const SECTIONS: [&str; 21] = [
     "general",
     "appearance",
     "palette",
@@ -56,6 +57,7 @@ const SECTIONS: [&str; 20] = [
     "capture",
     "virtual_camera",
     "sunbird",
+    "viewer",
     "audio",
     "routing",
     "soundboard",
@@ -102,6 +104,8 @@ pub struct SettingsPage {
     /// The control of each setting that has been shown.
     controls: HashMap<String, Entity<SettingControl>>,
     scroll: ScrollHandle,
+    /// The list of the sections, which is longer than a small window.
+    sections_scroll: ScrollHandle,
     focus: FocusHandle,
     /// The setting the user was led to.
     highlighted: Option<String>,
@@ -139,7 +143,7 @@ impl Page for SettingsPage {
             |this: &mut Self, _, cx| {
                 // A feature may have registered a section in the meantime.
                 let settings = &Services::global(cx).settings;
-                let new = layout::with_shortcut(settings.all_descriptors());
+                let new = layout::with_others(settings.all_descriptors());
                 // A control keeps the choices it was made with.
                 let find = |list: &[SettingDescriptor], id: &str| {
                     list.iter().find(|setting| setting.id == id).cloned()
@@ -156,14 +160,23 @@ impl Page for SettingsPage {
         .detach();
         cx.observe_global_in::<Target>(window, |this, window, cx| this.go_to_target(window, cx))
             .detach();
+        // The list may get lower, or become a row. A window that is only moved comes here, too.
+        let mut size = window.viewport_size();
+        cx.observe_window_bounds(window, move |this, window, cx| {
+            if std::mem::replace(&mut size, window.viewport_size()) != window.viewport_size() {
+                this.reveal_section(cx);
+            }
+        })
+        .detach();
 
-        let descriptors = layout::with_shortcut(services.settings.all_descriptors());
+        let descriptors = layout::with_others(services.settings.all_descriptors());
         let mut this = Self {
             search,
             section: General::NAME.to_owned(),
             descriptors,
             controls: HashMap::new(),
             scroll: ScrollHandle::new(),
+            sections_scroll: ScrollHandle::new(),
             focus: cx.focus_handle(),
             highlighted: None,
             _highlight: None,
@@ -186,6 +199,15 @@ impl SettingsPage {
         section.clone_into(&mut self.section);
         self.highlighted = None;
         self.scroll.set_offset(point(px(0.0), px(0.0)));
+        self.reveal_section(cx);
+    }
+
+    /// Scrolls the list of the sections to the one that is shown, if it is not in view.
+    fn reveal_section(&self, cx: &mut Context<Self>) {
+        let sections = self.sections();
+        if let Some(index) = sections.iter().position(|section| *section == self.section) {
+            self.sections_scroll.scroll_to_item(index);
+        }
         cx.notify();
     }
 
@@ -296,12 +318,9 @@ impl SettingsPage {
                 .rounded(px(radius::CONTROL))
                 .when(highlighted, |this| this.bg(tokens.selected))
                 .child(
-                    div()
-                        .flex_1()
-                        .min_w(u(200.0))
+                    setting_text(&description)
                         .flex()
                         .flex_col()
-                        .line_height(u(20.0))
                         .child(
                             div()
                                 .when(disabled, |this| this.opacity(DISABLED))
@@ -476,6 +495,8 @@ impl Render for SettingsPage {
                                 .id("settings-sections")
                                 .role(Role::TabList)
                                 .aria_label("Sections")
+                                .test_support()
+                                .track_scroll(&self.sections_scroll)
                                 .flex_none()
                                 .flex()
                                 .gap(u(2.0))

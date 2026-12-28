@@ -20,6 +20,7 @@ pub(super) const POPUP: Popup = Popup {
     size: SIZE,
     slot: |shell| &mut shell.scan,
     build,
+    stays: None,
 };
 
 /// What waits for the window that is opening.
@@ -54,7 +55,7 @@ fn save(session: Session, cx: &mut App) {
     let services = Services::global(cx).clone();
     let folder = std::env::home_dir().unwrap_or_default();
     let answer = cx.prompt_for_new_path(&folder, Some(name));
-    cx.spawn(async move |cx| {
+    let write = async move |cx: &mut AsyncApp| {
         let problem = match answer.await {
             Ok(Ok(Some(file))) => {
                 let write = move || deck_core::fs::write_atomic(&file, contents);
@@ -77,8 +78,8 @@ fn save(session: Session, cx: &mut App) {
                 show(session, problem, cx);
             }
         });
-    })
-    .detach();
+    };
+    super::spawn_unseen(write, cx);
 }
 
 fn build(window: &mut Window, cx: &mut App) -> Entity<Root> {

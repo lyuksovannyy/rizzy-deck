@@ -46,7 +46,7 @@ fn is_asked(modifiers: &Modifiers) -> bool {
 
 /// How many notches of a wheel an event is worth, upwards. `lines` are those of one notch; without them
 /// every event of a wheel is one, however far the system says it went.
-fn notches(event: &ScrollEvent, lines: Option<f32>) -> f32 {
+pub(crate) fn notches(event: &ScrollEvent, lines: Option<f32>) -> f32 {
     // Shift makes the wheel go sideways, in GPUI or in the system.
     let along = |x: f32, y: f32| match event.modifiers.shift && x.abs() > y.abs() {
         true => x,

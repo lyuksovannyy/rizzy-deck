@@ -1,11 +1,9 @@
 //! The settings of "Keyboard layout fixing" that say more than a descriptor can: the shortcut, the
 //! apps in a few words, and what this desktop does not tell.
 
-use crate::services::{
-    LayoutSettings, ServiceError, Services, sentence, shortcut_setting, unreadable_languages,
-};
+use crate::services::{ServiceError, Services, other_settings, sentence, unreadable_languages};
 use deck_core::apps::is_password_manager;
-use deck_core::settings::{Section as _, SettingDescriptor};
+use deck_core::settings::SettingDescriptor;
 use gpui_kit::{App, SharedString};
 
 /// The shortcut of the command, which is kept with the other shortcuts and not in this section.
@@ -15,11 +13,14 @@ const FULL_SCREEN: &str = "keyboard_layout.skip_fullscreen";
 const LANGUAGES: &str = "keyboard_layout.languages";
 const SKIPPED: &str = "keyboard_layout.skipped_layouts";
 
-/// The settings with the shortcut on top of its section, so that the page shows and finds it, too.
-pub(super) fn with_shortcut(mut settings: Vec<SettingDescriptor>) -> Vec<SettingDescriptor> {
-    let is_ours = |setting: &SettingDescriptor| setting.section == LayoutSettings::NAME;
-    if let Some(first) = settings.iter().position(is_ours) {
-        settings.insert(first, shortcut_setting());
+/// The settings with those that are not in the store, so that the page shows and finds them, too. Each is on top of
+/// its section.
+pub(super) fn with_others(mut settings: Vec<SettingDescriptor>) -> Vec<SettingDescriptor> {
+    for other in other_settings() {
+        let is_beside = |setting: &SettingDescriptor| setting.section == other.section;
+        if let Some(first) = settings.iter().position(is_beside) {
+            settings.insert(first, other);
+        }
     }
     settings
 }
@@ -119,7 +120,8 @@ pub(super) fn summary(apps: &[String]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use deck_core::settings::SettingKind;
+    use crate::services::LayoutSettings;
+    use deck_core::settings::{Section as _, SettingKind};
     // GPUI has a `test` of its own.
     use core::prelude::v1::test;
 
@@ -143,10 +145,10 @@ mod tests {
         let other = SettingDescriptor::new("a", "b", "B", SettingKind::Toggle);
         let mut all = vec![other.clone()];
         all.extend(LayoutSettings::descriptors());
-        let all = with_shortcut(all);
+        let all = with_others(all);
         assert_eq!(all[1].id, SHORTCUT);
         assert_eq!(all.len(), LayoutSettings::descriptors().len() + 2);
-        assert_eq!(with_shortcut(vec![other.clone()]), [other]);
+        assert_eq!(with_others(vec![other.clone()]), [other]);
         for id in [APPS, FULL_SCREEN, LANGUAGES, SKIPPED] {
             assert!(all.iter().any(|setting| setting.id == id), "{id}");
         }

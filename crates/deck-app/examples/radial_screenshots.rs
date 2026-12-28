@@ -8,7 +8,7 @@
 //! real one. No menu is opened, so nothing takes the mouse.
 
 use deck_core::accent::Accent;
-use deck_core::command::Invocation;
+use deck_core::command::{Command, Invocation};
 use deck_core::settings::{Appearance as Look, Theme};
 use deck_radial::{Icon, RadialItem, RadialMenu, RadialPage as Page, RadialSettings, Slots};
 use gpui_kit::base::Root;
@@ -18,7 +18,7 @@ use rizzy_deck::app;
 use rizzy_deck::assets::Assets;
 use rizzy_deck::pages::Page as _;
 use rizzy_deck::pages::radial::overlay::OverlayView;
-use rizzy_deck::pages::radial::{Panel, RadialPage};
+use rizzy_deck::pages::radial::{EditorSettings, Panel, RadialPage};
 use rizzy_deck::services::Services;
 use rizzy_deck::services::headless::Headless;
 use rizzy_deck::services::radial::{Aimed, OpenMenu};
@@ -316,6 +316,47 @@ fn main() -> Result<(), Box<dyn Error>> {
             page.remove_item(cx);
         },
     )?;
+    // The keyboard is on an action with a long name, once the name has moved to its end.
+    let handler: deck_core::command::CommandHandler = Arc::new(|_: &Invocation| Ok(()));
+    let long = Command::new(
+        "example.long",
+        "Switch the stream to the camera with the picture of the game beside it",
+    )
+    .with_category("Recorder");
+    headless.services.commands.register(long, handler);
+    // The setting alone would follow the system, which nobody asks here.
+    cx.update(|cx| cx.set_reduce_motion(false));
+    let find_long: fn(&mut Window, &mut App) = |window, cx| window.input("switch the stream", cx);
+    editor_later(
+        &mut cx,
+        &out,
+        "radial-editor-long-action",
+        WINDOW,
+        find_long,
+        Duration::from_millis(4500),
+        |page, window, cx| {
+            open_first(page, window, cx);
+            page.select_slot(3, window, cx);
+        },
+    )?;
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let update = (headless.services.settings)
+        .update::<EditorSettings>(|editor| editor.panel_width = Some(440.0));
+    update?;
+    editor(
+        &mut cx,
+        &out,
+        "radial-editor-wide-panel",
+        WINDOW,
+        |page, window, cx| {
+            open_first(page, window, cx);
+            page.select_slot(3, window, cx);
+        },
+    )?;
+    headless
+        .services
+        .settings
+        .update::<EditorSettings>(|editor| editor.panel_width = None)?;
     println!("{}", out.display());
     Ok(())
 }
@@ -348,8 +389,21 @@ fn editor_then(
     then: fn(&mut Window, &mut App),
     act: impl FnOnce(&mut RadialPage, &mut Window, &mut Context<RadialPage>) + 'static,
 ) -> Result<(), Box<dyn Error>> {
+    editor_later(cx, out, name, size, then, Duration::ZERO, act)
+}
+
+/// [`editor_then`], and this long after that.
+fn editor_later(
+    cx: &mut HeadlessAppContext,
+    out: &Path,
+    name: &str,
+    size: Size<Pixels>,
+    then: fn(&mut Window, &mut App),
+    wait: Duration,
+    act: impl FnOnce(&mut RadialPage, &mut Window, &mut Context<RadialPage>) + 'static,
+) -> Result<(), Box<dyn Error>> {
     let entry = rizzy_deck::pages::find(RadialPage::ID).ok_or("the page is not listed")?;
-    shoot(cx, out, name, size, then, move |window, cx| {
+    shoot(cx, out, name, size, then, wait, move |window, cx| {
         let main = MainWindow::new(entry, window, cx);
         if let Some(Ok(page)) = main
             .current_view()
@@ -491,6 +545,7 @@ fn overlay(
         name,
         OVERLAY,
         |_, _| {},
+        Duration::ZERO,
         move |_, cx| InFrontOf {
             desktop,
             overlay: cx.new(|_| OverlayView::of(&open, None)),
@@ -504,6 +559,7 @@ fn shoot<V: Render>(
     name: &str,
     size: Size<Pixels>,
     then: fn(&mut Window, &mut App),
+    wait: Duration,
     build: impl FnOnce(&mut Window, &mut Context<V>) -> V + 'static,
 ) -> Result<(), Box<dyn Error>> {
     let window = cx.open_window(size, |window, cx| {
@@ -513,10 +569,18 @@ fn shoot<V: Render>(
     let handle = window.into();
     cx.run_until_parked();
     cx.update_window(handle, |_, window, cx| then(window, cx))?;
-    for _ in 0..4 {
-        cx.run_until_parked();
-        cx.update_window(handle, |_, window, cx| window.render_frame(cx))?;
-        std::thread::sleep(Duration::from_millis(20));
+    let frames = |cx: &mut HeadlessAppContext| -> Result<(), Box<dyn Error>> {
+        for _ in 0..4 {
+            cx.run_until_parked();
+            cx.update_window(handle, |_, window, cx| window.render_frame(cx))?;
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        Ok(())
+    };
+    frames(cx)?;
+    if !wait.is_zero() {
+        cx.advance_clock(wait);
+        frames(cx)?;
     }
     cx.capture_screenshot(handle)?
         .save(out.join(format!("{name}.png")))?;

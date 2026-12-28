@@ -12,11 +12,16 @@
 //! Taking the mouse blocks this thread, for longer than a flick on a bad day. So everything that
 //! happens carries its time, and is dealt with in the order it happened: letting go right after a
 //! flick must not overtake the flick, and waiting for the mouse is not holding the shortcut.
+//!
+//! Giving the mouse back blocks it as well. What was picked is on its way by then, and the ring gone:
+//! see [`start_picked`].
 
+use super::deliver::LET_GO;
 use super::diagnostics::{Diagnostic, Diagnostics};
+use super::fix_layout::{BLIND_PAUSE, wait_for_modifiers};
 use super::shortcuts::{OwnedShortcut, ShortcutEvent, ShortcutOwner};
 use super::state::{ServiceError, ServiceId, Slot, lock};
-use super::{Lifecycle, Request, STOP_LIMIT, Shortcuts, sentence};
+use super::{Lifecycle, Request, STOP_LIMIT, Services, Shortcuts, sentence};
 use deck_core::bus::Bus;
 use deck_core::command::{Command, CommandError, CommandId, CommandRegistry, Invocation, category};
 use deck_core::flume::{self, Receiver, Selector, Sender};
@@ -481,9 +486,14 @@ impl Worker {
                 Some(_) if is_over => break,
                 Some(next) => self.carry_out(next, sources),
             }
+            // Behind the action and the end of the ring, which must not wait for it.
+            let start = Instant::now();
+            if self.controller.let_go() {
+                log::debug!("the mouse was given back in {:?}", start.elapsed());
+            }
         }
         let effects = self.controller.close();
-        self.apply(effects);
+        self.apply(effects, Instant::now());
         // Dropping the controller lets go of every device.
     }
 
@@ -496,19 +506,19 @@ impl Worker {
                 let id = MenuId::new(event.id);
                 if !event.pressed {
                     let effects = self.controller.release(&id, at);
-                    self.apply(effects);
+                    self.apply(effects, at);
                 } else if let Some(menu) = self.store.snapshot().menu(&id) {
                     self.open(menu, at);
                 }
             }
             Next::Pointer(event) => {
                 let effects = self.controller.pointer(event.event, at);
-                self.apply(effects);
+                self.apply(effects, at);
             }
             Next::Key(event) => {
                 if event.input == Trigger::Key(Key::Escape) && event.state == HotkeyState::Pressed {
                     let effects = self.controller.handle(SessionEvent::Escape, at);
-                    self.apply(effects);
+                    self.apply(effects, at);
                 }
             }
             Next::Order(order, _) => self.obey(order, at),
@@ -539,7 +549,7 @@ impl Worker {
                 }
                 if self.controller.deadline().is_some_and(|until| until <= now) {
                     let effects = self.controller.tick(now);
-                    self.apply(effects);
+                    self.apply(effects, now);
                 }
             }
             Next::End => {}
@@ -565,16 +575,16 @@ impl Worker {
             Order::Turn(forward) => {
                 let notch = if forward { 1.0 } else { -1.0 };
                 let effects = self.controller.handle(SessionEvent::Scrolled(notch), now);
-                self.apply(effects);
+                self.apply(effects, now);
             }
             Order::Cancel => {
                 let effects = self.controller.close();
-                self.apply(effects);
+                self.apply(effects, now);
             }
             Order::Overlay(session, event) => {
                 if session == self.session && self.is_shown {
                     let effects = self.controller.handle(event, now);
-                    self.apply(effects);
+                    self.apply(effects, now);
                 }
             }
         }
@@ -585,11 +595,11 @@ impl Worker {
         let current = self.controller.session().map(|session| session.menu_id());
         if current == Some(&menu.id) {
             let effects = self.controller.press(menu, None, at);
-            self.apply(effects);
+            self.apply(effects, at);
             return;
         }
         let effects = self.controller.close();
-        self.apply(effects);
+        self.apply(effects, at);
 
         let scale = self.this.settings.get::<Appearance>().ui_scale;
         let mut menu = self.settings.prepare(menu, scale);
@@ -613,7 +623,7 @@ impl Worker {
         // Fails when the application quits.
         let _ = self.listen.send(self.session);
         self.tell_about_capture();
-        self.apply(effects);
+        self.apply(effects, at);
     }
 
     /// Lets the overlay appear.
@@ -654,7 +664,8 @@ impl Worker {
         self.this.news.publish(RadialNews::Opened(Box::new(opened)));
     }
 
-    fn apply(&mut self, effects: Vec<Effect>) {
+    /// Passes on what follows from something that happened `at` that time.
+    fn apply(&mut self, effects: Vec<Effect>, at: Instant) {
         // Before the news, so that whoever follows one finds nothing older than it.
         self.tell_where();
         for effect in effects {
@@ -665,7 +676,7 @@ impl Worker {
                 } => RadialNews::Page { index, direction },
                 Effect::Invoke(invocation) => {
                     // The main thread tells the user when it fails.
-                    let _ = self.this.requests.send(Request::Invoke(invocation));
+                    let _ = self.this.requests.send(Request::Picked(invocation, at));
                     continue;
                 }
                 Effect::Close(reason) => {
@@ -741,7 +752,7 @@ impl Worker {
                 None => Box::new(NoCapture),
             };
             let effects = self.controller.set_capture(capture);
-            self.apply(effects);
+            self.apply(effects, Instant::now());
             self.capture_options = options;
             if self.settings.capture == CaptureMode::Off || !is_needed {
                 (self.this.diagnostics).clear(ServiceId::Radial, CAPTURE);
@@ -754,6 +765,35 @@ impl Worker {
         };
         self.owner.replace_all(wanted);
         register_menus(&self.this, &library, &self.commands);
+    }
+}
+
+/// Starts what was picked from a menu `at` that time.
+///
+/// At once, but for a macro that presses keys or buttons: the release of the shortcut is reported when the
+/// first of its keys goes up, and a modifier that is still down would make something else of every key of
+/// the macro. That waits, off the main thread, until the system says that none is held, and for no longer
+/// than [`LET_GO`]. What pastes or fixes a text waits by itself, where it presses the keys.
+pub fn start_picked(services: &Services, invocation: Invocation, at: Instant) {
+    let run = move |services: &Services, invocation: &Invocation| {
+        let after = at.elapsed().as_millis();
+        log::info!("radial: the action started {after} ms after it was picked");
+        super::invoke(services, invocation);
+    };
+    if !services.macros.presses_keys(&invocation) {
+        return run(services, &invocation);
+    }
+    let theirs = (services.clone(), invocation.clone());
+    let spawned = super::spawn("radial action", move || {
+        let (services, invocation) = theirs;
+        if !wait_for_modifiers(&services.input, LET_GO, BLIND_PAUSE) {
+            log::debug!("a macro runs although a modifier is still held");
+        }
+        run(&services, &invocation);
+    });
+    if let Err(error) = spawned {
+        log::warn!("a macro does not wait for the keys of the shortcut: {error}");
+        run(services, &invocation);
     }
 }
 

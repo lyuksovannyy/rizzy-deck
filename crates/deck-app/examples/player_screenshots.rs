@@ -232,6 +232,7 @@ fn main() -> Result<()> {
             media: Arc::new(move || Ok(Arc::new(Drawn(media.clone())))),
             writer: Arc::new(move || Ok(Arc::new(writer.clone()))),
             sound,
+            still: Arc::new(|_, _, _| Err(RecorderError::Closed.into())),
         }),
         ..app.backends()
     };
@@ -343,6 +344,7 @@ fn main() -> Result<()> {
             media: Arc::new(move || Err(missing())),
             writer: Arc::new(move || Err(missing())),
             sound: Arc::new(|| Box::new(SilentOutput::new("Nothing is played here."))),
+            still: Arc::new(|_, _, _| Err(RecorderError::Closed.into())),
         }),
         ..app.backends()
     };
@@ -881,7 +883,7 @@ fn ready(
     loop {
         settle(cx, window, 3)?;
         let is_done = page.read_with(cx, |page, cx| {
-            let session = |player: &RecordingPlayer| player.session().folder.clone();
+            let session = |player: &RecordingPlayer| player.folder().to_owned();
             let folder = page
                 .recording_player()
                 .map(|player| session(player.read(cx)));

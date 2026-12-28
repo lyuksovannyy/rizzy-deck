@@ -14,6 +14,7 @@ use gpui_kit::component::button::Button;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::slider::Slider;
 use gpui_kit::component::tooltip::Tooltip;
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::time::Duration;
 
@@ -32,7 +33,7 @@ pub fn precise(time: Duration) -> String {
 impl RecordingPlayer {
     pub(super) fn render_transport(
         &mut self,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let tokens = cx.tokens().clone();
@@ -108,7 +109,10 @@ impl RecordingPlayer {
             ));
         }
         let mute = button("mute", volume_sign, volume_title, Press::Mute, cx);
-        let full = has_video.then(|| {
+        let is_file = self.session().is_none();
+        let around = self.around(window, cx);
+        let [before, after] = around.unwrap_or_default();
+        let full = (has_video && !is_file).then(|| {
             button(
                 "full-screen-button",
                 full_sign,
@@ -131,6 +135,7 @@ impl RecordingPlayer {
                     .flex()
                     .items_center()
                     .gap(u(2.0))
+                    .children(before)
                     .child(play)
                     .children(steps),
             )
@@ -140,10 +145,13 @@ impl RecordingPlayer {
             .child(
                 div()
                     .flex_none()
+                    .max_w_full()
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .gap(u(4.0))
                     .children(self.render_layouts(cx))
+                    .children(self.render_file_choices(cx))
                     .child(mute)
                     .child(div().w(u(VOLUME)).flex_none().px(u(4.0)).child(
                         crate::ui::wheel_slider(
@@ -153,7 +161,12 @@ impl RecordingPlayer {
                             cx,
                         ),
                     ))
-                    .children(full),
+                    .children(full)
+                    .when(!after.is_empty(), |this| {
+                        // The knob of the volume reaches over its end.
+                        let group = div().ml(u(6.0)).flex().items_center().gap(u(2.0));
+                        this.child(group.children(after))
+                    }),
             );
         let bar = match self.render_trim(cx) {
             Some(trim) => trim,

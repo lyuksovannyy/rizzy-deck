@@ -947,6 +947,27 @@ mod private_xwayland {
         std::thread::spawn(move || owner.run());
     }
 
+    /// As the viewer uses it, which does not watch the clipboard.
+    #[test]
+    #[ignore = "replaces the selection: run it with scripts/clipboard-session.sh"]
+    fn a_picture_is_there_until_something_else_is_copied() {
+        let is_private = std::env::var_os("RIZZY_DECK_CLIPBOARD_TEST").is_some_and(|on| on == "1");
+        assert!(is_private, "use scripts/clipboard-session.sh");
+        let (viewer, other) = (X11::open().unwrap(), X11::open().unwrap());
+        let picture = Content::new().with("image/png", *b"a picture");
+        let put = viewer.set(&picture, false).unwrap();
+        let found = other.current().unwrap().content;
+        assert_eq!(
+            found.get("image/png").map(|it| &**it),
+            Some(&b"a picture"[..])
+        );
+        assert!(viewer.has(put));
+        other.set(&Content::text("other"), false).unwrap();
+        // The server tells the old owner a moment later.
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!viewer.has(put));
+    }
+
     #[test]
     #[ignore = "replaces the selection: run it with scripts/clipboard-session.sh"]
     fn the_selected_text_is_read_without_a_copy() {

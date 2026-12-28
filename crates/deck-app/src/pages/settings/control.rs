@@ -2,6 +2,7 @@
 
 use super::appearance;
 use super::currencies::CurrencyList;
+use super::default_app::DefaultApp;
 use super::entries::{EntryKind, EntryList};
 use super::layout;
 use super::linked::{self, DeviceSetting, Owner};
@@ -15,6 +16,7 @@ use crate::services::{
     BindError, BindingId, CURRENCIES, DOWNLOAD_RATES, FIX, OnConflict, Services,
 };
 use crate::songs::{SourceButton, SourceChosen};
+use crate::system::associations;
 use crate::theme::{self, ActiveTokens as _, text, u};
 use crate::ui::list_field::place_of;
 use crate::ui::{
@@ -181,6 +183,8 @@ enum Kind {
     SongService(Entity<SongService>),
     /// What songs are recognized from.
     SongSource(Entity<SourceButton>),
+    /// Which program opens files, which the system keeps.
+    DefaultApp(Entity<DefaultApp>),
     /// The entries of a table, below the text of the setting.
     Entries(Entity<EntryList>),
     /// Another page has the editor.
@@ -250,7 +254,7 @@ impl SettingControl {
             setup
         });
         let rates = (setting.id == DOWNLOAD_RATES).then(|| cx.new(RateSources::new));
-        let credits = (setting.id == ACCEPTED).then(|| cx.new(|_| SongCredits));
+        let credits = (setting.id == ACCEPTED).then(|| cx.new(|_| SongCredits::new()));
         Self {
             setting,
             values,
@@ -297,6 +301,15 @@ impl SettingControl {
                 })
                 .detach();
                 return Kind::SongSource(button);
+            }
+            associations::SETTING => {
+                let app = cx.new(|cx| DefaultApp::new(window, cx));
+                cx.observe(&app, |this, app, cx| {
+                    this.error = app.read(cx).error();
+                    cx.notify();
+                })
+                .detach();
+                return Kind::DefaultApp(app);
             }
             layout::APPS => {
                 let (title, apps) = (setting.title.clone(), texts(value));
@@ -602,6 +615,9 @@ impl SettingControl {
         if self.setting.id == GLASS && !theme::blur_supported(cx) {
             return Some("This desktop does not blur windows, so they stay solid.".into());
         }
+        if let Kind::DefaultApp(app) = &self.kind {
+            return app.read(cx).note();
+        }
         if let Some(layouts) = &self.layouts {
             return Some(format!("{} {layouts}", self.setting.description).into());
         }
@@ -635,6 +651,7 @@ impl SettingControl {
             | Kind::Apps { .. }
             | Kind::SongService(_)
             | Kind::SongSource(_)
+            | Kind::DefaultApp(_)
             | Kind::Linked(_)
             | Kind::Device(_)
             | Kind::Theme
@@ -691,6 +708,7 @@ impl SettingControl {
             | Kind::Providers(_)
             | Kind::SongService(_)
             | Kind::SongSource(_)
+            | Kind::DefaultApp(_)
             | Kind::Linked(_)
             | Kind::Device(_)
             | Kind::Unknown
@@ -931,6 +949,7 @@ impl SettingControl {
                 list.update(cx, |list, cx| list.set_entries(apps, cx));
             }
             Kind::Command(_)
+            | Kind::DefaultApp(_)
             | Kind::Toggle
             | Kind::Segments
             | Kind::List(_)
@@ -1198,6 +1217,10 @@ impl SettingControl {
                 .focus_scope(false)
                 .child(service.clone())
                 .into_any_element(),
+            Kind::DefaultApp(app) => self
+                .focus_scope(false)
+                .child(app.clone())
+                .into_any_element(),
             Kind::SongSource(button) => self
                 .focus_scope(false)
                 .child(button.clone())
@@ -1334,6 +1357,7 @@ impl SettingControl {
                 | Kind::Currencies(_)
                 | Kind::Providers(_)
                 | Kind::SongService(_)
+                | Kind::DefaultApp(_)
                 | Kind::Command(_)
         );
         let changed = can_reset && self.values.is_default(&self.setting.id) == Some(false);
@@ -1347,6 +1371,7 @@ impl SettingControl {
             Kind::Shortcut(field) | Kind::Command(field) => ShortcutField::menu(field, menu, cx),
             Kind::Currencies(list) => CurrencyList::menu(list, menu, cx),
             Kind::Providers(list) => ProviderList::menu(list, menu, cx),
+            Kind::DefaultApp(app) => DefaultApp::menu(app, menu, cx),
             _ => menu,
         };
         if !this.read(cx).can_reset() {
@@ -1428,6 +1453,7 @@ impl Render for SettingControl {
         let color = cx.tokens().text_secondary;
         div()
             .id("setting-control")
+            .test_support()
             .max_w_full()
             .when(self.is_wide(), |this| this.w_full())
             .flex()

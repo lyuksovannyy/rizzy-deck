@@ -51,7 +51,7 @@ const REST: Duration = Duration::from_millis(20);
 /// How long after a copy another one belongs to it.
 const SAME_COPY: Duration = Duration::from_millis(100);
 /// How long to wait where the system does not say which modifiers are held.
-const BLIND_PAUSE: Duration = Duration::from_millis(150);
+pub(super) const BLIND_PAUSE: Duration = Duration::from_millis(150);
 
 /// The tag of the notices, so that a new one takes the place of the last.
 pub(super) const TAG: &str = "keyboard-layout";
@@ -758,7 +758,7 @@ impl Courier {
 
 /// Waits until no modifier is held, which would make another shortcut of the ones that copy and paste.
 /// False if that takes longer than `within`. Where the system does not tell, this waits for `blind`.
-fn wait_for_modifiers(input: &Input, within: Duration, blind: Duration) -> bool {
+pub(super) fn wait_for_modifiers(input: &Input, within: Duration, blind: Duration) -> bool {
     let until = Instant::now() + within;
     loop {
         match input.held_modifiers() {

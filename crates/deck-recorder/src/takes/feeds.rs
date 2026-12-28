@@ -214,6 +214,7 @@ impl PictureReader {
         let stream = self.media.pictures(&PictureAsk {
             file: part.file.clone(),
             file_start: part.file_start,
+            origin: part.origin,
             at: self.setup.rate.time_of(index),
             rate: self.setup.rate,
             size: within((info.width, info.height), self.setup.size),
@@ -515,6 +516,7 @@ impl SoundReader {
                 file: part.file.clone(),
                 stream: part.stream,
                 file_start: part.file_start,
+                origin: part.origin,
             }
         });
         let stream = self.media.sounds(&SoundAsk {

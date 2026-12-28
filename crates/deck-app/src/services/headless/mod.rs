@@ -59,6 +59,7 @@
 //! | Audio devices | None: the mixer runs without any |
 //! | Recordings | Go to "recordings" in the folder of the test. They need ffmpeg |
 //! | Playing recordings | [`Headless::media`], files that the test makes up, and [`Headless::speaker`], whose time it moves. Neither ffmpeg nor a device |
+//! | Pictures that need ffmpeg | [`FakeStills`]: each is 60 x 40 pixels, until a test says what is wrong |
 //! | Saving edited recordings | [`Headless::writer`]. The folders, manifests and names are the real ones |
 //! | Sources of exchange rates | [`Headless::rates`], with made-up rates and a clock of their own |
 //! | Language models | No keys and no programs, so none is available |
@@ -78,7 +79,7 @@ mod songs;
 mod window;
 
 pub use editor::{FakeDesktop, FakeEditor};
-pub use fakes::{Answer, FakeCamera, FakeScreens, FakeSound};
+pub use fakes::{Answer, FakeCamera, FakeScreens, FakeSound, FakeStills};
 pub use radial::FakeRadial;
 pub use reader::FakeReader;
 pub use songs::FakeSongs;
@@ -173,6 +174,8 @@ pub struct Headless {
     pub writer: FakeWriter,
     /// What the player of recordings plays into.
     pub speaker: takes::fake::FakeSound,
+    /// Reads HEIC, AVIF and JPEG XL.
+    pub stills: FakeStills,
     /// The virtual camera.
     pub camera: FakeCamera,
     /// The mouse, as radial menus take it.
@@ -247,6 +250,7 @@ impl Headless {
             writer: FakeWriter::new(&media),
             media,
             speaker: takes::fake::FakeSound::default(),
+            stills: FakeStills::default(),
             camera: FakeCamera::default(),
             radial: FakeRadial::default(),
             reader: FakeReader::default(),
@@ -304,6 +308,7 @@ impl Headless {
                 media: Arc::new(move || Ok(Arc::new(media.clone()))),
                 writer: Arc::new(move || Ok(Arc::new(writer.clone()))),
                 sound: self.speaker.maker(),
+                still: self.stills.maker(),
             }),
             camera: Some(Arc::new(self.camera.clone())),
             input: Some(Arc::new(move || {

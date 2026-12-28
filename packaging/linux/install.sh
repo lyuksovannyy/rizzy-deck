@@ -7,6 +7,10 @@
 #
 # The same script is in the downloaded archive, beside the program: ./install.sh
 #
+# The launcher entry lists the program under "Open with" for pictures, videos and sounds. It is not made the default
+# for any of them; that is a button in the settings of the program. Where nobody has chosen a program for a type,
+# many desktops take the first that offers itself, and then this script says how to keep the one from before.
+#
 # Files that are already as they should be are left alone. DESTDIR is put before every path, for
 # building a package. Settings and content of the user are never touched.
 set -euo pipefail
@@ -36,6 +40,32 @@ refresh() {
   # Not needed to work, but a running desktop may see the change sooner.
   if [[ -z "${DESTDIR:-}" ]] && command -v update-desktop-database >/dev/null; then
     update-desktop-database "$DEST/share/applications" 2>/dev/null || true
+  fi
+}
+
+# What opens the usual files now, a line for each: type, launcher entry. Only asks.
+openers() {
+  local type
+  [[ -z "${DESTDIR:-}" ]] && command -v xdg-mime >/dev/null || return 0
+  for type in image/png image/jpeg image/gif image/webp image/svg+xml video/mp4 video/x-matroska video/webm \
+    audio/mpeg audio/flac audio/ogg audio/x-wav; do
+    printf '%s %s\n' "$type" "$(xdg-mime query default "$type" 2>/dev/null || true)"
+  done
+}
+
+# Names the programs that opened files before and no longer do, and how to choose them.
+tell_changes() { # what openers said before
+  local type old now taken=""
+  now="$(openers)"
+  while read -r type old; do
+    if [[ -n "$old" && "$old" != rizzy-deck.desktop ]] && grep -qxF "$type rizzy-deck.desktop" <<<"$now"; then
+      taken+="  xdg-mime default $old $type"$'\n'
+    fi
+  done <<<"$1"
+  if [[ -n "$taken" ]]; then
+    echo "note: for some files no default program was chosen, and your desktop now takes Rizzy Deck for them. To"
+    echo "choose the programs from before:"
+    printf '%s' "$taken"
   fi
 }
 
@@ -101,6 +131,7 @@ while IFS= read -r line; do
   printf '%s\n' "$line"
 done <"$HERE/rizzy-deck.desktop" >"$WORK/entry"
 
+OPENERS="$(openers)"
 echo "Files:"
 put 755 "$BUILT" "$BINARY"
 put 644 "$WORK/entry" "$ENTRY"
@@ -134,6 +165,7 @@ fi
 if [[ "$CHANGED" == yes ]]; then
   refresh
   echo "Installed."
+  tell_changes "$OPENERS"
 else
   echo "This build was already installed; nothing was changed."
 fi

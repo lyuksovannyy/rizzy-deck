@@ -24,7 +24,7 @@ use menu::Menus;
 use rizzy_deck::pages::radial::overlay::OverlayView;
 use rizzy_deck::pages::radial::{Panel, RadialPage as Editor};
 use rizzy_deck::services::headless::{Headless, settle};
-use rizzy_deck::services::radial::{OpenMenu, RadialNews};
+use rizzy_deck::services::radial::{OpenMenu, RadialNews, start_picked};
 use rizzy_deck::services::{Request, ServiceError, ServiceId};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -43,12 +43,15 @@ fn soon(what: &str, done: impl Fn() -> bool) {
 
 fn invoked(app: &Headless) -> Vec<Invocation> {
     let requests = app.requests.try_iter();
-    requests
-        .filter_map(|request| match request {
-            Request::Invoke(invocation) => Some(invocation),
-            _ => None,
-        })
-        .collect()
+    requests.filter_map(picked).collect()
+}
+
+/// What was picked from a menu, if that is what is asked for.
+fn picked(request: Request) -> Option<Invocation> {
+    match request {
+        Request::Picked(invocation, _) => Some(invocation),
+        _ => None,
+    }
 }
 
 /// Two pages: "one" above and "two" below on the first, "three" above on the second.
@@ -155,7 +158,7 @@ fn holding_the_shortcut_opens_turns_and_picks() {
     std::thread::sleep(HOLD);
     app.keys.release(&binding);
     assert_eq!(next(&news), RadialNews::Closed(CloseReason::Picked));
-    assert!(!hand.is_captured());
+    soon("letting go", || !hand.is_captured());
     assert_eq!(invoked(&app), [Invocation::new("test.three")]);
 }
 
@@ -183,10 +186,124 @@ fn a_slow_capture_changes_nothing() {
     std::thread::sleep(HOLD);
     app.keys.release(&binding);
     soon("the end of the second", || hand.counts() == (2, 2));
-    // It runs once the mouse is free.
-    let picked = app.requests.recv_timeout(PATIENCE);
-    let one = Invocation::new("test.one");
-    assert!(matches!(picked, Ok(Request::Invoke(run)) if run == one));
+    let request = app.requests.recv_timeout(PATIENCE).unwrap();
+    assert_eq!(picked(request), Some(Invocation::new("test.one")));
+}
+
+/// Giving the mouse back takes the kernel a second on a busy computer. The action does not wait for it,
+/// however it is picked, and the ring goes at once as well.
+#[test]
+fn a_picked_action_does_not_wait_for_the_mouse() {
+    const SLOW: Duration = Duration::from_millis(1500);
+    const AT_ONCE: Duration = Duration::from_millis(500);
+    let press = |hand: &FakePointer| {
+        hand.send(PointerEvent::Button {
+            button: deck_core::keys::MouseButton::Left,
+            pressed: true,
+        });
+    };
+    for (activation, clicks, slot) in [
+        (Activation::Hold, false, Some("test.one")),
+        (Activation::Hold, true, Some("test.one")),
+        (Activation::Tap, true, Some("test.one")),
+        (Activation::Hold, false, None),
+        (Activation::Tap, true, None),
+    ] {
+        let folder = tempfile::tempdir().unwrap();
+        let (app, id, binding) = start(folder.path(), activation);
+        let store = app.services.radial.store().unwrap();
+        let center = Invocation::new("test.two");
+        store
+            .edit(|library| {
+                let menu = library.menus.iter_mut().find(|menu| menu.id == id);
+                menu.unwrap().center = Some(center.clone());
+                Ok(())
+            })
+            .unwrap();
+        let hand = app.radial.pointer().unwrap();
+        let news = app.services.radial.news();
+        app.keys.press(&binding);
+        opened(&news);
+        if slot.is_some() {
+            hand.send(PointerEvent::Moved(Point::new(0.0, -90.0)));
+            assert_eq!(next(&news), RadialNews::Highlight(Some(0)));
+        }
+        std::thread::sleep(HOLD);
+        hand.end_delay(SLOW);
+        let start = Instant::now();
+        match clicks {
+            true => press(&hand),
+            false => app.keys.release(&binding),
+        }
+        let request = app.requests.recv_timeout(PATIENCE).unwrap();
+        let took = start.elapsed();
+        assert!(
+            took < AT_ONCE,
+            "{activation:?}, {clicks}, {slot:?}: {took:?}"
+        );
+        let expected = slot.map_or(center, Invocation::new);
+        assert_eq!(picked(request), Some(expected));
+        assert_eq!(next(&news), RadialNews::Closed(CloseReason::Picked));
+        let took = start.elapsed();
+        assert!(took < AT_ONCE, "the ring went after {took:?}");
+        // And the mouse comes back all the same.
+        soon("letting go", || !hand.is_captured());
+    }
+}
+
+/// Only a macro that presses keys waits for the modifiers of the shortcut, and only as long as they are
+/// held.
+#[test]
+fn a_macro_with_keys_waits_for_the_modifiers_and_nothing_else_does() {
+    use deck_macros::Action;
+
+    let folder = tempfile::tempdir().unwrap();
+    let app = Headless::start(folder.path()).unwrap();
+    let services = &app.services;
+    let (ran, runs) = deck_core::flume::unbounded();
+    let handler = Arc::new(move |_: &Invocation| {
+        ran.send(()).unwrap();
+        Ok(())
+    });
+    let command = Command::new("test.mark", "Mark");
+    services.commands.register(command, handler);
+    let mark = Invocation::new("test.mark");
+    let save = |name: &str, press: Vec<Action>| {
+        let mut makro = deck_macros::Macro::new(name);
+        makro.press = press;
+        let id = makro.id.to_string();
+        services.macros.save(makro).unwrap();
+        id
+    };
+    let quiet = save("Quiet", vec![Action::InvokeCommand(mark.clone())]);
+    let scroll = Action::Scroll { dx: 0.0, dy: 1.0 };
+    let keys = Action::IfFocused {
+        apps: vec!["nobody".to_owned()],
+        then: vec![scroll],
+        otherwise: Vec::new(),
+    };
+    let typing = save("Typing", vec![Action::InvokeCommand(mark.clone()), keys]);
+    let by_id = |id: &str| Invocation::with_args("macros.run", json!({ "id": id }));
+
+    *app.held.lock().unwrap() = Some(deck_core::keys::Modifiers::CTRL);
+    let at_once = Duration::from_millis(500);
+    for invocation in [mark, by_id(&quiet)] {
+        start_picked(services, invocation, Instant::now());
+        assert_eq!(runs.recv_timeout(at_once), Ok(()));
+    }
+    let own = Invocation::new(format!("macros.run.{typing}"));
+    soon("the command of the macro", || {
+        services.commands.get(own.command.as_str()).is_some()
+    });
+    for invocation in [own, by_id(&typing)] {
+        *app.held.lock().unwrap() = Some(deck_core::keys::Modifiers::CTRL);
+        let start = Instant::now();
+        start_picked(services, invocation, start);
+        assert!(start.elapsed() < at_once, "the main thread waited");
+        assert!(runs.recv_timeout(Duration::from_millis(200)).is_err());
+        *app.held.lock().unwrap() = Some(deck_core::keys::Modifiers::NONE);
+        assert_eq!(runs.recv_timeout(at_once), Ok(()));
+    }
 }
 
 /// The main thread hangs while somebody turns the pointer in circles.
@@ -247,7 +364,9 @@ fn commands_open_turn_and_close() {
             Err(_) => false,
         }
     });
-    assert!(!app.radial.pointer().unwrap().is_captured());
+    soon("letting go", || {
+        !app.radial.pointer().unwrap().is_captured()
+    });
 
     let error = run("radial.open", json!({ "menu": "other" })).unwrap_err();
     assert!(error.to_string().contains("\"other\""), "{error}");
@@ -1854,4 +1973,246 @@ fn a_right_click_opens_what_can_be_done_with_an_item_and_a_page(cx: &mut TestApp
     assert_eq!(shown(&mut hand), Some(1), "it is the one that is shown");
     menus.take(hand.cx, ("page", 0_usize), "Duplicate");
     assert_eq!(hand.menu().pages.len(), 3);
+}
+
+const LONG: &str = "Zebra crossing with a very long name that no narrow panel has the room for";
+
+/// Commands with a short and a long name, which "zebra" finds in this order.
+fn add_zebras(app: &Headless) {
+    for (id, title) in [("test.a", "Zebra"), ("test.b", LONG)] {
+        let command = Command::new(id, title).with_category("Animals");
+        let handler = Arc::new(|_: &Invocation| Ok(()));
+        app.services.commands.register(command, handler);
+    }
+}
+
+/// Moves the pointer to the corner of the window, where nothing is.
+fn move_away(window: &mut Window, cx: &mut App) {
+    let corner = gpui_kit::point(
+        gpui_kit::px(1.0),
+        window.viewport_size().height - gpui_kit::px(1.0),
+    );
+    let to = gpui_kit::PlatformInput::MouseMove(gpui_kit::MouseMoveEvent {
+        position: corner,
+        pressed_button: None,
+        modifiers: Default::default(),
+    });
+    window.dispatch_event(to, cx);
+}
+
+/// How many surfaces are drawn once the pointer has rested on the row for long enough, more than before.
+fn tooltip_of(hand: &mut Hand, row: usize) -> usize {
+    let count = |hand: &mut Hand| hand.act(|window, _| window.painted_quads().len());
+    hand.act(move_away);
+    hand.cx.executor().advance_clock(Duration::from_secs(2));
+    hand.act(|window, cx| window.hover(("action", row), cx));
+    let before = count(hand);
+    for _ in 0..2 {
+        hand.cx.executor().advance_clock(Duration::from_millis(250));
+        hand.act(|_, _| {});
+    }
+    count(hand) - before
+}
+
+/// How far the text in this row is moved to the left. `None` if it does not move.
+fn moved(hand: &mut Hand, row: usize) -> Option<f32> {
+    hand.act(|window, _| {
+        let texts = window.find_all("moving");
+        let row = window.find(("action", row)).bounds();
+        let text = texts.iter().find(|text| {
+            let at = text.bounds().center().y;
+            at > row.top() && at < row.bottom()
+        })?;
+        assert_eq!(texts.len(), 1, "one at a time");
+        // Two insets and the icon are before a title.
+        Some(f32::from(row.left() - text.bounds().left()) + 60.0)
+    })
+}
+
+fn look_for_zebras(hand: &mut Hand) {
+    hand.click_nth("menu", 0);
+    hand.click_nth("slot", 1);
+    assert_eq!(hand.see(|editor| editor.panel()), Panel::Actions);
+    hand.act(|window, cx| window.input("zebra", cx));
+    hand.act(|_, _| {});
+}
+
+#[gpui_kit::test]
+fn only_a_cut_action_has_a_tooltip_and_none_moves_with_less_motion(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let app = Headless::start(folder.path()).unwrap();
+    add_menus(&app);
+    add_zebras(&app);
+    let mut hand = Hand::new(&app, cx);
+    look_for_zebras(&mut hand);
+    assert_eq!(tooltip_of(&mut hand, 0), 0);
+    assert!(tooltip_of(&mut hand, 1) > 0);
+    hand.press("down");
+    for _ in 0..30 {
+        hand.cx.executor().advance_clock(Duration::from_millis(100));
+        assert_eq!(moved(&mut hand, 1), None);
+    }
+}
+
+#[gpui_kit::test]
+fn a_cut_action_moves_while_it_is_pointed_at_or_selected(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let app = Headless::start(folder.path()).unwrap();
+    add_menus(&app);
+    add_zebras(&app);
+    let mut hand = Hand::moving(&app, cx);
+    look_for_zebras(&mut hand);
+    let places = |hand: &mut Hand, row: usize| -> Vec<Option<f32>> {
+        (0..200)
+            .map(|_| {
+                hand.cx.executor().advance_clock(Duration::from_millis(100));
+                moved(hand, row)
+            })
+            .collect()
+    };
+    // The selected one is short, and the long one is only there.
+    assert!(places(&mut hand, 0).iter().all(Option::is_none));
+    assert!(places(&mut hand, 1).iter().all(Option::is_none));
+
+    let there_and_back = |places: Vec<Option<f32>>| {
+        // A pause first.
+        assert!(places[..5].iter().all(Option::is_none), "{places:?}");
+        let moving: Vec<f32> = places.iter().copied().flatten().collect();
+        let far = moving.iter().copied().fold(0.0, f32::max);
+        assert!(far > moving[0] + 100.0, "{places:?}");
+        // The end stays for a moment.
+        let at_end = moving.iter().filter(|at| (far - **at).abs() < 0.5);
+        assert!(at_end.count() >= 5, "{places:?}");
+        assert!(places[places.len() - 1].is_none(), "{places:?}");
+    };
+    hand.act(|window, cx| window.hover(("action", 1usize), cx));
+    there_and_back(places(&mut hand, 1));
+    hand.act(move_away);
+    hand.press("down");
+    there_and_back(places(&mut hand, 1));
+
+    // A panel with room for it has nothing to move.
+    hand.resize(1600.0, 720.0);
+    hand.press("up");
+    hand.act(|window, cx| {
+        window.drag(
+            window.find("panel-edge").bounds().center(),
+            gpui_kit::point(gpui_kit::px(0.0), gpui_kit::px(300.0)),
+            cx,
+        );
+    });
+    hand.act(|window, cx| window.hover(("action", 1usize), cx));
+    let is_whole = hand.act(|window, _| window.find("panel").bounds().size.width);
+    assert_eq!(is_whole, gpui_kit::px(520.0));
+}
+
+fn panel_width(hand: &mut Hand) -> f32 {
+    hand.act(|window, _| f32::from(window.find("panel").bounds().size.width))
+}
+
+/// Drags the edge of the panel this far to the right.
+fn drag_edge(hand: &mut Hand, by: f32) {
+    hand.act(|window, cx| {
+        let from = window.find("panel-edge").bounds().center();
+        window.drag(
+            from,
+            from + gpui_kit::point(gpui_kit::px(by), gpui_kit::px(20.0)),
+            cx,
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn the_panel_can_be_made_wider_and_stays_so(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let saved = |app: &Headless| {
+        let settings = &app.services.settings;
+        settings
+            .get::<rizzy_deck::pages::radial::EditorSettings>()
+            .panel_width
+    };
+    {
+        let app = Headless::start(folder.path()).unwrap();
+        add_menus(&app);
+        let mut hand = Hand::new(&app, cx);
+        hand.resize(1600.0, 720.0);
+        hand.click_nth("menu", 0);
+        hand.click_nth("slot", 0);
+        assert_eq!(panel_width(&mut hand), 256.0);
+        drag_edge(&mut hand, -100.0);
+        assert_eq!(panel_width(&mut hand), 356.0);
+        assert!(hand.has("menu-settings"));
+        // Written once the hand rests.
+        assert_eq!(saved(&app), None);
+        hand.cx.executor().advance_clock(Duration::from_millis(500));
+        hand.act(|_, _| {});
+        assert_eq!(saved(&app), Some(356.0));
+
+        // It ends somewhere.
+        drag_edge(&mut hand, -700.0);
+        assert_eq!(panel_width(&mut hand), 520.0);
+        drag_edge(&mut hand, 700.0);
+        assert_eq!(panel_width(&mut hand), 240.0);
+
+        // The usual one, and the keyboard.
+        hand.act(|window, cx| window.double_click("panel-edge", cx));
+        assert_eq!(panel_width(&mut hand), 256.0);
+        for _ in 0..60 {
+            if hand.is_focused("panel-edge") {
+                break;
+            }
+            hand.press("tab");
+        }
+        assert!(hand.is_focused("panel-edge"));
+        hand.press("left");
+        assert_eq!(panel_width(&mut hand), 272.0);
+        hand.press("end");
+        assert_eq!(panel_width(&mut hand), 520.0);
+        for _ in 0..5 {
+            hand.press("right");
+        }
+        assert_eq!(panel_width(&mut hand), 440.0);
+
+        // A smaller window has less room, and the wish is kept. The ring keeps its place.
+        hand.resize(1080.0, 720.0);
+        assert_eq!(panel_width(&mut hand), 440.0);
+        assert!(!hand.has("menu-settings"));
+        let shows_ring = hand.act(|window, _| {
+            let (ring, stage) = (window.find("ring").bounds(), window.find("stage").bounds());
+            ring.left() >= stage.left() && ring.right() <= stage.right()
+        });
+        assert!(shows_ring);
+        hand.press("escape");
+        assert!(!hand.has("panel") && hand.has("menu-settings"));
+        // Closing the window at once loses nothing.
+        let closed = hand.window;
+        app.services.request(Request::HideAll);
+        settle(hand.cx, "closing", |cx| !cx.windows().contains(&closed));
+        assert_eq!(saved(&app), Some(440.0));
+    }
+}
+
+#[gpui_kit::test]
+fn the_width_of_the_panel_is_there_after_a_restart(cx: &mut TestAppContext) {
+    use rizzy_deck::pages::radial::EditorSettings;
+    let folder = tempfile::tempdir().unwrap();
+    {
+        let app = Headless::start(folder.path()).unwrap();
+        add_menus(&app);
+        let update = (app.services.settings)
+            .update::<EditorSettings>(|editor| editor.panel_width = Some(400.0));
+        update.unwrap();
+        app.services.settings.save().unwrap();
+    }
+    let app = Headless::start(folder.path()).unwrap();
+    let mut hand = Hand::new(&app, cx);
+    hand.resize(1600.0, 720.0);
+    hand.click_nth("menu", 0);
+    hand.click_nth("slot", 0);
+    assert_eq!(panel_width(&mut hand), 400.0);
+    // In the column, where its other edge is dragged.
+    hand.resize(850.0, 720.0);
+    let before = panel_width(&mut hand);
+    drag_edge(&mut hand, -20.0);
+    assert_eq!(panel_width(&mut hand), before - 20.0);
 }

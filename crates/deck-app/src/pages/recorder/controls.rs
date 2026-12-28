@@ -212,9 +212,15 @@ pub fn render_status(
     let mut spoken = Vec::new();
     let mut parts: Vec<AnyElement> = Vec::new();
     // Where there is little room, only the time and what is wrong.
+    let is_sentence = state.phase == Phase::Idle && !is_tight;
     let mut add = |text: String, color: Hsla, is_vital: bool| {
         if is_vital || !is_tight {
-            let part = div().flex_none().text_color(color).child(text.clone());
+            let part = div().text_color(color).child(text.clone());
+            // A sentence ends in dots where there is no room for it.
+            let part = match is_sentence {
+                true => part.min_w_0().truncate(),
+                false => part.flex_none(),
+            };
             parts.push(part.into_any_element());
         }
         spoken.push(text);

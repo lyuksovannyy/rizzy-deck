@@ -170,11 +170,14 @@ impl RecorderPage {
         });
         div()
             .flex()
-            .flex_wrap()
+            // The status gives way to what was removed, or the page would move for as long as that is there.
+            .when(is_tight, |this| this.flex_wrap())
             .items_center()
             .gap_x(u(12.0))
             .gap_y(u(8.0))
+            .w_full()
             .children(status)
+            .children(self.render_undo(cx))
     }
 
     /// The choice between one video of a scene and everything apart: a setting beside the button it is

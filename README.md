@@ -1,8 +1,8 @@
 # Rizzy Deck
 
 A desktop deck for Linux, Windows and macOS. One program with a command palette, global shortcuts, macros,
-radial menus, a clipboard history, an emoji picker, reading text and QR codes on the screen, a soundboard, song
-recognition, an audio mixer with effects and routes, and a scene recorder with a virtual camera.
+radial menus, a clipboard history, an emoji picker, a viewer for pictures, videos and sounds, reading text and QR
+codes on the screen, a soundboard, song recognition, an audio mixer with effects and routes, and a scene recorder with a virtual camera.
 
 It is developed and run on Linux. **For Windows and macOS, GitHub's machines build the program and start
 it with `--version`, but nobody has used it on those systems yet.** [Status](#status) has the details.
@@ -93,13 +93,38 @@ Arch does not start on Debian 13 or Ubuntu 24.04. The script says so, and instal
   except on GNOME and Hyprland, where the desktop keeps them. See
   [Keys that are also a shortcut](#keys-that-are-also-a-shortcut).
 - **Radial menus**: a shortcut opens a ring of up to nine actions around the pointer, over any app. The wheel
-  turns to more pages. While a menu is open, the app underneath does not get the mouse.
+  turns to more pages. While a menu is open, the app underneath does not get the mouse. In the editor, drag the
+  edge of the panel for an action to make it wider.
 - **Clipboard history**: Super+V (Shift+Cmd+V on macOS) opens what you copied, over any app: text with its
   formatting, links, images, lists of files and colors. Search it, pin entries, edit, merge, and paste them as
   plain text or changed on the way; a right click opens the actions of an entry. What a password manager marks
   as secret is shown as dots and forgotten when the app quits, unless you want it saved or not kept at all.
   E-mail addresses, tokens, private keys and card numbers are hidden until you choose Show. Recording can be
   paused, limited, or kept in memory only.
+- **Viewer**: a window for a picture, an animation, a video or a sound, and for the others in its folder with the
+  arrow keys, or Page Up and Page Down. It reads PNG, JPEG, WebP, GIF, BMP, TIFF and SVG, and with ffmpeg also HEIC,
+  AVIF and JPEG XL, the usual videos (MP4, MOV, MKV, WebM, AVI, MPEG, WMV, FLV) and sounds (MP3, WAV, FLAC, Ogg,
+  Opus, M4A, AAC, AIFF, WMA). Zoom with the wheel or `+` and `-`, drag to move, `0` fits the picture and `1` shows it
+  in full size, `[` and `]` turn it for the eye only, `F` fills the screen, and in an animation Space stops and `,`
+  and `.` go through its pictures. A video or a sound plays at once and has the keys of the player for recordings,
+  `L` begins it anew at its end, and a film with several sounds lets you choose one. Nothing changes the file. Open
+  one with "Open File…" in the palette or on the page Media (Ctrl+O), "Open in Viewer" in the clipboard history
+  (Ctrl+O), by dropping it on the viewer or the main window, or with `rizzy-deck open`; a right click has the rest.
+  If the deck is not running, `rizzy-deck open` starts the viewer alone: no tray icon, no shortcuts, no virtual audio
+  devices. It ends with its last window, and "Open Rizzy Deck" in its menu starts the rest.
+- **Open with**: once it is installed, file managers list Rizzy Deck for the pictures, videos and sounds that the
+  viewer shows. Nothing makes it the default by itself. "Default for pictures, videos and sounds" in the settings
+  does that when you ask for it, for all of them or for one kind; on Windows the button opens the page of the system
+  where you choose, and on macOS it says how. Where you never chose a program for a type of files, a Linux desktop
+  takes one that offers itself, often the one that was installed for you alone, and that can be this one.
+  `install.sh` tells you when that happened, with the command that chooses the program from before.
+  On Linux a copy stays with the program that made it, so after a copy the viewer alone goes on without a window
+  until something else is copied. Copying a picture there needs a desktop that lets programs in the background use
+  the clipboard, as the clipboard history does: GNOME on Wayland does not. An SVG file gets nothing but itself: the
+  pictures that it names by a path or an address stay empty.
+- **Recent files**: the last 50 files that you opened in the viewer are listed on the page Media, and the palette
+  finds them by their name or folder. The list stays on this computer. "Remember opened files" in the settings turns
+  it off and deletes it.
 - **Fix Keyboard Layout**: select a text that was typed in the wrong keyboard layout, such as `ghbdtn vbh` for
   `привет мир`, and press the shortcut you gave the command. The text is replaced and the layout switched. If it
   is not clear what was meant, the palette asks. "Fix Keyboard Layout of a Text…" does the same for a text you
@@ -126,7 +151,8 @@ Arch does not start on Debian 13 or Ubuntu 24.04. The script says so, and instal
 - **Songs**: "Recognize Song" listens to what you hear for up to 12 seconds and asks Shazam which song it is. You see
   title, artist, album, year and cover, and open the song in Spotify, SoundCloud, YouTube Music, YouTube, Apple
   Music or Deezer. More sites can be switched on, and your own added, in the settings. The page Songs keeps what was
-  recognized. Shazam does not offer this to other programs, so the app asks you before the first time; see
+  recognized. The window is a small bar while it listens and grows into the result; it stays above the other
+  windows until you close it. Shazam does not offer this to other programs, so the app asks you before the first time; see
   [Recognizing songs](#recognizing-songs).
 - **Mixer**: channels from devices, applications and the soundboard, with separate volumes for what you hear
   and what others hear. What you hear, what the stream gets and what calls get stand at the left of the
@@ -200,6 +226,8 @@ Arch does not start on Debian 13 or Ubuntu 24.04. The script says so, and instal
 
 ![The effects on one of three videos, another of which is left out](docs/screenshots/player-effects-large.png)
 
+![The bar while it listens to a song, with how loud it is](docs/screenshots/song-listening.png)
+
 ![A recognized song with its cover and the sites it can be opened on](docs/screenshots/song-found.png)
 
 ![The page Songs with what was recognized on the last days](docs/screenshots/songs-page.png)
@@ -209,6 +237,12 @@ Arch does not start on Debian 13 or Ubuntu 24.04. The script says so, and instal
 ![A text that was read on the screen, with a word that may be wrong](docs/screenshots/scan-text.png)
 
 ![The window that looks for a code in front of the camera](docs/screenshots/scan-camera.png)
+
+![A photo in the viewer, with the buttons that go when the mouse rests](docs/screenshots/viewer.png)
+
+![A video in the viewer, with its controls and a choice of its sounds](docs/screenshots/viewer-film.png)
+
+![The files that were opened last, on the page Media](docs/screenshots/media-files.png)
 
 [docs/ROADMAP.md](docs/ROADMAP.md) lists what is planned, among it Discord sources, rules for browser tabs and more
 for songs.
@@ -239,12 +273,17 @@ for songs.
 | Clipboard history: recording and copying | Works on KDE (Wayland); X11 only under Xwayland [4] | Not run | Not run |
 | Clipboard history: actions on right click, hidden passwords and sensitive text | Partly: tested with a pretended clipboard and looked at in pictures without a window; not tried with a real password manager | Not run | Not run |
 | Clipboard history: pasting into the app in front | Works on KDE (Wayland), run once into Kate through the command, with Copy, Paste and Copy and paste; needs access to `/dev/uinput` | Not run | Not run, needs Accessibility |
+| Viewer: pictures, animations and their folder | Partly: opening files with the command, a second window and closing work in a nested KDE session (Wayland); keys, mouse, zoom and the menu are tested without a display, and nobody has used it with a real mouse or touchpad | Not run | Not run |
+| Viewer alone, while the deck is not running | Works in a nested KDE session (Wayland) with a sound server of its own: no virtual devices and no tray icon until the deck is wanted, and it ends with its last window; not tried in a real session | Not run | Not run |
+| Viewer: videos, sounds, HEIC, AVIF and JPEG XL | Partly: made-up files of each kind open, play and are gone through in it, read by the real ffmpeg 9.1, without a display and without sound; nobody has seen or heard it in a real window yet; needs ffmpeg | Not run, needs ffmpeg | Not run, needs ffmpeg |
+| Open with, and the button that makes it the default | Works in a Debian 13 container with its own X server: a double click in PCManFM opens the viewer alone, two files open in one window, the button makes it the default and removing it gives the files back; not tried on a full desktop such as GNOME or KDE Plasma | Not run; the installer wrote and removed its registry entries under Wine | Not run |
+| Viewer: recent files, and dropping a file on the main window | Partly: tested without a display, with made-up files and drops; not tried with a real file manager | Not run | Not run |
 | Fix Keyboard Layout: the selected text, and a text in the palette [9] | Partly: works on KDE (Wayland) in a nested session, with Kate, Firefox and GTK windows (Wayland and Xwayland), where the command was started from code and not with a shortcut; needs access to `/dev/uinput`, without which the palette copies the text. Not run on GNOME, Sway, Hyprland and X.Org | Not run | Not run, needs Accessibility |
 | Fix Keyboard Layout: what you just typed, off by default [10] | Partly: deleting and typing again works on KDE (Wayland) in a nested session, with Kate, Firefox and GTK windows (Wayland and Xwayland), where a pretended keyboard stood in for the real one. Reading a real keyboard, and stopping before the unlock password, were never run. KDE only; needs the group `input` and access to `/dev/uinput` | Not run | Not run, needs Accessibility, maybe Input Monitoring |
 | Copying text from the screen, and scanning QR codes and barcodes [11] | Partly: run once from the command to the result in a headless KDE session (Wayland), with Tesseract, on a made-up screen. Everything else is tested without a display, also copied pictures, files and the download of languages, which was tried only against a stand-in server. **Nobody has seen it in a real window yet**, and on other desktops nothing of it was run | Written, not run; the text recognition of Windows, too | Written, not run; the text recognition of macOS, too |
 | Scanning a code with the camera | Not run with a real camera or in a real window; tested without a display, with made-up pictures in place of a camera | Written, not run | Written, not run, needs Camera |
 | Mixer and soundboard | Works on PipeWire | Not run | Not run |
-| Recognizing songs through Shazam [12] | Partly: one request of a test program with a sound file was answered by Shazam. In the app everything is tested with a pretended Shazam and without a display, and listening in a sound session of its own. **Nobody has recognized a song in the app yet**, seen a real cover there or opened a song in a browser | Not run | Not run, macOS 14.6 or later for what you hear |
+| Recognizing songs through Shazam [12] | Partly: one request of a test program with a sound file was answered by Shazam. In the app everything is tested with a pretended Shazam and without a display, the window also on KDE (Wayland) in a nested session, and listening in a sound session of its own. **Nobody has recognized a song in the app yet**, seen a real cover there or opened a song in a browser | Not run | Not run, macOS 14.6 or later for what you hear |
 | Songs: the page, the history and the music providers | Not run in a real window; tested without a display | Not run | Not run |
 | App Router as a page of its own | Not run in a real window; tested without a display | Not run | Not run |
 | Rules below their device, changed in place | Not run in a real window; tested without a display | Not run | Not run |
@@ -482,6 +521,17 @@ Run "Recognize Song" from the palette or press the button on the page Songs. No 
 or put it into a macro or a radial menu. "Recognize Song Without a Window" tells the result in a notification, for
 games. Nothing listens unless you start it.
 
+The window stays open and above the others when you click elsewhere. It closes with Escape while it has the keyboard,
+with its X, and when you open the song or go to a page from it. It has the keyboard when it opens and does not take
+it back after a click elsewhere, also not with the result. A desktop decides what is above what:
+
+| System | Above the other windows |
+|---|---|
+| KDE Plasma, Hyprland, Sway and COSMIC on Wayland | Yes. Tried on KDE in a nested session, not on the others |
+| GNOME on Wayland | No. It stays open, but other windows can cover it: there is no way to ask for more |
+| X11 | If the window manager follows `_NET_WM_STATE_ABOVE`, as most do. Not run |
+| Windows, macOS | Yes. Not run |
+
 The app makes a fingerprint of the sound on your computer: the time, pitch and loudness of the points that
 stand out. It sends this after 5 seconds, and once more after 12 if Shazam did not know the song.
 
@@ -496,7 +546,7 @@ you choose Allow. Settings > Songs > Recognition service has Withdraw, and you c
 | Shazam (Apple) | With each request: the fingerprint, how long the sound is, your IP address and the time, the name and version of Rizzy Deck, and two random numbers that are new for each recognition. Never the recording, your location, or the name of the app that plays |
 | The server of the cover | Your IP address, the name and version of Rizzy Deck, and which cover it is, if the song has one. The address comes from Shazam's answer. Covers are kept, so a song in the history seldom needs a second request |
 | A music provider | Nothing until you open a song there. Then your browser goes to a search for artist and title, or to the page of the song at Apple Music |
-| Your desktop | Title, artist, album and year in a notification, if neither the window nor the page Songs is in front. Many desktops keep a list of notifications |
+| Your desktop | Title, artist, album and year in a notification, if the window is closed and the page Songs is not in front. Many desktops keep a list of notifications |
 | The files of Rizzy Deck | The history and its covers in the folder `songs` of the [data folder](#use): 500 songs at first, without any sound or fingerprint. "Keep a history" switches both off. A song that you remove, clear with "Clear History…" or that no longer fits in takes its cover along, unless another song has the same one. The times of the last requests are kept there as well |
 | The log | Neither songs nor fingerprints |
 
@@ -524,7 +574,8 @@ rest keeps working.
 | Virtual devices, moving applications | a running PipeWire with WirePlumber |
 | Recognizing songs | an internet connection, and PipeWire or PulseAudio. Nothing to install |
 | Capturing displays and windows on Wayland | an XDG desktop portal with screen casting |
-| Recording, playing recordings | `ffmpeg` 5.1 or later in the `PATH`. Opus needs a build with `libopus`, and MP3 one with `libmp3lame`, as the usual ones are |
+| Recording, playing recordings, videos and sounds in the viewer, HEIC, AVIF and JPEG XL | `ffmpeg` 5.1 or later in the `PATH`. Opus needs a build with `libopus`, and MP3 one with `libmp3lame`, as the usual ones are |
+| Making it the default for pictures, videos and sounds | `xdg-mime`, in the package `xdg-utils` |
 | Virtual camera | the kernel module `v4l2loopback`, loaded with `exclusive_caps=1`. Without it, a PipeWire camera is used, which fewer programs see |
 | Emojis in color | a font with them, such as Noto Color Emoji (`noto-fonts-emoji`). What no font has is left out |
 | Simulated keys and mouse, pasting an emoji or an entry of the clipboard history | write access to `/dev/uinput` |
@@ -582,7 +633,7 @@ Deck; to remove a language, delete its file there. Nothing in the system is chan
 
 | For | Needed |
 |---|---|
-| Recording, playing recordings | `ffmpeg` 5.1 or later in the `PATH` or beside the program: `winget install Gyan.FFmpeg` |
+| Recording, playing recordings, videos and sounds in the viewer, HEIC, AVIF and JPEG XL | `ffmpeg` 5.1 or later in the `PATH` or beside the program: `winget install Gyan.FFmpeg` |
 | Virtual microphone and channels | a virtual audio driver such as VB-CABLE or VoiceMeeter |
 | Virtual camera | Windows 11 and the camera component, which the installer or "Register camera" in the recorder registers, or an installed OBS Studio |
 
@@ -597,7 +648,7 @@ too.
 
 | For | Needed |
 |---|---|
-| Recording, playing recordings | `ffmpeg` 5.1 or later: `brew install ffmpeg` |
+| Recording, playing recordings, videos and sounds in the viewer, HEIC, AVIF and JPEG XL | `ffmpeg` 5.1 or later: `brew install ffmpeg` |
 | Virtual microphone | a virtual audio driver such as BlackHole |
 | Applications on mixer channels, recording what the computer plays, recognizing songs from it | macOS 14.6 or later |
 | Virtual camera | OBS Studio 30 or later, or an app that you signed with a paid Developer ID and a profile for the camera extension |
@@ -728,7 +779,9 @@ To install a download on Linux:
   the file with `--version`, for which an AppImage needs FUSE. It refuses Ubuntu 22.04 as too old: use
   `install.sh` there.
 - `scripts/make-desktop-entry.sh --binary FILE` leaves the program or the AppImage where it is and only adds it
-  to the application menu.
+  to the application menu. Where you never chose a program for pictures, videos or sounds, your desktop may take
+  Rizzy Deck for them; the script then names the commands that bring the old one back. Until then file managers do not know an AppImage, so it is not under "Open with" either;
+  `./rizzy-deck.AppImage photo.jpg` works at once.
 
 ffmpeg is in none of them: it is large, has a license of its own, and the program finds the one you install.
 
@@ -754,6 +807,7 @@ A second start talks to the running one:
 ```sh
 rizzy-deck toggle-palette
 rizzy-deck settings appearance.accent
+rizzy-deck open photo.jpg
 rizzy-deck --help
 ```
 
@@ -809,7 +863,8 @@ Which language a text is in comes from the frequencies of words and letters in t
 
 ## Credits and notices
 
-Song recognition is in [crates/deck-songs](crates/deck-songs). Settings > Songs shows this notice in short.
+Song recognition is in [crates/deck-songs](crates/deck-songs). Settings > Songs shows this notice in
+short, and opens the folder with the full one.
 
 - It uses the service of Shazam. Rizzy Deck is not affiliated with or endorsed by Shazam or Apple. Shazam is a
   trademark of Apple Inc.
@@ -821,6 +876,11 @@ Song recognition is in [crates/deck-songs](crates/deck-songs). Settings > Songs 
 
 The full notice, with what was taken from each, is
 [crates/deck-songs/data/NOTICE.txt](crates/deck-songs/data/NOTICE.txt), and `songs-notice.txt` in the packages.
+
+The marks of Shazam and the music providers are drawings of [Simple Icons](https://simpleicons.org) (CC0 1.0). The
+names and marks belong to their owners, and Rizzy Deck is not affiliated with any of them. See
+[crates/deck-app/assets/marks/NOTICE.txt](crates/deck-app/assets/marks/NOTICE.txt), which is `song-marks.txt` in the
+packages.
 
 ## License
 

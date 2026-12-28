@@ -43,6 +43,9 @@ pub trait Page: Render + Sized {
     /// The Lucide name of the icon, such as "sliders-vertical".
     const ICON: &'static str;
 
+    /// Whether files can be dropped on the page. Elsewhere the window takes them, and opens them in the viewer.
+    const TAKES_FILES: bool = false;
+
     /// Runs once when the application starts, before any window opens and before the back ends
     /// start. Register the feature's own commands and settings with [`crate::services::Services`]
     /// here.
@@ -110,6 +113,8 @@ pub struct PageEntry {
     pub title: &'static str,
     /// [`Page::ICON`]
     pub icon: &'static str,
+    /// [`Page::TAKES_FILES`]
+    pub(crate) takes_files: bool,
     pub(crate) install: fn(&mut App),
     pub(crate) build: fn(&mut Window, &mut App) -> OpenedPage,
 }
@@ -121,6 +126,7 @@ impl PageEntry {
             id: P::ID,
             title: P::TITLE,
             icon: P::ICON,
+            takes_files: P::TAKES_FILES,
             install: P::install,
             build: |window, cx| {
                 let page = cx.new(|cx| P::new(window, cx));

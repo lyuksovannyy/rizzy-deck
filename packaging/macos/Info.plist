@@ -23,6 +23,68 @@
     <string>0.1.0</string>
     <key>CFBundleVersion</key>
     <string>0.1.0</string>
+    <key>CFBundleDocumentTypes</key>
+    <array>
+        <!-- The list of crates/deck-media/src/kind.rs. "Alternate" is for programs that show files of others: the
+             app is under "Open With" and does not take them by itself. -->
+        <dict>
+            <key>CFBundleTypeName</key>
+            <string>Picture, video or sound</string>
+            <key>CFBundleTypeRole</key>
+            <string>Viewer</string>
+            <key>LSHandlerRank</key>
+            <string>Alternate</string>
+            <key>CFBundleTypeExtensions</key>
+            <array>
+                <string>png</string>
+                <string>apng</string>
+                <string>jpg</string>
+                <string>jpeg</string>
+                <string>jpe</string>
+                <string>jfif</string>
+                <string>webp</string>
+                <string>gif</string>
+                <string>bmp</string>
+                <string>dib</string>
+                <string>tiff</string>
+                <string>tif</string>
+                <string>svg</string>
+                <string>heic</string>
+                <string>heif</string>
+                <string>avif</string>
+                <string>jxl</string>
+                <string>mp4</string>
+                <string>m4v</string>
+                <string>3gp</string>
+                <string>mov</string>
+                <string>qt</string>
+                <string>mkv</string>
+                <string>webm</string>
+                <string>avi</string>
+                <string>ts</string>
+                <string>m2ts</string>
+                <string>mts</string>
+                <string>mpg</string>
+                <string>mpeg</string>
+                <string>vob</string>
+                <string>ogv</string>
+                <string>wmv</string>
+                <string>flv</string>
+                <string>mp3</string>
+                <string>wav</string>
+                <string>flac</string>
+                <string>ogg</string>
+                <string>oga</string>
+                <string>opus</string>
+                <string>m4a</string>
+                <string>m4b</string>
+                <string>aac</string>
+                <string>aiff</string>
+                <string>aif</string>
+                <string>wma</string>
+            </array>
+        </dict>
+    </array>
     <key>LSMinimumSystemVersion</key>
     <string>14.2</string>
     <key>LSApplicationCategoryType</key>

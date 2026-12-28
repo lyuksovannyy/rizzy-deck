@@ -2,14 +2,17 @@
 Type=Application
 Name=Rizzy Deck
 GenericName=Desktop Deck
+# The list of types is that of crates/deck-media/src/kind.rs, and a test compares them. They only make the program
+# one of those under "Open with".
 Comment=Command palette, macros, soundboard, mixer and recorder
-Exec=rizzy-deck
+Exec=rizzy-deck %F
 Icon=rizzy-deck
 Terminal=false
 Categories=Utility;
-Keywords=palette;launcher;macro;soundboard;mixer;recorder;shortcut;
+Keywords=palette;launcher;macro;soundboard;mixer;recorder;shortcut;viewer;
 StartupNotify=true
 StartupWMClass=rizzy-deck
+MimeType=image/png;image/apng;image/vnd.mozilla.apng;image/jpeg;image/webp;image/gif;image/bmp;image/x-bmp;image/x-ms-bmp;image/tiff;image/svg+xml;image/heic;image/heif;image/avif;image/jxl;video/mp4;video/x-m4v;video/3gpp;video/quicktime;video/x-matroska;video/matroska;video/webm;video/x-msvideo;video/vnd.avi;video/avi;video/mp2t;video/mpeg;video/ogg;video/x-theora+ogg;video/x-ms-wmv;video/x-flv;audio/mpeg;audio/mp3;audio/x-wav;audio/wav;audio/vnd.wave;audio/flac;audio/x-flac;audio/ogg;audio/x-vorbis+ogg;audio/x-flac+ogg;audio/x-speex+ogg;audio/opus;audio/x-opus+ogg;audio/mp4;audio/x-m4a;audio/x-m4b;audio/aac;audio/x-aiff;audio/aiff;audio/x-ms-wma;
 Actions=palette;settings;quit;
 
 [Desktop Action palette]
