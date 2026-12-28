@@ -288,7 +288,7 @@ At run time:
 With all of that installed, this builds and installs the program:
   $SELF --build --install
 Without PipeWire's files, a program that cannot capture the screen on Wayland still builds:
-  cargo build --release --locked -p rizzy-deck --no-default-features --features tsx
+  cargo build --release --locked -p rizzy-deck --no-default-features --features tsx,shazam
 README.md describes the optional steps.
 END
 }

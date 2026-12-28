@@ -580,8 +580,9 @@ trying things, but has no notifications and no login item under its name.
 
 ### Build without libclang
 
-`cargo build --release -p rizzy-deck --no-default-features` leaves out extensions in TypeScript and, on
-Linux, capturing the screen on Wayland, which needs PipeWire's files. With `--features tsx` added, extensions stay.
+`cargo build --release -p rizzy-deck --no-default-features` leaves out extensions in TypeScript, recognizing
+songs through Shazam and, on Linux, capturing the screen on Wayland, which needs PipeWire's files. With
+`--features tsx,shazam` added, extensions and songs stay.
 
 ## Downloads and CI
 
