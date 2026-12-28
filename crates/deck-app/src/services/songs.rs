@@ -41,7 +41,7 @@ use deck_songs::settings::described;
 use deck_songs::{
     Clock, EntryId, Event, History, HistoryEntry, Limits, Outcome, Recognition, RecognitionService,
     RecognizeError, Recognizer, RemovedEntry, ServiceError as NoAnswer, Signature, Song,
-    SongSettings, Sound, SoundError, Stage, WHAT_I_HEAR,
+    SongSettings, Sound, SoundError, Stage, WHAT_I_HEAR, session::MOST,
 };
 use serde::Deserialize;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -266,6 +266,8 @@ struct Inner {
     current: Mutex<Current>,
     /// The bits of an `f32`, in dBFS.
     level: AtomicU32,
+    /// The bits of an `f32`, from 0 to 1.
+    heard: AtomicU32,
     /// What there was to listen to the last time somebody asked.
     known: Mutex<Vec<SourceInfo>>,
     /// The entries of the history, for whoever must not wait for the disk.
@@ -295,6 +297,7 @@ impl Songs {
             slot: Slot::new(ServiceId::Songs, states.clone()),
             current: Mutex::default(),
             level: AtomicU32::new(f32::NEG_INFINITY.to_bits()),
+            heard: AtomicU32::new(0.0_f32.to_bits()),
             known: Mutex::default(),
             entries: Mutex::default(),
             news: Bus::new(),
@@ -436,6 +439,12 @@ impl Songs {
     /// How loud it is, in dBFS.
     pub fn level(&self) -> f32 {
         f32::from_bits(self.0.level.load(Ordering::Relaxed))
+    }
+
+    /// How much of the sound that a recognition takes at most was heard, from 0 to 1. It is 0 where nothing is
+    /// listened to, as after [`Self::try_again`]. [`Self::levels`] tells of its changes, too.
+    pub fn heard(&self) -> f32 {
+        f32::from_bits(self.0.heard.load(Ordering::Relaxed))
     }
 
     /// Hears of every change of [`Self::state`].
@@ -621,6 +630,7 @@ impl Songs {
             current.run
         };
         self.set_level(f32::NEG_INFINITY);
+        self.set_heard(Duration::ZERO);
         self.0.news.publish(SongNews::Changed);
         let this = self.clone();
         let work = move || {
@@ -667,8 +677,10 @@ impl Songs {
                     self.set(run, SongState::Running(stage))?;
                     self.0.news.publish(SongNews::Changed);
                 }
-                Event::Level(level) => {
-                    self.set_level(level);
+                // The other one follows at once.
+                Event::Level(level) => self.set_level(level),
+                Event::Heard(sound) => {
+                    self.set_heard(sound);
                     self.0.levels.publish(());
                 }
                 Event::Done(outcome) => return Some(outcome),
@@ -679,6 +691,11 @@ impl Songs {
 
     fn set_level(&self, level: f32) {
         self.0.level.store(level.to_bits(), Ordering::Relaxed);
+    }
+
+    fn set_heard(&self, sound: Duration) {
+        let share = sound.as_secs_f32() / MOST.as_secs_f32();
+        self.0.heard.store(share.to_bits(), Ordering::Relaxed);
     }
 
     /// Changes the state, unless the recognition was given up.

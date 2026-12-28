@@ -62,7 +62,7 @@ pub use undo_bar::{Removed, UndoBar};
 pub use unsaved::{Act, Left, Unsaved, choose};
 pub(crate) use wheel::wheel_slider;
 
-use crate::assets::icon_path;
+use crate::assets::{Mark, icon_path};
 use crate::theme::{text, u};
 use gpui_kit::base::A11yDisabledExt;
 use gpui_kit::component::Icon;
@@ -93,6 +93,14 @@ pub fn icon(name: &str, size: f32, color: Hsla) -> Icon {
     Icon::empty()
         .path(icon_path(name))
         // Not the Kit's `with_size`, which has five sizes and overrules this one.
+        .size(u(size))
+        .text_color(color)
+}
+
+/// The mark of somebody else, `size` design pixels large, in the color of an icon.
+pub fn mark_icon(mark: Mark, size: f32, color: Hsla) -> Icon {
+    Icon::empty()
+        .path(mark.path())
         .size(u(size))
         .text_color(color)
 }

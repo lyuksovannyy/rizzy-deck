@@ -1,14 +1,15 @@
 //! Recognizing a song: from the command to the result.
 //!
 //! [`begin`] carries out the commands. The window ([`SongView`]) asks whether songs may be recognized,
-//! shows that it listens, and then the song with what can be done with it. When nobody looks at the
-//! window, or without one, the result comes as a notification ([`ended`]).
+//! shows that it listens, and then the song with what can be done with it. It stays until the user closes it.
+//! After that, or without one, the result comes as a notification ([`ended`]).
 //!
 //! While the page Songs is in front, it shows all of that itself, with the same view ([`SongPlace::Page`]).
 //!
 //! [`crate::services::Songs`] does the work, and says what is true of the user's privacy.
 
 pub(crate) mod actions;
+mod morph;
 mod render;
 mod source;
 mod view;
@@ -22,6 +23,19 @@ use deck_math::{Clock as _, SystemClock};
 use deck_songs::{RecognizeError, Song};
 use gpui_kit::{App, EntityId, Global};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+/// The size of the window while it listens, in design pixels.
+const BAR: (f32, f32) = (440.0, 84.0);
+/// The size with anything else in it.
+pub(crate) const CARD: (f32, f32) = (520.0, 344.0);
+
+/// The size of a window that opens with this.
+pub(crate) fn size_for(state: &SongState) -> (f32, f32) {
+    match state {
+        SongState::Running(_) => BAR,
+        _ => CARD,
+    }
+}
 
 /// What the page Songs shows, for [`is_watched`].
 #[derive(Clone, Copy, Default)]
@@ -54,7 +68,8 @@ pub(crate) fn is_page_in_front(cx: &App) -> bool {
     page.is_shown && page.is_active
 }
 
-/// Whether the user sees what is going on, so that a notification is not needed.
+/// Whether what is going on is on the screen, so that a notification is not needed. The window is above all
+/// others, also while the user is in another one.
 pub(crate) fn is_watched(cx: &App) -> bool {
     shell::shows_songs(cx) || is_page_in_front(cx)
 }

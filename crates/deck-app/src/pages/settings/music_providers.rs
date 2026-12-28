@@ -1,6 +1,7 @@
 //! The list of music providers, the sites that a song can be opened on: which are on, their order, the
 //! default, and the form that changes one or adds one of the user's own.
 
+use crate::assets::Mark;
 use crate::builtin_keys::{self, BuiltinKey};
 use crate::palette::{RowIcon, row_icon};
 use crate::services::songs::{self, DEFAULT_PROVIDER};
@@ -9,7 +10,7 @@ use crate::theme::{ActiveTokens as _, radius, text, u};
 use crate::ui::picker::{Choice, Picker, PickerEvent, picker_button};
 use crate::ui::{
     ActionTooltip as _, DISABLED, EntryMenu as _, FieldMenu as _, Named as _, ROW_INSET,
-    RevealOnTab as _, Switch, does, icon, keyed_danger, keyed_item, row_frame,
+    RevealOnTab as _, Switch, does, icon, keyed_danger, keyed_item, mark_icon, row_frame,
 };
 use deck_palette::Icon;
 use deck_songs::{
@@ -152,10 +153,18 @@ fn drawn(name: &str) -> Option<RowIcon> {
     }
 }
 
-/// The icon of a provider by its name, as it is drawn everywhere.
-pub(crate) fn provider_icon(name: &str, color: Hsla) -> AnyElement {
+/// The mark of a provider, if there is a drawing of it.
+fn mark_of(provider: &MusicProvider) -> Option<Mark> {
+    provider.mark().and_then(Mark::of)
+}
+
+/// The mark of a built-in provider, or else its icon, as it is drawn everywhere.
+pub(crate) fn provider_icon(provider: &MusicProvider, color: Hsla) -> AnyElement {
+    if let Some(mark) = mark_of(provider) {
+        return mark_icon(mark, 16.0, color).into_any_element();
+    }
     let slot = div().size(u(16.0)).flex_none();
-    match drawn(name) {
+    match drawn(provider.icon_name()) {
         Some(RowIcon::Named(name) | RowIcon::Tinted(name, _)) => {
             icon(&name, 16.0, color).into_any_element()
         }
@@ -334,8 +343,13 @@ impl ProviderForm {
 
     fn icon_button(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let tokens = cx.tokens();
+        let provider = self.typed(cx);
         let known = ICONS.iter().find(|(name, _)| *name == self.icon);
-        let title = known.map_or_else(|| self.icon.clone(), |(_, title)| (*title).to_owned());
+        let title = match (mark_of(&provider), known) {
+            (Some(_), _) => "Its own mark".to_owned(),
+            (None, Some((_, title))) => (*title).to_owned(),
+            (None, None) => self.icon.clone(),
+        };
         let this = cx.weak_entity();
         picker_button(
             "provider-icons",
@@ -349,7 +363,7 @@ impl ProviderForm {
                         .items_center()
                         .gap(u(8.0))
                         .text_size(u(text::BODY))
-                        .child(provider_icon(&self.icon, tokens.text_secondary))
+                        .child(provider_icon(&provider, tokens.text_secondary))
                         .child(title)
                         .child(icon("chevron-down", 12.0, tokens.text_tertiary)),
                 ),
@@ -1001,10 +1015,7 @@ impl ProviderList {
             div()
                 .flex_none()
                 .when(!listed.is_on, |this| this.opacity(DISABLED))
-                .child(provider_icon(
-                    listed.provider.icon_name(),
-                    tokens.text_secondary,
-                )),
+                .child(provider_icon(&listed.provider, tokens.text_secondary)),
         )
         .child(
             div()
@@ -1163,6 +1174,22 @@ mod tests {
         for wrong in ["", "no-such-icon"] {
             assert_eq!(drawn(wrong), None, "{wrong:?}");
         }
+    }
+
+    #[test]
+    fn built_in_providers_have_their_marks_and_others_an_icon() {
+        let without = |provider: &MusicProvider| mark_of(provider).is_none();
+        let without: Vec<_> = (deck_songs::providers::built_in().into_iter())
+            .filter(without)
+            .map(|provider| provider.id)
+            .collect();
+        // Those that Simple Icons does not have.
+        assert_eq!(without, ["amazon-music", "yandex-music"]);
+        let own = MusicProvider::new("own-spotify", "Spotify", "https://open.spotify.com/{query}");
+        assert_eq!(mark_of(&own), None);
+        // Shazam has a mark, but no provider can have that.
+        let shazam = MusicProvider::new("shazam", "Shazam", "https://example.com/{query}");
+        assert_eq!(mark_of(&shazam), None);
     }
 
     #[test]

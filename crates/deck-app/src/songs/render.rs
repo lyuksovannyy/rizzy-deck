@@ -1,18 +1,21 @@
 //! How the window in which a song is recognized looks.
 
 use super::actions::{self, Act, Item};
+use super::morph::{bar_opacity, card_opacity, mix, mix_color};
 use super::view::{BARS, SongPlace, SongView, permission};
-use super::{FAILED_TITLE, NOT_FOUND, NOT_FOUND_TITLE, about, why};
+use super::{BAR, CARD, FAILED_TITLE, NOT_FOUND, NOT_FOUND_TITLE, about, why};
+use crate::assets::Mark;
 use crate::builtin_keys::{self, Where};
 use crate::pages::settings::provider_icon;
 use crate::services::{Services, SongState};
 use crate::system::permissions;
-use crate::theme::{ActiveTokens as _, radius, text, u};
+use crate::theme::{self, ActiveTokens as _, radius, text, u};
 use crate::ui::{
-    EntryMenu as _, EntryMenus as _, ICON_GAP, Named as _, ROW_INSET, does, edge_fades, icon,
-    key_button,
+    EntryMenu as _, EntryMenus as _, ICON_GAP, Keycaps, Named as _, ROW_INSET, does, edge_fades,
+    icon, key_button, mark_icon,
 };
 use deck_songs::service::{QUESTION, QUESTION_TITLE};
+use deck_songs::session::{FIRST, MOST};
 use deck_songs::{RecognizeError, Song, Stage, WHAT_I_HEAR};
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::Sizable as _;
@@ -30,6 +33,12 @@ const RUNNING_HEIGHT: f32 = 136.0;
 const NOTHING_HEIGHT: f32 = 152.0;
 const PADDING: f32 = 20.0;
 const COVER: f32 = 120.0;
+/// The icon that stands for a cover, in the place of one.
+const NO_COVER: f32 = 40.0;
+/// The disk in the bar, and what is around it there.
+const DISK: f32 = 48.0;
+const BAR_PADDING: f32 = 12.0;
+const DISK_LEFT: f32 = 16.0;
 /// The height of the loudest bar.
 const LOUDEST: f32 = 56.0;
 /// How many steps the meter has that stands in for the bars where motion is reduced.
@@ -47,7 +56,8 @@ fn line(cx: &App) -> Div {
 }
 
 impl SongView {
-    fn render_header(&self, cx: &App) -> impl IntoElement + use<> {
+    fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let close = self.close_button("Close", cx);
         let tokens = cx.tokens();
         let is_question = self.state == SongState::Question;
         let title = match is_question {
@@ -76,6 +86,19 @@ impl SongView {
                     .child(title),
             )
             .when(!is_question, |this| this.child(self.source.clone()))
+            .child(close)
+    }
+
+    /// Ends what is going on, and closes the window or this part of the page.
+    fn close_button(&self, label: &'static str, cx: &mut Context<Self>) -> Button {
+        let color = cx.tokens().text_secondary;
+        Button::new("song-close")
+            .ghost()
+            .small()
+            .icon(icon("x", 14.0, color))
+            .accessibility_label(label)
+            .tooltip(label)
+            .on_click(cx.listener(|this, _, _, cx| this.stop(cx)))
     }
 
     fn render_question(&self, cx: &App) -> AnyElement {
@@ -141,8 +164,8 @@ impl SongView {
         frame.gap(u(3.0)).children(bars).into_any_element()
     }
 
-    fn render_running(&self, stage: Stage, cx: &App) -> AnyElement {
-        let tokens = cx.tokens();
+    /// What is being done, in words.
+    fn doing(&self, stage: Stage, cx: &App) -> SharedString {
         let songs = &Services::global(cx).songs;
         let source = songs.source();
         let words = match stage {
@@ -155,7 +178,190 @@ impl SongView {
             Stage::ListeningOn => "Listening a little longer\u{2026}".to_owned(),
             Stage::Waiting => "Waiting a few seconds before asking again\u{2026}".to_owned(),
         };
-        let words = SharedString::from(words);
+        words.into()
+    }
+
+    /// How much sound there is, of what a recognition takes at most. Shazam is asked at the gap, and once more
+    /// near the end if it did not know the song. Nothing moves here unless there is more sound: while it waits or
+    /// asks, the words say so.
+    fn render_progress(&self, stage: Stage, cx: &App) -> impl IntoElement + use<> {
+        let tokens = cx.tokens();
+        let heard = Services::global(cx).songs.heard();
+        let (track, color) = match stage {
+            Stage::Waiting => (tokens.control_off, tokens.text_tertiary),
+            _ => (tokens.control_off, tokens.accent),
+        };
+        let first = FIRST.as_secs_f32() / MOST.as_secs_f32();
+        let parts = [(0.0, first), (first, 1.0)].map(|(from, to)| {
+            let filled = ((heard - from) / (to - from)).clamp(0.0, 1.0);
+            div()
+                .w(relative(to - from))
+                .h_full()
+                .rounded(px(2.0))
+                .overflow_hidden()
+                .bg(track)
+                .child(
+                    div()
+                        .h_full()
+                        .w(relative(filled))
+                        .rounded(px(2.0))
+                        .bg(color),
+                )
+        });
+        let most = MOST.as_secs_f32();
+        div()
+            .id("song-progress")
+            .role(Role::ProgressIndicator)
+            .aria_label("Sound for the recognition")
+            .aria_numeric_value(f64::from(heard * most))
+            .aria_min_numeric_value(0.0)
+            .aria_max_numeric_value(f64::from(most))
+            .aria_value(format!("{:.0} of {most:.0} seconds", heard * most))
+            .test_support()
+            .w_full()
+            .h(u(4.0))
+            .flex()
+            .gap(u(3.0))
+            .children(parts)
+    }
+
+    /// The bar of the window. The disk in it is drawn by [`Self::render_disk`]. One that is on its way out has
+    /// nothing to press.
+    fn render_bar(&self, window: &Window, cx: &mut Context<Self>) -> Div {
+        let is_live = matches!(self.state, SongState::Running(_));
+        let words = self.doing(self.stage, cx);
+        // Only while the key does something: other windows keep their own Escape.
+        let has_hint = window.is_window_active() && builtin_keys::CLOSE_SONG.shown(cx).is_some();
+        let close = is_live.then(|| self.close_button("Stop listening", cx));
+        let progress = self.render_progress(self.stage, cx);
+        let tokens = cx.tokens();
+        let hint = div()
+            .h(u(18.0))
+            .flex()
+            .items_center()
+            .gap(u(6.0))
+            .text_size(u(text::SMALL))
+            .text_color(tokens.text_tertiary)
+            .when(has_hint && is_live, |this| {
+                let keys = Keycaps::parse(builtin_keys::CLOSE_SONG.keys).at(Where::Songs);
+                this.child(keys).child(
+                    div()
+                        .id("song-hint")
+                        .role(Role::Label)
+                        .aria_label("Escape to stop")
+                        .test_support()
+                        .child("to stop"),
+                )
+            });
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .h(u(BAR.1))
+            .pl(u(DISK_LEFT + DISK + 14.0))
+            .pr(u(BAR_PADDING))
+            .py(u(BAR_PADDING))
+            .flex()
+            .gap(u(14.0))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .justify_center()
+                    .gap(u(7.0))
+                    .child(
+                        div()
+                            .h(u(18.0))
+                            .line_height(u(18.0))
+                            .truncate()
+                            .child(match is_live {
+                                true => div()
+                                    .id("song-status")
+                                    .role(Role::Status)
+                                    .aria_label(words.clone())
+                                    .test_support()
+                                    .truncate()
+                                    .child(words)
+                                    .into_any_element(),
+                                false => div().truncate().child(words).into_any_element(),
+                            }),
+                    )
+                    .child(progress)
+                    .child(hint),
+            )
+            .children(close.map(|close| {
+                div()
+                    .flex_none()
+                    .h_full()
+                    .flex()
+                    .flex_col()
+                    .items_end()
+                    .justify_between()
+                    .child(close)
+                    .child(self.source.clone())
+            }))
+    }
+
+    /// The disk that turns while it listens, on its way to the cover or there and back. In the card at rest,
+    /// the cover itself takes its place.
+    fn render_disk(
+        &mut self,
+        share: f32,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let turns = match cx.reduce_motion() {
+            true => 0.0,
+            false => self.spin.turns(cx.background_executor().now(), share),
+        };
+        let cover = self.cover(cx);
+        let tokens = cx.tokens();
+        let length = |design: f32| u(design).to_pixels(window.rem_size());
+        // One that becomes no cover stays where it is.
+        let way = if self.is_cover { share } else { 0.0 };
+        let (at, side) = (self.cover_at.get(), length(DISK));
+        let corner = at.origin - self.begins_at.get();
+        let between = |bar: Pixels, card: Pixels| bar + (card - bar) * way;
+        let side = between(side, at.size.width);
+        let left = between(length(DISK_LEFT), corner.x);
+        let top = between(length((BAR.1 - DISK) / 2.0), corner.y);
+        let color = mix_color(tokens.text_secondary, tokens.text_tertiary, way);
+        div()
+            .id("song-disk")
+            .test_support()
+            .absolute()
+            .left(left)
+            .top(top)
+            .size(side)
+            .rounded(between(side / 2.0, px(radius::CONTROL)))
+            .overflow_hidden()
+            .bg(tokens.raised.opacity(way))
+            .when(!self.is_cover, |this| this.opacity(bar_opacity(share)))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                icon("disc-3", mix(DISK, NO_COVER, way), color)
+                    .flex_none()
+                    .transform(Transformation::rotate(percentage(turns))),
+            )
+            .children(cover.map(|cover| {
+                img(ImageSource::Render(cover))
+                    .absolute()
+                    .inset_0()
+                    .size_full()
+                    .rounded(between(side / 2.0, px(radius::CONTROL)))
+                    .object_fit(ObjectFit::Cover)
+                    .opacity(way)
+            }))
+    }
+
+    fn render_running(&self, stage: Stage, cx: &App) -> AnyElement {
+        let tokens = cx.tokens();
+        let words = self.doing(stage, cx);
         div()
             .size_full()
             .flex()
@@ -227,11 +433,21 @@ impl SongView {
             .into_any_element()
     }
 
-    fn render_cover(&mut self, song: &Song, cx: &mut Context<Self>) -> AnyElement {
+    /// The cover, or only its place while the disk is on its way there.
+    fn render_cover(&mut self, song: &Song, share: f32, cx: &mut Context<Self>) -> AnyElement {
+        let at = self.cover_at.clone();
+        let place = canvas(move |bounds, _, _| at.set(bounds), |_, (), _, _| {});
+        let place = place.absolute().inset_0().size_full();
+        if share < 1.0 && self.is_cover {
+            let empty = div().relative().size(u(COVER)).flex_none();
+            return empty.child(place).into_any_element();
+        }
         let cover = self.cover(cx);
         let tokens = cx.tokens();
         let frame = div()
             .id("song-cover")
+            .relative()
+            .child(place)
             .size(u(COVER))
             .flex_none()
             .rounded(px(radius::CONTROL))
@@ -253,15 +469,15 @@ impl SongView {
                 )
                 .into_any_element(),
             None => {
-                let missing = icon("disc-3", 40.0, tokens.text_tertiary);
+                let missing = icon("disc-3", NO_COVER, tokens.text_tertiary);
                 let frame = frame.flex().items_center().justify_center();
                 frame.child(missing).into_any_element()
             }
         }
     }
 
-    fn render_song(&mut self, song: &Song, cx: &mut Context<Self>) -> AnyElement {
-        let cover = self.render_cover(song, cx);
+    fn render_song(&mut self, song: &Song, share: f32, cx: &mut Context<Self>) -> AnyElement {
+        let cover = self.render_cover(song, share, cx);
         let offered = self.settings(cx).offered();
         let tokens = cx.tokens();
         let (secondary, tertiary) = (tokens.text_secondary, tokens.text_tertiary);
@@ -318,7 +534,7 @@ impl SongView {
                             .items_center()
                             .gap(u(6.0))
                             .text_size(u(text::BODY))
-                            .child(provider_icon(provider.icon_name(), secondary))
+                            .child(provider_icon(&provider, secondary))
                             .child(provider.name),
                     )
                     .on_click(cx.listener(move |this, _, _, cx| this.perform(&act, cx)))
@@ -397,6 +613,7 @@ impl SongView {
                 (words.into(), Role::Label, tokens.text_tertiary)
             }
         };
+        let is_credit = role == Role::Label && self.song().is_some();
         div()
             .id("song-message")
             .role(role)
@@ -404,9 +621,14 @@ impl SongView {
             .test_support()
             .flex_1()
             .min_w_0()
-            .truncate()
+            .flex()
+            .items_center()
+            .gap(u(6.0))
             .text_color(color)
-            .child(words)
+            .when(is_credit, |this| {
+                this.child(mark_icon(Mark::SHAZAM, 14.0, color).flex_none())
+            })
+            .child(div().min_w_0().truncate().child(words))
             .into_any_element()
     }
 
@@ -494,36 +716,20 @@ impl SongView {
                     ),
                 )
             })
-            // A window closes by itself.
+            // The window has it in its header.
             .when(self.place == SongPlace::Page, |this| {
-                this.child(
-                    Button::new("song-close")
-                        .ghost()
-                        .small()
-                        .icon(icon("x", 14.0, quiet))
-                        .accessibility_label("Close")
-                        .tooltip("Close")
-                        .on_click(cx.listener(|this, _, _, cx| this.stop(cx))),
-                )
+                this.child(self.close_button("Close", cx))
             })
     }
-}
 
-impl Render for SongView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let is_page = self.place == SongPlace::Page;
-        let header = (!is_page).then(|| self.render_header(cx));
-        let height = match self.state {
-            SongState::Running(_) if is_page => Some(RUNNING_HEIGHT),
-            SongState::NotFound | SongState::Failed { .. } if is_page => Some(NOTHING_HEIGHT),
-            _ => None,
-        };
-        let body = match self.state.clone() {
+    /// Everything but the listening in the window, and what is under the header of the page.
+    fn render_body(&mut self, share: f32, cx: &mut Context<Self>) -> AnyElement {
+        match self.state.clone() {
             // The window is about to close.
             SongState::Idle => div().into_any_element(),
             SongState::Question => self.render_question(cx),
             SongState::Running(stage) => self.render_running(stage, cx),
-            SongState::Found(song) => self.render_song(&song, cx),
+            SongState::Found(song) => self.render_song(&song, share, cx),
             SongState::NotFound => {
                 let words = NOT_FOUND.to_owned();
                 self.render_nothing("disc-3", NOT_FOUND_TITLE, words, false, cx)
@@ -535,32 +741,73 @@ impl Render for SongView {
                 };
                 self.render_nothing(name, title, why(&error), true, cx)
             }
+        }
+    }
+
+    /// The bar, the card, or both on the way from one to the other. Both have their full size from the first
+    /// moment on and the window shows a part of them, so that nothing in them moves but the disk.
+    fn fill_window(
+        &mut self,
+        root: Stateful<Div>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let share = self.share(window, cx);
+        let begins_at = self.begins_at.clone();
+        let origin = canvas(
+            move |bounds, _, _| begins_at.set(bounds.origin),
+            |_, (), _, _| {},
+        );
+        let is_running = matches!(self.state, SongState::Running(_));
+        let has_bar = is_running || share < 1.0;
+        let bar = has_bar.then(|| self.render_bar(window, cx).opacity(bar_opacity(share)));
+        let has_card = !is_running && self.state != SongState::Idle;
+        let card = has_card.then(|| {
+            let header = self.render_header(cx);
+            let body = self.render_body(share, cx);
+            let footer = self.render_footer(cx);
+            let size = theme::window_size(CARD, cx);
+            div()
+                .id("song-window")
+                .absolute()
+                .top_0()
+                .left_0()
+                .w(size.width)
+                .h(size.height)
+                .flex()
+                .flex_col()
+                .opacity(card_opacity(share))
+                .child(header)
+                .child(line(cx))
+                .child(div().flex_1().min_h_0().child(body))
+                .child(line(cx))
+                .child(footer)
+        });
+        let disk = has_bar.then(|| self.render_disk(share, window, cx));
+        root.h_full()
+            .relative()
+            .overflow_hidden()
+            .child(origin.absolute().inset_0().size_full())
+            .children(bar)
+            .children(card)
+            .children(disk)
+    }
+
+    fn fill_page(&mut self, root: Stateful<Div>, cx: &mut Context<Self>) -> Stateful<Div> {
+        let height = match self.state {
+            SongState::Running(_) => Some(RUNNING_HEIGHT),
+            SongState::NotFound | SongState::Failed { .. } => Some(NOTHING_HEIGHT),
+            _ => None,
         };
+        let body = self.render_body(1.0, cx);
         let footer = self.render_footer(cx);
-        let above = header.is_some().then(|| line(cx));
-        let below = line(cx);
-        div()
-            .id("songs")
-            .role(Role::Group)
-            .aria_label("Recognize Song")
-            .track_focus(&self.focus)
-            .entry_menus(&self.current)
-            .on_key_down(cx.listener(Self::key_pressed))
-            .w_full()
-            .map(|this| match is_page {
-                true => this.max_h_full(),
-                false => this.h_full(),
-            })
+        root.max_h_full()
             .flex()
             .flex_col()
-            .text_size(u(text::BODY))
-            .text_color(cx.tokens().text)
-            .children(header)
-            .children(above)
-            .child(match (is_page, height) {
-                (true, Some(height)) => div().h(u(height)).min_h_0().child(body),
+            .child(match height {
+                Some(height) => div().h(u(height)).min_h_0().child(body),
                 // Whoever answers the question has to see that there is more of it.
-                (true, None) => div()
+                None => div()
                     .relative()
                     .min_h_0()
                     .flex()
@@ -568,9 +815,27 @@ impl Render for SongView {
                     .child(body)
                     .child(edge_fades(&self.scroll, Axis::Vertical, cx.tokens().panel))
                     .vertical_scrollbar(&self.scroll),
-                (false, _) => div().flex_1().min_h_0().child(body),
             })
-            .child(below)
+            .child(line(cx))
             .child(footer)
+    }
+}
+
+impl Render for SongView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let root = div()
+            .id("songs")
+            .role(Role::Group)
+            .aria_label("Recognize Song")
+            .track_focus(&self.focus)
+            .entry_menus(&self.current)
+            .on_key_down(cx.listener(Self::key_pressed))
+            .w_full()
+            .text_size(u(text::BODY))
+            .text_color(cx.tokens().text);
+        match self.place {
+            SongPlace::Window => self.fill_window(root, window, cx),
+            SongPlace::Page => self.fill_page(root, cx),
+        }
     }
 }

@@ -16,7 +16,7 @@
 
 use super::{
     APP_ID, Shell, Slot, camera_window, clipboard_window, emoji_window, give_back, palette_window,
-    scan_window, screen_window, song_window,
+    scan_window, screen_window,
 };
 use crate::builtin_keys::{BuiltinKey, CANCEL_AREA, WHOLE_SCREEN, Where};
 use crate::services::input::HAND_OVER;
@@ -87,7 +87,8 @@ pub(super) struct Picking {
 
 /// Lets the user select a part of the screen, and returns it. `None` if they changed their mind, which
 /// includes that they refused the desktop's question or asked for another selection. Closes the popups
-/// first, since they would be in the picture.
+/// first, since they would be in the picture. The window in which a song is recognized stays, like a window of
+/// another program.
 ///
 /// Dropping the task does not close the window, but then nobody hears of the selection.
 pub fn pick(wanted: Wanted, cx: &mut App) -> Task<Result<Option<Picture>, PickError>> {
@@ -97,7 +98,6 @@ pub fn pick(wanted: Wanted, cx: &mut App) -> Task<Result<Option<Picture>, PickEr
     emoji_window::hide(cx);
     scan_window::hide(cx);
     camera_window::hide(cx);
-    song_window::hide(cx);
     let services = Services::global(cx).clone();
     let shell = cx.global_mut::<Shell>();
     shell.selections += 1;

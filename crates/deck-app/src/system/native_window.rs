@@ -6,7 +6,7 @@
 //! Windows and macOS blur the whole window rectangle, so the borderless
 //! palette asks the system for round corners there. Not run on Windows or macOS yet.
 
-use gpui_kit::Window;
+use gpui_kit::{App, Window};
 
 /// Rounds the corners of a borderless window where the system does that. `radius` is in points;
 /// Windows has one radius of its own.
@@ -28,6 +28,58 @@ pub fn round_corners(window: &Window, radius: f32) {
 pub fn never_activate(window: &Window, is_click_through: bool) {
     #[cfg(windows)]
     never_activate_windows(window, is_click_through);
+}
+
+/// Keeps a window that opened as a popup above the others also when it does not have the focus, as far as the
+/// kind of the window does not do that by itself.
+///
+/// - Wayland: a layer is above every window. A normal window cannot ask for it.
+/// - X11: the window manager is asked with `_NET_WM_STATE_ABOVE`. It may not do it.
+/// - Windows: a popup has `WS_EX_TOPMOST`.
+/// - macOS: a popup has a level above normal windows, but a panel hides when its application is no longer the
+///   active one, unless told otherwise.
+#[allow(unused_variables)]
+pub fn keep_above(window: &Window, cx: &App) {
+    #[cfg(target_os = "linux")]
+    if cx.compositor_name() == "X11"
+        && let Err(error) = keep_above_x11(window)
+    {
+        log::warn!("a window does not stay above the others: {error}");
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(window) = window_macos(window) {
+        window.setHidesOnDeactivate(false);
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn keep_above_x11(window: &Window) -> Result<(), Box<dyn std::error::Error>> {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use x11rb::connection::Connection as _;
+    use x11rb::protocol::xproto::{ClientMessageEvent, ConnectionExt as _, EventMask};
+    use x11rb::wrapper::ConnectionExt as _;
+
+    /// What the window managers read in the message, by the EWMH.
+    const ADD: u32 = 1;
+    const FROM_APPLICATION: u32 = 1;
+
+    let id = match HasWindowHandle::window_handle(window)?.as_raw() {
+        RawWindowHandle::Xcb(handle) => handle.window.get(),
+        RawWindowHandle::Xlib(handle) => u32::try_from(handle.window)?,
+        _ => return Err("it is not a window of X11".into()),
+    };
+    let (connection, screen) = x11rb::connect(None)?;
+    let atom = |name: &str| connection.intern_atom(false, name.as_bytes());
+    let (state, above) = (atom("_NET_WM_STATE")?, atom("_NET_WM_STATE_ABOVE")?);
+    let (state, above) = (state.reply()?.atom, above.reply()?.atom);
+    let data = [ADD, above, 0, FROM_APPLICATION, 0];
+    let message = ClientMessageEvent::new(32, id, state, data);
+    let root = connection.setup().roots[screen].root;
+    let mask = EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY;
+    connection.send_event(false, root, mask, message)?.check()?;
+    // The connection closes after this.
+    connection.sync()?;
+    Ok(())
 }
 
 #[cfg(windows)]
@@ -116,21 +168,27 @@ fn round_corners_windows(window: &Window) {
     }
 }
 
+/// The window of AppKit.
 #[cfg(target_os = "macos")]
-fn round_corners_macos(window: &Window, radius: f32) {
+fn window_macos(window: &Window) -> Option<objc2::rc::Retained<objc2_app_kit::NSWindow>> {
     use objc2_app_kit::NSView;
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
     let Ok(RawWindowHandle::AppKit(handle)) =
         HasWindowHandle::window_handle(window).map(|handle| handle.as_raw())
     else {
-        return;
+        return None;
     };
     // SAFETY: GPUI's window owns this view and is borrowed for the call, which is on the main
     // thread, as every use of a GPUI window is.
     let view: &NSView = unsafe { handle.ns_view.cast().as_ref() };
+    view.window()
+}
+
+#[cfg(target_os = "macos")]
+fn round_corners_macos(window: &Window, radius: f32) {
     // The content view holds both the blur and GPUI's view.
-    let Some(content) = view.window().and_then(|window| window.contentView()) else {
+    let Some(content) = window_macos(window).and_then(|window| window.contentView()) else {
         return;
     };
     content.setWantsLayer(true);
