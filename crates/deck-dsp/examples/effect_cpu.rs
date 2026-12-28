@@ -1,4 +1,5 @@
-//! Measures the CPU use of every effect for 48 kHz stereo in blocks of 480 frames.
+//! Measures the CPU use of every effect for 48 kHz stereo in blocks of 480 frames, and that of a voice in
+//! several channels at once in the blocks of the mixer.
 //!
 //! `cargo run --release -p deck-dsp --example effect_cpu`
 
@@ -126,5 +127,61 @@ fn main() {
         measure(&format!("Preset: {}", preset.name), latency, |b| {
             chain.process(b)
         });
+    }
+    println!();
+    measure_voices();
+}
+
+/// Frames in a block of the application's mixer.
+const MIXER_BLOCK: usize = 240;
+
+/// The same voice in 1, 4 and 8 channels, all in one block after the other as the mixer does it.
+fn measure_voices() {
+    let period = Duration::from_millis(5).as_secs_f64();
+    let share = |time: f64| 100.0 * time / period;
+    println!(
+        "{:<34} {:>12} {:>12} {:>12}",
+        "voice in blocks of 240 frames", "mean", "99th", "highest"
+    );
+    let source = noise(MIXER_BLOCK * 2 * 400);
+    let spec = ProcessSpec {
+        max_block: MIXER_BLOCK,
+        ..Default::default()
+    };
+    for preset in voice_presets() {
+        for count in [1, 4, 8] {
+            let mut chains: Vec<_> = (0..count)
+                .map(|_| {
+                    let (chain, mut handle) = Chain::new(spec);
+                    // Every voice fits into an empty chain.
+                    let _ = handle.load_preset(&preset);
+                    (chain, handle)
+                })
+                .collect();
+            let mut block = [0.0; MIXER_BLOCK * 2];
+            let mut times = Vec::with_capacity(2000);
+            for i in 0..2200 {
+                let from = &source[(i % 400) * block.len()..][..block.len()];
+                let mut time = Duration::ZERO;
+                for (chain, _) in &mut chains {
+                    block.copy_from_slice(from);
+                    let start = Instant::now();
+                    chain.process(&mut block);
+                    time += start.elapsed();
+                }
+                if i >= 200 {
+                    times.push(time.as_secs_f64());
+                }
+            }
+            times.sort_unstable_by(f64::total_cmp);
+            let mean = times.iter().sum::<f64>() / times.len() as f64;
+            println!(
+                "{:<34} {:>10.2} % {:>10.2} % {:>10.2} %",
+                format!("{} x {count}", preset.name),
+                share(mean),
+                share(times[times.len() * 99 / 100]),
+                share(times[times.len() - 1]),
+            );
+        }
     }
 }

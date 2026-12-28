@@ -404,6 +404,8 @@ pub struct Chain {
     outgoing: Option<Box<Rack>>,
     rack_fade: Fade,
     enabled: Fade,
+    /// The last block went through [`Chain::rest`].
+    resting: bool,
     reorder: Option<Box<[NodeId]>>,
     /// A command that has to wait for a running transition.
     stalled: Option<Command>,
@@ -444,6 +446,7 @@ impl Chain {
             outgoing: None,
             rack_fade: Fade::new(1.0, spec.sample_rate),
             enabled: Fade::new(1.0, spec.sample_rate),
+            resting: false,
             reorder: None,
             stalled: None,
             commands: command_rx,
@@ -494,6 +497,7 @@ impl Chain {
     /// Samples after the last complete frame stay unchanged.
     pub fn process(&mut self, interleaved: &mut [f32]) {
         self.take_commands();
+        self.resting = false;
         let channels = self.spec.channels;
         let whole = interleaved.len() / channels * channels;
         for block in interleaved[..whole].chunks_mut(self.spec.max_block * channels) {
@@ -501,6 +505,42 @@ impl Chain {
             self.finish_transitions();
         }
         self.shared.latency.store(self.latency_samples(), Relaxed);
+    }
+
+    /// In place of [`Self::process`] while the chain should not be heard: makes the frames silent without
+    /// running an effect. Edits are applied all the same, and their crossfades end at once. The effects
+    /// start afresh with the next call of [`Self::process`]. Real-time safe.
+    ///
+    /// It cuts off what still sounds, so fade that out first.
+    pub fn rest(&mut self, interleaved: &mut [f32]) {
+        self.take_commands();
+        if !self.resting {
+            self.resting = true;
+            for node in &mut self.rack.nodes {
+                node.effect.reset();
+            }
+        }
+        interleaved.fill(0.0);
+        let channels = self.spec.channels;
+        let whole = interleaved.len() / channels * channels;
+        for block in interleaved[..whole].chunks_mut(self.spec.max_block * channels) {
+            self.input_meter.process(block);
+            self.enabled.snap();
+            self.end_unheard();
+            self.output_meter.process(block);
+            self.tap.process(block);
+            self.finish_transitions();
+        }
+        self.shared.latency.store(self.latency_samples(), Relaxed);
+    }
+
+    /// Ends the transitions at once while nothing of them is audible, so that edits do not pile up.
+    fn end_unheard(&mut self) {
+        self.rack.snap();
+        self.rack_fade.snap();
+        for node in &self.rack.nodes {
+            node.shared.store(&Telemetry::default());
+        }
     }
 
     fn process_block(&mut self, block: &mut [f32]) {
@@ -512,12 +552,7 @@ impl Chain {
         }
         self.input_meter.process(block);
         if self.enabled.idle() {
-            // Nothing is audible, so transitions can end at once and edits do not pile up.
-            self.rack.snap();
-            self.rack_fade.snap();
-            for node in &self.rack.nodes {
-                node.shared.store(&Telemetry::default());
-            }
+            self.end_unheard();
         } else {
             let fading = !(self.enabled.settled() && self.enabled.value == 1.0);
             let dry = &mut self.bypass_block[..block.len()];
@@ -1151,6 +1186,45 @@ mod tests {
         // The loudest passage, a 200 Hz sine at +6 dB, moves by at most 0.0132 per sample.
         assert!(biggest_step(&s) < 0.016, "{}", biggest_step(&s));
         assert_eq!(handle.nodes().len(), 1);
+    }
+
+    #[test]
+    fn a_resting_chain_is_silent_and_takes_edits() {
+        let (mut chain, mut handle) = Chain::new(ProcessSpec::default());
+        let delay = DelayParams {
+            time_ms: 100.0,
+            feedback: 90.0,
+            wet: 100.0,
+            ..Default::default()
+        };
+        handle.replace_all(&[delay.into()]).unwrap();
+        play(&mut chain, 50, |_| {});
+        let mut block = [0.5; 960];
+        chain.rest(&mut block);
+        assert_eq!(block, [0.0; 960]);
+        // The echoes from before are gone.
+        block.fill(0.0);
+        chain.process(&mut block);
+        assert_eq!(peak(&block), 0.0);
+
+        chain.rest(&mut block);
+        let first = handle.nodes()[0].id;
+        handle.add(gain(6.0)).unwrap();
+        handle.remove(first).unwrap();
+        let last = handle.add(gain(-12.0)).unwrap();
+        handle.move_to(last, 0).unwrap();
+        for _ in 0..3 {
+            chain.rest(&mut block);
+        }
+        assert_eq!(chain.rack.nodes.len(), 2, "the removed one is let go");
+        // As loud as it should be from the first frame on.
+        let s = play(&mut chain, 5, |_| {});
+        assert!((level_db(&s) + 6.0).abs() < 0.05, "{}", level_db(&s));
+        for enabled in [false, true] {
+            handle.set_enabled(enabled);
+            chain.rest(&mut block);
+        }
+        assert_eq!(chain.enabled.value, 1.0);
     }
 
     /// Every edit, one after the other, sounds the same in the chain that follows.
