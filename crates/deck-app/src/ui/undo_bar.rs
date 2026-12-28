@@ -151,7 +151,8 @@ impl RenderOnce for UndoBar {
         if self.is_in_row {
             return div()
                 .flex_1()
-                .min_w(u(200.0))
+                // A short name is whole.
+                .min_w(u(240.0))
                 .flex()
                 .justify_end()
                 .child(bar);

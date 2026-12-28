@@ -2070,6 +2070,70 @@ fn the_way_back_covers_no_control(cx: &mut TestAppContext) {
     }
 }
 
+/// However much there is to say about the recording beside it.
+#[gpui_kit::test]
+fn the_way_back_moves_nothing(cx: &mut TestAppContext) {
+    let test = open(cx);
+    let recording = RecorderState {
+        phase: Phase::Recording,
+        elapsed: Duration::from_secs(4242),
+        frames: Some(FrameReport {
+            wanted: 60.0,
+            measured: Some(59.9),
+            dropped: 1234,
+            ..FrameReport::default()
+        }),
+        bytes_written: 12_400_000_000,
+        encoder: Some("H.264 (NVENC)".into()),
+        marks: 12,
+        ..RecorderState::default()
+    };
+    for (across, state) in [
+        (820.0, recording),
+        (820.0, RecorderState::default()),
+        (620.0, RecorderState::default()),
+        (560.0, RecorderState::default()),
+    ] {
+        let case = format!("{:?} in {across}", state.phase);
+        cx.simulate_window_resize(test.window, size(px(1080.0), px(1800.0)));
+        let mut item = SceneItem::new(
+            SourceSpec::Text(deck_recorder::TextSource::default()),
+            0.0,
+            0.0,
+            300.0,
+            90.0,
+        );
+        item.name = "Notes".into();
+        test.put(cx, Scene::new("Test").with_item(item));
+        test.click(cx, &test.row_of("Notes"));
+        test.press(cx, &["delete"]);
+        let mut whole = px(0.0);
+        test.act(cx, |window, _| {
+            whole = window.find("undo-bar").bounds().size.width
+        });
+        test.page.update(cx, |page, cx| page.pretend(state, cx));
+        cx.simulate_window_resize(test.window, size(px(across), px(520.0)));
+        test.act(cx, |_, _| {});
+        let mut with = Bounds::default();
+        test.act(cx, |window, _| {
+            with = window.find("stage-area").bounds();
+            let bar = window.find("undo-bar").bounds();
+            let status = window.find("recorder-status").bounds();
+            assert!(status.right() <= bar.left(), "{case}: {status:?} {bar:?}");
+            assert_eq!(bar.size.width, whole, "{case}: the name is cut");
+            assert!(status.size.width > px(100.0), "{case}: {status:?}");
+        });
+        test.click(cx, "close-undo");
+        test.act(cx, |_, _| {});
+        test.act(cx, |window, _| {
+            assert!(window.try_find("undo-bar").is_none(), "{case}");
+            assert_eq!(window.find("stage-area").bounds(), with, "{case}");
+        });
+        let state = RecorderState::default();
+        test.page.update(cx, |page, cx| page.pretend(state, cx));
+    }
+}
+
 /// It is beside the scenes, or with the properties where there is no room for it.
 #[gpui_kit::test]
 fn the_transition_is_shown_once(cx: &mut TestAppContext) {
