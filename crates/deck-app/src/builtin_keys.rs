@@ -28,6 +28,8 @@ pub enum Where {
     MainWindow,
     /// On the page Mixer.
     Mixer,
+    /// On the page Voice Changer.
+    VoiceChanger,
     /// On the page Soundboard.
     Soundboard,
     /// On the page App Router.
@@ -85,6 +87,7 @@ impl Where {
             Self::Everywhere => "every window",
             Self::MainWindow => "main window",
             Self::Mixer => "Mixer",
+            Self::VoiceChanger => "Voice Changer",
             Self::Soundboard => "Soundboard",
             Self::AppRouter => "App Router",
             Self::Macros | Self::MacroList | Self::MacroActions => "Macros",
@@ -217,10 +220,15 @@ builtin_keys! {
     SOLO_CHANNEL: Mixer, "S", "Solo";
     LINK_FADERS: Mixer, "L", "Move both faders together or not";
     OPEN_EFFECTS: Mixer, "E", "Effects";
+    TOGGLE_VOICE: Mixer, "Shift+V", "Voice changer";
     REMOVE_CHANNEL: Mixer, "Delete", "Remove";
     MOVE_EFFECT_UP: Mixer, "Alt+Up", "Move";
     MOVE_EFFECT_DOWN: Mixer, "Alt+Down", "Move";
     UNDO_EFFECT: Mixer, "Mod+Z", "Undo";
+
+    // For the channel in the list, and for the voice in the grid.
+    TOGGLE_VOICE_THERE: VoiceChanger, "Shift+V", "Voice changer";
+    USE_VOICE: VoiceChanger, "Enter", "Use this voice";
 
     NEW_MACRO: Macros, "Mod+N", "New macro";
     SEARCH_MACROS: Macros, "Mod+F", "Search";

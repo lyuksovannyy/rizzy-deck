@@ -195,8 +195,13 @@ fn accent_of(stored: Rgb) -> Accent {
 
 /// The color of a channel; the accent unless it has one of its own.
 pub(super) fn color_of(config: &ChannelConfig, cx: &App) -> Hsla {
+    shown_color(config.color, cx)
+}
+
+/// The same for the color as it is stored.
+pub(in crate::pages) fn shown_color(stored: Option<Rgb>, cx: &App) -> Hsla {
     let tokens = cx.tokens();
-    (config.color).map_or(tokens.accent_text, |stored| {
+    stored.map_or(tokens.accent_text, |stored| {
         theme::color(accent_of(stored).color(tokens.dark))
     })
 }

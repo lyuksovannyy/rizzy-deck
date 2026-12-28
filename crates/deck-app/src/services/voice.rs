@@ -26,6 +26,7 @@
 
 use super::audio::{
     Audio, AudioNews, AudioServiceError, ChainTarget, ChannelName, channel_key, find_channel,
+    spec_for,
 };
 use super::diagnostics::{Diagnostic, Diagnostics};
 use super::notify::{Level, Notice, Notifier};
@@ -57,7 +58,10 @@ pub enum VoiceError {
     #[error("there is no voice \"{0}\"")]
     Unknown(String),
     /// It was on nowhere yet, and no channel records a microphone.
-    #[error("no channel records a microphone; add one in the mixer")]
+    #[error(
+        "no channel records a microphone. Turn the voice changer on for another channel, or add your \
+             microphone in the mixer"
+    )]
     NoMicrophone,
     /// The sound of this channel does not pass the mixer.
     #[error("the App Router has no voice changer")]
@@ -292,6 +296,15 @@ impl State {
             channels: (on.map(|(id, placed)| (id.0, placed.applied.clone()))).collect(),
         }
     }
+}
+
+/// The voice that is on in a channel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChannelVoice {
+    /// Its name.
+    pub name: String,
+    /// It is another than the [chosen](VoiceChanger::chosen) one, for which there was no room.
+    pub is_kept: bool,
 }
 
 /// What the thread that writes the file is told.
@@ -690,11 +703,29 @@ impl VoiceChanger {
     /// The voice that is on in this channel: another than the [chosen](Self::chosen) one if there was no room
     /// for that.
     pub fn voice_of(&self, id: ChannelId) -> Option<String> {
+        self.voice_in(id).map(|voice| voice.name)
+    }
+
+    /// The same, and whether it stays there. A channel that only waits for the chosen voice does not keep
+    /// its own.
+    pub fn voice_in(&self, id: ChannelId) -> Option<ChannelVoice> {
         let mut state = self.lock();
         let is_on = self.is_heard_in(&mut state, id);
         self.settle(&mut state);
         let placed = state.on.get(&id).filter(|_| is_on)?;
-        Some(placed.applied.voice.clone())
+        let voice = &placed.applied.voice;
+        // As it is written down: it may be one that there is no more.
+        let chosen = state.chosen.as_ref().unwrap_or(voice);
+        let is_kept = voice != chosen && !state.waiting.contains(&id);
+        let name = voice.clone();
+        Some(ChannelVoice { name, is_kept })
+    }
+
+    /// How much later a sound comes out of a channel with this voice, once the mixer runs. It makes the
+    /// effects for that, so do not ask while drawing.
+    pub fn latency(&self, preset: &ChainPreset) -> Option<Duration> {
+        let mixer = self.0.audio.mixer().ok()?;
+        Some(preset.latency(spec_for(mixer.format())))
     }
 
     /// The name of the voice that is on, in whichever channel.
@@ -1150,51 +1181,58 @@ impl VoiceChanger {
 
     /// Turns the voice on or off in one channel.
     pub fn set_on(&self, id: ChannelId, on: bool) -> Result<(), VoiceError> {
-        let config = self.0.audio.config().map_err(AudioServiceError::from)?;
-        let channel = config.channel(id);
-        let channel = channel.ok_or(AudioServiceError::Audio(AudioError::UnknownChannel(id)))?;
-        if channel.source.is_outside() {
-            return Err(VoiceError::Outside);
-        }
+        self.check(id)?;
         let mut state = self.lock();
         let result = match on {
             false => self.take_off(&mut state, id),
             true => {
                 let preset = self.chosen_preset(&state);
-                match self.put_on(&mut state, id, preset, true) {
-                    Ok(true) => {
-                        state.chosen = Some(preset.name.clone());
-                        self.warn_if_busy();
-                        Ok(())
-                    }
-                    Ok(false) => Err(VoiceError::Full(vec![channel.name.clone()])),
-                    Err(error) => Err(error),
-                }
+                self.turn_on(&mut state, id, preset)
             }
         };
         self.save(&state);
         result
     }
 
-    /// Changes the voice of another microphone from now on. The page has one place for it until it lists all
-    /// channels with [`Self::set_on`].
-    pub fn use_channel(&self, channel: ChannelId) -> Result<(), VoiceError> {
-        let old = self.channel().filter(|old| *old != channel);
-        match old {
-            Some(old) if self.is_on(old) => {
-                self.set_on(channel, true)?;
-                self.set_on(old, false)
-            }
-            _ => {
-                let mut state = self.lock();
-                state.used.retain(|used| Some(*used) != old);
-                if !state.used.contains(&channel) {
-                    state.used.push(channel);
-                }
-                self.save(&state);
-                Ok(())
-            }
+    /// Changes the voice and turns it on in one channel. The others where it is on get it as well, but none
+    /// where it only was, as [`Self::choose`] would do it.
+    pub fn choose_for(&self, id: ChannelId, name: &str) -> Result<(), VoiceError> {
+        let preset = self.preset(name);
+        let preset = preset.ok_or_else(|| VoiceError::Unknown(name.to_owned()))?;
+        self.check(id)?;
+        let mut state = self.lock();
+        let others = match self.heard(&mut state).is_empty() {
+            true => Ok(()),
+            false => self.apply(&mut state, preset, false),
+        };
+        let own = self.turn_on(&mut state, id, preset);
+        self.save(&state);
+        own.and(others)
+    }
+
+    /// Whether this channel can have a voice.
+    fn check(&self, id: ChannelId) -> Result<(), VoiceError> {
+        let config = self.0.audio.config().map_err(AudioServiceError::from)?;
+        let channel = config.channel(id);
+        let channel = channel.ok_or(AudioServiceError::Audio(AudioError::UnknownChannel(id)))?;
+        match channel.source.is_outside() {
+            true => Err(VoiceError::Outside),
+            false => Ok(()),
         }
+    }
+
+    fn turn_on(
+        &self,
+        state: &mut State,
+        id: ChannelId,
+        preset: &ChainPreset,
+    ) -> Result<(), VoiceError> {
+        if !self.put_on(state, id, preset, true)? {
+            return Err(VoiceError::Full(vec![self.name_of(id)]));
+        }
+        state.chosen = Some(preset.name.clone());
+        self.warn_if_busy();
+        Ok(())
     }
 
     /// Whether the user hears the own microphone.

@@ -1475,7 +1475,7 @@ fn is_named(device: &deck_audio::DeviceInfo, names: &[String]) -> bool {
 }
 
 /// What a chain in a mixer of this format has to process.
-fn spec_for(format: deck_core::media::AudioFormat) -> ProcessSpec {
+pub(super) fn spec_for(format: deck_core::media::AudioFormat) -> ProcessSpec {
     ProcessSpec {
         sample_rate: format.sample_rate,
         channels: usize::from(format.channels),

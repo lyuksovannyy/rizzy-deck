@@ -126,7 +126,7 @@ pub use state::{ServiceError, ServiceId};
 pub use system::Backends;
 pub(crate) use typing::Typed;
 pub use typing::{OwnWindow, ReaderMaker, Recording, Typing};
-pub use voice::{VoiceChanger, VoiceError};
+pub use voice::{ChannelVoice, VoiceChanger, VoiceError};
 
 use crate::cli::RemoteCommand;
 use crate::emoji::EmojiStart;

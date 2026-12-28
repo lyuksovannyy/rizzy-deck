@@ -14,7 +14,7 @@ mod panel;
 mod reduction;
 pub mod router_strip;
 pub mod strip;
-mod strip_parts;
+pub(super) mod strip_parts;
 pub mod system_microphone;
 mod values;
 pub(super) mod widgets;
@@ -45,6 +45,17 @@ use widgets::{problems_list, problems_toggle};
 /// Below this width of the page, in design pixels, the strips lie on their side.
 const NARROW: f32 = 560.0;
 
+/// Whether something may look different after this. It is not about sound that was too loud or came late.
+pub(super) fn is_about_channels(news: &AudioNews) -> bool {
+    match news {
+        AudioNews::Engine(event) => !matches!(
+            event,
+            AudioEvent::Clipped(_) | AudioEvent::Xrun { .. } | AudioEvent::EngineLate { .. }
+        ),
+        _ => true,
+    }
+}
+
 /// The page's view.
 pub struct MixerPage {
     services: Services,
@@ -61,7 +72,7 @@ pub struct MixerPage {
     visible: bool,
     /// That of everything below the header.
     focus: FocusHandle,
-    _tasks: [Task<()>; 5],
+    _tasks: [Task<()>; 6],
     /// How often it was drawn, for tests and measurements.
     pub renders: usize,
 }
@@ -148,14 +159,7 @@ impl MixerPage {
     }
 
     fn on_news(&mut self, news: &[AudioNews], cx: &mut Context<Self>) {
-        let matters = |news: &AudioNews| match news {
-            AudioNews::Engine(event) => !matches!(
-                event,
-                AudioEvent::Clipped(_) | AudioEvent::Xrun { .. } | AudioEvent::EngineLate { .. }
-            ),
-            _ => true,
-        };
-        if news.iter().any(matters) {
+        if news.iter().any(is_about_channels) {
             self.check(cx);
         }
     }
@@ -203,6 +207,9 @@ impl Page for MixerPage {
                 this.on_news(&news, cx);
             }),
             bridge::deliver(services.changes(), cx, |this, _, cx| this.check(cx)),
+            bridge::deliver(services.voice.subscribe(), cx, |this, _, cx| {
+                this.channels.update(cx, Channels::refresh);
+            }),
             bridge::deliver(services.settings.subscribe(), cx, |this, changes, cx| {
                 // Its volumes are on its channel.
                 if (changes.iter()).any(|change| change.section == SoundboardSettings::NAME) {

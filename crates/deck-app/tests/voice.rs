@@ -233,6 +233,36 @@ fn a_voice_begins_on_the_microphone() {
 }
 
 #[test]
+fn a_voice_for_one_channel_stays_out_of_the_microphone() {
+    let folder = tempfile::tempdir().unwrap();
+    let app = start(folder.path());
+    let voice = &app.services.voice;
+    voice.choose("Robot").unwrap();
+    voice.off().unwrap();
+    // It was on the microphone last, where nobody has asked for it now.
+    let game = id(&app, "Game");
+    voice.choose_for(game, "ghost").unwrap();
+    assert_eq!(voice.on_channels(), [game]);
+    assert_eq!(voice.chosen(), "Ghost");
+    // Where it is on, the others follow, as there is one voice for all.
+    voice.choose_for(id(&app, "Music"), "Demon").unwrap();
+    let demon = || Some("Demon".to_owned());
+    assert!(!voice.voice_in(game).unwrap().is_kept, "it may only wait");
+    voice.flush();
+    assert_eq!(
+        voices(&app, &["Game", "Music", "Microphone"]),
+        [demon(), demon(), None]
+    );
+    assert!(voice.choose_for(game, "nobody").is_err());
+    let router = app.services.audio.routes_channel().unwrap();
+    assert!(matches!(
+        voice.choose_for(router, "Ghost"),
+        Err(VoiceError::Outside)
+    ));
+    assert_eq!(voice.chosen(), "Demon");
+}
+
+#[test]
 fn a_channel_without_room_keeps_its_voice() {
     let folder = tempfile::tempdir().unwrap();
     let app = start(folder.path());
@@ -259,6 +289,8 @@ fn a_channel_without_room_keeps_its_voice() {
     });
     assert_eq!(voices(&app, &["Game"]), [Some("Chipmunk".into())]);
     assert_eq!(chain(&app, "Game"), before);
+    assert!(voice.voice_in(id(&app, "Game")).unwrap().is_kept);
+    assert!(!voice.voice_in(id(&app, "Music")).unwrap().is_kept);
 
     // Nothing changes at all where there is no room for any.
     add_effects(&app, "Browser", &[EffectKind::Gain; MAX_EFFECTS]);
