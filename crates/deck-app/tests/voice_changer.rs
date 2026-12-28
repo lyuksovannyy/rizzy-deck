@@ -246,6 +246,7 @@ fn what_an_older_version_saved_works_on(cx: &mut TestAppContext) {
     let services = stage.services();
     // The voice that was on, with its effects in the chain of the microphone.
     stage.settle_on(cx, Some("Robot"));
+    assert_eq!(services.voice.on_channels(), [microphone(services)]);
     let effects = chain(services).len();
     assert!(effects > 0);
 
@@ -381,17 +382,17 @@ fn a_voice_without_effects_is_off() {
     let app = start(folder.path(), true);
     let services = &app.services;
     soon("the microphone", || services.voice.channel().is_some());
-    services.voice.set("Robot").unwrap();
+    services.voice.choose("Robot").unwrap();
     let changes = services.voice.subscribe();
     let target = ChainTarget::Channel(microphone(services));
     let clear = |chain: &mut deck_dsp::ChainHandle| chain.replace_all(&[]).map(drop);
     services.audio.with_chain(target, clear).unwrap().unwrap();
     // Nobody asks, and still it is written down.
-    let file = services.paths.config_dir.join("voice.json");
+    let file = services.paths.config_dir.join("voice-channels.json");
     soon("the end of the voice", || {
         services.voice.flush();
         let saved = std::fs::read_to_string(&file).unwrap_or_default();
-        saved.contains("\"voice\": null") && saved.contains("\"last\": \"Robot\"")
+        saved.contains("\"channels\": {}") && saved.contains("\"chosen\": \"Robot\"")
     });
     assert!(!changes.is_empty(), "the pages hear of it");
 }
@@ -399,12 +400,12 @@ fn a_voice_without_effects_is_off() {
 #[gpui_kit::test]
 fn a_damaged_file_is_kept_and_a_failed_write_is_told_on_this_page(cx: &mut TestAppContext) {
     let folder = tempfile::tempdir().unwrap();
-    let file = folder.path().join("config/voice.json");
+    let file = folder.path().join("config/voice-channels.json");
     std::fs::create_dir_all(file.parent().unwrap()).unwrap();
     std::fs::write(&file, "{ nonsense").unwrap();
     let stage = Stage::open(cx, folder.path()).ready(cx);
     let services = stage.services();
-    assert_eq!(file, services.paths.config_dir.join("voice.json"));
+    assert_eq!(file, services.paths.config_dir.join("voice-channels.json"));
     let all = services.diagnostics.of(ServiceId::Audio);
     let damaged = all.iter().find(|found| found.kept_file().is_some());
     let damaged = damaged.unwrap_or_else(|| panic!("{all:?}"));
@@ -441,7 +442,7 @@ fn a_damaged_file_is_kept_and_a_failed_write_is_told_on_this_page(cx: &mut TestA
         all.into_iter().any(|found| found.key == key)
     };
     std::fs::create_dir_all(file.join("in the way")).unwrap();
-    services.voice.set("robot").unwrap();
+    services.voice.choose("robot").unwrap();
     settle(cx, "the failure", |_| found("voice"));
     std::fs::remove_dir_all(&file).unwrap();
     services.voice.off().unwrap();

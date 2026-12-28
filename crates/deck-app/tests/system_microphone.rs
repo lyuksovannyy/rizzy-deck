@@ -740,3 +740,86 @@ fn private_the_routes_have_one_level_and_mute() {
         app.services.shutdown();
     }
 }
+
+/// A voice in the channel of a game: heard while it is on, with no click on the way there and back, and its
+/// noise ends with the game.
+#[test]
+#[ignore = "needs the session of private-pipewire.sh"]
+fn private_a_voice_changes_a_game() {
+    let _devices = Devices::new();
+    let folder = tempfile::tempdir().unwrap();
+    let folder = folder.path();
+    let app = start(folder);
+    let services = &app.services;
+    let target = DeviceRef::Channel("game".into());
+    let rule = RoutingRule::playback("Celeste", target);
+    let add = |routing: &mut RoutingConfig| routing.rules.push(rule);
+    services.settings.update::<RoutingConfig>(add).unwrap();
+    eventually("the channel", || channel_of(&app, "game").is_some());
+    let game = channel_of(&app, "game").unwrap();
+    let voice = &services.voice;
+    let playing = application(folder, "Celeste");
+    std::thread::sleep(Duration::from_secs(3));
+
+    let hear = |name: &str| {
+        let file = folder.join(format!("{name}.raw"));
+        let recorder = record_output("test.out", &file);
+        std::thread::sleep(Duration::from_millis(1_500));
+        (recorder, file)
+    };
+    // Between two samples that are next to each other. A tone of 740 Hz at this level has 0.04.
+    let step = |file: &Path| {
+        let bytes = std::fs::read(file).unwrap();
+        let frames = bytes.as_chunks::<8>().0.iter();
+        let left: Vec<f32> = frames
+            .map(|frame| f32::from_le_bytes(frame[..4].try_into().unwrap()))
+            .collect();
+        // The recording begins in the middle of the tone.
+        let steps = left[RATE as usize / 2..].windows(2);
+        steps
+            .map(|w| (w[1] - w[0]).abs())
+            .fold(0.0f32, |a, b| a.max(b))
+    };
+    let (recorder, file) = hear("before");
+    drop(recorder);
+    let before = (analyze(&file), step(&file));
+
+    voice.choose("Chipmunk").unwrap();
+    voice.off().unwrap();
+    let (recorder, file) = hear("on");
+    voice.set_on(game, true).unwrap();
+    std::thread::sleep(Duration::from_secs(2));
+    drop(recorder);
+    let on = (analyze(&file), step(&file));
+
+    let (recorder, file) = hear("off");
+    voice.set_on(game, false).unwrap();
+    std::thread::sleep(Duration::from_secs(2));
+    drop(recorder);
+    let off = (analyze(&file), step(&file));
+    println!("before {before:?}, on {on:?}, off {off:?}");
+    let ((frequency, _), _) = before;
+    assert!((frequency - 440.0).abs() <= 6.0, "{frequency}");
+    // Nine semitones higher.
+    let ((frequency, level), highest) = on;
+    assert!((frequency - 740.0).abs() <= 12.0 && level > 0.2, "{on:?}");
+    assert!(highest < 0.08, "{on:?}");
+    let ((frequency, _), highest) = off;
+    assert!((frequency - 440.0).abs() <= 6.0, "{off:?}");
+    assert!(highest < 0.08, "{off:?}");
+
+    voice.set_on(game, true).unwrap();
+    voice.choose("Radio").unwrap();
+    drop(playing);
+    std::thread::sleep(Duration::from_secs(1));
+    let (recorder, file) = hear("noise");
+    drop(recorder);
+    let (_, noise) = analyze(&file);
+    std::thread::sleep(Duration::from_secs(4));
+    let (recorder, file) = hear("silence");
+    drop(recorder);
+    let (_, silence) = analyze(&file);
+    println!("the noise has {noise}, and later {silence}");
+    assert!(noise > 1e-4 && silence < 1e-6, "{noise}, {silence}");
+    app.services.shutdown();
+}

@@ -5,6 +5,7 @@ use deck_dsp::{Chain, ChainHandle, ChainSlot, ProcessSpec, SpectrumAnalyzer};
 use deck_soundboard::Renderer;
 use serde::{Deserialize, Serialize};
 use std::cell::Cell;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// Where an effect chain sits.
@@ -83,6 +84,8 @@ pub(super) struct Entry {
     pub analyzer: SharedAnalyzer,
     /// Whether the mixer that runs now has the other side.
     pub attached: bool,
+    /// Whether the chain ends a while after its input: see [`Silencer`].
+    pub rests: Arc<AtomicBool>,
 }
 
 impl Entry {
@@ -98,6 +101,7 @@ impl Entry {
             twin: None,
             analyzer: Arc::default(),
             attached: false,
+            rests: Arc::default(),
         }
     }
 
@@ -112,7 +116,7 @@ impl Entry {
     pub fn processor(&mut self, spec: ProcessSpec, soundboard: Option<Renderer>) -> ChainProcessor {
         let chain = self.handle.rebuild(spec);
         *super::lock(&self.analyzer) = self.handle.take_spectrum();
-        ChainProcessor::new(chain, soundboard)
+        ChainProcessor::new(chain, soundboard, self.rests.clone())
     }
 
     /// The same for a split channel: the effects for what the user hears. [`Self::processor`] has those
@@ -126,7 +130,7 @@ impl Entry {
         twin.follow(&self.handle);
         let chain = twin.rebuild(spec);
         self.twin = Some(twin);
-        ChainProcessor::new(chain, soundboard)
+        ChainProcessor::new(chain, soundboard, self.rests.clone())
     }
 
     /// Hands an edit of `handle` to the other side. Call it after each one.
@@ -145,18 +149,76 @@ impl Entry {
     }
 }
 
+/// What is quieter than this, about -80 dB, is no sound.
+const SILENCE: f32 = 1e-4;
+/// How long the input is silent before the chain is faded out.
+const REST_AFTER: f32 = 3.0;
+/// How long that takes, in seconds. The echo of a cathedral may still sound.
+const FADE_OUT: f32 = 0.5;
+/// The same for the way back, which must not cost the beginning of a sound.
+const FADE_IN: f32 = 0.02;
+
+/// Ends a chain some time after its input. Some voices, such as Radio, have a noise of their own: in the
+/// channel of a game it would be heard for the whole day, and keep the outputs of the mixer awake.
+struct Silencer {
+    /// Whether it does that. Without it the chain is heard always.
+    is_on: Arc<AtomicBool>,
+    /// For how many frames the input has been silent.
+    silent: usize,
+    /// How loud the chain is.
+    gain: f32,
+}
+
+impl Silencer {
+    /// Runs the chain, or lets it rest.
+    fn process(&mut self, chain: &mut Chain, samples: &mut [f32], channels: u16, rate: u32) {
+        let is_on = self.is_on.load(Ordering::Relaxed);
+        let channels = usize::from(channels.max(1));
+        let is_silent = is_on && samples.iter().all(|sample| sample.abs() < SILENCE);
+        self.silent = match is_silent {
+            true => self.silent.saturating_add(samples.len() / channels),
+            false => 0,
+        };
+        let rate = rate as f32;
+        let rests = self.silent as f32 >= REST_AFTER * rate;
+        if rests && self.gain == 0.0 {
+            chain.rest(samples);
+            return;
+        }
+        chain.process(samples);
+        let (to, time) = match rests {
+            true => (0.0, FADE_OUT),
+            false => (1.0, FADE_IN),
+        };
+        if self.gain == to {
+            return;
+        }
+        let step = 1.0 / (time * rate);
+        for frame in samples.chunks_mut(channels) {
+            self.gain += (to - self.gain).clamp(-step, step);
+            frame.iter_mut().for_each(|sample| *sample *= self.gain);
+        }
+    }
+}
+
 /// Runs a [`Chain`] as a processor of the mixer. In the channels of the soundboard it makes the
 /// sound, too: a channel is processed in every block even if nobody pushes audio into it.
 pub(super) struct ChainProcessor {
     chain: Chain,
+    silencer: Silencer,
     soundboard: Option<Renderer>,
     sample_rate: u32,
     channels: u16,
 }
 
 impl ChainProcessor {
-    fn new(chain: Chain, soundboard: Option<Renderer>) -> Self {
+    fn new(chain: Chain, soundboard: Option<Renderer>, rests: Arc<AtomicBool>) -> Self {
         Self {
+            silencer: Silencer {
+                is_on: rests,
+                silent: 0,
+                gain: 1.0,
+            },
             sample_rate: chain.spec().sample_rate,
             channels: 2,
             chain,
@@ -186,7 +248,7 @@ impl Processor for ChainProcessor {
         if let Some(soundboard) = &mut self.soundboard {
             soundboard.render(samples, self.channels, self.sample_rate);
         }
-        self.chain.process(samples);
+        (self.silencer).process(&mut self.chain, samples, self.channels, self.sample_rate);
     }
 
     fn is_active(&self) -> bool {
@@ -202,6 +264,58 @@ impl Processor for ChainProcessor {
 mod tests {
     use super::*;
     use deck_soundboard::{PlayRequest, Player, PlayerConfig, SoundId, Target};
+
+    /// Radio, whose noise goes on without a sound.
+    fn radio() -> StoredChain {
+        let mut presets = deck_dsp::voice_presets().into_iter();
+        let radio = presets.find(|preset| preset.name == "Radio").unwrap();
+        StoredChain {
+            enabled: true,
+            effects: radio.effects,
+        }
+    }
+
+    /// The loudest sample of each tenth of a second of `input`, behind the chain.
+    fn levels(processor: &mut ChainProcessor, tenths: usize, input: f32) -> Vec<f32> {
+        let mut seed = 1u32;
+        let mut tenth = || {
+            let mut highest = 0f32;
+            for _ in 0..20 {
+                let mut block = [0.0; 480];
+                for sample in &mut block {
+                    seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    *sample = seed as i32 as f32 / 2f32.powi(31) * input;
+                }
+                processor.process(&mut block);
+                highest = block.iter().fold(highest, |high, x| high.max(x.abs()));
+            }
+            highest
+        };
+        (0..tenths).map(|_| tenth()).collect()
+    }
+
+    #[test]
+    fn the_noise_of_a_voice_ends_after_the_sound() {
+        let spec = super::super::spec_for(deck_audio::EngineConfig::default().format);
+        let mut entry = Entry::new(&radio(), spec);
+        let mut processor = entry.processor(spec, None);
+        processor.prepare(48_000, 2, 240);
+        let noise = levels(&mut processor, 60, 0.0);
+        assert!(noise[50..].iter().all(|level| *level > SILENCE), "a noise");
+
+        entry.rests.store(true, Ordering::Relaxed);
+        let ends = levels(&mut processor, 40, 0.0);
+        assert!(ends[..29].iter().all(|level| *level > SILENCE), "{ends:?}");
+        assert!(ends[36..].iter().all(|level| *level == 0.0), "{ends:?}");
+        let sound = levels(&mut processor, 2, 0.3);
+        assert!(sound.iter().all(|level| *level > 0.05), "{sound:?}");
+        // It is still quiet between two sounds.
+        assert!(levels(&mut processor, 25, 0.0)[24] > SILENCE);
+        levels(&mut processor, 40, 0.0);
+        // On a microphone it sounds as ever.
+        entry.rests.store(false, Ordering::Relaxed);
+        assert!(levels(&mut processor, 60, 0.0)[59] > SILENCE);
+    }
 
     #[test]
     fn a_sound_that_starts_with_silence_is_active() {

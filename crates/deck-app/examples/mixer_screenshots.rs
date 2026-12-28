@@ -371,7 +371,7 @@ fn main() -> Result<()> {
 /// The page Voice Changer: with a voice, with shortcuts, and narrow.
 fn voice_changer(studio: &mut Studio) -> Result<()> {
     // Before the page is there, as its switch would be seen halfway.
-    studio.app.services.voice.set("Demon")?;
+    studio.app.services.voice.choose("Demon")?;
     let (_page, window) = studio.window_at::<VoiceChangerPage>(WINDOW)?;
     studio.shoot(window, "voice-changer")?;
     bind_voices(&studio.app.services)?;

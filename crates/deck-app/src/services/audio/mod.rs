@@ -46,6 +46,7 @@ mod listen;
 mod own;
 
 pub use chain::ChainTarget;
+pub(super) use commands::{Name as ChannelName, find as find_channel, key as channel_key};
 
 use super::diagnostics::{Diagnostic, Diagnostics};
 use super::routing::{Copied, MicrophoneInputs, SoundCopy};
@@ -73,7 +74,7 @@ use deck_soundboard::{Player, Target};
 use layout::FeedbackGuard;
 use own::{Guarded, OwnInputs};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -219,6 +220,8 @@ struct Inner {
     extras: Mutex<Extras>,
     /// Something in `chains` or `extras` is not in the file yet.
     dirty: AtomicBool,
+    /// The channels with a [voice](super::VoiceChanger).
+    voiced: Mutex<BTreeSet<ChannelId>>,
     /// The mixer as it was seen last, for as long as the service runs.
     known: Mutex<Option<MixerConfig>>,
     player: Mutex<Option<Player>>,
@@ -242,8 +245,8 @@ struct Inner {
     presets: PathBuf,
 }
 
-// The locks are taken in the order `chains`, `extras`, the mixer's own. `known`, `player` and `own` are
-// held for a moment only, with nothing else taken meanwhile.
+// The locks are taken in the order `chains`, `extras`, the mixer's own. `known`, `voiced`, `player` and `own`
+// are held for a moment only, with nothing else taken meanwhile.
 
 /// Where an application plays, from [`Audio::discord_place`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -293,6 +296,7 @@ impl Audio {
             chains: Mutex::default(),
             extras: Mutex::default(),
             dirty: AtomicBool::new(false),
+            voiced: Mutex::default(),
             known: Mutex::default(),
             player: Mutex::default(),
             own: Mutex::default(),
@@ -415,6 +419,8 @@ impl Audio {
         (self.0.awaits_desktop).store(awaits_desktop, Ordering::Release);
         let mut commands = commands::Commands::new(self.clone(), registry, notifier);
         commands.sync(&config);
+        // There was no configuration to read before.
+        self.0.news.publish(AudioNews::MixerChanged);
         let mut keeper = Keeper {
             commands,
             service: self.clone(),
@@ -624,6 +630,26 @@ impl Audio {
             self.0.news.publish(AudioNews::ChainChanged(target));
         }
         Ok(result)
+    }
+
+    /// Tells which channels have a voice of the voice changer. Where that is not a microphone, the noise that
+    /// some voices make by themselves ends a few seconds after the sound.
+    pub(super) fn set_voiced(&self, channels: BTreeSet<ChannelId>) {
+        *lock(&self.0.voiced) = channels;
+        self.update_rests();
+    }
+
+    /// Lets the chains rest that may. Again from time to time, because a channel can get another source.
+    fn update_rests(&self) {
+        let voiced = lock(&self.0.voiced).clone();
+        let mut rests = voiced;
+        if !rests.is_empty() {
+            rests.retain(|id| !self.is_microphone(*id));
+        }
+        for (target, entry) in &*lock(&self.0.chains) {
+            let rests = matches!(target, ChainTarget::Channel(id) if rests.contains(id));
+            entry.rests.store(rests, Ordering::Relaxed);
+        }
     }
 
     /// The entry of `target`, which is made from the file if it is the first time.
@@ -1189,6 +1215,15 @@ impl Audio {
         devices: &deck_audio::DeviceList,
     ) -> bool {
         channel.to_microphone && self.has_voice(channel, devices)
+    }
+
+    /// Whether a channel records a microphone, and not what an application or the computer plays.
+    pub fn is_microphone(&self, id: ChannelId) -> bool {
+        let Ok(config) = self.config() else {
+            return false;
+        };
+        let devices = (self.mixer().map(|mixer| mixer.devices())).unwrap_or_default();
+        (config.channel(id)).is_some_and(|channel| self.has_voice(channel, &devices))
     }
 
     /// Whether a channel records a microphone, or another input that is not known to be what the
@@ -1943,6 +1978,9 @@ impl Keeper {
         }
         for entry in lock(&self.service.0.chains).values_mut() {
             entry.maintain();
+        }
+        if !lock(&self.service.0.voiced).is_empty() {
+            self.service.update_rests();
         }
         self.look();
         if self

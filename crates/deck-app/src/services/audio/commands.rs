@@ -39,7 +39,7 @@ const STEP_DB: f32 = 2.0;
 
 /// What the arguments of a command are about: a channel in one mix, a channel as a whole without
 /// `mix`, or a whole mix without `channel`.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Args {
     /// The id or the name of a channel.
@@ -51,9 +51,10 @@ struct Args {
     db: Option<f32>,
 }
 
+/// The id or the name of a channel in the arguments of a command.
 #[derive(Debug, Deserialize)]
 #[serde(untagged)]
-enum Name {
+pub(in crate::services) enum Name {
     Id(u64),
     Text(String),
 }
@@ -323,11 +324,28 @@ fn impossible(config: &MixerConfig, place: Place, change: Change) -> Option<&'st
 
 /// What the ids of the commands of a channel start with.
 fn command_id(channel: &ChannelConfig) -> String {
+    format!("mixer.channel.{}", key(channel))
+}
+
+/// What stands for a channel in the id of a command.
+pub(in crate::services) fn key(channel: &ChannelConfig) -> String {
     match &channel.source {
         // Its number stands for one of its sides, see `former`.
-        source if source.is_split() => format!("mixer.channel.{SPLIT_KEY}"),
-        source if source.is_outside() => format!("mixer.channel.{ROUTES_KEY}"),
-        _ => format!("mixer.channel.{}", channel.id),
+        source if source.is_split() => SPLIT_KEY.into(),
+        source if source.is_outside() => ROUTES_KEY.into(),
+        _ => channel.id.to_string(),
+    }
+}
+
+/// The channel that is meant, or why there is none. A side of the soundboard means all of it.
+pub(in crate::services) fn find(name: Name, config: &MixerConfig) -> Result<ChannelId, String> {
+    let args = Args {
+        channel: Some(name),
+        ..Args::default()
+    };
+    match place(&args, config)? {
+        Place::Channel(id, _) | Place::Side(id, ..) => Ok(id),
+        Place::Mix(_) => Err("a mix is no channel".into()),
     }
 }
 

@@ -137,7 +137,7 @@ impl Voices {
     /// Looks again at the voice, its channel and the shortcuts.
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
         let current = self.voice.current();
-        let channels = self.voice.channels();
+        let channels = self.voice.microphones();
         let channel = self.voice.channel();
         let heard = self.voice.is_heard();
         let shortcuts: Vec<_> = (self.voice.presets().iter())
@@ -181,7 +181,7 @@ impl Voices {
     pub fn apply(&mut self, index: usize, cx: &mut Context<Self>) {
         self.cursor = index;
         let name = self.voice.presets()[index].name.clone();
-        let result = self.voice.set(&name);
+        let result = self.voice.choose(&name);
         report("The voice was not changed", result, &self.services);
         self.refresh(cx);
         cx.notify();
@@ -263,7 +263,7 @@ impl Voices {
                     .gap(u(8.0))
                     .child(on_switch.on_change(cx.listener(|this, on: &bool, _, cx| {
                         let result = match (*on, this.index_of_current()) {
-                            (true, None) => this.voice.toggle(),
+                            (true, None) => this.voice.toggle_all(),
                             (false, _) => this.voice.off(),
                             _ => Ok(()),
                         };

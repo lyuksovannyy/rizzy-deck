@@ -600,7 +600,7 @@ fn a_removed_effect_of_the_voice_is_one_again(cx: &mut TestAppContext) {
     let folder = tempfile::tempdir().unwrap();
     let mixer = open(folder.path(), cx);
     let voice = mixer.services().voice.clone();
-    voice.set("Robot").unwrap();
+    voice.choose("Robot").unwrap();
     let target = ChainTarget::Channel(mixer.id("Microphone"));
     mixer.click(cx, "Microphone", "effects");
     mixer.add_effect(cx, "gate");
@@ -1341,7 +1341,7 @@ fn a_voice_with_fewer_effects_ends_in_another_run(cx: &mut TestAppContext) {
     let left = {
         let mixer = open(folder.path(), cx);
         let voice = mixer.services().voice.clone();
-        voice.set("Robot").unwrap();
+        voice.choose("Robot").unwrap();
         let target = ChainTarget::Channel(mixer.id("Microphone"));
         mixer.click(cx, "Microphone", "effects");
         let effects = mixer.effects(cx).unwrap();
@@ -1383,11 +1383,11 @@ fn the_voice_stays_with_its_microphone(cx: &mut TestAppContext) {
     let first = mixer.id("Microphone");
     let source = deck_audio::SourceConfig::default_input();
     let second = (audio.add_channel(ChannelConfig::new("Guitar", source))).unwrap();
-    voice.set("Robot").unwrap();
+    voice.choose("Robot").unwrap();
     assert_eq!(voice.channel(), Some(first));
     // The other microphone is the first one now.
     audio.move_channel(second, 0).unwrap();
-    voice.set("Ghost").unwrap();
+    voice.choose("Ghost").unwrap();
     assert_eq!(voice.channel(), Some(first));
     assert!(mixer.chain("Guitar").is_empty());
     voice.off().unwrap();
@@ -1414,12 +1414,12 @@ fn a_voice_leaves_effects_that_were_off_alone(cx: &mut TestAppContext) {
         chain.set_enabled(false);
     });
     own.unwrap();
-    voice.set("Robot").unwrap();
+    voice.choose("Robot").unwrap();
     assert!(is_enabled());
     let chain = mixer.chain("Microphone");
     assert_eq!(chain[..2], [(Gate, true), (Reverb, true)]);
     assert!(!chain[2].1);
-    voice.set("Ghost").unwrap();
+    voice.choose("Ghost").unwrap();
     voice.off().unwrap();
     assert!(!is_enabled());
     assert_eq!(mixer.chain("Microphone"), [(Gate, false), (Reverb, true)]);

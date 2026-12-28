@@ -234,7 +234,7 @@ pub struct Services {
     pub routing: Routing,
     /// The mixer.
     pub audio: Audio,
-    /// The voice changer, which works in the effects of the mixer.
+    /// The voice changer, which works in the effects of the channels of the mixer.
     pub voice: VoiceChanger,
     /// Sounds that are sent from one application or device to another.
     pub routes: Routes,
@@ -345,7 +345,8 @@ impl Services {
         );
         let routing = Routing::new(&settings, &diagnostics, &states);
         let audio = Audio::new(&paths, &settings, &diagnostics, &routing, &states);
-        let voice = VoiceChanger::new(&paths, &audio, &diagnostics);
+        let notify = Notifier::new(requests.clone());
+        let voice = VoiceChanger::new(&paths, &audio, &diagnostics, &notify);
         let routes = Routes::new(&settings, &routing, &audio, &diagnostics);
         let recorder = Recorder::new(&settings, &diagnostics, &states);
         let extensions = Extensions::new(&diagnostics, requests.clone(), &states);
@@ -353,7 +354,6 @@ impl Services {
         let (palette, rates) = palette(settings.clone(), commands.clone(), &paths);
         let finder = Finder::new(palette, rates, &extensions, &paths);
         let media = Media::new(&settings, &diagnostics, &audio, &states);
-        let notify = Notifier::new(requests.clone());
         let reader = typing::ReaderSlot::default();
         let input = Input::new(
             &settings,
