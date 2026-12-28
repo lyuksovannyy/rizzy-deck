@@ -7,6 +7,7 @@ use image::codecs::png::PngDecoder;
 use image::codecs::webp::WebPDecoder;
 use image::metadata::Orientation;
 use image::{DynamicImage, ImageDecoder, ImageError, ImageFormat, ImageReader, Limits, RgbaImage};
+use std::fmt;
 use std::fs::File;
 use std::io::{self, BufRead, Cursor, Read as _, Seek};
 use std::path::{Path, PathBuf};
@@ -22,7 +23,7 @@ const MOST_BYTES: u64 = 2 * MOST_DECODED;
 const MOST_OF_DRAWING: u64 = 32 << 20;
 
 /// Where something to look at is.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub enum Source {
     /// In a file.
     File(PathBuf),
@@ -65,6 +66,16 @@ impl Source {
                 Ok((found, data.clone()))
             }
         }
+    }
+}
+
+// What somebody looks at is nobody else's business, also of those who read a log.
+impl fmt::Debug for Source {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::File(_) => "File(..)",
+            Self::Memory { .. } => "Memory(..)",
+        })
     }
 }
 
