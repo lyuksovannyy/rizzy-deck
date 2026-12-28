@@ -2,12 +2,12 @@
 
 ## Later
 
-Written in part, not a requirement for now. Nothing else in the app depends on it.
+Not requirements for now. Nothing else in the app depends on them.
 
 ### Discord sources
 
-Voices, cameras and streams of a Discord call as sources in the mixer and the recorder, through the Sunbird
-plugin in `sunbird-plugin/` and `crates/deck-sunbird*`.
+Written in part. Voices, cameras and streams of a Discord call as sources in the mixer and the recorder,
+through the Sunbird plugin in `sunbird-plugin/` and `crates/deck-sunbird*`.
 
 - Switched off: the app shows nothing of it, does not look for the plugin, and is built without the plugin's
   native library. To work on it, stop the app and add this to `settings.toml` in the settings folder; it is
@@ -29,6 +29,21 @@ plugin in `sunbird-plugin/` and `crates/deck-sunbird*`.
 - Still to do on Windows and macOS: the taps for voices, cameras and streams. They need Discord's own
   binaries for those systems; today those systems only get who is in the call.
 - Known limit: a person added as a mixer channel can be in a recording twice; the recorder warns about it.
+
+### Rules for browser tabs
+
+Not started. Rules in the App Router that send the sound of a browser tab to a channel by its site: a SoundCloud
+tab to Music, for example, while a call in another tab of the same browser goes to Voice.
+
+- Needs a browser extension that tells the app which tab plays which stream, for each family of browsers:
+  - Blink: Chrome, Brave, Edge, Opera and Vivaldi
+  - Gecko: Firefox
+  - WebKit: Safari
+- Without an extension, applications keep being sent to channels as they are now.
+- Open questions: how an extension finds the stream that belongs to a tab, what to do where a browser gives the
+  system the sound of several tabs as one stream, how the extensions reach the app, and how they are published
+  and installed. The sites somebody has open are private: the app should learn only of tabs that play sound, and
+  not write them to a log.
 
 ## Planned
 

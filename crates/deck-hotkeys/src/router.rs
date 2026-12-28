@@ -712,8 +712,8 @@ mod tests {
         r.insert(more("a", "F13"), vec![X11]);
         let t = r.next_token;
         r.report(X11, t, BackendState::Active(None));
-        assert_eq!(r.status()[0].keys.len(), 8);
-        assert_eq!(r.tokens()[0].2.len(), 8);
+        assert_eq!(r.status()[0].keys.len(), 16);
+        assert_eq!(r.tokens()[0].2.len(), 16);
         r.take_dirty();
         r.insert(more("a", "F13"), vec![X11]);
         assert!(dirty(&mut r).is_empty(), "nothing is new");
@@ -733,7 +733,7 @@ mod tests {
         r.report(X11, r.next_token, state);
         let status = &r.status()[0];
         assert_eq!(status.state, BindingState::Active);
-        assert!(status.keys.len() == 7 && !status.keys.contains(&keys));
+        assert!(status.keys.len() == 15 && !status.keys.contains(&keys));
         assert_eq!(status.missing, [(keys, "gone".to_owned())]);
     }
 

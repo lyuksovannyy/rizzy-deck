@@ -93,6 +93,11 @@ fn all_groups(keymap: xkb::Keymap) -> Result<(xkb::Keymap, Vec<Option<u32>>)> {
     Ok((keymap, groups))
 }
 
+/// What each key types in the first layout of the compositor's keymap, by evdev code, as a keysym.
+pub fn keysyms() -> Result<Vec<(u16, u32)>> {
+    Ok(keymap::keysyms(&keymap::parse(keyboard::keymap()?)?))
+}
+
 /// The layouts of the compositor's keymap.
 fn wayland_layouts() -> Result<Vec<Layout>> {
     let layouts = keymap::layouts(&keymap::parse(keyboard::keymap()?)?);

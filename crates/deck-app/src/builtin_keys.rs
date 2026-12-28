@@ -374,6 +374,8 @@ builtin_keys! {
     SEARCH_SETTINGS: Settings, "Mod+F", "Search";
     MOVE_CURRENCY_UP: Settings, "Alt+Up", "Move";
     MOVE_CURRENCY_DOWN: Settings, "Alt+Down", "Move";
+    MOVE_CURRENCY_TO_TOP: Settings, "Alt+Home", "Move";
+    MOVE_CURRENCY_TO_BOTTOM: Settings, "Alt+End", "Move";
     REMOVE_CURRENCY: Settings, "Delete", "Remove";
 
     PALETTE_ACTIONS: Palette, "Mod+K", "Show actions";

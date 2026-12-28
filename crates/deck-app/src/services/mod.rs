@@ -116,6 +116,7 @@ pub use routes::{RouteError, RouteHealth, RouteInfo, RouteMeters, Routes};
 pub use routing::{PlayingApp, Routing, RoutingServiceError};
 pub use scan::{Reading, SCAN_THREAD, Scan, ScanError, ScanJob, ScanSettings};
 pub(crate) use scan::{can_mark_secrets, deliver_read, deliver_secret, line_count, names_of};
+pub(crate) use shortcuts::shortcut_names;
 pub use shortcuts::{
     BindError, BindingFailure, BindingHealth, BindingId, BindingInfo, Capture, CaptureError,
     CaptureUpdate, Combinations, GlobalKeys, KeyUse, OnConflict, OwnedShortcut, ShortcutEvent,

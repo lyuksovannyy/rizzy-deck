@@ -1631,7 +1631,7 @@ fn a_recorded_f13_works_with_more_modifiers_from_the_start(cx: &mut TestAppConte
     record(cx, "F13");
     assert!(stage.shows(cx, "more-modifiers"));
     assert!(stage.draft(cx).trigger.more_modifiers);
-    settle(cx, "all combinations", |_| further(&stage) == Some(7));
+    settle(cx, "all combinations", |_| further(&stage) == Some(15));
     // The user decides otherwise, and the same keys leave it at that.
     stage.click(cx, "more-modifiers");
     assert!(!stage.draft(cx).trigger.more_modifiers);

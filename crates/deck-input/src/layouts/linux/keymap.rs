@@ -60,6 +60,15 @@ pub(super) fn compile(names: &Names) -> Result<xkb::Keymap> {
         })
 }
 
+/// What each key types in the first layout without a modifier, by evdev code.
+pub(super) fn keysyms(keymap: &xkb::Keymap) -> Vec<(u16, u32)> {
+    let one = |key: Key| match keymap.key_get_syms_by_level(keycode(key), 0, 0) {
+        [keysym] => Some((key.to_evdev(), keysym.raw())),
+        _ => None,
+    };
+    Key::all().filter_map(one).collect()
+}
+
 /// All layouts of a keymap.
 pub(super) fn layouts(keymap: &xkb::Keymap) -> Vec<Layout> {
     let groups = 0..keymap.num_layouts();
@@ -200,6 +209,33 @@ mod tests {
         );
         let expected = vec![testing::us(), testing::ru(), testing::nl()];
         assert_eq!(comparable(layouts), comparable(expected));
+    }
+
+    /// The keymap is one that KWin gave out. `deck-core` has these names in a table of its own, for what
+    /// a window and the desktop's shortcuts hear of the keys.
+    #[test]
+    fn the_extra_function_keys_are_what_deck_core_says() {
+        let state = xkb::State::new(&parse(SAVED.into()).unwrap());
+        for number in 13..=24 {
+            let key: Key = format!("F{number}").parse().unwrap();
+            let keysym = state.key_get_one_sym(keycode(key));
+            assert_eq!(keysym.raw(), key.to_linux_keysym(), "{key}");
+            // As GPUI passes it on.
+            let name = xkb::keysym_get_name(keysym).to_lowercase();
+            assert_eq!(Key::from_linux_keysym_name(&name), Some(key), "{name}");
+        }
+    }
+
+    #[test]
+    fn the_first_layout_says_what_the_keys_type() {
+        let keysyms = keysyms(&parse(SAVED.into()).unwrap());
+        let of = |key: Key| {
+            let found = keysyms.iter().find(|(code, _)| *code == key.to_evdev());
+            found.map(|(_, keysym)| *keysym)
+        };
+        assert_eq!(of(Key::Q), Some(u32::from(b'q')));
+        assert_eq!(of(Key::F13), Some(Key::F13.to_linux_keysym()));
+        assert_eq!(of(Key::F24), Some(Key::F24.to_keysym()));
     }
 
     #[test]

@@ -398,6 +398,7 @@ fn parts(binding: &Binding, has_groups: bool) -> Vec<(String, Shortcut)> {
             (Modifiers::CTRL, "+ctrl"),
             (Modifiers::ALT, "+alt"),
             (Modifiers::SHIFT, "+shift"),
+            (Modifiers::META, "+meta"),
         ];
         let names = names.iter().filter(|(one, _)| more.contains(*one));
         let id = names.fold(binding.id.clone(), |id, (_, name)| id + name);
@@ -933,7 +934,7 @@ impl Worker {
             self.own.set_in_force(Source::Portal, Vec::new());
             return Ok(());
         }
-        self.layout = Layout::read();
+        self.layout = Layout::read(self.config.key_map);
         let bindings = self.wanted.clone();
         let mut wanted: Vec<Wanted> = Vec::new();
         for binding in &bindings {
@@ -1202,6 +1203,11 @@ impl Worker {
     /// Reports what became of the bindings and remembers it.
     fn note(&mut self, bindings: &[Binding], wanted: &[Wanted], keys: &Keys) {
         self.texts.clone_from(keys);
+        for it in wanted.iter().filter(|it| it.shortcut.is_some()) {
+            let text = keys.get(&it.id).map_or("", String::as_str);
+            let Wanted { id, trigger, .. } = it;
+            log::info!("shortcut {id:?}: asked the desktop for {trigger:?}, it has {text:?}");
+        }
         // First, as the user may see what it leads to once the state is reported.
         self.follow_keys(bindings);
         for binding in bindings {
@@ -1245,9 +1251,17 @@ impl Worker {
                      under {app}."
                 ))
             } else {
+                // Nobody finds F13 there otherwise.
+                let key = binding.shortcut.key();
+                let word = key.and_then(|key| Some((key, self.layout.word_for(key)?)));
+                let word = word.map_or_else(String::new, |(key, word)| {
+                    format!(
+                        " Your keyboard layout calls {key} \"{word}\", and so may those settings."
+                    )
+                });
                 BackendState::Failed(format!(
                     "The desktop gave it no keys: you did not allow it, or something else has \
-                     them. You can still set them in the desktop's shortcut settings, under {app}."
+                     them. You can still set them in the desktop's shortcut settings, under {app}.{word}"
                 ))
             }
         };

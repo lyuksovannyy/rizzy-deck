@@ -96,9 +96,10 @@ One pass on Windows 10 and one on Windows 11, as unit tests cannot tell:
 2. Shortcuts of each kind: registered ones, those with a mouse button or a single key, and hold-to-talk. The
    palette has the keyboard each time, also in front of a program that runs as administrator, where it may
    close at once but must not stay without the keyboard.
-   One on F13 with "Also with Ctrl, Shift or Alt held" runs with each mix of the three, also when one is pressed
-   or let go of while F13 is held, and the program in front keeps getting them. Whether Alt+F13 opens the menu
-   bar of a program is to be seen.
+   One on F13 with "Also with Ctrl, Shift, Alt or Win held" runs with each mix of the four, also when one is
+   pressed or let go of while F13 is held, and the program in front keeps getting them. Whether Alt+F13 opens the
+   menu bar of a program, and letting go of Win after Win+F13 the Start menu, is to be seen. Win+F1 is Windows'
+   own help: with the option on for F1, the shortcut has to name it as missing.
 3. A macro that types the shortcut of another macro does not start it, and the program in front gets the keys. A
    macro on F13 that presses F13 runs once, as Toggle goes on until F13 is pressed again, and as While held goes
    on until F13 is let go, also when that happens on the lock screen. If the program does not get F13, Windows
