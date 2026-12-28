@@ -469,7 +469,7 @@ you choose Allow. Settings > Songs > Recognition service has Withdraw, and you c
 | The server of the cover | Your IP address, the name and version of Rizzy Deck, and which cover it is, if the song has one. The address comes from Shazam's answer. Covers are kept, so a song in the history seldom needs a second request |
 | A music provider | Nothing until you open a song there. Then your browser goes to a search for artist and title, or to the page of the song at Apple Music |
 | Your desktop | Title, artist, album and year in a notification, if neither the window nor the page Songs is in front. Many desktops keep a list of notifications |
-| The files of Rizzy Deck | The history and its covers in the folder `songs` of the [data folder](#use): 500 songs at first, without any sound or fingerprint. "Keep a history" switches both off. Removing a song or "Clear History…" deletes its cover, too, unless another song has the same one. The times of the last requests are kept there as well |
+| The files of Rizzy Deck | The history and its covers in the folder `songs` of the [data folder](#use): 500 songs at first, without any sound or fingerprint. "Keep a history" switches both off. A song that you remove, clear with "Clear History…" or that no longer fits in takes its cover along, unless another song has the same one. The times of the last requests are kept there as well |
 | The log | Neither songs nor fingerprints |
 
 **What I hear is everything that plays**, also a call: its sound is part of the fingerprint. To leave it out, choose
