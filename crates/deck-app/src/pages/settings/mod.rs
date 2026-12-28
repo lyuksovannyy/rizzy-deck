@@ -102,6 +102,8 @@ pub struct SettingsPage {
     /// The control of each setting that has been shown.
     controls: HashMap<String, Entity<SettingControl>>,
     scroll: ScrollHandle,
+    /// The list of the sections, which is longer than a small window.
+    sections_scroll: ScrollHandle,
     focus: FocusHandle,
     /// The setting the user was led to.
     highlighted: Option<String>,
@@ -156,6 +158,9 @@ impl Page for SettingsPage {
         .detach();
         cx.observe_global_in::<Target>(window, |this, window, cx| this.go_to_target(window, cx))
             .detach();
+        // The list may get lower, or become a row.
+        cx.observe_window_bounds(window, |this, _, cx| this.reveal_section(cx))
+            .detach();
 
         let descriptors = layout::with_shortcut(services.settings.all_descriptors());
         let mut this = Self {
@@ -164,6 +169,7 @@ impl Page for SettingsPage {
             descriptors,
             controls: HashMap::new(),
             scroll: ScrollHandle::new(),
+            sections_scroll: ScrollHandle::new(),
             focus: cx.focus_handle(),
             highlighted: None,
             _highlight: None,
@@ -186,6 +192,15 @@ impl SettingsPage {
         section.clone_into(&mut self.section);
         self.highlighted = None;
         self.scroll.set_offset(point(px(0.0), px(0.0)));
+        self.reveal_section(cx);
+    }
+
+    /// Scrolls the list of the sections to the one that is shown, if it is not in view.
+    fn reveal_section(&self, cx: &mut Context<Self>) {
+        let sections = self.sections();
+        if let Some(index) = sections.iter().position(|section| *section == self.section) {
+            self.sections_scroll.scroll_to_item(index);
+        }
         cx.notify();
     }
 
@@ -476,6 +491,8 @@ impl Render for SettingsPage {
                                 .id("settings-sections")
                                 .role(Role::TabList)
                                 .aria_label("Sections")
+                                .test_support()
+                                .track_scroll(&self.sections_scroll)
                                 .flex_none()
                                 .flex()
                                 .gap(u(2.0))

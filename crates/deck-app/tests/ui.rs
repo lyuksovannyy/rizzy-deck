@@ -14,7 +14,7 @@ use deck_core::settings::{
 };
 use deck_core::shortcut::Shortcut;
 use gpui_kit::base::Root;
-use gpui_kit::test::TestWindowExt as _;
+use gpui_kit::test::{TestEventExt as _, TestWindowExt as _};
 use gpui_kit::{
     AnyWindowHandle, App, AppContext as _, Context, Entity, Render, SharedString, TestAppContext,
     Window, point, px, size,
@@ -894,6 +894,92 @@ fn search_finds_the_settings_of_sound(cx: &mut TestAppContext) {
             let row = format!("setting-{setting}");
             assert!(window.try_find(row).is_some(), "{text}");
         });
+    }
+}
+
+/// Whether the entry of a section is all within what can be seen of the list of sections.
+fn section_is_in_view(cx: &mut TestAppContext, window: AnyWindowHandle, section: &str) -> bool {
+    let mut is_in_view = false;
+    act(cx, window, |window, _| {
+        let list = window.find("settings-sections").bounds();
+        let entry = window.find(format!("section-{section}")).bounds();
+        is_in_view = entry.top() >= list.top()
+            && entry.bottom() <= list.bottom()
+            && entry.left() >= list.left()
+            && entry.right() <= list.right();
+    });
+    is_in_view
+}
+
+/// In the smallest usual window the sections are longer than the page, and in a narrow one they are a row.
+#[gpui_kit::test]
+fn the_selected_section_is_brought_into_view(cx: &mut TestAppContext) {
+    let (services, _) = setup(cx);
+    let (page, window) = open(cx, SettingsPage::new);
+    for (across, down) in [(880.0, 620.0), (420.0, 700.0)] {
+        act(cx, window, |window, cx| {
+            page.update(cx, |page, cx| page.show_section("general", window, cx));
+        });
+        cx.simulate_window_resize(window, size(px(across), px(down)));
+        assert!(section_is_in_view(cx, window, "general"), "{across}");
+        assert!(!section_is_in_view(cx, window, "ai"), "it all fits");
+        for section in ["ai", "currency", "sample", "general"] {
+            act(cx, window, |window, cx| {
+                page.update(cx, |page, cx| page.show_section(section, window, cx));
+            });
+            assert!(section_is_in_view(cx, window, section), "{section}");
+        }
+        // It stays there in a window of another shape.
+        act(cx, window, |window, cx| {
+            page.update(cx, |page, cx| page.show_section("ai", window, cx));
+        });
+        cx.simulate_window_resize(window, size(px(across), px(down - 200.0)));
+        assert!(section_is_in_view(cx, window, "ai"), "{across}");
+    }
+    cx.simulate_window_resize(window, size(px(880.0), px(620.0)));
+    assert!(section_is_in_view(cx, window, "ai"), "beside the settings");
+    drop(services);
+}
+
+#[gpui_kit::test]
+fn a_link_to_a_setting_brings_its_section_into_view(cx: &mut TestAppContext) {
+    let _services = setup_with_shell(cx);
+    // Once with a new window, then with the one that is open.
+    for (setting, section) in [
+        ("sample.name", "sample"),
+        ("general.start_minimized", "general"),
+        ("sample.level", "sample"),
+    ] {
+        let window = open_setting(cx, setting);
+        cx.simulate_window_resize(window, size(px(1080.0), px(720.0)));
+        assert!(section_is_in_view(cx, window, section), "{setting}");
+    }
+}
+
+#[gpui_kit::test]
+fn the_row_of_sections_turns_with_the_wheel(cx: &mut TestAppContext) {
+    setup(cx);
+    let (page, window) = open(cx, SettingsPage::new);
+    act(cx, window, |window, cx| {
+        page.update(cx, |page, cx| page.show_section("currency", window, cx));
+    });
+    cx.simulate_window_resize(window, size(px(420.0), px(700.0)));
+    assert!(section_is_in_view(cx, window, "currency"));
+    // Down is to the right, as there is nothing below.
+    for (by, section) in [(-1.0, "sample"), (1.0, "general")] {
+        for _ in 0..60 {
+            act(cx, window, |window, cx| {
+                let position = window.find("settings-sections").bounds().center();
+                window.pointer_move(position, None, cx);
+                let turn = gpui_kit::ScrollEvent {
+                    position,
+                    delta: gpui_kit::ScrollDelta::Lines(point(0.0, 3.0 * by)),
+                    ..Default::default()
+                };
+                window.dispatch_event(gpui_kit::InputEvent::to_platform_input(turn), cx);
+            });
+        }
+        assert!(section_is_in_view(cx, window, section), "{section}");
     }
 }
 
