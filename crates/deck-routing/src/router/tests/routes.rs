@@ -2,8 +2,8 @@
 
 use super::*;
 use crate::route::{
-    AppRef, AudioRoute, CarryInput, DeckSound, MixerEnd, MixerPath, RouteDestination, RouteDevice,
-    RouteMaster, RouteSource, RouteState,
+    AppRef, AudioRoute, CarryEffects, CarryInput, DeckSound, MixerEnd, MixerPath, RouteDestination,
+    RouteDevice, RouteMaster, RouteSource, RouteState,
 };
 
 fn app(name: &str) -> AppRef {
@@ -613,6 +613,7 @@ fn routes_without_links_are_carried() {
         name: "mic".into(),
         side: Direction::Recording,
     };
+    assert_eq!(job.effects, CarryEffects::Inside);
     // The application applies the level of all routes with that of the route, once.
     router.set_route_master(RouteMaster::new(-6.0, false));
     eventually(|| (router.carry_jobs()[0].level() - 0.7943).abs() < 1e-3);
@@ -901,4 +902,134 @@ fn routes_with_taps() {
         "{errors:?}"
     );
     assert_eq!(mac.plays_on(), "speakers");
+}
+
+/// While there are effects, the application takes the sound from one output of a route to another. The
+/// destination hears the first until that works, and again when it does not any more.
+#[test]
+fn effects_are_a_detour_that_never_makes_a_route_silent() {
+    let fake = Fake::new();
+    fake.add("Game", NodeClass::PlaybackStream);
+    fake.add("headphones", NodeClass::Sink);
+    let mut route = AudioRoute::new("1", plays("Game"), to_output("headphones"));
+    route.volume = 50;
+    let mut config = with(vec![route]);
+    config.route_master = RouteMaster::new(-6.0, false);
+    let router = start(&fake, config);
+    let level = |name: &str| {
+        let node = fake.live.get().node_by_name(name).cloned();
+        node.and_then(|node| node.volume)
+            .map(|volume| (volume.level, volume.muted))
+    };
+    let is = |name: &str, wanted: f32, muted: bool| {
+        level(name).is_some_and(|(level, is)| (level - wanted).abs() < 1e-3 && is == muted)
+    };
+    const BUS: &str = "test.route.1";
+    const BEHIND: &str = "test.route.1.effects";
+    assert!(is(BUS, 0.5 * 0.7943, false) && level(BEHIND).is_none());
+    assert!(router.carry_jobs().is_empty());
+
+    router.set_route_effects(true);
+    eventually(|| router.carry_jobs().len() == 1);
+    let job = router.carry_jobs().pop().unwrap();
+    let bus = CarryInput::Device {
+        name: BUS.into(),
+        side: Direction::Playback,
+    };
+    assert_eq!(
+        (job.inputs, job.output.as_str(), job.effects),
+        (vec![bus], BEHIND, CarryEffects::Detour)
+    );
+    assert_eq!((job.volume, job.master), (100, RouteMaster::default()));
+    assert_eq!(after(&fake, BUS), set(&["headphones"]), "nobody does it");
+    assert!(is(BUS, 0.5 * 0.7943, false));
+    assert_eq!(state(&router, "1"), RouteState::Active);
+
+    let ready = |ids: &[&str]| router.set_effects_ready(set(ids));
+    ready(&["1", "another"]);
+    eventually(|| after(&fake, BEHIND) == set(&["headphones"]));
+    assert_eq!(after(&fake, BUS), set(&[]));
+    // The volume of the route is before the effects, the level of all behind them.
+    assert!(is(BUS, 0.5, false) && is(BEHIND, 0.7943, false));
+    eventually(|| router.route_statuses()["1"].bus.as_deref() == Some(BEHIND));
+    assert_eq!(state(&router, "1"), RouteState::Active);
+    // Together no more than 200 %, as without effects.
+    router.set_route_master(RouteMaster::new(12.0, false));
+    router.set_route_level("1", 160, false);
+    eventually(|| is(BUS, 1.6, false) && is(BEHIND, 1.25, false));
+    // An echo ends with the mute of the route.
+    router.set_route_level("1", 160, true);
+    eventually(|| is(BUS, 1.6, true) && is(BEHIND, 1.25, true));
+    router.set_route_level("1", 0, false);
+    eventually(|| is(BUS, 0.0, false) && is(BEHIND, 0.0, false));
+    router.set_route_level("1", 100, false);
+    router.set_route_master(RouteMaster::new(-6.0, true));
+    eventually(|| is(BUS, 1.0, false) && is(BEHIND, 0.7943, true));
+
+    ready(&[]);
+    eventually(|| after(&fake, BUS) == set(&["headphones"]));
+    assert_eq!(after(&fake, BEHIND), set(&[]));
+    assert!(is(BUS, 0.7943, true));
+    ready(&["1"]);
+    eventually(|| after(&fake, BEHIND) == set(&["headphones"]));
+    router.set_route_effects(false);
+    eventually(|| after(&fake, BUS) == set(&["headphones"]));
+    assert!(router.carry_jobs().is_empty());
+    eventually(|| level(BEHIND).is_none());
+
+    // What worked before is not taken for granted.
+    router.set_route_effects(true);
+    eventually(|| router.carry_jobs().len() == 1);
+    router.reconcile();
+    assert_eq!(after(&fake, BUS), set(&["headphones"]));
+}
+
+/// The way through the effects is one of the route: a circle is found all the same, and the call is not
+/// warned of its own route.
+#[test]
+fn effects_do_not_hide_a_circle() {
+    let fake = Fake::new();
+    fake.add("Game", NodeClass::PlaybackStream);
+    fake.add("Call", NodeClass::RecordingStream);
+    let source = output(Some("speakers"));
+    let first = AudioRoute::new("1", source, to_app("Call", false));
+    let sounds = RouteSource::Deck {
+        sound: DeckSound::Soundboard,
+    };
+    let second = AudioRoute::new("2", sounds, to_app("Call", false));
+    let mut config = with(vec![first, second]);
+    config.route_effects = true;
+    let router = start(&fake, config);
+    router.set_effects_ready(set(&["1", "2"]));
+    for id in ["1", "2"] {
+        let behind = format!("test.route.{id}.effects");
+        eventually(|| after(&fake, &behind) == set(&["test.input.for_call"]));
+        eventually(|| state(&router, id) == RouteState::Active);
+        assert_eq!(router.route_statuses()[id].warning, None);
+    }
+    // The sound of the deck is played into the first output, and that recorded for the second.
+    let jobs = router.carry_jobs();
+    let of_second = jobs.iter().filter(|job| job.route == "2");
+    let ways: Vec<_> = of_second
+        .map(|job| (job.output.as_str(), job.effects))
+        .collect();
+    assert_eq!(
+        ways,
+        [
+            ("test.route.2", CarryEffects::None),
+            ("test.route.2.effects", CarryEffects::Detour)
+        ]
+    );
+    // What the call hears back into what the first route takes.
+    let back = AudioRoute::new(
+        "3",
+        RouteSource::Input {
+            device: device(Some("test.input.for_call")),
+        },
+        to_output("speakers"),
+    );
+    assert!(matches!(
+        router.check_route(&back),
+        Err(RoutingError::Feedback(_))
+    ));
 }

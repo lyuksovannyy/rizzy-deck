@@ -81,6 +81,11 @@ pub struct RoutingConfig {
     /// [`Router::set_route_master`](crate::Router::set_route_master).
     #[serde(skip)]
     pub route_master: RouteMaster,
+    /// Whether the sound of all routes passes effects. Not a setting: whoever has the effects says so, and
+    /// changes it with [`Router::set_route_effects`](crate::Router::set_route_effects). Where the audio
+    /// system carries the routes, each has a second output for that; see [`DeckDevice::RouteEffects`].
+    #[serde(skip)]
+    pub route_effects: bool,
     /// The ways of sound through the mixer, for telling which routes would feed back. Not a setting:
     /// whoever runs the mixer says so.
     #[serde(skip)]
@@ -151,6 +156,7 @@ impl Default for RoutingConfig {
             auto_streaming: false,
             routes: Vec::new(),
             route_master: RouteMaster::default(),
+            route_effects: false,
             mixer_paths: Vec::new(),
             desktop_device: false,
             app_devices: Vec::new(),
@@ -189,6 +195,9 @@ pub enum DeckDevice {
     Desktop,
     /// The sink that an [`AudioRoute`] passes through, by its id.
     Route(String),
+    /// The sink that the sound of an [`AudioRoute`] passes after its effects, by the id of the route. The
+    /// application records the sink of the route and plays into this one. Only while there are effects.
+    RouteEffects(String),
     /// The source that an [`AudioRoute`] is heard from, by the name or the application it is for.
     RouteMicrophone(String),
     /// The sink with what one application plays, by its name; see [`RoutingConfig::app_devices`].
@@ -205,7 +214,9 @@ impl DeckDevice {
             Self::MicrophoneFeed | Self::Microphone => DeviceRef::Microphone,
             Self::Desktop => DeviceRef::Desktop,
             Self::App(name) => DeviceRef::App(name.clone()),
-            Self::Silence | Self::Route(_) | Self::RouteMicrophone(_) => return None,
+            Self::Silence | Self::Route(_) | Self::RouteEffects(_) | Self::RouteMicrophone(_) => {
+                return None;
+            }
         })
     }
 }
@@ -374,6 +385,13 @@ impl RoutingConfig {
                 }
             };
             let description = format!("{prefix} Route: {}", route.title(self));
+            if self.route_effects {
+                // No other name can be this one: that of a route has no dot in it.
+                let name = format!("{name}{EFFECTS_PART}");
+                let description = format!("{description}, with effects");
+                let spec = DeviceSpec::stereo(name, description, Direction::Playback);
+                add(DeckDevice::RouteEffects(route.id.clone()), spec);
+            }
             add(
                 bus,
                 DeviceSpec::stereo(name, description, Direction::Playback),
@@ -402,7 +420,10 @@ impl RoutingConfig {
 /// What follows the namespace in the name of a route's bus.
 const ROUTE_PART: &str = ".route.";
 
-/// Whether a device with this internal name is the bus of a route.
+/// Ends the name of the output that a route has behind its effects.
+const EFFECTS_PART: &str = ".effects";
+
+/// Whether a device with this internal name is the bus of a route, before its effects or behind them.
 pub(crate) fn is_route_name(name: &str) -> bool {
     name.contains(ROUTE_PART)
 }

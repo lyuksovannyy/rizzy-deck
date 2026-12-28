@@ -167,6 +167,8 @@ struct Inner {
     devices: Arc<Mutex<Arc<DeviceMap>>>,
     /// How the routes are doing. Only held for a moment.
     seen: Mutex<Seen>,
+    /// See [`Router::set_effects_ready`]. Only held for a moment.
+    effects_ready: Mutex<BTreeSet<String>>,
     /// See [`Router::why`] and [`Router::moved`]. Only held for a moment.
     why: Mutex<Reasons>,
     /// What the applications were started by. Held for the time it takes to ask the system, which is some
@@ -444,6 +446,7 @@ impl Router {
             devices: state.devices.shown.clone(),
             state: Mutex::new(state),
             seen: Mutex::default(),
+            effects_ready: Mutex::default(),
             why: Mutex::default(),
             events: Bus::new(),
             wake,
@@ -533,6 +536,29 @@ impl Router {
             return;
         }
         drop(config);
+        self.inner.wake();
+    }
+
+    /// Says whether all routes have effects, without trying again what failed. [`CarryJob::effects`] says
+    /// who applies them. Returns at once.
+    pub fn set_route_effects(&self, on: bool) {
+        let mut config = self.inner.config.lock();
+        if std::mem::replace(&mut config.route_effects, on) == on {
+            return;
+        }
+        drop(config);
+        self.inner.wake();
+    }
+
+    /// Whoever carries the jobs says for which routes the [detour](crate::CarryEffects::Detour) through the effects
+    /// works now, by their ids. The others are heard without effects, so that a route is never silent
+    /// because of them. Returns at once.
+    pub fn set_effects_ready(&self, routes: BTreeSet<String>) {
+        let mut ready = self.inner.effects_ready.lock();
+        if std::mem::replace(&mut *ready, routes) == *ready {
+            return;
+        }
+        drop(ready);
         self.inner.wake();
     }
 
@@ -944,7 +970,10 @@ impl Inner {
         for (kind, device) in unwanted {
             state.devices.remove(&kind);
             let linger = match kind {
-                DeckDevice::Desktop | DeckDevice::App(_) => self.options.linger,
+                // Whoever compares the sound with and without effects switches back in a moment.
+                DeckDevice::Desktop | DeckDevice::App(_) | DeckDevice::RouteEffects(_) => {
+                    self.options.linger
+                }
                 _ => Duration::ZERO,
             };
             self.events
@@ -1017,7 +1046,7 @@ impl Inner {
                 continue;
             }
             // Without it a bus could become the default output.
-            let is_early = matches!(device, DeckDevice::Route(_))
+            let is_early = matches!(device, DeckDevice::Route(_) | DeckDevice::RouteEffects(_))
                 && names.contains(&DeckDevice::Silence)
                 && !state.devices.contains_key(&DeckDevice::Silence);
             if is_early {
@@ -1307,6 +1336,7 @@ impl Inner {
         let graph = self.backend.graph();
         self.follow_streams(&graph, config, state);
         let planned = self.plan_audio_routes(&graph, config, state, false);
+        self.forget_effects(&planned);
         let forced = route_moves(&planned);
         let mut rules = if config.enabled {
             config.active_rules()
