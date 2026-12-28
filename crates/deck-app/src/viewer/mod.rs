@@ -1,0 +1,962 @@
+//! The viewer: a window that shows a picture or an animation, and the others in its folder one after the other.
+//!
+//! | Module | What it has |
+//! |---|---|
+//! | `stage` | The place where the picture is, and what the mouse does there |
+//! | `picture` | Where the picture is on it, and drawing it |
+//! | `animation` | Which picture of an animation is shown |
+//! | `bar` | The buttons over the picture, which go when nobody needs them |
+//! | `menu`, `keys` | Everything that can be done, for the menu, the buttons and the keys |
+//! | `states` | What there is in place of a picture |
+//!
+//! The window around it is made by the shell (`shell/viewer_window.rs`), and [`crate::services::viewer`] reads the
+//! files. One viewer keeps the picture it shows and its neighbors, as far as they fit into its share of memory.
+
+mod animation;
+mod bar;
+mod keys;
+mod menu;
+pub mod picture;
+mod stage;
+mod states;
+
+pub use bar::REST;
+pub use menu::{Act, Goal};
+pub use picture::Zoom;
+
+use crate::scan;
+use crate::services::viewer::{
+    Item, MOST_HELD, Ready, Shown, Stamp, ViewJob, fits, png_of, prepare, stamp, turned,
+};
+use crate::services::{Request, ScanJob, ScanSource, Services};
+use crate::system::activation;
+use crate::theme::{ActiveTokens as _, text, u};
+use crate::ui::{EntryMenus as _, icon};
+use animation::Playing;
+use bar::Bar;
+use deck_clipboard::{Entry, Kind};
+use deck_media::folder;
+use deck_media::kind::{self, FileType};
+use deck_media::{PictureError, Source, Turn};
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::menu::DropdownMenu as _;
+use gpui_kit::component::{Sizable as _, TitleBar};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+use picture::Placement;
+use std::cell::Cell;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::Duration;
+
+/// How long the last picture stays while the next one is read. After that it would look as if nothing happened.
+const PATIENCE: Duration = Duration::from_millis(300);
+/// How long a note stays.
+const NOTE: Duration = Duration::from_millis(1500);
+/// How many pictures are read at the same time.
+const MOST_AT_ONCE: usize = 2;
+
+/// What the window has to do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ViewerEvent {
+    /// The user is done with it.
+    Close,
+}
+
+/// What is on the stage.
+enum State {
+    /// Nothing was opened.
+    Empty,
+    /// A folder was opened that has nothing to show.
+    NothingInFolder,
+    Loading {
+        /// Whether that takes so long that it has to be said.
+        is_late: bool,
+    },
+    Picture,
+    Failed(Arc<PictureError>),
+}
+
+/// What Next and Previous go through.
+enum Files {
+    /// These, as they were given.
+    Given(Vec<Item>),
+    /// Those in the folder of the current one, once they are known.
+    Folder(Option<Vec<PathBuf>>),
+}
+
+/// Something that was read.
+struct Held {
+    source: Source,
+    /// How the picture is turned.
+    turn: Turn,
+    /// What the file was like.
+    stamp: Option<Stamp>,
+    ready: Result<Ready, Arc<PictureError>>,
+}
+
+impl Held {
+    fn bytes(&self) -> usize {
+        self.ready.as_ref().map_or(0, Ready::bytes)
+    }
+}
+
+/// The view of the window.
+pub struct ViewerView {
+    files: Files,
+    current: Option<Item>,
+    state: State,
+    /// What is drawn. While something is read this is what was there before.
+    shown: Option<Arc<Shown>>,
+    playing: Option<Playing>,
+    placement: Placement,
+    /// How the user has turned pictures while this window was open. Nothing of it is written to their files.
+    turns: Vec<(Source, Turn)>,
+
+    held: Vec<Held>,
+    /// What is being read now.
+    running: Vec<Source>,
+    /// Neighbors that are too large to be read before they are wanted.
+    too_large: Vec<Source>,
+    /// Turns the picture that is shown.
+    turning: Option<Task<()>>,
+    late: Option<Task<()>>,
+    listing: Option<Task<()>>,
+
+    bar: Bar,
+    note: Option<(SharedString, Task<()>)>,
+    is_full: bool,
+    /// Whether files are dragged over the window.
+    is_target: bool,
+    /// Where the pointer was, while the picture is dragged.
+    dragged: Option<Point<Pixels>>,
+    /// How far the wheel was turned since the last file, in notches.
+    wheel: f32,
+    /// Where the stage is in the window, as it was drawn last.
+    stage: Rc<Cell<Bounds<Pixels>>>,
+    /// How many pixels of the screen one of the window has.
+    scale_factor: f32,
+    /// What the window is called now.
+    titled: Option<SharedString>,
+    focus: FocusHandle,
+    /// Where the menu of the stage opens.
+    menu_focus: FocusHandle,
+}
+
+impl EventEmitter<ViewerEvent> for ViewerView {}
+
+impl Focusable for ViewerView {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+/// Whether files of this type go together with one of this kind.
+fn goes_with(shown: Option<&FileType>) -> impl Fn(&FileType) -> bool + Send + 'static {
+    let kind = shown.map_or(kind::Kind::Picture, |shown| shown.kind);
+    move |other| other.is_shown() && other.kind.goes_with(kind)
+}
+
+impl ViewerView {
+    /// A viewer with these things, which begins with the first one.
+    pub fn new(items: Vec<Item>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let mut this = Self {
+            files: Files::Given(Vec::new()),
+            current: None,
+            state: State::Empty,
+            shown: None,
+            playing: None,
+            placement: Placement::default(),
+            turns: Vec::new(),
+            held: Vec::new(),
+            running: Vec::new(),
+            too_large: Vec::new(),
+            turning: None,
+            late: None,
+            listing: None,
+            bar: Bar::new(cx),
+            note: None,
+            is_full: false,
+            is_target: false,
+            dragged: None,
+            wheel: 0.0,
+            stage: Rc::default(),
+            scale_factor: window.scale_factor(),
+            titled: None,
+            focus: cx.focus_handle().tab_stop(true).tab_index(0),
+            menu_focus: cx.focus_handle(),
+        };
+        // Files may have come and gone while the user was elsewhere.
+        cx.observe_window_activation(window, |this, window, cx| {
+            if window.is_window_active() {
+                this.look_again(cx);
+            }
+        })
+        .detach();
+        this.open(items, cx);
+        this
+    }
+
+    // Which file
+
+    /// Shows these things in place of what there was.
+    pub fn open(&mut self, items: Vec<Item>, cx: &mut Context<Self>) {
+        self.wake_bar(cx);
+        self.listing = None;
+        match &items[..] {
+            [] => {
+                self.files = Files::Given(items);
+                self.leave();
+                self.current = None;
+                self.shown = None;
+                self.state = State::Empty;
+                cx.notify();
+            }
+            [
+                item @ Item {
+                    source: Source::File(file),
+                    ..
+                },
+            ] => {
+                self.files = Files::Folder(None);
+                self.list(file.clone(), cx);
+                if file.is_dir() {
+                    self.leave();
+                    self.current = None;
+                    self.wait(cx);
+                } else {
+                    self.go_to(item.clone(), cx);
+                }
+            }
+            [first, ..] => {
+                let first = first.clone();
+                self.files = Files::Given(items);
+                self.go_to(first, cx);
+            }
+        }
+    }
+
+    /// Finds out what is beside this file, or in it if it is a folder.
+    fn list(&mut self, file: PathBuf, cx: &mut Context<Self>) {
+        let known = match &self.files {
+            Files::Folder(Some(files)) => files.clone(),
+            _ => Vec::new(),
+        };
+        let look = cx.background_spawn(async move {
+            let shown = kind::by_name(&file);
+            let is_folder = file.is_dir();
+            let files = match is_folder {
+                true => folder::list(&file, goes_with(None)),
+                false => folder::beside(&file, goes_with(shown)),
+            };
+            // The folder may be gone or closed to the user, who can still go through what was known of it.
+            let files = files.unwrap_or_else(|error| {
+                log::debug!("the folder of a picture cannot be read: {error}");
+                known
+            });
+            (is_folder, files)
+        });
+        self.listing = Some(cx.spawn(async move |this, cx| {
+            let (is_folder, files) = look.await;
+            // Fails when the viewer is gone.
+            let _ = this.update(cx, |this, cx| {
+                let first = files.first().cloned();
+                this.files = Files::Folder(Some(files));
+                match first {
+                    Some(first) if is_folder => this.go_to(Source::File(first).into(), cx),
+                    None if is_folder => {
+                        this.leave();
+                        this.shown = None;
+                        this.state = State::NothingInFolder;
+                    }
+                    _ => {}
+                }
+                this.read_more(cx);
+                cx.notify();
+            });
+        }));
+    }
+
+    /// Reads the folder again, and what has changed in it.
+    fn look_again(&mut self, cx: &mut Context<Self>) {
+        let Some(current) = self.current.clone() else {
+            return;
+        };
+        if let (Files::Folder(Some(_)), Some(file)) = (&self.files, current.source.file()) {
+            self.list(file.to_owned(), cx);
+        }
+        let sources: Vec<_> = self.held.iter().map(|held| held.source.clone()).collect();
+        let look = cx.background_spawn(async move {
+            let stamps = sources.into_iter().map(|source| {
+                let stamp = stamp(&source);
+                (source, stamp)
+            });
+            stamps.collect::<Vec<_>>()
+        });
+        cx.spawn(async move |this, cx| {
+            let stamps = look.await;
+            // Fails when the viewer is gone.
+            let _ = this.update(cx, |this, cx| {
+                let has_changed = |held: &Held| {
+                    let mut stamps = stamps.iter();
+                    stamps.any(|(source, stamp)| *source == held.source && *stamp != held.stamp)
+                };
+                let is_other = (this.held.iter())
+                    .any(|held| this.is_current(&held.source) && has_changed(held));
+                this.held.retain(|held| !has_changed(held));
+                if is_other && let Some(current) = this.current.clone() {
+                    this.go_to(current, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// The file `by` places further.
+    fn neighbor(&self, by: isize) -> Option<Item> {
+        let current = self.current.as_ref()?;
+        match &self.files {
+            Files::Given(items) => {
+                let at = items.iter().position(|item| item == current)?;
+                items.get(at.checked_add_signed(by)?).cloned()
+            }
+            Files::Folder(files) => {
+                let file = folder::neighbor(files.as_ref()?, current.source.file()?, by)?;
+                Some(Source::File(file.clone()).into())
+            }
+        }
+    }
+
+    fn has_next(&self) -> bool {
+        self.neighbor(1).is_some()
+    }
+
+    /// How many files there are to go through.
+    pub fn count(&self) -> usize {
+        match &self.files {
+            Files::Given(items) => items.len(),
+            Files::Folder(files) => files.as_ref().map_or(0, Vec::len),
+        }
+    }
+
+    /// The place of the current file among them, counted from 1.
+    pub fn position(&self) -> Option<usize> {
+        let current = self.current.as_ref()?;
+        let at = match &self.files {
+            Files::Given(items) => items.iter().position(|item| item == current),
+            Files::Folder(files) => {
+                let file = current.source.file()?;
+                files.as_ref()?.iter().position(|other| other == file)
+            }
+        };
+        at.map(|at| at + 1)
+    }
+
+    fn go(&mut self, goal: Goal, cx: &mut Context<Self>) {
+        let last = isize::try_from(self.count()).unwrap_or(isize::MAX) - 1;
+        let at = self.position().map_or(0, |at| at as isize - 1);
+        let (by, end) = match goal {
+            Goal::Next => (1, "Last file"),
+            Goal::Previous => (-1, "First file"),
+            Goal::First => (-at, "First file"),
+            Goal::Last => (last - at, "Last file"),
+        };
+        if self.count() < 2 && self.position().is_some() {
+            return;
+        }
+        match self.neighbor(by).filter(|_| by != 0) {
+            Some(item) => self.go_to(item, cx),
+            // Not while the folder is still being read.
+            None if self.count() > 0 => self.say(end, cx),
+            None => {}
+        }
+    }
+
+    /// Lets go of what belongs to the file that was shown.
+    fn leave(&mut self) {
+        self.playing = None;
+        self.turning = None;
+        self.late = None;
+        self.note = None;
+        self.dragged = None;
+        self.wheel = 0.0;
+    }
+
+    /// Shows this. What is on the stage stays until it was read.
+    fn go_to(&mut self, item: Item, cx: &mut Context<Self>) {
+        self.leave();
+        self.too_large.retain(|source| *source != item.source);
+        // Something may have become of one that could not be read.
+        self.held
+            .retain(|held| held.ready.is_ok() || held.source != item.source);
+        self.current = Some(item);
+        self.wait(cx);
+        self.show_held(cx);
+        self.read_more(cx);
+        cx.notify();
+    }
+
+    /// Says that something is being read, once it takes long.
+    fn wait(&mut self, cx: &mut Context<Self>) {
+        self.state = State::Loading { is_late: false };
+        self.late = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(PATIENCE).await;
+            // Fails when the viewer is gone.
+            let _ = this.update(cx, |this, cx| {
+                if matches!(this.state, State::Loading { .. }) {
+                    this.shown = None;
+                    this.state = State::Loading { is_late: true };
+                    cx.notify();
+                }
+            });
+        }));
+        cx.notify();
+    }
+
+    // Reading
+
+    fn is_current(&self, source: &Source) -> bool {
+        let current = self.current.as_ref();
+        current.is_some_and(|current| current.source == *source)
+    }
+
+    /// How the user has turned this.
+    fn turn_of(&self, source: &Source) -> Turn {
+        let turned = self.turns.iter().find(|(other, _)| other == source);
+        turned.map_or(Turn::NONE, |(_, turn)| *turn)
+    }
+
+    /// Reads what is wanted and not here, the current file first. Forgets what is far away.
+    fn read_more(&mut self, cx: &mut Context<Self>) {
+        let wanted = [0, 1, -1].map(|by| match by {
+            0 => self.current.clone(),
+            by => self.neighbor(by),
+        });
+        let wanted: Vec<Source> = (wanted.into_iter().flatten())
+            .map(|item| item.source)
+            .collect();
+        self.held.retain(|held| wanted.contains(&held.source));
+        self.too_large.retain(|source| wanted.contains(source));
+        for source in wanted {
+            let is_known = self.held.iter().any(|held| held.source == source);
+            if is_known || self.running.contains(&source) || self.too_large.contains(&source) {
+                continue;
+            }
+            let is_current = self.is_current(&source);
+            // What nobody waits for yet is read one by one, so that it is known how much room is left.
+            let is_free = match is_current {
+                true => self.running.len() < MOST_AT_ONCE,
+                false => self.running.is_empty(),
+            };
+            if !is_free {
+                return;
+            }
+            let held: usize = self.held.iter().map(Held::bytes).sum();
+            let room = (!is_current).then(|| MOST_HELD.saturating_sub(held));
+            self.read(source, room, cx);
+        }
+    }
+
+    /// Reads this, unless it needs more than this much room.
+    fn read(&mut self, source: Source, room: Option<usize>, cx: &mut Context<Self>) {
+        self.running.push(source.clone());
+        let (turn, drawer) = (self.turn_of(&source), cx.svg_renderer());
+        let read = cx.background_spawn({
+            let source = source.clone();
+            async move {
+                if room.is_some_and(|room| !fits(&source, room)) {
+                    return None;
+                }
+                // Before the contents, so that a change in between is noticed.
+                let stamp = stamp(&source);
+                let ready = prepare(&source, turn, &drawer).map_err(Arc::new);
+                Some(Held {
+                    source,
+                    turn,
+                    stamp,
+                    ready,
+                })
+            }
+        });
+        cx.spawn(async move |this, cx| {
+            let held = read.await;
+            // Fails when the viewer is gone.
+            let _ = this.update(cx, |this, cx| {
+                this.running.retain(|other| *other != source);
+                match held {
+                    Some(held) => this.held.push(held),
+                    // It is read once it is the current one.
+                    None if !this.is_current(&source) => this.too_large.push(source.clone()),
+                    None => {}
+                }
+                if this.is_current(&source) {
+                    this.show_held(cx);
+                }
+                this.read_more(cx);
+            });
+        })
+        .detach();
+    }
+
+    /// Shows the current file if it was read.
+    fn show_held(&mut self, cx: &mut Context<Self>) {
+        if !matches!(self.state, State::Loading { .. }) {
+            return;
+        }
+        let Some(current) = self.current.clone() else {
+            return;
+        };
+        let held = (self.held.iter()).find(|held| held.source == current.source);
+        let Some(held) = held else {
+            return;
+        };
+        match &held.ready {
+            Ok(Ready::Still(shown)) => {
+                let shown = shown.clone();
+                self.show(shown, cx);
+                // It may have been turned while it was read.
+                self.turn_shown(cx);
+            }
+            Ok(Ready::Animation(animation)) => {
+                let animation = animation.clone();
+                self.start(animation, self.turn_of(&current.source), cx);
+            }
+            Err(error) => self.fail(error.clone(), cx),
+        }
+    }
+
+    /// Puts a picture onto the stage.
+    fn show(&mut self, shown: Arc<Shown>, cx: &mut Context<Self>) {
+        if !matches!(self.state, State::Picture) {
+            self.placement = Placement::default();
+        }
+        self.state = State::Picture;
+        self.shown = Some(shown);
+        cx.notify();
+    }
+
+    fn fail(&mut self, error: Arc<PictureError>, cx: &mut Context<Self>) {
+        log::debug!("a file cannot be shown: {error}");
+        self.playing = None;
+        self.shown = None;
+        self.state = State::Failed(error);
+        cx.notify();
+    }
+
+    // What can be done
+
+    fn turn(&mut self, by: Turn, cx: &mut Context<Self>) {
+        let (Some(current), Some(_)) = (self.current.clone(), &self.shown) else {
+            return;
+        };
+        let turn = self.turn_of(&current.source).then(by);
+        self.turns.retain(|(other, _)| *other != current.source);
+        if turn != Turn::NONE {
+            self.turns.push((current.source, turn));
+        }
+        if self.playing.is_some() {
+            self.placement.turn(by);
+            self.turn_animation(turn, cx);
+        } else {
+            self.turn_shown(cx);
+        }
+    }
+
+    /// Turns the picture that is shown to where the user wants it, on a thread. Until then it stays as it is.
+    fn turn_shown(&mut self, cx: &mut Context<Self>) {
+        let Some(source) = self.current.as_ref().map(|current| current.source.clone()) else {
+            return;
+        };
+        let wanted = self.turn_of(&source);
+        let held = self.held.iter().find(|held| held.source == source);
+        let Some(Held {
+            turn,
+            ready: Ok(Ready::Still(shown)),
+            ..
+        }) = held
+        else {
+            return;
+        };
+        let by = turn.until(wanted);
+        // One after the other: at its end this looks whether that was enough.
+        if by == Turn::NONE || self.turning.is_some() {
+            return;
+        }
+        let shown = shown.clone();
+        let work = cx.background_spawn(async move { Arc::new(turned(&shown, by)) });
+        self.turning = Some(cx.spawn(async move |this, cx| {
+            let shown = work.await;
+            // Fails when the viewer is gone.
+            let _ = this.update(cx, |this, cx| {
+                this.turning = None;
+                if let Some(held) = this.held.iter_mut().find(|held| held.source == source) {
+                    held.turn = held.turn.then(by);
+                    held.ready = Ok(Ready::Still(shown.clone()));
+                }
+                this.placement.turn(by);
+                this.show(shown, cx);
+                this.turn_shown(cx);
+            });
+        }));
+    }
+
+    /// Does it, whoever asked for it.
+    pub fn perform(&mut self, act: Act, window: &mut Window, cx: &mut Context<Self>) {
+        match act {
+            Act::Go(goal) => self.go(goal, cx),
+            Act::Sideways(way) => {
+                if !self.pan_step((-way, 0), cx) {
+                    let goal = if way > 0 { Goal::Next } else { Goal::Previous };
+                    self.go(goal, cx);
+                }
+            }
+            Act::Up(way) => {
+                self.pan_step((0, way), cx);
+            }
+            Act::Open => self.choose(cx),
+            Act::Copy => self.copy(cx),
+            Act::CopyPath => {
+                if let Some(file) = self.file() {
+                    let path = file.display().to_string();
+                    cx.write_to_clipboard(ClipboardItem::new_string(path));
+                    self.say("Path copied", cx);
+                }
+            }
+            Act::ShowInFolder => self.show_in_folder(cx),
+            Act::Read(wanted) => {
+                let entry = self.current.as_ref().and_then(|current| current.entry);
+                let source = match (entry, self.file()) {
+                    (Some(entry), _) => ScanSource::Entry(entry),
+                    (None, Some(file)) => ScanSource::File(Some(file.to_owned())),
+                    (None, None) => return,
+                };
+                scan::begin(ScanJob::of(wanted, source), cx);
+            }
+            Act::Zoom(is_larger) => self.zoom_step(is_larger, cx),
+            Act::Fit => self.zoom_to(Zoom::Fit, cx),
+            Act::FullSize => self.zoom_to(Zoom::At(1.0), cx),
+            Act::Turn(quarters) => self.turn(Turn::quarters(quarters.into()), cx),
+            Act::Play => self.toggle_playing(cx),
+            Act::Loop => {
+                if let Some(playing) = &mut self.playing {
+                    playing.is_looping = !playing.is_looping;
+                    let is_looping = playing.is_looping;
+                    self.say(if is_looping { "Loop on" } else { "Loop off" }, cx);
+                }
+            }
+            Act::Frame(by) => self.step_animation(by.into(), cx),
+            Act::FullScreen => {
+                // The desktop says whether it does it; see `render`.
+                window.toggle_fullscreen();
+                self.wake_bar(cx);
+            }
+            Act::OpenDeck => Services::global(cx).request(Request::ShowWindow),
+            Act::Back if self.is_full => window.toggle_fullscreen(),
+            Act::Back | Act::Close => cx.emit(ViewerEvent::Close),
+        }
+    }
+
+    fn choose(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let answer = choose(cx).await;
+            // Fails when the viewer is gone.
+            let _ = this.update(cx, |this, cx| match answer {
+                Ok(items) if items.is_empty() => {}
+                Ok(items) => this.open(items, cx),
+                Err(problem) => this.say(problem, cx),
+            });
+        })
+        .detach();
+    }
+
+    fn copy(&mut self, cx: &mut Context<Self>) {
+        let shown = self.shown.clone();
+        let Some(shown) = shown.filter(|_| matches!(self.state, State::Picture)) else {
+            return;
+        };
+        let png = cx.background_spawn(async move { png_of(&shown) });
+        cx.spawn(async move |this, cx| {
+            let png = png.await;
+            // Fails when the viewer is gone.
+            let _ = this.update(cx, |this, cx| match png {
+                Ok(png) => {
+                    let picture = Image::from_bytes(ImageFormat::Png, png);
+                    cx.write_to_clipboard(ClipboardItem::new_image(&picture));
+                    this.say("Copied", cx);
+                }
+                Err(error) => {
+                    log::warn!("a picture was not copied: {error}");
+                    this.say("The picture could not be copied", cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn show_in_folder(&mut self, cx: &mut Context<Self>) {
+        let Some(file) = self.file().map(Path::to_owned) else {
+            return;
+        };
+        let opener = Services::global(cx).finder.opener().clone();
+        let show = cx.background_spawn(async move { opener.reveal_path(&file) });
+        cx.spawn(async move |this, cx| {
+            if let Err(error) = show.await {
+                log::warn!("a folder was not shown: {error}");
+                // Fails when the viewer is gone.
+                let _ = this.update(cx, |this, cx| {
+                    this.say("The folder could not be shown", cx);
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Says something for a moment.
+    fn say(&mut self, words: impl Into<SharedString>, cx: &mut Context<Self>) {
+        let ends = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(NOTE).await;
+            // Fails when the viewer is gone.
+            let _ = this.update(cx, |this, cx| {
+                this.note = None;
+                cx.notify();
+            });
+        });
+        self.note = Some((words.into(), ends));
+        cx.notify();
+    }
+
+    // What is shown
+
+    /// The file that is shown, unless it is a picture in memory.
+    pub fn file(&self) -> Option<&Path> {
+        self.current.as_ref()?.source.file()
+    }
+
+    fn is_gone(&self) -> bool {
+        matches!(&self.state, State::Failed(error) if matches!(**error, PictureError::Gone))
+    }
+
+    fn name(&self) -> Option<SharedString> {
+        let current = self.current.as_ref()?;
+        Some(current.source.name().into())
+    }
+
+    /// Whether this window is for these things, so that they need no other one.
+    pub fn is_showing(&self, items: &[Item]) -> bool {
+        match items {
+            [] => self.current.is_none(),
+            [item] => self.current.as_ref() == Some(item),
+            items => matches!(&self.files, Files::Given(own) if own == items),
+        }
+    }
+
+    /// The size of the picture that is shown, in its own pixels.
+    pub fn picture_size(&self) -> Option<(u32, u32)> {
+        let shown = self.shown.as_ref()?;
+        matches!(self.state, State::Picture).then_some(shown.size)
+    }
+
+    /// Whether something is being read, for this file or for its neighbors.
+    pub fn is_reading(&self) -> bool {
+        !self.running.is_empty() || self.turning.is_some()
+    }
+
+    fn on_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let is_ours = self.focus.is_focused(window);
+        // While a menu is open its keys are for it.
+        if !is_ours && !self.bar.focus.contains_focused(window, cx) {
+            return;
+        }
+        let moves = self.playing.as_ref().is_some_and(Playing::moves);
+        let Some(act) = keys::pressed(&event.keystroke, moves) else {
+            return;
+        };
+        // On a button Space presses that button, and nothing else.
+        if !is_ours && event.keystroke.key == "space" {
+            return;
+        }
+        cx.stop_propagation();
+        // These go back and forth, so they do it once while a key is held.
+        let is_once = matches!(
+            act,
+            Act::FullScreen
+                | Act::Play
+                | Act::Loop
+                | Act::Open
+                | Act::Copy
+                | Act::CopyPath
+                | Act::ShowInFolder
+                | Act::Back
+                | Act::Close
+        );
+        if !(is_once && event.is_held) {
+            self.perform(act, window, cx);
+        }
+    }
+
+    fn render_title(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let tokens = cx.tokens();
+        let name = self.name();
+        let place = self.position().filter(|_| self.count() > 1);
+        let place = place.map(|at| format!("{at} of {}", self.count()));
+        let view = cx.entity();
+        let more = Button::new("viewer-menu")
+            .ghost()
+            .small()
+            .icon(icon("ellipsis", 14.0, tokens.text_secondary))
+            .tooltip("Actions")
+            .accessibility_label("Actions")
+            .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, cx| {
+                menu::fill(&view, menu, cx)
+            });
+        TitleBar::new()
+            .on_close_window(cx.listener(|_, _, _, cx| cx.emit(ViewerEvent::Close)))
+            .bg(tokens.window.opacity(0.0))
+            .border_color(tokens.separator)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .gap(u(12.0))
+                    .text_size(u(text::BODY))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(name.unwrap_or_else(|| deck_core::APP_NAME.into())),
+                    )
+                    .children(place.map(|place| {
+                        div()
+                            .flex_none()
+                            .text_color(tokens.text_secondary)
+                            .child(place)
+                    })),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .px(u(4.0))
+                    // The bar moves the window.
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(more),
+            )
+    }
+}
+
+impl Render for ViewerView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // The desktop, too, can begin and end it.
+        self.is_full = window.is_fullscreen();
+        let title = self.name().unwrap_or_else(|| deck_core::APP_NAME.into());
+        if self.titled.as_ref() != Some(&title) {
+            window.set_window_title(&title);
+            self.titled = Some(title);
+        }
+        let color = cx.tokens().text;
+        let stage = self.render_stage(window, cx);
+        div()
+            .id("viewer")
+            .key_context("Viewer")
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(Self::on_key))
+            .entry_menus(&self.menu_focus)
+            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
+                this.pointer_moved(event.position, cx);
+            }))
+            .on_drag_move(
+                cx.listener(|this, event: &DragMoveEvent<ExternalPaths>, _, cx| {
+                    let is_over = event.bounds.contains(&event.event.position);
+                    if std::mem::replace(&mut this.is_target, is_over) != is_over {
+                        cx.notify();
+                    }
+                }),
+            )
+            // They left the window, about which no move tells.
+            .on_file_drop_exit(cx.listener(|this, _, _, cx| {
+                this.is_target = false;
+                cx.notify();
+            }))
+            .on_drop(cx.listener(|this, files: &ExternalPaths, window, cx| {
+                this.is_target = false;
+                let job = ViewJob::of_files(files.paths().iter().cloned());
+                this.open(job.items, cx);
+                this.focus.focus(window, cx);
+            }))
+            .size_full()
+            .flex()
+            .flex_col()
+            .text_size(u(text::BODY))
+            .text_color(color)
+            .when(!self.is_full, |this| this.child(self.render_title(cx)))
+            .child(stage)
+    }
+}
+
+/// Lets the user choose what to look at. Nothing if they have changed their mind.
+async fn choose(cx: &mut AsyncApp) -> Result<Vec<Item>, String> {
+    let files = scan::source::choose_files(true, "Open", cx).await?;
+    Ok(ViewJob::of_files(files).items)
+}
+
+/// Lets the user choose what to look at, and opens a viewer with it.
+pub(crate) fn choose_and_open(cx: &mut App) {
+    cx.spawn(async move |cx| {
+        let answer = choose(cx).await;
+        cx.update(|cx| {
+            let services = Services::global(cx);
+            match answer {
+                Ok(items) if items.is_empty() => {}
+                Ok(items) => services.request(Request::View(ViewJob {
+                    items,
+                    activation: None,
+                })),
+                Err(problem) => services.notify.error(problem, ""),
+            }
+        });
+    })
+    .detach();
+}
+
+/// Opens a viewer with a picture of the clipboard history.
+pub(crate) fn open_entry(entry: Arc<Entry>, cx: &mut App) {
+    let services = Services::global(cx).clone();
+    let read = move || {
+        let source = if entry.kind == Kind::Image {
+            let picture = services.clipboard.engine().map_err(|it| it.to_string());
+            let picture = picture.and_then(|it| it.image(&entry).map_err(|it| it.to_string()));
+            match picture {
+                Ok(Some(data)) => Source::Memory {
+                    name: "Copied picture".to_owned(),
+                    data,
+                },
+                Ok(None) => return,
+                Err(error) => {
+                    return services
+                        .notify
+                        .error("The picture could not be opened", error);
+                }
+            }
+        } else {
+            // One path on each line, and there is one.
+            Source::File(entry.text.lines().next().unwrap_or_default().into())
+        };
+        let entry = matches!(source, Source::Memory { .. }).then_some(entry.id);
+        services.request(Request::View(ViewJob {
+            items: vec![Item { source, entry }],
+            activation: None,
+        }));
+    };
+    cx.background_spawn(async move { read() }).detach();
+}
+
+/// Brings a viewer to the front.
+pub(crate) fn bring_to_front(window: &mut Window, token: Option<&str>) {
+    window.activate_window();
+    if let Some(token) = token {
+        activation::activate(window, token);
+    }
+}

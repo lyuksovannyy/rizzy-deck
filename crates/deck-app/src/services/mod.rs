@@ -62,6 +62,7 @@ mod soundboard;
 mod state;
 mod system;
 mod typing;
+pub mod viewer;
 mod voice;
 
 pub use ai::{Ai, AiNews, AiServiceError, Prompt};
@@ -201,6 +202,10 @@ pub enum Request {
     },
     /// Open the settings, at a setting if one is given.
     OpenSetting(Option<String>),
+    /// Show pictures in a window of their own.
+    View(viewer::ViewJob),
+    /// Let the user choose files, and show them in such a window.
+    OpenFile,
     /// Read a text or a code, on the screen or in another picture.
     Scan(ScanJob),
     /// Recognize a song that plays.

@@ -1029,6 +1029,15 @@ impl HistoryView {
                     Err(error) => self.fail(&unopened(error)),
                 }
             }
+            Act::View => {
+                if let [entry] = &targets[..] {
+                    crate::viewer::open_entry(entry.clone(), cx);
+                    // The keyboard goes to the viewer.
+                    if self.mode == Mode::Popup {
+                        cx.emit(HistoryEvent::Dismiss);
+                    }
+                }
+            }
             Act::Scan(wanted) => {
                 if let [entry] = &targets[..] {
                     let job = ScanJob::of(wanted, ScanSource::Entry(entry.id));

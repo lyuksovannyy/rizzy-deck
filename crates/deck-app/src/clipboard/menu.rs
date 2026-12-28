@@ -26,6 +26,8 @@ pub enum Act {
     Show(bool),
     /// Opens an address in the browser.
     OpenLink,
+    /// Shows a picture in a window of its own.
+    View,
     /// Lets the user change the text.
     EditText(EntryId),
     /// Lets the user write a note.
@@ -248,6 +250,8 @@ impl Situation<'_> {
                 );
             }
             if is_picture(entry) {
+                items
+                    .push(Item::new(Act::View, "Open in Viewer").keys(&builtin_keys::VIEW_PICTURE));
                 let scan = |wanted, title| Item::new(Act::Scan(wanted), title);
                 items.push(
                     scan(Wanted::Text, "Copy Text from Picture").keys(&builtin_keys::READ_PICTURE),
@@ -461,7 +465,7 @@ pub(crate) mod tests {
         let image = situation(&entries[..1]).items(Level::Main);
         assert_eq!(titles(&image)[..2], ["Copy and Paste", "Copy"]);
         let titles_of_image = titles(&image);
-        for own in ["Copy Text from Picture", "Scan QR Code"] {
+        for own in ["Open in Viewer", "Copy Text from Picture", "Scan QR Code"] {
             assert!(titles_of_image.contains(&own), "{own}");
         }
         for missing in ["Edit Text", "Paste as…", "Open in Browser"] {

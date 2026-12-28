@@ -1,0 +1,813 @@
+//! The viewer: files from the command line, the clipboard history, a dialog and a drop, going through a folder,
+//! sizes, turns, animations, and what is said when a file cannot be shown. All files are made up here.
+
+#[path = "support/menu.rs"]
+mod menu;
+
+use deck_clipboard::content::{Content, PNG};
+use deck_core::flume;
+use gpui_kit::base::Root;
+use gpui_kit::test::{ClickOptions, TestEventExt as _, TestWindowExt as _};
+use gpui_kit::{
+    AnyWindowHandle, App, AppContext as _, ClipboardEntry, Entity, ExternalPaths, FileDropEvent,
+    HeadlessAppContext, Modifiers, MouseButton, PinchEvent, PlatformInput, ScrollDelta,
+    TestAppContext, TouchPhase, Window, point, px, size,
+};
+use image::codecs::gif::GifEncoder;
+use image::{Delay, Frame, Rgba, RgbaImage};
+use menu::Menus;
+use rizzy_deck::cli::{RemoteCommand, SentPath};
+use rizzy_deck::clipboard::HistoryView;
+use rizzy_deck::mod_key;
+use rizzy_deck::pages::scan::ScanPage;
+use rizzy_deck::scan::ScanView;
+use rizzy_deck::services::Request;
+use rizzy_deck::services::headless::{Headless, settle};
+use rizzy_deck::services::viewer::ViewJob;
+use rizzy_deck::viewer::{REST, ViewerView, Zoom};
+use std::path::PathBuf;
+use std::time::Duration;
+
+type Viewer = (Entity<ViewerView>, AnyWindowHandle);
+
+struct Stage<'a> {
+    cx: &'a mut TestAppContext,
+    app: Headless,
+    folder: tempfile::TempDir,
+}
+
+fn views<V: 'static>(cx: &mut TestAppContext) -> Vec<(Entity<V>, AnyWindowHandle)> {
+    let windows = cx.windows().into_iter();
+    let views = windows.filter_map(|window| {
+        let root = window.downcast::<Root>()?;
+        let view = root.read_with(cx, |root, _| root.view().clone()).ok()?;
+        Some((view.downcast::<V>().ok()?, window))
+    });
+    views.collect()
+}
+
+impl<'a> Stage<'a> {
+    fn new(cx: &'a mut TestAppContext) -> Self {
+        let folder = tempfile::tempdir().unwrap();
+        let app = Headless::start(folder.path()).unwrap();
+        app.install(cx);
+        std::fs::create_dir(folder.path().join("pictures")).unwrap();
+        Self { cx, app, folder }
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.folder.path().join("pictures").join(name)
+    }
+
+    fn file(&self, name: &str, contents: &[u8]) -> PathBuf {
+        let file = self.path(name);
+        std::fs::write(&file, contents).unwrap();
+        file
+    }
+
+    /// Pictures with these names and widths, all 300 high.
+    fn pictures(&self, all: &[(&str, u32)]) -> Vec<PathBuf> {
+        let all = all.iter();
+        all.map(|(name, width)| self.file(name, &png(*width, 300)))
+            .collect()
+    }
+
+    fn until(&mut self, what: &str, mut done: impl FnMut(&mut TestAppContext) -> bool) {
+        settle(self.cx, what, |cx| {
+            cx.executor().advance_clock(Duration::from_millis(1));
+            cx.run_until_parked();
+            done(cx)
+        });
+    }
+
+    /// Opens files as a second process asks for it.
+    fn ask(&mut self, files: &[PathBuf]) {
+        let files = files.iter().cloned().map(SentPath).collect();
+        let command = RemoteCommand::Open {
+            files,
+            activation: Some("a token".into()),
+        };
+        let (reply, answer) = flume::bounded(1);
+        self.app.services.request(Request::Remote(command, reply));
+        self.until("the answer", |_| !answer.is_empty());
+        assert_eq!(answer.recv().unwrap(), Ok(()));
+    }
+
+    /// Opens files, and waits for what they show.
+    fn open(&mut self, files: &[PathBuf]) -> Viewer {
+        let before = views::<ViewerView>(self.cx).len();
+        self.ask(files);
+        self.until("the viewer", |cx| views::<ViewerView>(cx).len() > before);
+        let viewer = views(self.cx).pop().unwrap();
+        self.act(viewer.1, |window, _| window.activate_window());
+        self.read(&viewer);
+        viewer
+    }
+
+    fn read(&mut self, (view, _): &Viewer) {
+        self.until("reading", |cx| {
+            view.read_with(cx, |view, _| !view.is_reading())
+        });
+    }
+
+    fn act<T>(
+        &mut self,
+        window: AnyWindowHandle,
+        act: impl FnOnce(&mut Window, &mut App) -> T,
+    ) -> T {
+        let result = self.cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            act(window, cx)
+        });
+        // It may have closed.
+        let _ = (self.cx).update_window(window, |_, window, cx| window.render_frame(cx));
+        self.cx.run_until_parked();
+        result.unwrap()
+    }
+
+    fn press(&mut self, viewer: &Viewer, keys: &str) {
+        self.act(viewer.1, |window, cx| window.press(keys, cx));
+        if self.cx.windows().contains(&viewer.1) {
+            self.read(viewer);
+        }
+    }
+
+    /// The name of the file, its place, and how many there are.
+    fn at(&mut self, (view, _): &Viewer) -> (String, usize, usize) {
+        view.read_with(self.cx, |view, _| {
+            let name = view.file().and_then(|file| file.file_name());
+            let name = name.map(|name| name.to_string_lossy().into_owned());
+            (
+                name.unwrap_or_default(),
+                view.position().unwrap_or(0),
+                view.count(),
+            )
+        })
+    }
+
+    fn zoom(&mut self, (view, _): &Viewer) -> String {
+        view.read_with(self.cx, |view, _| view.zoom_label())
+    }
+
+    fn size(&mut self, (view, _): &Viewer) -> Option<(u32, u32)> {
+        view.read_with(self.cx, |view, _| view.picture_size())
+    }
+
+    /// What an element says.
+    fn says(&mut self, viewer: &Viewer, id: &'static str) -> Option<String> {
+        self.act(viewer.1, |window, _| {
+            let found = window.try_find(id)?;
+            found.label().map(str::to_owned)
+        })
+    }
+
+    fn click(&mut self, viewer: &Viewer, id: &'static str) {
+        self.act(viewer.1, |window, cx| window.click(id, cx));
+        self.read(viewer);
+    }
+
+    fn scroll(&mut self, viewer: &Viewer, delta: ScrollDelta) {
+        self.act(viewer.1, |window, cx| window.scroll("stage", delta, cx));
+        self.read(viewer);
+    }
+
+    fn wait(&mut self, time: Duration) {
+        self.cx.executor().advance_clock(time);
+        self.cx.run_until_parked();
+    }
+}
+
+fn png(width: u32, height: u32) -> Vec<u8> {
+    let picture = RgbaImage::from_pixel(width, height, Rgba([200, 120, 40, 255]));
+    let mut png = std::io::Cursor::new(Vec::new());
+    picture.write_to(&mut png, image::ImageFormat::Png).unwrap();
+    png.into_inner()
+}
+
+/// Pictures of 40 x 30 pixels, each shown for so many milliseconds.
+fn gif(times: &[u32]) -> Vec<u8> {
+    let mut data = Vec::new();
+    let mut encoder = GifEncoder::new(&mut data);
+    for (index, time) in times.iter().enumerate() {
+        let picture = RgbaImage::from_pixel(40, 30, Rgba([index as u8 * 60, 0, 0, 255]));
+        let time = Delay::from_numer_denom_ms(*time, 1);
+        encoder
+            .encode_frame(Frame::from_parts(picture, 0, 0, time))
+            .unwrap();
+    }
+    drop(encoder);
+    data
+}
+
+#[gpui_kit::test]
+fn a_file_opens_once_and_others_beside_it(cx: &mut TestAppContext) {
+    let mut stage = Stage::new(cx);
+    let files = stage.pictures(&[("a.png", 400), ("b.png", 500)]);
+    let first = stage.open(&files[..1]);
+    assert_eq!(stage.at(&first), ("a.png".into(), 1, 2));
+    assert_eq!(stage.size(&first), Some((400, 300)));
+    // It comes to the front in place of another window.
+    stage.ask(&files[..1]);
+    stage.cx.run_until_parked();
+    assert_eq!(views::<ViewerView>(stage.cx).len(), 1);
+    let second = stage.open(&files[1..]);
+    assert_ne!(first.1, second.1);
+    assert_eq!(stage.at(&second), ("b.png".into(), 2, 2));
+    // Nothing else opens with it.
+    assert_eq!(stage.cx.windows().len(), 2);
+
+    stage.press(&second, "escape");
+    assert_eq!(stage.cx.windows(), [first.1]);
+    stage.app.services.request(Request::HideAll);
+    stage.until("closing", |cx| cx.windows().is_empty());
+}
+
+#[gpui_kit::test]
+fn the_folder_is_gone_through_with_keys(cx: &mut TestAppContext) {
+    let mut stage = Stage::new(cx);
+    let files = stage.pictures(&[("p1.png", 100), ("p2.png", 200), ("p10.png", 300)]);
+    stage.file("film.mp4", b"\0\0\0\x18ftypisom\0\0\0\0isommp41");
+    let viewer = stage.open(&files[..1]);
+    for (keys, name, at) in [
+        ("pagedown", "p2.png", 2),
+        ("right", "p10.png", 3),
+        ("space", "p10.png", 3),
+        ("pageup", "p2.png", 2),
+        ("left", "p1.png", 1),
+        ("left", "p1.png", 1),
+        ("end", "p10.png", 3),
+        ("home", "p1.png", 1),
+        ("space", "p2.png", 2),
+    ] {
+        stage.press(&viewer, keys);
+        assert_eq!(stage.at(&viewer), (name.into(), at, 3), "{keys}");
+    }
+    assert_eq!(stage.size(&viewer), Some((200, 300)));
+    stage.press(&viewer, "end");
+    stage.press(&viewer, "right");
+    let note = stage.says(&viewer, "viewer-note");
+    assert_eq!(note.as_deref(), Some("Last file"));
+    stage.wait(Duration::from_secs(2));
+    assert_eq!(stage.says(&viewer, "viewer-note"), None);
+    // The wheel does the same, but only at a size at which nothing is hidden.
+    let notch = |by: f32| ScrollDelta::Lines(point(0.0, by * 3.0));
+    stage.scroll(&viewer, notch(1.0));
+    assert_eq!(stage.at(&viewer).0, "p2.png");
+    stage.scroll(&viewer, notch(-1.0));
+    assert_eq!(stage.at(&viewer).0, "p10.png");
+    // A touchpad never does.
+    stage.scroll(&viewer, ScrollDelta::Pixels(point(px(0.0), px(400.0))));
+    assert_eq!(stage.at(&viewer).0, "p10.png");
+
+    // What happens in the folder is seen when the user comes back.
+    std::fs::remove_file(&files[2]).unwrap();
+    stage.pictures(&[("p3.png", 350)]);
+    let view = viewer.0.clone();
+    let page = stage.app.open_page::<ScanPage>(stage.cx).1;
+    stage.act(page, |window, _| window.activate_window());
+    stage.act(viewer.1, |window, _| window.activate_window());
+    stage.until("the state", |cx| {
+        view.read_with(cx, |view, _| view.picture_size().is_none())
+    });
+    let state = stage.says(&viewer, "empty-state").unwrap();
+    assert!(
+        state.starts_with("This file is not there any more."),
+        "{state}"
+    );
+    stage.press(&viewer, "pageup");
+    assert_eq!(stage.at(&viewer), ("p3.png".into(), 3, 3));
+    assert_eq!(stage.size(&viewer), Some((350, 300)));
+}
+
+#[gpui_kit::test]
+fn several_files_are_a_list_of_their_own(cx: &mut TestAppContext) {
+    let mut stage = Stage::new(cx);
+    let files = stage.pictures(&[("a.png", 100), ("b.png", 200), ("c.png", 300)]);
+    let viewer = stage.open(&[files[2].clone(), files[0].clone()]);
+    assert_eq!(stage.at(&viewer), ("c.png".into(), 1, 2));
+    stage.press(&viewer, "pagedown");
+    assert_eq!(stage.at(&viewer), ("a.png".into(), 2, 2));
+    // A folder opens at its first picture.
+    let folder = stage.folder.path().join("pictures");
+    let viewer = stage.open(&[folder]);
+    stage.until("the first one", |cx| {
+        viewer
+            .0
+            .read_with(cx, |view, _| view.picture_size() == Some((100, 300)))
+    });
+    assert_eq!(stage.at(&viewer), ("a.png".into(), 1, 3));
+}
+
+#[gpui_kit::test]
+fn the_size_changes_around_the_pointer(cx: &mut TestAppContext) {
+    let mut stage = Stage::new(cx);
+    let files = stage.pictures(&[("a.png", 4000), ("b.png", 100)]);
+    let viewer = stage.open(&files[..1]);
+    (stage.cx).simulate_window_resize(viewer.1, size(px(1000.0), px(700.0)));
+    assert_eq!(stage.zoom(&viewer), "Fit");
+    stage.press(&viewer, "1");
+    assert_eq!(stage.zoom(&viewer), "100 %");
+    stage.press(&viewer, "=");
+    assert_eq!(stage.zoom(&viewer), "125 %");
+    stage.press(&viewer, "-");
+    stage.press(&viewer, "-");
+    assert_eq!(stage.zoom(&viewer), "80 %");
+    // It is wider than the window, so the arrows and the wheel move along it.
+    for keys in ["right", "left", "up", "down"] {
+        stage.press(&viewer, keys);
+    }
+    stage.scroll(&viewer, ScrollDelta::Lines(point(0.0, -3.0)));
+    assert_eq!(stage.at(&viewer).0, "a.png");
+    stage.press(&viewer, "0");
+    assert_eq!(stage.zoom(&viewer), "Fit");
+    let middle = ClickOptions::new().with_button(MouseButton::Middle);
+    for expected in ["100 %", "Fit"] {
+        stage.act(viewer.1, |window, cx| {
+            window.click_with_options("stage", middle, cx);
+        });
+        assert_eq!(stage.zoom(&viewer), expected);
+    }
+    // The wheel with Ctrl, and two fingers.
+    stage.act(viewer.1, |window, cx| {
+        let position = window.find("stage").bounds().center();
+        let wheel = gpui_kit::ScrollEvent {
+            position,
+            delta: ScrollDelta::Lines(point(0.0, 3.0)),
+            modifiers: Modifiers::secondary_key(cx),
+            ..Default::default()
+        };
+        window.dispatch_event(PlatformInput::Scroll(wheel), cx);
+        let pinch = PinchEvent {
+            position,
+            delta: 1.0,
+            modifiers: Modifiers::default(),
+            phase: TouchPhase::Moved,
+        };
+        window.dispatch_event(PlatformInput::Pinch(pinch), cx);
+    });
+    // 4000 pixels on the 2000 of the screen that the window has, a quarter more and twice that.
+    assert_eq!(stage.zoom(&viewer), "100 %");
+    // Another file starts anew.
+    stage.press(&viewer, "pagedown");
+    assert_eq!(
+        (stage.at(&viewer).0, stage.zoom(&viewer)),
+        ("b.png".into(), "Fit".into())
+    );
+}
+
+#[gpui_kit::test]
+fn turning_is_only_for_the_eye(cx: &mut TestAppContext) {
+    let mut stage = Stage::new(cx);
+    let files = stage.pictures(&[("a.png", 400), ("b.png", 500)]);
+    let before = std::fs::read(&files[0]).unwrap();
+    let viewer = stage.open(&files[..1]);
+    stage.press(&viewer, "]");
+    assert_eq!(stage.size(&viewer), Some((300, 400)));
+    stage.click(&viewer, "turn-right");
+    assert_eq!(stage.size(&viewer), Some((400, 300)));
+    // Both before the first one is done.
+    stage.act(viewer.1, |window, cx| {
+        window.press("[", cx);
+        window.press("[", cx);
+        window.press("[", cx);
+    });
+    stage.read(&viewer);
+    assert_eq!(stage.size(&viewer), Some((300, 400)));
+    // The window remembers it.
+    stage.press(&viewer, "pagedown");
+    assert_eq!(stage.size(&viewer), Some((500, 300)));
+    stage.press(&viewer, "pageup");
+    assert_eq!(stage.size(&viewer), Some((300, 400)));
+    assert_eq!(std::fs::read(&files[0]).unwrap(), before);
+    // What is copied is what is seen.
+    stage.press(&viewer, mod_key!("c"));
+    stage.until("the picture", |cx| cx.read_from_clipboard().is_some());
+    let copied = stage.cx.read_from_clipboard().unwrap();
+    let [ClipboardEntry::Image(copied)] = &copied.entries[..] else {
+        panic!("a picture");
+    };
+    let copied = image::load_from_memory(&copied.bytes).unwrap();
+    assert_eq!((copied.width(), copied.height()), (300, 400));
+    stage.press(&viewer, mod_key!("shift-c"));
+    let copied = stage.cx.read_from_clipboard().and_then(|it| it.text());
+    assert_eq!(copied, Some(files[0].display().to_string()));
+    stage.press(&viewer, mod_key!("enter"));
+    let shown = files[0].display().to_string();
+    let opened = stage.app.opened.clone();
+    stage.until("the folder", |_| opened.list() == [shown.clone()]);
+}
+
+#[gpui_kit::test]
+fn an_animation_plays_pauses_and_goes_by_pictures(cx: &mut TestAppContext) {
+    let mut stage = Stage::new(cx);
+    let file = stage.file("a.gif", &gif(&[100, 200, 300]));
+    stage.pictures(&[("b.png", 100)]);
+    let viewer = stage.open(&[file]);
+    let now = |stage: &mut Stage<'_>| viewer.0.read_with(stage.cx, |view, _| view.playing());
+    let view = viewer.0.clone();
+    let reaches = |stage: &mut Stage<'_>, index: usize| {
+        // The thread that reads has its own time, and the clock of the test stands still meanwhile.
+        for _ in 0..400 {
+            if view.read_with(stage.cx, |view, _| view.playing().map(|it| it.0)) == Some(index) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+            stage.wait(Duration::from_millis(10));
+        }
+        panic!("{index} was not shown");
+    };
+    assert_eq!(stage.size(&viewer), Some((40, 30)));
+    for index in [1, 2, 0, 1] {
+        reaches(&mut stage, index);
+    }
+    stage.press(&viewer, "space");
+    let paused = now(&mut stage).unwrap();
+    assert!(!paused.1);
+    stage.wait(Duration::from_secs(5));
+    assert_eq!(now(&mut stage), Some(paused));
+    assert_eq!(stage.at(&viewer).0, "a.gif");
+    let next = (paused.0 + 1) % 3;
+    stage.press(&viewer, ".");
+    assert_eq!(now(&mut stage), Some((next, false)));
+    if next > 0 {
+        stage.press(&viewer, ",");
+        assert_eq!(now(&mut stage), Some((next - 1, false)));
+    }
+    // Turned, it stays at the same picture.
+    let at = now(&mut stage).unwrap().0;
+    stage.press(&viewer, "]");
+    stage.until("the turn", |cx| {
+        view.read_with(cx, |view, _| view.picture_size() == Some((30, 40)))
+    });
+    assert_eq!(now(&mut stage), Some((at, false)));
+    // Without a loop it ends with its last picture.
+    stage.press(&viewer, "l");
+    stage.press(&viewer, "space");
+    reaches(&mut stage, 2);
+    stage.wait(Duration::from_secs(1));
+    assert_eq!(now(&mut stage), Some((2, false)));
+    stage.press(&viewer, "pagedown");
+    assert_eq!(stage.at(&viewer).0, "b.png");
+    assert_eq!(now(&mut stage), None);
+}
+
+#[gpui_kit::test]
+fn what_cannot_be_shown_says_why(cx: &mut TestAppContext) {
+    let mut stage = Stage::new(cx);
+    let good = stage.pictures(&[("z.png", 100)]);
+    let text = stage.file("a.png", b"Dear diary");
+    let mut cut = png(400, 300);
+    cut.truncate(200);
+    stage.file("b.png", &cut);
+    let mut huge = b"BM\0\0\0\0\0\0\0\0\x36\0\0\0\x28\0\0\0".to_vec();
+    huge.extend(30_000_u32.to_le_bytes());
+    huge.extend(20_000_u32.to_le_bytes());
+    huge.extend(b"\x01\0\x18\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0");
+    stage.file("c.bmp", &huge);
+    let viewer = stage.open(&[text]);
+    let state = stage.says(&viewer, "empty-state").unwrap();
+    assert!(state.contains("cannot show this file"), "{state}");
+    stage.click(&viewer, "viewer-help");
+    assert_eq!(stage.app.opened.list().len(), 1);
+    stage.press(&viewer, "pagedown");
+    let state = stage.says(&viewer, "empty-state").unwrap();
+    assert!(state.starts_with("This picture is damaged."), "{state}");
+    stage.press(&viewer, "pagedown");
+    let state = stage.says(&viewer, "empty-state").unwrap();
+    assert!(
+        state.contains("30000 × 20000 pixels need 2.2 GB."),
+        "{state}"
+    );
+    stage.press(&viewer, "pagedown");
+    assert_eq!(stage.says(&viewer, "empty-state"), None);
+    assert_eq!(stage.size(&viewer), Some((100, 300)));
+
+    let gone = stage.path("gone.png");
+    let viewer = stage.open(&[gone]);
+    let state = stage.says(&viewer, "empty-state").unwrap();
+    assert!(
+        state.starts_with("This file is not there any more."),
+        "{state}"
+    );
+    stage.click(&viewer, "viewer-help");
+    assert_eq!(stage.at(&viewer).0, "z.png");
+    let video = stage.file("film.mp4", b"\0\0\0\x18ftypisom\0\0\0\0isommp41");
+    let viewer = stage.open(&[video]);
+    let state = stage.says(&viewer, "empty-state").unwrap();
+    assert!(
+        state.contains("Videos cannot be opened here yet."),
+        "{state}"
+    );
+    drop(good);
+}
+
+#[gpui_kit::test]
+fn an_empty_window_takes_what_is_dropped_or_chosen(cx: &mut TestAppContext) {
+    let mut stage = Stage::new(cx);
+    let files = stage.pictures(&[("a.png", 100), ("b.png", 200)]);
+    let viewer = stage.open(&[]);
+    let state = stage.says(&viewer, "empty-state").unwrap();
+    assert_eq!(state, "Open a picture. Or drop one here.");
+    let position = point(px(200.0), px(200.0));
+    let paths = ExternalPaths(files[1..].iter().cloned().collect());
+    for event in [
+        FileDropEvent::Entered { position, paths },
+        FileDropEvent::Pending { position },
+    ] {
+        stage.act(viewer.1, |window, cx| {
+            window.dispatch_event(PlatformInput::FileDrop(event), cx);
+        });
+    }
+    stage.act(viewer.1, |window, _| {
+        assert!(window.try_find("drop-target").is_some())
+    });
+    stage.act(viewer.1, |window, cx| {
+        let drop = FileDropEvent::Submit { position };
+        window.dispatch_event(PlatformInput::FileDrop(drop), cx);
+    });
+    stage.read(&viewer);
+    stage.act(viewer.1, |window, _| {
+        assert!(window.try_find("drop-target").is_none())
+    });
+    assert_eq!(stage.at(&viewer), ("b.png".into(), 2, 2));
+
+    stage.act(viewer.1, |window, cx| window.press(mod_key!("o"), cx));
+    stage.until("the dialog", |cx| cx.did_prompt_for_paths());
+    let first = files[0].clone();
+    stage
+        .cx
+        .simulate_path_prompt_response(|_| Some(vec![first]));
+    stage.cx.run_until_parked();
+    stage.read(&viewer);
+    assert_eq!(stage.at(&viewer).0, "a.png");
+
+    // From the palette it is another window.
+    let commands = stage.app.services.commands.clone();
+    commands
+        .invoke(&deck_core::command::Invocation::new("viewer.open_file"))
+        .unwrap();
+    stage.until("the dialog", |cx| cx.did_prompt_for_paths());
+    let second = files[1].clone();
+    stage
+        .cx
+        .simulate_path_prompt_response(|_| Some(vec![second]));
+    stage.until("the window", |cx| views::<ViewerView>(cx).len() == 2);
+}
+
+const STILL: [&str; 11] = [
+    "Open File…",
+    "Copy",
+    "Copy Path",
+    "Show in Folder",
+    "Copy Text from Picture",
+    "Scan QR Code",
+    "Fit",
+    "100 %",
+    "Turn Left",
+    "Turn Right",
+    "Full Screen",
+];
+
+#[gpui_kit::test]
+fn the_menu_has_what_can_be_done(cx: &mut TestAppContext) {
+    let mut stage = Stage::new(cx);
+    let files = stage.pictures(&[("a.png", 400), ("b.png", 400)]);
+    let animation = stage.file("c.gif", &gif(&[100, 100]));
+    let viewer = stage.open(&files[..1]);
+    let menus = Menus(viewer.1);
+    let still = [&STILL[..], &["Open Rizzy Deck"]].concat();
+    menus.right_click(stage.cx, "stage");
+    assert_eq!(menus.items(stage.cx), still);
+    // Its keys are not those of the viewer while it is open.
+    stage.act(viewer.1, |window, cx| window.press("pagedown", cx));
+    assert_eq!(stage.at(&viewer).0, "a.png");
+    menus.press(stage.cx, "escape");
+    assert_eq!(menus.items(stage.cx), [""; 0]);
+    assert!(
+        stage.cx.windows().contains(&viewer.1),
+        "only the menu closes"
+    );
+    menus.check_keys(stage.cx, &still);
+    menus.take(stage.cx, "stage", "Turn Left");
+    stage.read(&viewer);
+    assert_eq!(stage.size(&viewer), Some((300, 400)));
+    stage.act(viewer.1, |window, cx| window.click("viewer-menu", cx));
+    assert_eq!(menus.items(stage.cx), still);
+    menus.choose(stage.cx, "100 %");
+    assert_eq!(stage.zoom(&viewer), "100 %");
+    stage.act(viewer.1, |window, cx| window.click("zoom", cx));
+    assert_eq!(
+        menus.items(stage.cx),
+        ["Fit", "100 %", "50 %", "200 %", "400 %", "800 %"]
+    );
+    menus.choose(stage.cx, "200 %");
+    assert_eq!(stage.zoom(&viewer), "200 %");
+    // The keyboard is where it was.
+    stage.press(&viewer, "0");
+    assert_eq!(stage.zoom(&viewer), "Fit");
+
+    let viewer = stage.open(&[animation]);
+    let menus = Menus(viewer.1);
+    let mut moving = STILL.to_vec();
+    moving.splice(10..10, ["Pause", "Loop"]);
+    moving.push("Open Rizzy Deck");
+    menus.right_click(stage.cx, "stage");
+    assert_eq!(menus.items(stage.cx), moving);
+    menus.choose(stage.cx, "Pause");
+    assert!(
+        !viewer
+            .0
+            .read_with(stage.cx, |view, _| view.playing().unwrap().1)
+    );
+}
+
+#[gpui_kit::test]
+fn a_picture_of_the_clipboard_history_opens(cx: &mut TestAppContext) {
+    let mut stage = Stage::new(cx);
+    let clipboard = stage.app.services.clipboard.engine().unwrap().clone();
+    stage
+        .app
+        .clipboard
+        .copy(Content::new().with(PNG, png(420, 300)));
+    stage.until("the entry", |_| !clipboard.snapshot().entries.is_empty());
+    stage.app.services.request(Request::ToggleClipboard);
+    stage.until("the history", |cx| views::<HistoryView>(cx).len() == 1);
+    let (_, history) = views::<HistoryView>(stage.cx).pop().unwrap();
+    stage.act(history, |window, _| window.activate_window());
+    stage.act(history, |window, cx| window.press(mod_key!("o"), cx));
+    stage.until("the viewer", |cx| {
+        views::<ViewerView>(cx).len() == 1 && views::<HistoryView>(cx).is_empty()
+    });
+    let viewer = views::<ViewerView>(stage.cx).pop().unwrap();
+    stage.read(&viewer);
+    assert_eq!(stage.size(&viewer), Some((420, 300)));
+    assert_eq!(
+        stage.says(&viewer, "stage").as_deref(),
+        Some("Copied picture")
+    );
+    // It has no file.
+    let menus = Menus(viewer.1);
+    menus.right_click(stage.cx, "stage");
+    let items = menus.items(stage.cx);
+    assert!(
+        !items
+            .iter()
+            .any(|item| item == "Copy Path" || item == "Show in Folder")
+    );
+    menus.choose(stage.cx, "Scan QR Code");
+    stage.until("the scan", |cx| views::<ScanView>(cx).len() == 1);
+}
+
+#[gpui_kit::test]
+fn the_bar_goes_when_the_pointer_rests(cx: &mut TestAppContext) {
+    let mut stage = Stage::new(cx);
+    let files = stage.pictures(&[("a.png", 400), ("b.png", 400)]);
+    let viewer = stage.open(&files[..1]);
+    let has_bar = |stage: &mut Stage<'_>| {
+        let view = viewer.0.clone();
+        stage.act(viewer.1, |window, cx| view.read(cx).has_bar(window, cx))
+    };
+    let move_to = |stage: &mut Stage<'_>, x: f32, y: f32| {
+        stage.act(viewer.1, |window, cx| {
+            window.pointer_move(point(px(x), px(y)), None, cx)
+        });
+    };
+    move_to(&mut stage, 50.0, 80.0);
+    assert!(has_bar(&mut stage));
+    stage.wait(REST);
+    assert!(!has_bar(&mut stage));
+    move_to(&mut stage, 60.0, 80.0);
+    assert!(has_bar(&mut stage));
+    // It stays while the pointer is on it, and while it has the keyboard.
+    let bar = stage.act(viewer.1, |window, _| {
+        window.find("viewer-bar").bounds().center()
+    });
+    move_to(&mut stage, bar.x.into(), bar.y.into());
+    stage.wait(REST * 2);
+    assert!(has_bar(&mut stage));
+    move_to(&mut stage, 50.0, 80.0);
+    stage.wait(REST);
+    assert!(!has_bar(&mut stage));
+    stage.act(viewer.1, |window, cx| {
+        for _ in 0..9 {
+            if window.find("next").focused() == Some(true) {
+                return;
+            }
+            window.press("tab", cx);
+            window.render_frame(cx);
+        }
+        panic!("Tab does not come to the bar");
+    });
+    assert!(has_bar(&mut stage));
+    // Space presses the button, and the other keys go on working.
+    stage.press(&viewer, "space");
+    assert_eq!(stage.at(&viewer).0, "b.png");
+    stage.press(&viewer, "pageup");
+    assert_eq!(stage.at(&viewer).0, "a.png");
+    // Full screen has nothing but the picture and the bar.
+    stage.press(&viewer, "f");
+    stage.act(viewer.1, |window, _| {
+        assert!(window.is_fullscreen());
+        assert!(window.try_find("viewer-menu").is_none());
+    });
+    stage.press(&viewer, "escape");
+    stage.act(viewer.1, |window, _| assert!(!window.is_fullscreen()));
+    assert!(stage.cx.windows().contains(&viewer.1));
+    stage.press(&viewer, mod_key!("w"));
+    assert!(!stage.cx.windows().contains(&viewer.1));
+}
+
+#[gpui_kit::test]
+fn a_viewer_outlives_the_main_window(cx: &mut TestAppContext) {
+    let mut stage = Stage::new(cx);
+    let files = stage.pictures(&[("a.png", 400)]);
+    let (_, main) = stage.app.open_page::<ScanPage>(stage.cx);
+    stage
+        .app
+        .services
+        .request(Request::View(ViewJob::of_files(files)));
+    stage.until("the viewer", |cx| views::<ViewerView>(cx).len() == 1);
+    let viewer = views::<ViewerView>(stage.cx).pop().unwrap();
+    // There is no tray icon in a test, so closing the main window alone would end the application.
+    stage.act(main, |window, _| window.activate_window());
+    stage.press(&(viewer.0.clone(), main), mod_key!("w"));
+    assert_eq!(stage.cx.windows(), [viewer.1]);
+}
+
+/// Draws for real, though nothing of it is seen on a screen.
+#[test]
+#[ignore = "needs a graphics card or a driver that does without"]
+fn pieces_of_a_large_picture_show_no_seam() {
+    let folder = tempfile::tempdir().unwrap();
+    let app = Headless::start(folder.path()).unwrap();
+    let file = folder.path().join("a.png");
+    // It gets brighter so slowly that no two pixels beside each other differ by much.
+    let shade = |at: u32| (at * 250 / 4200) as u8;
+    RgbaImage::from_fn(4200, 4200, |x, y| Rgba([shade(x), shade(y), 200, 255]))
+        .save(&file)
+        .unwrap();
+    let mut cx = HeadlessAppContext::with_platform(
+        gpui_kit::platform::current_platform(true).text_system(),
+        std::sync::Arc::new(rizzy_deck::assets::Assets),
+        gpui_kit::platform::current_headless_renderer,
+    );
+    cx.allow_parking();
+    let (services, requests) = (app.services.clone(), app.requests.clone());
+    cx.update(|cx| rizzy_deck::app::install(services, requests, cx));
+    let window = cx
+        .open_window(size(px(900.0), px(700.0)), |window, cx| {
+            let items = ViewJob::of_files([file]).items;
+            let view = cx.new(|cx| ViewerView::new(items, window, cx));
+            cx.new(|cx| Root::new(view, window, cx))
+        })
+        .unwrap();
+    let view = cx
+        .update_window(window.into(), |root, _, cx| {
+            let root = root.downcast::<Root>().unwrap();
+            root.read(cx)
+                .view()
+                .clone()
+                .downcast::<ViewerView>()
+                .unwrap()
+        })
+        .unwrap();
+    // Two pieces meet at 2047.5 on both sides, which is near the middle. When it fits, a smaller copy is drawn, whose
+    // pieces meet near its end.
+    let sizes = [0.8, 0.93, 1.0, 1.25, 1.37, 2.0, 3.3, 11.7].map(Zoom::At);
+    for zoom in [Zoom::Fit].into_iter().chain(sizes) {
+        for _ in 0..200 {
+            cx.run_until_parked();
+            cx.update_window(window.into(), |_, window, cx| window.render_frame(cx))
+                .unwrap();
+            if cx.update(|cx| view.read(cx).picture_size().is_some() && !view.read(cx).is_reading())
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        cx.update(|cx| view.update(cx, |view, cx| view.zoom_to(zoom, cx)));
+        cx.run_until_parked();
+        cx.update_window(window.into(), |_, window, cx| window.render_frame(cx))
+            .unwrap();
+        let drawn = cx.capture_screenshot(window.into()).unwrap();
+        let (width, height) = drawn.dimensions();
+        // Away from the title and the bar, and from the sides where it ends.
+        let is_picture = |pixel: &Rgba<u8>| pixel[2] == 200;
+        let row: Vec<_> = (0..width)
+            .map(|x| *drawn.get_pixel(x, height / 3))
+            .collect();
+        let column: Vec<_> = (100..height)
+            .map(|y| *drawn.get_pixel(width / 3, y))
+            .collect();
+        for (line, channel) in [(row, 0), (column, 1)] {
+            let first = line.iter().position(is_picture).expect("the picture");
+            let last = line.iter().rposition(is_picture).unwrap();
+            assert!(last - first > 600, "{zoom:?}: {first} to {last}");
+            for (at, pair) in line[first..=last].windows(2).enumerate() {
+                assert!(is_picture(&pair[0]), "{zoom:?}: {at}: {:?}", pair[0]);
+                let step = pair[1][channel].abs_diff(pair[0][channel]);
+                assert!(step <= 1, "{zoom:?}: {at}: {pair:?}");
+            }
+        }
+    }
+}

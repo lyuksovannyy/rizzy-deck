@@ -13,6 +13,7 @@
 //! - Back ends report through channels. [`bridge`] delivers their messages to an entity on the main
 //!   thread without polling.
 //! - The [`palette`] talks to one [`palette::PaletteModel`], so the search engine can be swapped.
+//! - The [`viewer`] shows pictures in windows of their own, with `deck-media`.
 //! - Each feature page is one module under [`pages`] and one entry in its registry.
 //!
 //! # Services
@@ -90,3 +91,4 @@ pub mod system;
 pub mod theme;
 pub mod ui;
 pub mod unused_keys;
+pub mod viewer;

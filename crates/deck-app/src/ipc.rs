@@ -51,6 +51,9 @@ pub enum IpcError {
     /// The answer makes no sense.
     #[error("the running rizzy-deck sent an unexpected answer: {0}")]
     Protocol(#[from] serde_json::Error),
+    /// The command is longer than [`MAX_MESSAGE`].
+    #[error("these are too many files to open at once")]
+    TooLong,
     /// The command was refused or failed.
     #[error("{0}")]
     Refused(String),
@@ -157,6 +160,11 @@ fn describe(command: &RemoteCommand) -> String {
         RemoteCommand::Invoke { id, .. } => format!("invoke {id}"),
         RemoteCommand::Settings { id: Some(id) } => format!("settings {id}"),
         RemoteCommand::Settings { id: None } => "settings".to_owned(),
+        // Their names are the business of the user.
+        RemoteCommand::Open { files, .. } => match files.len() {
+            1 => "open with 1 file".to_owned(),
+            count => format!("open with {count} files"),
+        },
         RemoteCommand::TogglePalette => "toggle-palette".to_owned(),
         RemoteCommand::Show => "show".to_owned(),
         RemoteCommand::Hide => "hide".to_owned(),
@@ -166,6 +174,10 @@ fn describe(command: &RemoteCommand) -> String {
 
 /// Sends `command` to the running instance and waits until it was carried out.
 pub fn send(paths: &Paths, command: &RemoteCommand) -> Result<(), IpcError> {
+    let message = line_of(command)?;
+    if message.len() as u64 > MAX_MESSAGE {
+        return Err(IpcError::TooLong);
+    }
     let give_up = Instant::now() + CONNECT_TIMEOUT;
     let mut stream = loop {
         match name(paths).and_then(Stream::connect) {
@@ -185,7 +197,7 @@ pub fn send(paths: &Paths, command: &RemoteCommand) -> Result<(), IpcError> {
         Err(error) => log::debug!("the running deck cannot be let to the front: {error}"),
     }
     let mut line = String::new();
-    write_line(&mut stream, command)
+    write(&mut stream, &message)
         .and_then(|()| {
             BufReader::new(stream)
                 .take(MAX_MESSAGE)
@@ -198,10 +210,18 @@ pub fn send(paths: &Paths, command: &RemoteCommand) -> Result<(), IpcError> {
     }
 }
 
-fn write_line(stream: &mut Stream, message: &impl Serialize) -> io::Result<()> {
+fn line_of(message: &impl Serialize) -> serde_json::Result<Vec<u8>> {
     let mut line = serde_json::to_vec(message)?;
     line.push(b'\n');
-    stream.write_all(&line)?;
+    Ok(line)
+}
+
+fn write_line(stream: &mut Stream, message: &impl Serialize) -> io::Result<()> {
+    write(stream, &line_of(message)?)
+}
+
+fn write(stream: &mut Stream, line: &[u8]) -> io::Result<()> {
+    stream.write_all(line)?;
     stream.flush()
 }
 
@@ -320,6 +340,7 @@ fn hash(paths: &Paths) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cli::SentPath;
     use deck_core::flume;
 
     fn temporary() -> (tempfile::TempDir, Paths) {
@@ -395,6 +416,28 @@ mod tests {
             args: serde_json::Value::Null,
         };
         assert_eq!(describe(&quiet), "invoke mixer.open");
+        let file = SentPath("/home/you/secret.png".into());
+        let open = |files| RemoteCommand::Open {
+            files,
+            activation: Some("a token".into()),
+        };
+        assert_eq!(describe(&open(vec![file.clone()])), "open with 1 file");
+        assert_eq!(describe(&open(vec![file; 3])), "open with 3 files");
+    }
+
+    #[test]
+    fn a_message_that_is_too_long_is_not_sent() {
+        let (_dir, paths) = temporary();
+        let files = vec![SentPath("/home/you/a.png".into()); 100_000];
+        // Without waiting for anybody who listens.
+        let error = send(
+            &paths,
+            &RemoteCommand::Open {
+                files,
+                activation: None,
+            },
+        );
+        assert!(matches!(error, Err(IpcError::TooLong)));
     }
 
     #[test]

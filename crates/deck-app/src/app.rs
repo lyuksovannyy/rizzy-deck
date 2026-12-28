@@ -4,7 +4,7 @@ use crate::assets::Assets;
 use crate::cli::{Cli, HELP, RemoteCommand};
 use crate::ipc::{self, IpcError};
 use crate::services::{Backends, Request, Services};
-use crate::system::{autostart, console, signals};
+use crate::system::{activation, autostart, console, signals};
 use crate::{
     bridge, builtin_keys, clipboard, commands, emoji, logging, pages, palette, scan, shell,
     startup, theme, ui, unused_keys,
@@ -60,7 +60,7 @@ fn start(command: Option<RemoteCommand>, minimized: bool) -> ExitCode {
             };
             return match ipc::send(&paths, &command) {
                 Ok(()) => ExitCode::SUCCESS,
-                Err(error @ IpcError::Refused(_)) => fail(&error),
+                Err(error @ (IpcError::Refused(_) | IpcError::TooLong)) => fail(&error),
                 Err(error) => cannot_start(&Some(command), startup::Problem::no_answer(&error)),
             };
         }
@@ -138,7 +138,12 @@ fn start(command: Option<RemoteCommand>, minimized: bool) -> ExitCode {
         shell::show_tray(cx);
         follow_autostart(cx);
         match first {
-            First::Command(command) => carry_out_first(command, cx),
+            First::Command(command) => {
+                if matches!(command, RemoteCommand::Open { .. }) {
+                    shell::end_with_viewers(cx);
+                }
+                carry_out_first(command, cx);
+            }
             First::Window => Services::global(cx).request(Request::ShowWindow),
             First::Tray => shell::open_without_tray(cx),
         }
@@ -225,8 +230,15 @@ pub(crate) fn carry_out_first(command: RemoteCommand, cx: &mut App) {
 
 /// What to tell the instance that runs already.
 fn for_running_instance(command: Option<RemoteCommand>, minimized: bool) -> Option<RemoteCommand> {
-    // Starting it in the tray again, as a restored session does, should not open its window.
-    command.or((!minimized).then_some(RemoteCommand::Show))
+    match command {
+        Some(RemoteCommand::Open { files, .. }) => Some(RemoteCommand::Open {
+            files,
+            activation: activation::take_token(),
+        }),
+        Some(command) => Some(command),
+        // Starting it in the tray again, as a restored session does, should not open its window.
+        None => (!minimized).then_some(RemoteCommand::Show),
+    }
 }
 
 /// Sets up everything but the tray icon and the windows. The Kit must not be initialized yet. The

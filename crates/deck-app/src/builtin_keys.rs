@@ -56,6 +56,8 @@ pub enum Where {
     OnText,
     /// On the start or the end of what is kept, in the timeline.
     TimelineEdge,
+    /// In a window that shows a picture.
+    Viewer,
     /// On the page Radial Menus.
     Radial,
     /// On the page AI, or in the answer that the palette shows.
@@ -103,6 +105,7 @@ impl Where {
             | Self::Editing
             | Self::OnText
             | Self::TimelineEdge => "Media",
+            Self::Viewer => "viewer",
             Self::Radial => "Radial Menus",
             Self::Ai => "AI",
             Self::Extensions => "Extensions",
@@ -387,6 +390,37 @@ builtin_keys! {
     EDGE_TO_START: TimelineEdge, "Home", "Move as far as it goes";
     EDGE_TO_END: TimelineEdge, "End", "Move as far as it goes";
 
+    NEXT_FILE: Viewer, "PageDown", "Next file";
+    PREVIOUS_FILE: Viewer, "PageUp", "Previous file";
+    // Along a picture that is larger than the window.
+    RIGHT_IN_VIEWER: Viewer, "Right", "Next file or part";
+    LEFT_IN_VIEWER: Viewer, "Left", "Previous file or part";
+    DOWN_IN_VIEWER: Viewer, "Down", "Move along the picture";
+    UP_IN_VIEWER: Viewer, "Up", "Move along the picture";
+    // For something that stands still.
+    NEXT_FILE_TOO: Viewer, "Space", "Next file";
+    PLAY_ANIMATION: Viewer, "Space", "Play or pause";
+    FIRST_FILE: Viewer, "Home", "First file";
+    LAST_FILE: Viewer, "End", "Last file";
+    PREVIOUS_FRAME: Viewer, "Comma", "Previous picture";
+    NEXT_FRAME: Viewer, "Period", "Next picture";
+    LOOP_ANIMATION: Viewer, "L", "Loop";
+    ENLARGE_PICTURE: Viewer, "Equal", "Zoom in";
+    ENLARGE_PICTURE_TOO: Viewer, "Shift+Equal", "Zoom in";
+    SHRINK_PICTURE: Viewer, "Minus", "Zoom out";
+    FIT_PICTURE: Viewer, "0", "Fit";
+    FULL_SIZE: Viewer, "1", "Full size";
+    TURN_LEFT: Viewer, "BracketLeft", "Turn left";
+    TURN_RIGHT: Viewer, "BracketRight", "Turn right";
+    FILL_SCREEN: Viewer, "F", "Full screen";
+    FILL_SCREEN_TOO: Viewer, "F11", "Full screen";
+    COPY_PICTURE: Viewer, "Mod+C", "Copy";
+    COPY_FILE_PATH: Viewer, "Mod+Shift+C", "Copy path";
+    OPEN_FILE: Viewer, "Mod+O", "Open file";
+    SHOW_IN_FOLDER: Viewer, "Mod+Enter", "Show in folder";
+    CLOSE_VIEWER: Viewer, "Mod+W", "Close window";
+    LEAVE_VIEWER: Viewer, "Escape", "One step back";
+
     MOVE_ITEM_LEFT: Radial, "Alt+Left", "Move";
     MOVE_ITEM_RIGHT: Radial, "Alt+Right", "Move";
     MOVE_ITEM_TO_PREVIOUS: Radial, "Alt+PageUp", "Move to another page";
@@ -433,6 +467,8 @@ builtin_keys! {
     PASTE_AS: Clipboard, "Mod+L", "Paste as";
     SHOW_HIDDEN: Clipboard, "Mod+R", "Show or hide sensitive text";
     OPEN_LINK: Clipboard, "Mod+O", "Open in browser";
+    // A picture is no link.
+    VIEW_PICTURE: Clipboard, "Mod+O", "Open in the viewer";
     EDIT_TEXT: Clipboard, "Mod+E", "Edit text";
     READ_PICTURE: Clipboard, "Mod+Shift+T", "Copy the text of a picture";
     // Not with Q, with which macOS ends the session.

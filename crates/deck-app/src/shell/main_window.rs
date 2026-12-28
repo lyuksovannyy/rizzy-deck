@@ -488,7 +488,11 @@ pub(super) fn close(window: &mut Window, cx: &mut App) {
         if cx.global::<Shell>().greeted && shortcuts::welcome_is_due(cx) {
             shortcuts::close_welcome(cx);
         }
-        if super::closing_quits(cx) {
+        let viewers = &mut cx.global_mut::<Shell>().viewers;
+        let has_viewers = !viewers.is_empty();
+        // The application goes on for them, and may end with the last one.
+        viewers.end_with_last |= has_viewers;
+        if super::closing_quits(cx) && !has_viewers {
             leaving::finish_saving(left, window, cx, super::end_now);
         } else {
             cx.global_mut::<Shell>().main = Slot::Closed;

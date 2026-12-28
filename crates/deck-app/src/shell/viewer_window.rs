@@ -1,0 +1,249 @@
+//! The windows of the viewer. Unlike the others there can be several: each request opens one, unless there is one
+//! for the same file, which comes to the front.
+
+use super::{APP_ID, Shell, Slot, palette_window};
+use crate::services::Services;
+use crate::services::viewer::{Item, ViewJob};
+use crate::system::foreground;
+use crate::theme;
+use crate::viewer::{ViewerEvent, ViewerView, bring_to_front};
+use deck_media::picture::measure;
+use gpui_kit::base::Root;
+use gpui_kit::component::TitleBar;
+use gpui_kit::*;
+
+/// The size without a picture, in design pixels.
+const SIZE: (f32, f32) = (900.0, 640.0);
+/// The size with the smallest picture, in pixels of the window.
+const LEAST: Size<Pixels> = size(px(480.0), px(360.0));
+/// The smallest that the user can make it, in design pixels.
+const MIN_SIZE: (f32, f32) = (360.0, 260.0);
+/// The most of the screen that a new window takes.
+const SHARE: f32 = 0.8;
+/// The height of the title bar, in pixels of the window.
+const TITLE: Pixels = px(34.0);
+
+/// One of the windows.
+pub(super) struct ViewerWindow {
+    id: u64,
+    window: Slot,
+    /// What it was opened with.
+    items: Vec<Item>,
+}
+
+/// The windows, and what is known of those that are gone.
+#[derive(Default)]
+pub(super) struct Viewers {
+    windows: Vec<ViewerWindow>,
+    /// How many there were.
+    count: u64,
+    /// The size that the user has given to one, for the next ones.
+    size: Option<Size<Pixels>>,
+    /// Whether the application ends with the last one: it was started for them, or the main window was closed.
+    pub end_with_last: bool,
+}
+
+impl Viewers {
+    /// Whether none is open or on its way.
+    pub fn is_empty(&self) -> bool {
+        self.windows.is_empty()
+    }
+}
+
+fn all(cx: &mut App) -> &mut Viewers {
+    &mut cx.global_mut::<Shell>().viewers
+}
+
+/// Does something with the view in a window. `None` if the window is closing.
+fn with_view<T>(
+    window: WindowHandle<Root>,
+    cx: &mut App,
+    act: impl FnOnce(&mut ViewerView, &mut Window, &mut Context<ViewerView>) -> T,
+) -> Option<T> {
+    let done = window.update(cx, |root, window, cx| {
+        let view = root.view().clone().downcast::<ViewerView>().ok()?;
+        Some(view.update(cx, |view, cx| act(view, window, cx)))
+    });
+    done.ok().flatten()
+}
+
+/// Opens a window with these things, or brings the one to the front that has them.
+pub(super) fn show(job: ViewJob, cx: &mut App) {
+    foreground::claim();
+    let ViewJob { items, activation } = job;
+    let windows: Vec<_> = (cx.global::<Shell>().viewers.windows.iter())
+        .map(|viewer| match viewer.window {
+            Slot::Open(window) => Some(window),
+            _ => None,
+        })
+        .collect();
+    for (at, window) in windows.into_iter().enumerate() {
+        let is_it = match window {
+            Some(window) => {
+                let found = with_view(window, cx, |view, window, _| {
+                    let is_it = view.is_showing(&items);
+                    if is_it {
+                        bring_to_front(window, activation.as_deref());
+                    }
+                    is_it
+                });
+                found.unwrap_or(false)
+            }
+            // It is on its way, and comes to the front by itself.
+            None => {
+                (cx.global::<Shell>().viewers.windows.get(at)).is_some_and(|it| it.items == items)
+            }
+        };
+        if is_it {
+            cx.activate(true);
+            return;
+        }
+    }
+    let viewers = all(cx);
+    viewers.count += 1;
+    let id = viewers.count;
+    let size = viewers.size;
+    viewers.windows.push(ViewerWindow {
+        id,
+        window: Slot::Opening,
+        items: items.clone(),
+    });
+    let first = items.first().map(|item| item.source.clone());
+    cx.spawn(async move |cx| {
+        let picture = match (size, first) {
+            (None, Some(first)) => cx.background_spawn(async move { measure(&first) }).await,
+            _ => None,
+        };
+        let opened = cx.update(|cx| {
+            let size = size.unwrap_or_else(|| first_size(picture, cx));
+            open(id, items, activation, size, cx)
+        });
+        let opened = opened.await;
+        cx.update(|cx| {
+            let mut windows = all(cx).windows.iter_mut();
+            match (opened, windows.find(|viewer| viewer.id == id)) {
+                (Ok(window), Some(viewer)) => {
+                    viewer.window = Slot::Open(window);
+                    cx.activate(true);
+                }
+                // Asked to hide while it was opening.
+                (Ok(window), None) => palette_window::close(window, cx),
+                (Err(error), _) => {
+                    log::error!("the viewer did not open: {error:#}");
+                    closed(id, cx);
+                }
+            }
+        });
+    })
+    .detach();
+}
+
+/// As large as the picture at full size, within limits.
+fn first_size(picture: Option<(u32, u32)>, cx: &App) -> Size<Pixels> {
+    let Some((width, height)) = picture else {
+        return theme::window_size(SIZE, cx);
+    };
+    // Wayland does not say which one it will be, so it has to fit on each.
+    let screens = match cx.primary_display() {
+        Some(screen) => vec![screen],
+        None => cx.displays(),
+    };
+    let screens = screens.into_iter().map(|it| it.visible_bounds().size);
+    let screen = screens.reduce(|a, b| a.min(&b));
+    let shadow = palette_window::SHADOW * 2.0;
+    let around = size(px(shadow), TITLE + px(shadow));
+    let wanted = size(px(width as f32), px(height as f32)) + around;
+    let most = screen.map_or(theme::window_size(SIZE, cx), |screen| {
+        screen.map(|side| side * SHARE)
+    });
+    wanted.min(&most.max(&LEAST)).max(&LEAST)
+}
+
+fn open(
+    id: u64,
+    items: Vec<Item>,
+    activation: Option<String>,
+    size: Size<Pixels>,
+    cx: &mut App,
+) -> Task<Result<WindowHandle<Root>>> {
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::centered(None, size, cx)),
+        window_min_size: Some(theme::window_size(MIN_SIZE, cx)),
+        window_background: theme::window_background(cx),
+        app_id: Some(APP_ID.to_owned()),
+        window_decorations: Some(WindowDecorations::Client),
+        ..TitleBar::window_options()
+    };
+    cx.open_window(options, move |window, cx| {
+        theme::follow_system(window);
+        window.on_window_should_close(cx, move |window, cx| {
+            close(id, window, cx);
+            // It is on its way already.
+            false
+        });
+        let view = cx.new(|cx| ViewerView::new(items, window, cx));
+        cx.subscribe(&view, {
+            let handle = window.window_handle();
+            move |_, event, cx| match event {
+                ViewerEvent::Close => cx.defer(move |cx| {
+                    // Fails when the system closed the window first.
+                    let _ = handle.update(cx, |_, window, cx| close(id, window, cx));
+                }),
+            }
+        })
+        .detach();
+        view.focus_handle(cx).focus(window, cx);
+        if activation.is_some() {
+            bring_to_front(window, activation.as_deref());
+        }
+        let first = window.viewport_size();
+        cx.new(|cx| {
+            // What is typed here is not read.
+            let is_active = window.is_window_active();
+            let mut unread = is_active.then(|| Services::global(cx).typing.main_window());
+            cx.observe_window_activation(window, move |_, window, cx| {
+                if !window.is_window_active() {
+                    unread = None;
+                } else if unread.is_none() {
+                    unread = Some(Services::global(cx).typing.main_window());
+                }
+            })
+            .detach();
+            cx.observe_window_bounds(window, move |_, window, cx| {
+                if let WindowBounds::Windowed(bounds) = window.window_bounds()
+                    && bounds.size != first
+                {
+                    all(cx).size = Some(bounds.size);
+                }
+            })
+            .detach();
+            Root::new(view, window, cx)
+        })
+    })
+}
+
+/// Closes a window the way its close button does.
+fn close(id: u64, window: &mut Window, cx: &mut App) {
+    window.remove_window();
+    closed(id, cx);
+}
+
+/// Forgets a window. The application may end with the last one.
+fn closed(id: u64, cx: &mut App) {
+    let viewers = all(cx);
+    viewers.windows.retain(|viewer| viewer.id != id);
+    if viewers.is_empty() && std::mem::take(&mut viewers.end_with_last) {
+        super::last_viewer_closed(cx);
+    }
+}
+
+/// Closes all of them, and goes on running.
+pub(super) fn hide(cx: &mut App) {
+    let viewers = all(cx);
+    viewers.end_with_last = false;
+    for viewer in std::mem::take(&mut viewers.windows) {
+        if let Slot::Open(window) = viewer.window {
+            palette_window::close(window, cx);
+        }
+    }
+}

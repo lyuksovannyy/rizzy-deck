@@ -24,6 +24,8 @@ pub const SHOW_WINDOW: &str = "window.show";
 pub const HIDE_WINDOWS: &str = "window.hide";
 /// Opens the settings. Takes `{"id": "appearance.accent"}` to go to one.
 pub const OPEN_SETTINGS: &str = "settings.open";
+/// Lets the user choose files, and shows them in the viewer.
+pub const OPEN_FILE: &str = "viewer.open_file";
 /// Ends the process.
 pub const QUIT: &str = "app.quit";
 
@@ -67,6 +69,14 @@ pub fn register(services: &Services) {
             .with_icon("eye-off")
             .with_keywords(["close", "tray", "minimize"]),
         || Request::HideAll,
+    );
+    request(
+        Command::new(OPEN_FILE, "Open File\u{2026}")
+            .with_category(category::APP)
+            .with_subtitle("Shows a picture in a window of its own")
+            .with_icon("image")
+            .with_keywords(["picture", "photo", "image", "gif", "viewer", "view"]),
+        || Request::OpenFile,
     );
     request(
         Command::new(QUIT, format!("Quit {APP_NAME}"))

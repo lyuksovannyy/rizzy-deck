@@ -16,6 +16,7 @@ mod palette_window;
 mod scan_window;
 pub(crate) mod screen_window;
 mod song_window;
+mod viewer_window;
 
 pub use area_window::{AreaPicker, PickError, Wanted, pick};
 pub use camera_window::show_camera;
@@ -24,15 +25,17 @@ pub use scan_window::show_scan;
 pub use song_window::{show_songs, shows_songs};
 
 use crate::bridge;
-use crate::cli::RemoteCommand;
+use crate::cli::{RemoteCommand, SentPath};
 use crate::emoji::EmojiStart;
 use crate::pages::{self, PageEntry, settings};
 use crate::scan;
 use crate::services::input::{HAND_OVER, LOOK, LOOKS};
+use crate::services::viewer::ViewJob;
 use crate::services::{OwnWindow, Request, Services, TextToFix, deliver_place, fix_layout};
 use crate::songs;
 use crate::system::tray::{Status, Tray};
 use crate::theme::{self, ActiveTokens as _, Tokens};
+use crate::viewer;
 use deck_core::command::Invocation;
 use deck_core::flume::Receiver;
 use deck_core::renamed;
@@ -66,6 +69,7 @@ struct Shell {
     scan: Slot,
     camera: Slot,
     songs: Slot,
+    viewers: viewer_window::Viewers,
     /// What the window with a scan result that is opening shows.
     session: Option<scan_window::Waiting>,
     /// The selection of a part of the screen that the user is asked for.
@@ -112,6 +116,7 @@ pub fn install(requests: Receiver<Request>, cx: &mut App) {
         scan: Slot::Closed,
         camera: Slot::Closed,
         songs: Slot::Closed,
+        viewers: Default::default(),
         session: None,
         area: None,
         selections: 0,
@@ -176,6 +181,7 @@ pub fn open_without_tray(cx: &mut App) {
             let is_closed = |slot: &Slot| matches!(slot, Slot::Closed);
             let hidden = is_closed(&shell.main)
                 && popups.into_iter().all(is_closed)
+                && shell.viewers.is_empty()
                 && !area_window::is_open(shell);
             if hidden && tray_status(cx) != Status::Shown {
                 log::warn!("there is no tray icon, so the window opens");
@@ -217,8 +223,11 @@ fn handle(request: Request, cx: &mut App) {
             scan_window::hide(cx);
             camera_window::hide(cx);
             song_window::hide(cx);
+            viewer_window::hide(cx);
             main_window::hide(cx);
         }
+        Request::View(job) => viewer_window::show(job, cx),
+        Request::OpenFile => viewer::choose_and_open(cx),
         Request::OpenPage(page) => open_page(&page, None, cx),
         Request::OpenAt { page, part } => open_page(&page, Some(part), cx),
         Request::OpenSetting(id) => {
@@ -289,6 +298,10 @@ fn carry_out(command: RemoteCommand, cx: &mut App) -> Result<(), String> {
             }
             Request::OpenSetting(id)
         }
+        RemoteCommand::Open { files, activation } => Request::View(ViewJob {
+            activation,
+            ..ViewJob::of_files(files.into_iter().map(|SentPath(file)| file))
+        }),
         RemoteCommand::Invoke { id, args } => {
             let commands = Services::global(cx).commands.clone();
             return commands
@@ -337,6 +350,19 @@ fn take_part(cx: &mut App) -> Option<String> {
     }
 }
 
+/// Lets the application end with the last window of the viewer if nothing else shows that it runs by then: it was
+/// started for that window alone.
+pub(crate) fn end_with_viewers(cx: &mut App) {
+    cx.global_mut::<Shell>().viewers.end_with_last = true;
+}
+
+/// What was put off for the viewer.
+fn last_viewer_closed(cx: &mut App) {
+    if matches!(cx.global::<Shell>().main, Slot::Closed) && closing_quits(cx) {
+        leaving::quit(cx, end_now);
+    }
+}
+
 /// Whether nothing would show that the application runs once the main window is closed, so that it ends as well.
 fn closing_quits(cx: &App) -> bool {
     let keep_running = Services::global(cx).settings.get::<General>().close_to_tray;
@@ -366,6 +392,7 @@ fn end(cx: &mut App, how: fn(&mut App)) {
     scan_window::hide(cx);
     camera_window::hide(cx);
     song_window::hide(cx);
+    viewer_window::hide(cx);
     main_window::hide(cx);
     // Fails when it does not run, and then no menu is open.
     let _ = Services::global(cx).radial.cancel();
