@@ -1106,11 +1106,6 @@ impl Render for RecorderPage {
             true => content,
             false => self.below_banners(content, cx),
         };
-        let content = div()
-            .size_full()
-            .relative()
-            .child(content)
-            .children(self.render_undo(cx));
         page.child(
             scaffold
                 .toolbar(self.render_toolbar(window, cx))

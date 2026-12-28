@@ -26,7 +26,7 @@ use crate::shell::page_width;
 use crate::theme::{ActiveTokens as _, radius, text, u};
 use crate::ui::{
     DISABLED, EmptyState, EntryMenu as _, ListRow, PageScaffold, ROW_INSET, SearchField,
-    SectionHeader,
+    SectionHeader, setting_text,
 };
 use crate::{bridge, builtin_keys};
 use deck_core::settings::{General, Section as _, SettingDescriptor};
@@ -102,6 +102,8 @@ pub struct SettingsPage {
     /// The control of each setting that has been shown.
     controls: HashMap<String, Entity<SettingControl>>,
     scroll: ScrollHandle,
+    /// The list of the sections, which is longer than a small window.
+    sections_scroll: ScrollHandle,
     focus: FocusHandle,
     /// The setting the user was led to.
     highlighted: Option<String>,
@@ -156,6 +158,14 @@ impl Page for SettingsPage {
         .detach();
         cx.observe_global_in::<Target>(window, |this, window, cx| this.go_to_target(window, cx))
             .detach();
+        // The list may get lower, or become a row. A window that is only moved comes here, too.
+        let mut size = window.viewport_size();
+        cx.observe_window_bounds(window, move |this, window, cx| {
+            if std::mem::replace(&mut size, window.viewport_size()) != window.viewport_size() {
+                this.reveal_section(cx);
+            }
+        })
+        .detach();
 
         let descriptors = layout::with_shortcut(services.settings.all_descriptors());
         let mut this = Self {
@@ -164,6 +174,7 @@ impl Page for SettingsPage {
             descriptors,
             controls: HashMap::new(),
             scroll: ScrollHandle::new(),
+            sections_scroll: ScrollHandle::new(),
             focus: cx.focus_handle(),
             highlighted: None,
             _highlight: None,
@@ -186,6 +197,15 @@ impl SettingsPage {
         section.clone_into(&mut self.section);
         self.highlighted = None;
         self.scroll.set_offset(point(px(0.0), px(0.0)));
+        self.reveal_section(cx);
+    }
+
+    /// Scrolls the list of the sections to the one that is shown, if it is not in view.
+    fn reveal_section(&self, cx: &mut Context<Self>) {
+        let sections = self.sections();
+        if let Some(index) = sections.iter().position(|section| *section == self.section) {
+            self.sections_scroll.scroll_to_item(index);
+        }
         cx.notify();
     }
 
@@ -296,12 +316,9 @@ impl SettingsPage {
                 .rounded(px(radius::CONTROL))
                 .when(highlighted, |this| this.bg(tokens.selected))
                 .child(
-                    div()
-                        .flex_1()
-                        .min_w(u(200.0))
+                    setting_text(&description)
                         .flex()
                         .flex_col()
-                        .line_height(u(20.0))
                         .child(
                             div()
                                 .when(disabled, |this| this.opacity(DISABLED))
@@ -476,6 +493,8 @@ impl Render for SettingsPage {
                                 .id("settings-sections")
                                 .role(Role::TabList)
                                 .aria_label("Sections")
+                                .test_support()
+                                .track_scroll(&self.sections_scroll)
                                 .flex_none()
                                 .flex()
                                 .gap(u(2.0))

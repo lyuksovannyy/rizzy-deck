@@ -91,6 +91,26 @@ impl Rig {
         });
     }
 
+    /// Lets it be heard for so long from the start of the take on, but never further than the videos have come.
+    ///
+    /// [`Self::hear`] takes sound as fast as it is there, which is much faster than a listener. A player whose
+    /// threads get little time then finds a video half a second late in one step, takes the computer for too slow,
+    /// and opens the file again for the graphics card. That is right for it, but not what a test wants that counts
+    /// streams. It also mixes on meanwhile, so that an edit is heard later than from a device.
+    fn watch(&self, time: Duration) {
+        let mut left = time;
+        while !left.is_zero() {
+            let step = left.min(SECOND / 20);
+            self.hear(step);
+            left -= step;
+            let heard = time_of((self.sound.heard().len() / 2) as u64);
+            let due = FrameRate::FPS_60.index_at(heard) as u16;
+            until(&format!("picture {due}"), || {
+                (0..self.take.tiles.len()).all(|tile| self.now(tile) >= Some(due))
+            });
+        }
+    }
+
     fn position(&self) -> Duration {
         self.player.state().position
     }
@@ -420,7 +440,7 @@ fn a_larger_room_gets_larger_pictures() {
 fn volumes_change_nothing_but_the_volume() {
     let rig = Rig::new(1, 2);
     rig.player.play();
-    rig.hear(SECOND / 5);
+    rig.watch(SECOND / 5);
     let streams = || rig.asked(is_pictures) + rig.asked(is_sounds);
     let asked = streams();
     let mut quiet = view(1);
@@ -431,7 +451,7 @@ fn volumes_change_nothing_but_the_volume() {
     quiet.tracks.insert("Sound 2".into(), muted);
     quiet.volume = 0.5;
     rig.player.set_view(quiet.clone());
-    rig.hear(SECOND / 2);
+    rig.watch(SECOND / 2);
     let last = |rig: &Rig| {
         let heard = rig.sound.heard();
         let frame = heard.len() / 2 - 1;
@@ -441,7 +461,7 @@ fn volumes_change_nothing_but_the_volume() {
     assert!((found - whole / 2.0).abs() < 1e-3, "{found} {whole}");
     quiet.is_muted = true;
     rig.player.set_view(quiet);
-    rig.hear(SECOND / 2);
+    rig.watch(SECOND / 2);
     assert_eq!(last(&rig).0, 0.0);
     assert_eq!(streams(), asked);
     rig.close();
@@ -449,9 +469,15 @@ fn volumes_change_nothing_but_the_volume() {
 
 #[test]
 fn effects_change_while_it_plays_and_open_nothing_again() {
-    let rig = Rig::new(1, 2);
+    let taken = take(&[(1280, 720)], 2);
+    let media = FakeMedia::of(&taken);
+    // As with a real file, a picture takes a moment: here a fraction of the time that it is on.
+    let file = &taken.tiles[0].parts[0].file;
+    media.change(file, |file| file.delay = Duration::from_millis(1));
+    let rig = Rig::of(taken, media);
+    rig.player.set_view(view(1));
     rig.player.play();
-    rig.hear(SECOND);
+    rig.watch(SECOND);
     let streams = || rig.asked(is_pictures) + rig.asked(is_sounds);
     let asked = streams();
     let last = |rig: &Rig| {
@@ -463,8 +489,8 @@ fn effects_change_while_it_plays_and_open_nothing_again() {
     edit.change_track("Sound", |track| track.sound.volume_db = -6.0);
     edit.change_track("Sound 2", |track| track.is_left_out = true);
     rig.player.set_edit(Arc::new(edit.clone()));
-    // What was pushed before is heard first, and that is more when the computer has much to do.
-    rig.hear(3 * SECOND / 4);
+    // What was pushed before is heard first: 200 ms, and a step more if it was just mixing.
+    rig.watch(SECOND / 2);
     let (found, whole) = last(&rig);
     assert!((found - whole * gain(-6.0)).abs() < 1e-3, "{found} {whole}");
     // Whatever is turned on and off, it goes from one to the other without a jump.
@@ -474,7 +500,7 @@ fn effects_change_while_it_plays_and_open_nothing_again() {
             (track.sound.reduce_noise, track.sound.even_volume) = (reduce_noise, even_volume);
         });
         rig.player.set_edit(Arc::new(edit.clone()));
-        rig.hear(SECOND / 4);
+        rig.watch(SECOND / 2);
     }
     let (found, whole) = last(&rig);
     assert!((found - whole * gain(-6.0)).abs() < 1e-3, "{found} {whole}");

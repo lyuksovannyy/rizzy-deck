@@ -55,6 +55,7 @@ pub use scaffold::PageScaffold;
 pub use search_field::SearchField;
 pub use section_header::SectionHeader;
 pub use segmented::{Segmented, step};
+pub(crate) use setting_row::setting_text;
 pub use setting_row::{SettingRow, setting_group};
 pub use shortcut_field::{ShortcutField, ShortcutFieldEvent};
 pub use swatches::{Swatches, color_button};

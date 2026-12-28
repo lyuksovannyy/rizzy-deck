@@ -38,13 +38,14 @@ impl<T> Removed<T> {
 
 /// Says at the bottom of a page what was just removed, with the button that brings it back.
 ///
-/// Its parent has to be `relative()`.
+/// Its parent has to be `relative()`, unless it is [in a row](Self::in_row).
 #[derive(IntoElement)]
 pub struct UndoBar {
     title: SharedString,
     action: Option<(Box<dyn Action>, &'static str)>,
     on_undo: ClickHandler,
     on_close: Option<ClickHandler>,
+    is_in_row: bool,
 }
 
 impl UndoBar {
@@ -71,7 +72,15 @@ impl UndoBar {
             action: None,
             on_undo: Box::new(on_undo),
             on_close: None,
+            is_in_row: false,
         }
+    }
+
+    /// Puts it at the right end of a row, as an entry of that, where it covers nothing. For a page whose controls
+    /// reach down to its end.
+    pub fn in_row(mut self) -> Self {
+        self.is_in_row = true;
+        self
     }
 
     /// The action that does the same, whose keys the tooltip shows, and the context it is in.
@@ -99,13 +108,15 @@ impl RenderOnce for UndoBar {
             .aria_label(self.title.clone())
             .test_support()
             .occlude()
-            .max_w(relative(0.9))
-            .h(u(40.0))
+            .map(|this| match self.is_in_row {
+                true => this.max_w_full().h(u(28.0)),
+                false => this.max_w(relative(0.9)).h(u(40.0)),
+            })
             .flex()
             .items_center()
             .gap(u(8.0))
             .pl(u(ROW_INSET))
-            .pr(u(8.0))
+            .pr(u(if self.is_in_row { 2.0 } else { 8.0 }))
             .rounded(px(radius::CONTROL))
             .border_1()
             .border_color(tokens.outline)
@@ -137,6 +148,15 @@ impl RenderOnce for UndoBar {
                         .on_click(on_close),
                 )
             });
+        if self.is_in_row {
+            return div()
+                .flex_1()
+                // A short name is whole.
+                .min_w(u(240.0))
+                .flex()
+                .justify_end()
+                .child(bar);
+        }
         div()
             .absolute()
             .left_0()

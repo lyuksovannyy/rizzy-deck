@@ -824,7 +824,8 @@ Which language a text is in comes from the frequencies of words and letters in t
 
 ## Credits and notices
 
-Song recognition is in [crates/deck-songs](crates/deck-songs). Settings > Songs shows this notice in short.
+Song recognition is in [crates/deck-songs](crates/deck-songs). Settings > Songs shows this notice in
+short, and opens the folder with the full one.
 
 - It uses the service of Shazam. Rizzy Deck is not affiliated with or endorsed by Shazam or Apple. Shazam is a
   trademark of Apple Inc.
