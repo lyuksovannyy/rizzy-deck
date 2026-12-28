@@ -145,9 +145,10 @@ Arch does not start on Debian 13 or Ubuntu 24.04. The script says so, and instal
   also after a restart, until you press "Ask again". Quitting while the question is open counts as closing it.
   On X11 without a portal for screens nobody asks, and a screen is there at once. A recording, a replay or the
   virtual camera started with a shortcut never asks: it goes on without what is not shared, and says so.
-- **Recordings**: a list with moving previews, and a player that shows every video of a recording at once, in a
-  spiral, in rows, in a grid, side by side, or where you put them. Every sound has a volume of its own.
-  A right click opens the actions of a recording, a video or a sound.
+- **Media**: what was recorded, on a page of its own under the Recorder: a list with moving previews, and a player
+  that shows every video of a recording at once, in a spiral, in rows, in a grid, side by side, or where you put
+  them. Every sound has a volume of its own. A right click opens the actions of a recording, a video or a sound.
+  While something is recorded, it can be marked, paused and stopped here, too.
 - **Trimming and versions**: press E in the player to set where a recording begins and ends, on a timeline with
   pictures, sounds and your marks, or with I and O. It applies to every file of the recording. Saving makes the
   next version (v2, v3 and so on) and leaves the original alone; the versions are listed with the recording and
@@ -168,7 +169,7 @@ Arch does not start on Debian 13 or Ubuntu 24.04. The script says so, and instal
   and command line tools such as `claude` and `codex`.
 - **Extensions** in TypeScript, which run in a sandbox. See [Extensions](#extensions).
 
-![The recordings with their previews, and one with three videos in the player](docs/screenshots/recorder-recordings.png)
+![The recordings with their previews, and one with three videos in the player](docs/screenshots/media.png)
 
 ![A recording being trimmed on the timeline](docs/screenshots/player-trim.png)
 
