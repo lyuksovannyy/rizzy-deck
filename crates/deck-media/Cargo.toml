@@ -1,0 +1,20 @@
+[package]
+name = "deck-media"
+description = "Files that rizzy-deck shows: what they are, the ones beside them, and their pixels"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+image = { version = "0.25", default-features = false, features = [
+    "bmp",
+    "gif",
+    "jpeg",
+    "png",
+    "tiff",
+    "webp",
+] }
+thiserror = "2.0"
+
+[dev-dependencies]
+tempfile = "3.27"
