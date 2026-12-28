@@ -8,7 +8,9 @@
 #[path = "../tests/support/screens.rs"]
 mod screens;
 
+use deck_capture::{CaptureError, SourceSpec};
 use deck_core::accent::Accent;
+use deck_core::media::{PixelFormat, VideoFrame};
 use deck_core::settings::{Appearance, Theme};
 use deck_vision::language::Tag;
 use deck_vision::picture::Picture;
@@ -22,7 +24,7 @@ use rizzy_deck::assets::Assets;
 use rizzy_deck::pages::Page as _;
 use rizzy_deck::pages::scan::ScanPage;
 use rizzy_deck::pages::settings::SettingsPage;
-use rizzy_deck::scan::{ScanView, Session};
+use rizzy_deck::scan::{CameraView, ScanView, Session};
 use rizzy_deck::services::ScanSettings;
 use rizzy_deck::services::headless::Headless;
 use rizzy_deck::shell::Wanted;
@@ -35,6 +37,7 @@ use std::time::Duration;
 type Outcome<T = ()> = Result<T, Box<dyn Error>>;
 
 const POPUP: Size<Pixels> = size(px(640.0), px(440.0));
+const CAMERA: Size<Pixels> = size(px(640.0), px(450.0));
 const PAGE: Size<Pixels> = size(px(1000.0), px(720.0));
 
 const TEXT: &str = "Meeting notes\n\nThe new layout is ready to be looked at. Please send\nyour rernarks? \
@@ -108,6 +111,21 @@ fn main() -> Outcome {
     for (name, wanted, codes, keys) in SHOTS {
         result(&mut cx, &out, name, wanted, codes, keys)?;
     }
+    let camera = SourceSpec::Camera { id: "test".into() };
+    let frames = headless.screens.feed(&camera);
+    frames.send(held_code()?)?;
+    let window = open(&mut cx, CAMERA, |window, cx| {
+        let view = CameraView::new(cx);
+        view.focus(window, cx);
+        view
+    })?;
+    save(&mut cx, window, &out, "scan-camera")?;
+    headless
+        .screens
+        .refuse(Some(CaptureError::Busy("the camera".into())));
+    let window = open(&mut cx, CAMERA, |_, cx| CameraView::new(cx))?;
+    save(&mut cx, window, &out, "scan-camera-busy")?;
+    headless.screens.refuse(None);
     headless.reader.put_text("");
     result(&mut cx, &out, "scan-no-text", Wanted::Text, &[], &[])?;
     headless.reader.put_text(TEXT);
@@ -141,6 +159,33 @@ fn main() -> Outcome {
     let codes = &[LINK, WIFI];
     result(&mut cx, &out, "scan-codes-light", Wanted::Code, codes, &[])?;
     page(&mut cx, &out, "scan-page-light")
+}
+
+/// A made-up picture of a camera: a hand's breadth of paper with a code on it, not yet whole.
+fn held_code() -> Outcome<VideoFrame> {
+    let code = screens::with_codes(&["https://example.org/a/longer/address"]).frame;
+    let (width, height) = (1280_u32, 720_u32);
+    let left = width - code.width() * 2;
+    let pixels = (0..height).flat_map(|y| (0..width).map(move |x| (x, y)));
+    let pixels = pixels.flat_map(|(x, y)| {
+        // Three times as large, and partly outside.
+        let (column, row) = (x.wrapping_sub(left) / 3, y.wrapping_sub(150) / 3);
+        if x >= left && y >= 150 && column < code.width() && row < code.height() {
+            let at = row as usize * code.stride() + column as usize * 4;
+            return [0, 1, 2, 3].map(|channel| code.data()[at + channel]);
+        }
+        let light = (150 - y * 80 / height + x * 40 / width) as u8;
+        [light, light / 10 * 9, light / 10 * 8, 255]
+    });
+    let pixels: Vec<u8> = pixels.collect();
+    let format = PixelFormat::Bgra8;
+    Ok(VideoFrame::packed(
+        width,
+        height,
+        format,
+        pixels,
+        Duration::ZERO,
+    )?)
 }
 
 fn result(

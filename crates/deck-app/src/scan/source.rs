@@ -26,8 +26,8 @@ pub(super) async fn find(
     cx: &mut AsyncApp,
 ) -> Result<Found, String> {
     let read: Box<dyn FnOnce() -> Result<Picture, String> + Send> = match source {
-        // Whoever has a screen to look at asks for a part of it.
-        ScanSource::Screen => return Ok(Found::Nothing),
+        // Whoever has a screen to look at asks for a part of it, and a camera has a window.
+        ScanSource::Screen | ScanSource::Camera => return Ok(Found::Nothing),
         ScanSource::Clipboard => {
             let Ok(backend) = services.clipboard.backend() else {
                 return Ok(Found::OnClipboard);

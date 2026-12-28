@@ -47,6 +47,8 @@ pub const SCAN_COPIED_CODE: &str = "scan.code_clipboard";
 pub const SCAN_FILE_TEXT: &str = "scan.text_file";
 /// Reads a code in an image file. Takes `path`.
 pub const SCAN_FILE_CODE: &str = "scan.code_file";
+/// Reads a code in front of a camera.
+pub const SCAN_CAMERA_CODE: &str = "scan.code_camera";
 
 /// The category of the commands.
 const CATEGORY: &str = "Scan";
@@ -68,7 +70,7 @@ pub fn ask_for_languages(wanted: Vec<Tag>, cx: &mut App) {
 pub struct ScanPage {
     languages: Entity<LanguageList>,
     picture: Entity<PictureArea>,
-    shortcuts: [Entity<ShortcutField>; 2],
+    shortcuts: [Entity<ShortcutField>; 3],
     controls: Vec<(SharedString, SharedString, Entity<SettingControl>)>,
     scroll: ScrollHandle,
     focus: FocusHandle,
@@ -136,6 +138,7 @@ impl Page for ScanPage {
             shortcuts: [
                 field("Copy text from the screen", SCAN_TEXT, window, cx),
                 field("Scan a code on the screen", SCAN_CODE, window, cx),
+                field("Scan a code with the camera", SCAN_CAMERA_CODE, window, cx),
             ],
             controls,
             scroll: ScrollHandle::new(),
@@ -186,9 +189,15 @@ impl ScanPage {
         about: &'static str,
         cx: &App,
     ) -> AnyElement {
-        let (id, wanted, name) = match index {
-            0 => ("scan-text-now", Wanted::Text, "scan-text"),
-            _ => ("scan-code-now", Wanted::Code, "scan-qr-code"),
+        let screen = ScanSource::Screen;
+        let (id, name, job) = match index {
+            0 => ("scan-text-now", "scan-text", (Wanted::Text, screen)),
+            1 => ("scan-code-now", "scan-qr-code", (Wanted::Code, screen)),
+            _ => (
+                "scan-camera-now",
+                "webcam",
+                (Wanted::Code, ScanSource::Camera),
+            ),
         };
         let field = self.shortcuts[index].clone();
         let color = cx.tokens().text_secondary;
@@ -205,7 +214,10 @@ impl ScanPage {
                     .small()
                     .icon(icon(name, 14.0, color))
                     .named("Scan Now")
-                    .on_click(move |_, _, cx| scan::begin(ScanJob::new(wanted), cx)),
+                    .on_click(move |_, _, cx| {
+                        let (wanted, source) = job.clone();
+                        scan::begin(ScanJob::of(wanted, source), cx);
+                    }),
             );
         SettingRow::new(format!("row-{id}"), title, about)
             .menu(move |menu, cx| ShortcutField::menu(&field, menu, cx))
@@ -229,6 +241,12 @@ impl Render for ScanPage {
                 cx,
             ),
         ];
+        let camera = vec![self.render_command(
+            2,
+            "Scan a QR code or barcode with the camera",
+            "Hold it in front of the camera. The camera is on only while its window is open.",
+            cx,
+        )];
         let settings = (self.controls.iter())
             .map(|(title, about, control)| {
                 let (error, wide) = {
@@ -285,6 +303,7 @@ impl Render for ScanPage {
                     .pt(u(4.0))
                     .children(problem)
                     .child(setting_group("From the screen", commands, cx))
+                    .child(setting_group("From the camera", camera, cx))
                     .child(self.picture.clone())
                     .child(self.languages.clone())
                     .child(setting_group("Text that was read", settings, cx)),
@@ -327,7 +346,7 @@ struct FileTextArgs {
     path: Option<PathBuf>,
 }
 
-/// The arguments of [`SCAN_CODE`] and [`SCAN_COPIED_CODE`]: none.
+/// The arguments of [`SCAN_CODE`], [`SCAN_COPIED_CODE`] and [`SCAN_CAMERA_CODE`]: none.
 #[derive(Deserialize, Default)]
 #[serde(default, deny_unknown_fields)]
 struct CodeArgs {}
@@ -411,6 +430,11 @@ fn copied_code_job(invocation: &Invocation) -> Result<ScanJob, CommandError> {
     Ok(ScanJob::of(Wanted::Code, ScanSource::Clipboard))
 }
 
+fn camera_code_job(invocation: &Invocation) -> Result<ScanJob, CommandError> {
+    let CodeArgs {} = args(invocation)?;
+    Ok(ScanJob::of(Wanted::Code, ScanSource::Camera))
+}
+
 fn file_code_job(invocation: &Invocation) -> Result<ScanJob, CommandError> {
     let FileCodeArgs { path } = args(invocation)?;
     Ok(ScanJob::of(Wanted::Code, file(path, invocation)?))
@@ -481,6 +505,13 @@ fn register(services: &Services) {
             .with_keywords(CODE_WORDS),
         file_code_job,
     );
+    add(
+        Command::new(SCAN_CAMERA_CODE, "Scan a QR Code with the Camera")
+            .with_subtitle("Barcodes, too. The camera is on only while its window is open")
+            .with_icon("qr-code")
+            .with_keywords(CODE_WORDS.into_iter().chain(["webcam"])),
+        camera_code_job,
+    );
 }
 
 #[cfg(test)]
@@ -529,6 +560,9 @@ mod tests {
         assert_eq!(copied.languages.unwrap(), [Tag::new("en")]);
         let copied = run(SCAN_COPIED_CODE, json!(null)).unwrap();
         assert_eq!(copied, ScanJob::of(Wanted::Code, ScanSource::Clipboard));
+        let camera = run(SCAN_CAMERA_CODE, json!(null)).unwrap();
+        assert_eq!(camera, ScanJob::of(Wanted::Code, ScanSource::Camera));
+        assert_eq!(run(SCAN_CAMERA_CODE, json!({"camera": "x"})), None);
         let root = if cfg!(windows) { "C:\\a.png" } else { "/a.png" };
         for (id, wanted) in [
             (SCAN_FILE_TEXT, Wanted::Text),
@@ -549,6 +583,7 @@ mod tests {
             SCAN_COPIED_CODE,
             SCAN_FILE_TEXT,
             SCAN_FILE_CODE,
+            SCAN_CAMERA_CODE,
         ] {
             let command = services.commands.get(id).unwrap();
             assert_eq!(command.default_shortcut, None);

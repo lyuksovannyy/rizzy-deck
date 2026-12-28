@@ -76,6 +76,8 @@ pub enum Where {
     AreaPicker,
     /// In the window with what was read in a picture.
     ScanResult,
+    /// In the window that looks for a code in front of a camera.
+    ScanCamera,
     /// In the list of languages on the page Scan.
     ScanLanguages,
     /// In the window in which a song is recognized, and on the page Songs.
@@ -111,6 +113,7 @@ impl Where {
             Self::Emoji => "emoji picker",
             Self::AreaPicker => "area selection",
             Self::ScanResult => "scan result",
+            Self::ScanCamera => "camera scan",
             Self::ScanLanguages => "Scan",
             Self::Songs => "Songs",
         }
@@ -482,6 +485,9 @@ builtin_keys! {
     SAVE_SCAN: ScanResult, "Mod+S", "Save as";
     SCAN_ACTIONS: ScanResult, "Mod+K", "Show actions";
     CLOSE_SCAN: ScanResult, "Escape", "Close";
+    CHOOSE_CAMERA: ScanCamera, "Mod+L", "Another camera";
+    RESTART_CAMERA: ScanCamera, "Mod+R", "Start the camera again";
+    CLOSE_CAMERA: ScanCamera, "Escape", "Close";
     MOVE_LANGUAGE_UP: ScanLanguages, "Alt+Up", "Move";
     MOVE_LANGUAGE_DOWN: ScanLanguages, "Alt+Down", "Move";
     REMOVE_LANGUAGE: ScanLanguages, "Delete", "Remove";

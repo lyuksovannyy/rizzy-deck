@@ -11,7 +11,8 @@
 //! remembered for that.
 
 use super::{
-    APP_ID, Shell, Slot, area_window, clipboard_window, emoji_window, scan_window, song_window,
+    APP_ID, Shell, Slot, area_window, camera_window, clipboard_window, emoji_window, scan_window,
+    song_window,
 };
 use crate::palette::{self, After, PaletteEvent, PaletteView, SubView};
 use crate::services::input::{HAND_OVER, LOOK, LOOKS};
@@ -61,11 +62,12 @@ impl Popup {
 }
 
 /// All of them. Only one is open at a time, as two would take the focus from each other.
-const POPUPS: [Popup; 5] = [
+const POPUPS: [Popup; 6] = [
     PALETTE,
     clipboard_window::POPUP,
     emoji_window::POPUP,
     scan_window::POPUP,
+    camera_window::POPUP,
     song_window::POPUP,
 ];
 

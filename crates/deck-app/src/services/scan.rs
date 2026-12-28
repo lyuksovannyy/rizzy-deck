@@ -110,6 +110,8 @@ pub enum ScanSource {
     Entry(EntryId),
     /// In a file. The user chooses one if there is no path.
     File(Option<PathBuf>),
+    /// In front of a camera, for codes only: a window shows what it sees until there is one.
+    Camera,
 }
 
 // The name of a file is nobody's business in a log.
@@ -120,6 +122,7 @@ impl fmt::Debug for ScanSource {
             Self::Clipboard => "Clipboard",
             Self::Entry(_) => "Entry(..)",
             Self::File(_) => "File(..)",
+            Self::Camera => "Camera",
         })
     }
 }
@@ -476,6 +479,18 @@ impl Scan {
     ) -> Result<Reading<T>, ServiceError> {
         self.submit(move |cancel| {
             let found = codes::decode(&picture, cancel)?;
+            Ok(then(&picture, found))
+        })
+    }
+
+    /// The same for one of many pictures of a camera, with [less effort](codes::glance).
+    pub fn glance<T: Send + 'static>(
+        &self,
+        picture: Picture,
+        then: impl FnOnce(&Picture, Vec<Code>) -> T + Send + 'static,
+    ) -> Result<Reading<T>, ServiceError> {
+        self.submit(move |cancel| {
+            let found = codes::glance(&picture, cancel)?;
             Ok(then(&picture, found))
         })
     }

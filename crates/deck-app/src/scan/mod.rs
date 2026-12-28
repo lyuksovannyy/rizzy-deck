@@ -3,17 +3,20 @@
 //! [`begin`] asks for a part of the screen ([`shell::pick`]), or gets a picture that was copied or is in a
 //! file, and shows what is in it, in a small window over
 //! the application the user is in ([`ScanView`]). A text can go to the clipboard at once instead, if the
-//! user wants that. Before the screen is looked at, it makes sure that a language can be read, and leads to
+//! user wants that. For a code in front of a camera there is a window of its own ([`CameraView`]) that shows
+//! what the camera sees until there is one. Before the screen is looked at, it makes sure that a language can be read, and leads to
 //! the page Scan otherwise.
 //!
 //! What was read stays in the memory of this window. [`crate::services::Scan`] says what else is true of it.
 
 mod actions;
+mod camera;
 mod facts;
 mod render;
 pub(crate) mod source;
 mod view;
 
+pub use camera::{CameraEvent, CameraView};
 pub use view::{ScanEvent, ScanView, Session};
 
 use crate::pages;
@@ -60,6 +63,12 @@ async fn run(job: ScanJob, cx: &mut AsyncApp) {
     };
     if let Err(error) = services.scan.check() {
         return services.notify.error(failed, error);
+    }
+    if source == ScanSource::Camera {
+        return match services.media.capture_status() {
+            Ok(()) => cx.update(shell::show_camera),
+            Err(error) => services.notify.error(failed, error),
+        };
     }
     // Nobody should install a language for nothing.
     if source == ScanSource::Screen

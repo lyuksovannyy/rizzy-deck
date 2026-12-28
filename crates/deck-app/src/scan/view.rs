@@ -109,7 +109,26 @@ pub(super) struct FoundCodes {
     pub size: (u32, u32),
 }
 
+impl FoundCodes {
+    /// These, which were found in this picture.
+    pub fn of(picture: &Picture, codes: Vec<Code>) -> Self {
+        Self {
+            thumbnail: (codes.len() > 1).then(|| thumbnail(picture)).flatten(),
+            size: (picture.width(), picture.height()),
+            codes,
+        }
+    }
+}
+
 impl Session {
+    /// Codes that were read already.
+    pub(super) fn of_codes(picture: Picture, found: FoundCodes, languages: Vec<Tag>) -> Self {
+        Self {
+            codes: CodesState::Read(Arc::new(found)),
+            ..Self::new(Wanted::Code, picture, languages, None)
+        }
+    }
+
     /// A picture in which nothing was read yet. `delivery` is what Enter does with a text, if it is not
     /// what the settings say.
     pub fn new(
@@ -384,12 +403,7 @@ impl ScanView {
         let Some(picture) = self.session.picture.clone() else {
             return;
         };
-        let reading =
-            (Services::global(cx).scan).read_codes(picture, |picture, codes| FoundCodes {
-                thumbnail: (codes.len() > 1).then(|| thumbnail(picture)).flatten(),
-                size: (picture.width(), picture.height()),
-                codes,
-            });
+        let reading = (Services::global(cx).scan).read_codes(picture, FoundCodes::of);
         self.looking = follow(reading, cx, |this, found, cx| {
             this.session.codes = match found {
                 Ok(found) => CodesState::Read(Arc::new(found)),

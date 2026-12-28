@@ -6,8 +6,10 @@ mod menu;
 #[path = "support/screens.rs"]
 mod screens;
 
+use deck_capture::{CaptureError, SourceSpec};
 use deck_clipboard::content::{Content, PNG};
 use deck_core::command::Invocation;
+use deck_core::media::VideoFrame;
 use deck_vision::language::Tag;
 use deck_vision::ocr::{DownloadError, OcrError};
 use gpui_kit::base::Root;
@@ -19,12 +21,13 @@ use gpui_kit::{
 };
 use menu::Menus;
 use rizzy_deck::clipboard::HistoryView;
+use rizzy_deck::pages::Page as _;
 use rizzy_deck::pages::scan::{
-    SCAN_CODE, SCAN_COPIED_CODE, SCAN_COPIED_TEXT, SCAN_FILE_CODE, SCAN_FILE_TEXT, SCAN_TEXT,
-    ScanPage,
+    SCAN_CAMERA_CODE, SCAN_CODE, SCAN_COPIED_CODE, SCAN_COPIED_TEXT, SCAN_FILE_CODE,
+    SCAN_FILE_TEXT, SCAN_TEXT, ScanPage,
 };
 use rizzy_deck::pages::settings::SettingsPage;
-use rizzy_deck::scan::ScanView;
+use rizzy_deck::scan::{CameraView, ScanView};
 use rizzy_deck::services::headless::{Headless, settle};
 use rizzy_deck::services::{Backends, Condition, Delivery, Request, ScanSettings, ServiceId};
 use rizzy_deck::shell::AreaPicker;
@@ -981,6 +984,8 @@ fn the_page_has_the_languages_in_their_order(cx: &mut TestAppContext) {
     let mut stage = Stage::new(cx);
     stage.set(|scan| scan.languages.clear());
     let (page, window) = stage.app.open_page::<ScanPage>(stage.cx);
+    // The menus open where the languages are, which has to be in the window.
+    (stage.cx).simulate_window_resize(window, size(px(1000.0), px(1200.0)));
     stage.act(window, |window, _| window.activate_window());
     let list = page.read_with(stage.cx, |page, _| page.languages().clone());
     let chosen = |stage: &Stage| -> Vec<String> {
@@ -1328,6 +1333,8 @@ fn the_data_of_a_language_is_downloaded_after_a_question(cx: &mut TestAppContext
     stage.app.reader.hold_downloads(true);
     stage.set(|scan| scan.languages = vec!["en".into(), "uk".into(), "ja".into()]);
     let (page, window) = stage.app.open_page::<ScanPage>(stage.cx);
+    // The menus open where the languages are, which has to be in the window.
+    (stage.cx).simulate_window_resize(window, size(px(1000.0), px(1200.0)));
     stage.act(window, |window, _| window.activate_window());
     let list = page.read_with(stage.cx, |page, _| page.languages().clone());
     stage.until("the look at the engine", |cx| {
@@ -1432,6 +1439,255 @@ fn the_data_of_a_language_is_downloaded_after_a_question(cx: &mut TestAppContext
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             window.try_find("download-missing").is_none()
+        })
+        .unwrap()
+    });
+}
+
+/// The window that shows what the camera sees.
+fn camera(cx: &mut TestAppContext) -> Option<(Entity<CameraView>, AnyWindowHandle)> {
+    cx.windows().into_iter().find_map(|window| {
+        let root = window.downcast::<Root>()?;
+        let view = root.read_with(cx, |root, _| root.view().clone()).ok()?;
+        Some((view.downcast::<CameraView>().ok()?, window))
+    })
+}
+
+/// The camera that the pretended system has at first.
+fn test_camera() -> SourceSpec {
+    SourceSpec::Camera { id: "test".into() }
+}
+
+/// What a camera sees that looks at these codes.
+fn scene(texts: &[&str]) -> VideoFrame {
+    screens::with_codes(texts).frame
+}
+
+impl Stage<'_> {
+    fn start_camera(&mut self) -> AnyWindowHandle {
+        self.run(SCAN_CAMERA_CODE, json!(null));
+        self.until("the camera window", |cx| camera(cx).is_some());
+        let (_, window) = camera(self.cx).unwrap();
+        self.act(window, |window, _| window.activate_window());
+        window
+    }
+
+    fn sees(&mut self) {
+        self.until("a picture", |cx| {
+            camera(cx).is_some_and(|(view, _)| view.read_with(cx, |view, _| view.is_showing()))
+        });
+    }
+
+    /// Waits until the camera is off.
+    fn is_off(&mut self) {
+        let media = self.app.services.media.clone();
+        self.until("the camera going off", |_| media.open_count() == 0);
+    }
+}
+
+#[gpui_kit::test]
+fn a_code_in_front_of_the_camera_is_read(cx: &mut TestAppContext) {
+    let mut stage = Stage::new(cx);
+    let frames = stage.app.screens.feed(&test_camera());
+    let window = stage.start_camera();
+    // Nothing yet, and it goes on looking.
+    frames.send(scene(&[])).unwrap();
+    stage.sees();
+    assert_eq!(
+        stage.label(window, "camera-name").as_deref(),
+        Some("Test Camera")
+    );
+    assert!(stage.label(window, "camera-picture").is_some());
+    stage.until("looking at it", |_| frames.is_empty());
+    assert!(result(stage.cx).is_none());
+    assert_eq!(stage.app.services.media.open_count(), 1);
+    // The first one ends it, and what comes after that is not looked at.
+    frames.send(scene(&["https://example.org/menu"])).unwrap();
+    let (view, window) = stage.read();
+    assert!(camera(stage.cx).is_none(), "one window at a time");
+    stage.is_off();
+    assert_eq!(
+        view.read_with(stage.cx, |view, _| view.selected_code()),
+        (1, 0)
+    );
+    let host = stage.label(window, "scan-host");
+    assert_eq!(host.as_deref(), Some("example.org"));
+    assert_eq!(stage.stills(), 0);
+    stage.press(window, "enter");
+    assert!(!stage.arrives("https://example.org/menu"));
+}
+
+#[gpui_kit::test]
+fn a_barcode_in_front_of_the_camera_has_to_be_seen_twice(cx: &mut TestAppContext) {
+    let mut stage = Stage::new(cx);
+    let frames = stage.app.screens.feed(&test_camera());
+    stage.start_camera();
+    let barcode = || screens::with_barcode("ean13").frame;
+    frames.send(barcode()).unwrap();
+    stage.sees();
+    let media = stage.app.services.media.clone();
+    // Far more than a look takes.
+    for _ in 0..40 {
+        stage.cx.executor().advance_clock(Duration::from_millis(50));
+        stage.cx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(result(stage.cx).is_none() && media.open_count() == 1);
+    frames.send(barcode()).unwrap();
+    let (_, window) = stage.read();
+    assert!(stage.label(window, "scan-text").is_some());
+    stage.is_off();
+}
+
+#[gpui_kit::test]
+fn the_camera_ends_with_its_window(cx: &mut TestAppContext) {
+    let mut stage = Stage::new(cx);
+    for how in ["escape", "button", "focus", "hide", "screen"] {
+        let window = stage.start_camera();
+        stage.sees();
+        assert_eq!(stage.app.services.media.open_count(), 1, "{how}");
+        match how {
+            "escape" => stage.press(window, "escape"),
+            "button" => stage.act(window, |window, cx| window.click("close-camera", cx)),
+            "focus" => VisualTestContext::from_window(window, stage.cx).deactivate_window(),
+            "hide" => stage.app.services.request(Request::HideAll),
+            _ => stage.run(SCAN_CODE, json!(null)),
+        }
+        stage.until(how, |cx| camera(cx).is_none());
+        stage.is_off();
+    }
+    assert_eq!(stage.app.clipboard.puts(), []);
+}
+
+#[gpui_kit::test]
+fn a_camera_that_does_not_work_says_why(cx: &mut TestAppContext) {
+    let mut stage = Stage::new(cx);
+    let error = CaptureError::Busy("the camera".into());
+    stage.app.screens.refuse(Some(error.clone()));
+    let window = stage.start_camera();
+    stage.until("the reason", |cx| {
+        let label = cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            (window.try_find("empty-state")).and_then(|it| it.label().map(str::to_owned))
+        });
+        label.unwrap().is_some()
+    });
+    assert!(
+        stage
+            .nothing(window)
+            .starts_with("The camera does not work. ")
+    );
+    stage.app.screens.refuse(None);
+    stage.act(window, |window, cx| window.click("camera-again", cx));
+    stage.sees();
+    // It is unplugged.
+    let camera = test_camera();
+    (stage.app.screens).end(
+        &camera,
+        CaptureError::Ended("the camera was unplugged".into()),
+    );
+    stage.until("the end", |cx| {
+        self::camera(cx).is_some_and(|(view, _)| view.read_with(cx, |view, _| !view.is_showing()))
+    });
+    assert!(stage.nothing(window).contains("unplugged"));
+    stage.app.screens.list(Vec::new(), Vec::new());
+    stage.press(window, rizzy_deck::mod_key!("r"));
+    stage.until("no camera", |cx| {
+        let label = cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            (window.try_find("empty-state")).and_then(|it| it.label().map(str::to_owned))
+        });
+        (label.unwrap()).is_some_and(|label| label.starts_with("No camera found"))
+    });
+}
+
+#[gpui_kit::test]
+fn another_camera_is_chosen_and_kept(cx: &mut TestAppContext) {
+    use rizzy_deck::services::CaptureBackend as _;
+    let mut stage = Stage::new(cx);
+    let mut sources = stage.app.screens.sources().sources;
+    let mut other = sources.last().unwrap().clone();
+    other.info.id = "camera:other".into();
+    other.info.name = "Other Camera".into();
+    other.spec = SourceSpec::Camera { id: "other".into() };
+    sources.push(other.clone());
+    stage.app.screens.list(sources, Vec::new());
+    // Listed first, or the button would come later.
+    let changes = stage.app.services.media.subscribe();
+    stage.app.services.media.refresh();
+    stage.until("the list", |_| changes.try_recv().is_ok());
+    let window = stage.start_camera();
+    stage.sees();
+    let name = stage.label(window, "camera-name");
+    assert_eq!(name.as_deref(), Some("Test Camera"));
+    stage.press(window, rizzy_deck::mod_key!("l"));
+    stage.act(window, |window, cx| {
+        for letter in ["o", "t", "h"] {
+            window.press(letter, cx);
+        }
+    });
+    stage.press(window, "enter");
+    stage.sees();
+    let name = stage.label(window, "camera-name");
+    assert_eq!(name.as_deref(), Some("Other Camera"));
+    assert_eq!(stage.app.screens.opened().last(), Some(&other.spec));
+    let media = stage.app.services.media.clone();
+    stage.until("the other one going off", |_| media.open_count() == 1);
+    stage.press(window, "escape");
+    stage.until("closing", |cx| camera(cx).is_none());
+    let window = stage.start_camera();
+    stage.sees();
+    let name = stage.label(window, "camera-name");
+    assert_eq!(name.as_deref(), Some("Other Camera"), "the last one");
+}
+
+#[gpui_kit::test]
+fn what_the_system_reads_itself_needs_no_program(cx: &mut TestAppContext) {
+    let mut stage = Stage::new(cx);
+    stage.app.reader.uninstall();
+    stage.app.reader.add_system(&["en", "de"], true);
+    let (_, window) = stage.text();
+    let about = stage.label(window, "scan-about");
+    assert_eq!(about.as_deref(), Some("English \u{b7} Windows"));
+    stage.press(window, "escape");
+    stage.until("closing", |cx| result(cx).is_none());
+    // Without a choice, too.
+    stage.set(|scan| scan.languages.clear());
+    let (_, window) = stage.text();
+    let about = stage.label(window, "scan-about");
+    assert_eq!(about.as_deref(), Some("Windows"));
+    let found = stage.app.services.report(ServiceId::Scan);
+    assert_eq!(found.condition, Condition::Working, "{found:?}");
+    stage.press(window, "escape");
+    stage.until("closing", |cx| result(cx).is_none());
+
+    // For a language that it does not have, Tesseract is needed first.
+    stage.set(|scan| scan.languages = vec!["en".into(), "uk".into()]);
+    stage.app.reader.offer(&["uk"]);
+    let (page, window) = stage.app.open_page::<ScanPage>(stage.cx);
+    stage.act(window, |window, cx| {
+        page.update(cx, |page, cx| page.shown(true, window, cx));
+    });
+    let checked = page.read_with(stage.cx, |page, _| page.languages().clone());
+    stage.until("the look at the engines", |cx| {
+        checked.read_with(cx, |list, _| list.is_checked())
+    });
+    let said = stage.label(window, "scan-missing").unwrap();
+    assert_eq!(said, "The data to read Ukrainian is not installed.");
+    let has_download = |stage: &mut Stage| {
+        stage.act(window, |window, _| {
+            window.try_find("download-missing").is_some()
+        })
+    };
+    assert!(!has_download(&mut stage));
+    let engine = stage.label(window, "scan-engine").unwrap();
+    assert_eq!(engine, "Read with Windows, on this computer.");
+    stage.app.reader.install(&["en"]);
+    checked.update(stage.cx, |list, cx| list.check(cx));
+    stage.until("the download", |cx| {
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.try_find("download-missing").is_some()
         })
         .unwrap()
     });

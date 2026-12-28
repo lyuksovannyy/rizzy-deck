@@ -11,7 +11,7 @@ use gpui_kit::base::Root;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AnyWindowHandle, AppContext as _, Entity, TestAppContext};
 use rizzy_deck::pages::scan::{
-    SCAN_CODE, SCAN_COPIED_CODE, SCAN_COPIED_TEXT, SCAN_FILE_CODE, SCAN_TEXT,
+    SCAN_CAMERA_CODE, SCAN_CODE, SCAN_COPIED_CODE, SCAN_COPIED_TEXT, SCAN_FILE_CODE, SCAN_TEXT,
 };
 use rizzy_deck::scan::ScanView;
 use rizzy_deck::services::headless::{Headless, settle};
@@ -158,6 +158,20 @@ fn nothing_that_was_read_is_logged() {
         cx.executor().advance_clock(Duration::from_millis(50));
         is_logged("not a picture")
     });
+
+    settle(cx, "closing", |cx| {
+        if let Some((_, window)) = result(cx) {
+            let _ = cx.update_window(window, |_, window, _| window.remove_window());
+        }
+        cx.run_until_parked();
+        result(cx).is_none()
+    });
+
+    // In front of the camera.
+    let camera = deck_capture::SourceSpec::Camera { id: "test".into() };
+    let frames = app.screens.feed(&camera);
+    frames.send(screens::with_codes(&[wifi]).frame).unwrap();
+    show(cx, SCAN_CAMERA_CODE, &[], &["escape"]);
 
     // It does listen.
     assert!(!LOG.0.lock().unwrap().is_empty());
