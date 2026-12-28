@@ -13,14 +13,14 @@ use super::{
 use crate::shell::APP_ID;
 use deck_capture::CaptureError;
 use deck_clipboard::backend::Backend as ClipboardBackend;
-use deck_core::paths::HOME_ENV;
+use deck_core::paths::{HOME_ENV, Paths};
 use deck_ext::BuiltIn;
 use deck_hotkeys::{BackendKind, DesktopEntry, HotkeyConfig, HotkeyManager};
 use deck_input::layouts::LayoutBackend;
 use deck_input::{InputSimulator, SimulatorOptions, TextOptions, WindowWatcher};
 use deck_recorder::{Ffmpeg, RecorderError, RecorderSettings};
 use deck_routing::{RouterOptions, RoutingBackend};
-use deck_vision::ocr::{Tesseract, TextReader};
+use deck_vision::ocr::{Readers, TextReader};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -165,6 +165,7 @@ impl Backends {
                 Arc::new(capture.with_ffmpeg(move || find_ffmpeg(&recorder.get())));
             Ok(capture)
         };
+        let scan_paths = services.paths.clone();
         let (ai_paths, ai_settings) = (services.paths.clone(), services.settings.clone());
         Self {
             copy_linger: RouterOptions::default().linger,
@@ -196,7 +197,14 @@ impl Backends {
             })),
             macros: Some(Arc::new(ThisComputer)),
             radial: Some(RadialSystem::system()),
-            text_reader: Some(Arc::new(|| Ok(Arc::new(Tesseract::new())))),
+            text_reader: Some(Arc::new(move || {
+                let Paths {
+                    data_dir,
+                    cache_dir,
+                    ..
+                } = &scan_paths;
+                Ok(Arc::new(Readers::of_this_system(data_dir, cache_dir)))
+            })),
             #[cfg(feature = "shazam")]
             songs: Some(SongBackend::system()),
             #[cfg(not(feature = "shazam"))]

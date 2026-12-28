@@ -12,7 +12,10 @@ pub(super) enum Act {
     Deliver(Delivery),
     /// Copies a part of a code.
     Copy(Part),
-    OpenLink,
+    /// Opens the application that the code is for: a browser, a mail program, a map.
+    Open,
+    /// Looks for the number of a product with the search engine of the palette.
+    Search,
     /// Shows the password or the key, or hides it again.
     Reveal(bool),
     /// Shows what is in the code as it is, or no longer.
@@ -27,17 +30,21 @@ pub(super) enum Act {
     ShowCode,
     /// Goes back to the text.
     ShowText,
+    /// Removes the picture from the clipboard history, which it was read from.
+    RemoveEntry,
 }
 
 /// A part of a code to copy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Part {
-    /// All of it.
+    /// All of it, or the most useful of its fields: whom a mail is to, the numbers of a place.
     Whole,
     /// The password of a network, or the key of a one-time password.
     Secret,
     /// The name of a network.
     Network,
+    /// The text of a mail or a message.
+    Body,
 }
 
 /// An action as it is shown.
@@ -97,8 +104,8 @@ pub(super) struct TextSituation {
     pub has_text: bool,
     /// Whether the lines of the picture are kept now; `None` if joining them changes nothing.
     pub keeps_lines: Option<bool>,
-    /// Whether it is still being read.
-    pub is_reading: bool,
+    /// Whether there is a picture that can be read again.
+    pub can_read: bool,
     /// Whether there is a code in the picture, too.
     pub has_code: bool,
 }
@@ -127,7 +134,7 @@ pub(super) fn for_text(now: TextSituation) -> Vec<Item> {
         items.push(SAVE);
     }
     let mut more = Vec::new();
-    if !now.is_reading {
+    if now.can_read {
         let again = "Read Again in\u{2026}";
         more.push(item(Act::ReadAgain, again, Some(&builtin_keys::READ_AGAIN)));
     }
@@ -149,22 +156,21 @@ pub(super) struct CodeSituation {
     pub is_raw: bool,
     /// Whether the picture was read for a text.
     pub has_text: bool,
+    /// Whether the picture is in the clipboard history.
+    pub has_entry: bool,
 }
 
 /// What can be done with a code. The first is what Enter does.
 pub(super) fn for_code(code: &Code, now: CodeSituation) -> Vec<Item> {
     const FIRST: Option<&BuiltinKey> = Some(&builtin_keys::ACCEPT_SCAN);
     const REST: Option<&BuiltinKey> = Some(&builtin_keys::COPY_SCAN_REST);
+    const OPEN: Option<&BuiltinKey> = Some(&builtin_keys::OPEN_SCANNED);
     let copy = |part, title, key| item(Act::Copy(part), title, key);
     let mut items = Vec::new();
     match &code.payload {
         Payload::Link(_) => items.extend([
             copy(Part::Whole, "Copy", FIRST),
-            item(
-                Act::OpenLink,
-                "Open in Browser",
-                Some(&builtin_keys::OPEN_SCANNED_LINK),
-            ),
+            item(Act::Open, "Open in Browser", OPEN),
         ]),
         Payload::Wifi(wifi) if wifi.password.is_some() => {
             items.push(copy(Part::Secret, "Copy Password", FIRST));
@@ -178,6 +184,47 @@ pub(super) fn for_code(code: &Code, now: CodeSituation) -> Vec<Item> {
             copy(Part::Whole, "Copy Whole Link", REST),
         ]),
         Payload::OneTimePassword(_) => items.push(copy(Part::Whole, "Copy Whole Link", FIRST)),
+        Payload::Mail(mail) => {
+            if !mail.to.is_empty() {
+                items.push(copy(Part::Whole, "Copy Address", FIRST));
+            }
+            if !mail.body.is_empty() {
+                let key = if items.is_empty() { FIRST } else { REST };
+                items.push(copy(Part::Body, "Copy Message", key));
+            }
+            // With nothing but a subject, there is nothing else to do.
+            let key = if items.is_empty() { FIRST } else { OPEN };
+            items.push(item(Act::Open, "Write Mail", key));
+        }
+        Payload::Phone(_) => items.extend([
+            copy(Part::Whole, "Copy Number", FIRST),
+            item(Act::Open, "Call", OPEN),
+        ]),
+        Payload::Message(message) => {
+            items.push(copy(Part::Whole, "Copy Number", FIRST));
+            if !message.body.is_empty() {
+                items.push(copy(Part::Body, "Copy Message", REST));
+            }
+            items.push(item(Act::Open, "Write Message", OPEN));
+        }
+        Payload::Place(place) => {
+            let title = match place.is_only_named() {
+                true => "Copy",
+                false => "Copy Coordinates",
+            };
+            items.push(copy(Part::Whole, title, FIRST));
+            items.push(item(Act::Open, "Open in Maps", OPEN));
+        }
+        Payload::Contact(_) | Payload::Event(_) => {
+            items.extend([copy(Part::Whole, "Copy", FIRST), SAVE]);
+        }
+        Payload::Product(_) => items.extend([
+            copy(Part::Whole, "Copy", FIRST),
+            item(Act::Search, "Search the Web", OPEN),
+        ]),
+        // It may open any program with anything, so there is no way to do it.
+        Payload::Address { .. } => items.push(copy(Part::Whole, "Copy", FIRST)),
+        Payload::Binary => items.push(Item { key: FIRST, ..SAVE }),
         Payload::Text(_) => {
             items.extend(deliveries(now.delivery));
             items.push(SAVE);
@@ -188,7 +235,7 @@ pub(super) fn for_code(code: &Code, now: CodeSituation) -> Vec<Item> {
     let has_field = match &code.payload {
         Payload::Wifi(wifi) => wifi.password.is_some(),
         Payload::OneTimePassword(otp) => otp.key.is_some(),
-        Payload::Link(_) | Payload::Text(_) => false,
+        _ => false,
     };
     if has_field && !now.is_raw {
         let (title, act) = match (&code.payload, now.is_revealed) {
@@ -199,16 +246,26 @@ pub(super) fn for_code(code: &Code, now: CodeSituation) -> Vec<Item> {
         };
         looks.push(item(act, title, Some(&builtin_keys::SHOW_SCANNED_SECRET)));
     }
-    let raw = match now.is_raw {
-        true => "Hide Raw",
-        false => "Show Raw",
-    };
-    let raw_key = Some(&builtin_keys::SHOW_RAW);
-    looks.push(item(Act::ShowRaw(!now.is_raw), raw, raw_key));
+    // The bytes are shown as they are already.
+    if code.payload != Payload::Binary {
+        let raw = match now.is_raw {
+            true => "Hide Raw",
+            false => "Show Raw",
+        };
+        let raw_key = Some(&builtin_keys::SHOW_RAW);
+        looks.push(item(Act::ShowRaw(!now.is_raw), raw, raw_key));
+    }
     if now.has_text {
         looks.push(item(Act::ShowText, "Back to the Text", None));
     }
-    looks[0].starts_group = true;
+    // Whoever sees the picture there can sign in with it.
+    if now.has_entry && matches!(code.payload, Payload::OneTimePassword(_)) {
+        let title = "Remove This Picture from the History";
+        looks.push(item(Act::RemoveEntry, title, None));
+    }
+    if let Some(first) = looks.first_mut() {
+        first.starts_group = true;
+    }
     items.extend(looks);
     items
 }
@@ -224,7 +281,7 @@ mod tests {
             text: text.to_owned(),
             bytes: Vec::new(),
             corners: Vec::new(),
-            payload: Payload::parse(text),
+            payload: Payload::of(Format::QrCode, text, text.as_bytes()),
         }
     }
 
@@ -237,6 +294,7 @@ mod tests {
         is_revealed: false,
         is_raw: false,
         has_text: false,
+        has_entry: false,
     };
 
     #[test]
@@ -248,12 +306,22 @@ mod tests {
             "otpauth://totp/A:b?secret=ABCD",
             "otpauth-migration://offline?data=x",
             "plain",
+            "mailto:a@example.org?body=x",
+            "mailto:?body=x",
+            "mailto:?subject=x",
+            "tel:12",
+            "sms:12?body=x",
+            "geo:1,2",
+            "MECARD:N:x;;",
+            "BEGIN:VEVENT\nSUMMARY:x",
+            "steam://run/1",
+            "a\0b",
         ];
         let text = TextSituation {
             delivery: Delivery::Paste,
             has_text: true,
             keeps_lines: Some(true),
-            is_reading: false,
+            can_read: true,
             has_code: true,
         };
         let lists = (texts.iter().map(|text| for_code(&code(text), NOW))).chain([for_text(text)]);
@@ -293,8 +361,41 @@ mod tests {
             of("otpauth-migration://offline?data=x"),
             ["Copy Whole Link", "Show Raw"]
         );
-        // It may open another program, so there is no way to open it.
-        assert!(!of("steam://run/1").contains(&"Open in Browser"));
+        for (text, expected) in [
+            ("steam://run/1", &["Copy", "Show Raw"][..]),
+            ("a\0b", &["Save as File\u{2026}"]),
+            ("tel:12", &["Copy Number", "Call", "Show Raw"]),
+            (
+                "mailto:a@example.org?body=x",
+                &["Copy Address", "Copy Message", "Write Mail", "Show Raw"],
+            ),
+            (
+                "sms:12?body=x",
+                &["Copy Number", "Copy Message", "Write Message", "Show Raw"],
+            ),
+            ("geo:1,2", &["Copy Coordinates", "Open in Maps", "Show Raw"]),
+            (
+                "MECARD:N:x;;",
+                &["Copy", "Save as File\u{2026}", "Show Raw"],
+            ),
+        ] {
+            assert_eq!(of(text), expected);
+        }
+    }
+
+    #[test]
+    fn a_setup_key_can_be_removed_from_the_history() {
+        let now = CodeSituation {
+            has_entry: true,
+            ..NOW
+        };
+        let has_it = |text: &str, now| {
+            let items = for_code(&code(text), now);
+            items.iter().any(|item| item.act == Act::RemoveEntry)
+        };
+        let setup = "otpauth://totp/A:b?secret=ABCD";
+        assert!(has_it(setup, now) && has_it("otpauth-migration://offline?data=x", now));
+        assert!(!has_it(setup, NOW) && !has_it("plain", now));
     }
 
     #[test]
@@ -303,11 +404,11 @@ mod tests {
             delivery: Delivery::Copy,
             has_text: false,
             keeps_lines: None,
-            is_reading: false,
+            can_read: true,
             has_code: false,
         };
         assert_eq!(titles(&for_text(now)), ["Read Again in\u{2026}"]);
-        now.is_reading = true;
+        now.can_read = false;
         assert!(for_text(now).is_empty());
     }
 }

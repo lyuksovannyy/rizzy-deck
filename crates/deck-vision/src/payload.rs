@@ -1,12 +1,18 @@
 //! What is in a code.
 //!
-//! A link, a Wi-Fi network and a one-time password are told apart; everything else is text for now,
-//! including mail addresses, phone numbers, contacts and addresses that open another application.
+//! Only the usual forms are told apart. Anything else is text, and so is what is too damaged to be of use.
 
+mod card;
+mod message;
+
+pub use card::{Contact, Event};
+pub use message::{Mail, Message, Phone, Place};
+
+use crate::codes::Format;
 use std::fmt;
 
 /// The contents of a code, by what one does with it.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq)]
 pub enum Payload {
     /// A web address.
     Link(Link),
@@ -14,6 +20,27 @@ pub enum Payload {
     Wifi(Wifi),
     /// What an authenticator needs to make one-time passwords.
     OneTimePassword(OneTimePassword),
+    /// A mail to write.
+    Mail(Mail),
+    /// A number to call.
+    Phone(Phone),
+    /// A short message to write.
+    Message(Message),
+    /// A place.
+    Place(Place),
+    /// A person or a company.
+    Contact(Contact),
+    /// Something in a calendar.
+    Event(Event),
+    /// The number of a product, from its barcode.
+    Product(String),
+    /// An address that opens another application. Which one, and what happens there, nobody knows here.
+    Address {
+        /// What it begins with, such as "steam".
+        scheme: String,
+    },
+    /// No text at all; see [`Code::bytes`](crate::codes::Code::bytes).
+    Binary,
     /// Anything else, as it is in [`Code::text`](crate::codes::Code::text).
     Text(String),
 }
@@ -25,18 +52,49 @@ impl fmt::Debug for Payload {
             Self::Link(_) => "Link(..)",
             Self::Wifi(_) => "Wifi(..)",
             Self::OneTimePassword(_) => "OneTimePassword(..)",
+            Self::Mail(_) => "Mail(..)",
+            Self::Phone(_) => "Phone(..)",
+            Self::Message(_) => "Message(..)",
+            Self::Place(_) => "Place(..)",
+            Self::Contact(_) => "Contact(..)",
+            Self::Event(_) => "Event(..)",
+            Self::Product(_) => "Product(..)",
+            Self::Address { .. } => "Address(..)",
+            Self::Binary => "Binary",
             Self::Text(_) => "Text(..)",
         })
     }
 }
 
 impl Payload {
+    /// Finds out what a code of this kind has in it. `bytes` are those of the code itself, if they are
+    /// known, and otherwise those of `text`.
+    pub fn of(format: Format, text: &str, bytes: &[u8]) -> Self {
+        if format.is_product() {
+            Self::Product(text.to_owned())
+        } else if is_binary(text, bytes) {
+            Self::Binary
+        } else {
+            Self::parse(text)
+        }
+    }
+
     /// Finds out what the text of a code is.
     pub fn parse(text: &str) -> Self {
         let trimmed = text.trim();
         (Link::parse(trimmed).map(Self::Link))
             .or_else(|| Wifi::parse(trimmed).map(Self::Wifi))
             .or_else(|| OneTimePassword::parse(trimmed).map(Self::OneTimePassword))
+            .or_else(|| Mail::parse(trimmed).map(Self::Mail))
+            .or_else(|| Phone::parse(trimmed).map(Self::Phone))
+            .or_else(|| Message::parse(trimmed).map(Self::Message))
+            .or_else(|| Place::parse(trimmed).map(Self::Place))
+            .or_else(|| Contact::parse(trimmed).map(Self::Contact))
+            .or_else(|| Event::parse(trimmed).map(Self::Event))
+            .or_else(|| {
+                let scheme = message::other_scheme(trimmed)?.to_owned();
+                Some(Self::Address { scheme })
+            })
             .unwrap_or_else(|| Self::Text(text.to_owned()))
     }
 
@@ -44,11 +102,18 @@ impl Payload {
     /// before it is asked for nor kept in a history.
     pub fn is_secret(&self) -> bool {
         match self {
-            Self::Link(_) | Self::Text(_) => false,
             Self::Wifi(wifi) => wifi.password.is_some(),
             Self::OneTimePassword(_) => true,
+            _ => false,
         }
     }
+}
+
+/// Whether the bytes are no text. A text in an old encoding is one if it makes sense.
+fn is_binary(text: &str, bytes: &[u8]) -> bool {
+    let is_odd = |c: char| c.is_control() && !matches!(c, '\t' | '\n' | '\r') || c == '\u{fffd}';
+    // Some texts for machines have control characters between their fields, but never this one.
+    text.contains('\0') || std::str::from_utf8(bytes).is_err() && text.contains(is_odd)
 }
 
 /// A password or key.
@@ -812,10 +877,6 @@ mod tests {
             "https://a b",
             "https://a\u{1}b",
             "example.org",
-            "steam://run/1",
-            "javascript:alert(1)",
-            "file:///etc/passwd",
-            "mailto:a@b.example",
             "",
             " ",
         ] {
@@ -953,6 +1014,27 @@ mod tests {
     }
 
     #[test]
+    fn the_kind_of_code_and_its_bytes_count_too() {
+        let product = Payload::of(Format::Ean13, "4006381333931", b"4006381333931");
+        assert!(product == Payload::Product("4006381333931".into()));
+        let of = |text: &str, bytes: &[u8]| Payload::of(Format::QrCode, text, bytes);
+        for (text, bytes) in [
+            ("a\0b", &b"a\0b"[..]),
+            ("\u{8}\u{96}\u{1}", b"\x08\x96\x01"),
+            ("\u{fffd}x", b"\xffx"),
+        ] {
+            assert!(of(text, bytes) == Payload::Binary, "{bytes:?}");
+        }
+        for (text, bytes) in [
+            // From before Unicode.
+            ("caf\u{e9}\n", &b"caf\xe9\n"[..]),
+            ("[)>\u{1e}06\u{1d}1P", b"[)>\x1e06\x1d1P"),
+        ] {
+            assert!(of(text, bytes) == Payload::Text(text.into()), "{bytes:?}");
+        }
+    }
+
+    #[test]
     fn nothing_is_shown_in_a_log() {
         for text in [
             "https://hunter2.example/hunter2",
@@ -960,6 +1042,12 @@ mod tests {
             "WIFI:S:hunter2;P:hunter2;;",
             "otpauth://totp/hunter2:hunter2?secret=HUNTER2&algorithm=hunter2",
             "hunter2",
+            "mailto:hunter2@example.org",
+            "sms:123:hunter2",
+            "geo:0,0?q=hunter2",
+            "MECARD:N:hunter2;;",
+            "BEGIN:VEVENT\nSUMMARY:hunter2",
+            "hunter2://hunter2",
         ] {
             let payload = Payload::parse(text);
             let mut shown = format!("{payload:?}");
@@ -969,7 +1057,9 @@ mod tests {
                 Payload::OneTimePassword(code) => {
                     shown += &format!("{code:?} {:?} {:?}", code.key, code.link)
                 }
-                Payload::Text(_) => {}
+                Payload::Mail(mail) => shown += &format!("{mail:?}"),
+                Payload::Contact(contact) => shown += &format!("{contact:?}"),
+                _ => {}
             }
             assert!(!shown.to_lowercase().contains("hunter2"), "{shown}");
         }

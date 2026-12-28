@@ -1050,7 +1050,7 @@ fn commands_have_icons_and_titles_in_one_style(cx: &mut TestAppContext) {
     for command in commands {
         let (id, title) = (&command.id, &command.title);
         let small = [
-            "a", "an", "and", "by", "from", "in", "of", "on", "or", "the", "to",
+            "a", "an", "and", "by", "from", "in", "of", "on", "or", "the", "to", "with",
         ];
         for (index, word) in title.split(' ').enumerate() {
             let is_small = index > 0 && small.contains(&word);

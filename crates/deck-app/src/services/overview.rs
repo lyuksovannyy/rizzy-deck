@@ -66,6 +66,10 @@ fn scan_state(engine: Result<EngineStatus, OcrError>, languages: &[Tag]) -> Stat
         Ok(engine) => engine,
         Err(error) => return needs(&error.to_string()),
     };
+    let name = engine.engine_names();
+    if languages.is_empty() && engine.finds_languages {
+        return working(format!("Codes and text are read. Text through {name}."));
+    }
     if languages.is_empty() {
         return needs("codes can be read. For text, choose the languages to read on the page Scan");
     }
@@ -75,7 +79,6 @@ fn scan_state(engine: Result<EngineStatus, OcrError>, languages: &[Tag]) -> Stat
         let missing = names_of(&missing);
         return needs(&format!("the data to read {missing} is not installed"));
     }
-    let name = engine.engine.name();
     let read = format!(
         "Codes, and text in {}, are read. Text through {name}.",
         names_of(&ready)

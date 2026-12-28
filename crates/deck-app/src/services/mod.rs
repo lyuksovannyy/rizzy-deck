@@ -115,7 +115,9 @@ pub use rates::{FetchNow, RateCredit, RatesReport, SourceReport, rate_credits};
 pub use recorder::{Recorder, Use, ffmpeg_command, is_matched, pictures_of, split_source};
 pub use routes::{EFFECTS_DELAY_MS, RouteError, RouteHealth, RouteInfo, RouteMeters, Routes};
 pub use routing::{PlayingApp, Routing, RoutingServiceError};
-pub use scan::{Reading, SCAN_THREAD, Scan, ScanError, ScanJob, ScanSettings};
+pub use scan::{
+    Download, Reading, SCAN_THREAD, Scan, ScanError, ScanJob, ScanSettings, ScanSource,
+};
 pub(crate) use scan::{can_mark_secrets, deliver_read, deliver_secret, line_count, names_of};
 pub(crate) use shortcuts::shortcut_names;
 pub use shortcuts::{
@@ -199,7 +201,7 @@ pub enum Request {
     },
     /// Open the settings, at a setting if one is given.
     OpenSetting(Option<String>),
-    /// Read a text or a code on the screen.
+    /// Read a text or a code, on the screen or in another picture.
     Scan(ScanJob),
     /// Recognize a song that plays.
     RecognizeSong(SongJob),

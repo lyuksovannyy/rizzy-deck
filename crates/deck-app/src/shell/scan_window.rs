@@ -14,9 +14,6 @@ use gpui_kit::*;
 /// The size, in design pixels.
 const SIZE: (f32, f32) = (640.0, 440.0);
 
-/// What the file is called unless the user names it.
-const FILE: &str = "Scanned text.txt";
-
 pub(super) const POPUP: Popup = Popup {
     name: "the scan result",
     title: "Rizzy Deck scan result",
@@ -48,21 +45,21 @@ pub(super) fn hide(cx: &mut App) {
     palette_window::hide_popup(POPUP, cx);
 }
 
-/// Asks for a file and writes the text into it.
+/// Asks for a file and writes what was read into it.
 fn save(session: Session, cx: &mut App) {
-    let Some(text) = session.to_save(cx) else {
+    let Some((name, contents)) = session.file(cx) else {
         return;
     };
     hide(cx);
     let services = Services::global(cx).clone();
     let folder = std::env::home_dir().unwrap_or_default();
-    let answer = cx.prompt_for_new_path(&folder, Some(FILE));
+    let answer = cx.prompt_for_new_path(&folder, Some(name));
     cx.spawn(async move |cx| {
         let problem = match answer.await {
             Ok(Ok(Some(file))) => {
-                let write = move || deck_core::fs::write_atomic(&file, text);
+                let write = move || deck_core::fs::write_atomic(&file, contents);
                 match cx.background_spawn(async move { write() }).await {
-                    Ok(()) => return services.notify.success("The text is saved", ""),
+                    Ok(()) => return services.notify.success("The file is saved", ""),
                     Err(error) => Some(format!("Not saved: {}", sentence(&error.to_string()))),
                 }
             }

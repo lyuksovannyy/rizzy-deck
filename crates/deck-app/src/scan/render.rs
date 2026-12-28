@@ -63,7 +63,9 @@ impl ScanView {
             Wanted::Text => {
                 let about = match &self.session.text {
                     TextState::Read { result, .. } => {
-                        format!("{} \u{b7} {}", names_of(&result.used), result.engine.name())
+                        let parts = [names_of(&result.used), result.engine_names()];
+                        let parts = parts.into_iter().filter(|part| !part.is_empty());
+                        parts.collect::<Vec<_>>().join(" \u{b7} ")
                     }
                     _ => names_of(&self.session.languages),
                 };
@@ -82,7 +84,7 @@ impl ScanView {
             },
         };
         let view = cx.weak_entity();
-        let again = (self.session.wanted == Wanted::Text && !self.is_reading()).then(|| {
+        let again = (self.session.wanted == Wanted::Text && self.can_read_again()).then(|| {
             picker_button(
                 "scan-languages",
                 Button::new("read-again")
@@ -516,7 +518,7 @@ impl ScanView {
     fn render_code(&self, code: &Code, cx: &App) -> impl IntoElement + use<> {
         let tokens = cx.tokens();
         let mono = cx.theme().mono_font_family.clone();
-        let is_warning = matches!(code.payload, Payload::Link(_));
+        let is_warning = matches!(code.payload, Payload::Link(_) | Payload::Address { .. });
         let notes: Vec<_> = (facts::notes(code).into_iter().enumerate())
             .map(|(index, words)| {
                 div()
@@ -565,17 +567,22 @@ impl ScanView {
                     )
                     .into_any_element()
             }
-            Payload::Text(words) => {
-                let words = SharedString::from(visible(words));
+            Payload::Text(_) | Payload::Product(_) | Payload::Address { .. } | Payload::Binary => {
+                let is_binary = code.payload == Payload::Binary;
+                let words = SharedString::from(match is_binary {
+                    true => facts::bytes(code),
+                    false => visible(&code.text),
+                });
                 div()
                     .id("scan-text")
                     .role(Role::Label)
                     .aria_label(words.clone())
                     .test_support()
+                    .when(is_binary, |this| this.font_family(mono))
                     .child(words)
                     .into_any_element()
             }
-            Payload::Wifi(_) | Payload::OneTimePassword(_) => self.render_facts(code, cx),
+            _ => self.render_facts(code, cx),
         };
         div()
             .flex()
@@ -659,7 +666,12 @@ impl ScanView {
             return line(words.into(), Role::Alert, tokens.warning);
         }
         let mut words = String::new();
-        if self.session.wanted == Wanted::Text && !self.shown.is_empty() && self.editor.is_none() {
+        if self.is_removed && self.session.wanted == Wanted::Code {
+            words = "The picture is no longer in the clipboard history.".to_owned();
+        } else if self.session.wanted == Wanted::Text
+            && !self.shown.is_empty()
+            && self.editor.is_none()
+        {
             words = line_count(&self.shown);
             if !self.doubtful.is_empty() {
                 words.push_str(". Underlined words may be wrong.");

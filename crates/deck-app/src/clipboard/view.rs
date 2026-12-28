@@ -9,8 +9,8 @@ use super::preview::{CODE, FullImage, PADDING, Preview, Shown, decode, outline_o
 use super::spoiler::{Veil, dots_in, spoiler};
 use crate::builtin_keys::{self, BuiltinKey, Where};
 use crate::services::{
-    ClipboardSettings, Delivery, Form, Request, ServiceId, Services, deliver_entries,
-    describe_pause, sentence,
+    ClipboardSettings, Delivery, Form, Request, ScanJob, ScanSource, ServiceId, Services,
+    deliver_entries, describe_pause, sentence,
 };
 use crate::shell::page_width;
 use crate::theme::{self, ActiveTokens as _, radius, text, u};
@@ -1027,6 +1027,16 @@ impl HistoryView {
                     Ok(()) if self.mode == Mode::Popup => cx.emit(HistoryEvent::Dismiss),
                     Ok(()) => {}
                     Err(error) => self.fail(&unopened(error)),
+                }
+            }
+            Act::Scan(wanted) => {
+                if let [entry] = &targets[..] {
+                    let job = ScanJob::of(wanted, ScanSource::Entry(entry.id));
+                    Services::global(cx).request(Request::Scan(job));
+                    // The result has a window of its own, which would close this one anyway.
+                    if self.mode == Mode::Popup {
+                        cx.emit(HistoryEvent::Dismiss);
+                    }
                 }
             }
             Act::EditText(id) => {

@@ -45,7 +45,8 @@
 //! | all | ffmpeg child process | ffmpeg child process | Linux grabbers run here |
 //!
 //! [`Capture::still`] takes a single picture of the screen: from KWin or the Screenshot portal on Wayland,
-//! from the X server on X11, and on Windows and macOS not yet.
+//! from the X server on X11, and through the capture of displays on Windows and macOS, where it was not run
+//! yet.
 //!
 //! On Wayland an application cannot list displays and windows. The listing then has one entry each
 //! that opens the system's picker ([`SourceSpec::Picker`]), and the choice is remembered on disk.
@@ -133,11 +134,11 @@ trait Platform {
         spec: &SourceSpec,
         options: &CaptureOptions,
     ) -> Result<FfmpegInput, CaptureError>;
-    /// See [`Capture::can_take_still`]. Not written for Windows and macOS yet.
+    /// See [`Capture::can_take_still`].
     fn can_take_still(&self) -> Result<(), CaptureError> {
         Err(deck_core::platform::PlatformError::unsupported(
             "Taking a picture of the screen",
-            "this version can do it on Linux only",
+            "it is made for Windows, macOS and Linux",
         )
         .into())
     }
@@ -290,9 +291,8 @@ impl Capture {
     /// One picture of the screen the user is at, without the mouse pointer. Blocks, for at most `timeout`:
     /// the desktop may ask for permission or let the user select an area, so call it on a worker thread.
     ///
-    /// Wayland takes KWin or the Screenshot portal, X11 the screen that the pointer is on. On Windows and
-    /// macOS it is [`CaptureError::Unsupported`] so far. If the user says no, that is
-    /// [`CaptureError::refusal`], and nothing else is tried.
+    /// Wayland takes KWin or the Screenshot portal; X11, Windows and macOS the screen that the pointer is on.
+    /// If the user says no, that is [`CaptureError::refusal`], and nothing else is tried.
     pub fn still(&self, request: &StillRequest, timeout: Duration) -> Result<Still, CaptureError> {
         self.platform().still(request, timeout)
     }

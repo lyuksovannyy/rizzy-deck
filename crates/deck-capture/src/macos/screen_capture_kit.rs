@@ -7,9 +7,10 @@
 use super::{Handover, Picture, duration, frame_duration, parts};
 use crate::convert::Layout;
 use crate::error::CaptureError;
-use crate::ffmpeg::FfmpegInput;
+use crate::ffmpeg::{Area, FfmpegInput};
 use crate::mac_geometry::{Placement, Rect, display_names, display_scale, window_scale};
 use crate::source::{CaptureOptions, CaptureSource, Size, SourceSpec, match_window};
+use crate::still::{ScreenPlace, Still, StillRequest, first_frame, screen_at};
 use crate::stream::{Backend, CaptureStream, Sink, StopSignal, spawn};
 use block2::RcBlock;
 use deck_core::media::{LossySender, lossy_channel};
@@ -17,11 +18,11 @@ use dispatch2::{DispatchQueue, DispatchQueueAttr};
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject};
 use objc2::{AnyThread, DefinedClass, define_class, msg_send, sel};
-use objc2_core_foundation::{CFDictionary, CGRect};
+use objc2_core_foundation::{CFDictionary, CGPoint, CGRect};
 use objc2_core_graphics::{
-    CGDirectDisplayID, CGDisplayCopyDisplayMode, CGDisplayIsBuiltin, CGDisplayMode,
-    CGDisplayModelNumber, CGDisplaySerialNumber, CGDisplayVendorNumber, CGError,
-    CGGetActiveDisplayList, CGMainDisplayID, CGPreflightScreenCaptureAccess,
+    CGDirectDisplayID, CGDisplayBounds, CGDisplayCopyDisplayMode, CGDisplayIsBuiltin,
+    CGDisplayMode, CGDisplayModelNumber, CGDisplaySerialNumber, CGDisplayVendorNumber, CGError,
+    CGEvent, CGGetActiveDisplayList, CGMainDisplayID, CGPreflightScreenCaptureAccess,
     CGRectMakeWithDictionaryRepresentation, CGRequestScreenCaptureAccess, CGWindowID,
     CGWindowListCopyWindowInfo, CGWindowListOption, kCGColorSpaceSRGB,
 };
@@ -306,31 +307,82 @@ pub(super) fn open_display(
 ) -> Result<CaptureStream, CaptureError> {
     let id = id.to_owned();
     open(options, Layout::Bgrx, move || {
+        let number = active_displays().into_iter().find(|(_, name)| *name == id);
+        let number = number.map(|(number, _)| number);
         let missing = || CaptureError::NotFound(format!("the display {id}"));
-        let number = active_displays()
-            .into_iter()
-            .find(|(_, name)| *name == id)
-            .ok_or_else(missing)?
-            .0;
-        let content = content(true)?;
-        let display = displays(&content)
-            .into_iter()
-            .find(|display| display.number == number)
-            .ok_or_else(missing)?;
-        // SAFETY: a valid display and an empty list.
-        let filter = unsafe {
-            SCContentFilter::initWithDisplay_excludingWindows(
-                SCContentFilter::alloc(),
-                &display.display,
-                &NSArray::new(),
-            )
-        };
-        Ok(Target {
-            filter,
-            size: display.area.pixels(display.scale),
-            window: None,
-        })
+        whole_display(number.ok_or_else(missing)?, false)?.ok_or_else(missing)
     })
+}
+
+/// What captures a display, if there still is one with this number. Without the windows of this process if
+/// it `hides_ours`.
+fn whole_display(
+    number: CGDirectDisplayID,
+    hides_ours: bool,
+) -> Result<Option<Target>, CaptureError> {
+    let content = content(true)?;
+    let mut displays = displays(&content).into_iter();
+    let Some(display) = displays.find(|it| it.number == number) else {
+        return Ok(None);
+    };
+    let ours = i64::from(std::process::id());
+    // SAFETY: plain properties of valid objects. An empty list leaves nothing out.
+    let filter = unsafe {
+        let applications = match hides_ours {
+            true => content.applications().to_vec(),
+            false => Vec::new(),
+        };
+        let ours: Vec<_> = (applications.into_iter())
+            .filter(|application| i64::from(application.processID()) == ours)
+            .collect();
+        SCContentFilter::initWithDisplay_excludingApplications_exceptingWindows(
+            SCContentFilter::alloc(),
+            &display.display,
+            &NSArray::from_retained_slice(&ours),
+            &NSArray::new(),
+        )
+    };
+    Ok(Some(Target {
+        filter,
+        size: display.area.pixels(display.scale),
+        window: None,
+    }))
+}
+
+/// One picture of the display that the pointer is on. The permission is asked for the first time, and holds
+/// from the next start of the program on.
+pub(super) fn still(request: &StillRequest, timeout: Duration) -> Result<Still, CaptureError> {
+    let displays = active_displays();
+    let main = CGMainDisplayID();
+    let area = |number| {
+        let area = rect(CGDisplayBounds(number));
+        Area {
+            x: area.x as i32,
+            y: area.y as i32,
+            size: area.pixels(1.0),
+        }
+    };
+    let screens: Vec<_> = (displays.iter())
+        .map(|&(number, _)| (area(number), number == main))
+        .collect();
+    let event = CGEvent::new(None);
+    let at = event.map_or_else(CGPoint::default, |event| CGEvent::location(Some(&event)));
+    // Both begin at the upper left corner of the main display.
+    let index = screen_at(&screens, (at.x.floor() as i32, at.y.floor() as i32));
+    let missing = || CaptureError::NotFound("a display".into());
+    let index = index.ok_or_else(missing)?;
+    let (number, corner) = (displays[index].0, (screens[index].0.x, screens[index].0.y));
+    let hides_ours = request.hide_own_windows;
+    let frame = first_frame(timeout, |options| {
+        open(options, Layout::Bgrx, move || {
+            whole_display(number, hides_ours)?.ok_or_else(missing)
+        })
+    })?;
+    let screen = ScreenPlace {
+        corner: Some(corner),
+        ..ScreenPlace::named(number.to_string())
+    };
+    Ok(Still::of_screen(frame, Some(screen)))
 }
 
 pub(super) fn open_window(

@@ -15,6 +15,16 @@ pub(crate) fn wayland_display(name: &str, cx: &App) -> Option<gpui_kit::DisplayI
     Some(display.id())
 }
 
+/// The display with the number that Core Graphics has for it, or else the primary one. Where it is does not
+/// tell: GPUI says of every display that it begins at 0, 0 (gpui-fast-macos 0.1.24).
+#[cfg(target_os = "macos")]
+pub(crate) fn mac_display(number: &str, cx: &App) -> Option<Rc<dyn PlatformDisplay>> {
+    let number: Option<u64> = number.parse().ok();
+    let displays = cx.displays().into_iter();
+    let mut there = displays.filter(|display| Some(u64::from(display.id())) == number);
+    there.next().or_else(|| cx.primary_display())
+}
+
 /// The display with this point of the desktop, in GPUI's pixels, or else the primary one. Not for Wayland.
 pub(crate) fn display_at(at: Option<(f64, f64)>, cx: &App) -> Option<Rc<dyn PlatformDisplay>> {
     let displays = cx.displays();

@@ -10,6 +10,7 @@ mod mf_api;
 use crate::error::CaptureError;
 use crate::ffmpeg::FfmpegInput;
 use crate::source::{CaptureOptions, SourceListing, SourceSpec};
+use crate::still::{ScreenPlace, Still, StillRequest, first_frame};
 use crate::stream::CaptureStream;
 use crate::{Platform, unsupported};
 use std::time::Duration;
@@ -24,7 +25,7 @@ impl Platform for WindowsPlatform {
         let mut listing = SourceListing::default();
         listing.add(desktop::displays());
         listing.add(desktop::windows());
-        listing.add(media_foundation::cameras());
+        listing.add_cameras(media_foundation::cameras());
         listing
     }
 
@@ -54,6 +55,25 @@ impl Platform for WindowsPlatform {
             SourceSpec::Camera { id } => media_foundation::ffmpeg_input(id, options),
             _ => Err(unsupported("this kind of source")),
         }
+    }
+
+    fn can_take_still(&self) -> Result<(), CaptureError> {
+        Ok(())
+    }
+
+    /// Windows has no tool to select an area that would tell us about it, and our own windows are in the
+    /// picture until they are gone.
+    fn still(&self, _: &StillRequest, timeout: Duration) -> Result<Still, CaptureError> {
+        let monitor = desktop::monitor_of_pointer()?;
+        let (id, corner) = (monitor.id(), monitor.corner());
+        let frame = first_frame(timeout, |options| {
+            graphics_capture::open_display(&id, options)
+        })?;
+        let screen = ScreenPlace {
+            corner: Some(corner),
+            ..ScreenPlace::named(id)
+        };
+        Ok(Still::of_screen(frame, Some(screen)))
     }
 }
 
