@@ -149,6 +149,12 @@ pub enum CliError {
     NotUnicode,
 }
 
+/// The files that these addresses name, without those of something else.
+pub(crate) fn files_of_urls(urls: &[String]) -> Vec<PathBuf> {
+    let files = urls.iter().map(|url| file_of_url(OsStr::new(url)));
+    files.flatten().collect()
+}
+
 /// The file that "file:///home/you/a%20b.png" names.
 fn file_of_url(url: &OsStr) -> Option<PathBuf> {
     let url = url.to_str().filter(|url| is_file_url(url))?;

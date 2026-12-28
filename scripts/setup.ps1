@@ -459,8 +459,92 @@ function Remove-UserCopy {
         Say "  > Remove-Item ""$file"""
         if (-not $DryRun -and (Test-Path $file)) { Remove-Item $file -Force }
     }
+    Remove-OpenWith
     foreach ($empty in (Join-Path $folder "licenses"), $folder) {
         if (-not $DryRun -and (Test-Path $empty) -and -not (Get-ChildItem $empty -Force)) { Remove-Item $empty }
+    }
+}
+
+# What packaging\windows\associations.iss has for all users, for this one: Rizzy Deck is listed under "Open with"
+# and becomes the default for nothing. The same extensions, which a test compares.
+$extensions = @(
+    "png", "apng", "jpg", "jpeg", "jpe", "jfif", "webp", "gif", "bmp", "dib", "tiff", "tif", "svg", "heic",
+    "heif", "avif", "jxl", "mp4", "m4v", "3gp", "mov", "qt", "mkv", "webm", "avi", "ts", "m2ts", "mts",
+    "mpg", "mpeg", "vob", "ogv", "wmv", "flv", "mp3", "wav", "flac", "ogg", "oga", "opus", "m4a", "m4b",
+    "aac", "aiff", "aif", "wma"
+)
+$progId = "RizzyDeck.Media"
+$classes = "HKCU:\Software\Classes"
+$ownKey = "HKCU:\Software\rizzy-deck"
+$registered = "HKCU:\Software\RegisteredApplications"
+
+# Writes a value unless it is there. The name "" is the value of the key itself.
+function Set-RegistryText($key, $name, $text) {
+    $item = Get-Item -LiteralPath $key -ErrorAction SilentlyContinue
+    if ($item -and "$($item.GetValue($name))" -ceq $text -and $null -ne $item.GetValue($name)) { return $false }
+    if (-not $DryRun) {
+        if (-not $item) { $item = New-Item -Path $key -Force }
+        $shown = if ($name) { $name } else { "(default)" }
+        Set-ItemProperty -LiteralPath $key -Name $shown -Value $text -Type String
+    }
+    return $true
+}
+
+function Add-OpenWith {
+    $texts = @(
+        @("$classes\$progId", "", "Media File"),
+        @("$classes\$progId\DefaultIcon", "", "$program,0"),
+        @("$classes\$progId\shell\open", "FriendlyAppName", "Rizzy Deck"),
+        @("$classes\$progId\shell\open\command", "", """$program"" open ""%1"""),
+        @("$ownKey\Capabilities", "ApplicationName", "Rizzy Deck"),
+        @("$ownKey\Capabilities", "ApplicationDescription", "Shows pictures, videos and sounds")
+    )
+    foreach ($extension in $extensions) {
+        $texts += , @("$classes\.$extension\OpenWithProgids", $progId, "")
+        $texts += , @("$ownKey\Capabilities\FileAssociations", ".$extension", $progId)
+    }
+    # The last one, as it makes the others count.
+    $texts += , @($registered, "Rizzy Deck", "Software\rizzy-deck\Capabilities")
+    $changed = $false
+    foreach ($text in $texts) { $changed = (Set-RegistryText $text[0] $text[1] $text[2]) -or $changed }
+    if ($changed) {
+        Say "  > list Rizzy Deck under ""Open with"" for $($extensions.Count) kinds of files (in $classes)"
+        Send-AssociationsChanged
+    }
+    return $changed
+}
+
+function Remove-OpenWith {
+    Say "  > remove Rizzy Deck from ""Open with"" (in $classes)"
+    if ($DryRun) { return }
+    Remove-ItemProperty -LiteralPath $registered -Name "Rizzy Deck" -ErrorAction SilentlyContinue
+    foreach ($extension in $extensions) {
+        $key = "$classes\.$extension\OpenWithProgids"
+        Remove-ItemProperty -LiteralPath $key -Name $progId -ErrorAction SilentlyContinue
+        # Those that this script made, if nobody else has put something there.
+        foreach ($empty in $key, "$classes\.$extension") {
+            $item = Get-Item -LiteralPath $empty -ErrorAction SilentlyContinue
+            if ($item -and $item.ValueCount -eq 0 -and $item.SubKeyCount -eq 0) { Remove-Item -LiteralPath $empty }
+        }
+    }
+    foreach ($key in "$classes\$progId", $ownKey) {
+        if (Test-Path -LiteralPath $key) { Remove-Item -LiteralPath $key -Recurse -Force }
+    }
+    Send-AssociationsChanged
+}
+
+# Tells the Explorer. Without it, it finds out after the next login.
+function Send-AssociationsChanged {
+    if ($DryRun) { return }
+    try {
+        $shell = Add-Type -PassThru -Namespace RizzyDeck -Name Shell -MemberDefinition @"
+[System.Runtime.InteropServices.DllImport("shell32.dll")]
+public static extern void SHChangeNotify(int eventId, uint flags, System.IntPtr item1, System.IntPtr item2);
+"@
+        # SHCNE_ASSOCCHANGED
+        $shell::SHChangeNotify(0x08000000, 0, [IntPtr]::Zero, [IntPtr]::Zero)
+    } catch {
+        Say "  The Explorer shows the change after the next login: $($_.Exception.Message)"
     }
 }
 
@@ -511,6 +595,7 @@ function Invoke-Install {
         }
         $changed = $true
     }
+    $changed = (Add-OpenWith) -or $changed
     if (-not $changed) { Say "  This build was already installed; nothing was changed." }
     if (Test-Path $installerKey) {
         $script:notes += "The installer's copy of Rizzy Deck is there, too. Use -Installer to update that one, or remove one of them in Settings > Apps."

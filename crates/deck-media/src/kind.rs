@@ -89,7 +89,7 @@ const PNG: &FileType = &file_type(
     Picture,
     Here(ImageFormat::Png),
     &["png", "apng"],
-    &["image/png", "image/apng"],
+    &["image/png", "image/apng", "image/vnd.mozilla.apng"],
 );
 const JPEG: &FileType = &file_type(
     "JPEG",
@@ -180,7 +180,13 @@ const MPEG: &FileType = &unmarked(file_type(
     &["mpg", "mpeg", "vob"],
     &["video/mpeg"],
 ));
-const OGG_VIDEO: &FileType = &file_type("Ogg", Video, Ffmpeg, &["ogv"], &["video/ogg"]);
+const OGG_VIDEO: &FileType = &file_type(
+    "Ogg",
+    Video,
+    Ffmpeg,
+    &["ogv"],
+    &["video/ogg", "video/x-theora+ogg"],
+);
 const WMV: &FileType = &file_type("WMV", Video, Ffmpeg, &["wmv"], &["video/x-ms-wmv"]);
 const FLV: &FileType = &file_type("FLV", Video, Ffmpeg, &["flv"], &["video/x-flv"]);
 
@@ -210,7 +216,12 @@ const OGG: &FileType = &file_type(
     Sound,
     Ffmpeg,
     &["ogg", "oga"],
-    &["audio/ogg", "audio/x-vorbis+ogg"],
+    &[
+        "audio/ogg",
+        "audio/x-vorbis+ogg",
+        "audio/x-flac+ogg",
+        "audio/x-speex+ogg",
+    ],
 );
 const OPUS: &FileType = &file_type(
     "Opus",
@@ -224,7 +235,7 @@ const M4A: &FileType = &file_type(
     Sound,
     Ffmpeg,
     &["m4a", "m4b"],
-    &["audio/mp4", "audio/x-m4a"],
+    &["audio/mp4", "audio/x-m4a", "audio/x-m4b"],
 );
 const AAC: &FileType = &unmarked(file_type("AAC", Sound, Ffmpeg, &["aac"], &["audio/aac"]));
 const AIFF: &FileType = &file_type(

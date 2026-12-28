@@ -7,6 +7,7 @@
 mod appearance;
 mod control;
 mod currencies;
+mod default_app;
 mod entries;
 mod layout;
 mod linked;
@@ -140,7 +141,7 @@ impl Page for SettingsPage {
             |this: &mut Self, _, cx| {
                 // A feature may have registered a section in the meantime.
                 let settings = &Services::global(cx).settings;
-                let new = layout::with_shortcut(settings.all_descriptors());
+                let new = layout::with_others(settings.all_descriptors());
                 // A control keeps the choices it was made with.
                 let find = |list: &[SettingDescriptor], id: &str| {
                     list.iter().find(|setting| setting.id == id).cloned()
@@ -158,7 +159,7 @@ impl Page for SettingsPage {
         cx.observe_global_in::<Target>(window, |this, window, cx| this.go_to_target(window, cx))
             .detach();
 
-        let descriptors = layout::with_shortcut(services.settings.all_descriptors());
+        let descriptors = layout::with_others(services.settings.all_descriptors());
         let mut this = Self {
             search,
             section: General::NAME.to_owned(),

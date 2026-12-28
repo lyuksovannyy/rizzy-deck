@@ -2,6 +2,7 @@
 //! does not cover.
 
 pub mod activation;
+pub mod associations;
 pub mod autostart;
 #[cfg(target_os = "linux")]
 pub mod blur;

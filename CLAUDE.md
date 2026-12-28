@@ -130,6 +130,10 @@ Rules for every view:
   stand-ins for the C compiler and a target directory of its own; run it for the whole workspace
   (`scripts/check-macos.sh`) before a merge.
 - `.github/workflows/build.yml` builds the files for users (Linux archive and AppImage, macOS, Windows). It runs when started by hand and for pushed version tags `v*`, for which it also makes a draft release. `macos.yml` and `windows.yml`, which run the tests, start only by hand (`workflow_dispatch`). Do not add triggers for ordinary pushes or pull requests.
+- The files that the viewer shows are listed in `crates/deck-media/src/kind.rs`, and again in the launcher entry,
+  `scripts/make-desktop-entry.sh`, `Info.plist`, `packaging/windows/associations.iss` and `scripts/setup.ps1`. A test
+  (`crates/deck-app/src/system/associations/packaging.rs`) compares them. No package or script makes the program the
+  default for a file; only the button in its settings does.
 - macOS 14.2 is the oldest version. `docs/macos.md` has the packaging, the permissions, and what is still
   to be tried on a Mac. Keep it up to date when a feature changes there.
 - **Nothing of one machine goes into the repository**: no home folder, user or host name, mount point or

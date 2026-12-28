@@ -315,27 +315,7 @@ pub mod desktop {
     /// The first installed default for `https` in the `mimeapps.list` files, for systems without
     /// xdg-utils.
     pub fn configured_default(env: &XdgEnv) -> Option<String> {
-        let config = env.config_dirs.iter().cloned();
-        let data = env.data_dirs.iter().map(|dir| dir.join("applications"));
-        let desktops = env.desktops.iter();
-        let mut names: Vec<_> = desktops
-            .map(|desktop| format!("{}-mimeapps.list", desktop.to_lowercase()))
-            .collect();
-        names.push("mimeapps.list".into());
-        let installed = |id: &String| {
-            let mut dirs = env.data_dirs.iter();
-            dirs.any(|dir| dir.join("applications").join(id).is_file())
-        };
-        config.chain(data).find_map(|dir| {
-            names.iter().find_map(|name| {
-                let file = xdg::KeyFile::load(&dir.join(name))?;
-                let mut ids = [HTTPS, HTTP]
-                    .into_iter()
-                    .filter_map(|mime| file.list("Default Applications", mime))
-                    .flatten();
-                ids.find(installed)
-            })
-        })
+        xdg::Defaults::load(env).of(&[HTTPS, HTTP])
     }
 
     #[cfg(test)]

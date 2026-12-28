@@ -8,10 +8,12 @@ use crate::services::viewer::{Item, ViewJob, measure};
 use crate::system::foreground;
 use crate::theme;
 use crate::viewer::{ViewerEvent, ViewerView, bring_to_front};
+use deck_media::folder;
 use deck_recorder::takes::Halt;
 use gpui_kit::base::Root;
 use gpui_kit::component::TitleBar;
 use gpui_kit::*;
+use std::cmp::Ordering;
 use std::time::{Duration, Instant};
 
 /// The size without a picture, in design pixels.
@@ -27,6 +29,18 @@ const PATIENCE: Duration = Duration::from_millis(500);
 /// The height of the title bar, in pixels of the window.
 const TITLE: Pixels = px(34.0);
 
+/// Windows starts a process for each of several files that are opened together. When one follows the last within this
+/// time, it belongs to them.
+const TOGETHER: Duration = Duration::from_millis(250);
+
+/// Files that were opened one by one, but belong together.
+struct Burst {
+    /// The window that shows them.
+    id: u64,
+    items: Vec<Item>,
+    last: Instant,
+}
+
 /// One of the windows.
 pub(super) struct ViewerWindow {
     id: u64,
@@ -41,6 +55,8 @@ pub(super) struct Viewers {
     windows: Vec<ViewerWindow>,
     /// How many there were.
     count: u64,
+    /// The window that takes the next file if it comes at once.
+    burst: Option<Burst>,
     /// The size that the user has given to one, for the next ones.
     size: Option<Size<Pixels>>,
     /// Whether the application ends with the last one, as the main window was closed.
@@ -69,6 +85,54 @@ fn with_view<T>(
         Some(view.update(cx, |view, cx| act(view, window, cx)))
     });
     done.ok().flatten()
+}
+
+/// Like [`show`], for a system that asks for each of several files alone: those that come together get one window. The
+/// first one is shown at once.
+pub(super) fn show_together(job: ViewJob, now: Instant, cx: &mut App) {
+    let [item] = &job.items[..] else {
+        return show(job, cx);
+    };
+    let item = item.clone();
+    let viewers = all(cx);
+    let burst = (viewers.burst.take())
+        .filter(|burst| now.saturating_duration_since(burst.last) < TOGETHER)
+        .filter(|burst| viewers.windows.iter().any(|viewer| viewer.id == burst.id));
+    let Some(mut burst) = burst else {
+        let before = viewers.count;
+        show(job, cx);
+        let viewers = all(cx);
+        // Not if there was one with this file, as that has its folder.
+        if viewers.count > before {
+            viewers.burst = Some(Burst {
+                id: viewers.count,
+                items: vec![item],
+                last: now,
+            });
+        }
+        return;
+    };
+    burst.last = now;
+    if !burst.items.contains(&item) {
+        burst.items.push(item);
+        // The processes come in any order.
+        burst
+            .items
+            .sort_by(|a, b| match (a.source.file(), b.source.file()) {
+                (Some(a), Some(b)) => folder::compare(a, b),
+                _ => Ordering::Equal,
+            });
+        let items = burst.items.clone();
+        let mut windows = viewers.windows.iter_mut();
+        if let Some(viewer) = windows.find(|viewer| viewer.id == burst.id) {
+            viewer.items = items.clone();
+            // One that is still opening gets them then.
+            if let Slot::Open(window) = viewer.window {
+                with_view(window, cx, |view, _, cx| view.go_through(items, cx));
+            }
+        }
+    }
+    all(cx).burst = Some(burst);
 }
 
 /// Opens a window with these things, or brings the one to the front that has them.
@@ -130,6 +194,7 @@ pub(super) fn show(job: ViewJob, cx: &mut App) {
             }
             _ => None,
         };
+        let first_items = items.clone();
         let opened = cx.update(|cx| {
             let size = size.unwrap_or_else(|| first_size(picture, cx));
             open(id, items, activation, size, asked, cx)
@@ -140,6 +205,10 @@ pub(super) fn show(job: ViewJob, cx: &mut App) {
             match (opened, windows.find(|viewer| viewer.id == id)) {
                 (Ok(window), Some(viewer)) => {
                     viewer.window = Slot::Open(window);
+                    if viewer.items != first_items {
+                        let items = viewer.items.clone();
+                        with_view(window, cx, |view, _, cx| view.go_through(items, cx));
+                    }
                     cx.activate(true);
                 }
                 // Asked to hide while it was opening.

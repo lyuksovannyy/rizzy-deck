@@ -143,12 +143,13 @@ pub use voice::{ChannelVoice, VoiceChanger, VoiceError};
 
 use crate::cli::RemoteCommand;
 use crate::emoji::EmojiStart;
+use crate::system::associations::{self, Associations, NoAssociations, SystemAssociations};
 use deck_core::bus::Bus;
 use deck_core::command::{Command, CommandError, CommandRegistry, Invocation, category};
 use deck_core::flume::{self, Receiver, Sender};
 use deck_core::injected::OwnInput;
 use deck_core::paths::Paths;
-use deck_core::settings::{Section, SettingsStore};
+use deck_core::settings::{Section, SettingDescriptor, SettingsStore};
 use deck_math::SystemClock;
 use deck_palette::PaletteDeps;
 use deck_palette::providers::HttpFetch;
@@ -291,6 +292,8 @@ pub struct Services {
     pub emoji: Emoji,
     /// The files that were opened in the viewer.
     pub recent: Recent,
+    /// Which program the system opens files with.
+    pub associations: Arc<dyn Associations>,
     /// Extensions.
     pub extensions: Extensions,
     /// Reading text and codes in pictures.
@@ -320,6 +323,11 @@ struct Starting {
 
 impl Global for Services {}
 
+/// The settings that are kept elsewhere than in the store. The settings page and the palette show them with the others.
+pub(crate) fn other_settings() -> Vec<SettingDescriptor> {
+    vec![shortcut_setting(), associations::setting()]
+}
+
 impl Services {
     /// Services over `settings` with every back end off, and the requests to carry out
     /// ([`crate::shell::install`]). The palette finds no programs and starts none. This is what
@@ -337,7 +345,7 @@ impl Services {
 
     /// Services for a real run. [`Self::start`] starts them.
     pub fn for_system(paths: Paths, settings: SettingsStore) -> (Self, Receiver<Request>) {
-        Self::build(paths, settings, |settings, commands, paths| {
+        let (mut services, requests) = Self::build(paths, settings, |settings, commands, paths| {
             let palette = PaletteDeps::system(settings, commands, paths);
             let rates = RatesFrom {
                 // Without a version, a system or anything of the user. The name is honest, so that who runs a
@@ -346,7 +354,9 @@ impl Services {
                 clock: Arc::new(SystemClock),
             };
             (palette, rates)
-        })
+        });
+        services.associations = Arc::new(SystemAssociations);
+        (services, requests)
     }
 
     fn build(
@@ -427,6 +437,7 @@ impl Services {
             radial: Radial::new(&settings, &diagnostics, requests.clone(), &states),
             emoji: Emoji::new(&settings, &diagnostics, &states),
             recent,
+            associations: Arc::new(NoAssociations),
             scan: Scan::new(&settings, &states),
             songs: Songs::new(&settings, &audio, &diagnostics, &states),
             ai: Ai::new(&paths, &settings, &diagnostics, requests.clone(), &states),

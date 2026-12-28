@@ -264,6 +264,7 @@ The program needs:
   - PipeWire with WirePlumber and pipewire-pulse, for the mixer
   - xdg-desktop-portal with the part for your desktop, for screens and shortcuts on Wayland
   - ffmpeg 5.1 or later, for recording
+  - xdg-utils, for opening addresses and choosing default programs
 
 With all of that there, this installs the program:
   $SELF --install --binary $(quoted "$BINARY")
@@ -285,6 +286,7 @@ At run time:
   - PipeWire with WirePlumber and pipewire-pulse, for the mixer
   - xdg-desktop-portal with the part for your desktop, for screens and shortcuts on Wayland
   - ffmpeg 5.1 or later, for recording
+  - xdg-utils, for opening addresses and choosing default programs
 
 With all of that installed, this builds and installs the program:
   $SELF --build --install
@@ -1012,6 +1014,8 @@ desktop_packages() {
   esac
   echo xdg-desktop-portal
   portal_package
+  # Opens addresses, and makes the program the default for files when the user asks for that in its settings.
+  echo xdg-utils
   # Any font with colored emojis will do.
   if [[ -z "$(fc-list :lang=und-zsye 2>/dev/null || true)" ]]; then
     case "$FAMILY" in
@@ -1026,7 +1030,7 @@ desktop_packages() {
 step_desktop() {
   local packages answer=y units="pipewire.socket pipewire-pulse.socket wireplumber.service"
   STEP="installing PipeWire and the portals"
-  title "PipeWire, the desktop portal and an emoji font"
+  title "PipeWire, the desktop portal, xdg-utils and an emoji font"
   say "  PipeWire with WirePlumber is for the mixer, routes and the virtual microphone; the portal for"
   say "  capturing screens and for shortcuts on Wayland."
   # shellcheck disable=SC2046 # a list of names

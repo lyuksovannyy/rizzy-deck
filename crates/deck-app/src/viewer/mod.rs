@@ -263,6 +263,14 @@ impl ViewerView {
         }
     }
 
+    /// Goes through these from now on, one of which is the current one. That stays as it is.
+    pub fn go_through(&mut self, items: Vec<Item>, cx: &mut Context<Self>) {
+        self.listing = None;
+        self.files = Files::Given(items);
+        self.read_more(cx);
+        cx.notify();
+    }
+
     /// Finds out what is beside this file, or in it if it is a folder.
     fn list(&mut self, file: PathBuf, cx: &mut Context<Self>) {
         let known = match &self.files {

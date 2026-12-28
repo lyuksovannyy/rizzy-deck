@@ -32,7 +32,8 @@ use crate::scan;
 use crate::services::input::{HAND_OVER, LOOK, LOOKS};
 use crate::services::viewer::ViewJob;
 use crate::services::{
-    OwnWindow, Request, ScanSource, Services, TextToFix, deliver_place, fix_layout, spawn,
+    OwnWindow, Request, ScanSource, Services, TextToFix, deliver_place, fix_layout, other_settings,
+    spawn,
 };
 use crate::songs;
 use crate::system::tray::{Status, Tray};
@@ -44,7 +45,7 @@ use deck_core::renamed;
 use deck_core::settings::General;
 use gpui_kit::base::Root;
 use gpui_kit::{App, AsyncApp, ClipboardItem, Global, Task, WindowBounds, WindowHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Identifies the windows to the desktop, which finds the icon and the name of the application by
 /// it.
@@ -226,7 +227,7 @@ fn is_viewer_alone(cx: &App) -> bool {
 }
 
 /// Starts the rest of the application if only the viewer runs so far.
-fn start_deck(cx: &mut App) {
+pub(crate) fn start_deck(cx: &mut App) {
     let Some(rest) = cx.global_mut::<Shell>().rest.take() else {
         return;
     };
@@ -425,15 +426,23 @@ fn carry_out(command: RemoteCommand, cx: &mut App) -> Result<(), String> {
             let settings = &Services::global(cx).settings;
             if let Some(id) = &id
                 && settings.get_value(id).is_none()
+                && !other_settings().iter().any(|other| other.id == *id)
             {
                 return Err(format!("there is no setting \"{id}\""));
             }
             Request::OpenSetting(id)
         }
-        RemoteCommand::Open { files, activation } => Request::View(ViewJob {
-            activation,
-            ..ViewJob::of_files(files.into_iter().map(|SentPath(file)| file))
-        }),
+        RemoteCommand::Open { files, activation } => {
+            let job = ViewJob {
+                activation,
+                ..ViewJob::of_files(files.into_iter().map(|SentPath(file)| file))
+            };
+            if cfg!(windows) {
+                viewer_window::show_together(job, Instant::now(), cx);
+                return Ok(());
+            }
+            Request::View(job)
+        }
         RemoteCommand::Invoke { id, args } => {
             let commands = Services::global(cx).commands.clone();
             return commands
@@ -540,6 +549,7 @@ fn end(cx: &mut App, how: fn(&mut App)) {
 mod tests {
     use super::*;
     use crate::app;
+    use crate::services::headless::settle;
     use deck_core::paths::Paths;
     use deck_core::settings::SettingsStore;
     use gpui_kit::{AppContext as _, TestAppContext};
@@ -629,5 +639,43 @@ mod tests {
         cx.update(|cx| app::carry_out_first(command, cx));
         cx.run_until_parked();
         assert_eq!(cx.windows().len(), 1);
+    }
+
+    /// The Explorer starts a process for each of the files that are opened together.
+    #[gpui_kit::test]
+    fn files_that_are_opened_together_share_a_window(cx: &mut TestAppContext) {
+        start(cx);
+        let now = Instant::now();
+        let open = |name: &str, after: u64, cx: &mut TestAppContext| {
+            let job = ViewJob::of_files([format!("/nowhere/{name}").into()]);
+            let now = now + Duration::from_millis(after);
+            cx.update(|cx| viewer_window::show_together(job, now, cx));
+        };
+        let counts = |cx: &mut TestAppContext| {
+            cx.run_until_parked();
+            let mut counts = Vec::new();
+            for window in cx.windows() {
+                let window = window.downcast::<Root>().unwrap();
+                let view = window.read_with(cx, |root, _| root.view().clone()).unwrap();
+                let view = view.downcast::<viewer::ViewerView>().unwrap();
+                counts.push(view.read_with(cx, |view, _| (view.position(), view.count())));
+            }
+            counts
+        };
+        open("b 10.png", 0, cx);
+        open("b 9.png", 200, cx);
+        // The window is still opening, and is there for the next one.
+        settle(cx, "the window", |cx| cx.windows().len() == 1);
+        open("b 11.png", 400, cx);
+        open("b 11.png", 410, cx);
+        assert_eq!(counts(cx), [(Some(2), 3)]);
+        // Too late for them.
+        open("c.png", 700, cx);
+        settle(cx, "the window", |cx| cx.windows().len() == 2);
+        assert_eq!(counts(cx)[0], (Some(2), 3));
+        // One that is shown already does not start anything.
+        open("c.png", 1000, cx);
+        open("d.png", 1010, cx);
+        settle(cx, "the window", |cx| cx.windows().len() == 3);
     }
 }

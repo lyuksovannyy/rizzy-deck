@@ -3,7 +3,6 @@
 //! [`EngineModel`](crate::palette::EngineModel).
 
 use super::keybindings::Bindings;
-use super::layouts::shortcut_setting;
 use super::money::{CurrencySettings, DOWNLOAD_RATES, MoneyProvider, open_settings};
 use super::rates::{
     ExchangeRates, FetchNow, Permission, RateCredit, RatesReport, Standing, credits_of,
@@ -603,7 +602,7 @@ impl Finder {
         let calculator = Calculator::with_settings(settings.clone(), rates);
         let settings_of_money = settings.clone();
         deps.start = start();
-        deps.more_settings = vec![shortcut_setting()];
+        deps.more_settings = super::other_settings();
         let commands: CommandRegistry = deps.commands.clone();
         let opener = deps.opener.clone();
         deps = deps
