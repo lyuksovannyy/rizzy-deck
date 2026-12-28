@@ -128,11 +128,13 @@ impl RecorderPage {
         cx.notify();
     }
 
-    pub(super) fn render_undo(&self, cx: &mut Context<Self>) -> Option<UndoBar> {
+    /// It is in the row above the page: the properties of a source reach down to the end of the page.
+    pub(super) fn render_undo(&self, cx: &Context<Self>) -> Option<UndoBar> {
         let (name, kind) = self.undo.as_ref()?.what.name();
         let bar = UndoBar::new(&name, kind, cx.listener(|this, _, _, cx| this.undo(cx)));
         Some(
-            bar.action(super::UndoRemoval, "Recorder")
+            bar.in_row()
+                .action(super::UndoRemoval, "Recorder")
                 .on_close(cx.listener(|this, _, _, cx| this.close_undo(cx))),
         )
     }

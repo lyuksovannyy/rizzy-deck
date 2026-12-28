@@ -1982,6 +1982,94 @@ fn the_message_on_the_canvas_is_never_cut(cx: &mut TestAppContext) {
     }
 }
 
+/// The way back after a removal covers nothing that can be pressed, and moves nothing where there is room.
+#[gpui_kit::test]
+fn the_way_back_covers_no_control(cx: &mut TestAppContext) {
+    use gpui_kit::Role;
+    let test = open(cx);
+    let text = |name: &str| {
+        let source = SourceSpec::Text(deck_recorder::TextSource::default());
+        let mut item = SceneItem::new(source, 0.0, 0.0, 300.0, 90.0);
+        item.name = name.into();
+        item
+    };
+    let long = "A name that somebody took a long time to write, ".repeat(5);
+    for name in ["Notes", long.as_str()] {
+        for (across, down, is_roomy) in [
+            (1080.0, 720.0, true),
+            (820.0, 520.0, true),
+            (620.0, 700.0, true),
+            (410.0, 400.0, false),
+        ] {
+            let case = format!("{name:.9} in {across} x {down}");
+            let resize = |cx: &mut TestAppContext, across, down| {
+                cx.simulate_window_resize(test.window, size(px(across), px(down)));
+                // The second frame knows the room that the first one measured.
+                test.act(cx, |_, _| {});
+            };
+            resize(cx, across, down);
+            // Its properties have more rows than there is room for.
+            let scene = Scene::new("Test").with_item(text("Clock"));
+            test.put(cx, scene.with_item(text(name)));
+            test.select(cx, "Clock");
+            let place = |cx: &mut TestAppContext| {
+                let mut found = Bounds::default();
+                test.act(cx, |window, _| found = window.find("stage-area").bounds());
+                found
+            };
+            let before = place(cx);
+            // Where the list has no need to be scrolled.
+            resize(cx, 1080.0, 1800.0);
+            test.click(cx, &test.row_of(name));
+            test.press(cx, &["delete"]);
+            assert_eq!(test.item_names(), ["Clock"], "{case}");
+            resize(cx, across, down);
+            test.act(cx, |window, _| {
+                let bar = window.find("undo-bar").bounds();
+                let whole = Bounds::new(Point::default(), window.viewport_size());
+                for part in ["undo-bar", "undo-removal", "close-undo"] {
+                    let part = window.find(part).bounds();
+                    let is_whole = part.left() >= bar.left()
+                        && part.right() <= bar.right()
+                        && part.right() <= whole.right()
+                        && part.bottom() <= whole.bottom();
+                    assert!(is_whole, "{case}: {part:?} in {bar:?}");
+                }
+                let mut controls = 0;
+                for role in [
+                    Role::Button,
+                    Role::TextInput,
+                    Role::SpinButton,
+                    Role::RadioButton,
+                    Role::ListBoxOption,
+                    Role::Tab,
+                ] {
+                    for control in window.find_all_by_role(role) {
+                        let mut at = control.bounds();
+                        // What was scrolled out of it cannot be pressed either.
+                        if control.path().contains(&"studio".into()) {
+                            at = at.intersect(&window.find("studio").bounds());
+                        }
+                        let is_own = at.top() >= bar.top()
+                            && at.bottom() <= bar.bottom()
+                            && at.left() >= bar.left()
+                            && at.right() <= bar.right();
+                        let label = control.label();
+                        assert!(is_own || !at.intersects(&bar), "{case}: {label:?} {at:?}");
+                        controls += 1;
+                    }
+                }
+                assert!(controls > 8, "{case}: {controls}");
+            });
+            if is_roomy {
+                assert_eq!(place(cx), before, "{case}");
+            }
+            test.click(cx, "undo-removal");
+            assert_eq!(test.item_names().len(), 2, "{case}");
+        }
+    }
+}
+
 /// It is beside the scenes, or with the properties where there is no room for it.
 #[gpui_kit::test]
 fn the_transition_is_shown_once(cx: &mut TestAppContext) {

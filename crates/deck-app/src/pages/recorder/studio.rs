@@ -174,7 +174,9 @@ impl RecorderPage {
             .items_center()
             .gap_x(u(12.0))
             .gap_y(u(8.0))
+            .w_full()
             .children(status)
+            .children(self.render_undo(cx))
     }
 
     /// The choice between one video of a scene and everything apart: a setting beside the button it is
