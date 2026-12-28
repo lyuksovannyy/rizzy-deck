@@ -64,7 +64,9 @@ impl RecordingPlayer {
         let Some(take) = &self.take else {
             return (Vec::new(), Vec::new());
         };
-        if let Some(tile) = self.solo {
+        // A single file has one at most.
+        let only = self.session().is_none().then_some(0);
+        if let Some(tile) = self.solo.or(only.filter(|_| !take.tiles.is_empty())) {
             let whole = StageRect::new(0.0, 0.0, stage.width, stage.height);
             let size = take.tiles.get(tile).map(|tile| self.shape_of(tile));
             let rect = whole.fitted(size.unwrap_or((1280, 720)));
@@ -343,6 +345,10 @@ impl RecordingPlayer {
             // What is not seen is not decoded either.
             self.rooms.clear();
             self.tell();
+            if self.session().is_none() {
+                // The viewer says it.
+                return stage.into_any_element();
+            }
             return stage
                 .child(render_message(sign, title, about, cx))
                 .into_any_element();
@@ -450,7 +456,9 @@ impl RecordingPlayer {
             let size = self.shape_of(take.tiles.get(tile)?);
             let room = place.rect.fitted(size);
             let side = |length: f32| (length * scale).round().max(1.0) as u32;
-            Some((tile, CanvasSize::new(side(room.width), side(room.height))))
+            // What is decoded is turned afterwards.
+            let (width, height) = self.turned_size((side(room.width), side(room.height)));
+            Some((tile, CanvasSize::new(width, height)))
         });
         self.rooms = rooms.collect();
         self.tell();
@@ -459,6 +467,11 @@ impl RecordingPlayer {
         let count = places.len();
         let mut parts: Vec<AnyElement> = Vec::with_capacity(count + 1);
         let mut above = Vec::new();
+        if self.session().is_none() {
+            let films =
+                (places.iter()).map(|place| self.render_film(videos[place.input], place.rect));
+            return ground.children(films).into_any_element();
+        }
         for place in &places {
             parts.push(self.render_video(videos[place.input], place.rect, count, cx));
             if is_arranging {

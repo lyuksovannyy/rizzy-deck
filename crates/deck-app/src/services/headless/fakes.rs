@@ -2,7 +2,9 @@
 
 use super::Opened;
 use crate::services::state::lock;
-use crate::services::{CameraBackend, CameraOutput, CameraSink, CaptureBackend, MacroSystem};
+use crate::services::{
+    CameraBackend, CameraOutput, CameraSink, CaptureBackend, MacroSystem, StillMaker,
+};
 use deck_capture::{
     Capture, CaptureError, CaptureOptions, CaptureSource, CaptureStream, NotShared, PickTarget,
     ScreenPlace, Size, SourceListing, SourceSpec, Stage, Still, StillRequest, StreamEnder,
@@ -13,6 +15,7 @@ use deck_core::fs::{FsError, SetAside, load_json, save_json};
 use deck_core::media::{PixelFormat, SourceInfo, SourceKind, VideoFrame};
 use deck_core::paths::Paths;
 use deck_macros::{ActionError, Exit, RunningProgram};
+use deck_recorder::takes::{self, StillError};
 use deck_routing::{
     AppInfo, Capabilities, DEFAULT_NAMESPACE, DeviceSpec, Direction, Graph, GraphEvent, Launcher,
     Link, MoveOutcome, Node, NodeClass, NodeId, NodeState, OwnerTag, Port, PortDirection, PortId,
@@ -1261,5 +1264,32 @@ impl RoutingBackend for FakeSound {
             graph.configured_defaults.set(direction, name);
         });
         Ok(())
+    }
+}
+
+/// Why no picture can be read.
+type NoStill = fn() -> StillError;
+
+/// Pictures in the formats that need ffmpeg, which are not really read. Clones share it.
+#[derive(Clone, Default)]
+pub struct FakeStills(Arc<Mutex<Option<NoStill>>>);
+
+impl FakeStills {
+    /// From now on no picture can be read, and this is why.
+    pub fn fail(&self, error: Option<NoStill>) {
+        *lock(&self.0) = error;
+    }
+
+    pub(super) fn maker(&self) -> StillMaker {
+        const SIZE: (u32, u32) = (60, 40);
+        let error = self.0.clone();
+        Arc::new(move |_, _, _| match *lock(&error) {
+            Some(error) => Err(error()),
+            None => Ok(takes::Still {
+                width: SIZE.0,
+                height: SIZE.1,
+                pixels: [90, 160, 200, 255].repeat((SIZE.0 * SIZE.1) as usize),
+            }),
+        })
     }
 }

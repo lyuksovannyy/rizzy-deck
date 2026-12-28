@@ -131,7 +131,7 @@ impl MediaPage {
             return;
         };
         let player = player.read(cx);
-        let now = (player.session().folder.clone(), player.version());
+        let now = (player.folder().to_owned(), player.version());
         let at = stops.iter().position(|stop| *stop == now);
         let next = at.and_then(|at| stops.get(at.checked_add_signed(way)?).cloned());
         let Some((folder, version)) = next else {

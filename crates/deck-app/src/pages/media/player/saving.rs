@@ -3,7 +3,7 @@
 use super::super::library::Session;
 use super::editing::because;
 use super::keys::{Press, hint, key_of};
-use super::{PlayerRequest, RecordingPlayer, Status};
+use super::{PlayerRequest, Playing, RecordingPlayer, Status};
 use crate::builtin_keys::BuiltinKey;
 use crate::pages::recorder::widgets::{Titled as _, Tone, slim_note};
 use crate::services::{Export, ExportState};
@@ -20,7 +20,7 @@ use gpui_kit::*;
 use std::cell::Cell;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 /// Why nothing can be saved while something is.
 const IS_SAVING: &str = "Wait until the last save is finished";
@@ -78,7 +78,7 @@ fn rough(time: Duration) -> String {
 impl RecordingPlayer {
     /// Whether something of this recording is being saved.
     pub(super) fn is_saving(&self) -> bool {
-        self.services.exports.is_saving(&self.session.folder)
+        self.services.exports.is_saving(self.folder())
     }
 
     /// Why no copy can be made, also not once the recording is read.
@@ -109,7 +109,7 @@ impl RecordingPlayer {
     /// Why nothing can be saved with this recording at all.
     pub(super) fn why_not_kept(&self) -> Option<&'static str> {
         let keeps = (self.store.as_ref()).is_none_or(TakeStore::keeps_edits);
-        if self.session.is_foreign {
+        if self.is_foreign() {
             Some("This recording belongs to the call recorder")
         } else {
             (!keeps).then_some("Nothing can be saved with this recording")
@@ -145,7 +145,7 @@ impl RecordingPlayer {
             None => "the original".to_owned(),
         };
         let mut offers = Vec::new();
-        if !self.session.is_foreign {
+        if !self.is_foreign() {
             offers.push(self.version_offer());
             offers.push(SaveOffer {
                 title: format!("Save in place, over {over}\u{2026}"),
@@ -196,7 +196,7 @@ impl RecordingPlayer {
 
     /// The name of the recording.
     fn name(&self) -> String {
-        self.session.title(SystemTime::now())
+        self.title()
     }
 
     fn ask_to_replace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -249,7 +249,7 @@ impl RecordingPlayer {
 
     /// Asks for a name and a folder for a copy of what is played or edited.
     fn ask_where(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let mut name = self.session.folder_name();
+        let mut name = self.folder_name();
         if let Some(version) = self.version() {
             name = format!("{name} {}", self.title_of(version));
         } else if self.is_editing() && !self.edit.is_empty() {
@@ -357,7 +357,8 @@ impl RecordingPlayer {
 
     /// A save of this recording has changed.
     pub(super) fn on_export(&mut self, export: &Export, cx: &mut Context<Self>) {
-        if export.folder != self.session.folder {
+        // Beside a file that is played there may be a recording.
+        if self.session().is_none() || export.folder != self.folder() {
             return;
         }
         if export.state.is_over() {
@@ -375,7 +376,7 @@ impl RecordingPlayer {
     /// everything is opened again.
     pub(super) fn look_again(&mut self, cx: &mut Context<Self>) {
         let playback = self.services.playback.clone();
-        let (folder, is_foreign) = (self.session.folder.clone(), self.session.is_foreign);
+        let (folder, is_foreign) = (self.folder().to_owned(), self.is_foreign());
         let found = cx.background_spawn(async move {
             playback.finish_views(Some(&folder), LIMIT);
             let opened = TakeStore::open(&folder, is_foreign);
@@ -415,7 +416,7 @@ impl RecordingPlayer {
             self.on_its_way = None;
         }
         if let Ok(session) = session {
-            self.session = session;
+            self.playing = Playing::Recording(Box::new(session));
         }
         if is_replaced {
             // The changes are in the files now.
@@ -580,7 +581,7 @@ impl RecordingPlayer {
     /// How the saves of this recording go on, and changes that were left without being saved.
     pub(super) fn render_saves(&self, cx: &Context<Self>) -> Vec<AnyElement> {
         let exports = self.services.exports.list().into_iter();
-        let own = exports.filter(|export| export.folder == self.session.folder);
+        let own = exports.filter(|export| export.folder == self.folder());
         let mut notes: Vec<AnyElement> = own
             .filter_map(|export| self.render_save(&export, cx))
             .collect();

@@ -236,12 +236,14 @@ impl ViewerView {
                 this.zoom_by((1.0 + event.delta).max(0.1), Some(event.position), cx);
             }))
             .child(drawing)
+            .children(self.render_clip(cx))
             .children(state)
             .child(
                 div()
                     .absolute()
                     .bottom(u(16.0))
                     .w_full()
+                    .px(u(16.0))
                     .flex()
                     .flex_col()
                     .items_center()
@@ -273,7 +275,7 @@ impl ViewerView {
                 cx.weak_entity(),
                 Some(&self.menu_focus),
                 |view, window, cx| view.focus.focus(window, cx),
-                |view, menu, _, cx| menu::fill(view, menu, cx),
+                menu::fill,
             )
     }
 

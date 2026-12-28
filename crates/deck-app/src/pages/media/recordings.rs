@@ -212,8 +212,7 @@ impl MediaPage {
         }
         // Nothing may have its files open, or they cannot be deleted on Windows.
         self.drop_preview(&folder);
-        let is_it =
-            |player: &mut Entity<RecordingPlayer>| player.read(cx).session().folder == folder;
+        let is_it = |player: &mut Entity<RecordingPlayer>| player.read(cx).folder() == folder;
         let player = self.recordings.player.take_if(is_it);
         let left = player.map(|player| player.update(cx, |player, _| player.give_up(window)));
         self.recordings.deleting.push(folder.clone());
@@ -295,7 +294,7 @@ impl MediaPage {
                 && let Some(player) = &self.recordings.player
                 && player.read(cx).is_used()
             {
-                let folder = player.read(cx).session().folder.clone();
+                let folder = player.read(cx).folder().to_owned();
                 self.recordings.open = Some(folder);
             }
             let chosen = self.chosen(is_wide);
@@ -305,7 +304,7 @@ impl MediaPage {
             let now = self.recordings.player.as_ref();
             let is_same = match (now, session) {
                 (Some(player), Some(session)) => {
-                    player.read(cx).session().is_same(session)
+                    (player.read(cx).session()).is_some_and(|now| now.is_same(session))
                         && self.recordings.was_busy == is_busy
                 }
                 (now, session) => now.is_none() && session.is_none(),
@@ -321,7 +320,7 @@ impl MediaPage {
                     let player = cx.new(|cx| RecordingPlayer::new(services, session.clone(), cx));
                     cx.subscribe(&player, |this, _, request, cx| match request {
                         PlayerRequest::Open(file) => this.open_file(Some(file.clone()), cx),
-                        PlayerRequest::Changed => cx.notify(),
+                        PlayerRequest::Changed | PlayerRequest::Failed(_) => cx.notify(),
                     })
                     .detach();
                     player
@@ -976,7 +975,7 @@ impl MediaPage {
     /// The player, if it has this recording.
     pub(super) fn player_of<'a>(&self, folder: &Path, cx: &'a App) -> Option<&'a RecordingPlayer> {
         let player = self.recordings.player.as_ref()?.read(cx);
-        (player.session().folder == folder).then_some(player)
+        (player.folder() == folder).then_some(player)
     }
 
     /// Plays or pauses a recording or a version, and shows it if another one is shown.

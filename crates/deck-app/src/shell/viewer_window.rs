@@ -3,14 +3,15 @@
 
 use super::{APP_ID, Shell, Slot, palette_window};
 use crate::services::Services;
-use crate::services::viewer::{Item, ViewJob};
+use crate::services::viewer::{Item, ViewJob, measure};
 use crate::system::foreground;
 use crate::theme;
 use crate::viewer::{ViewerEvent, ViewerView, bring_to_front};
-use deck_media::picture::measure;
+use deck_recorder::takes::Halt;
 use gpui_kit::base::Root;
 use gpui_kit::component::TitleBar;
 use gpui_kit::*;
+use std::time::Duration;
 
 /// The size without a picture, in design pixels.
 const SIZE: (f32, f32) = (900.0, 640.0);
@@ -20,6 +21,8 @@ const LEAST: Size<Pixels> = size(px(480.0), px(360.0));
 const MIN_SIZE: (f32, f32) = (360.0, 260.0);
 /// The most of the screen that a new window takes.
 const SHARE: f32 = 0.8;
+/// How long a window waits for the size of what it shows. Looking into a video may take longer.
+const PATIENCE: Duration = Duration::from_millis(500);
 /// The height of the title bar, in pixels of the window.
 const TITLE: Pixels = px(34.0);
 
@@ -111,7 +114,18 @@ pub(super) fn show(job: ViewJob, cx: &mut App) {
     let first = items.first().map(|item| item.source.clone());
     cx.spawn(async move |cx| {
         let picture = match (size, first) {
-            (None, Some(first)) => cx.background_spawn(async move { measure(&first) }).await,
+            (None, Some(first)) => {
+                let playback = cx.update(|cx| Services::global(cx).playback.clone());
+                let halt = Halt::default();
+                let late = halt.clone();
+                let timer = cx.background_executor().timer(PATIENCE);
+                let _late = cx.background_spawn(async move {
+                    timer.await;
+                    late.set();
+                });
+                cx.background_spawn(async move { measure(&first, &playback, &halt) })
+                    .await
+            }
             _ => None,
         };
         let opened = cx.update(|cx| {

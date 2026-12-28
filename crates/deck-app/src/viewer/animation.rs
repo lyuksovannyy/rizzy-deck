@@ -114,7 +114,7 @@ impl ViewerView {
     pub(super) fn start(&mut self, animation: Animation, turn: Turn, cx: &mut Context<Self>) {
         let mut playing = Playing::new(animation, turn, !cx.reduce_motion());
         if let Err(error) = playing.read_from(0) {
-            return self.fail(Arc::new(error), cx);
+            return self.fail(Arc::new(error.into()), cx);
         }
         self.playing = Some(playing);
         self.run(cx);
@@ -136,7 +136,7 @@ impl ViewerView {
             return;
         };
         if let Err(error) = playing.read_from(index) {
-            return self.fail(Arc::new(error), cx);
+            return self.fail(Arc::new(error.into()), cx);
         }
         self.run(cx);
     }
@@ -187,7 +187,9 @@ impl ViewerView {
                     Ok(Next::Read(steps)) => match steps.recv_async().await {
                         Ok(Ok(step)) => step,
                         Ok(Err(error)) => {
-                            let _ = this.update(cx, |this, cx| this.fail(Arc::new(error), cx));
+                            let _ = this.update(cx, |this, cx| {
+                                this.fail(Arc::new(error.into()), cx);
+                            });
                             return;
                         }
                         // Everything was read, and the next one is here.

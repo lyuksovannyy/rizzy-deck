@@ -7,6 +7,7 @@
 //! - `stage` has the videos, and moves them in the custom layout.
 //! - `transport` has the time, the volume and the layout.
 //! - `tracks` lists the videos and sounds.
+//! - `file` plays a single file that is no recording, for the viewer.
 //! - `actions` has what can be done with one of them.
 //! - `editing` trims the recording, with a [timeline](super::timeline) in the place of the time.
 //! - `effects` changes how single videos and sounds look and sound, with the controls in `effects_panel`.
@@ -21,6 +22,7 @@ mod actions;
 mod editing;
 pub mod effects;
 mod effects_panel;
+mod file;
 pub mod keys;
 mod saving;
 mod stage;
@@ -31,9 +33,12 @@ mod transport;
 
 pub use self::editing::Soon;
 pub(super) use self::editing::length_of;
+pub(crate) use self::file::press_for_file;
+pub use self::file::{Around, SoundOfFile};
 pub(super) use self::saving::progress_words;
 
 use self::editing::Editing;
+use self::file::FileInPlayer;
 use self::keys::{Press, When};
 use self::saving::SaveAct;
 use self::stage::Arranging;
@@ -47,6 +52,7 @@ use crate::pages::recorder::widgets::{PANEL_INSET, Tone, line, slim_note};
 use crate::services::{Diagnostic, Loaded, PlaybackError, PlaybackSettings, ServiceId, Services};
 use crate::theme::{ActiveTokens as _, radius, u};
 use deck_core::flume;
+use deck_media::Turn;
 use deck_recorder::takes::{
     Edit, EditsFile, Halt, LayoutMode, MAX_SOUNDS, Media, OpenedTake, PlayView, Player,
     PlayerEvent, PlayerState, ProblemWith, Seek, Shown, StageSize, Take, TakeStore, TakeView,
@@ -59,10 +65,10 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 /// How long after a change it is saved, as a slider changes something with every pixel.
 const SAVE_AFTER: Duration = Duration::from_millis(500);
@@ -71,12 +77,21 @@ const QUIT_LIMIT: Duration = Duration::from_secs(5);
 /// How long opening a recording may take before the stage says that it goes on.
 const PATIENCE: Duration = Duration::from_millis(300);
 
+/// What is played.
+enum Playing {
+    Recording(Box<Session>),
+    /// A single file that is no recording.
+    File(FileInPlayer),
+}
+
 /// What the player leaves to the page.
 pub enum PlayerRequest {
     /// Open this file, or folder, with another program.
     Open(PathBuf),
     /// Its versions, what is played or edited, or how a save goes on have changed.
     Changed,
+    /// The single file cannot be played, and why.
+    Failed(Arc<PlaybackError>),
 }
 
 /// Undoes the last change to the recording. The page has something else for these keys.
@@ -203,9 +218,9 @@ impl Render for Part {
     }
 }
 
-/// The newest picture of each video that the page has not taken yet, and the texts on it. Older ones are never kept, however
-/// long the main thread is busy.
-type Fresh = Arc<Mutex<BTreeMap<usize, (Arc<RenderImage>, Vec<TextBox>)>>>;
+/// The newest picture of each video that the page has not taken yet, how it is turned, and the texts on it. Older ones
+/// are never kept, however long the main thread is busy.
+type Fresh = Arc<Mutex<BTreeMap<usize, (Arc<RenderImage>, Turn, Vec<TextBox>)>>>;
 
 /// A player that is open, and what it tells.
 struct Open {
@@ -259,10 +274,10 @@ impl Leaving {
     }
 }
 
-/// Plays one recording.
+/// Plays one recording, or a single file.
 pub struct RecordingPlayer {
     services: Services,
-    session: Session,
+    playing: Playing,
     status: Status,
     /// What is in the recording. It is there before the files can be played, and also if they cannot.
     take: Option<Arc<Take>>,
@@ -351,6 +366,16 @@ impl EventEmitter<PlayerRequest> for RecordingPlayer {}
 impl RecordingPlayer {
     /// Opens a recording, paused at its first picture.
     pub fn new(services: Services, session: Session, cx: &mut Context<Self>) -> Self {
+        let focus = cx.focus_handle();
+        Self::open_it(services, Playing::Recording(Box::new(session)), focus, cx)
+    }
+
+    fn open_it(
+        services: Services,
+        playing: Playing,
+        focus: FocusHandle,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let settings: PlaybackSettings = services.settings.get();
         let volume = cx.new(|_| {
             SliderState::new()
@@ -390,7 +415,7 @@ impl RecordingPlayer {
             }
         });
         let mut this = Self {
-            session,
+            playing,
             status: Status::Opening { is_slow: false },
             take: None,
             media: None,
@@ -434,7 +459,7 @@ impl RecordingPlayer {
             page_scroll: None,
             is_shown: true,
             is_recording: false,
-            focus: cx.focus_handle(),
+            focus,
             stage: Part::new(Self::render_stage, cx),
             transport: Part::new(Self::render_transport, cx),
             tracks: Part::new(Self::render_tracks, cx),
@@ -451,9 +476,38 @@ impl RecordingPlayer {
         this
     }
 
-    /// The recording this plays.
-    pub fn session(&self) -> &Session {
-        &self.session
+    /// The recording this plays. `None` for a single file.
+    pub fn session(&self) -> Option<&Session> {
+        match &self.playing {
+            Playing::Recording(session) => Some(session),
+            Playing::File(_) => None,
+        }
+    }
+
+    /// The folder of the recording, or that of the file.
+    pub fn folder(&self) -> &Path {
+        match &self.playing {
+            Playing::Recording(session) => &session.folder,
+            Playing::File(playing) => playing.file.parent().unwrap_or(&playing.file),
+        }
+    }
+
+    /// What that folder is called.
+    pub fn folder_name(&self) -> String {
+        self.session()
+            .map_or_else(|| self.title(), Session::folder_name)
+    }
+
+    /// The name of what is played.
+    fn title(&self) -> String {
+        match &self.playing {
+            Playing::Recording(session) => session.title(SystemTime::now()),
+            Playing::File(playing) => playing.name(),
+        }
+    }
+
+    fn is_foreign(&self) -> bool {
+        self.session().is_some_and(|session| session.is_foreign)
     }
 
     /// Whether the user has done something with it, and did not only look at it.
@@ -487,7 +541,10 @@ impl RecordingPlayer {
     fn load(&mut self, cx: &mut Context<Self>) {
         self.status = Status::Opening { is_slow: false };
         let playback = self.services.playback.clone();
-        let session = self.session.clone();
+        let session = match &self.playing {
+            Playing::Recording(session) => session.clone(),
+            Playing::File(_) => return self.load_file(cx),
+        };
         let watched = self.watched;
         let halt = Halt::default();
         let (reading, ended) = flume::bounded::<()>(1);
@@ -594,7 +651,11 @@ impl RecordingPlayer {
                 media,
                 take,
                 unreadable,
+                about,
             }) => {
+                if let Playing::File(playing) = &mut self.playing {
+                    playing.about = about;
+                }
                 let unreadable = unreadable.into_iter();
                 self.unreadable = unreadable
                     .map(|(id, error)| (id, sentence(&error.to_string())))
@@ -610,9 +671,18 @@ impl RecordingPlayer {
                 self.fill_timeline(cx);
             }
             Err(error) => {
-                log::info!("{} is not played: {error}", self.session.folder.display());
+                match &self.playing {
+                    Playing::Recording(session) => {
+                        log::info!("{} is not played: {error}", session.folder.display());
+                    }
+                    // Nobody else has to know what somebody watches.
+                    Playing::File(_) => log::info!("a file is not played"),
+                }
                 self.plays_soon = false;
                 self.status = Status::Failed(Trouble::of(&error));
+                if let Playing::File(_) = self.playing {
+                    cx.emit(PlayerRequest::Failed(Arc::new(error)));
+                }
                 if self.soon.take() == Some(Soon::SaveAs) {
                     self.refuse_copy();
                 }
@@ -641,11 +711,17 @@ impl RecordingPlayer {
         let (wake, woken) = flume::bounded::<()>(1);
         let pictures = {
             let fresh = fresh.clone();
+            let turn = match &self.playing {
+                Playing::Recording(_) => None,
+                Playing::File(playing) => Some(playing.shared_turn.clone()),
+            };
             move |shown: Shown| {
+                let turn = turn.as_ref().map_or(Turn::NONE, file::turn_of);
                 let texts: BTreeMap<_, _> = shown.texts.into_iter().collect();
                 let new = shown.pictures.iter().filter_map(|(tile, frame)| {
                     let boxes = texts.get(tile).cloned().unwrap_or_default();
-                    Some((*tile, (to_picture(frame)?, boxes)))
+                    let picture = file::turned(&to_picture(frame)?, turn);
+                    Some((*tile, (picture, turn, boxes)))
                 });
                 let new: Vec<_> = new.collect();
                 let mut fresh = fresh.lock().unwrap_or_else(PoisonError::into_inner);
@@ -659,6 +735,9 @@ impl RecordingPlayer {
             Ok(player) => player,
             Err(error) => {
                 self.status = Status::Failed(Trouble::of(&error));
+                if let Playing::File(_) = self.playing {
+                    cx.emit(PlayerRequest::Failed(Arc::new(error)));
+                }
                 cx.notify();
                 return;
             }
@@ -671,7 +750,8 @@ impl RecordingPlayer {
             edit: Edit::default(),
             _pictures: bridge::deliver(woken, cx, move |this: &mut Self, _, cx| {
                 let mut fresh = fresh.lock().unwrap_or_else(PoisonError::into_inner);
-                for (tile, (picture, boxes)) in std::mem::take(&mut *fresh) {
+                for (tile, (picture, turn, boxes)) in std::mem::take(&mut *fresh) {
+                    let picture = this.as_turned_now(picture, turn);
                     this.pictures.insert(tile, picture);
                     this.boxes.insert(tile, boxes);
                 }
@@ -718,7 +798,9 @@ impl RecordingPlayer {
                 }
             }
             PlayerEvent::State(state) => {
+                let was_playing = self.state.is_playing;
                 self.state = state;
+                self.begin_anew(was_playing);
                 if !self.is_seeking {
                     self.follow_position();
                 }
@@ -969,7 +1051,7 @@ impl RecordingPlayer {
             true => tile.size_with(&self.edit),
             false => tile.size(),
         };
-        size.unwrap_or((1280, 720))
+        self.turned_size(size.unwrap_or((1280, 720)))
     }
 
     /// The video with this rank among those that are on, for the number keys.
@@ -1378,7 +1460,7 @@ impl Render for RecordingPlayer {
             _ => {}
         }
         let tokens = cx.tokens().clone();
-        let name = self.session.title(std::time::SystemTime::now());
+        let name = self.title();
         let mut notes = self.render_notes(cx);
         notes.extend(self.render_saves(cx));
         let edit_bar = self.render_edit_bar(cx);

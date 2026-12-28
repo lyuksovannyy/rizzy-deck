@@ -109,7 +109,7 @@ pub use notify::{Level, Notice, Notifier};
 pub use overview::{Condition, ServiceReport};
 pub use playback::{
     EngineOutput, Loaded, MediaMaker, Playback, PlaybackError, PlaybackSettings, PlaybackSystem,
-    PreviewTask, SilentOutput, WriterMaker,
+    PreviewTask, SilentOutput, StillFailed, StillMaker, WriterMaker,
 };
 pub use radial::Radial;
 pub use rates::{FetchNow, RateCredit, RatesReport, SourceReport, rate_credits};

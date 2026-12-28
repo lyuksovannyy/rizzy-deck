@@ -1,9 +1,10 @@
 //! The bar over the picture. It goes when nobody needs it.
 
-use super::ViewerView;
 use super::keys::hint;
-use super::menu::{Act, Goal};
+use super::menu::Act;
 use super::picture::Zoom;
+use super::playing::{NEXT, TURN};
+use super::{State, ViewerView};
 use crate::pages::recorder::widgets::icon_button;
 use crate::theme::{ActiveTokens as _, radius, text, u};
 use crate::ui::{Named as _, does, percent};
@@ -11,6 +12,7 @@ use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::time::{Duration, Instant};
 
@@ -18,6 +20,9 @@ use std::time::{Duration, Instant};
 pub const REST: Duration = Duration::from_secs(2);
 /// How long it takes to go or to come back.
 const FADE: Duration = Duration::from_millis(150);
+
+/// The widest that the controls of a video get, in design pixels.
+const CLIP: f32 = 760.0;
 
 /// The sizes to choose from, besides those with a key.
 const SIZES: [f32; 4] = [0.5, 2.0, 4.0, 8.0];
@@ -76,7 +81,10 @@ impl ViewerView {
     /// Whether the bar is seen. With reduced motion nothing comes and goes.
     pub fn has_bar(&self, window: &Window, cx: &App) -> bool {
         let is_used = self.bar.is_hovered || self.bar.focus.contains_focused(window, cx);
-        self.bar.is_awake || is_used || cx.reduce_motion()
+        // There is nothing below it that it could hide.
+        let is_sound = matches!(self.state, State::Clip)
+            && (self.clip.as_ref()).is_some_and(|clip| !clip.has_video(cx));
+        self.bar.is_awake || is_used || is_sound || cx.reduce_motion()
     }
 
     fn bar_button(
@@ -142,17 +150,72 @@ impl ViewerView {
         if self.bar.drawn.0 != is_seen {
             self.bar.drawn = (is_seen, Some(Instant::now()));
         }
+        let clip = (self.render_clip_bar(cx)).filter(|_| matches!(self.state, State::Clip));
+        let is_clip = clip.is_some();
+        let parts = match clip {
+            Some(clip) => vec![clip],
+            None => self.render_buttons(cx),
+        };
+        let tokens = cx.tokens();
+        let bar = div()
+            .id("viewer-bar")
+            .role(Role::Toolbar)
+            .aria_label("Viewer")
+            .test_support()
+            .track_focus(&self.bar.focus)
+            .occlude()
+            .on_hover(cx.listener(|this, is_hovered: &bool, _, cx| {
+                this.bar.is_hovered = *is_hovered;
+                this.wake_bar(cx);
+            }))
+            .when(is_clip, |this| this.w_full().max_w(u(CLIP)))
+            .flex()
+            .items_center()
+            .gap(u(2.0))
+            .p(u(4.0))
+            .rounded(px(radius::PANEL))
+            .border_1()
+            .border_color(tokens.outline)
+            .bg(tokens.panel)
+            .text_size(u(text::BODY))
+            .children(parts);
+        bar.opacity(self.fade(window, cx))
+    }
+
+    pub(super) fn next_buttons(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        self.buttons(NEXT, cx)
+    }
+
+    pub(super) fn turn_buttons(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        self.buttons(TURN, cx)
+    }
+
+    fn buttons(
+        &self,
+        all: [(&'static str, &'static str, &'static str, Act); 2],
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let button = |(id, sign, title, act)| {
+            let button = self.bar_button(id, sign, title, act, cx);
+            button.into_any_element()
+        };
+        all.map(button).into()
+    }
+
+    pub(super) fn full_screen_button(&self, cx: &mut Context<Self>) -> AnyElement {
+        let (sign, title) = match self.is_full {
+            true => ("minimize", "Leave full screen"),
+            false => ("maximize", "Full screen"),
+        };
+        let button = self.bar_button("fill-screen", sign, title, Act::FullScreen, cx);
+        button.into_any_element()
+    }
+
+    /// The buttons for a picture.
+    fn render_buttons(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let mut parts: Vec<AnyElement> = Vec::new();
         if self.count() > 1 {
-            let next = [
-                ("previous", "chevron-left", "Previous", Goal::Previous),
-                ("next", "chevron-right", "Next", Goal::Next),
-            ];
-            let next = next.map(|(id, sign, title, goal)| {
-                self.bar_button(id, sign, title, Act::Go(goal), cx)
-                    .into_any_element()
-            });
-            parts.extend(next);
+            parts.extend(self.next_buttons(cx));
             parts.push(gap());
         }
         if let Some(playing) = self.playing.as_ref().filter(|playing| playing.moves()) {
@@ -167,46 +230,15 @@ impl ViewerView {
         if self.shown.is_some() {
             let smaller = self.bar_button("smaller", "minus", "Zoom out", Act::Zoom(false), cx);
             let larger = self.bar_button("larger", "plus", "Zoom in", Act::Zoom(true), cx);
-            let left = self.bar_button("turn-left", "rotate-ccw", "Turn left", Act::Turn(-1), cx);
-            let right = self.bar_button("turn-right", "rotate-cw", "Turn right", Act::Turn(1), cx);
             parts.push(smaller.into_any_element());
             parts.push(self.render_sizes(cx).into_any_element());
             parts.push(larger.into_any_element());
             parts.push(gap());
-            parts.push(left.into_any_element());
-            parts.push(right.into_any_element());
+            parts.extend(self.turn_buttons(cx));
             parts.push(gap());
         }
-        let (sign, title) = match self.is_full {
-            true => ("minimize", "Leave full screen"),
-            false => ("maximize", "Full screen"),
-        };
-        let full = self.bar_button("fill-screen", sign, title, Act::FullScreen, cx);
-        parts.push(full.into_any_element());
-
-        let tokens = cx.tokens();
-        let bar = div()
-            .id("viewer-bar")
-            .role(Role::Toolbar)
-            .aria_label("Viewer")
-            .test_support()
-            .track_focus(&self.bar.focus)
-            .occlude()
-            .on_hover(cx.listener(|this, is_hovered: &bool, _, cx| {
-                this.bar.is_hovered = *is_hovered;
-                this.wake_bar(cx);
-            }))
-            .flex()
-            .items_center()
-            .gap(u(2.0))
-            .p(u(4.0))
-            .rounded(px(radius::PANEL))
-            .border_1()
-            .border_color(tokens.outline)
-            .bg(tokens.panel)
-            .text_size(u(text::BODY))
-            .children(parts);
-        bar.opacity(self.fade(window, cx))
+        parts.push(self.full_screen_button(cx));
+        parts
     }
 
     /// How much of the bar is seen now. An animation of GPUI would be a part of the ids of the buttons, and they would

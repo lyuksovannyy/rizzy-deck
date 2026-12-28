@@ -6,12 +6,15 @@ mod menu;
 
 use deck_clipboard::content::{Content, PNG};
 use deck_core::flume;
+use deck_recorder::RecorderError;
+use deck_recorder::takes::fake::FakeFile;
+use deck_recorder::takes::{About, AboutSound, StillError};
 use gpui_kit::base::Root;
-use gpui_kit::test::{ClickOptions, TestEventExt as _, TestWindowExt as _};
+use gpui_kit::test::{ClickOptions, TestEventExt as _, TestQueryExt as _, TestWindowExt as _};
 use gpui_kit::{
     AnyWindowHandle, App, AppContext as _, ClipboardEntry, Entity, ExternalPaths, FileDropEvent,
     HeadlessAppContext, Modifiers, MouseButton, PinchEvent, PlatformInput, ScrollDelta,
-    TestAppContext, TouchPhase, Window, point, px, size,
+    TestAppContext, TouchPhase, Window, WindowVisibility, point, px, size,
 };
 use image::codecs::gif::GifEncoder;
 use image::{Delay, Frame, Rgba, RgbaImage};
@@ -19,14 +22,17 @@ use menu::Menus;
 use rizzy_deck::cli::{RemoteCommand, SentPath};
 use rizzy_deck::clipboard::HistoryView;
 use rizzy_deck::mod_key;
+use rizzy_deck::pages::media::RecordingPlayer;
 use rizzy_deck::pages::scan::ScanPage;
 use rizzy_deck::scan::ScanView;
-use rizzy_deck::services::Request;
 use rizzy_deck::services::headless::{Headless, settle};
 use rizzy_deck::services::viewer::ViewJob;
+use rizzy_deck::services::{PlaybackSystem, Request};
 use rizzy_deck::viewer::{REST, ViewerView, Zoom};
 use std::path::PathBuf;
 use std::time::Duration;
+
+const SECOND: Duration = Duration::from_secs(1);
 
 type Viewer = (Entity<ViewerView>, AnyWindowHandle);
 
@@ -78,6 +84,45 @@ impl<'a> Stage<'a> {
             cx.run_until_parked();
             done(cx)
         });
+    }
+
+    /// A film or a song as this says, which the stand-in for ffmpeg reads.
+    fn media(&self, name: &str, about: FakeFile) -> PathBuf {
+        // How a file begins says what it is.
+        let start: &[u8] = match name.rsplit('.').next() {
+            Some("mp4") => b"\0\0\0\x18ftypisom\0\0\0\0isommp41",
+            Some("mkv" | "webm") => b"\x1a\x45\xdf\xa3",
+            Some("flac") => b"fLaC",
+            _ => b"ID3\x04\0\0\0\0\0\0",
+        };
+        let file = self.file(name, start);
+        self.app.media.add(file.clone(), about);
+        file
+    }
+
+    /// Waits until the video or the sound is on the stage.
+    fn player(&mut self, viewer: &Viewer) -> Entity<RecordingPlayer> {
+        let view = viewer.0.clone();
+        self.until("the player", |cx| {
+            view.read_with(cx, |view, _| view.player().is_some())
+        });
+        view.read_with(self.cx, |view, _| view.player().unwrap())
+    }
+
+    /// Whether it plays, and where it is in seconds.
+    fn now(&mut self, player: &Entity<RecordingPlayer>) -> (bool, f64) {
+        player.read_with(self.cx, |player, _| {
+            (player.is_playing(), player.position().as_secs_f64())
+        })
+    }
+
+    fn until_player(
+        &mut self,
+        what: &str,
+        player: &Entity<RecordingPlayer>,
+        done: impl Fn(&RecordingPlayer) -> bool,
+    ) {
+        self.until(what, |cx| player.read_with(cx, |player, _| done(player)));
     }
 
     /// Opens files as a second process asks for it.
@@ -226,7 +271,8 @@ fn a_file_opens_once_and_others_beside_it(cx: &mut TestAppContext) {
 fn the_folder_is_gone_through_with_keys(cx: &mut TestAppContext) {
     let mut stage = Stage::new(cx);
     let files = stage.pictures(&[("p1.png", 100), ("p2.png", 200), ("p10.png", 300)]);
-    stage.file("film.mp4", b"\0\0\0\x18ftypisom\0\0\0\0isommp41");
+    // A sound is not among pictures.
+    stage.file("song.flac", b"fLaC");
     let viewer = stage.open(&files[..1]);
     for (keys, name, at) in [
         ("pagedown", "p2.png", 2),
@@ -491,13 +537,6 @@ fn what_cannot_be_shown_says_why(cx: &mut TestAppContext) {
     );
     stage.click(&viewer, "viewer-help");
     assert_eq!(stage.at(&viewer).0, "z.png");
-    let video = stage.file("film.mp4", b"\0\0\0\x18ftypisom\0\0\0\0isommp41");
-    let viewer = stage.open(&[video]);
-    let state = stage.says(&viewer, "empty-state").unwrap();
-    assert!(
-        state.contains("Videos cannot be opened here yet."),
-        "{state}"
-    );
     drop(good);
 }
 
@@ -507,7 +546,7 @@ fn an_empty_window_takes_what_is_dropped_or_chosen(cx: &mut TestAppContext) {
     let files = stage.pictures(&[("a.png", 100), ("b.png", 200)]);
     let viewer = stage.open(&[]);
     let state = stage.says(&viewer, "empty-state").unwrap();
-    assert_eq!(state, "Open a picture. Or drop one here.");
+    assert_eq!(state, "Open a picture, video or sound. Or drop one here.");
     let position = point(px(200.0), px(200.0));
     let paths = ExternalPaths(files[1..].iter().cloned().collect());
     for event in [
@@ -732,6 +771,396 @@ fn a_viewer_outlives_the_main_window(cx: &mut TestAppContext) {
     stage.act(main, |window, _| window.activate_window());
     stage.press(&(viewer.0.clone(), main), mod_key!("w"));
     assert_eq!(stage.cx.windows(), [viewer.1]);
+}
+
+#[gpui_kit::test]
+fn a_film_plays_among_the_pictures(cx: &mut TestAppContext) {
+    let mut stage = Stage::new(cx);
+    let files = stage.pictures(&[("a.png", 400), ("c.png", 400)]);
+    let film = FakeFile {
+        sounds: 1,
+        ..FakeFile::video(1920, 1080)
+    };
+    stage.media("b.mkv", film);
+    let viewer = stage.open(&files[..1]);
+    stage.press(&viewer, "right");
+    assert_eq!(stage.at(&viewer), ("b.mkv".into(), 2, 3));
+    let player = stage.player(&viewer);
+    assert_eq!(stage.size(&viewer), None);
+    // It begins by itself.
+    stage.until_player("playing", &player, RecordingPlayer::is_playing);
+    let speaker = stage.app.speaker.clone();
+    stage.until("time to pass", |cx| {
+        speaker.advance(Duration::from_millis(100));
+        player.read_with(cx, |player, _| player.position() > SECOND)
+    });
+    stage.press(&viewer, "space");
+    let (is_playing, at) = stage.now(&player);
+    assert!(!is_playing);
+    // The arrows go through the film, and other keys to the other files.
+    stage.press(&viewer, "right");
+    stage.until_player("the way on", &player, |player| {
+        player.position().as_secs_f64() > at + 1.0
+    });
+    assert_eq!(stage.at(&viewer).0, "b.mkv");
+    stage.press(&viewer, "home");
+    stage.until_player("the start", &player, |it| it.position().is_zero());
+    stage.press(&viewer, ".");
+    stage.until_player("one picture", &player, |it| !it.position().is_zero());
+    let (_, step) = stage.now(&player);
+    assert!(step < 0.05, "{step}");
+    // The controls are those of the player with a few of the viewer around them.
+    for id in [
+        "viewer-bar",
+        "previous",
+        "next",
+        "turn-right",
+        "loop",
+        "fill-screen",
+        "film",
+    ] {
+        stage.act(viewer.1, |window, _| {
+            assert!(window.try_find(id).is_some(), "{id}");
+        });
+    }
+    stage.press(&viewer, "pagedown");
+    assert_eq!(stage.at(&viewer).0, "c.png");
+    assert_eq!(stage.size(&viewer), Some((400, 300)));
+    drop(player);
+    // Nothing of it goes on.
+    let media = stage.app.media.clone();
+    stage.until("the end of its streams", |_| media.open_streams() == 0);
+}
+
+#[gpui_kit::test]
+fn a_film_begins_anew_and_turns(cx: &mut TestAppContext) {
+    let mut stage = Stage::new(cx);
+    let film = stage.media("a.mp4", FakeFile::video(640, 360));
+    let next = stage.media("b.mp4", FakeFile::video(640, 360));
+    let viewer = stage.open(&[film]);
+    let player = stage.player(&viewer);
+    let bounds = |stage: &mut Stage<'_>| {
+        stage.act(viewer.1, |window, _| {
+            let bounds = window.find("film").bounds();
+            f32::from(bounds.size.width) / f32::from(bounds.size.height)
+        })
+    };
+    assert!(bounds(&mut stage) > 1.7);
+    stage.click(&viewer, "turn-right");
+    assert!(bounds(&mut stage) < 0.6);
+    stage.press(&viewer, "[");
+    assert!(bounds(&mut stage) > 1.7);
+    stage.press(&viewer, "]");
+
+    // What is copied is the picture in its own size, turned as it is seen.
+    stage.press(&viewer, mod_key!("c"));
+    stage.until("the picture", |cx| cx.read_from_clipboard().is_some());
+    let copied = stage.cx.read_from_clipboard().unwrap();
+    let [ClipboardEntry::Image(copied)] = &copied.entries[..] else {
+        panic!("a picture");
+    };
+    let copied = image::load_from_memory(&copied.bytes).unwrap();
+    assert_eq!((copied.width(), copied.height()), (360, 640));
+
+    stage.until_player("playing", &player, RecordingPlayer::is_playing);
+    stage.press(&viewer, "l");
+    assert!(player.read_with(stage.cx, |player, _| player.is_looping()));
+    // At its end it goes on from the start.
+    stage.press(&viewer, "end");
+    let speaker = stage.app.speaker.clone();
+    stage.until("the start", |cx| {
+        speaker.advance(Duration::from_millis(50));
+        player.read_with(cx, |player, _| {
+            let at = player.position().as_secs_f64();
+            player.is_playing() && at > 0.0 && at < 5.0
+        })
+    });
+    // The next one does so too, and lies as it was filmed.
+    stage.press(&viewer, "pagedown");
+    let other = stage.player(&viewer);
+    assert_ne!(player, other);
+    assert!(other.read_with(stage.cx, |player, _| player.is_looping()));
+    assert!(bounds(&mut stage) > 1.7);
+    // The way it was turned is remembered.
+    stage.press(&viewer, "pageup");
+    stage.player(&viewer);
+    assert!(bounds(&mut stage) < 0.6);
+    drop(next);
+}
+
+#[gpui_kit::test]
+fn a_film_waits_while_nobody_can_see_it(cx: &mut TestAppContext) {
+    let mut stage = Stage::new(cx);
+    let film = stage.media("a.webm", FakeFile::video(640, 360));
+    let song = stage.media("b.flac", FakeFile::sound());
+    let viewer = stage.open(&[film]);
+    let player = stage.player(&viewer);
+    stage.until_player("playing", &player, RecordingPlayer::is_playing);
+    let see = |stage: &mut Stage<'_>, viewer: &Viewer, visibility| {
+        (stage.cx).simulate_window_visibility_change(viewer.1, visibility);
+        stage.cx.run_until_parked();
+    };
+    see(&mut stage, &viewer, WindowVisibility::Hidden);
+    assert!(!stage.now(&player).0);
+    see(&mut stage, &viewer, WindowVisibility::Visible);
+    assert!(stage.now(&player).0);
+    // One that the user has stopped stays so.
+    stage.press(&viewer, "space");
+    see(&mut stage, &viewer, WindowVisibility::Hidden);
+    see(&mut stage, &viewer, WindowVisibility::Visible);
+    assert!(!stage.now(&player).0);
+
+    let viewer = stage.open(&[song]);
+    let player = stage.player(&viewer);
+    stage.until_player("playing", &player, RecordingPlayer::is_playing);
+    see(&mut stage, &viewer, WindowVisibility::Hidden);
+    assert!(stage.now(&player).0);
+}
+
+#[gpui_kit::test]
+fn a_song_says_what_it_is(cx: &mut TestAppContext) {
+    let mut stage = Stage::new(cx);
+    let about = About {
+        title: Some("Low Tide".into()),
+        artist: Some("The Example Band".into()),
+        album: Some("Made Up".into()),
+        ..About::default()
+    };
+    let song = FakeFile {
+        about,
+        ..FakeFile::sound()
+    };
+    let song = stage.media("01.flac", song);
+    stage.media("02.mp3", FakeFile::sound());
+    stage.pictures(&[("cover.png", 100)]);
+    let viewer = stage.open(&[song]);
+    stage.player(&viewer);
+    // Only other sounds are beside it.
+    assert_eq!(stage.at(&viewer), ("01.flac".into(), 1, 2));
+    let said = stage.says(&viewer, "sound");
+    assert_eq!(
+        said.as_deref(),
+        Some("Low Tide, The Example Band \u{b7} Made Up")
+    );
+    // There is nothing that the bar could hide.
+    stage.wait(REST * 2);
+    let view = viewer.0.clone();
+    assert!(stage.act(viewer.1, |window, cx| view.read(cx).has_bar(window, cx)));
+    let menus = Menus(viewer.1);
+    menus.right_click(stage.cx, "stage");
+    assert_eq!(
+        menus.items(stage.cx),
+        [
+            "Open File…",
+            "Copy Path",
+            "Show in Folder",
+            "Pause",
+            "Loop",
+            "Mute",
+            "Full Screen",
+            "Open Rizzy Deck"
+        ]
+    );
+    menus.press(stage.cx, "escape");
+    stage.press(&viewer, "pagedown");
+    stage.player(&viewer);
+    assert_eq!(stage.says(&viewer, "sound").as_deref(), Some("02.mp3"));
+}
+
+#[gpui_kit::test]
+fn a_film_has_a_menu_and_a_choice_of_sounds(cx: &mut TestAppContext) {
+    let mut stage = Stage::new(cx);
+    let sound = |language: &str, title: Option<&str>| AboutSound {
+        language: Some(language.into()),
+        title: title.map(str::to_owned),
+        is_default: false,
+    };
+    let film = FakeFile {
+        sounds: 2,
+        about: About {
+            sounds: vec![sound("eng", None), sound("ger", Some("Commentary"))],
+            is_hdr: true,
+            ..About::default()
+        },
+        ..FakeFile::video(1920, 1080)
+    };
+    let film = stage.media("a.mkv", film);
+    let viewer = stage.open(&[film]);
+    let player = stage.player(&viewer);
+    let menus = Menus(viewer.1);
+    menus.right_click(stage.cx, "stage");
+    assert_eq!(
+        menus.items(stage.cx),
+        [
+            "Open File…",
+            "Copy",
+            "Copy Path",
+            "Show in Folder",
+            "Pause",
+            "Loop",
+            "Mute",
+            "Sound",
+            "Turn Left",
+            "Turn Right",
+            "Full Screen",
+            "Open Rizzy Deck"
+        ]
+    );
+    menus.choose(stage.cx, "Mute");
+    assert!(player.read_with(stage.cx, |player, _| player.is_muted()));
+    stage.press(&viewer, "m");
+    assert!(!player.read_with(stage.cx, |player, _| player.is_muted()));
+    let on = |stage: &mut Stage<'_>| {
+        let sounds = player.read_with(stage.cx, |player, _| player.sounds_of_file());
+        let on = sounds.into_iter().filter(|sound| sound.is_on);
+        on.map(|sound| sound.title).collect::<Vec<_>>()
+    };
+    assert_eq!(on(&mut stage), ["English"]);
+    stage.act(viewer.1, |window, cx| window.click("sound-of-file", cx));
+    assert_eq!(menus.items(stage.cx), ["English", "German, Commentary"]);
+    menus.choose(stage.cx, "German, Commentary");
+    assert_eq!(on(&mut stage), ["German, Commentary"]);
+    // The keyboard is where it was.
+    stage.press(&viewer, "space");
+    assert!(!stage.now(&player).0);
+    let remark = stage.act(viewer.1, |window, _| {
+        let all = window.elements().into_iter();
+        let mut labels = all.filter_map(|it| it.label().map(str::to_owned));
+        labels.find(|label| label.starts_with("HDR video"))
+    });
+    assert!(remark.is_some());
+}
+
+#[gpui_kit::test]
+fn what_needs_ffmpeg_says_so(cx: &mut TestAppContext) {
+    let mut stage = Stage::new(cx);
+    // The pictures of phones are pictures like others if there is one.
+    let photo = stage.file("a.heic", b"\0\0\0\x18ftypheic\0\0\0\0mif1heic");
+    let viewer = stage.open(&[photo]);
+    assert_eq!(stage.size(&viewer), Some((60, 40)));
+    stage.press(&viewer, "]");
+    assert_eq!(stage.size(&viewer), Some((40, 60)));
+    stage.press(&viewer, "escape");
+
+    let missing = || StillError::Recorder(RecorderError::FfmpegMissing { hint: "".into() });
+    stage.app.stills.fail(Some(missing));
+    let viewer = stage.open(&[stage.path("a.heic")]);
+    let state = stage.says(&viewer, "empty-state").unwrap();
+    assert!(state.starts_with("HEIC pictures need ffmpeg."), "{state}");
+    // It was installed meanwhile.
+    stage.app.stills.fail(None);
+    stage.click(&viewer, "viewer-help");
+    assert_eq!(stage.size(&viewer), Some((60, 40)));
+
+    let broken = FakeFile {
+        broken: Some("no end was found".into()),
+        ..FakeFile::video(640, 360)
+    };
+    let film = stage.media("b.mp4", broken);
+    let viewer = stage.open(&[film]);
+    let state = stage.says(&viewer, "empty-state").unwrap();
+    assert!(state.starts_with("This video "), "{state}");
+    assert!(!state.contains("b.mp4"), "{state}");
+}
+
+/// With the real ffmpeg, but without a sound.
+#[gpui_kit::test]
+#[ignore = "needs ffmpeg; private: only files it makes itself"]
+fn files_of_every_kind_open(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let mut app = Headless::prepare(folder.path()).unwrap();
+    let mut backends = app.backends();
+    let sound = backends.playback.unwrap().sound;
+    backends.playback = Some(PlaybackSystem {
+        sound,
+        ..PlaybackSystem::system(&app.services)
+    });
+    app.run(backends).unwrap();
+    app.install(cx);
+    std::fs::create_dir(folder.path().join("pictures")).unwrap();
+    let mut stage = Stage { cx, app, folder };
+    let make = |stage: &Stage<'_>, name: &str, args: &str| {
+        let made = std::process::Command::new("ffmpeg")
+            .args(["-hide_banner", "-loglevel", "error", "-nostdin"])
+            .args(args.split_whitespace())
+            .arg(stage.path(name))
+            .status();
+        assert!(made.unwrap().success(), "{name}");
+    };
+    const VIDEO: &str = "-f lavfi -i testsrc=size=320x180:rate=30:duration=4";
+    const TONE: &str = "-f lavfi -i sine=440:duration=4";
+    const H264: &str = "-pix_fmt yuv420p -c:v libx264";
+    let films = [
+        ("1.mp4", format!("{H264} -c:a aac")),
+        ("2.mov", format!("{H264} -c:a aac")),
+        ("3.mkv", format!("{H264} -c:a libopus")),
+        ("4.webm", "-c:v libvpx-vp9 -c:a libopus".into()),
+        ("5.avi", "-c:v mpeg4 -c:a libmp3lame".into()),
+        ("6.flv", "-c:v flv -c:a libmp3lame -ar 44100".into()),
+        ("7.wmv", "-c:v wmv2 -c:a wmav2".into()),
+        ("8.ts", format!("{H264} -c:a aac -output_ts_offset 100")),
+        ("9.m2ts", format!("{H264} -c:a aac")),
+        ("10.mpg", "-c:v mpeg2video -c:a mp2".into()),
+        ("11.ogv", "-c:v libtheora -c:a libvorbis".into()),
+        ("12.3gp", format!("{H264} -c:a aac")),
+    ];
+    for (name, args) in &films {
+        make(&stage, name, &format!("{VIDEO} {TONE} {args}"));
+    }
+    make(&stage, "13.avif", &format!("{VIDEO} -frames:v 1"));
+    let speaker = stage.app.speaker.clone();
+    let plays = |stage: &mut Stage<'_>, viewer: &Viewer, name: &str| {
+        assert_eq!(stage.at(viewer).0, name);
+        let state = stage.says(viewer, "empty-state");
+        assert_eq!(state, None, "{name}");
+        let player = stage.player(viewer);
+        stage.until(name, |cx| {
+            speaker.advance(Duration::from_millis(20));
+            player.read_with(cx, |player, _| player.position() > SECOND)
+        });
+        let remarks = player.read_with(stage.cx, |player, _| player.remarks());
+        assert_eq!(remarks, [""; 0], "{name}");
+        // Near its end, where a file that lies about its times has nothing.
+        stage.press(viewer, "end");
+        stage.press(viewer, ",");
+        stage.until_player(name, &player, |player| {
+            let at = player.position().as_secs_f64();
+            (3.7..4.2).contains(&at) && !player.is_playing()
+        });
+    };
+    let viewer = stage.open(&[stage.path("1.mp4")]);
+    assert_eq!(stage.at(&viewer), ("1.mp4".into(), 1, films.len() + 1));
+    for (name, _) in &films {
+        plays(&mut stage, &viewer, name);
+        assert!(stage.act(viewer.1, |window, _| window.try_find("film").is_some()));
+        stage.press(&viewer, "pagedown");
+    }
+    assert_eq!(stage.at(&viewer).0, "13.avif");
+    assert_eq!(stage.size(&viewer), Some((320, 180)));
+
+    let songs = [
+        ("1.mp3", ""),
+        ("2.wav", ""),
+        ("3.flac", ""),
+        ("4.ogg", "-c:a libvorbis"),
+        ("5.opus", "-c:a libopus"),
+        ("6.m4a", "-c:a aac"),
+        ("7.aac", "-c:a aac"),
+        ("8.aiff", ""),
+        ("9.wma", "-c:a wmav2"),
+    ];
+    for (name, args) in songs {
+        make(&stage, name, &format!("{TONE} -metadata title=Tone {args}"));
+    }
+    let viewer = stage.open(&[stage.path("1.mp3")]);
+    for (name, _) in songs {
+        plays(&mut stage, &viewer, name);
+        let said = stage.says(&viewer, "sound");
+        // This format has no place for a title.
+        let title = if name == "7.aac" { name } else { "Tone" };
+        assert_eq!(said.as_deref(), Some(title), "{name}");
+        stage.press(&viewer, "pagedown");
+    }
 }
 
 /// Draws for real, though nothing of it is seen on a screen.

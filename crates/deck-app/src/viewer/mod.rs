@@ -1,10 +1,12 @@
-//! The viewer: a window that shows a picture or an animation, and the others in its folder one after the other.
+//! The viewer: a window that shows a picture, an animation or a video or plays a sound, and the others in its folder one
+//! after the other.
 //!
 //! | Module | What it has |
 //! |---|---|
 //! | `stage` | The place where the picture is, and what the mouse does there |
 //! | `picture` | Where the picture is on it, and drawing it |
 //! | `animation` | Which picture of an animation is shown |
+//! | `playing` | Videos and sounds, with the player of the recordings |
 //! | `bar` | The buttons over the picture, which go when nobody needs them |
 //! | `menu`, `keys` | Everything that can be done, for the menu, the buttons and the keys |
 //! | `states` | What there is in place of a picture |
@@ -17,16 +19,19 @@ mod bar;
 mod keys;
 mod menu;
 pub mod picture;
+mod playing;
 mod stage;
 mod states;
 
 pub use bar::REST;
+pub(crate) use keys::loop_hint;
 pub use menu::{Act, Goal};
 pub use picture::Zoom;
 
+use crate::pages::media::press_for_file;
 use crate::scan;
 use crate::services::viewer::{
-    Item, MOST_HELD, Ready, Shown, Stamp, ViewJob, fits, png_of, prepare, stamp, turned,
+    Item, MOST_HELD, Ready, Shown, Stamp, ViewError, ViewJob, fits, png_of, prepare, stamp, turned,
 };
 use crate::services::{Request, ScanJob, ScanSource, Services};
 use crate::system::activation;
@@ -43,7 +48,9 @@ use gpui_kit::component::menu::DropdownMenu as _;
 use gpui_kit::component::{Sizable as _, TitleBar};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use keys::When;
 use picture::Placement;
+use playing::Clip;
 use std::cell::Cell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -75,7 +82,9 @@ enum State {
         is_late: bool,
     },
     Picture,
-    Failed(Arc<PictureError>),
+    /// A video or a sound.
+    Clip,
+    Failed(Arc<ViewError>),
 }
 
 /// What Next and Previous go through.
@@ -93,7 +102,7 @@ struct Held {
     turn: Turn,
     /// What the file was like.
     stamp: Option<Stamp>,
-    ready: Result<Ready, Arc<PictureError>>,
+    ready: Result<Ready, Arc<ViewError>>,
 }
 
 impl Held {
@@ -110,6 +119,10 @@ pub struct ViewerView {
     /// What is drawn. While something is read this is what was there before.
     shown: Option<Arc<Shown>>,
     playing: Option<Playing>,
+    /// The video or the sound that is played, or about to be.
+    clip: Option<Clip>,
+    /// Whether these begin anew at their ends.
+    loops: bool,
     placement: Placement,
     /// How the user has turned pictures while this window was open. Nothing of it is written to their files.
     turns: Vec<(Source, Turn)>,
@@ -155,7 +168,7 @@ impl Focusable for ViewerView {
 /// Whether files of this type go together with one of this kind.
 fn goes_with(shown: Option<&FileType>) -> impl Fn(&FileType) -> bool + Send + 'static {
     let kind = shown.map_or(kind::Kind::Picture, |shown| shown.kind);
-    move |other| other.is_shown() && other.kind.goes_with(kind)
+    move |other| other.kind.goes_with(kind)
 }
 
 impl ViewerView {
@@ -167,6 +180,8 @@ impl ViewerView {
             state: State::Empty,
             shown: None,
             playing: None,
+            clip: None,
+            loops: false,
             placement: Placement::default(),
             turns: Vec::new(),
             held: Vec::new(),
@@ -192,6 +207,10 @@ impl ViewerView {
             if window.is_window_active() {
                 this.look_again(cx);
             }
+        })
+        .detach();
+        cx.observe_window_visibility(window, |this, visibility, _, cx| {
+            this.seen(visibility.is_visible(), cx);
         })
         .detach();
         this.open(items, cx);
@@ -247,7 +266,11 @@ impl ViewerView {
             let shown = kind::by_name(&file);
             let is_folder = file.is_dir();
             let files = match is_folder {
-                true => folder::list(&file, goes_with(None)),
+                // Sounds only if there is nothing to see.
+                true => folder::list(&file, goes_with(None)).and_then(|files| match files[..] {
+                    [] => folder::list(&file, |it| it.kind == kind::Kind::Sound),
+                    _ => Ok(files),
+                }),
                 false => folder::beside(&file, goes_with(shown)),
             };
             // The folder may be gone or closed to the user, who can still go through what was known of it.
@@ -298,7 +321,14 @@ impl ViewerView {
             let stamps = look.await;
             // Fails when the viewer is gone.
             let _ = this.update(cx, |this, cx| {
+                // A film that is still being written, or is gone, is watched to its end.
+                let plays = |held: &Held| {
+                    matches!(this.state, State::Clip) && matches!(held.ready, Ok(Ready::Clip(_)))
+                };
                 let has_changed = |held: &Held| {
+                    if plays(held) {
+                        return false;
+                    }
                     let mut stamps = stamps.iter();
                     stamps.any(|(source, stamp)| *source == held.source && *stamp != held.stamp)
                 };
@@ -376,6 +406,7 @@ impl ViewerView {
     /// Lets go of what belongs to the file that was shown.
     fn leave(&mut self) {
         self.playing = None;
+        self.clip = None;
         self.turning = None;
         self.late = None;
         self.note = None;
@@ -462,6 +493,7 @@ impl ViewerView {
     fn read(&mut self, source: Source, room: Option<usize>, cx: &mut Context<Self>) {
         self.running.push(source.clone());
         let (turn, drawer) = (self.turn_of(&source), cx.svg_renderer());
+        let playback = Services::global(cx).playback.clone();
         let read = cx.background_spawn({
             let source = source.clone();
             async move {
@@ -470,7 +502,7 @@ impl ViewerView {
                 }
                 // Before the contents, so that a change in between is noticed.
                 let stamp = stamp(&source);
-                let ready = prepare(&source, turn, &drawer).map_err(Arc::new);
+                let ready = prepare(&source, turn, &drawer, &playback).map_err(Arc::new);
                 Some(Held {
                     source,
                     turn,
@@ -522,6 +554,10 @@ impl ViewerView {
                 let animation = animation.clone();
                 self.start(animation, self.turn_of(&current.source), cx);
             }
+            Ok(Ready::Clip(kind)) => {
+                let kind = *kind;
+                self.begin_clip(&current.source, kind, cx);
+            }
             Err(error) => self.fail(error.clone(), cx),
         }
     }
@@ -536,9 +572,11 @@ impl ViewerView {
         cx.notify();
     }
 
-    fn fail(&mut self, error: Arc<PictureError>, cx: &mut Context<Self>) {
+    fn fail(&mut self, error: Arc<ViewError>, cx: &mut Context<Self>) {
         log::debug!("a file cannot be shown: {error}");
         self.playing = None;
+        self.clip = None;
+        self.late = None;
         self.shown = None;
         self.state = State::Failed(error);
         cx.notify();
@@ -547,7 +585,8 @@ impl ViewerView {
     // What can be done
 
     fn turn(&mut self, by: Turn, cx: &mut Context<Self>) {
-        let (Some(current), Some(_)) = (self.current.clone(), &self.shown) else {
+        let has_picture = self.shown.is_some() || self.clip.is_some();
+        let Some(current) = self.current.clone().filter(|_| has_picture) else {
             return;
         };
         let turn = self.turn_of(&current.source).then(by);
@@ -555,7 +594,9 @@ impl ViewerView {
         if turn != Turn::NONE {
             self.turns.push((current.source, turn));
         }
-        if self.playing.is_some() {
+        if self.clip.is_some() {
+            self.turn_clip(turn, cx);
+        } else if self.playing.is_some() {
             self.placement.turn(by);
             self.turn_animation(turn, cx);
         } else {
@@ -637,7 +678,30 @@ impl ViewerView {
             Act::Fit => self.zoom_to(Zoom::Fit, cx),
             Act::FullSize => self.zoom_to(Zoom::At(1.0), cx),
             Act::Turn(quarters) => self.turn(Turn::quarters(quarters.into()), cx),
+            Act::Again => {
+                if let Some(current) = self.current.clone() {
+                    self.go_to(current, cx);
+                }
+            }
+            Act::Clip(press) => {
+                self.press_clip(press, false, window, cx);
+            }
+            Act::Sound(at) => {
+                if let Some(clip) = &self.clip {
+                    clip.player
+                        .update(cx, |player, cx| player.choose_sound(at, cx));
+                }
+            }
             Act::Play => self.toggle_playing(cx),
+            Act::Loop if self.clip.is_some() => {
+                self.loops = !self.loops;
+                let loops = self.loops;
+                if let Some(clip) = &self.clip {
+                    clip.player
+                        .update(cx, |player, cx| player.set_looping(loops, cx));
+                }
+                self.say(if loops { "Loop on" } else { "Loop off" }, cx);
+            }
             Act::Loop => {
                 if let Some(playing) = &mut self.playing {
                     playing.is_looping = !playing.is_looping;
@@ -671,11 +735,23 @@ impl ViewerView {
     }
 
     fn copy(&mut self, cx: &mut Context<Self>) {
+        if self.clip.is_some() {
+            return self.copy_from_video(cx);
+        }
         let shown = self.shown.clone();
         let Some(shown) = shown.filter(|_| matches!(self.state, State::Picture)) else {
             return;
         };
-        let png = cx.background_spawn(async move { png_of(&shown) });
+        let png = cx.background_spawn(async move { Ok(png_of(&shown)?) });
+        self.copy_png(png, cx);
+    }
+
+    /// Copies a picture once it is ready.
+    fn copy_png(
+        &self,
+        png: Task<Result<Vec<u8>, Box<dyn std::error::Error + Send + Sync>>>,
+        cx: &mut Context<Self>,
+    ) {
         cx.spawn(async move |this, cx| {
             let png = png.await;
             // Fails when the viewer is gone.
@@ -734,7 +810,10 @@ impl ViewerView {
     }
 
     fn is_gone(&self) -> bool {
-        matches!(&self.state, State::Failed(error) if matches!(**error, PictureError::Gone))
+        let State::Failed(error) = &self.state else {
+            return false;
+        };
+        matches!(**error, ViewError::Picture(PictureError::Gone))
     }
 
     fn name(&self) -> Option<SharedString> {
@@ -759,7 +838,8 @@ impl ViewerView {
 
     /// Whether something is being read, for this file or for its neighbors.
     pub fn is_reading(&self) -> bool {
-        !self.running.is_empty() || self.turning.is_some()
+        let is_opening = matches!(self.state, State::Loading { .. });
+        !self.running.is_empty() || self.turning.is_some() || is_opening
     }
 
     fn on_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -768,14 +848,26 @@ impl ViewerView {
         if !is_ours && !self.bar.focus.contains_focused(window, cx) {
             return;
         }
-        let moves = self.playing.as_ref().is_some_and(Playing::moves);
-        let Some(act) = keys::pressed(&event.keystroke, moves) else {
-            return;
-        };
         // On a button Space presses that button, and nothing else.
         if !is_ours && event.keystroke.key == "space" {
             return;
         }
+        let now = match (&self.clip, &self.playing) {
+            (Some(_), _) => When::Clip,
+            (None, Some(playing)) if playing.moves() => When::Animation,
+            _ => When::Still,
+        };
+        if now == When::Clip
+            && let Some(press) = press_for_file(&event.keystroke)
+        {
+            cx.stop_propagation();
+            self.wake_bar(cx);
+            self.press_clip(press, event.is_held, window, cx);
+            return;
+        }
+        let Some(act) = keys::pressed(&event.keystroke, now) else {
+            return;
+        };
         cx.stop_propagation();
         // These go back and forth, so they do it once while a key is held.
         let is_once = matches!(
@@ -807,8 +899,8 @@ impl ViewerView {
             .icon(icon("ellipsis", 14.0, tokens.text_secondary))
             .tooltip("Actions")
             .accessibility_label("Actions")
-            .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, cx| {
-                menu::fill(&view, menu, cx)
+            .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, window, cx| {
+                menu::fill(&view, menu, window, cx)
             });
         TitleBar::new()
             .on_close_window(cx.listener(|_, _, _, cx| cx.emit(ViewerEvent::Close)))

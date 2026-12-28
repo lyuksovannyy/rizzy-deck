@@ -1,11 +1,18 @@
-//! Renders the viewer to PNG files without opening a window. The pictures in it are made up.
+//! Renders the viewer to PNG files without opening a window. The pictures, the film and the song in it are made up.
 //!
 //! ```sh
 //! cargo run -p rizzy-deck --example viewer_screenshots -- docs/screenshots
 //! ```
 
 use deck_core::accent::Accent;
+use deck_core::media::{PixelFormat, VideoFrame};
 use deck_core::settings::{Appearance, Theme};
+use deck_recorder::RecorderError;
+use deck_recorder::takes::fake::{FakeFile, FakeMedia};
+use deck_recorder::takes::{
+    About, AboutSound, Halt, KeyAsk, Media, PictureAsk, PictureStream, Probe, SoundAsk,
+    SoundStream, Stopper,
+};
 use gpui_kit::base::Root;
 use gpui_kit::test::{TestEventExt as _, TestWindowExt as _};
 use gpui_kit::{
@@ -17,6 +24,7 @@ use rizzy_deck::app;
 use rizzy_deck::assets::Assets;
 use rizzy_deck::services::headless::Headless;
 use rizzy_deck::services::viewer::ViewJob;
+use rizzy_deck::services::{Backends, PlaybackSystem};
 use rizzy_deck::viewer::ViewerView;
 use std::error::Error;
 use std::path::{Path, PathBuf};
@@ -26,6 +34,7 @@ use std::time::Duration;
 type Outcome<T = ()> = Result<T, Box<dyn Error>>;
 
 const WINDOW: Size<Pixels> = size(px(960.0), px(640.0));
+const SMALLEST: Size<Pixels> = size(px(360.0), px(260.0));
 
 /// An evening at a lake, as nobody has seen it.
 fn landscape(width: u32, height: u32) -> RgbaImage {
@@ -93,12 +102,80 @@ fn sign() -> RgbaImage {
     })
 }
 
+/// Files of the tests in which that evening is to be seen.
+struct Film(FakeMedia);
+
+/// The pictures, and what is drawn in each of them.
+struct Evening(Box<dyn PictureStream>, Option<Vec<u8>>);
+
+impl PictureStream for Evening {
+    fn next(&mut self) -> Result<Option<VideoFrame>, RecorderError> {
+        let Some(frame) = self.0.next()? else {
+            return Ok(None);
+        };
+        let (width, height) = (frame.width(), frame.height());
+        // Nothing moves in it.
+        let pixels = self.1.get_or_insert_with(|| {
+            let mut picture = landscape(width, height);
+            for pixel in picture.pixels_mut() {
+                pixel.0.swap(0, 2);
+            }
+            picture.into_raw()
+        });
+        let format = PixelFormat::Bgra8;
+        let drawn = VideoFrame::packed(width, height, format, pixels.clone(), frame.pts());
+        Ok(Some(drawn?))
+    }
+
+    fn stopper(&self) -> Stopper {
+        self.0.stopper()
+    }
+}
+
+impl Media for Film {
+    fn probe(&self, file: &Path, halt: &Halt) -> Result<Probe, RecorderError> {
+        self.0.probe(file, halt)
+    }
+
+    fn pictures(&self, ask: &PictureAsk) -> Result<Box<dyn PictureStream>, RecorderError> {
+        Ok(Box::new(Evening(self.0.pictures(ask)?, None)))
+    }
+
+    fn key_pictures(&self, ask: &KeyAsk) -> Result<Box<dyn PictureStream>, RecorderError> {
+        Ok(Box::new(Evening(self.0.key_pictures(ask)?, None)))
+    }
+
+    fn sounds(&self, ask: &SoundAsk) -> Result<Box<dyn SoundStream>, RecorderError> {
+        self.0.sounds(ask)
+    }
+}
+
+/// The application with these files, and without an ffmpeg for pictures.
+fn start(folder: &Path) -> Outcome<Headless> {
+    let mut app = Headless::prepare(folder)?;
+    let playback = app.backends().playback.ok_or("nothing is played")?;
+    let media = app.media.clone();
+    let missing = || RecorderError::FfmpegMissing {
+        hint: String::new(),
+    };
+    let backends = Backends {
+        playback: Some(PlaybackSystem {
+            media: Arc::new(move || Ok(Arc::new(Film(media.clone())))),
+            still: Arc::new(move |_, _, _| Err(missing().into())),
+            ..playback
+        }),
+        ..app.backends()
+    };
+    app.run(backends)?;
+    Ok(app)
+}
+
 fn main() -> Outcome {
     let out = std::env::args_os().nth(1);
     let out = PathBuf::from(out.unwrap_or_else(|| "docs/screenshots".into()));
     std::fs::create_dir_all(&out)?;
     let folder = tempfile::tempdir()?;
-    let headless = Headless::start(folder.path())?;
+    let headless = start(folder.path())?;
     let settings = headless.services.settings.clone();
     let look = |theme, accent| {
         settings.update::<Appearance>(|it| {
@@ -126,6 +203,49 @@ fn main() -> Outcome {
     )?;
     let text = pictures.join("Letter.png");
     std::fs::write(&text, "Dear diary")?;
+    let trip = folder.path().join("trip");
+    std::fs::create_dir(&trip)?;
+    for name in ["Lake 8.png", "Lake 10.png"] {
+        landscape(40, 25).save(trip.join(name))?;
+    }
+    let photo_of_phone = trip.join("IMG_0042.heic");
+    std::fs::write(&photo_of_phone, b"\0\0\0\x18ftypheic\0\0\0\0mif1heic")?;
+    let film = trip.join("Lake 9.mkv");
+    std::fs::write(&film, b"\x1a\x45\xdf\xa3")?;
+    let sound = |language: &str, title: Option<&str>| AboutSound {
+        title: title.map(str::to_owned),
+        language: Some(language.to_owned()),
+        is_default: false,
+    };
+    let about = About {
+        sounds: vec![sound("eng", None), sound("ger", Some("Commentary"))],
+        is_hdr: true,
+        ..About::default()
+    };
+    let of_film = FakeFile {
+        sounds: 2,
+        end: Duration::from_secs(754),
+        about,
+        ..FakeFile::video(1920, 1080)
+    };
+    headless.media.add(&film, of_film);
+    let music = folder.path().join("music");
+    std::fs::create_dir(&music)?;
+    let song = music.join("01 Low Tide.flac");
+    for name in ["01 Low Tide.flac", "02 Slack Water.flac"] {
+        std::fs::write(music.join(name), b"fLaC")?;
+    }
+    let of_song = FakeFile {
+        end: Duration::from_secs(217),
+        about: About {
+            title: Some("Low Tide".into()),
+            artist: Some("The Example Band".into()),
+            album: Some("Made Up".into()),
+            ..About::default()
+        },
+        ..FakeFile::sound()
+    };
+    headless.media.add(&song, of_song);
 
     let mut cx = HeadlessAppContext::with_platform(
         gpui_kit::platform::current_platform(true).text_system(),
@@ -145,12 +265,7 @@ fn main() -> Outcome {
     }
     save(&mut cx, window, &out, "viewer-zoomed")?;
     let window = open(&mut cx, &photo)?;
-    cx.update_window(window, |_, window, cx| {
-        let at = point(px(330.0), px(170.0));
-        window.pointer_move(at, None, cx);
-        window.pointer_down(at, MouseButton::Right, cx);
-        window.pointer_up(at, MouseButton::Right, cx);
-    })?;
+    right_click(&mut cx, window)?;
     save(&mut cx, window, &out, "viewer-menu")?;
     let window = open(&mut cx, &text)?;
     save(&mut cx, window, &out, "viewer-unknown")?;
@@ -159,15 +274,54 @@ fn main() -> Outcome {
         press(&mut cx, window, "=")?;
     }
     save(&mut cx, window, &out, "viewer-drawing")?;
+    let window = open(&mut cx, &film)?;
+    // Paused in the middle of it.
+    press(&mut cx, window, "space")?;
+    for _ in 0..12 {
+        press(&mut cx, window, "right")?;
+    }
+    save(&mut cx, window, &out, "viewer-film")?;
+    let window = open_in(&mut cx, &film, SMALLEST)?;
+    press(&mut cx, window, "space")?;
+    save(&mut cx, window, &out, "viewer-film-narrow")?;
+    let window = open(&mut cx, &film)?;
+    press(&mut cx, window, "space")?;
+    right_click(&mut cx, window)?;
+    save(&mut cx, window, &out, "viewer-film-menu")?;
+    let window = open(&mut cx, &song)?;
+    save(&mut cx, window, &out, "viewer-song")?;
+    let window = open(&mut cx, &photo_of_phone)?;
+    save(&mut cx, window, &out, "viewer-no-ffmpeg")?;
     look(Theme::Light, Accent::Blue)?;
     cx.run_until_parked();
     let window = open(&mut cx, &ring)?;
-    save(&mut cx, window, &out, "viewer-transparent-light")
+    save(&mut cx, window, &out, "viewer-transparent-light")?;
+    let window = open(&mut cx, &film)?;
+    press(&mut cx, window, "space")?;
+    save(&mut cx, window, &out, "viewer-film-light")
+}
+
+fn right_click(cx: &mut HeadlessAppContext, window: AnyWindowHandle) -> Outcome {
+    cx.update_window(window, |_, window, cx| {
+        let at = point(px(330.0), px(170.0));
+        window.pointer_move(at, None, cx);
+        window.pointer_down(at, MouseButton::Right, cx);
+        window.pointer_up(at, MouseButton::Right, cx);
+    })?;
+    Ok(())
 }
 
 fn open(cx: &mut HeadlessAppContext, file: &Path) -> Outcome<AnyWindowHandle> {
+    open_in(cx, file, WINDOW)
+}
+
+fn open_in(
+    cx: &mut HeadlessAppContext,
+    file: &Path,
+    size: Size<Pixels>,
+) -> Outcome<AnyWindowHandle> {
     let items = ViewJob::of_files([file.to_owned()]).items;
-    let window = cx.open_window(WINDOW, |window, cx| {
+    let window = cx.open_window(size, |window, cx| {
         let view = cx.new(|cx| ViewerView::new(items, window, cx));
         view.focus_handle(cx).focus(window, cx);
         cx.new(|cx| Root::new(view, window, cx))

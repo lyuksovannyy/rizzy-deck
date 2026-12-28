@@ -54,13 +54,6 @@ pub struct FileType {
     has_mark: bool,
 }
 
-impl FileType {
-    /// Whether files of this type can be shown. Those that need an external program cannot be shown yet.
-    pub fn is_shown(&self) -> bool {
-        self.reader != Reader::Ffmpeg
-    }
-}
-
 const fn file_type(
     name: &'static str,
     kind: Kind,

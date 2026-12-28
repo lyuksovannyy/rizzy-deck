@@ -5,7 +5,9 @@
 //!
 //! - [`Playback::load`] has everything of a recording that a player needs, and says why there is nothing to
 //!   play: ffmpeg is missing, the files are gone, or they are still being written.
+//! - [`Playback::load_file`] does the same for a single file that is no recording.
 //! - [`Playback::open`] plays it.
+//! - [`Playback::still`] reads a picture in a format that needs ffmpeg.
 //! - [`Playback::preview`] makes the small moving pictures of the list, a few at a time.
 //! - [`Playback::save`] writes an edited recording, as one of the [`Exports`].
 
@@ -23,10 +25,10 @@ use deck_core::flume::Sender;
 use deck_core::paths::Paths;
 use deck_core::settings::{Section, SettingDescriptor, SettingsStore};
 use deck_recorder::takes::{
-    Arrangement, Edit, EditsFile, FfmpegMedia, FfmpegWriter, FileSettings, FileWriter, Halt,
+    About, Arrangement, Edit, EditsFile, FfmpegMedia, FfmpegWriter, FileSettings, FileWriter, Halt,
     LayoutMode, Media, OnPictures, Part, Player, SOUND_RATE, SaveEnd, SaveJob, SaveNews,
-    SaveProgress, SaveTo, SoundAsk, SoundInput, SoundMaker, Take, TakeStore, TakeView,
-    VERSIONS_FOLDER, save,
+    SaveProgress, SaveTo, SoundAsk, SoundInput, SoundMaker, Still, StillError, Take, TakeStore,
+    TakeView, VERSIONS_FOLDER, save,
 };
 use deck_recorder::{EncoderCatalog, Ffmpeg, Manifest, RecorderError, RecorderSettings};
 use deck_soundboard::Waveform;
@@ -46,6 +48,9 @@ pub type MediaMaker = Arc<dyn Fn() -> Result<Arc<dyn Media>, RecorderError> + Se
 /// Gives what writes files, likewise.
 pub type WriterMaker = Arc<dyn Fn() -> Result<Arc<dyn FileWriter>, RecorderError> + Send + Sync>;
 
+/// Reads a picture whose pixels may take so many bytes.
+pub type StillMaker = Arc<dyn Fn(&Path, u64, &Halt) -> Result<Still, StillError> + Send + Sync>;
+
 /// How long files may take to be closed before others take their places.
 const CLOSE_LIMIT: Duration = Duration::from_secs(10);
 
@@ -58,6 +63,8 @@ pub struct PlaybackSystem {
     pub writer: WriterMaker,
     /// Opens the sound output.
     pub sound: SoundMaker,
+    /// Reads pictures in the formats that need ffmpeg.
+    pub still: StillMaker,
 }
 
 impl PlaybackSystem {
@@ -86,9 +93,13 @@ impl PlaybackSystem {
             })
         };
         let find = Arc::new(find);
-        let finds = find.clone();
+        let (finds, stills) = (find.clone(), find.clone());
         let media = move || find().map(|(media, _)| Arc::new(media) as Arc<dyn Media>);
         let writer = move || finds().map(|(_, writer)| Arc::new(writer) as Arc<dyn FileWriter>);
+        let still = move |file: &Path, most: u64, halt: &Halt| {
+            let (media, _) = stills()?;
+            deck_recorder::takes::still(media.ffmpeg(), file, most, halt)
+        };
         let audio = services.audio.clone();
         let device: output::ChooseDevice = Arc::new(move |devices| audio.output_beside(devices));
         Self {
@@ -98,6 +109,7 @@ impl PlaybackSystem {
                 let backend = Box::new(deck_audio::SystemBackend::new());
                 output::open(backend, device.clone())
             }),
+            still: Arc::new(still),
         }
     }
 }
@@ -117,7 +129,23 @@ pub enum PlaybackError {
     StillWritten,
 }
 
-/// A recording that can be played.
+/// Why a picture cannot be read.
+#[derive(Debug, thiserror::Error)]
+pub enum StillFailed {
+    /// Reading is not a part of this run.
+    #[error(transparent)]
+    Service(#[from] ServiceError),
+    /// ffmpeg is missing or cannot read it.
+    #[error(transparent)]
+    Still(#[from] StillError),
+}
+
+/// The folder that a file is in, by which it is closed before that is deleted or replaced.
+fn folder_of(file: &Path) -> &Path {
+    file.parent().unwrap_or(file)
+}
+
+/// A recording, or a single file, that can be played.
 pub struct Loaded {
     /// What reads its files.
     pub media: Arc<dyn Media>,
@@ -125,6 +153,8 @@ pub struct Loaded {
     pub take: Take,
     /// The ids of videos and sounds that cannot be read, and why.
     pub unreadable: Vec<(String, RecorderError)>,
+    /// What a single file says about itself. Nothing for a recording.
+    pub about: About,
 }
 
 /// Plays recordings. Clones share it; any thread may use it.
@@ -247,7 +277,39 @@ impl Playback {
             media,
             take,
             unreadable,
+            about: About::default(),
         })
+    }
+
+    /// The same for a single file that is no recording, such as a film.
+    pub fn load_file(&self, file: &Path, halt: &Halt) -> Result<Loaded, PlaybackError> {
+        // Dropped last, when the file is closed.
+        let _reads = self
+            .0
+            .reading
+            .begin(folder_of(file), halt)
+            .ok_or(RecorderError::Closed)?;
+        let media = self.media()?;
+        let probe = media.probe(file, halt)?;
+        Ok(Loaded {
+            media,
+            take: Take::of_file(file, &probe)?,
+            unreadable: Vec::new(),
+            about: probe.about,
+        })
+    }
+
+    /// Reads a picture in a format that needs ffmpeg. `most` is how many bytes its pixels may take. Not for the main
+    /// thread.
+    pub fn still(&self, file: &Path, most: u64) -> Result<Still, StillFailed> {
+        let halt = Halt::default();
+        let closed = || StillError::from(RecorderError::Closed);
+        // Dropped last, when the file is closed.
+        let _reads = (self.0.reading)
+            .begin(folder_of(file), &halt)
+            .ok_or_else(closed)?;
+        let system = self.system()?;
+        Ok((system.still)(file, most, &halt)?)
     }
 
     /// The moving preview of a recording, as soon as it is there: at once if it was made before. Two are made

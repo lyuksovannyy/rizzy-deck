@@ -12,8 +12,26 @@ pub enum When {
     Always,
     /// While something stands still.
     Still,
-    /// While something moves.
+    /// While a picture is shown, whether or not it moves.
+    Picture,
+    /// While a picture moves.
     Animation,
+    /// While a video or a sound is played. All its other keys are [those of the player](crate::pages::media::press_for_file).
+    Clip,
+    /// While something moves or is heard.
+    Moving,
+}
+
+impl When {
+    /// Whether keys of this kind work now, which is `Still`, `Animation` or `Clip`.
+    fn is_on(self, now: Self) -> bool {
+        match self {
+            Self::Always => true,
+            Self::Picture => now != Self::Clip,
+            Self::Moving => now != Self::Still,
+            Self::Still | Self::Animation | Self::Clip => self == now,
+        }
+    }
 }
 
 /// All keys of the viewer. The first one for something is the one that is shown.
@@ -21,22 +39,22 @@ pub enum When {
 pub const KEYS: &[(&BuiltinKey, When, Act)] = &[
     (&all::NEXT_FILE, When::Always, Act::Go(Goal::Next)),
     (&all::PREVIOUS_FILE, When::Always, Act::Go(Goal::Previous)),
-    (&all::RIGHT_IN_VIEWER, When::Always, Act::Sideways(1)),
-    (&all::LEFT_IN_VIEWER, When::Always, Act::Sideways(-1)),
-    (&all::DOWN_IN_VIEWER, When::Always, Act::Up(-1)),
-    (&all::UP_IN_VIEWER, When::Always, Act::Up(1)),
+    (&all::RIGHT_IN_VIEWER, When::Picture, Act::Sideways(1)),
+    (&all::LEFT_IN_VIEWER, When::Picture, Act::Sideways(-1)),
+    (&all::DOWN_IN_VIEWER, When::Picture, Act::Up(-1)),
+    (&all::UP_IN_VIEWER, When::Picture, Act::Up(1)),
     (&all::NEXT_FILE_TOO, When::Still, Act::Go(Goal::Next)),
     (&all::PLAY_ANIMATION, When::Animation, Act::Play),
-    (&all::FIRST_FILE, When::Always, Act::Go(Goal::First)),
-    (&all::LAST_FILE, When::Always, Act::Go(Goal::Last)),
+    (&all::FIRST_FILE, When::Picture, Act::Go(Goal::First)),
+    (&all::LAST_FILE, When::Picture, Act::Go(Goal::Last)),
     (&all::PREVIOUS_FRAME, When::Animation, Act::Frame(-1)),
     (&all::NEXT_FRAME, When::Animation, Act::Frame(1)),
-    (&all::LOOP_ANIMATION, When::Animation, Act::Loop),
-    (&all::ENLARGE_PICTURE, When::Always, Act::Zoom(true)),
-    (&all::ENLARGE_PICTURE_TOO, When::Always, Act::Zoom(true)),
-    (&all::SHRINK_PICTURE, When::Always, Act::Zoom(false)),
-    (&all::FIT_PICTURE, When::Always, Act::Fit),
-    (&all::FULL_SIZE, When::Always, Act::FullSize),
+    (&all::LOOP_ANIMATION, When::Moving, Act::Loop),
+    (&all::ENLARGE_PICTURE, When::Picture, Act::Zoom(true)),
+    (&all::ENLARGE_PICTURE_TOO, When::Picture, Act::Zoom(true)),
+    (&all::SHRINK_PICTURE, When::Picture, Act::Zoom(false)),
+    (&all::FIT_PICTURE, When::Picture, Act::Fit),
+    (&all::FULL_SIZE, When::Picture, Act::FullSize),
     (&all::TURN_LEFT, When::Always, Act::Turn(-1)),
     (&all::TURN_RIGHT, When::Always, Act::Turn(1)),
     (&all::FILL_SCREEN, When::Always, Act::FullScreen),
@@ -50,13 +68,8 @@ pub const KEYS: &[(&BuiltinKey, When, Act)] = &[
 ];
 
 /// What was pressed, with exactly these modifiers.
-pub fn pressed(keystroke: &Keystroke, moves: bool) -> Option<Act> {
-    let works = |when: When| match when {
-        When::Always => true,
-        When::Still => !moves,
-        When::Animation => moves,
-    };
-    let mut keys = KEYS.iter().filter(|(_, when, _)| works(*when));
+pub fn pressed(keystroke: &Keystroke, now: When) -> Option<Act> {
+    let mut keys = KEYS.iter().filter(|(_, when, _)| when.is_on(now));
     let (.., act) = keys.find(|(key, ..)| key.pressed(keystroke))?;
     Some(*act)
 }
@@ -65,6 +78,11 @@ pub fn pressed(keystroke: &Keystroke, moves: bool) -> Option<Act> {
 pub fn key_of(act: Act) -> Option<&'static BuiltinKey> {
     let (key, ..) = KEYS.iter().find(|(.., other)| *other == act)?;
     Some(key)
+}
+
+/// The tooltip of the button for beginning anew, which the player has.
+pub fn loop_hint(cx: &App) -> String {
+    hint("Loop", Act::Loop, cx)
 }
 
 /// A title with the key that does the same, for a tooltip: "Fit (0)".
@@ -79,6 +97,7 @@ pub fn hint(title: &str, act: Act, cx: &App) -> String {
 mod tests {
     use super::*;
     use crate::builtin_keys::Where;
+    use crate::pages::media::press_for_file;
     // GPUI has a `test` of its own.
     use core::prelude::v1::test;
 
@@ -86,11 +105,42 @@ mod tests {
     fn every_key_does_one_thing() {
         for (index, (key, when, _)) in KEYS.iter().enumerate() {
             let clash = KEYS[index + 1..].iter().find(|(other, at, _)| {
-                let together = when == at || *when == When::Always || *at == When::Always;
+                let mut all = [When::Still, When::Animation, When::Clip].into_iter();
+                let together = all.any(|now| when.is_on(now) && at.is_on(now));
                 together && other.shortcut() == key.shortcut()
             });
             assert!(clash.is_none(), "{}", key.keys);
         }
+    }
+
+    #[test]
+    fn a_video_has_the_keys_of_the_player_and_none_twice() {
+        let mut shared = Vec::new();
+        for (key, when, _) in KEYS.iter().filter(|(_, when, _)| when.is_on(When::Clip)) {
+            let strokes = [
+                ("Space", "space"),
+                ("Left", "left"),
+                ("Right", "right"),
+                ("Home", "home"),
+                ("End", "end"),
+                ("Comma", ","),
+                ("Period", "."),
+                ("M", "m"),
+            ];
+            let stroke = strokes.iter().find(|(keys, _)| *keys == key.keys);
+            if stroke.is_some_and(|(_, stroke)| {
+                press_for_file(&Keystroke::parse(stroke).unwrap()).is_some()
+            }) {
+                shared.push((key.keys, when));
+            }
+        }
+        assert_eq!(shared, []);
+        // Those for a size and for the others in the folder with the arrows are only for pictures.
+        for key in ["=", "0", "1", "up", "right"] {
+            assert_eq!(pressed(&Keystroke::parse(key).unwrap(), When::Clip), None);
+        }
+        let next = pressed(&Keystroke::parse("pagedown").unwrap(), When::Clip);
+        assert_eq!(next, Some(Act::Go(Goal::Next)));
     }
 
     #[test]
