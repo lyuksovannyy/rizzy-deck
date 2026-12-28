@@ -23,6 +23,10 @@ has the status of each feature per OS: update it when something is run on an OS 
 through the scripts in `packaging/` and `scripts/bundle-macos.sh`, and offer the optional steps. When a crate
 needs a new system library or program, add its package there and in the README.
 
+`scripts/make-notices.py` writes the notices of others for a package and fails at a license that is not allowed:
+run it with `--check` after a change of the dependencies. A new file in `crates/*/data` with a license gets a line in
+`packaging/licenses/files.txt`; `scripts/test-notices.py` checks that.
+
 `crates/*` are the workspace members. Only `deck-app` (the `rizzy-deck` binary) and `deck-ext` depend on
 GPUI. Every other crate is UI-free, so it builds and tests in seconds.
 

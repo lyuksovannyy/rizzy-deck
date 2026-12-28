@@ -597,18 +597,19 @@ A release build compiles several hundred crates and takes several minutes. The p
 ### Build on Linux
 
 You need a C and C++ compiler, `pkg-config`, clang with libclang, and the development files of PipeWire, ALSA,
-xkbcommon with its X11 part, xcb and fontconfig.
+xkbcommon with its X11 part, xcb and fontconfig. Python 3.8 or later collects the
+[notices about the software in the program](#license) for a package; the program itself builds without it.
 
 ```sh
 # Arch
 sudo pacman -S --needed base-devel clang pipewire alsa-lib libxkbcommon libxkbcommon-x11 libxcb \
-  fontconfig
+  fontconfig python
 ```
 
 ```sh
 # Debian 13, Ubuntu 24.04 and later
 sudo apt install build-essential pkg-config clang libclang-dev libpipewire-0.3-dev libasound2-dev \
-  libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libfontconfig-dev
+  libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libfontconfig-dev python3
 ```
 
 The headers of PipeWire have to be 0.3.68 or later. Ubuntu 22.04 and Debian 12 have older ones:
@@ -625,6 +626,7 @@ To install the program for your user, with an entry in the application menu and 
 
 ```sh
 cargo build --release -p rizzy-deck
+scripts/make-notices.py "${CARGO_TARGET_DIR:-target}/release/licenses"
 packaging/linux/install.sh
 ```
 
@@ -637,7 +639,8 @@ The workflow **Build** does this on GitHub's machines (see [Downloads and CI](#d
 program was built and started with `--version`; nobody has used it on Windows yet.
 
 1. Install the Visual Studio Build Tools with the C++ workload, and LLVM for libclang
-   (`winget install LLVM.LLVM`). Set `LIBCLANG_PATH` to `C:\Program Files\LLVM\bin`.
+   (`winget install LLVM.LLVM`). Set `LIBCLANG_PATH` to `C:\Program Files\LLVM\bin`. Install Python 3.8 or later
+   (`winget install Python.Python.3.13`), which collects the [notices](#license).
 2. For the installer, install Inno Setup 6.3 or later (`winget install JRSoftware.InnoSetup`).
 3. Run `packaging\windows\build.ps1` in PowerShell. It builds the program, the camera component for
    Windows 11 and an installer. `-SkipInstaller` leaves the last one out.
@@ -796,11 +799,38 @@ Song recognition is in [crates/deck-songs](crates/deck-songs). Settings > Songs 
     [ShazamIO](https://github.com/shazamio/ShazamIO) (MIT license)
 
 The full notice, with what was taken from each, is
-[crates/deck-songs/data/NOTICE.txt](crates/deck-songs/data/NOTICE.txt).
+[crates/deck-songs/data/NOTICE.txt](crates/deck-songs/data/NOTICE.txt), and `songs-notice.txt` in the packages.
 
 ## License
 
-Rizzy Deck is under the [MIT license](LICENSE). The packages come with it.
+Rizzy Deck is under the [MIT license](LICENSE). The program also contains about 700 Rust crates, Rust's standard
+library and some data, whose licenses ask for their notices to come along. Every package has them in a folder
+`licenses`:
+
+| Package | Folder |
+|---|---|
+| Linux, `tar.gz` | `licenses`; `install.sh` puts it into `~/.local/share/licenses/rizzy-deck` |
+| AppImage | `usr/share/licenses/rizzy-deck` inside; `--appimage-extract` unpacks it |
+| macOS | `Rizzy Deck.app/Contents/Resources/licenses` |
+| Windows | `licenses` beside `rizzy-deck.exe` |
+
+`third-party.txt` in it names every crate with its version, source and license text. `scripts/make-notices.py`
+makes it from `Cargo.lock` for each build, with Python 3.8 or later, cargo and nothing else. It is not in the
+repository, because it is another one for each system and version of Rust, and would be out of date after each
+change of `Cargo.lock`. The build scripts, `scripts/setup.sh`, `scripts/setup.ps1` and the workflow run it.
+
+It fails when a crate has a license that is not on the list at its top, which has those that ask for a notice at
+most: MIT, Apache-2.0, BSD, ISC, Zlib and the like. `scripts/make-notices.py --check` only checks, for all
+systems. Licenses that ask for more are allowed for single crates, and these are in the program:
+
+- **MPL-2.0:** the crates of [Symphonia](https://github.com/pdeljanov/Symphonia), which decode sounds for the
+  soundboard, and `option-ext`. The license covers their own files only. Whoever passes the program on has to say
+  where their source is, as `third-party.txt` does, and has to publish changes to them.
+- **LGPL-2.1-or-later, on Linux:** some descriptions of KDE's Wayland protocols in `wayland-protocols-plasma` and
+  `wayland-protocols-misc`, and `crates/deck-input/protocols/fake-input.xml`. The names and numbers of messages
+  are generated from them. `third-party.txt` has the license and the source.
+- **LGPL-2.1, only in the AppImage:** libfuse, in the small program from the AppImage project that starts it. It is
+  a program apart from Rizzy Deck. `appimage-runtime.txt` says where the source is.
 
 ## Development
 
@@ -811,6 +841,10 @@ crate's own documentation (`cargo doc -p <crate> --open`) has its design and wha
 cargo test -p <crate>
 cargo clippy -p <crate> --all-targets -- -D warnings
 ```
+
+`scripts/test-notices.py` tests the collecting of the notices with made-up crates, and `scripts/test-setup.sh` the
+setup and install scripts with stand-ins. After a change of the dependencies, run
+`scripts/make-notices.py --check`: it stops at a [license](#license) that is not allowed yet.
 
 On Linux, `scripts/check-macos.sh` type-checks the code for macOS, and `cargo check --target
 x86_64-pc-windows-gnu` that for Windows.
