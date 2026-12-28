@@ -45,6 +45,19 @@ tab to Music, for example, while a call in another tab of the same browser goes 
   and installed. The sites somebody has open are private: the app should learn only of tabs that play sound, and
   not write them to a log.
 
+### Songs
+
+Not started. Songs are recognized from what plays, through Shazam, and open in the browser. What may follow:
+
+- **A song in a file or a recording**: recognize what plays at one place of a recording or of a sound file. It starts
+  in the player, so it waits for the page Media.
+- **Title and artist from the player itself**, before anything is recorded: over MPRIS on Linux and the media controls
+  of Windows. If the player tells them, nothing has to be sent. Open questions: how good the names are that browsers
+  give, and whether macOS lets an app ask.
+- **Opening in the Spotify app** instead of the browser. Open question: whether the app that is registered for
+  `spotify:` addresses really searches.
+- **Exporting the history**, as a CSV file.
+
 ## Planned
 
 Not started. Both need a phone app for Android and iOS, which does not exist yet.

@@ -1,8 +1,8 @@
 # Rizzy Deck
 
 A desktop deck for Linux, Windows and macOS. One program with a command palette, global shortcuts, macros,
-radial menus, a clipboard history, an emoji picker, reading text and QR codes on the screen, a soundboard, an audio mixer with effects and routes, and a
-scene recorder with a virtual camera.
+radial menus, a clipboard history, an emoji picker, reading text and QR codes on the screen, a soundboard, song
+recognition, an audio mixer with effects and routes, and a scene recorder with a virtual camera.
 
 It is developed and run on Linux. **For Windows and macOS, GitHub's machines build the program and start
 it with `--version`, but nobody has used it on those systems yet.** [Status](#status) has the details.
@@ -118,6 +118,11 @@ Arch does not start on Debian 13 or Ubuntu 24.04. The script says so, and instal
   FLAC, Ogg Vorbis, Opus, ALAC and AAC-LC. The page says who hears sounds, and repairs what keeps somebody
   from hearing them. Its volumes for you and for others come before its channel in the Mixer, where the
   soundboard has two faders like everything else.
+- **Songs**: "Recognize Song" listens to what you hear for up to 12 seconds and asks Shazam which song it is. You see
+  title, artist, album, year and cover, and open the song in Spotify, SoundCloud, YouTube Music, YouTube, Apple
+  Music or Deezer. More sites can be switched on, and your own added, in the settings. The page Songs keeps what was
+  recognized. Shazam does not offer this to other programs, so the app asks you before the first time; see
+  [Recognizing songs](#recognizing-songs).
 - **Mixer**: channels from devices, applications and the soundboard, with separate volumes for what you hear
   and what others hear. What you hear, what the stream gets and what calls get stand at the left of the
   channels and stay there while those scroll; in a narrow window they are above them. Effects include
@@ -175,11 +180,16 @@ Arch does not start on Debian 13 or Ubuntu 24.04. The script says so, and instal
 
 ![The effects on one of three videos, another of which is left out](docs/screenshots/player-effects-large.png)
 
+![A recognized song with its cover and the sites it can be opened on](docs/screenshots/song-found.png)
+
+![The page Songs with what was recognized on the last days](docs/screenshots/songs-page.png)
+
 ![Ten dollars and thirty cents in the currencies of a list, with the rates and their age](docs/screenshots/currency-results.png)
 
 ![A text that was read on the screen, with a word that may be wrong](docs/screenshots/scan-text.png)
 
-[docs/ROADMAP.md](docs/ROADMAP.md) lists what is planned, Discord sources and rules for browser tabs among it.
+[docs/ROADMAP.md](docs/ROADMAP.md) lists what is planned, among it Discord sources, rules for browser tabs and more
+for songs.
 
 ## Status
 
@@ -211,6 +221,8 @@ Arch does not start on Debian 13 or Ubuntu 24.04. The script says so, and instal
 | Fix Keyboard Layout: what you just typed, off by default [10] | Partly: deleting and typing again works on KDE (Wayland) in a nested session, with Kate, Firefox and GTK windows (Wayland and Xwayland), where a pretended keyboard stood in for the real one. Reading a real keyboard, and stopping before the unlock password, were never run. KDE only; needs the group `input` and access to `/dev/uinput` | Not run | Not run, needs Accessibility, maybe Input Monitoring |
 | Copying text from the screen, and scanning QR codes and barcodes [11] | Partly: run once from the command to the result in a headless KDE session (Wayland), with Tesseract, on a made-up screen. Everything else is tested without a display. **Nobody has seen it in a real window yet**, and on other desktops nothing of it was run | No: it cannot take the picture of the screen yet, and says so | No: it cannot take the picture of the screen yet, and says so |
 | Mixer and soundboard | Works on PipeWire | Not run | Not run |
+| Recognizing songs through Shazam [12] | Partly: one request of a test program with a sound file was answered by Shazam. In the app everything is tested with a pretended Shazam and without a display, and listening in a sound session of its own. **Nobody has recognized a song in the app yet**, seen a real cover there or opened a song in a browser | Not run | Not run, macOS 14.6 or later for what you hear |
+| Songs: the page, the history and the music providers | Not run in a real window; tested without a display | Not run | Not run |
 | App Router as a page of its own | Not run in a real window; tested without a display | Not run | Not run |
 | Voice Changer as a page of its own | Not run in a real window; tested without a display | Not run | Not run |
 | Sliders with Ctrl and the wheel | Not run with a real mouse or touchpad; tested without a display | Not run | Not run |
@@ -295,6 +307,9 @@ Arch does not start on Debian 13 or Ubuntu 24.04. The script says so, and instal
     soon as it has read it. On GNOME its own screenshot tool opens, which also puts the picture on the clipboard and shows a
     notification; Rizzy Deck cannot prevent that. Pasting at once works only if the window that you started from
     still has the keyboard when the text is read; otherwise it is copied, and a notice says so.
+12. It uses an interface that Shazam has not published, so it can stop working on every system at once. The app then
+    says what Shazam answered, and does not ask another service. The addresses of the music providers were looked
+    up, but the app has not opened one in a real browser yet.
 
 The Windows code is written for Windows 10 2004 or later, the macOS code for macOS 14.2 or later.
 [docs/windows.md](docs/windows.md) and [docs/macos.md](docs/macos.md) say what each feature needs there and what
@@ -433,6 +448,41 @@ managers, password prompts, games of Steam and virtual machines, and can take th
 - On Windows, the keys of programs that run as administrator are not seen, and tools that press keys of their own,
   such as AutoHotkey or the remapping of PowerToys, make it forget what was typed.
 
+### Recognizing songs
+
+Run "Recognize Song" from the palette or press the button on the page Songs. No shortcut is set; you can give it one,
+or put it into a macro or a radial menu. "Recognize Song Without a Window" tells the result in a notification, for
+games. Nothing listens unless you start it.
+
+The app makes a fingerprint of the sound on your computer: the time, pitch and loudness of the points that
+stand out. It sends this after 5 seconds, and once more after 12 if Shazam did not know the song.
+
+**Shazam has not allowed this.** It is a service of Apple and has no public interface for a program like this one.
+Rizzy Deck gives its own name with each request, but the address it has to use is one made for phone apps. It can
+stop at any time, and Apple's terms may not allow the use. So the app asks once, and records and sends nothing before
+you choose Allow. Settings > Songs > Recognition service has Withdraw, and you can
+[build without Shazam](#build-without-shazam).
+
+| Who | Gets what, and when |
+|---|---|
+| Shazam (Apple) | With each request: the fingerprint, how long the sound is, your IP address and the time, the name and version of Rizzy Deck, and two random numbers that are new for each recognition. Never the recording, your location, or the name of the app that plays |
+| The server of the cover | Your IP address, the name and version of Rizzy Deck, and which cover it is, if the song has one. The address comes from Shazam's answer. Covers are kept, so a song in the history seldom needs a second request |
+| A music provider | Nothing until you open a song there. Then your browser goes to a search for artist and title, or to the page of the song at Apple Music |
+| Your desktop | Title, artist, album and year in a notification, if neither the window nor the page Songs is in front. Many desktops keep a list of notifications |
+| The files of Rizzy Deck | The history and its covers in the folder `songs` of the [data folder](#use): 500 songs at first, without any sound or fingerprint. "Keep a history" switches both off. Removing a song or "Clear History…" deletes its cover, too, unless another song has the same one. The times of the last requests are kept there as well |
+| The log | Neither songs nor fingerprints |
+
+**What I hear is everything that plays**, also a call: its sound is part of the fingerprint. To leave it out, choose
+another source under "Listen to". A microphone always works; a channel, a mix or, except on macOS, a single
+application needs the mixer to be on.
+
+- At most 30 requests an hour, and 10 seconds between two recognitions, also when a macro starts them. If Shazam wants
+  fewer, the app waits as long as it is told to.
+- If nothing plays, nothing is sent.
+- Talking or the sounds of a game over the music probably make it harder to find; this was not tried.
+- An own music provider is a name and an address with `{query}` for artist and title, or `{artist}` and `{title}`, such
+  as `https://example.com/find?q={query}`.
+
 ## What it needs at run time
 
 Everything here is optional except where it says so. A feature whose requirement is missing says so and the
@@ -444,6 +494,7 @@ rest keeps working.
 |---|---|
 | Starting at all | the libraries of PipeWire, ALSA, xkbcommon (with its X11 part) and xcb, and a graphics driver with Vulkan or OpenGL |
 | Virtual devices, moving applications | a running PipeWire with WirePlumber |
+| Recognizing songs | an internet connection, and PipeWire or PulseAudio. Nothing to install |
 | Capturing displays and windows on Wayland | an XDG desktop portal with screen casting |
 | Recording, playing recordings | `ffmpeg` 5.1 or later in the `PATH`. Opus needs a build with `libopus`, and MP3 one with `libmp3lame`, as the usual ones are |
 | Virtual camera | the kernel module `v4l2loopback`, loaded with `exclusive_caps=1`. Without it, a PipeWire camera is used, which fewer programs see |
@@ -509,12 +560,13 @@ too.
 |---|---|
 | Recording, playing recordings | `ffmpeg` 5.1 or later: `brew install ffmpeg` |
 | Virtual microphone | a virtual audio driver such as BlackHole |
-| Applications on mixer channels, recording what the computer plays | macOS 14.6 or later |
+| Applications on mixer channels, recording what the computer plays, recognizing songs from it | macOS 14.6 or later |
 | Virtual camera | OBS Studio 30 or later, or an app that you signed with a paid Developer ID and a profile for the camera extension |
 
 macOS asks for these permissions: Screen Recording to capture displays and windows, System Audio Recording for
-the sound of applications, Camera, Microphone, Accessibility for macros, radial menus and pasting, and Input
-Monitoring for shortcuts with mouse buttons, media keys or a lone modifier and for recording macros.
+the sound of applications and for recognizing songs, Camera, Microphone, Accessibility for macros, radial menus
+and pasting, and Input Monitoring for shortcuts with mouse buttons, media keys or a lone modifier and for
+recording macros.
 
 ## Build
 
@@ -595,6 +647,18 @@ trying things, but has no notifications and no login item under its name.
 songs through Shazam and, on Linux, capturing the screen on Wayland, which needs PipeWire's files. With
 `--features tsx,shazam` added, extensions and songs stay.
 
+### Build without Shazam
+
+The feature `shazam` is on by default. This leaves it out and keeps the rest:
+
+```sh
+cargo build --release -p rizzy-deck --no-default-features --features tsx,pipewire
+```
+
+Such a program has no code that can ask Shazam, and neither the commands nor the page Songs. Of its settings, only
+the list of music providers stays. The files under Downloads and CI have Shazam in them, and it stays unused there
+until you allow it.
+
 ## Downloads and CI
 
 The workflow **Build** makes the files below. Start it on GitHub under Actions, Build, Run workflow, where you
@@ -652,7 +716,7 @@ rizzy-deck --help
 | | Linux | Windows | macOS |
 |---|---|---|---|
 | Settings | `~/.config/rizzy-deck` | `%APPDATA%\rizzy-deck` | `~/Library/Application Support/rizzy-deck` |
-| Macros, radial menus, sounds, scenes, clipboard history, recent emojis | `~/.local/share/rizzy-deck` | `%LOCALAPPDATA%\rizzy-deck\data` | `~/Library/Application Support/rizzy-deck/data` |
+| Macros, radial menus, sounds, scenes, clipboard history, recent emojis, recognized songs | `~/.local/share/rizzy-deck` | `%LOCALAPPDATA%\rizzy-deck\data` | `~/Library/Application Support/rizzy-deck/data` |
 | Log | `~/.local/state/rizzy-deck` | `%LOCALAPPDATA%\rizzy-deck\state` | `~/Library/Application Support/rizzy-deck/state` |
 
 `RIZZY_DECK_HOME` puts all of them below another folder, as a separate instance. On Wayland such an instance
@@ -691,6 +755,9 @@ Exchange rates are fetched about twice a day, and prices of crypto currencies at
 These are reference and market rates, not what a bank or an exchange gives you. Every result says how old its
 rate is.
 
+Songs are recognized by Shazam, and covers come from the address in its answer, once you have allowed it.
+[Recognizing songs](#recognizing-songs) has who gets what.
+
 Which language a text is in comes from the frequencies of words and letters in the sentences of
 [Tatoeba](https://tatoeba.org) (CC BY 2.0 FR), and the names and languages of keyboard layouts from
 [xkeyboard-config](https://www.freedesktop.org/wiki/Software/XKeyboardConfig/). Their licenses are in
@@ -698,8 +765,7 @@ Which language a text is in comes from the frequencies of words and letters in t
 
 ## Credits and notices
 
-Song recognition has no page in the program yet, and the program is still built without the part that asks
-Shazam. The code for it is in [crates/deck-songs](crates/deck-songs).
+Song recognition is in [crates/deck-songs](crates/deck-songs). Settings > Songs shows this notice in short.
 
 - It uses the service of Shazam. Rizzy Deck is not affiliated with or endorsed by Shazam or Apple. Shazam is a
   trademark of Apple Inc.
