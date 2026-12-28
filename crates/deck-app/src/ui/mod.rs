@@ -63,7 +63,7 @@ pub use unsaved::{Act, Left, Unsaved, choose};
 pub(crate) use wheel::wheel_slider;
 
 use crate::assets::{Mark, icon_path};
-use crate::theme::{text, u};
+use crate::theme::{ActiveTokens as _, text, u};
 use gpui_kit::base::A11yDisabledExt;
 use gpui_kit::component::Icon;
 use gpui_kit::component::button::Button;
@@ -97,12 +97,12 @@ pub fn icon(name: &str, size: f32, color: Hsla) -> Icon {
         .text_color(color)
 }
 
-/// The mark of somebody else, `size` design pixels large, in the color of an icon.
-pub fn mark_icon(mark: Mark, size: f32, color: Hsla) -> Icon {
+/// The mark of somebody else in its own color, `size` design pixels large.
+pub fn mark_icon(mark: Mark, size: f32, cx: &App) -> Icon {
     Icon::empty()
         .path(mark.path())
         .size(u(size))
-        .text_color(color)
+        .text_color(cx.tokens().brand(mark.color()))
 }
 
 /// A button with a label in the size of the text around it.

@@ -7,6 +7,8 @@ https://simpleicons.org, https://github.com/simple-icons/simple-icons
 apple-music.svg, bandcamp.svg, deezer.svg, genius.svg, shazam.svg, soundcloud.svg, spotify.svg, tidal.svg,
 youtube.svg, youtube-music.svg
 
+Their colors in the application are those that its data/simple-icons.json gives them.
+
 Simple Icons releases them under CC0 1.0 Universal, whose text is below. It covers the drawings and not the
 trademarks: the names and marks belong to their owners. Rizzy Deck is not affiliated with, endorsed by or
 sponsored by any of them. The marks only show which site a button opens, and who recognized a song.

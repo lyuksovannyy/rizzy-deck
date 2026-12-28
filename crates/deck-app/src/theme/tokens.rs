@@ -1,4 +1,5 @@
-//! The application's palette. The only place with color values.
+//! The application's palette. The only place with color values, but for the marks of others in
+//! [`crate::assets`].
 
 use super::{alpha, color, to_rgb};
 use deck_core::accent::{Accent, AccentPalette};
@@ -77,6 +78,8 @@ impl Global for Tokens {}
 const TEXT_CONTRAST: f64 = 4.5;
 /// What a focus ring, a switch or an icon needs against its surroundings, by WCAG AA.
 const CONTROL_CONTRAST: f64 = 3.0;
+/// With less than this, the mark of somebody else is lost in what is behind it.
+const MARK_CONTRAST: f64 = 1.5;
 /// The least contrast between the selected row and the window around it.
 const SELECTION_CONTRAST: f64 = 1.2;
 
@@ -292,6 +295,15 @@ impl Tokens {
         theme.sidebar_foreground = self.text_secondary;
         theme.sidebar_accent = self.selected;
         theme.sidebar_accent_foreground = self.text;
+    }
+
+    /// The color of somebody else's mark, or that of the text if it would hardly be seen here, such as a black
+    /// one on the dark theme. A mark stands beside its name, so it needs less contrast than a control.
+    pub fn brand(&self, wanted: Rgb) -> Hsla {
+        match wanted.contrast(to_rgb(self.panel)) >= MARK_CONTRAST {
+            true => color(wanted),
+            false => self.text,
+        }
     }
 }
 

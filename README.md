@@ -201,7 +201,7 @@ Arch does not start on Debian 13 or Ubuntu 24.04. The script says so, and instal
 
 ![The effects on one of three videos, another of which is left out](docs/screenshots/player-effects-large.png)
 
-![The bar while it listens to a song, with how much it has heard](docs/screenshots/song-listening.png)
+![The bar while it listens to a song, with how loud it is](docs/screenshots/song-listening.png)
 
 ![A recognized song with its cover and the sites it can be opened on](docs/screenshots/song-found.png)
 

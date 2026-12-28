@@ -70,7 +70,7 @@ pub struct SongView {
     /// Between the bar and the card. Only in the window.
     pub(super) morph: Morph,
     pub(super) spin: Spin,
-    /// What was or is being done, for the bar that is on its way out.
+    /// What was or is being done, also for the bar that is on its way out.
     pub(super) stage: Stage,
     /// Whether the disk becomes the cover, or the other way round.
     pub(super) is_cover: bool,
@@ -119,9 +119,6 @@ impl SongView {
             cx.notify();
         })
         .detach();
-        // Escape is for it only while it has the keyboard, which it says.
-        cx.observe_window_activation(window, |_, _, cx| cx.notify())
-            .detach();
         cx.on_release(|this, cx| {
             if let Some(cover) = this.cover.take() {
                 cx.drop_image(cover, None);

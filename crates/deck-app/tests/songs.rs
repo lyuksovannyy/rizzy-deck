@@ -33,7 +33,7 @@ use std::time::Duration;
 
 /// Longer than the bar takes to become the card.
 const ANIMATION: Duration = Duration::from_millis(400);
-const BAR: (f32, f32) = (440.0, 84.0);
+const BAR: (f32, f32) = (440.0, 126.0);
 const CARD: (f32, f32) = (520.0, 344.0);
 
 const PICTURE: &str = "https://images.example.com/paper-boats/400x400cc.jpg";
@@ -562,16 +562,10 @@ fn the_window_stays_when_the_user_goes_elsewhere(cx: &mut TestAppContext) {
     stage.run(RECOGNIZE);
     let asks = |state: &SongState| *state == SongState::Running(Stage::Asking);
     let window = stage.window_with("asking", asks);
-    assert_eq!(
-        stage.label(window, "song-hint").as_deref(),
-        Some("Escape to stop")
-    );
     VisualTestContext::from_window(window, stage.cx).deactivate_window();
     stage.pass(Duration::from_secs(5));
     assert!(shown(stage.cx).is_some());
     assert_eq!(stage.state(), SongState::Running(Stage::Asking));
-    // Escape is for the other window now, and the bar does not claim it.
-    assert_eq!(stage.label(window, "song-hint"), None);
 
     // Another popup has the keyboard to itself, and closes as ever.
     stage.app.services.request(Request::ShowPalette);
@@ -602,7 +596,7 @@ fn the_window_stays_when_the_user_goes_elsewhere(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-fn the_bar_says_how_far_the_listening_is(cx: &mut TestAppContext) {
+fn the_bar_says_what_goes_on_and_shows_how_loud_it_is(cx: &mut TestAppContext) {
     let mut stage = Test::new(cx);
     stage.app.songs.take_time(true);
     stage.run(RECOGNIZE);
@@ -615,26 +609,31 @@ fn the_bar_says_how_far_the_listening_is(cx: &mut TestAppContext) {
     let window = stage.window_with("listening", listens);
     let status = stage.label(window, "song-status").unwrap();
     assert!(status.starts_with("Listening"), "{status}");
-    let service = stage.app.services.songs.clone();
-    let start = service.heard();
-    assert!(start < 0.2, "{start}");
-    stage.until("more sound", |_| service.heard() > start);
-    for id in ["song-progress", "song-source", "song-close", "song-disk"] {
-        let there = stage.act(window, |window, _| window.try_find(id).is_some());
-        assert!(there, "{id}");
-    }
 
-    // While it asks, no more sound comes here, and the bar does not act as if.
+    // One line, and the sound below it from side to side.
+    let line = ["song-disk", "song-status", "song-source", "song-close"];
+    let line = line.map(|id| stage.bounds(window, id));
+    for pair in line.windows(2) {
+        assert!(pair[0].right() <= pair[1].left(), "{pair:?}");
+        assert!(
+            (pair[0].center().y - pair[1].center().y).abs() < px(1.0),
+            "{pair:?}"
+        );
+    }
+    let levels = stage.bounds(window, "song-levels");
+    assert!(line.iter().all(|it| it.bottom() < levels.top()));
+    assert_eq!(
+        (levels.left(), levels.right()),
+        (px(12.0), px(BAR.0 - 12.0))
+    );
+    assert_eq!(levels.bottom(), px(BAR.1 - 12.0));
+
     let gate = stage.app.songs.hold();
     stage.app.songs.take_time(false);
     let asks = |state: &SongState| *state == SongState::Running(Stage::Asking);
     stage.window_with("asking", asks);
     let status = stage.label(window, "song-status");
     assert_eq!(status.as_deref(), Some("Asking Shazam\u{2026}"));
-    let heard = service.heard();
-    assert!((heard - 5.0 / 12.0).abs() < 0.02, "{heard}");
-    stage.pass(Duration::from_secs(3));
-    assert_eq!(service.heard(), heard);
     drop(gate);
     stage.found();
 
@@ -651,8 +650,7 @@ fn the_bar_says_how_far_the_listening_is(cx: &mut TestAppContext) {
     let waits = |state: &SongState| *state == SongState::Running(Stage::Waiting);
     stage.window_with("waiting", waits);
     let status = stage.label(window, "song-status").unwrap();
-    assert!(status.starts_with("Waiting"), "{status}");
-    assert_eq!(service.heard(), 0.0);
+    assert_eq!(status, "Waiting to ask again\u{2026}");
 }
 
 #[gpui_kit::test]

@@ -158,10 +158,10 @@ fn mark_of(provider: &MusicProvider) -> Option<Mark> {
     provider.mark().and_then(Mark::of)
 }
 
-/// The mark of a built-in provider, or else its icon, as it is drawn everywhere.
-pub(crate) fn provider_icon(provider: &MusicProvider, color: Hsla) -> AnyElement {
+/// The mark of a built-in provider in its own color, or else its icon in this one, as it is drawn everywhere.
+pub(crate) fn provider_icon(provider: &MusicProvider, color: Hsla, cx: &App) -> AnyElement {
     if let Some(mark) = mark_of(provider) {
-        return mark_icon(mark, 16.0, color).into_any_element();
+        return mark_icon(mark, 16.0, cx).into_any_element();
     }
     let slot = div().size(u(16.0)).flex_none();
     match drawn(provider.icon_name()) {
@@ -363,7 +363,7 @@ impl ProviderForm {
                         .items_center()
                         .gap(u(8.0))
                         .text_size(u(text::BODY))
-                        .child(provider_icon(&provider, tokens.text_secondary))
+                        .child(provider_icon(&provider, tokens.text_secondary, cx))
                         .child(title)
                         .child(icon("chevron-down", 12.0, tokens.text_tertiary)),
                 ),
@@ -1015,7 +1015,7 @@ impl ProviderList {
             div()
                 .flex_none()
                 .when(!listed.is_on, |this| this.opacity(DISABLED))
-                .child(provider_icon(&listed.provider, tokens.text_secondary)),
+                .child(provider_icon(&listed.provider, tokens.text_secondary, cx)),
         )
         .child(
             div()

@@ -10,7 +10,7 @@
 //! at once, as in the other popups. A click elsewhere takes it away, and the window never takes it back by
 //! itself, not even with a result: only a click on it or the command does that. Escape is for it only while it
 //! has the keyboard. There is no global shortcut for that, as it would take the key from the program that the
-//! user is in; the bar says "Esc to stop" only while that is so.
+//! user is in.
 //!
 //! | System | Above the other windows |
 //! |---|---|

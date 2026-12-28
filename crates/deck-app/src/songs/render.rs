@@ -11,11 +11,10 @@ use crate::services::{Services, SongState};
 use crate::system::permissions;
 use crate::theme::{self, ActiveTokens as _, radius, text, u};
 use crate::ui::{
-    EntryMenu as _, EntryMenus as _, ICON_GAP, Keycaps, Named as _, ROW_INSET, does, edge_fades,
-    icon, key_button, mark_icon,
+    EntryMenu as _, EntryMenus as _, ICON_GAP, Named as _, ROW_INSET, does, edge_fades, icon,
+    key_button, mark_icon,
 };
 use deck_songs::service::{QUESTION, QUESTION_TITLE};
-use deck_songs::session::{FIRST, MOST};
 use deck_songs::{RecognizeError, Song, Stage, WHAT_I_HEAR};
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::Sizable as _;
@@ -36,9 +35,8 @@ const COVER: f32 = 120.0;
 /// The icon that stands for a cover, in the place of one.
 const NO_COVER: f32 = 40.0;
 /// The disk in the bar, and what is around it there.
-const DISK: f32 = 48.0;
+const DISK: f32 = 36.0;
 const BAR_PADDING: f32 = 12.0;
-const DISK_LEFT: f32 = 16.0;
 /// The height of the loudest bar.
 const LOUDEST: f32 = 56.0;
 /// How many steps the meter has that stands in for the bars where motion is reduced.
@@ -135,19 +133,36 @@ impl SongView {
             .into_any_element()
     }
 
-    /// How loud it was in the last seconds.
+    /// How loud it was in the last seconds. In the bar of the window it is as wide as there is room. Nothing
+    /// moves in it unless there is more sound.
     fn render_levels(&self, cx: &App) -> AnyElement {
         let tokens = cx.tokens();
-        let frame = div().h(u(LOUDEST)).flex().items_center();
+        let is_wide = self.place == SongPlace::Window;
+        let loud = match self.stage {
+            // It does not listen then.
+            Stage::Waiting if is_wide => tokens.text_tertiary,
+            _ => tokens.accent,
+        };
+        let frame = div()
+            .id("song-levels")
+            .test_support()
+            .h(u(LOUDEST))
+            .flex()
+            .items_center()
+            .when(is_wide, |this| this.w_full());
+        let part = |width: f32| match is_wide {
+            true => div().flex_1().min_w_0(),
+            false => div().w(u(width)),
+        };
         if cx.reduce_motion() {
             let level = self.levels.back().copied().unwrap_or_default();
             let lit = (level * STEPS as f32).round() as usize;
             let steps = (0..STEPS).map(|step| {
                 let color = match step < lit {
-                    true => tokens.accent,
+                    true => loud,
                     false => tokens.control_off,
                 };
-                div().w(u(16.0)).h(u(8.0)).rounded(px(2.0)).bg(color)
+                part(16.0).h(u(8.0)).rounded(px(2.0)).bg(color)
             });
             return frame.gap(u(4.0)).children(steps).into_any_element();
         }
@@ -155,11 +170,11 @@ impl SongView {
         let levels = std::iter::repeat_n(0.0, missing).chain(self.levels.iter().copied());
         let bars = levels.map(|level| {
             let color = match level > 0.0 {
-                true => tokens.accent,
+                true => loud,
                 false => tokens.control_off,
             };
             let height = 3.0 + level * (LOUDEST - 3.0);
-            div().w(u(3.0)).h(u(height)).rounded(px(2.0)).bg(color)
+            part(3.0).h(u(height)).rounded(px(2.0)).bg(color)
         });
         frame.gap(u(3.0)).children(bars).into_any_element()
     }
@@ -176,133 +191,57 @@ impl SongView {
             Stage::Listening => format!("Listening to {}\u{2026}", songs.name_of(&source)),
             Stage::Asking => "Asking Shazam\u{2026}".to_owned(),
             Stage::ListeningOn => "Listening a little longer\u{2026}".to_owned(),
-            Stage::Waiting => "Waiting a few seconds before asking again\u{2026}".to_owned(),
+            Stage::Waiting => "Waiting to ask again\u{2026}".to_owned(),
         };
         words.into()
     }
 
-    /// How much sound there is, of what a recognition takes at most. Shazam is asked at the gap, and once more
-    /// near the end if it did not know the song. Nothing moves here unless there is more sound: while it waits or
-    /// asks, the words say so.
-    fn render_progress(&self, stage: Stage, cx: &App) -> impl IntoElement + use<> {
-        let tokens = cx.tokens();
-        let heard = Services::global(cx).songs.heard();
-        let (track, color) = match stage {
-            Stage::Waiting => (tokens.control_off, tokens.text_tertiary),
-            _ => (tokens.control_off, tokens.accent),
-        };
-        let first = FIRST.as_secs_f32() / MOST.as_secs_f32();
-        let parts = [(0.0, first), (first, 1.0)].map(|(from, to)| {
-            let filled = ((heard - from) / (to - from)).clamp(0.0, 1.0);
-            div()
-                .w(relative(to - from))
-                .h_full()
-                .rounded(px(2.0))
-                .overflow_hidden()
-                .bg(track)
-                .child(
-                    div()
-                        .h_full()
-                        .w(relative(filled))
-                        .rounded(px(2.0))
-                        .bg(color),
-                )
-        });
-        let most = MOST.as_secs_f32();
-        div()
-            .id("song-progress")
-            .role(Role::ProgressIndicator)
-            .aria_label("Sound for the recognition")
-            .aria_numeric_value(f64::from(heard * most))
-            .aria_min_numeric_value(0.0)
-            .aria_max_numeric_value(f64::from(most))
-            .aria_value(format!("{:.0} of {most:.0} seconds", heard * most))
-            .test_support()
-            .w_full()
-            .h(u(4.0))
-            .flex()
-            .gap(u(3.0))
-            .children(parts)
-    }
-
-    /// The bar of the window. The disk in it is drawn by [`Self::render_disk`]. One that is on its way out has
-    /// nothing to press.
-    fn render_bar(&self, window: &Window, cx: &mut Context<Self>) -> Div {
+    /// The bar of the window: what is being done, what is listened to, and below that how loud it is. The disk
+    /// in it is drawn by [`Self::render_disk`]. One that is on its way out has nothing to press.
+    fn render_bar(&self, cx: &mut Context<Self>) -> Div {
         let is_live = matches!(self.state, SongState::Running(_));
         let words = self.doing(self.stage, cx);
-        // Only while the key does something: other windows keep their own Escape.
-        let has_hint = window.is_window_active() && builtin_keys::CLOSE_SONG.shown(cx).is_some();
         let close = is_live.then(|| self.close_button("Stop listening", cx));
-        let progress = self.render_progress(self.stage, cx);
-        let tokens = cx.tokens();
-        let hint = div()
-            .h(u(18.0))
-            .flex()
-            .items_center()
-            .gap(u(6.0))
-            .text_size(u(text::SMALL))
-            .text_color(tokens.text_tertiary)
-            .when(has_hint && is_live, |this| {
-                let keys = Keycaps::parse(builtin_keys::CLOSE_SONG.keys).at(Where::Songs);
-                this.child(keys).child(
-                    div()
-                        .id("song-hint")
-                        .role(Role::Label)
-                        .aria_label("Escape to stop")
-                        .test_support()
-                        .child("to stop"),
-                )
-            });
+        let title = div().flex_1().min_w_0().truncate();
+        let title = match is_live {
+            true => title
+                .id("song-status")
+                .role(Role::Status)
+                .aria_label(words.clone())
+                .test_support()
+                .child(words)
+                .into_any_element(),
+            false => title.child(words).into_any_element(),
+        };
         div()
             .absolute()
             .top_0()
             .left_0()
-            .size_full()
+            .w_full()
             .h(u(BAR.1))
-            .pl(u(DISK_LEFT + DISK + 14.0))
-            .pr(u(BAR_PADDING))
-            .py(u(BAR_PADDING))
+            .p(u(BAR_PADDING))
             .flex()
-            .gap(u(14.0))
+            .flex_col()
+            .justify_between()
             .child(
                 div()
-                    .flex_1()
-                    .min_w_0()
+                    .h(u(DISK))
+                    .pl(u(DISK + ICON_GAP))
                     .flex()
-                    .flex_col()
-                    .justify_center()
-                    .gap(u(7.0))
-                    .child(
+                    .items_center()
+                    .gap(u(8.0))
+                    .child(title)
+                    .children(close.map(|close| {
                         div()
-                            .h(u(18.0))
-                            .line_height(u(18.0))
-                            .truncate()
-                            .child(match is_live {
-                                true => div()
-                                    .id("song-status")
-                                    .role(Role::Status)
-                                    .aria_label(words.clone())
-                                    .test_support()
-                                    .truncate()
-                                    .child(words)
-                                    .into_any_element(),
-                                false => div().truncate().child(words).into_any_element(),
-                            }),
-                    )
-                    .child(progress)
-                    .child(hint),
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .gap(u(8.0))
+                            .child(self.source.clone())
+                            .child(close)
+                    })),
             )
-            .children(close.map(|close| {
-                div()
-                    .flex_none()
-                    .h_full()
-                    .flex()
-                    .flex_col()
-                    .items_end()
-                    .justify_between()
-                    .child(close)
-                    .child(self.source.clone())
-            }))
+            .child(self.render_levels(cx))
     }
 
     /// The disk that turns while it listens, on its way to the cover or there and back. In the card at rest,
@@ -333,8 +272,8 @@ impl SongView {
         };
         let between = |bar: Pixels, card: Pixels| bar + (card - bar) * way;
         let side = between(length(DISK), width);
-        let left = between(length(DISK_LEFT), corner.x);
-        let top = between(length((BAR.1 - DISK) / 2.0), corner.y);
+        let left = between(length(BAR_PADDING), corner.x);
+        let top = between(length(BAR_PADDING), corner.y);
         let color = mix_color(tokens.text_secondary, tokens.text_tertiary, way);
         div()
             .id("song-disk")
@@ -541,7 +480,7 @@ impl SongView {
                             .items_center()
                             .gap(u(6.0))
                             .text_size(u(text::BODY))
-                            .child(provider_icon(&provider, secondary))
+                            .child(provider_icon(&provider, secondary, cx))
                             .child(provider.name),
                     )
                     .on_click(cx.listener(move |this, _, _, cx| this.perform(&act, cx)))
@@ -633,7 +572,7 @@ impl SongView {
             .gap(u(6.0))
             .text_color(color)
             .when(is_credit, |this| {
-                this.child(mark_icon(Mark::SHAZAM, 14.0, color).flex_none())
+                this.child(mark_icon(Mark::SHAZAM, 14.0, cx).flex_none())
             })
             .child(div().min_w_0().truncate().child(words))
             .into_any_element()
@@ -767,7 +706,7 @@ impl SongView {
         );
         let is_running = matches!(self.state, SongState::Running(_));
         let has_bar = is_running || share < 1.0;
-        let bar = has_bar.then(|| self.render_bar(window, cx).opacity(bar_opacity(share)));
+        let bar = has_bar.then(|| self.render_bar(cx).opacity(bar_opacity(share)));
         let has_card = !is_running && self.state != SongState::Idle;
         let card = has_card.then(|| {
             let header = self.render_header(cx);

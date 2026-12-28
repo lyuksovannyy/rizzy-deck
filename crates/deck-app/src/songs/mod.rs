@@ -25,7 +25,7 @@ use gpui_kit::{App, EntityId, Global};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// The size of the window while it listens, in design pixels.
-const BAR: (f32, f32) = (440.0, 84.0);
+const BAR: (f32, f32) = (440.0, 126.0);
 /// The size with anything else in it.
 pub(crate) const CARD: (f32, f32) = (520.0, 344.0);
 
