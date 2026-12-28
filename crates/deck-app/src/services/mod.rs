@@ -45,6 +45,7 @@ mod macros;
 mod media;
 mod money;
 mod nothing;
+pub(crate) mod notices;
 mod notify;
 mod overview;
 mod playback;

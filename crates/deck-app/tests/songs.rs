@@ -703,6 +703,15 @@ fn the_yes_can_be_given_and_taken_back_in_the_settings(cx: &mut TestAppContext) 
     assert!(state.ends_with("Not allowed"), "{state}");
     let credits = [0usize, 1].map(|part| stage.label(settings, ("song-credits", part)).unwrap());
     assert_eq!(credits.join("\n\n"), deck_songs::NOTICE_SUMMARY);
+    // This is a checkout.
+    let place = stage.label(settings, "song-notice").unwrap();
+    assert_eq!(place, format!("Full notice: {}", deck_songs::NOTICE_FILE));
+    stage.click(settings, "song-notice-folder");
+    let opened = stage.app.opened.clone();
+    stage.until("the folder", |_| !opened.list().is_empty());
+    let folder = opened.list().remove(0);
+    let notice = std::fs::read_to_string(std::path::Path::new(&folder).join("NOTICE.txt"));
+    assert_eq!(notice.unwrap(), deck_songs::NOTICE);
     stage.click(settings, "song-service");
     let window = stage.window_with("the question", |state| *state == SongState::Question);
     stage.click(window, "song-allow");

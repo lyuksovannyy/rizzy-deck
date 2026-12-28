@@ -250,7 +250,7 @@ impl SettingControl {
             setup
         });
         let rates = (setting.id == DOWNLOAD_RATES).then(|| cx.new(RateSources::new));
-        let credits = (setting.id == ACCEPTED).then(|| cx.new(|_| SongCredits));
+        let credits = (setting.id == ACCEPTED).then(|| cx.new(|_| SongCredits::new()));
         Self {
             setting,
             values,

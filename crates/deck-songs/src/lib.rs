@@ -39,7 +39,7 @@ pub mod song;
 pub use fingerprint::Signature;
 pub use history::{EntryId, History, HistoryEntry, HistoryError, Opened, RemovedEntry};
 pub use limits::Limits;
-pub use notice::{NOTICE, NOTICE_FILE, NOTICE_SUMMARY};
+pub use notice::{NOTICE, NOTICE_FILE, NOTICE_IN_PACKAGE, NOTICE_SUMMARY};
 pub use providers::{Listed, MusicProvider, Origin, ProviderError};
 pub use sample::Sample;
 pub use service::{Answer, CancelToken, Ids, RecognitionService, ServiceError};
