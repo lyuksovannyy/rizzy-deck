@@ -109,6 +109,8 @@ Arch does not start on Debian 13 or Ubuntu 24.04. The script says so, and instal
   `L` begins it anew at its end, and a film with several sounds lets you choose one. Nothing changes the file. Open
   one with "Open File…" in the palette or on the page Media (Ctrl+O), "Open in Viewer" in the clipboard history
   (Ctrl+O), by dropping it on the viewer or the main window, or with `rizzy-deck open`; a right click has the rest.
+  If the deck is not running, `rizzy-deck open` starts the viewer alone: no tray icon, no shortcuts, no virtual audio
+  devices. It ends with its last window, and "Open Rizzy Deck" in its menu starts the rest.
 - **Recent files**: the last 50 files that you opened in the viewer are listed on the page Media, and the palette
   finds them by their name or folder. The list stays on this computer. "Remember opened files" in the settings turns
   it off and deletes it.
@@ -258,6 +260,7 @@ for songs.
 | Clipboard history: actions on right click, hidden passwords and sensitive text | Partly: tested with a pretended clipboard and looked at in pictures without a window; not tried with a real password manager | Not run | Not run |
 | Clipboard history: pasting into the app in front | Works on KDE (Wayland), run once into Kate through the command, with Copy, Paste and Copy and paste; needs access to `/dev/uinput` | Not run | Not run, needs Accessibility |
 | Viewer: pictures, animations and their folder | Partly: opening files with the command, a second window and closing work in a nested KDE session (Wayland); keys, mouse, zoom and the menu are tested without a display, and nobody has used it with a real mouse or touchpad | Not run | Not run |
+| Viewer alone, while the deck is not running | Works in a nested KDE session (Wayland) with a sound server of its own: no virtual devices and no tray icon until the deck is wanted, and it ends with its last window; not tried in a real session | Not run | Not run |
 | Viewer: videos, sounds, HEIC, AVIF and JPEG XL | Partly: made-up files of each kind open, play and are gone through in it, read by the real ffmpeg 9.1, without a display and without sound; nobody has seen or heard it in a real window yet; needs ffmpeg | Not run, needs ffmpeg | Not run, needs ffmpeg |
 | Viewer: recent files, and dropping a file on the main window | Partly: tested without a display, with made-up files and drops; not tried with a real file manager | Not run | Not run |
 | Fix Keyboard Layout: the selected text, and a text in the palette [9] | Partly: works on KDE (Wayland) in a nested session, with Kate, Firefox and GTK windows (Wayland and Xwayland), where the command was started from code and not with a shortcut; needs access to `/dev/uinput`, without which the palette copies the text. Not run on GNOME, Sway, Hyprland and X.Org | Not run | Not run, needs Accessibility |
