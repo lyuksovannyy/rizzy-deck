@@ -432,7 +432,15 @@ function Get-Notices($from) {
         Get-ChildItem -LiteralPath $beside -File | ForEach-Object { , @($_.FullName, $_.Name) }
         return
     }
-    # Of a program that was copied by hand. What this project has of its own can still come along.
+    # Of a program that was copied by hand. Those of an older one would be wrong. What this project has of its own
+    # can still come along.
+    foreach ($name in "third-party.txt", "rust-standard-library.html") {
+        $old = Join-Path $folder "licenses\$name"
+        if (Test-Path -LiteralPath $old) {
+            Say "  > Remove-Item ""$old"""
+            if (-not $DryRun) { Remove-Item -LiteralPath $old -Force }
+        }
+    }
     foreach ($line in Get-Content (Join-Path $root "packaging\licenses\files.txt")) {
         $name, $file = -split ($line -replace '#.*', '')
         if ($name) { , @((Join-Path $root ($file -replace '/', '\')), $name) }
