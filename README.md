@@ -141,6 +141,10 @@ Arch does not start on Debian 13 or Ubuntu 24.04. The script says so, and instal
     the application or of its program, with `*` and `?`, and with or without ".exe": a rule for "PEAK" also finds
     the "PEAK.exe" of Wine. It can also be for a launcher and everything that it starts, such as Steam and its
     games, also after the launcher was closed.
+    Rules for well-known launchers, browsers, music players and programs for calls come with Rizzy Deck and send
+    each to its channel. A new installation has them on. If you had Rizzy Deck before, they are off, and the view
+    offers to turn them on. Your own rules come first, except one for every application, and each default can be
+    switched off, sent to another device or changed into a rule of your own.
 - **Recorder**: scenes of displays, windows, cameras and images. It records the scene, each
   source in a file of its own, or both. Split mode needs no scene: every display, window, camera and sound
   you tick gets a file of its own, all on one timeline. The last seconds can be kept as an instant replay.
@@ -228,6 +232,7 @@ Arch does not start on Debian 13 or Ubuntu 24.04. The script says so, and instal
 | Virtual microphone, output for streaming software | Works on PipeWire | Not run, needs a driver such as VB-CABLE | Not run, needs a driver such as BlackHole |
 | Moving an application to a mixer channel | Works on PipeWire | Not run, needs a cable of VB-CABLE for each channel | Not run, macOS 14.6 or later |
 | Rules for a launcher and what it starts | Works on PipeWire, tested in a session of its own with a script as the launcher; not tried with a game of Steam, Proton or a Flatpak | Not run; by the parents and the folder of a program | Not run; mostly by the folder of a program |
+| Rules that come with Rizzy Deck, for launchers, browsers, music and calls | Works on PipeWire, tested in a session of its own with made-up applications; the names of most programs were only looked up | Not run; the names were only looked up | Not run; the names were only looked up |
 | Routes: the sound of an application or device into an application's microphone, a virtual microphone or another output | Works on PipeWire, tested in a session of its own | Not run; an application is copied to an output or a virtual cable | Not run, macOS 14.6 or later for applications; needs a virtual device to be a microphone |
 | Recording what the computer plays; needs the mixer to be on | Works on PipeWire | Not run | Not run, macOS 14.6 or later |
 | Capturing displays and windows | Works on KDE (Wayland); X11 only under Xwayland | Not run | Not run, needs Screen Recording |

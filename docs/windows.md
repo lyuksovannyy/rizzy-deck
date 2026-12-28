@@ -70,6 +70,11 @@ installed cable for its channel. Windows does not tell the media role of a sound
 several devices by a rule: a rule that asks for that says so on its tile. To try: a rule for Steam and what it
 starts, with a game; "Started by Steam" beside the game; the tile of the rule says that it plays.
 
+A new installation has the default rules on: launchers and their games, browsers, music and calls go to their
+channels, as far as those have a cable. They know a program by its file, such as `GalaxyClient.exe`. The list is
+`crates/deck-routing/data/default-rules.toml`, and its names for Windows were looked up, not seen. To try: each
+program of the list that is installed, and whether its tile says "Default, plays".
+
 ## The system microphone
 
 Windows lets no program create an audio device, so the microphone of the deck is the output side of a cable.
