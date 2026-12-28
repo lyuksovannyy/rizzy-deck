@@ -955,7 +955,8 @@ fn tab_reaches_every_part(cx: &mut TestAppContext) {
     assert_eq!(mixer.channel(&name).monitor.gain_db, -1.0);
 
     let reaches = |cx: &mut TestAppContext, id: &'static str| {
-        (0..40).any(|_| {
+        // Once around, past every page in the sidebar.
+        (0..60).any(|_| {
             press(cx, window, &["tab"]);
             cx.update_window(window, |_, window, cx| {
                 window.render_frame(cx);
