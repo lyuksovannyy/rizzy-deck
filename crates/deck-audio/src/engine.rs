@@ -234,6 +234,32 @@ fn run_devices(
     supervisor.shut_down();
 }
 
+/// The highest load of the last second.
+#[derive(Default)]
+struct PeakLoad {
+    /// The highest of each part of a second, by the number of the part.
+    parts: [f32; Self::PARTS as usize],
+    /// The part that is measured now, counted from the start.
+    now: u64,
+}
+
+impl PeakLoad {
+    const PARTS: u64 = 10;
+
+    /// Adds a block that began at `time` since the start, and returns the highest load.
+    fn add(&mut self, time: Duration, load: f32) -> f32 {
+        let part = (time.as_millis() as u64) * Self::PARTS / 1_000;
+        // Those that nothing was measured in are over as well.
+        for old in (self.now + 1..=part).rev().take(Self::PARTS as usize) {
+            self.parts[(old % Self::PARTS) as usize] = 0.0;
+        }
+        self.now = part;
+        let highest = &mut self.parts[(part % Self::PARTS) as usize];
+        *highest = highest.max(load);
+        self.parts.iter().copied().fold(0.0, f32::max)
+    }
+}
+
 /// The mix thread: one block whenever the computer's clock says it is time.
 fn run_graph(graph: &mut Graph, shared: &Shared, block_frames: usize, stop: &AtomicBool) {
     let rate = u128::from(shared.format.sample_rate);
@@ -247,6 +273,7 @@ fn run_graph(graph: &mut Graph, shared: &Shared, block_frames: usize, stop: &Ato
     let start = Instant::now();
     let mut block = 0u64;
     let mut load = 0.0f32;
+    let mut peak_load = PeakLoad::default();
     let mut resting = Duration::ZERO;
     while !stop.load(Ordering::Relaxed) {
         let due = start + time_of(block);
@@ -269,6 +296,8 @@ fn run_graph(graph: &mut Graph, shared: &Shared, block_frames: usize, stop: &Ato
         let used = begin.elapsed().as_secs_f32() / period.as_secs_f32();
         load += (used - load) * 0.05;
         shared.engine.load.store(load.to_bits(), Ordering::Relaxed);
+        let peak = peak_load.add(time_of(block), used);
+        (shared.engine.peak_load).store(peak.to_bits(), Ordering::Relaxed);
         block += 1;
         if !graph.is_at_rest() {
             resting = Duration::ZERO;
@@ -455,6 +484,21 @@ mod tests {
         std::thread::sleep(REST_AFTER + Duration::from_millis(500));
         let playing = speed(Duration::from_secs(1));
         assert!(playing > 150.0, "{playing} blocks per second");
+    }
+
+    #[test]
+    fn the_highest_load_is_that_of_the_last_second() {
+        let mut peak = PeakLoad::default();
+        let mut at = |millis, load| peak.add(Duration::from_millis(millis), load);
+        assert_eq!(at(0, 0.2), 0.2);
+        assert_eq!(at(5, 0.9), 0.9);
+        assert_eq!(at(10, 0.1), 0.9);
+        assert_eq!(at(995, 0.3), 0.9);
+        assert_eq!(at(1_100, 0.1), 0.3);
+        // Blocks were skipped while the computer slept.
+        assert_eq!(at(60_000, 0.4), 0.4);
+        assert_eq!(at(60_905, 0.1), 0.4);
+        assert_eq!(at(61_005, 0.1), 0.1);
     }
 
     #[test]
