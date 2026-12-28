@@ -52,6 +52,21 @@ pub(crate) fn icons_in(source: &str) -> Vec<&str> {
             names.push(name);
         }
     }
+    // The second argument of an `icon_button`, whatever the first one is.
+    for (at, call) in source.match_indices("icon_button(") {
+        let (mut depth, mut rest) = (0, source[at + call.len()..].char_indices());
+        let comma = rest.find(|(_, c)| {
+            match c {
+                '(' | '[' | '{' => depth += 1,
+                ')' | ']' | '}' => depth -= 1,
+                _ => {}
+            }
+            depth < 0 || (depth == 0 && *c == ',')
+        });
+        let second = comma.map(|(comma, _)| source[at + call.len() + comma + 1..].trim_start());
+        let name = second.and_then(|second| second.strip_prefix('"')?.split('"').next());
+        names.extend(name);
+    }
     // Icons are written in small letters, which other texts are not.
     names.retain(|name| {
         (name.chars()).all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
@@ -70,5 +85,14 @@ mod tests {
             assert!(Assets.load(&icon_path(name)).unwrap().is_some(), "{name}");
         }
         assert!(Assets.load("icons/nope.svg").is_err());
+    }
+
+    #[test]
+    fn icons_are_found_in_a_source() {
+        let source = r#"icon("a", 14.0); icon_button(("file", index), "b", "Open"); icon_button(id, name);
+            IconToggle::new("mute", "c", "Mute"); icon_button("d", "e", "Close"); "f""#;
+        let mut names = icons_in(source);
+        names.sort_unstable();
+        assert_eq!(names, ["a", "b", "c", "e"]);
     }
 }

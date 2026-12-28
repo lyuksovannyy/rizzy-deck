@@ -226,6 +226,7 @@ mod tests {
     #[test]
     fn every_icon_exists() {
         let sources = [
+            include_str!("apps/defaults.rs"),
             include_str!("apps/devices.rs"),
             include_str!("apps/mod.rs"),
             include_str!("apps/rule_editor.rs"),
