@@ -262,7 +262,8 @@ Arch does not start on Debian 13 or Ubuntu 24.04. The script says so, and instal
    that runs instead. Most Linux key maps call F13 to F18 and F20 to F23 something else, so look for these names
    in the desktop's settings: Tools, Launch 5 to 9, Microphone Mute, Touchpad Toggle, On and Off. KDE opens System
    Settings with F13 from the start, and mutes the microphone and switches the touchpad with F20 to F23. Take the
-   key away there first, under Keyboard, Shortcuts. The desktop does not tell F20 from a microphone key.
+   key away there first, under Keyboard, Shortcuts; the field says so when another window takes the keyboard. The
+   desktop does not tell F20 from a microphone key, so that key is recorded as F20.
 8. The microphone key of the desktop, its applet and the command of Rizzy Deck all switch the same mute, and
    so may a button on the microphone. Rizzy Deck Microphone shows as muted, and lets everything but the voices
    through. Windows and macOS have no such device: there the mute of Rizzy Deck mutes your real microphone, and
@@ -315,7 +316,8 @@ yet.
   with more held anyway.
 - Some mixes are left out, and the option names them: Alt+F4; on Linux, Ctrl+Alt with F1 to F12; on Linux and
   Windows, Shift+Super with F23 and Ctrl+Super with F24, which the Copilot key and the touchpad key of many laptops
-  send; on macOS, Command+F5 and Option+Command+F5.
+  send, and on Linux Ctrl+Super with F21, which the usual key map makes of the latter; on macOS, Command+F5 and
+  Option+Command+F5.
 - It is on from the start for a newly recorded lone F13 to F24, except on GNOME and Hyprland. It is off for every
   shortcut that you already have.
 - A shortcut with exactly these keys goes first: with F13 for one macro and Ctrl+F13 for another, each runs its

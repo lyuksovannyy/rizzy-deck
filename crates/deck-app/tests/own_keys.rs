@@ -762,6 +762,45 @@ fn a_field_records_the_extra_function_keys_in_its_window(cx: &mut gpui_kit::Test
     }
 }
 
+/// KDE opens System Settings with F13, and the window never hears of the key.
+#[gpui_kit::test]
+fn a_field_says_why_no_key_came_when_the_desktop_took_it(cx: &mut gpui_kit::TestAppContext) {
+    let stage = Stage::new(Profile::Kde, Vec::new());
+    stage.app.install(cx);
+    let (_page, _window) = stage.app.open_page::<MacrosPage>(cx);
+    let window = cx.add_window(|window, cx| ShortcutField::new("this", None, window, cx));
+    let field = window.root(cx).unwrap();
+    let record = |cx: &mut gpui_kit::TestAppContext| {
+        cx.update_window(window.into(), |_, window, cx| {
+            window.activate_window();
+            field.update(cx, |field, cx| field.start_recording(window, cx));
+        })
+        .unwrap();
+        cx.run_until_parked();
+        field.read_with(cx, |field, _| {
+            assert!(field.error().is_none());
+            // F20 to F23 do something without a window.
+            let hint = field.hint().unwrap();
+            assert!(hint.contains("something else has the keys"), "{hint}");
+        });
+    };
+    record(cx);
+    gpui_kit::VisualTestContext::from_window(window.into(), cx).deactivate_window();
+    field.read_with(cx, |field, _| {
+        assert!(!field.is_recording() && field.value().is_none());
+        let why = field.error().unwrap();
+        assert!(why.contains("another window came up"), "{why}");
+    });
+    // Leaving the field for something else in the window is no riddle.
+    record(cx);
+    cx.update_window(window.into(), |_, window, cx| window.blur(cx))
+        .unwrap();
+    cx.run_until_parked();
+    field.read_with(cx, |field, _| {
+        assert!(!field.is_recording() && field.error().is_none());
+    });
+}
+
 /// Whoever watches keys knows that they are the deck's, also between the press and the release.
 #[test]
 fn watchers_know_while_a_macro_holds_a_key() {

@@ -26,6 +26,15 @@ const PATIENCE: Duration = Duration::from_secs(60);
 /// Shown instead of taking the keys of a macro for those of the user.
 const BUSY: &str = "A macro is pressing keys. Stop it to record a shortcut.";
 
+/// Shown when the window lost the keyboard before a key came, as when a key opens something of the desktop.
+const LOST: &str = if cfg!(target_os = "linux") {
+    "No keys recorded: another window came up. If the keys did that, the desktop has them. Take them away \
+     there first, in its shortcut settings, where F13 is mostly called Tools."
+} else {
+    "No keys recorded: another window came up. If the keys did that, something else has them. Take them away \
+     there first."
+};
+
 const REMOVE_SHORTCUT: &str = "Remove shortcut";
 
 /// What a [`ShortcutField`] tells its owner.
@@ -218,12 +227,19 @@ impl ShortcutField {
     }
 
     /// How to leave the recording, while there is one, for the owner to show beside the field.
+    ///
+    /// Keys that the desktop has for itself never get to the window, so there it says what silence means.
     pub fn hint(&self) -> Option<&'static str> {
-        self.is_recording().then_some(if self.value.is_some() {
-            "Esc cancels, Backspace removes"
-        } else {
-            "Esc cancels"
-        })
+        let has_one = self.value.is_some();
+        self.is_recording()
+            .then_some(match (self.is_global(), has_one) {
+                (true, true) => "Esc cancels, Backspace removes",
+                (true, false) => "Esc cancels",
+                (false, true) => {
+                    "Esc cancels, Backspace removes. If nothing happens, something else has the keys."
+                }
+                (false, false) => "Esc cancels. If nothing happens, something else has the keys.",
+            })
     }
 
     /// What is wrong with the keys that were pressed last.
@@ -270,8 +286,12 @@ impl ShortcutField {
                 });
             }
         });
-        let blur = cx.on_blur(&self.focus, window, |field, _, cx| {
+        let blur = cx.on_blur(&self.focus, window, |field, window, cx| {
+            let is_lost = !field.is_global() && !window.is_window_active();
             field.stop_recording(cx);
+            if is_lost {
+                field.set_error(Some(LOST.into()), cx);
+            }
         });
         self.recording = Some(Recording {
             global: record_globally(window, cx),
