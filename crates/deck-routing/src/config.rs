@@ -515,7 +515,7 @@ impl Section for RoutingConfig {
                 .with_description(
                     "Rules that come with Rizzy Deck, for games, browsers, music and calls.",
                 )
-                .with_keywords(["application", "steam", "launcher", "discord"]),
+                .with_keywords(["application", "steam", "launcher", "browser"]),
             toggle("auto_capture", "Share all applications")
                 .with_description("Send the sound of every application to the virtual microphone.")
                 .with_keywords(["auto capture"]),

@@ -42,6 +42,7 @@ fn the_catalog_is_sound() {
         let is_empty = all_names(rule).iter().all(|names| names.is_empty());
         assert_eq!(rule.role.is_some(), is_empty, "{id}");
         assert!(rule.role.is_none() || !rule.with_children, "{id}");
+        assert!(rule.role.is_some() || rule.except.is_empty(), "{id}");
         assert_eq!(rule.browser, rule.channel == "browser", "{id}");
         for names in all_names(rule) {
             for name in names.names.iter().chain(&names.programs) {
@@ -212,18 +213,23 @@ fn applications_go_to_their_channels() {
     // From a Flatpak, with nothing but its id.
     stage.play(6, "", "").app.app_id = Some("com.spotify.Client".into());
     stage.play(7, "Alarm", "alarm");
+    stage.play(8, "Tune", "tune").media_role = "Music".into();
+    // It says that of every sound.
+    stage.play(9, "pw-play", "pw-cat").media_role = "Music".into();
     for (stream, device, rule) in [
         (1, "browser", "browser.firefox"),
         (2, "voice-chat", "voice.discord"),
         (4, "game", "game.role"),
         (5, "voice-chat", "voice.mumble"),
         (6, "music", "music.spotify"),
+        (8, "music", "music.role"),
     ] {
         assert_eq!(stage.decide(stream), (Some(device), by(rule)), "{stream}");
     }
     // "Chromium" is what many programs call themselves.
     assert_eq!(stage.decide(3), (None, None));
     assert_eq!(stage.decide(7), (None, None));
+    assert_eq!(stage.decide(9), (None, None));
     assert!(is_browser(&stage.graph.nodes[&NodeId(1)]));
     assert!(!is_browser(&stage.graph.nodes[&NodeId(3)]));
 

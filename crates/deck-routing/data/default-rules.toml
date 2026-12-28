@@ -5,6 +5,7 @@
 # channel        the id of a channel that a new mixer has
 # with_children  a launcher: also what it starts
 # role           a media role instead of an application (Linux)
+# except         programs that say this role whatever they play
 # browser        shows websites
 # linux, windows, macos
 #   names        what it calls itself in the mixer of the system. Only names that were seen, and that nobody else
@@ -324,6 +325,7 @@ id = "music.role"
 title = "Music"
 channel = "music"
 role = "Music"
+except = ["pw-cat", "pw-play"]
 
 # ---- Calls ----
 

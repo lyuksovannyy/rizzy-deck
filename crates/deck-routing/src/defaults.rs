@@ -29,6 +29,9 @@ pub struct DefaultRule {
     with_children: bool,
     /// The media role that it is about. Without one it is about an application.
     role: Option<String>,
+    /// Programs that say this role whatever they play.
+    #[serde(default)]
+    except: Vec<String>,
     /// A program that shows websites.
     #[serde(default)]
     browser: bool,
@@ -171,7 +174,11 @@ impl DefaultRule {
             return None;
         }
         let own = match &self.role {
-            Some(role) => node.media_role.eq_ignore_ascii_case(role),
+            Some(role) => {
+                let app = &node.app;
+                let is_other = has(&self.except, &app.binary) || has(&self.except, &app.name);
+                !is_other && node.media_role.eq_ignore_ascii_case(role)
+            }
             None => self.names().fits(&node.app),
         };
         if own {
