@@ -20,6 +20,10 @@ pub struct SongSettings {
     /// See [`Self::is_accepted`] and [`crate::service::QUESTION_VERSION`].
     #[serde(skip_serializing_if = "Option::is_none")]
     pub accepted: Option<u32>,
+    /// The version of that question that the user said no to. It is not asked again then unless they want to
+    /// recognize a song themselves; a shortcut or macro that works without a window leaves them alone.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub declined: Option<u32>,
     /// What is listened to: [`WHAT_I_HEAR`], or the id of a source.
     pub source: String,
     /// The [`MusicProvider::id`] that songs open in. It may be off or gone; see [`Self::opens_in`].
@@ -40,6 +44,7 @@ impl Default for SongSettings {
     fn default() -> Self {
         Self {
             accepted: None,
+            declined: None,
             source: WHAT_I_HEAR.to_owned(),
             default_provider: "spotify".to_owned(),
             keep_history: true,
@@ -65,6 +70,19 @@ impl SongSettings {
     /// Whether the user said yes to this version of the question. A changed text asks again.
     pub fn is_accepted(&self, version: u32) -> bool {
         self.accepted == Some(version)
+    }
+
+    /// Notes the answer to this version of the question. A no also takes an earlier yes back.
+    pub fn answer(&mut self, version: u32, is_yes: bool) {
+        (self.accepted, self.declined) = match is_yes {
+            true => (Some(version), None),
+            false => (None, Some(version)),
+        };
+    }
+
+    /// Whether the user said no to this version of the question.
+    pub fn is_declined(&self, version: u32) -> bool {
+        self.declined == Some(version)
     }
 
     /// Every provider in the user's order, for the editor: also those that are off or broken.
@@ -835,7 +853,12 @@ mod tests {
     fn a_new_text_asks_again() {
         let mut settings = SongSettings::default();
         assert!(!settings.is_accepted(1));
-        settings.accepted = Some(1);
+        settings.answer(1, true);
         assert!(settings.is_accepted(1) && !settings.is_accepted(2));
+        settings.answer(1, false);
+        assert!(!settings.is_accepted(1) && settings.is_declined(1));
+        assert!(!settings.is_declined(2));
+        settings.answer(2, true);
+        assert!(settings.is_accepted(2) && !settings.is_declined(2));
     }
 }

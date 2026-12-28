@@ -176,6 +176,35 @@ impl Song {
         })
     }
 
+    /// This song with what only an earlier answer about the same one had. The place in the song belongs to
+    /// one recognition, and is not taken over.
+    pub(crate) fn completed_with(self, earlier: Self) -> Self {
+        let mut ids = earlier.ids;
+        ids.extend(self.ids);
+        let (new, old) = (self.pictures, earlier.pictures);
+        Self {
+            title: self.title,
+            artist: self.artist,
+            album: self.album.or(earlier.album),
+            year: self.year.or(earlier.year),
+            ids,
+            genre: self.genre.or(earlier.genre),
+            record_label: self.record_label.or(earlier.record_label),
+            isrc: self.isrc.or(earlier.isrc),
+            is_explicit: self.is_explicit || earlier.is_explicit,
+            length_ms: self.length_ms.or(earlier.length_ms),
+            place_ms: self.place_ms,
+            pictures: Pictures {
+                cover: new.cover.or(old.cover),
+                large_cover: new.large_cover.or(old.large_cover),
+                any_cover: new.any_cover.or(old.any_cover),
+                artist: new.artist.or(old.artist),
+            },
+            preview: self.preview.or(earlier.preview),
+            page: self.page.or(earlier.page),
+        }
+    }
+
     /// "Artist - Title", for the clipboard.
     pub fn label(&self) -> String {
         format!("{} - {}", self.artist, self.title)

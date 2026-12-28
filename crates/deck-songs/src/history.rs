@@ -174,8 +174,8 @@ impl History {
 
     /// Puts a song on top, and returns its entry's id.
     ///
-    /// The same song within the last 10 minutes is the same entry, which moves up. The id is valid
-    /// also when saving failed.
+    /// The same song within the last 10 minutes is the same entry, which moves up. It keeps what only the
+    /// earlier answer said. The id is valid also when saving failed.
     pub fn add(
         &mut self,
         song: Song,
@@ -187,9 +187,12 @@ impl History {
         let again = self.entries.iter().position(|entry| {
             entry.heard.abs_diff(heard) <= SAME_SONG && entry.song.is_same(&song)
         });
-        let id = match again {
-            Some(index) => self.entries.remove(index).id,
-            None => EntryId(Uuid::new_v4()),
+        let (id, song) = match again {
+            Some(index) => {
+                let before = self.entries.remove(index);
+                (before.id, song.completed_with(before.song))
+            }
+            None => (EntryId(Uuid::new_v4()), song),
         };
         let entry = HistoryEntry {
             id,
@@ -398,6 +401,21 @@ mod tests {
         assert_eq!(history.get(first).unwrap().time(), at(600));
         assert_ne!(add(&mut history, "One", 1201), first);
         assert_eq!(history.entries().len(), 3);
+    }
+
+    #[test]
+    fn a_poorer_second_answer_takes_nothing_away() {
+        let mut history = History::in_memory(500);
+        let song = crate::fake::song();
+        let (id, _) = history.add(song.clone(), HEARD, at(0));
+        let mut poor = Song::new(&song.title, &song.artist);
+        poor.album = Some("Another album".into());
+        poor.place_ms = Some(5);
+        history.add(poor, HEARD, at(5)).1.unwrap();
+        let kept = &history.get(id).unwrap().song;
+        assert_eq!(kept.album.as_deref(), Some("Another album"));
+        assert_eq!(kept.place_ms, Some(5), "of this recognition");
+        assert!(kept.pictures == song.pictures && kept.ids == song.ids && kept.year == song.year);
     }
 
     #[test]
