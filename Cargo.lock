@@ -2144,6 +2144,18 @@ name = "deck-math"
 version = "0.1.0"
 
 [[package]]
+name = "deck-media"
+version = "0.1.0"
+dependencies = [
+ "image",
+ "resvg 0.49.0",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.24",
+]
+
+[[package]]
 name = "deck-palette"
 version = "0.1.0"
 dependencies = [
@@ -8791,6 +8803,7 @@ dependencies = [
  "deck-macos",
  "deck-macros",
  "deck-math",
+ "deck-media",
  "deck-palette",
  "deck-radial",
  "deck-recorder",
@@ -8830,6 +8843,7 @@ dependencies = [
  "wayland-client",
  "wayland-protocols",
  "windows-sys 0.61.2",
+ "x11rb",
  "zbus 5.19.0",
 ]
 

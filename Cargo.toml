@@ -48,6 +48,10 @@ opt-level = 3
 [profile.dev.package.deck-vision]
 opt-level = 3
 
+# Decoding and scaling pictures for the viewer is many times slower without it.
+[profile.dev.package.deck-media]
+opt-level = 3
+
 [profile.dev.package.rxing]
 opt-level = 3
 
