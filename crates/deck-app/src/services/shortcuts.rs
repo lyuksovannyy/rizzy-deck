@@ -275,7 +275,7 @@ impl Combinations {
         let mut text = String::new();
         for (index, why) in reasons.into_iter().enumerate() {
             let same = self.missing.iter().filter(|(_, other)| other == why);
-            let (names, is_one) = names_of(same.map(|(keys, _)| *keys));
+            let (names, is_one) = shortcut_names(same.map(|(keys, _)| *keys));
             let why = match is_one {
                 true => why.clone(),
                 false => why.replace(" has it", " has them"),
@@ -296,7 +296,7 @@ impl Combinations {
         titles.dedup();
         let texts = titles.into_iter().map(|title| {
             let same = self.elsewhere.iter().filter(|(_, other)| other == title);
-            let (names, is_one) = names_of(same.map(|(keys, _)| *keys));
+            let (names, is_one) = shortcut_names(same.map(|(keys, _)| *keys));
             let runs = if is_one { "runs" } else { "run" };
             format!("{names} {runs} \u{201c}{title}\u{201d} instead.")
         });
@@ -306,7 +306,7 @@ impl Combinations {
 }
 
 /// "Ctrl+F13", "Ctrl+F13 and Shift+F13", "Ctrl+F13, Shift+F13 and 5 more". Whether it is only one.
-fn names_of(keys: impl Iterator<Item = Shortcut>) -> (String, bool) {
+pub(crate) fn shortcut_names(keys: impl Iterator<Item = Shortcut>) -> (String, bool) {
     let names: Vec<String> = keys
         .map(|keys| keys.display_for(Platform::current()))
         .collect();
@@ -1522,7 +1522,7 @@ mod tests {
         };
         let shared = plan(list(), true);
         assert_eq!(shared.specs.len(), 2);
-        assert_eq!(shared.specs[0].1.also.len(), 6);
+        assert_eq!(shared.specs[0].1.also.len(), 14);
         assert!(shared.specs[1].1.also.is_empty());
         let mute = [(keys("Ctrl+F13"), "Mute".to_owned())];
         assert_eq!(shared.elsewhere[&id("a")], mute);

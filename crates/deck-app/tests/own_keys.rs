@@ -794,6 +794,7 @@ fn a_macro_with_more_modifiers_does_not_run_itself() {
         Modifiers::NONE,
         Modifiers::CTRL,
         Modifiers::SHIFT | Modifiers::ALT,
+        Modifiers::META,
     ];
     for profile in ALL.into_iter().filter(|it| *it != Profile::Hyprland) {
         for modifiers in every {

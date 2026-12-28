@@ -398,6 +398,7 @@ fn parts(binding: &Binding, has_groups: bool) -> Vec<(String, Shortcut)> {
             (Modifiers::CTRL, "+ctrl"),
             (Modifiers::ALT, "+alt"),
             (Modifiers::SHIFT, "+shift"),
+            (Modifiers::META, "+meta"),
         ];
         let names = names.iter().filter(|(one, _)| more.contains(*one));
         let id = names.fold(binding.id.clone(), |id, (_, name)| id + name);

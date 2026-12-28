@@ -85,7 +85,7 @@
 //! | System | How | What the user sees |
 //! |---|---|---|
 //! | KDE | several keys on the one entry, through KDE's shortcut service | a list of keys in KDE's settings, no question |
-//! | GNOME | one portal shortcut for each | a question about each, and an entry for each |
+//! | GNOME | one portal shortcut for each | a question about each, and an entry for each: 16 for F13 |
 //! | Hyprland | `ignore_mods` in the user's configuration | nothing here |
 //! | X11 | one grab for each | nothing |
 //! | Windows | one `RegisterHotKey` for each | nothing |

@@ -653,7 +653,7 @@ mod tests {
         all.join(" ")
     }
 
-    const MIXES: [&[Key]; 8] = [
+    const MIXES: [&[Key]; 16] = [
         &[],
         &[Key::ControlLeft],
         &[Key::ShiftLeft],
@@ -662,6 +662,19 @@ mod tests {
         &[Key::ControlLeft, Key::AltLeft],
         &[Key::ShiftLeft, Key::AltLeft],
         &[Key::ControlLeft, Key::ShiftLeft, Key::AltLeft],
+        &[Key::MetaLeft],
+        &[Key::MetaRight, Key::ControlLeft],
+        &[Key::MetaLeft, Key::ShiftLeft],
+        &[Key::MetaLeft, Key::AltLeft],
+        &[Key::MetaLeft, Key::ControlLeft, Key::ShiftLeft],
+        &[Key::MetaLeft, Key::ControlLeft, Key::AltLeft],
+        &[Key::MetaLeft, Key::ShiftLeft, Key::AltLeft],
+        &[
+            Key::MetaLeft,
+            Key::ControlLeft,
+            Key::ShiftLeft,
+            Key::AltLeft,
+        ],
     ];
 
     #[test]
@@ -676,12 +689,8 @@ mod tests {
             }
             // The app has the modifiers, and never the key.
             let received = desktop.received();
-            assert_eq!(received.len(), 24, "{profile:?}");
+            assert_eq!(received.len(), 64, "{profile:?}");
             assert!(received.iter().all(|(key, _)| *key != Key::F13));
-            // That one belongs to the desktop.
-            desktop.user(Key::MetaLeft, true);
-            desktop.tap(Key::F13);
-            assert_eq!(named(&events), "", "{profile:?}");
         }
     }
 
@@ -783,7 +792,7 @@ mod tests {
         let status = manager.status();
         let binding = status.binding("F13").unwrap();
         assert_eq!(binding.state, BindingState::Active);
-        assert_eq!(binding.keys.len(), 7);
+        assert_eq!(binding.keys.len(), 15);
         assert_eq!(binding.missing[0].0, keys("Ctrl+F13"));
     }
 

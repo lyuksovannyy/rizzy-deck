@@ -6,7 +6,7 @@
 //!   --app-id ID       the app id for the portal
 //!   --desktop-entry   create a hidden desktop entry for the app id if it has none
 //!   --state-dir DIR   where to remember what the desktop has
-//!   --more            also with Ctrl, Shift or Alt held
+//!   --more            also with Ctrl, Shift, Alt or Meta held
 //!   --capture         record a shortcut first and register it as "recorded"
 //!   --raw             also print every key and button
 //!   --settings        open the desktop's settings for the shortcuts
