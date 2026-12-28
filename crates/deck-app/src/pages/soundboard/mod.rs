@@ -149,6 +149,7 @@ impl Page for SoundboardPage {
     const ID: &'static str = "soundboard";
     const TITLE: &'static str = "Soundboard";
     const ICON: &'static str = "music";
+    const TAKES_FILES: bool = true;
 
     fn install(cx: &mut App) {
         let context = Some("Soundboard");

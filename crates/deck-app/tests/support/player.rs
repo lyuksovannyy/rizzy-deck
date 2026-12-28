@@ -219,7 +219,7 @@ impl Test {
     }
 
     pub fn shown(&self, cx: &TestAppContext) -> String {
-        self.ask(cx, |player| player.session().folder_name())
+        self.ask(cx, |player| player.folder_name())
     }
 
     pub fn player(&self, cx: &TestAppContext) -> Entity<RecordingPlayer> {

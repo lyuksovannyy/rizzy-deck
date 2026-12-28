@@ -64,6 +64,8 @@ services! {
     Discord = "Discord sources",
     /// The emoji picker.
     Emoji = "Emoji picker",
+    /// The list of the files that were opened.
+    Files = "Recent files",
     /// Reading text and codes in pictures.
     Scan = "Text recognition",
     /// Native Shell extensions.

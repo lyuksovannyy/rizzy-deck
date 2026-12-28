@@ -2,6 +2,10 @@
 # Makes the launcher entry of Rizzy Deck for the program that is already there, and nothing else:
 # no packages, no build, no copy of the program. For all of that there is scripts/setup.sh.
 #
+# The entry lists the program under "Open with" for pictures, videos and sounds, and makes it the default for none of
+# them. Where nobody has chosen a program for a type, many desktops take the first that offers itself, and then this
+# script says how to keep the one from before.
+#
 # The program is looked for in this order:
 #   1. --binary FILE
 #   2. the folder of this script
@@ -51,6 +55,33 @@ done
 refresh() {
   if command -v update-desktop-database >/dev/null 2>&1; then
     update-desktop-database "$DATA/applications" 2>/dev/null || true
+  fi
+}
+
+# The next two are those of packaging/linux/install.sh.
+# What opens the usual files now, a line for each: type, launcher entry. Only asks.
+openers() {
+  local type
+  command -v xdg-mime >/dev/null || return 0
+  for type in image/png image/jpeg image/gif image/webp image/svg+xml video/mp4 video/x-matroska video/webm \
+    audio/mpeg audio/flac audio/ogg audio/x-wav; do
+    printf '%s %s\n' "$type" "$(xdg-mime query default "$type" 2>/dev/null || true)"
+  done
+}
+
+# Names the programs that opened files before and no longer do, and how to choose them.
+tell_changes() { # what openers said before
+  local type old now taken=""
+  now="$(openers)"
+  while read -r type old; do
+    if [[ -n "$old" && "$old" != rizzy-deck.desktop ]] && grep -qxF "$type rizzy-deck.desktop" <<<"$now"; then
+      taken+="  xdg-mime default $old $type"$'\n'
+    fi
+  done <<<"$1"
+  if [[ -n "$taken" ]]; then
+    echo "note: for some files no default program was chosen, and your desktop now takes Rizzy Deck for them. To"
+    echo "choose the programs from before:"
+    printf '%s' "$taken"
   fi
 }
 
@@ -136,13 +167,14 @@ Type=Application
 Name=Rizzy Deck
 GenericName=Desktop Deck
 Comment=Command palette, macros, soundboard, mixer and recorder
-Exec=$exec_path
+Exec=$exec_path %F
 Icon=$NAME
 Terminal=false
 Categories=Utility;
-Keywords=palette;launcher;macro;soundboard;mixer;recorder;shortcut;
+Keywords=palette;launcher;macro;soundboard;mixer;recorder;shortcut;viewer;
 StartupNotify=true
 StartupWMClass=$NAME
+MimeType=image/png;image/apng;image/vnd.mozilla.apng;image/jpeg;image/webp;image/gif;image/bmp;image/x-bmp;image/x-ms-bmp;image/tiff;image/svg+xml;image/heic;image/heif;image/avif;image/jxl;video/mp4;video/x-m4v;video/3gpp;video/quicktime;video/x-matroska;video/matroska;video/webm;video/x-msvideo;video/vnd.avi;video/avi;video/mp2t;video/mpeg;video/ogg;video/x-theora+ogg;video/x-ms-wmv;video/x-flv;audio/mpeg;audio/mp3;audio/x-wav;audio/wav;audio/vnd.wave;audio/flac;audio/x-flac;audio/ogg;audio/x-vorbis+ogg;audio/x-flac+ogg;audio/x-speex+ogg;audio/opus;audio/x-opus+ogg;audio/mp4;audio/x-m4a;audio/x-m4b;audio/aac;audio/x-aiff;audio/aiff;audio/x-ms-wma;
 Actions=palette;settings;quit;
 
 [Desktop Action palette]
@@ -171,6 +203,7 @@ if [[ $DRY -eq 1 ]]; then
   exit 0
 fi
 
+OPENERS="$(openers)"
 mkdir -p "$(dirname "$ENTRY")"
 printf '%s\n' "$entry" >"$ENTRY.new"
 mv -f "$ENTRY.new" "$ENTRY"
@@ -180,4 +213,5 @@ if [[ -n "$icon_from" ]]; then
   mv -f "$ICON.new" "$ICON"
 fi
 refresh
+tell_changes "$OPENERS"
 echo "Done. Take it away again with: $(basename "$0") --remove"

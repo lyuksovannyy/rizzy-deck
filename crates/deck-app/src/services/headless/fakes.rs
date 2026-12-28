@@ -2,7 +2,9 @@
 
 use super::Opened;
 use crate::services::state::lock;
-use crate::services::{CameraBackend, CameraOutput, CameraSink, CaptureBackend, MacroSystem};
+use crate::services::{
+    CameraBackend, CameraOutput, CameraSink, CaptureBackend, MacroSystem, StillMaker,
+};
 use deck_capture::{
     Capture, CaptureError, CaptureOptions, CaptureSource, CaptureStream, NotShared, PickTarget,
     ScreenPlace, Size, SourceListing, SourceSpec, Stage, Still, StillRequest, StreamEnder,
@@ -13,6 +15,8 @@ use deck_core::fs::{FsError, SetAside, load_json, save_json};
 use deck_core::media::{PixelFormat, SourceInfo, SourceKind, VideoFrame};
 use deck_core::paths::Paths;
 use deck_macros::{ActionError, Exit, RunningProgram};
+use deck_recorder::RecorderError;
+use deck_recorder::takes::{self, StillError};
 use deck_routing::{
     AppInfo, Capabilities, DEFAULT_NAMESPACE, DeviceSpec, Direction, Graph, GraphEvent, Launcher,
     Link, MoveOutcome, Node, NodeClass, NodeId, NodeState, OwnerTag, Port, PortDirection, PortId,
@@ -24,6 +28,7 @@ use deck_vcam::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -1261,5 +1266,43 @@ impl RoutingBackend for FakeSound {
             graph.configured_defaults.set(direction, name);
         });
         Ok(())
+    }
+}
+
+/// Why no picture can be read.
+type NoStill = fn() -> StillError;
+
+/// Pictures in the formats that need ffmpeg, which are not really read. Clones share it.
+#[derive(Clone, Default)]
+pub struct FakeStills(Arc<Mutex<Option<NoStill>>>, Arc<AtomicUsize>);
+
+impl FakeStills {
+    /// From now on no picture can be read, and this is why.
+    pub fn fail(&self, error: Option<NoStill>) {
+        *lock(&self.0) = error;
+    }
+
+    /// How many pictures nobody waited for any more when they were to be read.
+    pub fn given_up(&self) -> usize {
+        self.1.load(Ordering::SeqCst)
+    }
+
+    pub(super) fn maker(&self) -> StillMaker {
+        const SIZE: (u32, u32) = (60, 40);
+        let (error, given_up) = (self.0.clone(), self.1.clone());
+        Arc::new(move |_, _, halt| {
+            if halt.is_set() {
+                given_up.fetch_add(1, Ordering::SeqCst);
+                return Err(RecorderError::Closed.into());
+            }
+            match *lock(&error) {
+                Some(error) => Err(error()),
+                None => Ok(takes::Still {
+                    width: SIZE.0,
+                    height: SIZE.1,
+                    pixels: [90, 160, 200, 255].repeat((SIZE.0 * SIZE.1) as usize),
+                }),
+            }
+        })
     }
 }

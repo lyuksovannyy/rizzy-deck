@@ -7,6 +7,7 @@
 mod appearance;
 mod control;
 mod currencies;
+mod default_app;
 mod entries;
 mod layout;
 mod linked;
@@ -46,7 +47,7 @@ const HIGHLIGHT: Duration = Duration::from_secs(2);
 const STACKED_BELOW: f32 = 560.0;
 
 /// The sections in the order of the page: the application, then the features as in the sidebar.
-const SECTIONS: [&str; 20] = [
+const SECTIONS: [&str; 21] = [
     "general",
     "appearance",
     "palette",
@@ -56,6 +57,7 @@ const SECTIONS: [&str; 20] = [
     "capture",
     "virtual_camera",
     "sunbird",
+    "viewer",
     "audio",
     "routing",
     "soundboard",
@@ -141,7 +143,7 @@ impl Page for SettingsPage {
             |this: &mut Self, _, cx| {
                 // A feature may have registered a section in the meantime.
                 let settings = &Services::global(cx).settings;
-                let new = layout::with_shortcut(settings.all_descriptors());
+                let new = layout::with_others(settings.all_descriptors());
                 // A control keeps the choices it was made with.
                 let find = |list: &[SettingDescriptor], id: &str| {
                     list.iter().find(|setting| setting.id == id).cloned()
@@ -167,7 +169,7 @@ impl Page for SettingsPage {
         })
         .detach();
 
-        let descriptors = layout::with_shortcut(services.settings.all_descriptors());
+        let descriptors = layout::with_others(services.settings.all_descriptors());
         let mut this = Self {
             search,
             section: General::NAME.to_owned(),

@@ -7,6 +7,10 @@ application menu and an icon:
   ./install.sh                into ~/.local; PREFIX=/another/folder changes that
   ./install.sh --uninstall    removes it again and keeps your settings
 
+Installed, it is also listed under "Open with" for pictures, videos and sounds. A program that you
+have chosen for them stays, until you press "Make Default" in the settings of Rizzy Deck under Viewer. Where you
+have chosen none, your desktop may take Rizzy Deck for a double click; install.sh then says how to go back.
+
 It needs glibc 2.35 or later (Ubuntu 22.04, Debian 12, Fedora 36 and later), a graphics driver with Vulkan
 or OpenGL, and these libraries, which most desktops have:
 
@@ -24,6 +28,7 @@ Not needed to start:
   an XDG desktop portal                  global shortcuts and capturing the screen on Wayland
   write access to /dev/uinput            simulated keys and mouse, pasting
   v4l2loopback                           virtual camera
+  xdg-utils                              becoming the default for pictures, videos and sounds
   Noto Color Emoji                       emojis in color
 
 The page Diagnostics in the program shows what is missing and how to get it. All of it is explained at

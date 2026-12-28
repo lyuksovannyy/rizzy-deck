@@ -53,22 +53,33 @@ pub(super) async fn find(
 
 /// Lets the user choose a picture.
 pub(crate) async fn choose(cx: &mut AsyncApp) -> Result<Option<PathBuf>, String> {
+    let files = choose_files(false, "Choose", cx).await?;
+    Ok(files.into_iter().next())
+}
+
+/// Lets the user choose files, of which there are none if they have changed their mind. `button` is what the button of
+/// the dialog says, where a system lets us.
+pub(crate) async fn choose_files(
+    multiple: bool,
+    button: &'static str,
+    cx: &mut AsyncApp,
+) -> Result<Vec<PathBuf>, String> {
     let answer = cx.update(|cx| {
         cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
-            multiple: false,
-            prompt: Some("Choose".into()),
+            multiple,
+            prompt: Some(button.into()),
         })
     });
     match answer.await {
-        Ok(Ok(files)) => Ok(files.and_then(|files| files.into_iter().next())),
+        Ok(Ok(files)) => Ok(files.unwrap_or_default()),
         Ok(Err(error)) => {
             log::warn!("no file dialog: {error}");
             Err("The file dialog could not be opened.".to_owned())
         }
         // The application quits.
-        Err(_) => Ok(None),
+        Err(_) => Ok(Vec::new()),
     }
 }
 

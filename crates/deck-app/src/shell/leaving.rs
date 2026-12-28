@@ -61,7 +61,7 @@ pub(super) fn quit(cx: &mut App, how: fn(&mut App)) {
     if !is_open && !Services::global(cx).exports.is_busy() {
         return how(cx);
     }
-    main_window::show(cx);
+    show_main(cx);
     cx.spawn(async move |cx| {
         let step = Duration::from_millis(20);
         let mut waited = Duration::ZERO;
@@ -95,6 +95,12 @@ pub(super) fn quit(cx: &mut App, how: fn(&mut App)) {
     .detach();
 }
 
+/// Opens the main window, for which the viewer alone is not enough.
+fn show_main(cx: &mut App) {
+    super::start_deck(cx);
+    main_window::show(cx);
+}
+
 /// Goes on with `how` at once if nothing is being saved. Otherwise it waits for that where the user has just wanted
 /// it, or asks.
 pub(super) fn finish_saving(left: Left, window: &mut Window, cx: &mut App, how: fn(&mut App)) {
@@ -106,8 +112,10 @@ pub(super) fn finish_saving(left: Left, window: &mut Window, cx: &mut App, how: 
     let Some(first) = open.first() else {
         return quit(cx);
     };
+    // There may be something new once it is saved.
+    let wait = move |cx: &mut App| when_saved(cx, move |cx| self::quit(cx, how));
     if left == Left::Saving {
-        return when_saved(cx, how);
+        return wait(cx);
     }
     let what = match open.len() {
         1 => format!("\u{201c}{}\u{201d} is not finished.", first.title),
@@ -117,7 +125,7 @@ pub(super) fn finish_saving(left: Left, window: &mut Window, cx: &mut App, how: 
         "{what} If you quit now, nothing of it is kept. Your recordings stay as they are.",
     );
     let quit_now: Act = Rc::new(move |_, cx| quit(cx));
-    let wait: Act = Rc::new(move |_, cx| when_saved(cx, how));
+    let wait: Act = Rc::new(move |_, cx| wait(cx));
     choose(
         "Something is still being saved",
         text,
@@ -128,8 +136,8 @@ pub(super) fn finish_saving(left: Left, window: &mut Window, cx: &mut App, how: 
     );
 }
 
-/// Quits as soon as everything is saved. If something is not, it stays, and the window shows why.
-fn when_saved(cx: &mut App, how: fn(&mut App)) {
+/// Goes on with `then` as soon as everything is saved. If something is not, it stays, and the window shows why.
+pub(super) fn when_saved(cx: &mut App, then: impl FnOnce(&mut App) + 'static) {
     let exports = Services::global(cx).exports.clone();
     let events = exports.events();
     let open = exports.list().into_iter();
@@ -149,14 +157,19 @@ fn when_saved(cx: &mut App, how: fn(&mut App)) {
             if !open.contains(&export.id) || !export.state.is_over() {
                 continue;
             }
-            if !matches!(export.state, ExportState::Saved(_)) {
-                cx.update(main_window::show);
+            let is_done = match export.state {
+                ExportState::Saved(_) => true,
+                // The deck does not start to show that.
+                ExportState::Cancelled => cx.update(|cx| super::is_viewer_alone(cx)),
+                _ => false,
+            };
+            if !is_done {
+                cx.update(show_main);
                 return;
             }
             open.retain(|id| *id != export.id);
         }
-        // There may be something new by now.
-        cx.update(|cx| self::quit(cx, how));
+        cx.update(then);
     });
     cx.global_mut::<Shell>().quits = Some(waiting);
 }

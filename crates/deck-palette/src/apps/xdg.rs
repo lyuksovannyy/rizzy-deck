@@ -225,6 +225,51 @@ fn unescape(raw: &str) -> String {
     text
 }
 
+/// The programs that were chosen for types of files and addresses, from the `mimeapps.list` files after the
+/// freedesktop.org MIME Applications Associations Specification.
+#[derive(Debug, Clone, Default)]
+pub struct Defaults {
+    /// The files that there are, the most important first.
+    files: Vec<KeyFile>,
+    data_dirs: Vec<PathBuf>,
+}
+
+impl Defaults {
+    /// Reads the files of the user, of the system and of the current desktop.
+    pub fn load(env: &XdgEnv) -> Self {
+        let config = env.config_dirs.iter().cloned();
+        let data = env.data_dirs.iter().map(|dir| dir.join("applications"));
+        let desktops = env.desktops.iter();
+        let mut names: Vec<_> = desktops
+            .map(|desktop| format!("{}-mimeapps.list", desktop.to_lowercase()))
+            .collect();
+        names.push("mimeapps.list".into());
+        let files = config
+            .chain(data)
+            .flat_map(|dir| names.iter().map(move |name| dir.join(name)));
+        Self {
+            files: files.filter_map(|file| KeyFile::load(&file)).collect(),
+            data_dirs: env.data_dirs.clone(),
+        }
+    }
+
+    /// The id of the first installed program that was chosen for one of these types. `None` if nobody chose, and
+    /// then the desktop takes any that offers itself.
+    pub fn of(&self, types: &[&str]) -> Option<String> {
+        let installed = |id: &String| {
+            let mut dirs = self.data_dirs.iter();
+            dirs.any(|dir| dir.join("applications").join(id).is_file())
+        };
+        self.files.iter().find_map(|file| {
+            let mut ids = types
+                .iter()
+                .filter_map(|mime| file.list("Default Applications", mime))
+                .flatten();
+            ids.find(installed)
+        })
+    }
+}
+
 /// What the field codes of an `Exec` line stand for.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ExecFields<'a> {

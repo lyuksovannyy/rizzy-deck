@@ -703,6 +703,38 @@ CHECKS=$((CHECKS + 2))
 [[ ! -e "$WORK/prefix dir/share/licenses" ]] || problem "the folder of the licenses was left behind"
 rm "$BIN/update-desktop-database" "$WORK/prefix dir/bin/other"
 
+CASE="a program that opened files without having been chosen is named"
+stand_in xdg-mime "[ \"\$1\" = query ] || exit 9
+[ \"\$3\" = image/png ] || exit 0
+if [ -e '$WORK/prefix dir/share/applications/rizzy-deck.desktop' ] && [ ! -e '$WORK/chosen' ]; then
+  echo rizzy-deck.desktop; else echo other.desktop; fi"
+place --install --yes --binary "$READY"
+expect_code 0
+expect "xdg-mime default other.desktop image/png"
+refute "image/jpeg"
+place --uninstall --yes
+: >"$WORK/chosen"
+place --install --yes --binary "$READY"
+expect "Installed."
+refute "xdg-mime default"
+place --uninstall --yes
+rm "$WORK/chosen" "$BIN/xdg-mime"
+stand_in xdg-mime "[ \"\$1\" = query ] || exit 9
+[ \"\$3\" = image/png ] || exit 0
+if [ -e '$WORK/taker/.local/share/applications/rizzy-deck.desktop' ]; then
+  echo rizzy-deck.desktop; else echo other.desktop; fi"
+entry_only() { # arguments of make-desktop-entry.sh
+  env -i PATH="$BIN" HOME="$WORK/taker" "$BASH_PATH" "$ROOT/scripts/make-desktop-entry.sh" \
+    --binary "$READY" "$@" >"$OUT" 2>&1 || problem "make-desktop-entry.sh failed"
+}
+entry_only
+expect "xdg-mime default other.desktop image/png"
+refute "image/jpeg"
+# The second time nothing changes, and there is nothing to bring back.
+entry_only
+refute "xdg-mime default"
+rm "$BIN/xdg-mime"
+
 CASE="a path that needs escapes is one word in the launcher entries"
 ODD="$WORK/a \"b\" \$c & 100%"
 ESCAPED="$WORK/a \\\\\"b\\\\\" \\\\\$c & 100%%"
@@ -712,11 +744,16 @@ env -i PATH="$BIN" HOME="$ODD" "$BASH_PATH" "$ROOT/packaging/linux/install.sh" "
   problem "install.sh failed"
 env -i PATH="$BIN" HOME="$WORK/entries" "$BASH_PATH" "$ROOT/scripts/make-desktop-entry.sh" \
   --binary "$ODD/deck.AppImage" >"$OUT" 2>&1 || problem "make-desktop-entry.sh failed"
-CHECKS=$((CHECKS + 4))
+CHECKS=$((CHECKS + 7))
 grep -qxF "Exec=nice -n 0 \"$ESCAPED/.local/bin/rizzy-deck\" quit" "$ODD/.local/share/applications/rizzy-deck.desktop" ||
   problem "the entry of install.sh"
 grep -qxF "Exec=nice -n 0 \"$ESCAPED/deck.AppImage\" quit" "$WORK/entries/.local/share/applications/rizzy-deck.desktop" ||
   problem "the entry of make-desktop-entry.sh"
+grep -qxF "Exec=nice -n 0 \"$ESCAPED/.local/bin/rizzy-deck\" %F" "$ODD/.local/share/applications/rizzy-deck.desktop" ||
+  problem "the entry of install.sh takes no files"
+grep -qxF "Exec=nice -n 0 \"$ESCAPED/deck.AppImage\" %F" "$WORK/entries/.local/share/applications/rizzy-deck.desktop" ||
+  problem "the entry of make-desktop-entry.sh takes no files"
+[[ -z "$(find "$ODD" "$WORK/entries" -name '*mimeapps.list')" ]] || problem "a default program was changed"
 
 CASE="installing from the unpacked archive"
 ARCHIVE="$WORK/rizzy-deck-9-linux-x86_64"

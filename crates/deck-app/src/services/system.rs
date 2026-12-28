@@ -113,8 +113,37 @@ impl Backends {
         }
     }
 
+    /// What [`Services::start_viewing`] starts, as this system has it.
+    pub fn viewing(services: &Services) -> Self {
+        let paths = services.paths.clone();
+        Self {
+            playback: Some(PlaybackSystem::system(services)),
+            text_reader: Some(Arc::new(move || {
+                let Paths {
+                    data_dir,
+                    cache_dir,
+                    ..
+                } = &paths;
+                Ok(Arc::new(Readers::of_this_system(data_dir, cache_dir)))
+            })),
+            clipboard_history: Some(Arc::new(|| {
+                let backend = deck_clipboard::backend::open();
+                backend
+                    .map(Arc::from)
+                    .map_err(|error| clipboard_error(&error))
+            })),
+            ..Self::none()
+        }
+    }
+
     /// Everything, as this system has it.
     pub fn system(services: &Services) -> Self {
+        let Self {
+            playback,
+            text_reader,
+            clipboard_history,
+            ..
+        } = Self::viewing(services);
         let paths = services.paths.clone();
         let settings = services.settings.clone();
         let own = services.own_input.clone();
@@ -165,7 +194,6 @@ impl Backends {
                 Arc::new(capture.with_ffmpeg(move || find_ffmpeg(&recorder.get())));
             Ok(capture)
         };
-        let scan_paths = services.paths.clone();
         let (ai_paths, ai_settings) = (services.paths.clone(), services.settings.clone());
         Self {
             copy_linger: RouterOptions::default().linger,
@@ -176,17 +204,12 @@ impl Backends {
             discord: Some(Arc::new(discord)),
             plugin: PluginKit::for_system(),
             recorder: true,
-            playback: Some(PlaybackSystem::system(services)),
+            playback,
             camera: Some(Arc::new(SystemCamera)),
             input: Some(Arc::new(input)),
             windows: Some(Arc::new(windows)),
             clipboard: Some(Arc::new(deck_input::copy_without_focus)),
-            clipboard_history: Some(Arc::new(|| {
-                let backend = deck_clipboard::backend::open();
-                backend
-                    .map(Arc::from)
-                    .map_err(|error| clipboard_error(&error))
-            })),
+            clipboard_history,
             layouts: Some(Arc::new(|| {
                 let backend = deck_input::layouts::open();
                 (backend.map(Arc::from)).map_err(|error| input_error(ServiceId::Input, &error))
@@ -197,14 +220,7 @@ impl Backends {
             })),
             macros: Some(Arc::new(ThisComputer)),
             radial: Some(RadialSystem::system()),
-            text_reader: Some(Arc::new(move || {
-                let Paths {
-                    data_dir,
-                    cache_dir,
-                    ..
-                } = &scan_paths;
-                Ok(Arc::new(Readers::of_this_system(data_dir, cache_dir)))
-            })),
+            text_reader,
             #[cfg(feature = "shazam")]
             songs: Some(SongBackend::system()),
             #[cfg(not(feature = "shazam"))]

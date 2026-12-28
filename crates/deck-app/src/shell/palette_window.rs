@@ -30,7 +30,7 @@ use std::time::Duration;
 /// The size of the palette, in design pixels.
 const SIZE: (f32, f32) = (750.0, 480.0);
 /// The shadow that the Kit draws around client-decorated windows on Linux, inside the window.
-const SHADOW: f32 = if cfg!(target_os = "linux") { 20.0 } else { 0.0 };
+pub(super) const SHADOW: f32 = if cfg!(target_os = "linux") { 20.0 } else { 0.0 };
 
 /// How long Windows gets to bring the palette to the front, before it is asked again.
 const FRONT: Duration = Duration::from_millis(80);

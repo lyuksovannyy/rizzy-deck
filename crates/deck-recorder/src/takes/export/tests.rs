@@ -674,6 +674,7 @@ fn first_events(media: &FfmpegMedia, take: &Take) -> Vec<f64> {
         let ask = PictureAsk {
             file: part.file.clone(),
             file_start: part.file_start,
+            origin: part.origin,
             at: Duration::ZERO,
             rate,
             size: crate::CanvasSize::new(32, 24),
@@ -696,6 +697,7 @@ fn first_events(media: &FfmpegMedia, take: &Take) -> Vec<f64> {
                 file: part.file.clone(),
                 stream: part.stream,
                 file_start: part.file_start,
+                origin: part.origin,
             }],
         };
         let mut out = vec![0.0; 2 * 48_000];
@@ -869,6 +871,7 @@ fn a_text_is_only_in_the_file_of_its_video_for_real() {
         let ask = PictureAsk {
             file: part.file.clone(),
             file_start: part.file_start,
+            origin: part.origin,
             at,
             rate: crate::FrameRate::FPS_30,
             size,

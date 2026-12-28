@@ -379,6 +379,7 @@ fn pictures(media: &FfmpegMedia, file: &Path, times: &[u64]) -> Vec<u16> {
         let ask = PictureAsk {
             file: file.to_owned(),
             file_start: Duration::ZERO,
+            origin: Duration::ZERO,
             at: Duration::from_millis(*ms),
             rate,
             size: CanvasSize::new(64, 48),
@@ -396,6 +397,7 @@ fn clicks(media: &FfmpegMedia, file: &Path, length: Duration) -> Vec<f64> {
         file: file.to_owned(),
         stream: 0,
         file_start: Duration::ZERO,
+        origin: Duration::ZERO,
     };
     let ask = SoundAsk {
         at: Duration::ZERO,
@@ -656,6 +658,7 @@ fn preview(media: &FfmpegMedia, ask: &WriteAsk, edit: &Edit, millis: u64) -> Vid
     let wanted = PictureAsk {
         file: ask.file.clone(),
         file_start: ask.file_start,
+        origin: Duration::ZERO,
         at,
         rate,
         size: whole,
@@ -902,6 +905,7 @@ fn samples(
         file: file.to_owned(),
         stream,
         file_start: Duration::ZERO,
+        origin: Duration::ZERO,
     };
     let ask = SoundAsk {
         at,

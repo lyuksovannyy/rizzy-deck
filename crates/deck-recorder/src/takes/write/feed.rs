@@ -232,6 +232,7 @@ impl<'a> Feed<'a> {
                 file: self.ask.file.clone(),
                 stream: sound.stream,
                 file_start: self.ask.file_start,
+                origin: Duration::ZERO,
             });
             // As the player asks for them.
             let ask = SoundAsk {
@@ -239,7 +240,7 @@ impl<'a> Feed<'a> {
                 sounds: sounds.collect(),
             };
             let mut command = ffmpeg.command();
-            command.args(sound_args(&ask, self.ask.picture.is_some()));
+            command.args(sound_args(&ask, WARM_UP, self.ask.picture.is_some()));
             Running::start(&mut command, what.clone()).map(FfmpegSounds::new)
         });
         Ok(Sources {

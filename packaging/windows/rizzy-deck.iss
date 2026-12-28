@@ -45,6 +45,8 @@ Source: "{#Camera}"; DestDir: "{app}"; DestName: "rizzy_deck_camera_source.dll";
 ; The notices of others: the crates in the program, Rust, emojis, keyboard layouts and songs.
 Source: "{#Licenses}\*"; DestDir: "{app}\licenses"; Flags: ignoreversion
 
+#include "associations.iss"
+
 [Icons]
 Name: "{autoprograms}\Rizzy Deck"; Filename: "{app}\rizzy-deck.exe"
 

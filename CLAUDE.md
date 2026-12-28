@@ -52,8 +52,9 @@ GPUI. Every other crate is UI-free, so it builds and tests in seconds.
 | `deck-soundboard` | Sound library, decoding, playback voices |
 | `deck-songs` | Song recognition: the signature of a sound (`data/NOTICE.txt` says what it was written from: keep to that, and never look at SongRec's code), the request to Shazam with its limits (no test, script or agent ever sends one: use `deck_songs::fake`), songs, music providers and the addresses they make, the history of recognized songs |
 | `deck-capture` | Screen, window, camera and audio capture per OS, and single pictures of the screen |
-| `deck-recorder` | Scenes, compositor, encoders, per-source recording, instant replay, playing and editing recordings (`takes`) |
+| `deck-recorder` | Scenes, compositor, encoders, per-source recording, instant replay, playing and editing recordings, playing single files of any origin, and pictures that need ffmpeg (`takes`) |
 | `deck-vcam` | Virtual camera output |
+| `deck-media` | Files that the viewer shows: what they are (the one list of extensions and MIME types), the files beside them, pictures with limits and upright, SVG drawings (never through the drawer of GPUI, which opens every file that a drawing names), smaller copies in pieces, animations, the files that were opened last. No path is logged |
 | `deck-vision` | Reading pictures on this machine: QR codes and barcodes and what is in them, text through what Windows and macOS have for it and through the Tesseract program (`ocr::Readers` shares the languages out and merges the lines), its languages, how to install them and the download of their data (`data/tessdata.json` from `data/generate.py`; tests use a local server only). What was read is never logged |
 | `deck-sunbird` | Protocol and receiver for Discord sources; the Sunbird plugin is in `sunbird-plugin/` |
 | `deck-sunbird-native` | The plugin's native library, loaded into Discord: taps the decoded media and serves `deck-sunbird`. It must never panic, block or write outside its own folders there; see its crate documentation. `deck-app` builds and includes it only with `RIZZY_DECK_BUNDLE_PLUGIN=1` (`crates/deck-app/build.rs`), and `sunbird-plugin/scripts/install.sh` builds and installs it alone |
@@ -129,6 +130,10 @@ Rules for every view:
   stand-ins for the C compiler and a target directory of its own; run it for the whole workspace
   (`scripts/check-macos.sh`) before a merge.
 - `.github/workflows/build.yml` builds the files for users (Linux archive and AppImage, macOS, Windows). It runs when started by hand and for pushed version tags `v*`, for which it also makes a draft release. `macos.yml` and `windows.yml`, which run the tests, start only by hand (`workflow_dispatch`). Do not add triggers for ordinary pushes or pull requests.
+- The files that the viewer shows are listed in `crates/deck-media/src/kind.rs`, and again in the launcher entry,
+  `scripts/make-desktop-entry.sh`, `Info.plist`, `packaging/windows/associations.iss` and `scripts/setup.ps1`. A test
+  (`crates/deck-app/src/system/associations/packaging.rs`) compares them. No package or script makes the program the
+  default for a file; only the button in its settings does.
 - macOS 14.2 is the oldest version. `docs/macos.md` has the packaging, the permissions, and what is still
   to be tried on a Mac. Keep it up to date when a feature changes there.
 - **Nothing of one machine goes into the repository**: no home folder, user or host name, mount point or

@@ -162,6 +162,7 @@ fn decoded(media: &FfmpegMedia, take: &Take) -> Result<Vec<VideoFrame>> {
     let mut stream = media.pictures(&PictureAsk {
         file: take.tiles[0].parts[0].file.clone(),
         file_start: Duration::ZERO,
+        origin: Duration::ZERO,
         at: Duration::from_secs(3),
         rate: FrameRate::FPS_60,
         size: SIZE,
@@ -208,6 +209,7 @@ fn sound_effects(media: &FfmpegMedia, take: &Take) -> Result<()> {
             file: take.sounds[0].parts[0].file.clone(),
             stream: 0,
             file_start: Duration::ZERO,
+            origin: Duration::ZERO,
         }],
     })?;
     let mut stereo = vec![0.0; 2 * 10 * SOUND_RATE as usize];

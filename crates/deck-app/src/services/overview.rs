@@ -272,6 +272,13 @@ impl Services {
                 self.emoji.status()?;
                 working("Emojis and symbols can be picked.")
             }
+            ServiceId::Files => {
+                self.recent.status()?;
+                match self.recent.is_on() {
+                    true => working("The files that you open are listed on the page Media."),
+                    false => Err(ServiceError::Off(service)),
+                }
+            }
             ServiceId::Scan => match self.media.can_take_still() {
                 Err(MediaError::Capture(error)) => needs(&error.to_string()),
                 // The rest is on the line of the screens.

@@ -16,6 +16,7 @@ mod palette_window;
 mod scan_window;
 pub(crate) mod screen_window;
 mod song_window;
+mod viewer_window;
 
 pub use area_window::{AreaPicker, PickError, Wanted, pick};
 pub use camera_window::show_camera;
@@ -24,22 +25,27 @@ pub use scan_window::show_scan;
 pub use song_window::{show_songs, shows_songs};
 
 use crate::bridge;
-use crate::cli::RemoteCommand;
+use crate::cli::{RemoteCommand, SentPath};
 use crate::emoji::EmojiStart;
 use crate::pages::{self, PageEntry, settings};
 use crate::scan;
 use crate::services::input::{HAND_OVER, LOOK, LOOKS};
-use crate::services::{self, OwnWindow, Request, Services, TextToFix, deliver_place, fix_layout};
+use crate::services::viewer::ViewJob;
+use crate::services::{
+    self, OwnWindow, Request, ScanSource, Services, TextToFix, deliver_place, fix_layout,
+    other_settings, spawn,
+};
 use crate::songs;
 use crate::system::tray::{Status, Tray};
 use crate::theme::{self, ActiveTokens as _, Tokens};
+use crate::viewer;
 use deck_core::command::Invocation;
 use deck_core::flume::Receiver;
 use deck_core::renamed;
 use deck_core::settings::General;
 use gpui_kit::base::Root;
-use gpui_kit::{App, ClipboardItem, Global, Task, WindowBounds, WindowHandle};
-use std::time::Duration;
+use gpui_kit::{App, AsyncApp, ClipboardItem, Global, Task, WindowBounds, WindowHandle};
+use std::time::{Duration, Instant};
 
 /// Identifies the windows to the desktop, which finds the icon and the name of the application by
 /// it.
@@ -48,8 +54,14 @@ pub const APP_ID: &str = "rizzy-deck";
 /// How long the process lives on after "quit", for the answer to reach whoever asked.
 const QUIT_DELAY: Duration = Duration::from_millis(50);
 
+/// How long a command waits for the services to start, one of which may have it.
+const START_PATIENCE: Duration = Duration::from_secs(20);
+
 /// How long a desktop that is still starting has to come up with a tray.
 const TRAY_PATIENCE: Duration = Duration::from_secs(10);
+
+/// How often the viewer that ran alone looks whether what was copied in it is still wanted.
+const LINGER_STEP: Duration = Duration::from_secs(1);
 
 /// A window that takes a moment to open.
 enum Slot {
@@ -66,6 +78,7 @@ struct Shell {
     scan: Slot,
     camera: Slot,
     songs: Slot,
+    viewers: viewer_window::Viewers,
     /// What the window with a scan result that is opening shows.
     session: Option<scan_window::Waiting>,
     /// The selection of a part of the screen that the user is asked for.
@@ -93,7 +106,17 @@ struct Shell {
     tray: Option<Tray>,
     /// Waits for what is being saved, and then quits.
     quits: Option<Task<()>>,
+    /// Starts the rest of the application while only the viewer runs.
+    rest: Option<Rest>,
+    /// How many things go on for the user that have no window right now, such as a file dialog.
+    unseen: usize,
+    /// Whether the viewer that ran alone waits until what was copied in it is replaced.
+    lingers: bool,
+    /// Whether the process ends in a moment.
+    is_ending: bool,
 }
+
+type Rest = Box<dyn FnOnce(&mut App)>;
 
 impl Global for Shell {}
 
@@ -112,6 +135,7 @@ pub fn install(requests: Receiver<Request>, cx: &mut App) {
         scan: Slot::Closed,
         camera: Slot::Closed,
         songs: Slot::Closed,
+        viewers: Default::default(),
         session: None,
         area: None,
         selections: 0,
@@ -126,6 +150,10 @@ pub fn install(requests: Receiver<Request>, cx: &mut App) {
         bounds: None,
         tray: None,
         quits: None,
+        rest: None,
+        unseen: 0,
+        lingers: false,
+        is_ending: false,
     });
     song_window::follow(cx);
     bridge::deliver_to_app(requests, cx, |requests, cx| {
@@ -164,20 +192,10 @@ pub fn open_without_tray(cx: &mut App) {
     cx.spawn(async move |cx| {
         cx.background_executor().timer(TRAY_PATIENCE).await;
         cx.update(|cx| {
-            let shell = cx.global::<Shell>();
-            let popups = [
-                &shell.palette,
-                &shell.clipboard,
-                &shell.emoji,
-                &shell.scan,
-                &shell.camera,
-                &shell.songs,
-            ];
-            let is_closed = |slot: &Slot| matches!(slot, Slot::Closed);
-            let hidden = is_closed(&shell.main)
-                && popups.into_iter().all(is_closed)
-                && !area_window::is_open(shell);
-            if hidden && tray_status(cx) != Status::Shown {
+            if !cx.global::<Shell>().is_ending
+                && !has_window(cx)
+                && tray_status(cx) != Status::Shown
+            {
                 log::warn!("there is no tray icon, so the window opens");
                 main_window::show(cx);
             }
@@ -186,7 +204,126 @@ pub fn open_without_tray(cx: &mut App) {
     .detach();
 }
 
+/// Whether a window is open or on its way.
+fn has_window(cx: &App) -> bool {
+    let shell = cx.global::<Shell>();
+    let slots = [
+        &shell.main,
+        &shell.palette,
+        &shell.clipboard,
+        &shell.emoji,
+        &shell.scan,
+        &shell.camera,
+        &shell.songs,
+    ];
+    let is_closed = |slot: &Slot| matches!(slot, Slot::Closed);
+    !slots.into_iter().all(is_closed) || !shell.viewers.is_empty() || area_window::is_open(shell)
+}
+
+/// Leaves it at the viewer for now. `rest` starts the other parts of the application as soon as something needs
+/// them; until then the process ends with its last window.
+pub fn run_viewer_alone(rest: impl FnOnce(&mut App) + 'static, cx: &mut App) {
+    cx.global_mut::<Shell>().rest = Some(Box::new(rest));
+    cx.on_window_closed(|cx, _| end_if_unused(cx)).detach();
+}
+
+/// Whether the rest of the application was not started.
+fn is_viewer_alone(cx: &App) -> bool {
+    cx.global::<Shell>().rest.is_some()
+}
+
+/// Starts the rest of the application if only the viewer runs so far.
+pub(crate) fn start_deck(cx: &mut App) {
+    let Some(rest) = cx.global_mut::<Shell>().rest.take() else {
+        return;
+    };
+    log::info!("the rest of the application starts");
+    rest(cx);
+    open_without_tray(cx);
+}
+
+/// Ends the viewer that runs alone when nothing is left of it that the user sees or waits for.
+fn end_if_unused(cx: &mut App) {
+    let shell = cx.global::<Shell>();
+    if !is_viewer_alone(cx) || shell.is_ending || shell.unseen > 0 || has_window(cx) {
+        return;
+    }
+    if Services::global(cx).exports.is_busy() {
+        leaving::when_saved(cx, end_if_unused);
+    } else if Services::global(cx).copying.holds() {
+        linger(cx);
+    } else {
+        end_now(cx);
+    }
+}
+
+/// Looks again in a moment whether the viewer that ran alone can end. Until then other programs can paste what was
+/// copied in it.
+fn linger(cx: &mut App) {
+    if std::mem::replace(&mut cx.global_mut::<Shell>().lingers, true) {
+        return;
+    }
+    cx.spawn(async move |cx| {
+        cx.background_executor().timer(LINGER_STEP).await;
+        cx.update(|cx| {
+            cx.global_mut::<Shell>().lingers = false;
+            end_if_unused(cx);
+        });
+    })
+    .detach();
+}
+
+/// Does something for the user that may have no window for a while, such as a file dialog. The viewer that runs alone
+/// does not end meanwhile.
+pub(crate) fn spawn_unseen(work: impl AsyncFnOnce(&mut AsyncApp) + 'static, cx: &mut App) {
+    cx.global_mut::<Shell>().unseen += 1;
+    cx.spawn(async move |cx| {
+        work(cx).await;
+        // Behind what was asked for at the end of the work, such as a window.
+        cx.update(|cx| Services::global(cx).request(Request::UnseenIsDone));
+    })
+    .detach();
+}
+
+/// Whether it takes more than the viewer to carry this out.
+fn needs_deck(request: &Request) -> bool {
+    match request {
+        Request::HidePalette
+        | Request::HideAll
+        | Request::GiveBack(_)
+        | Request::UnseenIsDone
+        | Request::View(_)
+        | Request::OpenFile
+        | Request::Notify(_)
+        | Request::Copy(_)
+        | Request::Quit
+        | Request::End
+        | Request::Restart => false,
+        Request::Scan(job) => matches!(job.source, ScanSource::Screen | ScanSource::Camera),
+        Request::Remote(command, _) => command.needs_deck(),
+        Request::TogglePalette
+        | Request::ShowPalette
+        | Request::ToggleClipboard
+        | Request::PasteEntry(_)
+        | Request::ToggleEmoji(_)
+        | Request::FixText(_)
+        | Request::FixLayout
+        | Request::ShowWindow
+        | Request::OpenPage(_)
+        | Request::OpenAt { .. }
+        | Request::OpenSetting(_)
+        | Request::RecognizeSong(_)
+        | Request::AskAboutSongs
+        | Request::ShowPanel(_)
+        | Request::Invoke(_)
+        | Request::Picked(..) => true,
+    }
+}
+
 fn handle(request: Request, cx: &mut App) {
+    if needs_deck(&request) && !cx.global::<Shell>().is_ending {
+        start_deck(cx);
+    }
     match request {
         Request::TogglePalette => match cx.global::<Shell>().palette {
             Slot::Closed => palette_window::show(cx),
@@ -208,6 +345,10 @@ fn handle(request: Request, cx: &mut App) {
         Request::FixText(text) => palette_window::fix_text(text, cx),
         Request::FixLayout => fix_layout(cx),
         Request::GiveBack(window) => drop(window),
+        Request::UnseenIsDone => {
+            cx.global_mut::<Shell>().unseen -= 1;
+            end_if_unused(cx);
+        }
         Request::ShowWindow => main_window::show(cx),
         Request::HideAll => {
             area_window::hide(cx);
@@ -217,8 +358,11 @@ fn handle(request: Request, cx: &mut App) {
             scan_window::hide(cx);
             camera_window::hide(cx);
             song_window::hide(cx);
+            viewer_window::hide(cx);
             main_window::hide(cx);
         }
+        Request::View(job) => viewer_window::show(job, cx),
+        Request::OpenFile => viewer::choose_and_open(cx),
         Request::OpenPage(page) => open_page(&page, None, cx),
         Request::OpenAt { page, part } => open_page(&page, Some(part), cx),
         Request::OpenSetting(id) => {
@@ -247,6 +391,18 @@ fn handle(request: Request, cx: &mut App) {
         Request::Quit => leaving::quit(cx, end_now),
         Request::End => end_now(cx),
         Request::Restart => leaving::quit(cx, |cx| end(cx, App::restart)),
+        // Without an answer the other process tries again, and may become the instance.
+        Request::Remote(_, reply) if cx.global::<Shell>().is_ending => drop(reply),
+        Request::Remote(command, reply) if is_to_come(&command, cx) => {
+            let services = Services::global(cx).clone();
+            let spawned = spawn("early command", move || {
+                services.wait_started(START_PATIENCE);
+                services.request(Request::Remote(command, reply));
+            });
+            if let Err(error) = spawned {
+                log::error!("a command is not carried out: {error}");
+            }
+        }
         Request::Remote(command, reply) => {
             let result = carry_out(command, cx);
             if reply.send(result).is_err() {
@@ -254,6 +410,15 @@ fn handle(request: Request, cx: &mut App) {
             }
         }
     }
+}
+
+/// Whether a command is not known only because the service that has it is still starting.
+fn is_to_come(command: &RemoteCommand, cx: &App) -> bool {
+    let RemoteCommand::Invoke { id, .. } = command else {
+        return false;
+    };
+    let services = Services::global(cx);
+    services.commands.get(id.as_str()).is_none() && !services.wait_started(Duration::ZERO)
 }
 
 /// Lets what is typed be read again once a window of ours has given the keyboard back. A command that was
@@ -278,16 +443,30 @@ fn carry_out(command: RemoteCommand, cx: &mut App) -> Result<(), String> {
     let request = match command {
         RemoteCommand::TogglePalette => Request::TogglePalette,
         RemoteCommand::Show => Request::ShowWindow,
+        // It runs by now.
+        RemoteCommand::StartDeck => return Ok(()),
         RemoteCommand::Hide => Request::HideAll,
         RemoteCommand::Quit => Request::Quit,
         RemoteCommand::Settings { id } => {
             let settings = &Services::global(cx).settings;
             if let Some(id) = &id
                 && settings.get_value(id).is_none()
+                && !other_settings().iter().any(|other| other.id == *id)
             {
                 return Err(format!("there is no setting \"{id}\""));
             }
             Request::OpenSetting(id)
+        }
+        RemoteCommand::Open { files, activation } => {
+            let job = ViewJob {
+                activation,
+                ..ViewJob::of_files(files.into_iter().map(|SentPath(file)| file))
+            };
+            if cfg!(windows) {
+                viewer_window::show_together(job, Instant::now(), cx);
+                return Ok(());
+            }
+            Request::View(job)
         }
         RemoteCommand::Invoke { id, args } => {
             let commands = Services::global(cx).commands.clone();
@@ -337,6 +516,19 @@ fn take_part(cx: &mut App) -> Option<String> {
     }
 }
 
+/// What was put off for the viewer. `may_end` says whether the application may end with its last window.
+fn last_viewer_closed(may_end: bool, cx: &mut App) {
+    // Alone, it ends once nothing else goes on.
+    if is_viewer_alone(cx) || !matches!(cx.global::<Shell>().main, Slot::Closed) {
+        return;
+    }
+    if may_end && closing_quits(cx) {
+        leaving::quit(cx, end_now);
+    } else if tray_status(cx) != Status::Shown {
+        open_without_tray(cx);
+    }
+}
+
 /// Whether nothing would show that the application runs once the main window is closed, so that it ends as well.
 fn closing_quits(cx: &App) -> bool {
     let keep_running = Services::global(cx).settings.get::<General>().close_to_tray;
@@ -357,6 +549,7 @@ fn end_now(cx: &mut App) {
 
 /// Closes the windows, and then ends the process with `how`.
 fn end(cx: &mut App, how: fn(&mut App)) {
+    cx.global_mut::<Shell>().is_ending = true;
     // GPUI's Wayland client panics when quitting itself has to close a window that holds a Native
     // Shell or composition surface (gpui-fast-linux 0.1.24), so they go first.
     area_window::hide(cx);
@@ -366,6 +559,7 @@ fn end(cx: &mut App, how: fn(&mut App)) {
     scan_window::hide(cx);
     camera_window::hide(cx);
     song_window::hide(cx);
+    viewer_window::hide(cx);
     main_window::hide(cx);
     // Fails when it does not run, and then no menu is open.
     let _ = Services::global(cx).radial.cancel();
@@ -380,6 +574,7 @@ fn end(cx: &mut App, how: fn(&mut App)) {
 mod tests {
     use super::*;
     use crate::app;
+    use crate::services::headless::settle;
     use deck_core::paths::Paths;
     use deck_core::settings::SettingsStore;
     use gpui_kit::{AppContext as _, TestAppContext};
@@ -469,5 +664,43 @@ mod tests {
         cx.update(|cx| app::carry_out_first(command, cx));
         cx.run_until_parked();
         assert_eq!(cx.windows().len(), 1);
+    }
+
+    /// The Explorer starts a process for each of the files that are opened together.
+    #[gpui_kit::test]
+    fn files_that_are_opened_together_share_a_window(cx: &mut TestAppContext) {
+        start(cx);
+        let now = Instant::now();
+        let open = |name: &str, after: u64, cx: &mut TestAppContext| {
+            let job = ViewJob::of_files([format!("/nowhere/{name}").into()]);
+            let now = now + Duration::from_millis(after);
+            cx.update(|cx| viewer_window::show_together(job, now, cx));
+        };
+        let counts = |cx: &mut TestAppContext| {
+            cx.run_until_parked();
+            let mut counts = Vec::new();
+            for window in cx.windows() {
+                let window = window.downcast::<Root>().unwrap();
+                let view = window.read_with(cx, |root, _| root.view().clone()).unwrap();
+                let view = view.downcast::<viewer::ViewerView>().unwrap();
+                counts.push(view.read_with(cx, |view, _| (view.position(), view.count())));
+            }
+            counts
+        };
+        open("b 10.png", 0, cx);
+        open("b 9.png", 200, cx);
+        // The window is still opening, and is there for the next one.
+        settle(cx, "the window", |cx| cx.windows().len() == 1);
+        open("b 11.png", 400, cx);
+        open("b 11.png", 410, cx);
+        assert_eq!(counts(cx), [(Some(2), 3)]);
+        // Too late for them.
+        open("c.png", 700, cx);
+        settle(cx, "the window", |cx| cx.windows().len() == 2);
+        assert_eq!(counts(cx)[0], (Some(2), 3));
+        // One that is shown already does not start anything.
+        open("c.png", 1000, cx);
+        open("d.png", 1010, cx);
+        settle(cx, "the window", |cx| cx.windows().len() == 3);
     }
 }

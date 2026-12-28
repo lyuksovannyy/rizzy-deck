@@ -4,19 +4,20 @@
 //! from any thread, and exists from the start, whether or not its back end runs: calls then return
 //! a [`ServiceError`] that says what is missing. Pages keep state of their own, never a back end.
 //!
-//! [`Services::start`] starts the back ends in the background, in this order, and
-//! [`Services::shutdown`] stops them in the reverse order:
+//! They start in two parts, both in the background. [`Services::start_viewing`] starts what the viewer needs when
+//! it runs alone: [`Playback`], [`Recent`] and [`Scan`], which touch no device before the user plays something.
+//! [`Services::start_rest`] starts everything else, now or once it is wanted, in this order. [`Services::start`]
+//! does both. [`Services::shutdown`] stops all of them, the last one first:
 //!
-//! 1. [`Emoji`], which needs nothing, then [`Routing`]: the virtual devices, which the mixer plays
-//!    into,
+//! 1. [`Emoji`], which needs nothing, then [`Routing`]: the virtual devices, which the mixer plays into,
 //! 2. [`Soundboard`], whose player is a source of the mixer, then [`Audio`] and [`Routes`]. The
 //!    [`VoiceChanger`], which works in the effects of the mixer, is there before all of them,
 //! 3. [`Media`]: the screens, and Discord if [`ExperimentalSettings`] say so, then [`Recorder`], then
-//!    [`VirtualCamera`]. [`Playback`] and [`Exports`] have nothing to start,
+//!    [`VirtualCamera`]. [`Exports`] have nothing to start,
 //! 4. [`Input`], then [`Macros`], which press keys through it,
 //! 5. [`Typing`], which follows the focused window, and [`Clipboard`], which pastes through
 //!    [`Input`], too,
-//! 6. [`Ai`], [`Extensions`], [`Scan`] and [`Songs`], then [`Radial`],
+//! 6. [`Ai`], [`Extensions`] and [`Songs`], then [`Radial`],
 //! 7. [`Shortcuts`], last, because the desktop is told of all of them at once.
 //!
 //! A back end that cannot start adds a [`Diagnostic`] to [`Services::diagnostics`] and nothing else
@@ -26,6 +27,7 @@ mod ai;
 mod audio;
 mod camera;
 mod clipboard;
+mod copying;
 mod deliver;
 mod diagnostics;
 mod discord_channels;
@@ -51,6 +53,7 @@ mod overview;
 mod playback;
 pub mod radial;
 mod rates;
+mod recent;
 mod recorder;
 mod renamed;
 mod routes;
@@ -63,6 +66,7 @@ mod soundboard;
 mod state;
 mod system;
 mod typing;
+pub mod viewer;
 mod voice;
 
 pub use ai::{Ai, AiNews, AiServiceError, Prompt};
@@ -78,6 +82,8 @@ pub use clipboard::{
     CATEGORY as CLIPBOARD_CATEGORY, Clipboard, ClipboardSettings, ForgetAfter, Form, OPEN_HISTORY,
     PAUSES, deliver_entries, deliver_place, describe_pause, history_shortcut,
 };
+pub use copying::Copying;
+pub(crate) use copying::copy_text;
 pub(crate) use deck_core::text::sentence;
 pub(crate) use deliver::deliver_fixed;
 pub use deliver::{Delivery, deliver};
@@ -109,10 +115,12 @@ pub use notify::{Level, Notice, Notifier};
 pub use overview::{Condition, ServiceReport};
 pub use playback::{
     EngineOutput, Loaded, MediaMaker, Playback, PlaybackError, PlaybackSettings, PlaybackSystem,
-    PreviewTask, SilentOutput, WriterMaker,
+    PreviewTask, SilentOutput, StillFailed, StillMaker, WriterMaker,
 };
 pub use radial::Radial;
 pub use rates::{FetchNow, RateCredit, RatesReport, SourceReport, rate_credits};
+pub use recent::{REMEMBER_FILES, Recent, ViewerSettings};
+pub(crate) use recent::{folder_of, kind_icon, kind_name, name_of};
 pub use recorder::{Recorder, Use, ffmpeg_command, is_matched, pictures_of, split_source};
 pub use routes::{EFFECTS_DELAY_MS, RouteError, RouteHealth, RouteInfo, RouteMeters, Routes};
 pub use routing::{PlayingApp, Routing, RoutingServiceError};
@@ -139,12 +147,13 @@ pub use voice::{ChannelVoice, VoiceChanger, VoiceError};
 
 use crate::cli::RemoteCommand;
 use crate::emoji::EmojiStart;
+use crate::system::associations::{self, Associations, NoAssociations, SystemAssociations};
 use deck_core::bus::Bus;
 use deck_core::command::{Command, CommandError, CommandRegistry, Invocation, category};
 use deck_core::flume::{self, Receiver, Sender};
 use deck_core::injected::OwnInput;
 use deck_core::paths::Paths;
-use deck_core::settings::{Section, SettingsStore};
+use deck_core::settings::{Section, SettingDescriptor, SettingsStore};
 use deck_math::SystemClock;
 use deck_palette::PaletteDeps;
 use deck_palette::providers::HttpFetch;
@@ -186,6 +195,8 @@ pub enum Request {
     /// A window of ours is closed and the focus is back. This comes behind what was asked for in that
     /// window.
     GiveBack(OwnWindow),
+    /// Something is over that went on for the user without a window. This comes behind what it asked for.
+    UnseenIsDone,
     /// Open the main window or bring it to the front.
     ShowWindow,
     /// Close every window and keep running.
@@ -202,6 +213,10 @@ pub enum Request {
     },
     /// Open the settings, at a setting if one is given.
     OpenSetting(Option<String>),
+    /// Show pictures in a window of their own.
+    View(viewer::ViewJob),
+    /// Let the user choose files, and show them in such a window.
+    OpenFile,
     /// Read a text or a code, on the screen or in another picture.
     Scan(ScanJob),
     /// Recognize a song that plays.
@@ -269,6 +284,8 @@ pub struct Services {
     pub input: Input,
     /// The clipboard history.
     pub clipboard: Clipboard,
+    /// What is copied in the viewer.
+    pub copying: Copying,
     /// The keyboard layouts.
     pub layouts: Layouts,
     /// Fixing what was just typed.
@@ -281,6 +298,10 @@ pub struct Services {
     pub ai: Ai,
     /// The emojis that were picked.
     pub emoji: Emoji,
+    /// The files that were opened in the viewer.
+    pub recent: Recent,
+    /// Which program the system opens files with.
+    pub associations: Arc<dyn Associations>,
     /// Extensions.
     pub extensions: Extensions,
     /// Reading text and codes in pictures.
@@ -297,11 +318,23 @@ pub struct Services {
     requests: Sender<Request>,
     states: Bus<ServiceId>,
     lifecycle: Lifecycle,
-    /// Disconnected once the start is through.
-    starting: Arc<Mutex<Option<Receiver<()>>>>,
+    starting: Arc<Mutex<Starting>>,
+}
+
+/// How far the start is. Each receiver is disconnected once its part is through, and there is none before its part
+/// has begun.
+#[derive(Clone, Default)]
+struct Starting {
+    viewing: Option<Receiver<()>>,
+    rest: Option<Receiver<()>>,
 }
 
 impl Global for Services {}
+
+/// The settings that are kept elsewhere than in the store. The settings page and the palette show them with the others.
+pub(crate) fn other_settings() -> Vec<SettingDescriptor> {
+    vec![shortcut_setting(), associations::setting()]
+}
 
 impl Services {
     /// Services over `settings` with every back end off, and the requests to carry out
@@ -320,7 +353,7 @@ impl Services {
 
     /// Services for a real run. [`Self::start`] starts them.
     pub fn for_system(paths: Paths, settings: SettingsStore) -> (Self, Receiver<Request>) {
-        Self::build(paths, settings, |settings, commands, paths| {
+        let (mut services, requests) = Self::build(paths, settings, |settings, commands, paths| {
             let palette = PaletteDeps::system(settings, commands, paths);
             let rates = RatesFrom {
                 // Without a version, a system or anything of the user. The name is honest, so that who runs a
@@ -329,7 +362,9 @@ impl Services {
                 clock: Arc::new(SystemClock),
             };
             (palette, rates)
-        })
+        });
+        services.associations = Arc::new(SystemAssociations);
+        (services, requests)
     }
 
     fn build(
@@ -369,7 +404,8 @@ impl Services {
         let extensions = Extensions::new(&diagnostics, requests.clone(), &states);
         // Registers the section "palette", with the engines and browsers there are.
         let (palette, rates) = palette(settings.clone(), commands.clone(), &paths);
-        let finder = Finder::new(palette, rates, &extensions, &paths);
+        let recent = Recent::new(&settings, &diagnostics, &states);
+        let finder = Finder::new(palette, rates, &extensions, &recent, &paths);
         let media = Media::new(&settings, &diagnostics, &audio, &states);
         let reader = typing::ReaderSlot::default();
         let input = Input::new(
@@ -381,6 +417,7 @@ impl Services {
             &reader,
         );
         let layouts = Layouts::new(&settings, &diagnostics);
+        let clipboard = Clipboard::new(&settings, &diagnostics, &states);
         let recording = recorder.clone();
         let exports = Exports::new(&notify, move || {
             recording
@@ -403,11 +440,14 @@ impl Services {
                 &states,
             ),
             input,
-            clipboard: Clipboard::new(&settings, &diagnostics, &states),
+            copying: Copying::new(&clipboard),
+            clipboard,
             layouts,
             macros: Macros::new(&diagnostics, &states),
             radial: Radial::new(&settings, &diagnostics, requests.clone(), &states),
             emoji: Emoji::new(&settings, &diagnostics, &states),
+            recent,
+            associations: Arc::new(NoAssociations),
             scan: Scan::new(&settings, &states),
             songs: Songs::new(&settings, &audio, &diagnostics, &states),
             ai: Ai::new(&paths, &settings, &diagnostics, requests.clone(), &states),
@@ -453,24 +493,24 @@ impl Services {
     pub fn install(self, cx: &mut App) {
         saving::follow(&self, cx);
         self.layouts.follow_settings(cx);
+        self.recent.follow_settings(cx);
         cx.set_global(self);
     }
 
-    /// Starts the back ends in the background and returns at once. Call it after every page was
-    /// [installed](crate::pages::Page::install), so that the shortcuts they own are there when the
-    /// desktop is told of them. Only the first call does something.
+    /// Starts the back ends in the background and returns at once: [`Self::start_viewing`] and
+    /// [`Self::start_rest`].
     pub fn start(&self, mut backends: Backends) {
-        let (done, running) = flume::bounded::<()>(0);
-        {
-            let mut starting = lock(&self.starting);
-            if starting.is_some() {
-                log::warn!("the services were started twice");
-                return;
-            }
-            *starting = Some(running);
-        }
-        register_microphone(self);
-        self.voice.start(&self.commands, &self.lifecycle);
+        self.start_viewing(&mut backends);
+        self.start_rest(backends);
+    }
+
+    /// Starts those of the back ends that the viewer needs, in the background, and returns at once. It takes them,
+    /// but leaves the clipboard, which the others need as well.
+    /// Only the first call does something.
+    pub fn start_viewing(&self, backends: &mut Backends) {
+        let Some(done) = self.begin(|starting| &mut starting.viewing) else {
+            return;
+        };
         // Nothing is opened before a recording is watched, so there is nothing to wait for.
         if let Some(system) = backends.playback.take() {
             self.playback.set(system);
@@ -482,21 +522,65 @@ impl Services {
                 playback.finish(STOP_LIMIT);
             });
         }
+        // The rest opens one of its own, for the history.
+        if let Some(open) = &backends.clipboard_history {
+            self.copying.set(open.clone());
+        }
+        let text_reader = backends.text_reader.take();
+        self.in_background(done, move |all| {
+            all.step(ServiceId::Files, |all| {
+                all.recent.start(&all.paths, &all.lifecycle);
+            });
+            if let Some(open) = text_reader {
+                all.step(ServiceId::Scan, move |all| {
+                    (all.scan).start(&open, &all.diagnostics, &all.lifecycle);
+                });
+            }
+        });
+    }
+
+    /// Starts the other back ends in the background, and returns at once. Call it after every page was
+    /// [installed](crate::pages::Page::install), so that the shortcuts they own are there when the
+    /// desktop is told of them. Only the first call does something.
+    pub fn start_rest(&self, backends: Backends) {
+        let Some(done) = self.begin(|starting| &mut starting.rest) else {
+            return;
+        };
+        register_microphone(self);
+        self.voice.start(&self.commands, &self.lifecycle);
         if self.settings.get::<ExperimentalSettings>().discord {
             self.media.discord().offer();
             self.register_section::<deck_sunbird::SunbirdSettings>();
         }
+        self.in_background(done, move |all| all.run_rest(backends));
+    }
+
+    /// Notes that a part of the start begins. It is through when the result is dropped. `None` if it was begun
+    /// before.
+    fn begin(&self, part: fn(&mut Starting) -> &mut Option<Receiver<()>>) -> Option<Sender<()>> {
+        let (done, running) = flume::bounded::<()>(0);
+        let mut starting = lock(&self.starting);
+        let part = part(&mut starting);
+        if part.is_some() {
+            log::warn!("the services were started twice");
+            return None;
+        }
+        *part = Some(running);
+        Some(done)
+    }
+
+    fn in_background(&self, done: Sender<()>, start: impl FnOnce(&Self) + Send + 'static) {
         let this = self.clone();
         let spawned = spawn("services", move || {
             let _done = done;
-            this.run_start(backends);
+            start(&this);
         });
         if let Err(error) = spawned {
-            log::error!("no service could be started: {error}");
+            log::error!("services could not be started: {error}");
         }
     }
 
-    fn run_start(&self, backends: Backends) {
+    fn run_rest(&self, backends: Backends) {
         let Backends {
             routing,
             copy_linger,
@@ -517,7 +601,7 @@ impl Services {
             typing,
             macros,
             radial,
-            text_reader,
+            text_reader: _,
             songs,
             ai,
             extensions,
@@ -663,11 +747,6 @@ impl Services {
                 );
             });
         }
-        if let Some(open) = text_reader {
-            self.step(ServiceId::Scan, move |all| {
-                (all.scan).start(&open, &all.diagnostics, &all.lifecycle);
-            });
-        }
         if let Some(backend) = songs {
             self.step(ServiceId::Songs, move |all| {
                 (all.songs).start(
@@ -731,12 +810,13 @@ impl Services {
         );
     }
 
-    /// Waits until everything has started or failed. False if that takes longer than `limit`.
+    /// Waits until everything that was begun has started or failed. False if that takes longer than `limit`.
     pub fn wait_started(&self, limit: Duration) -> bool {
-        let starting = lock(&self.starting).clone();
-        starting.is_none_or(|starting| {
+        let until = std::time::Instant::now() + limit;
+        let Starting { viewing, rest } = lock(&self.starting).clone();
+        viewing.into_iter().chain(rest).all(|part| {
             !matches!(
-                starting.recv_timeout(limit),
+                part.recv_deadline(until),
                 Err(flume::RecvTimeoutError::Timeout)
             )
         })
@@ -811,6 +891,7 @@ fn register_sections(settings: &SettingsStore, defaults: &SettingsStore) {
         store.register::<CaptureSettings>();
         store.register::<deck_recorder::RecorderSettings>();
         store.register::<PlaybackSettings>();
+        store.register::<ViewerSettings>();
         store.register::<CameraSettings>();
         store.register::<InputSettings>();
         store.register::<ClipboardSettings>();

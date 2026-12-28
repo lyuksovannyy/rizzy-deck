@@ -16,6 +16,9 @@
 //!   played like the recording. [`save`] makes one, replaces one or the recording itself, or writes the files
 //!   somewhere else; [`write_file`] is the part of it that writes one file, whatever it belongs to.
 //!
+//! A single file of somebody else is a take as well ([`Take::of_file`]), and a picture in a format that needs ffmpeg is
+//! read by [`still()`].
+//!
 //! ```text
 //! 2026-12-26 13-52-51/
 //!   manifest.json, Screen/stream.mkv, ...          the recording, which counts as v1
@@ -80,6 +83,7 @@ mod playing;
 mod preview;
 mod snap;
 mod sound;
+mod still;
 mod store;
 mod strip;
 mod take;
@@ -95,8 +99,8 @@ pub use edit::{
 pub use export::{SaveEnd, SaveJob, SaveNews, SaveProgress, SaveTo, Saved, save};
 pub use look::apply_look;
 pub use media::{
-    Halt, KeyAsk, Media, PictureAsk, PictureInfo, PictureStream, Probe, SoundAsk, SoundInput,
-    SoundStream, Stopper,
+    About, AboutSound, Halt, KeyAsk, Media, PictureAsk, PictureInfo, PictureStream, Probe,
+    SoundAsk, SoundInput, SoundStream, Stopper,
 };
 pub use mosaic::{
     Arrangement, GAP, Layout, LayoutMode, Placed, StageRect, StageSize, layout, ranks,
@@ -111,12 +115,13 @@ pub use snap::{
     MIN_PLACE, PlaceHandle, SNAP_REACH, SnapGuides, SnapLines, grow_place, move_place, resize_place,
 };
 pub use sound::{SOUND_RATE, SoundChain, SoundMaker, SoundOut};
+pub use still::{Still, StillError, still, still_size};
 pub use store::{
     EDITS_FILE, EditsFile, OpenedTake, RECORD_FILE, TakeStore, VERSION_FILE, VERSIONS_FOLDER,
     VIEW_FILE, Version,
 };
 pub use strip::KeyPictures;
-pub use take::{ALL_VOICES, MAX_SOUNDS, PROGRAM, Part, Sound, Take, TakeKind, Tile, inside};
+pub use take::{ALL_VOICES, FILE, MAX_SOUNDS, PROGRAM, Part, Sound, Take, TakeKind, Tile, inside};
 pub use view::{CustomLayout, CustomPlace, TakeView, TrackView, arrange, arrange_edited};
 pub use write::{
     FfmpegWriter, FileSettings, FileWriter, KeptSound, SoundSettings, VideoSettings, Way, WriteAsk,

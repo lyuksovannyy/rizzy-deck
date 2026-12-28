@@ -50,10 +50,10 @@ fn a_recording_shows_its_first_picture_and_plays_when_told(cx: &mut TestAppConte
     // The next one starts from its own beginning, without playing.
     test.press(cx, &["down"]);
     // The keyboard was on the button.
-    assert_eq!(test.ask(cx, |player| player.session().folder_name()), "one");
+    assert_eq!(test.ask(cx, |player| player.folder_name()), "one");
     test.click_first_row(cx);
     test.press(cx, &["down"]);
-    assert_eq!(test.ask(cx, |player| player.session().folder_name()), "two");
+    assert_eq!(test.ask(cx, |player| player.folder_name()), "two");
     assert!(!test.ask(cx, RecordingPlayer::is_playing));
     assert_eq!(test.position(cx), Duration::ZERO);
 }
@@ -222,7 +222,7 @@ fn a_custom_layout_can_be_the_usual_one(cx: &mut TestAppContext) {
             .read_with(cx, |page, _| page.recording_titles().unwrap()[1].clone()),
     );
     test.wait(cx);
-    assert_eq!(test.ask(cx, |player| player.session().folder_name()), "two");
+    assert_eq!(test.ask(cx, |player| player.folder_name()), "two");
     near(test.place(cx, "Wide"), moved);
 }
 
@@ -361,7 +361,7 @@ fn a_new_recording_does_not_stop_the_one_that_plays(cx: &mut TestAppContext) {
     });
     write(&test.path("new"), 2_000_000, &split());
     test.look_again(cx, 2);
-    assert_eq!(test.ask(cx, |player| player.session().folder_name()), "one");
+    assert_eq!(test.ask(cx, |player| player.folder_name()), "one");
     assert!(test.ask(cx, RecordingPlayer::is_playing));
     assert!(test.position(cx) > Duration::from_millis(300));
 }
@@ -372,7 +372,7 @@ fn an_unused_player_shows_the_newest(cx: &mut TestAppContext) {
     test.wait(cx);
     write(&test.path("new"), 2_000_000, &split());
     test.look_again(cx, 2);
-    assert_eq!(test.ask(cx, |player| player.session().folder_name()), "new");
+    assert_eq!(test.ask(cx, |player| player.folder_name()), "new");
 }
 
 #[gpui_kit::test]
@@ -591,7 +591,7 @@ fn a_recording_that_is_watched_can_be_deleted(cx: &mut TestAppContext) {
     test.save(cx);
     assert!(!test.path("one").exists(), "it was written again");
     test.wait(cx);
-    assert_eq!(test.ask(cx, |player| player.session().folder_name()), "two");
+    assert_eq!(test.ask(cx, |player| player.folder_name()), "two");
 }
 
 #[gpui_kit::test]
@@ -694,6 +694,7 @@ fn without_ffmpeg_it_says_so_until_there_is_one(cx: &mut TestAppContext) {
                 media: Arc::new(media),
                 writer: usual.writer,
                 sound: Arc::new(|| Box::new(SilentOutput::new("A test."))),
+                still: usual.still,
             }),
             ..backends
         }
@@ -798,7 +799,7 @@ fn a_volume_is_not_lost_with_the_next_recording(cx: &mut TestAppContext) {
     // At once, before the change would be saved by itself.
     test.press(cx, &["down"]);
     test.wait(cx);
-    assert_eq!(test.ask(cx, |player| player.session().folder_name()), "two");
+    assert_eq!(test.ask(cx, |player| player.folder_name()), "two");
     assert!(test.has_label(cx, "Unmute"));
 }
 

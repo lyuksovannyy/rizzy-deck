@@ -1,6 +1,8 @@
 //! Integration with the desktop: the tray icon, starting at login, and window details that GPUI
 //! does not cover.
 
+pub mod activation;
+pub mod associations;
 pub mod autostart;
 #[cfg(target_os = "linux")]
 pub mod blur;

@@ -5,7 +5,9 @@
 //! only the palette has one here. Keys that work inside the windows are bound in
 //! [`crate::shell`].
 
+use crate::cli::SentPath;
 use crate::pages;
+use crate::services::viewer::ViewJob;
 use crate::services::{Request, Services};
 use deck_core::APP_NAME;
 use deck_core::accent::Accent;
@@ -24,6 +26,8 @@ pub const SHOW_WINDOW: &str = "window.show";
 pub const HIDE_WINDOWS: &str = "window.hide";
 /// Opens the settings. Takes `{"id": "appearance.accent"}` to go to one.
 pub const OPEN_SETTINGS: &str = "settings.open";
+/// Lets the user choose files, and shows them in the viewer. Takes `{"path": "/home/you/a.png"}` to show that one.
+pub const OPEN_FILE: &str = "viewer.open_file";
 /// Ends the process.
 pub const QUIT: &str = "app.quit";
 
@@ -32,6 +36,29 @@ pub const QUIT: &str = "app.quit";
 #[serde(default, deny_unknown_fields)]
 struct OpenSettings {
     id: Option<String>,
+}
+
+/// The arguments of [`OPEN_FILE`].
+#[derive(Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+struct OpenFile {
+    path: Option<SentPath>,
+}
+
+/// What [`OPEN_FILE`] asks for.
+fn open_file(invocation: &Invocation) -> Result<Request, CommandError> {
+    let args: OpenFile = match invocation.args.is_null() {
+        true => OpenFile::default(),
+        false => invocation.parse_args()?,
+    };
+    match args.path {
+        None => Ok(Request::OpenFile),
+        // One from somewhere else would mean another file here.
+        Some(SentPath(path)) if !path.is_absolute() => {
+            Err(invocation.invalid_args("path has to begin at the root of the disk"))
+        }
+        Some(SentPath(path)) => Ok(Request::View(ViewJob::of_files([path]))),
+    }
 }
 
 /// Registers the commands.
@@ -74,6 +101,22 @@ pub fn register(services: &Services) {
             .with_icon("power")
             .with_keywords(["exit", "close"]),
         || Request::Quit,
+    );
+
+    let requests = services.requests();
+    services.commands.register(
+        Command::new(OPEN_FILE, "Open File\u{2026}")
+            .with_category(category::APP)
+            .with_subtitle("Shows a picture, video or sound in a window of its own")
+            .with_icon("image")
+            .with_keywords([
+                "picture", "photo", "image", "gif", "video", "film", "sound", "music", "viewer",
+                "view",
+            ]),
+        Arc::new(move |invocation: &Invocation| {
+            send(&requests, open_file(invocation)?);
+            Ok(())
+        }),
     );
 
     let requests = services.requests();
@@ -172,7 +215,7 @@ fn words(page: &str) -> &'static [&'static str] {
     match page {
         "diagnostics" => &["problems", "errors", "help", "health", "troubleshoot"],
         "recorder" => &["studio", "scenes"],
-        "media" => &["recordings", "videos", "replays", "player"],
+        "media" => &["recordings", "videos", "replays", "player", "recent files"],
         "app_router" => &[
             "routes",
             "applications",
@@ -264,6 +307,26 @@ mod tests {
             open(json!({"name": 1})),
             Err(CommandError::InvalidArgs { .. })
         ));
+    }
+
+    #[test]
+    fn a_file_is_chosen_or_given() {
+        let (services, requests) = services();
+        let open = |args| {
+            services
+                .commands
+                .invoke(&Invocation::with_args(OPEN_FILE, args))
+        };
+        open(json!(null)).unwrap();
+        assert!(matches!(requests.try_recv(), Ok(Request::OpenFile)));
+        let file = std::env::temp_dir().join("a.png");
+        open(json!({ "path": file })).unwrap();
+        let Ok(Request::View(job)) = requests.try_recv() else {
+            panic!("no viewer");
+        };
+        assert_eq!(job.items[0].source.file(), Some(&*file));
+        assert!(open(json!({"path": "a.png"})).is_err());
+        assert!(open(json!({"file": "/a.png"})).is_err());
     }
 
     #[test]

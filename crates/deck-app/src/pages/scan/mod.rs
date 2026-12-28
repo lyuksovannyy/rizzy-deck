@@ -80,6 +80,7 @@ impl Page for ScanPage {
     const ID: &'static str = "scan";
     const TITLE: &'static str = "Scan";
     const ICON: &'static str = "scan-text";
+    const TAKES_FILES: bool = true;
 
     fn install(cx: &mut App) {
         cx.default_global::<Asked>();

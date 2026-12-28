@@ -46,7 +46,7 @@ pub(crate) fn bind_keys(cx: &mut App) {
 
 /// Reads something on the screen or in a picture. Returns at once.
 pub fn begin(job: ScanJob, cx: &mut App) {
-    cx.spawn(async move |cx| run(job, cx).await).detach();
+    shell::spawn_unseen(async move |cx| run(job, cx).await, cx);
 }
 
 async fn run(job: ScanJob, cx: &mut AsyncApp) {

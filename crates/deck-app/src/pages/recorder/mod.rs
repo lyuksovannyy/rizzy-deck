@@ -27,7 +27,7 @@ pub(super) mod studio;
 pub(super) mod text;
 mod thumbs;
 mod undo;
-pub(super) mod widgets;
+pub(crate) mod widgets;
 
 pub(crate) use text::avatar_hash;
 

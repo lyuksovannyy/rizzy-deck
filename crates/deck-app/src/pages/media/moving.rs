@@ -265,8 +265,9 @@ impl MediaPage {
     /// Starts or stops the clock of the previews. While the list is not on the screen nothing moves, and no
     /// pictures are kept.
     pub(super) fn follow_previews(&mut self, cx: &mut Context<Self>) {
+        let is_shown = self.shows_recordings();
         let previews = &mut self.recordings.previews;
-        if !self.is_shown {
+        if !is_shown {
             previews._clock = None;
             for preview in previews.all.values() {
                 preview.update(cx, |preview, cx| preview.move_to(Place::Away, cx));

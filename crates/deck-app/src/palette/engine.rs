@@ -8,7 +8,7 @@ use crate::commands::TOGGLE_PALETTE;
 use crate::pages::settings::{EntryForm, EntryFormEvent};
 use crate::services::{
     Chosen, Delivery, FIX_TEXT, Finder, Prompt, ROW_PREFIX, Request, Services, TextToFix,
-    deliver_fixed, shortcut_setting, spawn,
+    deliver_fixed, other_settings, spawn,
 };
 use deck_core::command::CommandId;
 use deck_core::flume;
@@ -348,7 +348,7 @@ fn details(row: &str, services: &Services, cx: &mut App) -> Outcome {
     }
     let id = row.strip_prefix(SETTING).unwrap_or(row);
     let settings = services.settings.all_descriptors().into_iter();
-    let mut settings = settings.chain([shortcut_setting()]);
+    let mut settings = settings.chain(other_settings());
     match settings.find(|setting| setting.id == id) {
         Some(setting) => Outcome::Push(about::setting(&setting, cx)),
         None => Outcome::Failed("This setting is gone.".into()),

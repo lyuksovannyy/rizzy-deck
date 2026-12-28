@@ -65,6 +65,10 @@ impl Logger {
         if tells_all && self.level > LevelFilter::Debug {
             return LevelFilter::Debug;
         }
+        // Quote the drawings that they read, which the user has opened: the names in them, and all that is wrong.
+        if ["usvg", "resvg"].contains(&target.split("::").next().unwrap_or(target)) {
+            return LevelFilter::Off;
+        }
         let ours = target.starts_with("rizzy_deck") || target.starts_with("deck_");
         if ours || self.level > LevelFilter::Debug {
             self.level
@@ -258,6 +262,16 @@ mod tests {
             assert!(!trace.enabled(&content));
             let info = logger(LevelFilter::Info);
             assert_eq!(info.level_for(target), LevelFilter::Warn);
+        }
+    }
+
+    #[test]
+    fn what_a_drawing_says_is_in_no_message() {
+        for level in [LevelFilter::Info, LevelFilter::Trace] {
+            let logger = Logger { level, file: None };
+            for target in ["usvg::parser::image", "usvg", "resvg::image"] {
+                assert_eq!(logger.level_for(target), LevelFilter::Off, "{target}");
+            }
         }
     }
 
