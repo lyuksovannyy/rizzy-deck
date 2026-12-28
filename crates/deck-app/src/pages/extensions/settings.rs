@@ -3,7 +3,7 @@
 use crate::pages::settings::{SettingControl, SettingValues};
 use crate::services::{Extensions, Services};
 use crate::theme::{ActiveTokens as _, u};
-use crate::ui::{EntryMenu as _, ROW_INSET};
+use crate::ui::{EntryMenu as _, ROW_INSET, setting_text};
 use deck_core::serde_json;
 use deck_core::settings::SettingDescriptor;
 use deck_core::toml;
@@ -148,9 +148,7 @@ impl SettingsView {
                 .px(u(ROW_INSET))
                 .py(u(8.0))
                 .child(
-                    div()
-                        .flex_1()
-                        .min_w(u(180.0))
+                    setting_text(&setting.description)
                         .flex()
                         .flex_col()
                         .child(setting.title.clone())

@@ -7,6 +7,24 @@ use gpui_kit::component::menu::PopupMenu;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+/// With more letters than this a description is long: more than two or three lines of the least width.
+const LONG: usize = 100;
+
+/// The place of the title and the description in a row that wraps, beside a control or above it.
+///
+/// The control goes below where it does not fit beside the least width of this. For a long description that is half
+/// of the row, or a wide control would leave it a narrow column of many lines.
+pub(crate) fn setting_text(description: &str) -> Div {
+    let is_long = description.chars().nth(LONG).is_some();
+    div()
+        .flex_1()
+        .map(|this| match is_long {
+            true => this.min_w(relative(0.5)),
+            false => this.min_w(u(200.0)),
+        })
+        .line_height(u(20.0))
+}
+
 /// A title with what it is about on the left, and something to change it with on the right, or below
 /// where there is no room for it.
 pub struct SettingRow {
@@ -92,10 +110,7 @@ impl SettingRow {
             .px(u(ROW_INSET))
             .py(u(if has_about { 12.0 } else { 8.0 }))
             .child(
-                div()
-                    .flex_1()
-                    .min_w(u(200.0))
-                    .line_height(u(20.0))
+                setting_text(&self.about)
                     .child(
                         div()
                             .when(self.is_disabled, |this| this.opacity(DISABLED))

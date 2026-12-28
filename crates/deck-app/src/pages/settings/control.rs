@@ -1428,6 +1428,7 @@ impl Render for SettingControl {
         let color = cx.tokens().text_secondary;
         div()
             .id("setting-control")
+            .test_support()
             .max_w_full()
             .when(self.is_wide(), |this| this.w_full())
             .flex()

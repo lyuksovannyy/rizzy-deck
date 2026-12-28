@@ -26,7 +26,7 @@ use crate::shell::page_width;
 use crate::theme::{ActiveTokens as _, radius, text, u};
 use crate::ui::{
     DISABLED, EmptyState, EntryMenu as _, ListRow, PageScaffold, ROW_INSET, SearchField,
-    SectionHeader,
+    SectionHeader, setting_text,
 };
 use crate::{bridge, builtin_keys};
 use deck_core::settings::{General, Section as _, SettingDescriptor};
@@ -311,12 +311,9 @@ impl SettingsPage {
                 .rounded(px(radius::CONTROL))
                 .when(highlighted, |this| this.bg(tokens.selected))
                 .child(
-                    div()
-                        .flex_1()
-                        .min_w(u(200.0))
+                    setting_text(&description)
                         .flex()
                         .flex_col()
-                        .line_height(u(20.0))
                         .child(
                             div()
                                 .when(disabled, |this| this.opacity(DISABLED))

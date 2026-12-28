@@ -983,6 +983,51 @@ fn the_row_of_sections_turns_with_the_wheel(cx: &mut TestAppContext) {
     }
 }
 
+/// A long description is read in lines that are not much shorter than the row, with the control below them if
+/// it is wide. No window of the application is so narrow that a short control has no place beside it.
+#[gpui_kit::test]
+fn no_control_squeezes_a_long_description(cx: &mut TestAppContext) {
+    let (services, _) = setup(cx);
+    let all = services.settings.all_descriptors();
+    let mut sections: Vec<&str> = all.iter().map(|setting| &*setting.section).collect();
+    sections.dedup();
+    let (page, window) = open(cx, SettingsPage::new);
+    let mut below = Vec::new();
+    for across in [880.0, 600.0, 420.0] {
+        for section in &sections {
+            act(cx, window, |window, cx| {
+                page.update(cx, |page, cx| page.show_section(section, window, cx));
+            });
+            cx.simulate_window_resize(window, size(px(across), px(9000.0)));
+            act(cx, window, |window, _| {
+                for setting in all.iter().filter(|setting| setting.section == *section) {
+                    let name = SharedString::from(format!("setting-{}", setting.id));
+                    let row = window.find(name.clone()).bounds();
+                    let scope = window.within(name);
+                    let Some(text) = scope.try_find("description") else {
+                        continue;
+                    };
+                    let control = scope.find("setting-control").bounds();
+                    let is_long = text.label().is_some_and(|text| text.chars().count() > 100);
+                    let share = text.bounds().size.width / row.size.width;
+                    assert!(!is_long || share > 0.45, "{}: {share}", setting.id);
+                    if control.top() >= text.bounds().bottom() {
+                        below.push((across as u32, setting.id.clone()));
+                    } else {
+                        let gap = control.left() - text.bounds().right();
+                        assert!(gap >= px(12.0), "{}: {gap:?}", setting.id);
+                    }
+                }
+            });
+        }
+    }
+    let is_below = |across, id: &str| below.contains(&(across, id.to_owned()));
+    assert!(is_below(880, "radial.capture"));
+    assert!(!is_below(880, "radial.open_at") && !is_below(880, "radial.pointer_speed"));
+    // A switch stays where it is.
+    assert!(!is_below(420, "radial.show_cursor") && !is_below(420, "currency.download_rates"));
+}
+
 fn palette_settings(services: &Services) -> deck_palette::PaletteSettings {
     services.settings.get()
 }
