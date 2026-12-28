@@ -167,8 +167,11 @@ One pass on Windows 10 and one on Windows 11, as unit tests cannot tell:
     selection; a program that runs as administrator is told as such. Nothing happens in a game that has the
     display for itself, in one with a borderless window and in a browser after F11, within a second of the
     change; a maximized window, also with a taskbar that hides itself, and the desktop are not full screen.
-17. The page Scan says that no picture of the screen can be taken on Windows yet, and "Copy Text from the
-    Screen" and "Scan a QR Code on the Screen" show a message with the same words.
+17. "Copy Text from the Screen" and "Scan a QR Code on the Screen": the picture is of the display with the pointer,
+    also with a second display left of or above the first and with different scales; the part that was chosen is the
+    part that is read; there is no pointer in the picture, and no yellow frame stays. With Tesseract installed, the
+    page Scan downloads a language and then reads it, also when the name of the user's folder has letters that are
+    not ASCII. A picture copied with Win+Shift+S, one from the clipboard history, and a file dropped on the page.
 18. Recognize Song, after your own yes to the question, as each try asks Shazam: a song in a browser with "What I
     hear", with the mixer on and off, and on headphones that are not the default output but play the monitor mix;
     one application, which Windows can copy from 10 2004 on; a microphone. With nothing playing it says so and sends

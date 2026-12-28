@@ -111,9 +111,12 @@ Arch does not start on Debian 13 or Ubuntu 24.04. The script says so, and instal
   it, join its lines, save it, or read the picture again in other languages. A setting copies or pastes it at once
   instead. The address of a link is shown before you open it, with a warning if it is misleading. The password of a
   Wi-Fi network and the key of a one-time password stay hidden until you ask. Copying one marks it as a password,
-  and it is not in the clipboard history. Everything is read on your computer, and Rizzy Deck keeps no picture
+  and it is not in the clipboard history. Contacts, events, mails, messages, phone numbers, places and products are
+  shown as what they are, and an address that belongs to another application is only shown, never opened. Everything
+  is read on your computer, and Rizzy Deck keeps no picture
   [11]. "Copy Text from the Screen" and "Scan a QR Code on the Screen" are commands: use them from the
-  palette, or give them a shortcut on the page Scan. Codes need nothing else; text needs [Tesseract](#text-on-the-screen).
+  palette, or give them a shortcut on the page Scan. The same works on a picture that you copied, on one in the
+  clipboard history (Ctrl+Shift+T and Ctrl+Shift+S, or its menu), and on a file that you choose or drop on the page. Codes need nothing else; text needs [Tesseract](#text-on-the-screen).
 - **Soundboard**: boards of sounds, played to your headphones, your microphone or both. Reads MP3, WAV, AIFF,
   FLAC, Ogg Vorbis, Opus, ALAC and AAC-LC. The page says who hears sounds, and repairs what keeps somebody
   from hearing them. Its volumes for you and for others come before its channel in the Mixer, where the
@@ -234,7 +237,7 @@ for songs.
 | Clipboard history: pasting into the app in front | Works on KDE (Wayland), run once into Kate through the command, with Copy, Paste and Copy and paste; needs access to `/dev/uinput` | Not run | Not run, needs Accessibility |
 | Fix Keyboard Layout: the selected text, and a text in the palette [9] | Partly: works on KDE (Wayland) in a nested session, with Kate, Firefox and GTK windows (Wayland and Xwayland), where the command was started from code and not with a shortcut; needs access to `/dev/uinput`, without which the palette copies the text. Not run on GNOME, Sway, Hyprland and X.Org | Not run | Not run, needs Accessibility |
 | Fix Keyboard Layout: what you just typed, off by default [10] | Partly: deleting and typing again works on KDE (Wayland) in a nested session, with Kate, Firefox and GTK windows (Wayland and Xwayland), where a pretended keyboard stood in for the real one. Reading a real keyboard, and stopping before the unlock password, were never run. KDE only; needs the group `input` and access to `/dev/uinput` | Not run | Not run, needs Accessibility, maybe Input Monitoring |
-| Copying text from the screen, and scanning QR codes and barcodes [11] | Partly: run once from the command to the result in a headless KDE session (Wayland), with Tesseract, on a made-up screen. Everything else is tested without a display. **Nobody has seen it in a real window yet**, and on other desktops nothing of it was run | No: it cannot take the picture of the screen yet, and says so | No: it cannot take the picture of the screen yet, and says so |
+| Copying text from the screen, and scanning QR codes and barcodes [11] | Partly: run once from the command to the result in a headless KDE session (Wayland), with Tesseract, on a made-up screen. Everything else is tested without a display, also copied pictures, files and the download of languages, which was tried only against a stand-in server. **Nobody has seen it in a real window yet**, and on other desktops nothing of it was run | Written, not run | Written, not run |
 | Mixer and soundboard | Works on PipeWire | Not run | Not run |
 | Recognizing songs through Shazam [12] | Partly: one request of a test program with a sound file was answered by Shazam. In the app everything is tested with a pretended Shazam and without a display, and listening in a sound session of its own. **Nobody has recognized a song in the app yet**, seen a real cover there or opened a song in a browser | Not run | Not run, macOS 14.6 or later for what you hear |
 | Songs: the page, the history and the music providers | Not run in a real window; tested without a display | Not run | Not run |
@@ -562,6 +565,12 @@ Each language needs its data. For English and Ukrainian:
 
 The page Scan has the list of languages to read, says which are missing, and shows the command for your system. It
 never runs the command itself. `scripts/setup.sh --optional` offers to install Tesseract with your languages.
+
+Where Tesseract is installed, the page can also download the data of a language, after you say yes to a question
+with its size. It comes from GitHub, from the [`tessdata_fast`](https://github.com/tesseract-ocr/tessdata_fast) files
+of the makers of Tesseract (Apache License 2.0). GitHub sees which language you get. Each file is checked against a
+size and a SHA-256 sum that are part of Rizzy Deck, and is kept in the folder `tessdata` in the data folder of Rizzy
+Deck; to remove a language, delete its file there. Nothing in the system is changed.
 
 ### Windows
 

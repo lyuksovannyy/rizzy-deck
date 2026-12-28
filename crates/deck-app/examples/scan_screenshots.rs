@@ -15,8 +15,8 @@ use deck_vision::picture::Picture;
 use gpui_kit::base::Root;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{
-    AnyWindowHandle, App, AppContext as _, HeadlessAppContext, Pixels, Render, Size, Window, px,
-    size,
+    AnyWindowHandle, App, AppContext as _, ElementId, HeadlessAppContext, Pixels, Render, Size,
+    Window, px, size,
 };
 use rizzy_deck::assets::Assets;
 use rizzy_deck::pages::Page as _;
@@ -45,8 +45,15 @@ const RISKY: &str = "http://bank.example@evil.example/login";
 const WIFI: &str = "WIFI:T:WPA;S:Guest network;P:correct horse battery;;";
 const SETUP: &str = "otpauth://totp/Example:me?secret=JBSWY3DPEHPK3PXP&issuer=Example";
 
+const CONTACT: &str = "MECARD:N:Example,Ada;ORG:Example Ltd;TEL:+44 20 7946 0958;TEL:+44 20 7946 0959;\
+                       EMAIL:ada@example.org;URL:https://example.org;;";
+const EVENT: &str = "BEGIN:VEVENT\nSUMMARY:Summer party\nDTSTART;TZID=Europe/Kyiv:20270618T190000\n\
+                     DTEND;TZID=Europe/Kyiv:20270618T230000\nLOCATION:Room 4\n\
+                     DESCRIPTION:Bring something to eat.\nEND:VEVENT";
+const MAIL: &str = "mailto:help@example.org?subject=Table%2012&body=Please%20bring%20the%20bill.";
+
 /// The name of the image, what is read, the codes in the picture, and the keys pressed.
-const SHOTS: [(&str, Wanted, &[&str], &[&str]); 12] = [
+const SHOTS: [(&str, Wanted, &[&str], &[&str]); 16] = [
     ("scan-text", Wanted::Text, &[LINK], &[]),
     ("scan-text-actions", Wanted::Text, &[], &[mod_key!("k")]),
     ("scan-text-edit", Wanted::Text, &[], &[mod_key!("e")]),
@@ -57,6 +64,10 @@ const SHOTS: [(&str, Wanted, &[&str], &[&str]); 12] = [
     ("scan-wifi-shown", Wanted::Code, &[WIFI], &[mod_key!("r")]),
     ("scan-password-setup", Wanted::Code, &[SETUP], &[]),
     ("scan-codes", Wanted::Code, &[LINK, WIFI, "Shelf 7"], &[]),
+    ("scan-contact", Wanted::Code, &[CONTACT], &[]),
+    ("scan-event", Wanted::Code, &[EVENT], &[]),
+    ("scan-mail", Wanted::Code, &[MAIL], &[]),
+    ("scan-other-app", Wanted::Code, &["steam://run/1"], &[]),
     ("scan-no-code", Wanted::Code, &[], &[]),
     (
         "scan-lines",
@@ -104,7 +115,16 @@ fn main() -> Outcome {
     languages(&[])?;
     page(&mut cx, &out, "scan-page-empty")?;
     languages(&["en", "uk", "ja"])?;
+    headless.reader.offer(&["ja"]);
     page(&mut cx, &out, "scan-page")?;
+    headless.reader.hold_downloads(true);
+    let window = open_page(&mut cx)?;
+    click(&mut cx, window, ("get-language", 2usize))?;
+    keep(&mut cx, window, &out, "scan-page-question")?;
+    click(&mut cx, window, "accept-download")?;
+    click(&mut cx, window, "copied-picture")?;
+    save(&mut cx, window, &out, "scan-page-download")?;
+    headless.services.scan.cancel_download(&Tag::new("ja"));
     headless.reader.uninstall();
     page(&mut cx, &out, "scan-page-setup")?;
     headless.reader.install(&["en", "de", "uk"]);
@@ -147,7 +167,21 @@ fn result(
 }
 
 fn page(cx: &mut HeadlessAppContext, out: &Path, name: &str) -> Outcome {
-    let window = open(cx, PAGE, |window, cx| {
+    let window = open_page(cx)?;
+    save(cx, window, out, name)
+}
+
+fn click(
+    cx: &mut HeadlessAppContext,
+    window: AnyWindowHandle,
+    id: impl Into<ElementId>,
+) -> Outcome {
+    cx.update_window(window, |_, window, cx| window.click(id, cx))?;
+    draw(cx, window)
+}
+
+fn open_page(cx: &mut HeadlessAppContext) -> Outcome<AnyWindowHandle> {
+    open(cx, PAGE, |window, cx| {
         let mut page = ScanPage::new(window, cx);
         // Not those that this computer is set to.
         let suggested = ["en", "uk"].map(Tag::new).into();
@@ -156,8 +190,7 @@ fn page(cx: &mut HeadlessAppContext, out: &Path, name: &str) -> Outcome {
             .update(cx, |list, cx| list.suggest(suggested, cx));
         page.shown(true, window, cx);
         page
-    })?;
-    save(cx, window, out, name)
+    })
 }
 
 fn open<V: Render>(
@@ -184,11 +217,17 @@ fn draw(cx: &mut HeadlessAppContext, window: AnyWindowHandle) -> Outcome {
 }
 
 fn save(cx: &mut HeadlessAppContext, window: AnyWindowHandle, out: &Path, name: &str) -> Outcome {
+    keep(cx, window, out, name)?;
+    cx.update_window(window, |_, window, _| window.remove_window())?;
+    cx.run_until_parked();
+    Ok(())
+}
+
+/// Saves a picture of a window that stays.
+fn keep(cx: &mut HeadlessAppContext, window: AnyWindowHandle, out: &Path, name: &str) -> Outcome {
     draw(cx, window)?;
     let path = out.join(format!("{name}.png"));
     cx.capture_screenshot(window)?.save(&path)?;
     println!("{}", path.display());
-    cx.update_window(window, |_, window, _| window.remove_window())?;
-    cx.run_until_parked();
     Ok(())
 }
