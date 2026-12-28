@@ -1,9 +1,11 @@
-//! What was recorded: the list with moving pictures, and the player that also edits.
+//! What was recorded: the list with moving pictures, and the player that also edits. Another view of the page has the
+//! files that were opened in the [viewer](crate::viewer), which opens them in windows of their own.
 //!
 //! The page starts no recording by a button, but one that runs can be marked, paused and stopped here, the instant
 //! replay can be saved, and the keys for the recording work as on the page [Recorder](super::recorder). Both share how that looks, in
 //! [`controls`](super::recorder::controls).
 
+mod files;
 mod library;
 mod moving;
 pub mod player;
@@ -11,6 +13,7 @@ mod recordings;
 pub mod timeline;
 mod versions;
 
+pub use self::files::FilesView;
 pub use self::player::keys::{Press, key_of};
 pub(crate) use self::player::press_for_file;
 pub use self::player::{Around, PlayerRequest, RecordingPlayer};
@@ -22,10 +25,10 @@ use super::recorder::ffmpeg::{FfmpegFound, FfmpegNote, problem_notes, problem_wi
 use super::recorder::frame::{self, Section};
 use super::recorder::studio::{TIGHT_BELOW, is_stacked};
 use super::recorder::{SetMark, TogglePause, ToggleRecording};
-use crate::services::{Diagnostic, ExportState, ServiceError, ServiceId, Services};
+use crate::services::{Diagnostic, ExportState, Request, ServiceError, ServiceId, Services};
 use crate::shell::page_width;
 use crate::theme::{ActiveTokens as _, text as size, u};
-use crate::ui::{PageScaffold, Unsaved};
+use crate::ui::{ActionTooltip as _, PageScaffold, Segmented, Unsaved, Weight, page_action};
 use crate::{bridge, builtin_keys};
 use deck_recorder::{Phase, RecorderEvent, RecorderHandle, RecorderSettings, RecorderState};
 use gpui_kit::component::WindowExt as _;
@@ -34,6 +37,42 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 const CONTEXT: &str = "Media";
+
+actions!(
+    media_page,
+    [
+        /// Lets the user choose a file for the viewer.
+        OpenFile
+    ]
+);
+
+/// The views of the page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum View {
+    /// What was recorded.
+    Recordings,
+    /// What was opened in the viewer.
+    Files,
+}
+
+impl View {
+    const ALL: [Self; 2] = [Self::Recordings, Self::Files];
+
+    const fn title(self) -> &'static str {
+        match self {
+            Self::Recordings => "Recordings",
+            Self::Files => "Recent files",
+        }
+    }
+
+    /// The part of the page that this view is, for [`Page::go_to`].
+    pub const fn part(self) -> &'static str {
+        match self {
+            Self::Recordings => "recordings",
+            Self::Files => "files",
+        }
+    }
+}
 
 /// The page's view.
 pub struct MediaPage {
@@ -50,7 +89,9 @@ pub struct MediaPage {
     ffmpeg: Entity<FfmpegNote>,
     shortcuts: Shortcuts,
     avatars: Avatars,
+    view: View,
     recordings: Recordings,
+    files: Entity<FilesView>,
     is_shown: bool,
     focus: FocusHandle,
     /// Gets the keyboard as soon as the page is drawn.
@@ -75,6 +116,7 @@ impl Page for MediaPage {
             builtin_keys::TOGGLE_RECORDING_IN_MEDIA.bind(ToggleRecording, Some(CONTEXT), cx),
             builtin_keys::TOGGLE_PAUSE_IN_MEDIA.bind(TogglePause, Some(CONTEXT), cx),
             builtin_keys::SET_MARK_IN_MEDIA.bind(SetMark, Some(CONTEXT), cx),
+            builtin_keys::OPEN_FILE_IN_MEDIA.bind(OpenFile, Some(CONTEXT), cx),
             builtin_keys::UNDO_EDIT.bind(player::UndoEdit, Some(player::EDITOR), cx),
             builtin_keys::DUPLICATE_TEXT.bind(player::DuplicateText, Some(player::EDITOR), cx),
         ]);
@@ -164,7 +206,9 @@ impl Page for MediaPage {
             ffmpeg,
             shortcuts: Shortcuts::read(&services),
             avatars,
+            view: View::Recordings,
             recordings: Recordings::default(),
+            files: cx.new(|cx| FilesView::new(window, cx)),
             is_shown: false,
             focus: cx.focus_handle(),
             next_focus: None,
@@ -185,10 +229,15 @@ impl Page for MediaPage {
             // Of a recording that was started here. Nobody would know what the next question is about.
             self.services.media.take_back_all();
         }
-        self.follow_previews(cx);
-        self.scan_recordings(cx);
-        self.follow_player(window, cx);
-        cx.notify();
+        self.follow_view(window, cx);
+    }
+
+    /// Its parts are `recordings` and `files`.
+    fn go_to(&mut self, part: &str, window: &mut Window, cx: &mut Context<Self>) {
+        match View::ALL.into_iter().find(|view| view.part() == part) {
+            Some(view) => self.show(view, window, cx),
+            None => log::debug!("the page Media has no part {part:?}"),
+        }
     }
 
     fn initial_focus(&self) -> Option<FocusHandle> {
@@ -202,6 +251,52 @@ impl Page for MediaPage {
 }
 
 impl MediaPage {
+    /// The view that is shown.
+    pub fn view(&self) -> View {
+        self.view
+    }
+
+    /// The files that were opened.
+    pub fn files(&self) -> &Entity<FilesView> {
+        &self.files
+    }
+
+    /// Shows another view.
+    pub fn show(&mut self, view: View, window: &mut Window, cx: &mut Context<Self>) {
+        if std::mem::replace(&mut self.view, view) != view {
+            self.follow_view(window, cx);
+        }
+    }
+
+    /// Whether the recordings are on the screen.
+    fn shows_recordings(&self) -> bool {
+        self.is_shown && self.view == View::Recordings
+    }
+
+    /// Starts and stops what costs something, depending on what is on the screen.
+    fn follow_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let shows_files = self.is_shown && self.view == View::Files;
+        (self.files).update(cx, |files, cx| files.set_shown(shows_files, cx));
+        self.follow_previews(cx);
+        self.scan_recordings(cx);
+        self.follow_player(window, cx);
+        cx.notify();
+    }
+
+    fn views(&self, cx: &Context<Self>) -> Segmented {
+        let this = cx.weak_entity();
+        Segmented::new(
+            "media-view",
+            "View of the page Media",
+            View::ALL.iter().map(|view| view.title().into()).collect(),
+            View::ALL.iter().position(|view| *view == self.view),
+        )
+        .on_change(move |index, window, cx| {
+            // Fails only while the window is being closed.
+            let _ = this.update(cx, |this, cx| this.show(View::ALL[index], window, cx));
+        })
+    }
+
     /// Takes over the recorder, which may start after the page was opened, or anew.
     fn connect(&mut self, cx: &mut Context<Self>) {
         self.recorder = self.services.recorder.handle();
@@ -342,6 +437,9 @@ impl Render for MediaPage {
             }))
             .on_action(cx.listener(|this, _: &SetMark, _, cx| {
                 this.control(|_, recorder| controls::mark(recorder), cx);
+            }))
+            .on_action(cx.listener(|this, _: &OpenFile, _, _| {
+                this.services.request(Request::OpenFile);
             }));
         self.follow_player(window, cx);
         if self.focus.contains_focused(window, cx) {
@@ -355,8 +453,11 @@ impl Render for MediaPage {
                 window.defer(cx, move |window, cx| focus.focus(window, cx));
             }
         }
-        let content = self.render_recordings(window, cx);
-        let content = match is_stacked(window) {
+        let content = match self.view {
+            View::Recordings => self.render_recordings(window, cx),
+            View::Files => self.files.clone().into_any_element(),
+        };
+        let content = match is_stacked(window) || self.view == View::Files {
             true => self.below_banners(content, cx),
             false => {
                 // The list never moves, whatever is wrong.
@@ -372,9 +473,23 @@ impl Render for MediaPage {
             // time and what is wrong; the tooltip has the rest.
             scaffold = scaffold.action(controls::render_status(&self.state, None, true, cx));
         }
-        for control in self.render_controls(page_width(window) < TIGHT_BELOW, cx) {
+        let is_tight = page_width(window) < TIGHT_BELOW;
+        for control in self.render_controls(is_tight, cx) {
             scaffold = scaffold.action(control);
         }
+        let title = "Open File\u{2026}";
+        let open = page_action(
+            "open-file",
+            title,
+            Some("folder-open"),
+            Weight::Side,
+            is_tight,
+            cx,
+        );
+        let open = open
+            .tooltip_with_keys(title, &OpenFile, CONTEXT, cx)
+            .on_click(cx.listener(|this, _, _, _| this.services.request(Request::OpenFile)));
+        let scaffold = scaffold.action(open).views(self.views(cx));
         page.child(scaffold.content(content))
     }
 }
@@ -388,6 +503,7 @@ mod tests {
     #[test]
     fn every_icon_exists() {
         let sources = [
+            include_str!("files.rs"),
             include_str!("library.rs"),
             include_str!("mod.rs"),
             include_str!("moving.rs"),

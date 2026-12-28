@@ -125,6 +125,8 @@ pub struct ViewerView {
     /// Whether these begin anew at their ends.
     loops: bool,
     placement: Placement,
+    /// The file that somebody wanted, until it is shown and remembered as such. Those that are gone through are not.
+    asked: Option<PathBuf>,
     /// How the user has turned pictures while this window was open. Nothing of it is written to their files.
     turns: Vec<(Source, Turn)>,
 
@@ -184,6 +186,7 @@ impl ViewerView {
             clip: None,
             loops: false,
             placement: Placement::default(),
+            asked: None,
             turns: Vec::new(),
             held: Vec::new(),
             running: Vec::new(),
@@ -224,6 +227,7 @@ impl ViewerView {
     pub fn open(&mut self, items: Vec<Item>, cx: &mut Context<Self>) {
         self.wake_bar(cx);
         self.listing = None;
+        self.asked = None;
         match &items[..] {
             [] => {
                 self.files = Files::Given(items);
@@ -246,6 +250,7 @@ impl ViewerView {
                     self.current = None;
                     self.wait(cx);
                 } else {
+                    self.asked = Some(file.clone());
                     self.go_to(item.clone(), cx);
                 }
             }
@@ -288,7 +293,10 @@ impl ViewerView {
                 let first = files.first().cloned();
                 this.files = Files::Folder(Some(files));
                 match first {
-                    Some(first) if is_folder => this.go_to(Source::File(first).into(), cx),
+                    Some(first) if is_folder => {
+                        this.asked = Some(first.clone());
+                        this.go_to(Source::File(first).into(), cx);
+                    }
                     None if is_folder => {
                         this.leave();
                         this.shown = None;
@@ -544,6 +552,21 @@ impl ViewerView {
         let Some(held) = held else {
             return;
         };
+        let kind = match &held.ready {
+            Ok(Ready::Still(_)) => Some(kind::Kind::Picture),
+            Ok(Ready::Animation(_)) => Some(kind::Kind::Animation),
+            Ok(Ready::Clip(kind)) => Some(*kind),
+            Err(_) => None,
+        };
+        if let (Some(kind), Some(file)) = (kind, current.source.file()) {
+            let was_asked_for = match &self.files {
+                Files::Given(_) => true,
+                Files::Folder(_) => self.asked.take_if(|asked| asked == file).is_some(),
+            };
+            if was_asked_for {
+                (Services::global(cx).recent).add(file.to_owned(), kind);
+            }
+        }
         match &held.ready {
             Ok(Ready::Still(shown)) => {
                 let shown = shown.clone();

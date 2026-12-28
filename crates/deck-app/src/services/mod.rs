@@ -7,7 +7,7 @@
 //! [`Services::start`] starts the back ends in the background, in this order, and
 //! [`Services::shutdown`] stops them in the reverse order:
 //!
-//! 1. [`Emoji`], which needs nothing, then [`Routing`]: the virtual devices, which the mixer plays
+//! 1. [`Emoji`] and [`Recent`], which need nothing, then [`Routing`]: the virtual devices, which the mixer plays
 //!    into,
 //! 2. [`Soundboard`], whose player is a source of the mixer, then [`Audio`] and [`Routes`]. The
 //!    [`VoiceChanger`], which works in the effects of the mixer, is there before all of them,
@@ -50,6 +50,7 @@ mod overview;
 mod playback;
 pub mod radial;
 mod rates;
+mod recent;
 mod recorder;
 mod renamed;
 mod routes;
@@ -113,6 +114,8 @@ pub use playback::{
 };
 pub use radial::Radial;
 pub use rates::{FetchNow, RateCredit, RatesReport, SourceReport, rate_credits};
+pub use recent::{REMEMBER_FILES, Recent, ViewerSettings};
+pub(crate) use recent::{folder_of, kind_icon, kind_name, name_of};
 pub use recorder::{Recorder, Use, ffmpeg_command, is_matched, pictures_of, split_source};
 pub use routes::{EFFECTS_DELAY_MS, RouteError, RouteHealth, RouteInfo, RouteMeters, Routes};
 pub use routing::{PlayingApp, Routing, RoutingServiceError};
@@ -283,6 +286,8 @@ pub struct Services {
     pub ai: Ai,
     /// The emojis that were picked.
     pub emoji: Emoji,
+    /// The files that were opened in the viewer.
+    pub recent: Recent,
     /// Extensions.
     pub extensions: Extensions,
     /// Reading text and codes in pictures.
@@ -371,7 +376,8 @@ impl Services {
         let extensions = Extensions::new(&diagnostics, requests.clone(), &states);
         // Registers the section "palette", with the engines and browsers there are.
         let (palette, rates) = palette(settings.clone(), commands.clone(), &paths);
-        let finder = Finder::new(palette, rates, &extensions, &paths);
+        let recent = Recent::new(&settings, &diagnostics, &states);
+        let finder = Finder::new(palette, rates, &extensions, &recent, &paths);
         let media = Media::new(&settings, &diagnostics, &audio, &states);
         let reader = typing::ReaderSlot::default();
         let input = Input::new(
@@ -410,6 +416,7 @@ impl Services {
             macros: Macros::new(&diagnostics, &states),
             radial: Radial::new(&settings, &diagnostics, requests.clone(), &states),
             emoji: Emoji::new(&settings, &diagnostics, &states),
+            recent,
             scan: Scan::new(&settings, &states),
             songs: Songs::new(&settings, &audio, &diagnostics, &states),
             ai: Ai::new(&paths, &settings, &diagnostics, requests.clone(), &states),
@@ -455,6 +462,7 @@ impl Services {
     pub fn install(self, cx: &mut App) {
         saving::follow(&self, cx);
         self.layouts.follow_settings(cx);
+        self.recent.follow_settings(cx);
         cx.set_global(self);
     }
 
@@ -545,6 +553,9 @@ impl Services {
         let has_routing = routing.is_some();
         self.step(ServiceId::Emoji, |all| {
             all.emoji.start(&all.paths, &all.lifecycle);
+        });
+        self.step(ServiceId::Files, |all| {
+            all.recent.start(&all.paths, &all.lifecycle);
         });
         if let Some(open) = routing {
             self.step(ServiceId::Routing, move |all| {
@@ -813,6 +824,7 @@ fn register_sections(settings: &SettingsStore, defaults: &SettingsStore) {
         store.register::<CaptureSettings>();
         store.register::<deck_recorder::RecorderSettings>();
         store.register::<PlaybackSettings>();
+        store.register::<ViewerSettings>();
         store.register::<CameraSettings>();
         store.register::<InputSettings>();
         store.register::<ClipboardSettings>();

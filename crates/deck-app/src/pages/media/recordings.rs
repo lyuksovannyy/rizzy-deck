@@ -84,7 +84,7 @@ enum Look {
 impl MediaPage {
     /// Reads the folders again, if the list is on the screen.
     pub fn scan_recordings(&mut self, cx: &mut Context<Self>) {
-        if !self.is_shown {
+        if !self.shows_recordings() {
             return;
         }
         if self.recordings.is_scanning {
@@ -284,7 +284,7 @@ impl MediaPage {
     /// Opens the player of the recording that is shown, and closes that of another one. Away from the list
     /// nothing plays.
     pub(super) fn follow_player(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let is_seen = self.is_shown;
+        let is_seen = self.shows_recordings();
         if is_seen {
             let is_wide = !is_stacked(window);
             // The first of the list was opened by itself. Once it is used it stays, also when a new recording

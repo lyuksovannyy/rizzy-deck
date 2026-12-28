@@ -22,8 +22,9 @@ use menu::Menus;
 use rizzy_deck::cli::{RemoteCommand, SentPath};
 use rizzy_deck::clipboard::HistoryView;
 use rizzy_deck::mod_key;
-use rizzy_deck::pages::media::RecordingPlayer;
+use rizzy_deck::pages::media::{MediaPage, RecordingPlayer};
 use rizzy_deck::pages::scan::ScanPage;
+use rizzy_deck::pages::soundboard::SoundboardPage;
 use rizzy_deck::scan::ScanView;
 use rizzy_deck::services::headless::{Headless, settle};
 use rizzy_deck::services::viewer::ViewJob;
@@ -1239,4 +1240,150 @@ fn pieces_of_a_large_picture_show_no_seam() {
             }
         }
     }
+}
+
+/// The names of the files that are remembered, the last one first.
+fn recent(stage: &Stage<'_>) -> Vec<String> {
+    let files = stage.app.services.recent.list().into_iter();
+    let names = files.map(|file| {
+        file.path
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned()
+    });
+    names.collect()
+}
+
+#[gpui_kit::test]
+fn what_was_opened_is_remembered_and_found_again(cx: &mut TestAppContext) {
+    let mut stage = Stage::new(cx);
+    let files = stage.pictures(&[("a.png", 100), ("b.png", 200), ("c.png", 300)]);
+    let broken = stage.file("letter.png", b"Dear diary");
+    let viewer = stage.open(&files[..1]);
+    // Not what is only gone through, nor what could not be shown.
+    stage.press(&viewer, "pagedown");
+    assert_eq!(stage.at(&viewer).0, "b.png");
+    assert_eq!(recent(&stage), ["a.png"]);
+    stage.open(&[broken]);
+    assert_eq!(recent(&stage), ["a.png"]);
+    // All of several, once they are seen.
+    let several = stage.open(&[files[2].clone(), files[1].clone()]);
+    assert_eq!(recent(&stage), ["c.png", "a.png"]);
+    stage.press(&several, "pagedown");
+    assert_eq!(recent(&stage), ["b.png", "c.png", "a.png"]);
+    // A folder begins with a file.
+    let folder = stage.folder.path().join("pictures");
+    let viewer = stage.open(&[folder]);
+    let view = viewer.0.clone();
+    stage.until("the first one", |cx| {
+        view.read_with(cx, |view, _| view.picture_size() == Some((100, 300)))
+    });
+    assert_eq!(recent(&stage), ["a.png", "b.png", "c.png"]);
+
+    stage.app.services.request(Request::HideAll);
+    stage.until("closing", |cx| cx.windows().is_empty());
+    let engine = stage.app.services.finder.engine().clone();
+    let row = engine.query("c.png").items.into_iter().next().unwrap();
+    assert_eq!(row.title, "c.png");
+    let _ = engine.choose(&row, &row.primary.action).unwrap();
+    stage.until("the viewer", |cx| views::<ViewerView>(cx).len() == 1);
+    let viewer = views(stage.cx).pop().unwrap();
+    stage.read(&viewer);
+    assert_eq!(stage.at(&viewer), ("c.png".into(), 3, 4));
+
+    // From the page as well, with a double click or a key.
+    let (page, window) = stage.app.open_page::<MediaPage>(stage.cx);
+    stage.act(window, |window, cx| {
+        page.update(cx, |page, cx| {
+            page.show(rizzy_deck::pages::media::View::Files, window, cx);
+        });
+    });
+    // The last one that was opened is first, and "a.png" is behind it.
+    stage.act(window, |window, cx| {
+        let twice = ClickOptions::new().with_count(2);
+        let row = window.find_all("file")[1].bounds().center();
+        let first = window.find(("recent-file", 1_usize));
+        assert!(first.bounds().contains(&row));
+        window.click_with_options(("recent-file", 1_usize), twice, cx);
+    });
+    stage.until("another viewer", |cx| views::<ViewerView>(cx).len() == 2);
+    stage.act(window, |window, cx| window.press("enter", cx));
+    stage.cx.run_until_parked();
+    assert_eq!(views::<ViewerView>(stage.cx).len(), 2, "it is open already");
+}
+
+#[gpui_kit::test]
+fn a_picture_of_the_clipboard_is_not_remembered(cx: &mut TestAppContext) {
+    let mut stage = Stage::new(cx);
+    let item = rizzy_deck::services::viewer::Item::from(deck_media::Source::Memory {
+        name: "Copied picture".into(),
+        data: png(20, 20).into(),
+    });
+    stage.app.services.request(Request::View(ViewJob {
+        items: vec![item],
+        activation: None,
+    }));
+    stage.until("the viewer", |cx| views::<ViewerView>(cx).len() == 1);
+    let viewer = views(stage.cx).pop().unwrap();
+    stage.read(&viewer);
+    assert_eq!(stage.size(&viewer), Some((20, 20)));
+    assert!(recent(&stage).is_empty());
+}
+
+/// Drags files over a place of a window, and says whether it offers to open them.
+fn drag(stage: &mut Stage<'_>, window: AnyWindowHandle, files: &[PathBuf], x: f32) -> bool {
+    let position = point(px(x), px(300.0));
+    let paths = ExternalPaths(files.iter().cloned().collect());
+    for event in [
+        FileDropEvent::Entered { position, paths },
+        FileDropEvent::Pending { position },
+    ] {
+        stage.act(window, |window, cx| {
+            window.dispatch_event(PlatformInput::FileDrop(event), cx);
+        });
+    }
+    stage.act(window, |window, _| window.try_find("drop-target").is_some())
+}
+
+#[gpui_kit::test]
+fn a_file_that_is_dropped_on_the_main_window_opens(cx: &mut TestAppContext) {
+    let mut stage = Stage::new(cx);
+    let files = stage.pictures(&[("a.png", 100), ("b.png", 200)]);
+    let window = stage.app.open_page::<MediaPage>(stage.cx).1;
+    stage
+        .cx
+        .simulate_window_resize(window, size(px(1000.0), px(700.0)));
+    let drop = |stage: &mut Stage<'_>, x: f32| {
+        let position = point(px(x), px(300.0));
+        stage.act(window, |window, cx| {
+            let drop = FileDropEvent::Submit { position };
+            window.dispatch_event(PlatformInput::FileDrop(drop), cx);
+        });
+    };
+    assert!(drag(&mut stage, window, &files[..1], 600.0));
+    stage.act(window, |window, cx| {
+        window.dispatch_event(PlatformInput::FileDrop(FileDropEvent::Exited), cx);
+    });
+    let is_offered = |stage: &mut Stage<'_>| {
+        stage.act(window, |window, _| window.try_find("drop-target").is_some())
+    };
+    assert!(!is_offered(&mut stage), "they left the window");
+    assert!(drag(&mut stage, window, &files[..1], 600.0));
+    drop(&mut stage, 600.0);
+    assert!(!is_offered(&mut stage));
+    stage.until("the viewer", |cx| views::<ViewerView>(cx).len() == 1);
+
+    // Those pages do something else with files, but the sidebar beside them does not.
+    stage.app.open_page::<SoundboardPage>(stage.cx);
+    assert!(!drag(&mut stage, window, &files[1..], 600.0));
+    drop(&mut stage, 600.0);
+    stage.app.open_page::<ScanPage>(stage.cx);
+    assert!(!drag(&mut stage, window, &files[1..], 600.0));
+    drop(&mut stage, 600.0);
+    stage.cx.run_until_parked();
+    assert_eq!(views::<ViewerView>(stage.cx).len(), 1);
+    assert!(drag(&mut stage, window, &files[1..], 100.0));
+    drop(&mut stage, 100.0);
+    stage.until("another viewer", |cx| views::<ViewerView>(cx).len() == 2);
 }

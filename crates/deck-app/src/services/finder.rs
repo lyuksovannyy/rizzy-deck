@@ -8,6 +8,7 @@ use super::money::{CurrencySettings, DOWNLOAD_RATES, MoneyProvider, open_setting
 use super::rates::{
     ExchangeRates, FetchNow, Permission, RateCredit, RatesReport, Standing, credits_of,
 };
+use super::recent::{Recent, RecentFilesProvider};
 use super::state::lock;
 use super::{Extensions, sentence};
 use deck_core::command::CommandRegistry;
@@ -592,6 +593,7 @@ impl Finder {
         mut deps: PaletteDeps,
         rates: RatesFrom,
         extensions: &Extensions,
+        recent: &Recent,
         paths: &Paths,
     ) -> Self {
         let settings: SettingsStore = deps.settings.clone();
@@ -615,6 +617,7 @@ impl Finder {
             calculator.clone(),
             settings_of_money,
         )));
+        engine.add_provider(Arc::new(RecentFilesProvider(recent.clone())));
         engine.add_stream_provider(extensions.palette_rows());
         if let Some(source) = &calculator.source {
             // It was made a moment ago, so nobody has set it.

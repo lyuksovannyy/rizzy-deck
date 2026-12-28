@@ -46,6 +46,8 @@ pub enum Where {
     Media,
     /// In the list of recordings.
     Recordings,
+    /// In the list of files that were opened, on the page Media.
+    RecentFiles,
     /// In the player of a recording.
     Player,
     /// There, while the videos of a custom layout are moved.
@@ -100,6 +102,7 @@ impl Where {
             Self::Recorder => "Recorder",
             Self::Media
             | Self::Recordings
+            | Self::RecentFiles
             | Self::Player
             | Self::Arranging
             | Self::Editing
@@ -310,6 +313,13 @@ builtin_keys! {
     TOGGLE_RECORDING_IN_MEDIA: Media, "Mod+R", "Record", "recorder.toggle";
     TOGGLE_PAUSE_IN_MEDIA: Media, "Mod+P", "Pause", "recorder.pause";
     SET_MARK_IN_MEDIA: Media, "Mod+B", "Set a mark", "recorder.mark";
+
+    OPEN_FILE_IN_MEDIA: Media, "Mod+O", "Open file", "viewer.open_file";
+
+    OPEN_RECENT: RecentFiles, "Enter", "Open";
+    SHOW_RECENT_IN_FOLDER: RecentFiles, "Mod+Enter", "Show in folder";
+    COPY_RECENT_PATH: RecentFiles, "Mod+Shift+C", "Copy path";
+    REMOVE_RECENT: RecentFiles, "Delete", "Remove";
 
     PLAY_CHOSEN: Recordings, "Space", "Play or pause";
     GO_TO_PLAYER: Recordings, "Enter", "Go to the player";
