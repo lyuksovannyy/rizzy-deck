@@ -29,7 +29,7 @@ use crate::emoji::EmojiStart;
 use crate::pages::{self, PageEntry, settings};
 use crate::scan;
 use crate::services::input::{HAND_OVER, LOOK, LOOKS};
-use crate::services::{OwnWindow, Request, Services, TextToFix, deliver_place, fix_layout};
+use crate::services::{self, OwnWindow, Request, Services, TextToFix, deliver_place, fix_layout};
 use crate::songs;
 use crate::system::tray::{Status, Tray};
 use crate::theme::{self, ActiveTokens as _, Tokens};
@@ -236,11 +236,11 @@ fn handle(request: Request, cx: &mut App) {
         Request::ShowPanel(target) => palette_window::show_panel(target, cx),
         Request::Invoke(invocation) => {
             let services = Services::global(cx).clone();
-            if let Err(error) = services.commands.invoke(&invocation) {
-                let command = services.commands.get(invocation.command.as_str());
-                let title = command.map_or(invocation.command.to_string(), |command| command.title);
-                services.notify.error(title, error);
-            }
+            services::invoke(&services, &invocation);
+        }
+        Request::Picked(invocation, at) => {
+            let services = Services::global(cx).clone();
+            services::radial::start_picked(&services, invocation, at);
         }
         Request::Notify(notice) => notices::show(notice, cx),
         Request::Copy(text) => cx.write_to_clipboard(ClipboardItem::new_string(text)),

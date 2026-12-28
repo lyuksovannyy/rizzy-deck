@@ -151,7 +151,7 @@ use finder::RatesFrom;
 use gpui_kit::{App, Global};
 use state::lock;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// How long the start waits for one service before it goes on with the next.
 const START_LIMIT: Duration = Duration::from_secs(20);
@@ -211,6 +211,8 @@ pub enum Request {
     ShowPanel(deck_ext::Target),
     /// Invoke a command, and tell the user if it fails.
     Invoke(Invocation),
+    /// Start what was picked from a radial menu at this time.
+    Picked(Invocation, Instant),
     /// Tell the user something. [`Notifier`] sends these.
     Notify(Notice),
     /// Put a text on the clipboard.
@@ -820,6 +822,15 @@ fn register_sections(settings: &SettingsStore, defaults: &SettingsStore) {
     }
     // The palette adds its own to the real store, with the choices of this system.
     deck_palette::settings::register(defaults, &deck_palette::engines::builtin(), &[]);
+}
+
+/// Invokes a command, and tells the user if it fails.
+pub(crate) fn invoke(services: &Services, invocation: &Invocation) {
+    if let Err(error) = services.commands.invoke(invocation) {
+        let command = services.commands.get(invocation.command.as_str());
+        let title = command.map_or(invocation.command.to_string(), |command| command.title);
+        services.notify.error(title, error);
+    }
 }
 
 /// Runs `job` on a thread of its own, for work that a command starts but must not wait for.

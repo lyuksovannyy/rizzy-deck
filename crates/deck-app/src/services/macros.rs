@@ -17,7 +17,7 @@ use deck_core::shortcut::Trigger;
 use deck_hotkeys::{HotkeyState, RawEvent};
 use deck_input::{DisplaySelector, InputError, InputSimulator, Position};
 use deck_macros::{
-    ActionError, EngineError, FocusedApp, ImportReport, InputSink, LibraryError, Macro,
+    Action, ActionError, EngineError, FocusedApp, ImportReport, InputSink, LibraryError, Macro,
     MacroEngine, MacroEvent, MacroHost, MacroId, MacroLibrary, MicMute, MicRules, RawInput,
     RunningProgram, TriggerMode,
 };
@@ -251,6 +251,18 @@ impl Macros {
         Ok(self.slot.get()?.engine)
     }
 
+    /// Whether this runs a macro that presses keys or buttons, which a held modifier would change.
+    pub(super) fn presses_keys(&self, invocation: &Invocation) -> bool {
+        let command = invocation.command.as_str();
+        let id = match command.strip_prefix(RUN_PREFIX) {
+            Some("") => invocation.parse_args().map(|run: Run| run.id).ok(),
+            Some(id) => id.strip_prefix('.').map(str::to_owned),
+            None => None,
+        };
+        let found = id.and_then(|id| self.engine().ok()?.get(&id));
+        found.is_some_and(|found| any_presses(&found.press) || any_presses(&found.release))
+    }
+
     /// Every macro, by name.
     pub fn list(&self) -> Vec<Arc<Macro>> {
         let mut macros = self
@@ -369,6 +381,23 @@ impl Parts {
         // When it is full, the thread is about to look anyway.
         let _ = self.changed.try_send(());
     }
+}
+
+fn any_presses(actions: &[Action]) -> bool {
+    actions.iter().any(|action| match action {
+        Action::KeyDown { .. }
+        | Action::KeyTap { .. }
+        | Action::TypeText { .. }
+        | Action::MouseDown { .. }
+        | Action::MouseClick { .. }
+        | Action::Scroll { .. }
+        | Action::Paste => true,
+        Action::Repeat { actions, .. } => any_presses(actions),
+        Action::IfFocused {
+            then, otherwise, ..
+        } => any_presses(then) || any_presses(otherwise),
+        _ => false,
+    })
 }
 
 fn is_trial(id: &MacroId) -> bool {
