@@ -2929,6 +2929,90 @@ fn the_menu_of_a_channel_does_what_its_buttons_do(cx: &mut TestAppContext) {
     assert!(mixer.effects(cx).is_some());
 }
 
+/// The button, the key and the menu do the same.
+#[gpui_kit::test]
+fn a_strip_turns_the_voice_changer_on_and_off(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let mixer = open(folder.path(), cx);
+    let menus = Menus(mixer.window);
+    let voice = mixer.services().voice.clone();
+    let game = mixer.id("Game");
+    let strip = ("strip", game.0);
+    let button = |cx: &mut TestAppContext| {
+        settle_quietly(cx, Duration::from_millis(50));
+        let mut found = None;
+        act(cx, mixer.window, |window, _| {
+            let button = window.within(strip).find("voice");
+            assert_eq!(button.label(), Some("Game, voice changer"));
+            found = button.checked();
+        });
+        found
+    };
+    let effects = |cx: &mut TestAppContext| {
+        let channels = mixer.page.read_with(cx, |page, _| page.channels().clone());
+        channels.read_with(cx, |channels, cx| {
+            let mut strips = channels.strips().iter().map(|strip| strip.read(cx));
+            let strip = strips.find(|strip| strip.id() == game).unwrap();
+            strip.state().effects
+        })
+    };
+    let own = mixer
+        .services()
+        .audio
+        .with_chain(ChainTarget::Channel(game), |chain| {
+            chain.add(EffectKind::Gate.default_config()).unwrap();
+        });
+    own.unwrap();
+    assert_eq!(button(cx), Some(false));
+    assert_eq!(effects(cx), 1);
+
+    for turn in 0..3 {
+        for expected in [true, false] {
+            match turn {
+                0 => mixer.click(cx, "Game", "voice"),
+                1 => press(cx, mixer.window, &["shift-v"]),
+                _ => menus.take(cx, strip, "Voice changer"),
+            }
+            assert_eq!(voice.is_on(game), expected, "{turn}");
+            assert_eq!(button(cx), Some(expected), "{turn}");
+            // Those of the voice do not count, and the user's own stays.
+            assert_eq!(effects(cx), 1, "{turn}");
+            assert_eq!(mixer.chain("Game")[0], (EffectKind::Gate, false));
+        }
+    }
+    assert!(!voice.is_on(mixer.id("Microphone")));
+    // V alone is another key, and still for calls.
+    let before = mixer.channel("Game").to_microphone;
+    press(cx, mixer.window, &["v"]);
+    assert_ne!(mixer.channel("Game").to_microphone, before);
+    assert!(!voice.is_on(game));
+
+    // The voice is in the chain, so it goes with the effects as a whole. The button knows.
+    voice.set_on(game, true).unwrap();
+    assert_eq!(button(cx), Some(true));
+    run(
+        mixer.services(),
+        &format!("mixer.channel.{game}.toggle_effects"),
+    )
+    .unwrap();
+    assert_eq!(button(cx), Some(false));
+
+    // The strip of the routes has none.
+    let router = mixer.services().audio.routes_channel().unwrap();
+    act(cx, mixer.window, |window, _| {
+        assert!(
+            window
+                .within(("strip", router.0))
+                .try_find("voice")
+                .is_none()
+        );
+    });
+    // Lying on its side, a strip has the button, too.
+    mixer.resize(cx, 600.0, 900.0);
+    mixer.click(cx, "Microphone", "voice");
+    assert!(voice.is_on(mixer.id("Microphone")));
+}
+
 /// The field of a level has a menu of its own, to paste with.
 #[gpui_kit::test]
 fn a_right_click_on_a_level_that_is_typed_is_for_the_field(cx: &mut TestAppContext) {

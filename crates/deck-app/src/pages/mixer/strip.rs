@@ -8,7 +8,9 @@ use super::strip_parts::{
 };
 use super::widgets::{IconToggle, Typing, note, report, value_button};
 use crate::builtin_keys::{self, BuiltinKey};
-use crate::services::{Audio, ChainTarget, Services};
+use crate::pages::Page as _;
+use crate::pages::voice_changer::VoiceChangerPage;
+use crate::services::{Audio, ChainTarget, ChannelVoice, Request, Services};
 use crate::theme::{ActiveTokens as _, text, u};
 use crate::ui::SteadyTooltip as _;
 use crate::ui::{
@@ -71,6 +73,18 @@ fn calls_tip(state: &StripState) -> &'static str {
     }
 }
 
+/// What the button of the voice changer says: how it stands, and what a click does.
+fn voice_tip(voice: Option<&ChannelVoice>, chosen: &str) -> String {
+    match voice {
+        None => format!("Voice changer: turn on {chosen}"),
+        Some(voice) if voice.is_kept => format!(
+            "Voice changer: {}. No room for {chosen}: remove some effects",
+            voice.name
+        ),
+        Some(voice) => format!("Voice changer: {}. Click to turn it off", voice.name),
+    }
+}
+
 /// Every icon that the strips and masters name.
 #[cfg(test)]
 pub fn icon_names() -> impl Iterator<Item = &'static str> {
@@ -103,8 +117,12 @@ pub struct StripState {
     pub place: Place,
     /// The channel of the routing, if applications play into it.
     pub route: Option<String>,
-    /// How many effects are active.
+    /// How many effects of the user are active, without those of the voice.
     pub effects: usize,
+    /// The voice that is on.
+    pub voice: Option<ChannelVoice>,
+    /// The one that all channels would have.
+    pub chosen_voice: SharedString,
     /// What its device does.
     pub stream: StreamState,
     /// The name of its source.
@@ -372,6 +390,23 @@ impl Strip {
         self.act(cx, |mixer, id| mixer.set_linked(id, linked));
     }
 
+    /// Turns the voice changer on or off in this channel.
+    fn toggle_voice(&mut self, cx: &mut Context<Self>) {
+        let voice = &self.services.voice;
+        let result = voice.set_on(self.id(), self.state.voice.is_none());
+        report("The voice was not changed", result, &self.services);
+        // Its effects are among those of the channel.
+        cx.emit(StripEvent::Rearranged);
+    }
+
+    /// Opens the page with the voices at this channel.
+    fn choose_voice(&self) {
+        self.services.request(Request::OpenAt {
+            page: VoiceChangerPage::ID.into(),
+            part: format!("channel/{}", self.id()),
+        });
+    }
+
     fn set_name(&mut self, name: &str, cx: &mut Context<Self>) {
         self.act(cx, |mixer, id| mixer.set_name(id, name));
         if let Some(route) = self.state.route.clone() {
@@ -442,6 +477,12 @@ impl Strip {
             _ if builtin_keys::SOLO_CHANNEL.pressed(stroke) => self.toggle_solo(cx),
             _ if builtin_keys::LINK_FADERS.pressed(stroke) => self.toggle_link(cx),
             _ if builtin_keys::OPEN_EFFECTS.pressed(stroke) => cx.emit(StripEvent::OpenEffects),
+            _ if builtin_keys::TOGGLE_VOICE.pressed(stroke) => {
+                // Once, however long it is held: it makes the effects anew each time.
+                if !event.is_held {
+                    self.toggle_voice(cx);
+                }
+            }
             _ if builtin_keys::REMOVE_CHANNEL.pressed(stroke) => self.remove(window, cx),
             _ => return,
         }
@@ -583,8 +624,30 @@ impl Strip {
         IconToggle::new("effects", "audio-waveform", "Effects")
             .builtin_key(&builtin_keys::OPEN_EFFECTS, cx)
             .count(self.state.effects)
-            .tab_index(7)
+            .tab_index(match self.narrow {
+                true => 8,
+                false => 7,
+            })
             .on_click(cx.listener(|_, _, _, cx| cx.emit(StripEvent::OpenEffects)))
+    }
+
+    /// It stands before the effects, or in the head of a strip that stands.
+    fn voice_button(&self, cx: &Context<Self>) -> IconToggle {
+        let StripState {
+            voice,
+            chosen_voice,
+            config,
+            ..
+        } = &self.state;
+        IconToggle::new("voice", "drama", voice_tip(voice.as_ref(), chosen_voice))
+            .name(format!("{}, voice changer", config.name))
+            .builtin_key(&builtin_keys::TOGGLE_VOICE, cx)
+            .on(voice.is_some())
+            .tab_index(match self.narrow {
+                true => 7,
+                false => 8,
+            })
+            .on_click(cx.listener(|this, _, _, cx| this.toggle_voice(cx)))
     }
 
     fn menu_button(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
@@ -592,7 +655,7 @@ impl Strip {
         Button::new("channel-menu")
             .ghost()
             .xsmall()
-            .tab_index(8)
+            .tab_index(9)
             .icon(icon("ellipsis", 14.0, cx.tokens().text_secondary))
             .tooltip("More")
             .accessibility_label(format!("More for {}", self.state.config.name))
@@ -615,6 +678,7 @@ impl Strip {
         let item = |title: &'static str, key: &BuiltinKey| keyed_item(title, key.shown(cx));
         let rename = item("Rename\u{2026}", &builtin_keys::RENAME_CHANNEL);
         let effects = item("Effects", &builtin_keys::OPEN_EFFECTS);
+        let voice = item("Voice changer", &builtin_keys::TOGGLE_VOICE);
         let solo = item("Solo", &builtin_keys::SOLO_CHANNEL);
         let for_user = item("Mute for you", &builtin_keys::MUTE_MONITOR);
         let for_stream = item("Mute for the stream", &builtin_keys::MUTE_STREAM);
@@ -653,6 +717,16 @@ impl Strip {
             .item(does(this, effects, |_, _, cx| {
                 cx.emit(StripEvent::OpenEffects);
             }))
+            .item(does(
+                this,
+                voice.checked(state.voice.is_some()),
+                |this, _, cx| this.toggle_voice(cx),
+            ))
+            .item(does(
+                this,
+                PopupMenuItem::new("Choose a voice\u{2026}"),
+                |this, _, _| this.choose_voice(),
+            ))
             .item(does(this, solo.checked(config.solo), |this, _, cx| {
                 this.toggle_solo(cx);
             }))
@@ -819,7 +893,11 @@ impl Strip {
             .child(tall_header(
                 header(self, cx),
                 icon(&channel_icon, 16.0, color_of(config, cx)),
-                self.menu_button(cx),
+                div()
+                    .flex()
+                    .items_center()
+                    .child(self.voice_button(cx))
+                    .child(self.menu_button(cx)),
                 self.title(cx),
                 self.source_line(cx),
             ))
@@ -951,6 +1029,7 @@ impl Strip {
                     .child(self.link_button(cx))
                     .child(self.microphone_button(cx))
                     .child(self.solo_button(cx))
+                    .child(self.voice_button(cx))
                     .child(self.effects_button(cx))
                     .child(self.menu_button(cx)),
             )
@@ -1120,12 +1199,16 @@ pub fn source_name(
     }
 }
 
-/// The effects of a channel or a mix that are not bypassed.
+/// The effects of a channel or a mix that are not bypassed, without those of the voice changer.
 pub fn active_effects(services: &Services, target: ChainTarget) -> usize {
+    let voice = services.voice.nodes(target);
     let count = services
         .audio
         .with_chain(target, |chain| match chain.is_enabled() {
-            true => chain.nodes().iter().filter(|node| !node.bypassed).count(),
+            true => {
+                let own = chain.nodes().iter().filter(|node| !node.bypassed);
+                own.filter(|node| !voice.contains(&node.id)).count()
+            }
             false => 0,
         });
     count.unwrap_or_default()
@@ -1162,6 +1245,8 @@ mod tests {
             place: Place::default(),
             route: None,
             effects: 0,
+            voice: None,
+            chosen_voice: "Robot".into(),
             stream: StreamState::Idle,
             silenced: [false; MixId::COUNT],
             solo_scope: SoloScope::Monitor,
@@ -1186,6 +1271,23 @@ mod tests {
         assert!(calls_tip(&state).starts_with("On, but calls hear only the channel on solo."));
         state.config.to_microphone = false;
         assert!(calls_tip(&state).starts_with("Calls do not hear this channel."));
+    }
+
+    #[test]
+    fn the_button_says_which_voice_there_is() {
+        let of = |name: &str, is_kept| {
+            let name = name.to_owned();
+            voice_tip(Some(&ChannelVoice { name, is_kept }), "Robot")
+        };
+        assert_eq!(voice_tip(None, "Robot"), "Voice changer: turn on Robot");
+        assert_eq!(
+            of("Robot", false),
+            "Voice changer: Robot. Click to turn it off"
+        );
+        assert_eq!(
+            of("Ghost", true),
+            "Voice changer: Ghost. No room for Robot: remove some effects"
+        );
     }
 
     #[test]

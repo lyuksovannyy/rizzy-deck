@@ -272,6 +272,7 @@ impl Channels {
         let sounds: SoundboardSettings = self.services.settings.get();
         let volumes = [sounds.monitor_volume, sounds.microphone_volume];
         let volumes = volumes.map(|volume| volume * sounds.volume);
+        let chosen_voice = SharedString::from(self.services.voice.chosen());
         let mut strips = Vec::with_capacity(shown.len());
         let mut router = None;
         for ((_, channel), place) in shown.into_iter().zip(places) {
@@ -292,6 +293,8 @@ impl Channels {
                 volumes: channel.source.is_split().then_some(volumes),
                 source: self.source_of(channel, route.as_deref(), mixer.as_ref()),
                 effects: active_effects(&self.services, ChainTarget::Channel(channel.id)),
+                voice: self.services.voice.voice_in(channel.id),
+                chosen_voice: chosen_voice.clone(),
                 stream: stream.unwrap_or_default(),
                 config: channel.clone(),
                 place,

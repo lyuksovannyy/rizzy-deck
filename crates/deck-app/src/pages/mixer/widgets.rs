@@ -546,6 +546,7 @@ mod tests {
             "TOGGLE_MICROPHONE",
             "LINK_FADERS",
             "SOLO_CHANNEL",
+            "TOGGLE_VOICE",
         ] {
             assert!(source.matches(key).count() >= 2, "{key} works and is named");
         }
