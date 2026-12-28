@@ -93,7 +93,8 @@ Arch does not start on Debian 13 or Ubuntu 24.04. The script says so, and instal
   except on GNOME and Hyprland, where the desktop keeps them. See
   [Keys that are also a shortcut](#keys-that-are-also-a-shortcut).
 - **Radial menus**: a shortcut opens a ring of up to nine actions around the pointer, over any app. The wheel
-  turns to more pages. While a menu is open, the app underneath does not get the mouse.
+  turns to more pages. While a menu is open, the app underneath does not get the mouse. In the editor, drag the
+  edge of the panel for an action to make it wider.
 - **Clipboard history**: Super+V (Shift+Cmd+V on macOS) opens what you copied, over any app: text with its
   formatting, links, images, lists of files and colors. Search it, pin entries, edit, merge, and paste them as
   plain text or changed on the way; a right click opens the actions of an entry. What a password manager marks
