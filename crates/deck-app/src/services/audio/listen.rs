@@ -71,6 +71,24 @@ impl Audio {
         sources
     }
 
+    /// The application that a source of this id is the sound of.
+    pub(crate) fn app_of(source: &str) -> Option<&str> {
+        source.strip_prefix(APP_PREFIX)
+    }
+
+    /// What kind of source this is, as far as its id says.
+    pub(crate) fn kind_of(source: &str) -> SourceKind {
+        if source == WHAT_I_HEAR {
+            SourceKind::SystemAudio
+        } else if source.starts_with(INPUT_PREFIX) {
+            SourceKind::Microphone
+        } else if source.starts_with(APP_PREFIX) {
+            SourceKind::AppAudio
+        } else {
+            SourceKind::Mix
+        }
+    }
+
     fn microphones_without_mixer(&self) -> Vec<SourceInfo> {
         let devices = self.audio_system().and_then(|mut system| {
             let devices = system.devices();

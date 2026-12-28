@@ -74,6 +74,8 @@ pub enum Where {
     ScanResult,
     /// In the list of languages on the page Scan.
     ScanLanguages,
+    /// In the window in which a song is recognized.
+    Songs,
 }
 
 impl Where {
@@ -104,6 +106,7 @@ impl Where {
             Self::AreaPicker => "area selection",
             Self::ScanResult => "scan result",
             Self::ScanLanguages => "Scan",
+            Self::Songs => "Songs",
         }
     }
 
@@ -456,6 +459,13 @@ builtin_keys! {
     MOVE_LANGUAGE_UP: ScanLanguages, "Alt+Up", "Move";
     MOVE_LANGUAGE_DOWN: ScanLanguages, "Alt+Down", "Move";
     REMOVE_LANGUAGE: ScanLanguages, "Delete", "Remove";
+
+    OPEN_SONG: Songs, "Enter", "Open the song or listen again";
+    COPY_SONG: Songs, "Mod+C", "Copy";
+    COPY_SONG_LINK: Songs, "Mod+Shift+C", "Copy the link of the song";
+    LISTEN_AGAIN: Songs, "Mod+R", "Recognize a song", "songs.recognize";
+    SONG_ACTIONS: Songs, "Mod+K", "Show actions";
+    CLOSE_SONG: Songs, "Escape", "Close";
 }
 
 /// Lets the shortcuts of the user go first, in every window that is open now or later.

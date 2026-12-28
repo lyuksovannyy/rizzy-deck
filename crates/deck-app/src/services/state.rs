@@ -42,6 +42,8 @@ services! {
     Routing = "Virtual audio devices",
     /// The sound library and its player.
     Soundboard = "Soundboard",
+    /// Recognizing songs, and their history.
+    Songs = "Song recognition",
     /// The macro engine and its library.
     Macros = "Macros",
     /// Radial menus.

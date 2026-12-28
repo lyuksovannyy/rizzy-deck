@@ -16,7 +16,7 @@
 //! 4. [`Input`], then [`Macros`], which press keys through it,
 //! 5. [`Typing`], which follows the focused window, and [`Clipboard`], which pastes through
 //!    [`Input`], too,
-//! 6. [`Ai`], [`Extensions`] and [`Scan`], then [`Radial`],
+//! 6. [`Ai`], [`Extensions`], [`Scan`] and [`Songs`], then [`Radial`],
 //! 7. [`Shortcuts`], last, because the desktop is told of all of them at once.
 //!
 //! A back end that cannot start adds a [`Diagnostic`] to [`Services::diagnostics`] and nothing else
@@ -122,6 +122,10 @@ pub use shortcuts::{
     CaptureUpdate, Combinations, GlobalKeys, KeyUse, OnConflict, OwnedShortcut, ShortcutEvent,
     ShortcutOwner, Shortcuts,
 };
+pub use songs::{
+    Began, Cover, FetchPicture, Listen, RECOGNIZE, RECOGNIZE_QUIETLY, STOP_LISTENING, SongBackend,
+    SongJob, SongNews, SongState, Songs,
+};
 pub use soundboard::Soundboard;
 pub use state::{ServiceError, ServiceId};
 pub use system::Backends;
@@ -196,6 +200,10 @@ pub enum Request {
     OpenSetting(Option<String>),
     /// Read a text or a code on the screen.
     Scan(ScanJob),
+    /// Recognize a song that plays.
+    RecognizeSong(SongJob),
+    /// Ask the user whether songs may be recognized.
+    AskAboutSongs,
     /// Show a panel of an extension in the palette.
     ShowPanel(deck_ext::Target),
     /// Invoke a command, and tell the user if it fails.
@@ -271,6 +279,8 @@ pub struct Services {
     pub extensions: Extensions,
     /// Reading text and codes in pictures.
     pub scan: Scan,
+    /// Recognizing songs.
+    pub songs: Songs,
     /// The search engine of the palette.
     pub finder: Finder,
     /// The keys that the deck itself presses. Whoever presses keys goes through it, and whoever
@@ -393,6 +403,7 @@ impl Services {
             radial: Radial::new(&settings, &diagnostics, requests.clone(), &states),
             emoji: Emoji::new(&settings, &diagnostics, &states),
             scan: Scan::new(&settings, &states),
+            songs: Songs::new(&settings, &audio, &diagnostics, &states),
             ai: Ai::new(&paths, &settings, &diagnostics, requests.clone(), &states),
             shortcuts,
             routing,
@@ -501,6 +512,7 @@ impl Services {
             macros,
             radial,
             text_reader,
+            songs,
             ai,
             extensions,
             shortcuts,
@@ -648,6 +660,17 @@ impl Services {
         if let Some(open) = text_reader {
             self.step(ServiceId::Scan, move |all| {
                 (all.scan).start(&open, &all.diagnostics, &all.lifecycle);
+            });
+        }
+        if let Some(backend) = songs {
+            self.step(ServiceId::Songs, move |all| {
+                (all.songs).start(
+                    backend,
+                    &all.paths,
+                    &all.commands,
+                    &all.requests,
+                    &all.lifecycle,
+                );
             });
         }
         if let Some(system) = radial {

@@ -12,10 +12,12 @@ mod layout;
 mod linked;
 mod music_providers;
 mod rates;
+mod song_service;
 mod typing;
 
 pub use control::{SettingControl, SettingValues};
 pub(crate) use entries::{EntryForm, EntryFormEvent};
+pub(crate) use music_providers::provider_icon;
 
 use super::Page;
 use crate::palette::section_title;

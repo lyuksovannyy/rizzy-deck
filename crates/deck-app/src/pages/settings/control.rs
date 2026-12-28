@@ -7,12 +7,14 @@ use super::layout;
 use super::linked::{self, DeviceSetting, Owner};
 use super::music_providers::{self, ProviderList};
 use super::rates::RateSources;
+use super::song_service::SongService;
 use super::typing::{self, TypingSetup};
 use crate::commands::TOGGLE_PALETTE;
-use crate::services::songs::PROVIDERS;
+use crate::services::songs::{self, ACCEPTED, PROVIDERS, SOURCE};
 use crate::services::{
     BindError, BindingId, CURRENCIES, DOWNLOAD_RATES, FIX, OnConflict, Services,
 };
+use crate::songs::{SourceButton, SourceChosen};
 use crate::theme::{self, ActiveTokens as _, text, u};
 use crate::ui::list_field::place_of;
 use crate::ui::{
@@ -173,6 +175,10 @@ enum Kind {
     Currencies(Entity<CurrencyList>),
     /// Music providers in their order.
     Providers(Entity<ProviderList>),
+    /// Whether songs may be recognized.
+    SongService(Entity<SongService>),
+    /// What songs are recognized from.
+    SongSource(Entity<SourceButton>),
     /// The entries of a table, below the text of the setting.
     Entries(Entity<EntryList>),
     /// Another page has the editor.
@@ -273,6 +279,21 @@ impl SettingControl {
             }
             CURRENCIES => return Kind::Currencies(cx.new(CurrencyList::new)),
             PROVIDERS => return Kind::Providers(cx.new(ProviderList::new)),
+            ACCEPTED => return Kind::SongService(cx.new(|_| SongService)),
+            SOURCE => {
+                let chosen = value.and_then(Value::as_str).unwrap_or_default().to_owned();
+                let button = cx.new(|cx| SourceButton::new(chosen, cx));
+                cx.subscribe(&button, |this, _, SourceChosen(id), cx| {
+                    let store = Services::global(cx).settings.clone();
+                    let id = id.clone();
+                    // Not through the values, which take only what they were told of.
+                    let changed = songs::change(&store, |songs| songs.source = id);
+                    this.error = changed.err().map(|error| error.to_string().into());
+                    cx.notify();
+                })
+                .detach();
+                return Kind::SongSource(button);
+            }
             layout::APPS => {
                 let (title, apps) = (setting.title.clone(), texts(value));
                 let list =
@@ -605,6 +626,8 @@ impl SettingControl {
             | Kind::Slider(_)
             | Kind::Segments
             | Kind::Apps { .. }
+            | Kind::SongService(_)
+            | Kind::SongSource(_)
             | Kind::Linked(_)
             | Kind::Device(_)
             | Kind::Theme
@@ -659,6 +682,8 @@ impl SettingControl {
             | Kind::Entries(_)
             | Kind::Currencies(_)
             | Kind::Providers(_)
+            | Kind::SongService(_)
+            | Kind::SongSource(_)
             | Kind::Linked(_)
             | Kind::Device(_)
             | Kind::Unknown
@@ -888,6 +913,12 @@ impl SettingControl {
             Kind::Entries(list) => list.update(cx, |_, cx| cx.notify()),
             Kind::Currencies(list) => list.update(cx, |_, cx| cx.notify()),
             Kind::Providers(list) => list.update(cx, |_, cx| cx.notify()),
+            Kind::SongService(service) => service.update(cx, |_, cx| cx.notify()),
+            Kind::SongSource(button) => {
+                let chosen = value.as_ref().and_then(Value::as_str);
+                let chosen = chosen.unwrap_or_default().to_owned();
+                button.update(cx, |button, cx| button.set_chosen(chosen, cx));
+            }
             Kind::Apps { list, .. } => {
                 let apps = texts(value.as_ref());
                 list.update(cx, |list, cx| list.set_entries(apps, cx));
@@ -1156,6 +1187,14 @@ impl SettingControl {
                 .min_w_0()
                 .child(list.clone())
                 .into_any_element(),
+            Kind::SongService(service) => self
+                .focus_scope(false)
+                .child(service.clone())
+                .into_any_element(),
+            Kind::SongSource(button) => self
+                .focus_scope(false)
+                .child(button.clone())
+                .into_any_element(),
             Kind::Linked(owner) => {
                 let owner = *owner;
                 let id = self.setting.id.clone();
@@ -1287,6 +1326,7 @@ impl SettingControl {
                 | Kind::Entries(_)
                 | Kind::Currencies(_)
                 | Kind::Providers(_)
+                | Kind::SongService(_)
                 | Kind::Command(_)
         );
         let changed = can_reset && self.values.is_default(&self.setting.id) == Some(false);

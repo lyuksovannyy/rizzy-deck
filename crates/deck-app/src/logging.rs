@@ -1,6 +1,7 @@
 //! Logging to stderr and to the log file.
 
 use crate::services::SCAN_THREAD;
+use crate::services::songs::PRIVATE_THREADS;
 use deck_core::paths::Paths;
 use log::{Level, LevelFilter, Log, Metadata, Record};
 use std::fs::{self, File, OpenOptions};
@@ -115,7 +116,7 @@ fn is_private(thread: Option<&str>) -> bool {
         deck_songs::THREAD,
         deck_songs::ASK_THREAD,
     ];
-    thread.is_some_and(|name| PRIVATE.contains(&name))
+    thread.is_some_and(|name| PRIVATE.contains(&name) || PRIVATE_THREADS.contains(&name))
 }
 
 fn private_panic(place: &str) -> String {
@@ -223,7 +224,9 @@ mod tests {
     #[test]
     fn a_song_that_is_recognized_is_in_no_message() {
         // By their names in the design, so that a renamed thread is noticed.
-        assert!(is_private(Some("songs")) && is_private(Some("songs-ask")));
+        for thread in ["songs", "songs-ask", "songs-news", "songs-covers"] {
+            assert!(is_private(Some(thread)), "{thread}");
+        }
     }
 
     #[test]

@@ -1,0 +1,124 @@
+//! That recognizing a song writes nothing about it into the log. In a file of its own, because a process
+//! has one logger.
+
+use deck_core::command::Invocation;
+use deck_songs::service::QUESTION_VERSION;
+use deck_songs::{Song, SongSettings};
+use gpui_kit::base::Root;
+use gpui_kit::test::TestWindowExt as _;
+use gpui_kit::{AnyWindowHandle, AppContext as _, Entity, TestAppContext};
+use rizzy_deck::services::headless::{Headless, settle};
+use rizzy_deck::services::{RECOGNIZE, RECOGNIZE_QUIETLY, SongState};
+use rizzy_deck::songs::SongView;
+use std::sync::Mutex;
+use std::time::Duration;
+
+struct Log(Mutex<String>);
+
+static LOG: Log = Log(Mutex::new(String::new()));
+
+impl log::Log for Log {
+    fn enabled(&self, _: &log::Metadata) -> bool {
+        true
+    }
+
+    fn log(&self, record: &log::Record) {
+        let mut all = self.0.lock().unwrap();
+        all.push_str(&format!("{}: {}\n", record.target(), record.args()));
+    }
+
+    fn flush(&self) {}
+}
+
+fn shown(cx: &mut TestAppContext) -> Option<(Entity<SongView>, AnyWindowHandle)> {
+    cx.windows().into_iter().find_map(|window| {
+        let root = window.downcast::<Root>()?;
+        let view = root.read_with(cx, |root, _| root.view().clone()).ok()?;
+        Some((view.downcast::<SongView>().ok()?, window))
+    })
+}
+
+#[test]
+fn nothing_about_a_song_is_logged() {
+    log::set_logger(&LOG).unwrap();
+    log::set_max_level(log::LevelFilter::Trace);
+    let mut cx = TestAppContext::single();
+    let cx = &mut cx;
+    let folder = tempfile::tempdir().unwrap();
+    let app = Headless::start(folder.path()).unwrap();
+    app.install(cx);
+    let settings = &app.services.settings;
+    settings
+        .update::<SongSettings>(|songs| songs.answer(QUESTION_VERSION, true))
+        .unwrap();
+    let know = || {
+        let mut song = Song::new("Canary", "The Nest");
+        song.album = Some("Feathers".into());
+        song.pictures.cover = Some("https://images.example.com/canary.jpg".into());
+        app.songs.know(song);
+    };
+    let run = |id: &str| {
+        let commands = &app.services.commands;
+        commands.invoke(&Invocation::new(id)).unwrap();
+    };
+    let wait = |cx: &mut TestAppContext, what: &str, done: &dyn Fn(&mut TestAppContext) -> bool| {
+        settle(cx, what, |cx| {
+            cx.executor().advance_clock(Duration::from_millis(50));
+            cx.run_until_parked();
+            done(cx)
+        });
+    };
+
+    // As a notification.
+    know();
+    run(RECOGNIZE_QUIETLY);
+    wait(cx, "the notification", &|cx| {
+        !cx.shown_system_notifications().is_empty()
+    });
+
+    // In the window: the cover does not load, the song is copied, and the browser starts only the first time.
+    for works in [true, false] {
+        if !works {
+            app.opened.refuse();
+        }
+        know();
+        run(RECOGNIZE);
+        wait(cx, "the song", &|cx| {
+            shown(cx).is_some_and(|(view, _)| {
+                view.read_with(cx, |view, _| matches!(view.state(), SongState::Found(_)))
+            })
+        });
+        let (_, window) = shown(cx).unwrap();
+        for key in [
+            rizzy_deck::mod_key!("c"),
+            rizzy_deck::mod_key!("shift-c"),
+            "enter",
+        ] {
+            cx.update_window(window, |_, window, cx| {
+                window.activate_window();
+                window.render_frame(cx);
+                window.press(key, cx);
+            })
+            .unwrap();
+            cx.run_until_parked();
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        cx.run_until_parked();
+        if let Some((_, window)) = shown(cx) {
+            cx.update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                window.press("escape", cx);
+            })
+            .unwrap();
+        }
+        wait(cx, "the window closing", &|cx| shown(cx).is_none());
+    }
+    assert_eq!(app.songs.fetched().len(), 1);
+    drop(app);
+
+    let log = LOG.0.lock().unwrap().to_lowercase();
+    assert!(log.contains("a notice about \"song\""), "{log}");
+    for word in ["canary", "nest", "feathers", "images.example"] {
+        assert!(!log.contains(word), "{word}: {log}");
+    }
+}

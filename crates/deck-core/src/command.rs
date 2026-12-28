@@ -117,6 +117,8 @@ pub mod category {
     pub const RECORDER: &str = "Recorder";
     /// Sounds and boards.
     pub const SOUNDBOARD: &str = "Soundboard";
+    /// Recognizing songs.
+    pub const SONGS: &str = "Songs";
     /// The user's macros.
     pub const MACROS: &str = "Macros";
     /// Conversations and questions.

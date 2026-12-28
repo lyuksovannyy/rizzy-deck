@@ -152,7 +152,8 @@ fn drawn(name: &str) -> Option<RowIcon> {
     }
 }
 
-fn icon_element(name: &str, color: Hsla) -> AnyElement {
+/// The icon of a provider by its name, as it is drawn everywhere.
+pub(crate) fn provider_icon(name: &str, color: Hsla) -> AnyElement {
     let slot = div().size(u(16.0)).flex_none();
     match drawn(name) {
         Some(RowIcon::Named(name) | RowIcon::Tinted(name, _)) => {
@@ -348,7 +349,7 @@ impl ProviderForm {
                         .items_center()
                         .gap(u(8.0))
                         .text_size(u(text::BODY))
-                        .child(icon_element(&self.icon, tokens.text_secondary))
+                        .child(provider_icon(&self.icon, tokens.text_secondary))
                         .child(title)
                         .child(icon("chevron-down", 12.0, tokens.text_tertiary)),
                 ),
@@ -1000,7 +1001,7 @@ impl ProviderList {
             div()
                 .flex_none()
                 .when(!listed.is_on, |this| this.opacity(DISABLED))
-                .child(icon_element(
+                .child(provider_icon(
                     listed.provider.icon_name(),
                     tokens.text_secondary,
                 )),

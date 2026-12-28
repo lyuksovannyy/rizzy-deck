@@ -442,7 +442,7 @@ fn a_broken_entry_written_by_hand_says_what_is_wrong(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn the_page_scrolls_along_with_the_keyboard(cx: &mut TestAppContext) {
-    let stand = Stand::with(cx, 360.0, |_| {});
+    let stand = Stand::with(cx, 560.0, |_| {});
     let is_in_view = |cx: &mut TestAppContext, id: &str| {
         stand.act(cx, |_, _| {});
         stand.act(cx, |window, _| {
@@ -460,7 +460,7 @@ fn the_page_scrolls_along_with_the_keyboard(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-fn the_palette_finds_the_settings_and_not_those_that_do_nothing_yet(cx: &mut TestAppContext) {
+fn the_palette_finds_the_settings(cx: &mut TestAppContext) {
     let stand = Stand::new(cx);
     let engine = stand.app.services.finder.engine();
     let found = |text: &str| -> Vec<String> {
@@ -471,5 +471,6 @@ fn the_palette_finds_the_settings_and_not_those_that_do_nothing_yet(cx: &mut Tes
     };
     assert_eq!(found("music providers")[0], "setting:songs.providers");
     assert_eq!(found("open songs in"), ["setting:songs.default_provider"]);
-    assert!(found("songs to keep").is_empty());
+    assert_eq!(found("songs to keep"), ["setting:songs.history_limit"]);
+    assert_eq!(found("recognition service"), ["setting:songs.accepted"]);
 }
