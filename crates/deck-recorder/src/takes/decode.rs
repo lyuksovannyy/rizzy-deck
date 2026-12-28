@@ -25,7 +25,7 @@ use super::media::{
 use super::sound::{SOUND_RATE, frame_at};
 use crate::compositor::BufferPool;
 use crate::error::RecorderError;
-use crate::ffmpeg::{Ffmpeg, last_words};
+use crate::ffmpeg::{Ffmpeg, last_words, names_in, without_names};
 use crate::pacing::FrameRate;
 use crate::scene::CanvasSize;
 use bytes::Bytes;
@@ -35,6 +35,7 @@ use parking_lot::Mutex;
 use std::collections::{HashMap, VecDeque};
 use std::ffi::OsString;
 use std::fmt;
+use std::fs::{File, Metadata};
 use std::io::{BufRead as _, BufReader, ErrorKind, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
@@ -77,8 +78,17 @@ const KEYS_LIMIT: Duration = Duration::from_secs(10);
 /// How much further back than it is to be sure of something in such a file: a second of a film and more is stored
 /// before the sound that belongs to it, and the other way round.
 const ROUGHLY: Duration = Duration::from_secs(2);
-/// What a file may open: nothing from the network, which a list of addresses in the place of a film would.
-const MAY_OPEN: [&str; 2] = ["-protocol_whitelist", "file,pipe"];
+/// What a file may be and may open. It is a film or a sound itself, and no list of other files or of addresses under
+/// the name of one: ffmpeg would follow it. The formats are those of what the recorder writes and of all types in
+/// `deck_media::kind`.
+const MAY_OPEN: [&str; 4] = [
+    "-protocol_whitelist",
+    "file,pipe",
+    "-format_whitelist",
+    "mov,matroska,avi,flv,asf,ogg,mpegts,mpeg,mpegvideo,mp3,aac,flac,wav,w64,aiff",
+];
+/// How an error calls what was being done. It is logged, and nobody else has to know what somebody watches.
+pub(super) const READING: &str = "reading the file";
 /// The first picture and the start of a file are the same moment, unless they are this far apart. Then something is
 /// heard first, or there are pictures that are not meant to be seen.
 const TOGETHER: Duration = Duration::from_millis(500);
@@ -133,16 +143,15 @@ impl FfmpegMedia {
         &self.ffmpeg
     }
 
-    fn start(&self, file: &Path, args: Vec<OsString>) -> Result<Running, RecorderError> {
+    fn start(&self, args: Vec<OsString>) -> Result<Running, RecorderError> {
         let mut command = self.ffmpeg.command();
         command.arg("-nostdin").args(args);
-        Running::start(&mut command, format!("reading {}", file.display()))
+        Running::start(&mut command, READING.to_owned())
     }
 
     /// What is in a file, from memory if it has not changed.
     fn know(&self, file: &Path, stop: &StopSwitch) -> Result<Probe, RecorderError> {
-        let data = file.metadata();
-        let data = data.map_err(RecorderError::io(file.display().to_string()))?;
+        let data = about_regular(file).map_err(RecorderError::io(READING))?;
         let stamp = (data.len(), data.modified().ok());
         if let Some(known) = self.known.lock().get(file)
             && known.stamp == stamp
@@ -190,7 +199,7 @@ impl FfmpegMedia {
     }
 
     fn look_into(&self, file: &Path, stop: &StopSwitch) -> Result<(Probe, bool), RecorderError> {
-        let what = format!("reading {}", file.display());
+        let what = READING.to_owned();
         let ask = |args, limit| {
             if stop.is_off() {
                 return Err(RecorderError::Closed);
@@ -269,7 +278,7 @@ impl Media for FfmpegMedia {
         let is_hardware = ask.use_hardware && !self.hardware_fails.load(Ordering::Relaxed);
         let from = self.before_key(ask, time_of(black));
         let args = picture_args(ask, time_of(black), from, is_hardware);
-        let running = self.start(&ask.file, args)?;
+        let running = self.start(args)?;
         let stop = StopSwitch::default();
         stop.watch(&running.tree);
         Ok(Box::new(FfmpegPictures {
@@ -298,13 +307,22 @@ impl Media for FfmpegMedia {
     }
 
     fn sounds(&self, ask: &SoundAsk) -> Result<Box<dyn SoundStream>, RecorderError> {
-        let Some(first) = ask.sounds.first() else {
+        if ask.sounds.is_empty() {
             return Err(RecorderError::NothingToPlay);
-        };
+        }
         let is_rough = ask.sounds.iter().any(|sound| self.is_rough(&sound.file));
         let warm_up = WARM_UP + if is_rough { ROUGHLY } else { Duration::ZERO };
-        let running = self.start(&first.file, sound_args(ask, warm_up, true))?;
+        let running = self.start(sound_args(ask, warm_up, true))?;
         Ok(Box::new(FfmpegSounds::new(running)))
+    }
+}
+
+/// What the system says about a file, unless it is a pipe or a device, which may never end.
+pub(super) fn about_regular(file: &Path) -> std::io::Result<Metadata> {
+    let about = file.metadata()?;
+    match about.is_file() {
+        true => Ok(about),
+        false => Err(std::io::Error::other("it is not a regular file")),
     }
 }
 
@@ -338,12 +356,42 @@ fn go_to(timestamp: Duration) -> impl Iterator<Item = OsString> {
     args.chain([seconds(timestamp).into()])
 }
 
+/// The format of a file whose name ffmpeg might take for a pattern. With the ending of a picture, "a%03d.jpg" means all
+/// of "a001.jpg", "a002.jpg" and so on to it, whatever is in the file of that name.
+fn format_of(file: &Path) -> Option<&'static str> {
+    if !file.as_os_str().as_encoded_bytes().contains(&b'%') {
+        return None;
+    }
+    about_regular(file).ok()?;
+    let mut head = Vec::new();
+    let start = File::open(file).ok()?.take(12);
+    { start }.read_to_end(&mut head).ok()?;
+    Some(match head[..] {
+        [_, _, _, _, b'f', b't', b'y', b'p', ..] => "mov",
+        [0x1a, 0x45, 0xdf, 0xa3, ..] => "matroska",
+        [b'R', b'I', b'F', b'F', _, _, _, _, b'A', b'V', b'I', ..] => "avi",
+        [b'R', b'I', b'F', b'F', _, _, _, _, b'W', b'A', b'V', ..] => "wav",
+        [b'F', b'O', b'R', b'M', ..] => "aiff",
+        [b'O', b'g', b'g', b'S', ..] => "ogg",
+        [b'f', b'L', b'a', b'C', ..] => "flac",
+        [b'F', b'L', b'V', ..] => "flv",
+        [0x30, 0x26, 0xb2, 0x75, ..] => "asf",
+        [0, 0, 1, 0xba, ..] => "mpeg",
+        [0x47, ..] => "mpegts",
+        [b'I', b'D', b'3', ..] => "mp3",
+        _ => return None,
+    })
+}
+
 /// Opens a file whose timestamps count from `origin`.
 fn open_args(file: &Path, origin: Duration) -> impl Iterator<Item = OsString> {
     let offset =
         (!origin.is_zero()).then(|| ["-itsoffset".into(), format!("-{}", seconds(origin))]);
     let offset = offset.into_iter().flatten().map(OsString::from);
-    (strings(MAY_OPEN).chain(offset)).chain(["-i".into(), input(file)])
+    let format = format_of(file).map(|format| ["-f", format]);
+    let format = format.into_iter().flatten().map(OsString::from);
+    let how = strings(MAY_OPEN).chain(offset).chain(format);
+    how.chain(["-i".into(), input(file)])
 }
 
 /// The pictures from `at` on. `from` is the timestamp to begin reading at.
@@ -837,6 +885,8 @@ pub(super) struct Running {
     complaint: Arc<Mutex<Option<String>>>,
     listener: Option<JoinHandle<()>>,
     what: String,
+    /// The files it was told of. It says their names in its messages, which are logged.
+    names: Vec<String>,
 }
 
 impl Running {
@@ -875,6 +925,7 @@ impl Running {
         what: String,
     ) -> Result<Self, RecorderError> {
         command.stdout(Stdio::piped()).stderr(Stdio::piped());
+        let names = names_in(command);
         let started = deck_process::spawn(command);
         let (mut child, tree) = started.map_err(RecorderError::io(format!("{what}: ffmpeg")))?;
         let pipe = child.stdin.take();
@@ -926,6 +977,7 @@ impl Running {
             complaint,
             listener,
             what,
+            names,
         })
     }
 
@@ -956,7 +1008,12 @@ impl Running {
         }
         Some(RecorderError::Ffmpeg {
             what: self.what.clone(),
-            message: last_words(self.words.lock().iter().map(String::as_str)),
+            message: {
+                let words = self.words.lock();
+                let words = words.iter().map(|line| without_names(line, &self.names));
+                // Before the end of it is cut off, which may be in the middle of a name.
+                last_words(words.collect::<Vec<_>>().iter().map(String::as_str))
+            },
         })
     }
 }
@@ -965,7 +1022,8 @@ impl Running {
     /// What it could not read, once [`Self::failure`] has said that it ended well. ffmpeg leaves out what is
     /// damaged, takes an error of the disk for the end of the file, and calls both a success.
     pub(super) fn complaint(&self) -> Option<String> {
-        self.complaint.lock().clone()
+        let complaint = self.complaint.lock().clone();
+        complaint.map(|line| without_names(&line, &self.names))
     }
 }
 
@@ -1135,7 +1193,7 @@ impl PictureStream for FfmpegPictures {
                 log::info!("decoding without the graphics card: {failure:?}");
                 media.hardware_fails.store(true, Ordering::Relaxed);
                 let args = picture_args(&ask, at, from, false);
-                self.running = media.start(&ask.file, args)?;
+                self.running = media.start(args)?;
                 self.stop.watch(&self.running.tree);
                 continue;
             }
@@ -1199,7 +1257,7 @@ impl FfmpegKeys {
                 lookup_args(&self.ask, &times, self.media.is_rough(&self.ask.file))
             }
         };
-        let running = self.media.start(&self.ask.file, args)?;
+        let running = self.media.start(args)?;
         self.stop.watch(&running.tree);
         self.running = Some(running);
         Ok(())

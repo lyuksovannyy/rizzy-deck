@@ -1,6 +1,7 @@
 //! What a manifest holds, for the player: videos and sounds, each made of the files that follow one
 //! another.
 
+use super::decode::READING;
 use super::edit::{Edit, EditedVideo};
 use super::media::{Halt, Media, PictureInfo, Probe};
 use super::view::TakeView;
@@ -453,7 +454,7 @@ impl Take {
         let length = probe.end.map(|end| end.saturating_sub(probe.start));
         let Some(length) = length.filter(|length| !length.is_zero()) else {
             return Err(RecorderError::Ffmpeg {
-                what: format!("reading {}", file.display()),
+                what: READING.to_owned(),
                 message: "nothing in it says how long it is".to_owned(),
             });
         };
@@ -558,7 +559,7 @@ impl Take {
                         (None, Some(new)) => part.picture = Some(new),
                         (_, None) => {
                             let error = RecorderError::Ffmpeg {
-                                what: format!("reading {}", part.file.display()),
+                                what: READING.to_owned(),
                                 message: "there is no video in it".to_owned(),
                             };
                             unreadable.push((tile.id.clone(), error));

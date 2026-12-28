@@ -33,6 +33,7 @@
 //! # }
 //! ```
 
+use super::decode::READING;
 use super::media::{
     About, Halt, KeyAsk, Media, PictureAsk, PictureInfo, PictureStream, Probe, SoundAsk,
     SoundInput, SoundStream, Stopper,
@@ -204,7 +205,7 @@ impl FakeMedia {
         };
         match file.broken {
             Some(message) => Err(RecorderError::Ffmpeg {
-                what: format!("reading {}", path.display()),
+                what: READING.to_owned(),
                 message,
             }),
             None => Ok(file),
@@ -219,7 +220,7 @@ impl FakeMedia {
         let file = self.file(path)?;
         let Some(PictureInfo { fps, .. }) = file.picture else {
             return Err(RecorderError::Ffmpeg {
-                what: format!("reading {}", path.display()),
+                what: READING.to_owned(),
                 message: "there is no video in it".to_owned(),
             });
         };
@@ -273,7 +274,7 @@ impl Media for FakeMedia {
                 return Ok(found);
             }
             Err(RecorderError::Ffmpeg {
-                what: format!("reading {}", file.display()),
+                what: READING.to_owned(),
                 message: format!("it has no sound {stream}"),
             })
         });

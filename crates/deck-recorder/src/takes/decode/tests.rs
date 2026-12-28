@@ -30,7 +30,8 @@ fn pictures_are_asked_from_the_key_frame_before() {
     assert_eq!(
         text(picture_args(&ask, ask.at, Some(ask.at), false)),
         "-threads 4 -noaccurate_seek -seek_timestamp 1 -ss 3.016666 -copyts \
-         -protocol_whitelist file,pipe -i file:/a b/x.mkv \
+         -protocol_whitelist file,pipe \
+         -format_whitelist mov,matroska,avi,flv,asf,ogg,mpegts,mpeg,mpegvideo,mp3,aac,flac,wav,w64,aiff -i file:/a b/x.mkv \
          -map 0:V:0 -an -sn -vf settb=AVTB,setpts='max(PTS-1000,3016166)',\
          tpad=stop=1:stop_mode=clone,fps=60:start_time=3.016666:round=up,\
          scale=64:48:out_color_matrix=bt709:out_range=tv,format=nv12 -f rawvideo pipe:1"
@@ -52,11 +53,35 @@ fn pictures_are_asked_from_the_key_frame_before() {
     assert_eq!(from, Some(103 * SECOND + SECOND / 60));
     assert_eq!(media.before_key(&ask, Duration::ZERO), None);
     let args = text(picture_args(&ask, ask.at, from, false));
-    let wanted = "-ss 103.016666 -copyts -protocol_whitelist file,pipe -itsoffset -100.000000 -i";
+    let wanted = "aiff -itsoffset -100.000000 -i";
     assert!(
-        args.contains(wanted) && args.contains("start_time=3.016666"),
+        args.contains("-ss 103.016666 -copyts -protocol")
+            && args.contains(wanted)
+            && args.contains("start_time=3.016666"),
         "{args}"
     );
+}
+
+#[test]
+fn a_name_is_no_pattern() {
+    let dir = tempfile::tempdir().unwrap();
+    let opened = |name: &str, contents: &[u8]| {
+        let file = dir.path().join(name);
+        std::fs::write(&file, contents).unwrap();
+        let args = text(open_args(&file, Duration::ZERO).collect());
+        args.split_once("aiff ")
+            .unwrap()
+            .1
+            .split_once("-i ")
+            .unwrap()
+            .0
+            .to_owned()
+    };
+    let film = b"\0\0\0\x18ftypisom\0\0\0\0";
+    assert_eq!(opened("a%03d.jpg", film), "-f mov ");
+    assert_eq!(opened("a%d.png", b"\x1a\x45\xdf\xa3"), "-f matroska ");
+    assert_eq!(opened("50 %.mp4", b"?"), "");
+    assert_eq!(opened("a.jpg", film), "");
 }
 
 #[test]
@@ -77,8 +102,10 @@ fn sounds_are_merged_and_begin_on_the_frame() {
     assert_eq!(
         text(sound_args(&ask, WARM_UP, true)),
         "-noaccurate_seek -seek_timestamp 1 -ss 1.500000 -vn \
-         -protocol_whitelist file,pipe -i file:a.flac -vn \
-         -protocol_whitelist file,pipe -i file:b.mkv \
+         -protocol_whitelist file,pipe \
+         -format_whitelist mov,matroska,avi,flv,asf,ogg,mpegts,mpeg,mpegvideo,mp3,aac,flac,wav,w64,aiff -i file:a.flac -vn \
+         -protocol_whitelist file,pipe \
+         -format_whitelist mov,matroska,avi,flv,asf,ogg,mpegts,mpeg,mpegvideo,mp3,aac,flac,wav,w64,aiff -i file:b.mkv \
          -copyts -filter_complex \
          [0:a:0]aresample=48000,aresample=async=1:first_pts=120000,\
          aformat=sample_fmts=flt:channel_layouts=stereo,apad[a0];\
@@ -513,6 +540,9 @@ fn broken_and_missing_files_say_why() {
     for file in [&broken, &sound, &dir.path().join("nowhere.mkv")] {
         let error = first(file).unwrap_err().to_string();
         assert!(!error.contains("no error message"), "{error}");
+        // It is logged.
+        let folder = dir.path().to_str().unwrap();
+        assert!(!error.contains(folder), "{error}");
     }
     assert!(media.probe(&broken, &Halt::default()).is_err());
     assert!(
@@ -896,6 +926,15 @@ fn odd_files_say_what_they_are() {
         std::fs::write(&file, list).unwrap();
         assert!(probe(&file).is_err(), "{name}");
     }
+    // Nor does one of files, which would show another film under its name.
+    let file = dir.path().join("list.mpg");
+    std::fs::write(&file, "ffconcat version 1.0\nfile plain.mp4\n").unwrap();
+    assert!(probe(&file).is_err());
+    // A film with the name of many pictures is itself.
+    make("a1.jpg", "-f lavfi -i color=red:size=32x32 -frames:v 1");
+    let file = dir.path().join("a%d.jpg");
+    std::fs::copy(&plain, &file).unwrap();
+    assert_eq!(size(&file), (160, 120));
 }
 
 #[test]
