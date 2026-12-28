@@ -8,9 +8,11 @@
 //! Another argument is a part of the names of the images to make.
 
 use deck_core::accent::Accent;
+use deck_core::media::SourceKind;
+use deck_core::paths::Paths;
 use deck_core::settings::{Appearance, Theme};
 use deck_songs::service::QUESTION_VERSION;
-use deck_songs::{MusicProvider, ServiceError, SongSettings, fake};
+use deck_songs::{History, MusicProvider, ServiceError, Song, SongSettings, fake};
 use gpui_kit::base::Root;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{App, AppContext as _, HeadlessAppContext, Pixels, Size, Window, px, size};
@@ -25,18 +27,20 @@ use rizzy_deck::songs::SongView;
 use std::error::Error;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 type Outcome<T = ()> = Result<T, Box<dyn Error>>;
 
 const WINDOW: Size<Pixels> = size(px(1080.0), px(800.0));
 const NARROW: Size<Pixels> = size(px(520.0), px(900.0));
+const SMALL: Size<Pixels> = size(px(560.0), px(620.0));
 
 fn main() -> Outcome {
     let out = std::env::args_os().nth(1);
     let out = PathBuf::from(out.unwrap_or_else(|| "docs/screenshots".into()));
     std::fs::create_dir_all(&out)?;
     let folder = tempfile::tempdir()?;
+    remember(folder.path())?;
     let headless = Headless::start(folder.path())?;
     let settings = headless.services.settings.clone();
     let look = |theme, accent| {
@@ -84,6 +88,26 @@ fn main() -> Outcome {
     songs.answer([Err(ServiceError::Offline("x".into()))]);
     popup(&mut cx, &out, "song-offline", &[], begin)?;
 
+    for (index, (_, artist, _, hue, _)) in HEARD.iter().enumerate() {
+        if let Some(hue) = hue {
+            songs.put_picture_at(&address(index, artist), rings(*hue)?);
+        }
+    }
+    let service_now = headless.services.songs.clone();
+    history(&mut cx, &out, "songs-page", WINDOW, |_, _| {})?;
+    history(&mut cx, &out, "songs-page-menu", WINDOW, |window, cx| {
+        window.right_click(("song", 2usize), cx);
+    })?;
+    let find = |_: &mut Window, _: &mut App| {
+        songs.know(fake::song());
+        service_now.recognize(SongJob::default());
+    };
+    history(&mut cx, &out, "songs-page-found", WINDOW, find)?;
+    history(&mut cx, &out, "songs-page-narrow", SMALL, find)?;
+    songs.take_time(true);
+    history(&mut cx, &out, "songs-page-listening", WINDOW, find)?;
+    songs.take_time(false);
+
     page(&mut cx, &out, "songs-providers", WINDOW, |_, _| {})?;
     page(
         &mut cx,
@@ -105,6 +129,7 @@ fn main() -> Outcome {
     cx.run_until_parked();
     songs.know(fake::song());
     popup(&mut cx, &out, "song-found-light", &[], begin)?;
+    history(&mut cx, &out, "songs-page-light", WINDOW, |_, _| {})?;
     page(&mut cx, &out, "songs-providers-light", WINDOW, |_, _| {})
 }
 
@@ -135,6 +160,80 @@ fn cover() -> Outcome<Vec<u8>> {
     });
     let mut file = std::io::Cursor::new(Vec::new());
     picture.write_to(&mut file, image::ImageFormat::Jpeg)?;
+    Ok(file.into_inner())
+}
+
+/// Made-up songs: title, artist, album, the color of the cover if there is one, and how many hours ago.
+const HEARD: [(&str, &str, &str, Option<f32>, u64); 9] = [
+    ("Harbour Lights", "The Example", "Tides", Some(0.55), 0),
+    ("Nine Doors", "Ada Quill", "Rooms", Some(0.05), 1),
+    ("Slow Copper", "Nobody & Sons", "", None, 2),
+    ("Glass Orchard", "Ada Quill", "Rooms", Some(0.3), 26),
+    ("Winter Ferry", "The Example", "Tides", Some(0.62), 27),
+    (
+        "Paper Moon Station",
+        "Ines Marlow",
+        "Night Trains",
+        Some(0.75),
+        28,
+    ),
+    ("Low Sun", "Field Notes", "Long Way", Some(0.12), 75),
+    (
+        "Seven Umbrellas",
+        "Ines Marlow",
+        "Night Trains",
+        Some(0.9),
+        76,
+    ),
+    (
+        "Kitchen Radio",
+        "Nobody & Sons",
+        "Small Hours",
+        Some(0.45),
+        77,
+    ),
+];
+
+fn address(index: usize, artist: &str) -> String {
+    let artist = artist.to_lowercase().replace([' ', '&'], "-");
+    format!("https://images.example.com/{artist}-{index}.jpg")
+}
+
+/// Writes a history with them.
+fn remember(folder: &Path) -> Outcome {
+    let folder = Paths::with_root(folder).data_dir.join("songs");
+    let mut history = History::open(folder, true, 500).history;
+    let now = SystemTime::now();
+    for (index, (title, artist, album, hue, hours)) in HEARD.iter().enumerate().rev() {
+        let mut song = Song::new(*title, *artist);
+        song.album = (!album.is_empty()).then(|| (*album).to_owned());
+        song.year = (!album.is_empty()).then(|| "2026".to_owned());
+        song.pictures.cover = hue.map(|_| address(index, artist));
+        let source = match index % 4 {
+            2 => SourceKind::Microphone,
+            _ => SourceKind::SystemAudio,
+        };
+        let time = now - Duration::from_secs(hours * 3600 + 60 * index as u64);
+        history.add(song, source, time).1?;
+    }
+    Ok(())
+}
+
+/// A made-up cover: rings of one color.
+fn rings(hue: f32) -> Outcome<Vec<u8>> {
+    let color = |light: f32| {
+        let part = |offset: f32| {
+            let wave = ((hue + offset) * std::f32::consts::TAU).cos();
+            ((light + 0.25 * wave) * 255.0).clamp(0.0, 255.0) as u8
+        };
+        image::Rgb([part(0.0), part(0.67), part(0.33)])
+    };
+    let picture = image::RgbImage::from_fn(200, 200, |x, y| {
+        let far = (x as f32 - 70.0).hypot(y as f32 - 130.0);
+        color(0.3 + 0.1 * (far / 28.0).floor() % 0.5)
+    });
+    let mut file = std::io::Cursor::new(Vec::new());
+    picture.write_to(&mut file, image::ImageFormat::Png)?;
     Ok(file.into_inner())
 }
 
@@ -187,6 +286,18 @@ fn popup(
     Ok(())
 }
 
+/// The page Songs.
+fn history(
+    cx: &mut HeadlessAppContext,
+    out: &Path,
+    name: &str,
+    size: Size<Pixels>,
+    act: impl FnOnce(&mut Window, &mut App),
+) -> Outcome {
+    open(cx, out, name, "songs", size, act)
+}
+
+/// The settings about songs.
 fn page(
     cx: &mut HeadlessAppContext,
     out: &Path,
@@ -194,10 +305,21 @@ fn page(
     size: Size<Pixels>,
     act: impl FnOnce(&mut Window, &mut App),
 ) -> Outcome {
+    open(cx, out, name, "settings", size, act)
+}
+
+fn open(
+    cx: &mut HeadlessAppContext,
+    out: &Path,
+    name: &str,
+    id: &str,
+    size: Size<Pixels>,
+    act: impl FnOnce(&mut Window, &mut App),
+) -> Outcome {
     if !is_wanted(name) {
         return Ok(());
     }
-    let entry = pages::find("settings").ok_or("no settings page")?;
+    let entry = pages::find(id).ok_or("no such page")?;
     let mut main = None;
     let window = cx.open_window(size, |window, cx: &mut App| {
         let view = cx.new(|cx| MainWindow::new(entry, window, cx));
@@ -207,7 +329,7 @@ fn page(
     let (main, window) = (main.ok_or("no window")?, window.into());
     let settle = |cx: &mut HeadlessAppContext| -> Outcome {
         // Lets what other threads do arrive.
-        for _ in 0..10 {
+        for _ in 0..40 {
             std::thread::sleep(Duration::from_millis(20));
             cx.run_until_parked();
             cx.update_window(window, |_, window, cx| window.render_frame(cx))?;
