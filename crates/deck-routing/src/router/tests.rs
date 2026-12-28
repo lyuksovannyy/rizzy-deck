@@ -2082,3 +2082,21 @@ mod taps {
         assert_eq!(router.shutdown(), []);
     }
 }
+
+/// Nobody looks at processes before the default rules are on, and a channel that is gone is no problem.
+#[test]
+fn default_rules_are_quiet() {
+    let fake = Fake::new();
+    let game = with_a_game(&fake);
+    let router = start(&fake, RoutingConfig::default());
+    assert_eq!(fake.device_of(game), ["speakers"], "nobody has said yes");
+    assert!(fake.processes.looks.lock().is_empty());
+    reconfigure(&router, |config| config.default_rules.enabled = Some(true));
+    eventually(|| fake.device_of(game) == ["test.channel.game"]);
+    let steam = &crate::defaults::default_rule("game.steam").unwrap().id;
+    assert_eq!(router.why(), [(game, RuleOwner::Default(steam))].into());
+    reconfigure(&router, |config| config.channels.retain(|c| c.id != "game"));
+    eventually(|| fake.device_of(game) == ["speakers"]);
+    assert!(router.failures().is_empty(), "{:?}", router.failures());
+    assert!(router.why().is_empty());
+}

@@ -1,5 +1,6 @@
 //! The settings of the routing engine.
 
+use crate::defaults::{ActiveDefault, DefaultRules};
 use crate::device::DeviceSpec;
 use crate::graph::Direction;
 use crate::route::{AudioRoute, MixerPath, RouteDestination, RouteMaster};
@@ -68,6 +69,8 @@ pub struct RoutingConfig {
     pub microphone_source: Option<String>,
     /// Rules, in order of precedence.
     pub rules: Vec<RoutingRule>,
+    /// What the user has decided about the [`default_rules`](crate::default_rules), which come after those.
+    pub default_rules: DefaultRules,
     /// Send what every application plays to the microphone as well.
     pub auto_capture: bool,
     /// Give the deck's microphone to every application that records, besides its own source.
@@ -143,6 +146,7 @@ impl Default for RoutingConfig {
             microphone_sink: None,
             microphone_source: None,
             rules: Vec::new(),
+            default_rules: DefaultRules::default(),
             auto_capture: false,
             auto_streaming: false,
             routes: Vec::new(),
@@ -325,6 +329,14 @@ impl RoutingConfig {
             .collect()
     }
 
+    /// The rules that come with the program, as far as they are in effect.
+    pub fn active_defaults(&self) -> Vec<ActiveDefault> {
+        match self.enabled {
+            true => self.default_rules.active(),
+            false => Vec::new(),
+        }
+    }
+
     /// Adds the devices of the routes that are on.
     fn route_specs(
         &self,
@@ -499,6 +511,11 @@ impl Section for RoutingConfig {
             new("rules", "Routing rules", SettingKind::Entries)
                 .with_description("Which application plays into which channel.")
                 .with_keywords(["application", "spotify", "move"]),
+            new("default_rules", "Default rules", SettingKind::Entries)
+                .with_description(
+                    "Rules that come with Rizzy Deck, for games, browsers, music and calls.",
+                )
+                .with_keywords(["application", "steam", "launcher", "discord"]),
             toggle("auto_capture", "Share all applications")
                 .with_description("Send the sound of every application to the virtual microphone.")
                 .with_keywords(["auto capture"]),
@@ -629,7 +646,7 @@ mod tests {
             node.media_name = title.into();
             node.media_role = role.into();
             let families = Default::default();
-            let decision = decide(&graph, &families, &config.active_rules(), 0, resolve);
+            let decision = decide(&graph, &families, &config.active_rules(), &[], 0, resolve);
             let planned = decision.planned.iter();
             let steps: Vec<_> = planned.map(|r| (r.device.0, r.mode)).collect();
             (steps, decision.why.get(&id).copied())

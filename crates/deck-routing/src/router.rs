@@ -536,8 +536,8 @@ impl Router {
         self.inner.wake();
     }
 
-    /// The rule of [`RoutingConfig::rules`] that has put a stream where it plays or records, or that
-    /// leaves it where the system puts it. Returns at once.
+    /// The rule that has put a stream where it plays or records, or that leaves it where the system puts it: one
+    /// of [`RoutingConfig::rules`], or of the [`default_rules`](crate::default_rules). Returns at once.
     ///
     /// A stream is not in here if no rule is about it, or if something else comes first: an
     /// [`AudioRoute`], or somebody who has moved it, here or in the mixer of the system. Rules that copy
@@ -1316,10 +1316,22 @@ impl Inner {
         rules.retain(|active| active.rule.enabled);
         self.check_rules(&graph, config, &mut rules, state);
         let own = std::process::id();
-        let families = self.families_for(&graph, &rules);
-        let mut decision = decide(&graph, &families, &rules, own, |device, direction| {
-            resolve(&graph, config, state, device, direction)
-        });
+        let mut defaults = config.active_defaults();
+        if !self.backend.capabilities().move_playback {
+            // Nobody has asked for them, so that is no failure.
+            defaults.clear();
+        }
+        let is_for_games = (rules.iter()).any(|active| active.rule.kind() == RuleKind::Launcher)
+            || (defaults.iter()).any(|active| active.rule.kind() == RuleKind::Launcher);
+        let families = self.families_for(&graph, is_for_games);
+        let mut decision = decide(
+            &graph,
+            &families,
+            &rules,
+            &defaults,
+            own,
+            |device, direction| resolve(&graph, config, state, device, direction),
+        );
         self.plan_direct_recorders(&graph, config, state, &mut decision);
         let planned_moves = decision.planned.into_iter();
         let (mut moves, copies): (Vec<_>, Vec<_>) =
@@ -1353,9 +1365,8 @@ impl Inner {
         finished
     }
 
-    /// What the applications were started by, if there is a rule that wants to know.
-    fn families_for(&self, graph: &Graph, rules: &[ActiveRule]) -> StreamFamilies {
-        let is_wanted = (rules.iter()).any(|active| active.rule.kind() == RuleKind::Launcher);
+    /// What the applications were started by, if a rule wants to know.
+    fn families_for(&self, graph: &Graph, is_wanted: bool) -> StreamFamilies {
         let mut families = self.families.lock();
         families.remember(is_wanted);
         match is_wanted {
