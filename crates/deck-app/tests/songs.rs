@@ -13,8 +13,8 @@ use deck_songs::{Answer, History, ServiceError, Song, SongSettings, SoundError, 
 use gpui_kit::base::Root;
 use gpui_kit::test::{TestEventExt as _, TestWindowExt as _};
 use gpui_kit::{
-    AnyWindowHandle, App, AppContext as _, Entity, MouseButton, TestAppContext, VisualTestContext,
-    Window, px, size,
+    AnyWindowHandle, App, AppContext as _, ElementId, Entity, MouseButton, TestAppContext,
+    VisualTestContext, Window, px, size,
 };
 use menu::Menus;
 use rizzy_deck::mod_key;
@@ -135,7 +135,7 @@ impl<'a> Test<'a> {
     }
 
     /// What an element says.
-    fn label(&mut self, window: AnyWindowHandle, id: &'static str) -> Option<String> {
+    fn label(&mut self, window: AnyWindowHandle, id: impl Into<ElementId>) -> Option<String> {
         self.act(window, |window, _| {
             let found = window.try_find(id)?;
             found.label().map(str::to_owned)
@@ -161,6 +161,13 @@ impl<'a> Test<'a> {
         body.unwrap()
     }
 
+    /// Waits until this many songs are in the history, which is a moment after the result.
+    fn remembers(&mut self, count: usize) {
+        let songs = self.app.services.songs.clone();
+        self.until("the history", |_| songs.history().len() == count);
+    }
+
+    /// The history on the disk.
     fn history(&self) -> History {
         let folder = self.folder.path();
         let paths = deck_core::paths::Paths::with_root(folder);
@@ -321,6 +328,7 @@ fn the_song_is_shown_with_everything_about_it(cx: &mut TestAppContext) {
         "it is off"
     );
 
+    stage.remembers(1);
     let history = stage.history();
     let [entry] = history.entries() else {
         panic!("{} entries", history.entries().len());
@@ -504,6 +512,7 @@ fn a_result_that_nobody_looks_at_is_a_notification(cx: &mut TestAppContext) {
         body,
         "The Example & Nobody\nPaper Boats - Single \u{b7} 2026"
     );
+    stage.remembers(1);
     assert_eq!(stage.history().entries().len(), 1);
     assert_eq!(stage.state(), SongState::Idle, "it was told");
     assert!(shown(stage.cx).is_none());
@@ -665,6 +674,7 @@ fn the_history_follows_its_settings(cx: &mut TestAppContext) {
     let window = stage.found();
     stage.press(window, "escape");
     stage.gone();
+    stage.remembers(1);
     let paths = deck_core::paths::Paths::with_root(stage.folder.path());
     let file = paths.data_dir.join("songs/history.json");
     assert!(file.exists());
@@ -691,6 +701,8 @@ fn the_yes_can_be_given_and_taken_back_in_the_settings(cx: &mut TestAppContext) 
     let settings: AnyWindowHandle = settings.into();
     let state = stage.label(settings, "song-service-state").unwrap();
     assert!(state.ends_with("Not allowed"), "{state}");
+    let credits = [0usize, 1].map(|part| stage.label(settings, ("song-credits", part)).unwrap());
+    assert_eq!(credits.join("\n\n"), deck_songs::NOTICE_SUMMARY);
     stage.click(settings, "song-service");
     let window = stage.window_with("the question", |state| *state == SongState::Question);
     stage.click(window, "song-allow");
@@ -942,7 +954,7 @@ fn a_recognition_goes_on_without_the_page(cx: &mut TestAppContext) {
     // In the window, where the user is.
     let service = stage.app.services.songs.clone();
     stage.until("the end", |_| service.state() == SongState::Idle);
-    assert_eq!(service.history().len(), 1);
+    stage.remembers(1);
     // The page has the song, and nothing on top of it.
     let (page, window) = stage.page();
     stage.titles_are(&page, &["Paper Boats (feat. Nobody)"]);

@@ -7,7 +7,7 @@ use super::layout;
 use super::linked::{self, DeviceSetting, Owner};
 use super::music_providers::{self, ProviderList};
 use super::rates::RateSources;
-use super::song_service::SongService;
+use super::song_service::{SongCredits, SongService};
 use super::typing::{self, TypingSetup};
 use crate::commands::TOGGLE_PALETTE;
 use crate::services::songs::{self, ACCEPTED, PROVIDERS, SOURCE};
@@ -144,6 +144,8 @@ pub struct SettingControl {
     setup: Option<Entity<TypingSetup>>,
     /// Where the exchange rates come from, for the switch that allows them.
     rates: Option<Entity<RateSources>>,
+    /// Who is credited for the recognition of songs, for the setting that allows it.
+    credits: Option<Entity<SongCredits>>,
 }
 
 /// See [`SettingControl::shown`].
@@ -248,6 +250,7 @@ impl SettingControl {
             setup
         });
         let rates = (setting.id == DOWNLOAD_RATES).then(|| cx.new(RateSources::new));
+        let credits = (setting.id == ACCEPTED).then(|| cx.new(|_| SongCredits));
         Self {
             setting,
             values,
@@ -260,6 +263,7 @@ impl SettingControl {
             layouts: None,
             setup,
             rates,
+            credits,
         }
     }
 
@@ -569,6 +573,9 @@ impl SettingControl {
     pub(super) fn below(&self, cx: &App) -> Option<AnyView> {
         if let Some(rates) = &self.rates {
             return Some(rates.clone().into());
+        }
+        if let Some(credits) = &self.credits {
+            return Some(credits.clone().into());
         }
         let setup = self.setup.as_ref()?;
         (!setup.read(cx).is_empty()).then(|| setup.clone().into())

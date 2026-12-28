@@ -3,12 +3,12 @@
 //! There is no switch, as a yes needs the text that says who gets what. The button opens the same question
 //! as the first recognition.
 //!
-//! The short notice about where the method comes from (`crates/deck-songs/data/NOTICE.txt`) belongs below
-//! this, once there is one.
+//! [`SongCredits`] is below it: who has no part in this app, and where the method comes from.
 
 use crate::services::{Request, Services, songs};
-use crate::theme::{ActiveTokens as _, u};
+use crate::theme::{ActiveTokens as _, text, u};
 use crate::ui::Named as _;
+use deck_songs::NOTICE_SUMMARY;
 use deck_songs::service::QUESTION_VERSION;
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::Sizable as _;
@@ -61,5 +61,30 @@ impl Render for SongService {
                     Services::global(cx).request(Request::AskAboutSongs);
                 }),
             })
+    }
+}
+
+/// The notice about Shazam and the credits, in short.
+pub(super) struct SongCredits;
+
+impl Render for SongCredits {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let paragraphs = NOTICE_SUMMARY.split("\n\n").enumerate();
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(u(8.0))
+            .text_size(u(text::SMALL))
+            .line_height(u(16.0))
+            .text_color(cx.tokens().text_tertiary)
+            .children(paragraphs.map(|(index, paragraph)| {
+                div()
+                    .id(("song-credits", index))
+                    .role(Role::Label)
+                    .aria_label(paragraph)
+                    .test_support()
+                    .child(paragraph)
+            }))
     }
 }
