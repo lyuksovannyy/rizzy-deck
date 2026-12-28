@@ -19,6 +19,9 @@ pub struct FakeReader(Arc<Mutex<State>>);
 struct State {
     /// `None` while the program is not installed.
     ready: Option<Vec<Tag>>,
+    /// The languages that the system can read itself.
+    of_system: Vec<Tag>,
+    finds_languages: bool,
     lines: Vec<Line>,
     error: Option<OcrError>,
     is_held: bool,
@@ -37,6 +40,14 @@ impl FakeReader {
     /// Installs the program with the data for these languages, in place of what there was.
     pub fn install(&self, languages: &[&str]) {
         lock(&self.0).ready = Some(languages.iter().map(|tag| Tag::new(tag)).collect());
+    }
+
+    /// Makes it a system that reads these languages itself, as Windows does, whether or not the program is
+    /// installed. With `finds_languages` nobody has to say which one a text is in.
+    pub fn add_system(&self, languages: &[&str], finds_languages: bool) {
+        let mut state = lock(&self.0);
+        state.of_system = languages.iter().map(|tag| Tag::new(tag)).collect();
+        state.finds_languages = finds_languages;
     }
 
     /// Removes the program with everything.
@@ -111,16 +122,24 @@ fn missing(languages: &[Tag]) -> OcrError {
 }
 
 impl TextReader for FakeReader {
-    fn engine(&self) -> Engine {
-        Engine::Tesseract
-    }
-
     fn status(&self) -> Result<EngineStatus, OcrError> {
-        let ready = lock(&self.0).ready.clone();
+        let state = lock(&self.0);
+        let mut engines = Vec::new();
+        if !state.of_system.is_empty() {
+            engines.push((Engine::Windows, None));
+        }
+        if state.ready.is_some() {
+            engines.push((Engine::Tesseract, Some("5.5".into())));
+        }
+        if engines.is_empty() {
+            return Err(missing(&[]));
+        }
+        let mut ready = state.of_system.clone();
+        ready.extend(state.ready.iter().flatten().cloned());
         Ok(EngineStatus {
-            engine: Engine::Tesseract,
-            version: Some("5.5".into()),
-            ready: ready.ok_or_else(|| missing(&[]))?,
+            engines,
+            ready,
+            finds_languages: state.finds_languages,
         })
     }
 
@@ -130,8 +149,9 @@ impl TextReader for FakeReader {
         languages: &Languages,
         cancel: &Cancel,
     ) -> Result<TextResult, OcrError> {
-        let Languages::Chosen(wanted) = languages else {
-            return Err(OcrError::NoLanguageChosen);
+        let wanted = match languages {
+            Languages::Chosen(wanted) => wanted.clone(),
+            Languages::Automatic => Vec::new(),
         };
         let size = (picture.width(), picture.height());
         lock(&self.0).read.push((size, wanted.clone()));
@@ -148,7 +168,10 @@ impl TextReader for FakeReader {
         }
         let (used, left_out): (Vec<Tag>, Vec<Tag>) =
             (wanted.iter().cloned()).partition(|tag| status.state(tag) == LanguageState::Ready);
-        if used.is_empty() {
+        if wanted.is_empty() && !status.finds_languages {
+            return Err(OcrError::NoLanguageChosen);
+        }
+        if used.is_empty() && !wanted.is_empty() {
             return Err(OcrError::LanguageMissing {
                 how_to_get: advice(&left_out, true),
                 languages: left_out,
@@ -159,7 +182,7 @@ impl TextReader for FakeReader {
             (tag, state)
         });
         Ok(TextResult {
-            engine: Engine::Tesseract,
+            engines: status.engines.iter().map(|(engine, _)| *engine).collect(),
             lines: state.lines.clone(),
             used,
             left_out: left_out.collect(),

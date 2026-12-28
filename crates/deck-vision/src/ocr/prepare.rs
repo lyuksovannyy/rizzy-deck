@@ -58,6 +58,15 @@ pub(super) fn prepare(mut grey: GrayImage) -> Result<Prepared, OcrError> {
         grey = imageops::resize(&grey, width, height, FilterType::CatmullRom);
     }
     let grey = with_border(&grey, BORDER, ground);
+    Ok(Prepared {
+        png: encode(&grey)?.into(),
+        scale,
+        size,
+    })
+}
+
+/// The picture as a PNG file.
+pub(super) fn encode(grey: &GrayImage) -> Result<Vec<u8>, OcrError> {
     let mut png = Vec::new();
     PngEncoder::new_with_quality(&mut png, CompressionType::Fast, PngFilter::Up)
         .write_image(
@@ -66,12 +75,72 @@ pub(super) fn prepare(mut grey: GrayImage) -> Result<Prepared, OcrError> {
             grey.height(),
             ExtendedColorType::L8,
         )
-        .map_err(|error| failed(error.to_string()))?;
-    Ok(Prepared {
-        png: png.into(),
-        scale,
+        .map_err(|error| OcrError::Failed {
+            detail: error.to_string(),
+        })?;
+    Ok(png)
+}
+
+/// A picture for the services of the systems, which see for themselves what is dark and what is light, but
+/// miss small letters and those at the edge.
+#[cfg(any(windows, target_os = "macos", test))]
+pub(super) struct Fitted {
+    /// The picture with its border.
+    pub grey: GrayImage,
+    /// How much larger it is than the original, in each direction.
+    scale: (f64, f64),
+    size: (u32, u32),
+}
+
+/// Makes a small picture larger, and one that is too large with its border as small as it has to be.
+#[cfg(any(windows, target_os = "macos", test))]
+pub(super) fn fit(mut grey: GrayImage, longest: u32) -> Fitted {
+    let size = grey.dimensions();
+    let ground = median(grey.as_raw().iter().copied());
+    let most = longest.saturating_sub(2 * BORDER).max(1);
+    let side = size.0.max(size.1);
+    let is_small = u64::from(size.0) * u64::from(size.1) <= 2_000_000;
+    let (width, height) = if side > most {
+        let fitted = |of: u32| (u64::from(of) * u64::from(most) / u64::from(side)).max(1) as u32;
+        (fitted(size.0), fitted(size.1))
+    } else if is_small && side * 2 <= most {
+        (size.0 * 2, size.1 * 2)
+    } else {
+        size
+    };
+    if (width, height) != size {
+        grey = imageops::resize(&grey, width, height, FilterType::CatmullRom);
+    }
+    Fitted {
+        grey: with_border(&grey, BORDER, ground),
+        scale: (
+            f64::from(width) / f64::from(size.0),
+            f64::from(height) / f64::from(size.1),
+        ),
         size,
-    })
+    }
+}
+
+#[cfg(any(windows, target_os = "macos", test))]
+impl Fitted {
+    /// Where something in this picture is in the original one.
+    pub fn original(&self, x: f64, y: f64, width: f64, height: f64) -> Area {
+        let place = |start: f64, length: f64, scale: f64, size: u32| {
+            let at = |place: f64| (place - f64::from(BORDER)) / scale;
+            // What is below zero becomes zero.
+            let from = (at(start).floor() as u32).min(size - 1);
+            let end = (at(start + length).ceil() as u32).clamp(from + 1, size);
+            (from, end - from)
+        };
+        let (x, width) = place(x, width, self.scale.0, self.size.0);
+        let (y, height) = place(y, height, self.scale.1, self.size.1);
+        Area {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
 }
 
 /// Puts everything on a white ground: how dark a pixel is then says how different it is from what is around
@@ -286,6 +355,34 @@ mod tests {
         assert_eq!(
             prepared.original(area(9999, 0, u32::MAX, 1)),
             area(99, 0, 1, 1)
+        );
+    }
+
+    #[test]
+    fn a_picture_fits_the_service_and_places_are_found_again() {
+        let area = |x, y, width, height| Area {
+            x,
+            y,
+            width,
+            height,
+        };
+        let small = fit(GrayImage::from_pixel(100, 50, Luma([200])), 4000);
+        assert_eq!(small.grey.dimensions(), (220, 120));
+        assert_eq!(small.grey.get_pixel(0, 0).0, [200]);
+        assert_eq!(small.original(30.0, 50.0, 20.0, 10.5), area(10, 20, 10, 6));
+        assert_eq!(small.original(0.0, 0.0, 999.0, 999.0), area(0, 0, 100, 50));
+        assert_eq!(small.original(-5.0, 500.0, 1.0, 1.0), area(0, 49, 1, 1));
+        let same = fit(GrayImage::new(2000, 1500), 4000);
+        assert_eq!(same.grey.dimensions(), (2020, 1520));
+        let large = fit(GrayImage::new(5000, 100), 1020);
+        assert_eq!(large.grey.dimensions(), (1020, 40));
+        assert_eq!(
+            large.original(110.0, 10.0, 100.0, 20.0),
+            area(500, 0, 500, 100)
+        );
+        assert_eq!(
+            fit(GrayImage::new(5000, 1), 1020).grey.dimensions(),
+            (1020, 21)
         );
     }
 

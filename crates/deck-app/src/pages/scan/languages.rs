@@ -11,7 +11,7 @@ use crate::ui::{
 };
 use crate::{bridge, builtin_keys};
 use deck_vision::language::{Language, Tag, suggestions};
-use deck_vision::ocr::{self, EngineStatus, LanguageState, OcrError};
+use deck_vision::ocr::{self, Engine, EngineStatus, LanguageState, OcrError};
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -228,6 +228,16 @@ impl LanguageList {
         cx.notify();
     }
 
+    /// Whether Tesseract is there. Windows and macOS read some languages without it.
+    fn has_tesseract(&self) -> bool {
+        matches!(&self.known, Known::Status(status) if status.has(Engine::Tesseract))
+    }
+
+    /// Whether a text can be read without a choice.
+    fn finds_languages(&self) -> bool {
+        matches!(&self.known, Known::Status(status) if status.finds_languages)
+    }
+
     fn state(&self, tag: &Tag) -> Option<LanguageState> {
         match &self.known {
             Known::Status(status) => Some(status.state(tag)),
@@ -290,7 +300,7 @@ impl LanguageList {
     /// Those of `tags` that are missing and can be downloaded, and how large they are together. Without
     /// Tesseract itself they are of no use.
     fn offered(&self, tags: &[Tag], cx: &App) -> Option<(Vec<Tag>, u64)> {
-        if !matches!(self.known, Known::Status(_)) {
+        if !self.has_tesseract() {
             return None;
         }
         let scan = &Services::global(cx).scan;
@@ -351,8 +361,7 @@ impl LanguageList {
         if self.missing(tag).is_empty() {
             return None;
         }
-        let is_installed = matches!(self.known, Known::Status(_));
-        ocr::advice(tag, is_installed).command
+        ocr::advice(tag, self.has_tesseract()).command
     }
 
     fn menu(this: &Entity<Self>, tag: &Tag, menu: PopupMenu, cx: &App) -> PopupMenu {
@@ -515,7 +524,8 @@ impl LanguageList {
             Known::Problem { reason, .. } => ("Text cannot be read".to_owned(), reason.to_string()),
             Known::Status(_) if !missing.is_empty() => {
                 let title = format!("The data to read {} is not installed.", names_of(&missing));
-                (title, ocr::advice(&missing, true).to_string())
+                let advice = ocr::advice(&missing, self.has_tesseract());
+                (title, advice.to_string())
             }
             Known::Status(_) if self.chosen.is_empty() && self.asked.is_some() => {
                 let title = "Choose the languages to read first.";
@@ -707,12 +717,7 @@ impl LanguageList {
     fn about(&self) -> String {
         let mut about = match &self.known {
             Known::Status(status) => {
-                let version = status.version.as_deref();
-                let version = version.map_or_else(String::new, |version| format!(" {version}"));
-                format!(
-                    "Read with {}{version}, on this computer.",
-                    status.engine.name()
-                )
+                format!("Read with {}, on this computer.", status.engine_names())
             }
             Known::Nothing => "Looking for what is installed\u{2026}".to_owned(),
             Known::Problem { .. } => String::new(),
@@ -771,7 +776,15 @@ impl Render for LanguageList {
                         .px(u(ROW_INSET))
                         .py(u(8.0))
                         .text_color(tokens.text_secondary)
-                        .child("None yet. A text is read only in the languages that you choose."),
+                        .child(match self.finds_languages() {
+                            true => {
+                                "None chosen. Texts are read in the language of your system, or in the \
+                                 one that they seem to be in."
+                            }
+                            false => {
+                                "None yet. A text is read only in the languages that you choose."
+                            }
+                        }),
                 )
             })
             .children(suggestion)

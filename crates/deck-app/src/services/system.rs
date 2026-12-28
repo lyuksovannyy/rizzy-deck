@@ -20,7 +20,7 @@ use deck_input::layouts::LayoutBackend;
 use deck_input::{InputSimulator, SimulatorOptions, TextOptions, WindowWatcher};
 use deck_recorder::{Ffmpeg, RecorderError, RecorderSettings};
 use deck_routing::{RouterOptions, RoutingBackend};
-use deck_vision::ocr::{Tesseract, TextReader};
+use deck_vision::ocr::{Readers, TextReader};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -203,7 +203,7 @@ impl Backends {
                     cache_dir,
                     ..
                 } = &scan_paths;
-                Ok(Arc::new(Tesseract::new().with_folders(data_dir, cache_dir)))
+                Ok(Arc::new(Readers::of_this_system(data_dir, cache_dir)))
             })),
             #[cfg(feature = "shazam")]
             songs: Some(SongBackend::system()),

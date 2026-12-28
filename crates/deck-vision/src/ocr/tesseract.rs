@@ -11,7 +11,8 @@ use super::prepare::{Prepared, prepare};
 use super::process::{Output, run};
 use super::tessdata::{self, DownloadError, Folders, SOURCE};
 use super::{
-    Engine, EngineStatus, LanguageState, Languages, OcrError, TextReader, TextResult, advice,
+    Engine, EngineStatus, LanguageState, Languages, OcrError, READ_LIMIT, TextReader, TextResult,
+    advice,
 };
 use crate::language::{Language, Tag};
 use crate::picture::Picture;
@@ -21,8 +22,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-/// How long reading may take.
-const READ_LIMIT: Duration = Duration::from_secs(30);
 /// How long a question about the program may take. The first one after a start reads from the disk.
 const ASK_LIMIT: Duration = Duration::from_secs(10);
 /// A word alone on its line that the program is less sure of was an icon or a line.
@@ -97,7 +96,7 @@ impl Tesseract {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(super) fn with_source(self, source: String) -> Self {
         Self {
             source: Some(source),
@@ -210,10 +209,6 @@ fn failure(output: &Output) -> OcrError {
 }
 
 impl TextReader for Tesseract {
-    fn engine(&self) -> Engine {
-        Engine::Tesseract
-    }
-
     fn status(&self) -> Result<EngineStatus, OcrError> {
         let cancel = Cancel::new();
         let installed = self.look(&[], &cancel)?;
@@ -221,9 +216,9 @@ impl TextReader for Tesseract {
         let program = &installed.program;
         let output = run(program, ["--version"], Arc::default(), deadline, &cancel)?;
         Ok(EngineStatus {
-            engine: Engine::Tesseract,
-            version: version(&output),
+            engines: vec![(Engine::Tesseract, version(&output))],
             ready: installed.ready(),
+            finds_languages: false,
         })
     }
 
@@ -239,7 +234,7 @@ impl TextReader for Tesseract {
         };
         let deadline = Instant::now() + READ_LIMIT;
         let installed = self.look(wanted, cancel)?;
-        let (used, left_out) = sort_out(wanted, &installed.ready())?;
+        let (used, left_out) = sort_out(wanted, &installed.ready(), true)?;
         let data = self.data_for(&used, &installed)?;
         let prepared = prepare(picture.grey())?;
         let pass = |page| {
@@ -260,7 +255,7 @@ impl TextReader for Tesseract {
             false => better(first, pass(Page::Blocks))?,
         };
         Ok(TextResult {
-            engine: Engine::Tesseract,
+            engines: vec![Engine::Tesseract],
             lines,
             used,
             left_out,
@@ -305,16 +300,18 @@ fn better(first: Vec<Line>, second: Result<Vec<Line>, OcrError>) -> Result<Vec<L
     }
 }
 
-/// The languages that can be read, and those that cannot.
+/// The languages that can be read, and those that cannot. An error if that is none, with how to get them;
+/// that depends on whether Tesseract is there.
 #[expect(clippy::type_complexity, reason = "it is only taken apart")]
-fn sort_out(
+pub(super) fn sort_out(
     wanted: &[Tag],
     ready: &[Tag],
+    has_tesseract: bool,
 ) -> Result<(Vec<Tag>, Vec<(Tag, LanguageState)>), OcrError> {
     let status = EngineStatus {
-        engine: Engine::Tesseract,
-        version: None,
+        engines: Vec::new(),
         ready: ready.to_vec(),
+        finds_languages: false,
     };
     let (mut used, mut left_out) = (Vec::new(), Vec::new());
     for tag in wanted {
@@ -332,7 +329,7 @@ fn sort_out(
     Err(match missing.is_empty() {
         true => OcrError::LanguageUnsupported(wanted.to_vec()),
         false => OcrError::LanguageMissing {
-            how_to_get: advice(&missing, true),
+            how_to_get: advice(&missing, has_tesseract),
             languages: missing,
         },
     })
@@ -475,14 +472,15 @@ mod tests {
     #[test]
     fn languages_that_are_not_there_are_left_out() {
         let ready = tags(&["en", "de"]);
-        let (used, left_out) = sort_out(&tags(&["uk", "de", "tlh", "en", "de"]), &ready).unwrap();
+        let (used, left_out) =
+            sort_out(&tags(&["uk", "de", "tlh", "en", "de"]), &ready, true).unwrap();
         assert_eq!(used, tags(&["de", "en"]));
         let expected = [
             (Tag::new("uk"), LanguageState::Missing),
             (Tag::new("tlh"), LanguageState::Unsupported),
         ];
         assert_eq!(left_out, expected);
-        let error = sort_out(&tags(&["uk", "tlh"]), &ready).unwrap_err();
+        let error = sort_out(&tags(&["uk", "tlh"]), &ready, true).unwrap_err();
         assert!(
             matches!(&error, OcrError::LanguageMissing { languages, .. } if *languages == tags(&["uk"]))
         );
@@ -491,7 +489,7 @@ mod tests {
                 .to_string()
                 .starts_with("the data for Ukrainian is not installed: ")
         );
-        let error = sort_out(&tags(&["tlh"]), &ready).unwrap_err();
+        let error = sort_out(&tags(&["tlh"]), &ready, true).unwrap_err();
         assert_eq!(error.to_string(), "tlh cannot be read");
     }
 

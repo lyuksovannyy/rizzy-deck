@@ -8,14 +8,15 @@
 //! | [`codes`] | QR codes and barcodes, with nothing to install |
 //! | [`payload`] | What is in a code: a link, a password, a contact, a place, text and more |
 //! | [`language`] | The languages, by tag and by the names the engines have for them |
-//! | [`ocr`] | Text, through Tesseract; the recognition of Windows and macOS comes later |
+//! | [`ocr`] | Text, with what Windows and macOS have for it, and with Tesseract |
 //!
 //! Everything blocks, so call it from a worker thread. [`Cancel`] ends a call early.
 //!
 //! What was read is private: no type here shows it in its `Debug`, no error quotes it, and nothing
 //! is logged.
 
-#![forbid(unsafe_code)]
+// Only `ocr::macos` has some.
+#![deny(unsafe_code)]
 #![warn(missing_docs)]
 
 pub mod codes;

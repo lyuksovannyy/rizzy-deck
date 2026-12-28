@@ -1,4 +1,5 @@
-//! How to get Tesseract and its languages, for each system. The commands are only shown, never run.
+//! How to get Tesseract and its languages, for each system, and those of Windows itself. The commands are only
+//! shown, never run.
 //!
 //! The names of the packages are the same as in `scripts/setup.sh`.
 
@@ -70,6 +71,35 @@ impl System {
     }
 }
 
+/// The languages that Windows can read itself, once their packs are installed, by the names of these.
+#[rustfmt::skip]
+const PACKS: [(&str, &str); 30] = [
+    ("ar", "ar-SA"), ("bg", "bg-BG"), ("bs", "bs-LATN-BA"), ("cs", "cs-CZ"), ("da", "da-DK"), ("de", "de-DE"),
+    ("el", "el-GR"), ("en", "en-US"), ("es", "es-ES"), ("fi", "fi-FI"), ("fr", "fr-FR"), ("hr", "hr-HR"),
+    ("hu", "hu-HU"), ("it", "it-IT"), ("ja", "ja-JP"), ("ko", "ko-KR"), ("nb", "nb-NO"), ("nl", "nl-NL"),
+    ("pl", "pl-PL"), ("pt", "pt-PT"), ("ro", "ro-RO"), ("ru", "ru-RU"), ("sk", "sk-SK"), ("sl", "sl-SI"),
+    ("sr", "sr-CYRL-RS"), ("sr-Latn", "sr-LATN-RS"), ("sv", "sv-SE"), ("tr", "tr-TR"), ("zh-Hans", "zh-CN"),
+    ("zh-Hant", "zh-TW"),
+];
+
+/// The command that installs the packs, if Windows has one for each of the languages.
+fn packs(languages: &[Tag]) -> Option<Advice> {
+    let name = |tag: &Tag| PACKS.iter().find(|(own, _)| *own == tag.as_str());
+    let packs: Option<Vec<_>> = languages.iter().map(name).collect();
+    let packs = packs.filter(|packs| !packs.is_empty())?;
+    let commands: Vec<String> = (packs.iter())
+        .map(|(_, pack)| {
+            format!("Add-WindowsCapability -Online -Name \"Language.OCR~~~{pack}~0.0.1.0\"")
+        })
+        .collect();
+    Some(Advice {
+        command: Some(commands.join("; ")),
+        note: "Run it in PowerShell as administrator. Or add the language in the settings of \
+               Windows, under \"Time & language\"."
+            .into(),
+    })
+}
+
 /// How to get the data for these languages on this system, and Tesseract with it unless it
 /// `is_installed`. Languages that Tesseract does not know are left out.
 pub fn advice(languages: &[Tag], is_installed: bool) -> Advice {
@@ -113,6 +143,9 @@ fn advice_on(system: System, languages: &[Tag], is_installed: bool) -> Advice {
             note: String::new(),
         },
         System::Windows => {
+            if let Some(packs) = packs(languages) {
+                return packs;
+            }
             let names: Vec<&str> = languages.iter().map(Tag::name).collect();
             let names = match names.is_empty() {
                 true => "your languages".to_owned(),
@@ -196,6 +229,23 @@ mod tests {
             other.to_string(),
             "install Tesseract and its data for ukr and deu with the package manager of your system"
         );
+    }
+
+    #[test]
+    fn windows_has_packs_for_some_languages() {
+        let packs = command(System::Windows, &["de", "zh"], false);
+        assert_eq!(
+            packs,
+            "Add-WindowsCapability -Online -Name \"Language.OCR~~~de-DE~0.0.1.0\"; \
+             Add-WindowsCapability -Online -Name \"Language.OCR~~~zh-CN~0.0.1.0\""
+        );
+        // One of them has none, so another program has to read it, which can read the other as well.
+        assert!(command(System::Windows, &["de", "uk"], false).starts_with("winget"));
+        assert!(command(System::Windows, &[], false).starts_with("winget"));
+        for (own, pack) in PACKS {
+            assert_eq!(Tag::new(own).as_str(), own);
+            assert_eq!(Tag::new(pack).as_str(), own);
+        }
     }
 
     #[test]

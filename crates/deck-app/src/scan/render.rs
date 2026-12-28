@@ -63,7 +63,9 @@ impl ScanView {
             Wanted::Text => {
                 let about = match &self.session.text {
                     TextState::Read { result, .. } => {
-                        format!("{} \u{b7} {}", names_of(&result.used), result.engine.name())
+                        let parts = [names_of(&result.used), result.engine_names()];
+                        let parts = parts.into_iter().filter(|part| !part.is_empty());
+                        parts.collect::<Vec<_>>().join(" \u{b7} ")
                     }
                     _ => names_of(&self.session.languages),
                 };

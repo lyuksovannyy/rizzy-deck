@@ -230,7 +230,7 @@ mod tests {
     #[test]
     fn languages_that_were_left_out_are_named() {
         let read = |left_out: &[(&str, LanguageState)]| TextResult {
-            engine: Engine::Tesseract,
+            engines: vec![Engine::Tesseract],
             lines: Vec::new(),
             used: Vec::new(),
             left_out: (left_out.iter())
