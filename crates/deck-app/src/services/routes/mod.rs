@@ -118,6 +118,9 @@ pub struct RouteInfo {
     pub health: RouteHealth,
     /// Something the user may not want, although it works.
     pub warning: Option<String>,
+    /// Why the effects of the App Router are not heard on it, although there are some. It is in
+    /// [`Self::warning`], too.
+    pub effects_problem: Option<String>,
     /// What applications call the virtual microphone, if that is the destination.
     pub microphone: Option<String>,
 }
@@ -321,15 +324,17 @@ impl Routes {
         let problems = lock(&self.0.problems).clone();
         let info = |route: &AudioRoute| {
             let status = statuses.remove(&route.id).unwrap_or_default();
+            let effects_problem = problems.effects.get(&route.id).cloned();
             RouteInfo {
                 title: route.title(&config),
                 source: route.source_label(&config),
                 destination: route.destination_label(),
                 health: health(route, &status, problems.routes.get(&route.id)),
-                warning: match (status.warning, problems.effects.get(&route.id)) {
+                warning: match (status.warning, &effects_problem) {
                     (Some(one), Some(other)) => Some(format!("{one} {other}")),
-                    (one, other) => one.or_else(|| other.cloned()),
+                    (one, other) => one.or_else(|| other.clone()),
                 },
+                effects_problem,
                 microphone: status.microphone,
                 route: route.clone(),
             }

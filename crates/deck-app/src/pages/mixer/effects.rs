@@ -4,7 +4,9 @@ use super::catalog_view::{CatalogEvent, CatalogView};
 use super::graph::{EqCurve, Graph, GraphEvent, has_gain};
 use super::reduction::{Reduction, has_reading};
 use super::widgets::{IconToggle, Typing, note, report, text_button};
-use crate::services::{AudioNews, ChainTarget, EFFECTS_DELAY_MS, Services, Spectrum, VoiceChanger};
+use crate::services::{
+    AudioNews, ChainTarget, EFFECTS_DELAY_MS, RouteHealth, Services, Spectrum, VoiceChanger,
+};
 use crate::theme::{ActiveTokens as _, radius, text, u};
 use crate::ui::{
     EmptyState, EntryMenu as _, EntryMenus as _, Removed, UndoBar, ask_name, confirm, does, icon,
@@ -80,6 +82,8 @@ struct State {
     enabled: bool,
     sample_rate: u32,
     delay_ms: f32,
+    /// How many routes are heard without these effects, because those do not work on them.
+    without: usize,
 }
 
 /// The effects of each channel and mix before a preset replaced them. The page keeps it, because the
@@ -162,7 +166,7 @@ pub struct EffectsView {
     list_scroll: ScrollHandle,
     pub(super) panel_scroll: ScrollHandle,
     pub(super) width: f32,
-    _tasks: [Task<()>; 2],
+    _tasks: [Task<()>; 3],
     /// How often it was drawn, for tests and measurements.
     pub renders: usize,
 }
@@ -201,6 +205,9 @@ impl EffectsView {
                 },
             ),
             bridge::deliver(voice.subscribe(), cx, |this, _, cx| this.refresh(cx)),
+            bridge::deliver(services.routes.subscribe(), cx, |this, _, cx| {
+                this.refresh(cx);
+            }),
         ];
         let view = cx.weak_entity();
         let graph = cx.new(|_| {
@@ -336,11 +343,23 @@ impl EffectsView {
             ChainTarget::Mix(MixId::Stream) => (true, "Stream mix".into(), None),
             ChainTarget::Mix(MixId::Microphone) => (true, "Microphone mix".into(), None),
         };
+        // Not while the chain is held: the routes ask for it, too.
+        let (mut with, mut without) = (0, 0);
+        if is_for_routes {
+            for route in self.services.routes.list() {
+                match route.effects_problem {
+                    _ if route.health != RouteHealth::Active => {}
+                    Some(_) => without += 1,
+                    None => with += 1,
+                }
+            }
+        }
         let state = self.services.audio.with_chain(self.target, |chain| {
             let sample_rate = chain.spec().sample_rate;
             let mut delay_ms = chain.latency_samples() as f32 * 1000.0 / sample_rate.max(1) as f32;
             let is_active = chain.is_enabled() && chain.nodes().iter().any(|node| !node.bypassed);
-            if is_for_routes && is_active {
+            // A route without effects is not late either.
+            if is_for_routes && is_active && (with > 0 || without == 0) {
                 delay_ms += EFFECTS_DELAY_MS.unwrap_or_default() as f32;
             }
             State {
@@ -358,6 +377,7 @@ impl EffectsView {
                 enabled: chain.is_enabled(),
                 sample_rate,
                 delay_ms,
+                without: if is_active { without } else { 0 },
             }
         });
         state.unwrap_or_default()
@@ -1095,6 +1115,21 @@ impl EffectsView {
                         false => format!("{} effects", self.state.name).into(),
                     }),
             )
+            .when(self.state.without > 0 && !self.is_narrow(), |this| {
+                let text = match self.state.without {
+                    1 => "1 route is heard without them".to_owned(),
+                    count => format!("{count} routes are heard without them"),
+                };
+                this.child(
+                    note(text.clone(), cx)
+                        .id("without-effects")
+                        .role(Role::Status)
+                        .aria_label(text)
+                        .test_support()
+                        .flex_none()
+                        .text_color(tokens.warning),
+                )
+            })
             .when(self.state.delay_ms >= 0.5 && !self.is_narrow(), |this| {
                 this.child(note(format!("{:.0} ms delay", self.state.delay_ms), cx).flex_none())
             })

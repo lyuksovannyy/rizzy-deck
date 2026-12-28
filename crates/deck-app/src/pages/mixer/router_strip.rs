@@ -35,6 +35,17 @@ const ICON: &str = "route";
 /// The width of the button in place of the meter, in design pixels.
 const ADD: f32 = 52.0;
 
+/// How bad it is what the line says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Tone {
+    /// Nothing is wrong.
+    Quiet,
+    /// Something is not as it was set.
+    Warning,
+    /// Something does not work.
+    Problem,
+}
+
 /// How the routes are doing, all together.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 enum Routes {
@@ -52,6 +63,8 @@ enum Routes {
         count: usize,
         on: usize,
         failed: Vec<String>,
+        /// Those that are heard, but not with the effects that there are.
+        without_effects: Vec<String>,
     },
 }
 
@@ -81,10 +94,15 @@ impl Routes {
             RouteHealth::Failed { problem, .. } => Some(format!("{}: {problem}", info.title)),
             _ => None,
         });
+        let without_effects = routes.iter().filter_map(|info| {
+            let problem = info.effects_problem.as_ref()?;
+            (info.health == RouteHealth::Active).then(|| format!("{}: {problem}", info.title))
+        });
         Self::Some {
             count: routes.len(),
             on: routes.iter().filter(|info| info.route.enabled).count(),
             failed: failed.collect(),
+            without_effects: without_effects.collect(),
         }
     }
 
@@ -93,29 +111,35 @@ impl Routes {
         matches!(self, Self::Some { on, .. } if *on > 0)
     }
 
-    /// In a few words, and in more of them; and whether something is wrong.
-    fn line(&self) -> (String, String, bool) {
+    /// In a few words, and in more of them; and how bad it is.
+    fn line(&self) -> (String, String, Tone) {
         let open = || "Open the App Router".to_owned();
         match self {
-            Self::None => ("No routes".into(), open(), false),
+            Self::None => ("No routes".into(), open(), Tone::Quiet),
             Self::Off => {
                 let why = "Virtual audio devices are off, which the routes are made of.";
-                ("Off".into(), why.into(), false)
+                ("Off".into(), why.into(), Tone::Quiet)
             }
-            Self::Starting => ("Starting\u{2026}".into(), open(), false),
-            Self::Down(why) => ("Not available".into(), why.clone(), true),
+            Self::Starting => ("Starting\u{2026}".into(), open(), Tone::Quiet),
+            Self::Down(why) => ("Not available".into(), why.clone(), Tone::Problem),
             Self::Some { failed, .. } if !failed.is_empty() => {
                 let line = match failed.len() {
                     1 => "1 does not work".into(),
                     count => format!("{count} do not work"),
                 };
-                (line, failed.join("\n"), true)
+                (line, failed.join("\n"), Tone::Problem)
+            }
+            Self::Some {
+                without_effects, ..
+            } if !without_effects.is_empty() => {
+                let line = format!("{} without effects", without_effects.len());
+                (line, without_effects.join("\n"), Tone::Warning)
             }
             Self::Some { count, on, .. } if on < count => {
-                (format!("{on} of {count} on"), open(), false)
+                (format!("{on} of {count} on"), open(), Tone::Quiet)
             }
-            Self::Some { count: 1, .. } => ("1 route".into(), open(), false),
-            Self::Some { count, .. } => (format!("{count} routes"), open(), false),
+            Self::Some { count: 1, .. } => ("1 route".into(), open(), Tone::Quiet),
+            Self::Some { count, .. } => (format!("{count} routes"), open(), Tone::Quiet),
         }
     }
 }
@@ -599,7 +623,7 @@ impl RouterStrip {
     /// How the routes are doing, which leads to them.
     fn line(&self, cx: &Context<Self>) -> impl Styled + IntoElement + use<> {
         let tokens = cx.tokens();
-        let (line, detail, is_trouble) = self.routes.line();
+        let (line, detail, tone) = self.routes.line();
         let detail = SharedString::from(detail);
         div()
             .id("routes")
@@ -612,9 +636,10 @@ impl RouterStrip {
             .cursor_pointer()
             .text_size(u(text::SMALL))
             .line_height(u(16.0))
-            .text_color(match is_trouble {
-                true => tokens.danger,
-                false => tokens.text_tertiary,
+            .text_color(match tone {
+                Tone::Problem => tokens.danger,
+                Tone::Warning => tokens.warning,
+                Tone::Quiet => tokens.text_tertiary,
             })
             .hover(|style| style.text_color(tokens.text))
             .active(|style| style.text_color(tokens.text_secondary))
@@ -805,6 +830,7 @@ mod tests {
             destination: String::new(),
             health,
             warning: None,
+            effects_problem: None,
             microphone: None,
         }
     }
@@ -819,7 +845,8 @@ mod tests {
         let line = |health: Vec<RouteHealth>| {
             let routes = health.into_iter().map(|health| route("One", health));
             let routes = Routes::of(&routes.collect::<Vec<_>>(), true, None);
-            let (line, detail, is_trouble) = routes.line();
+            let (line, detail, tone) = routes.line();
+            let is_trouble = tone == Tone::Problem;
             assert_eq!(detail.contains("One: It goes in a circle."), is_trouble);
             (line, routes.is_on())
         };
@@ -837,6 +864,28 @@ mod tests {
     }
 
     #[test]
+    fn the_line_says_which_routes_have_no_effects() {
+        let mut routes = vec![
+            route("One", RouteHealth::Active),
+            route("Two", RouteHealth::Active),
+        ];
+        // Something else that the page of the routes warns of is no matter of the strip.
+        routes[0].warning = Some("People in the call may hear themselves.".into());
+        let line = |routes: &[RouteInfo]| Routes::of(routes, true, None).line();
+        assert_eq!(line(&routes).0, "2 routes");
+        routes[1].effects_problem = Some("It is heard without them.".into());
+        let (text, detail, tone) = line(&routes);
+        assert_eq!(text, "1 without effects");
+        assert_eq!(detail, "Two: It is heard without them.");
+        assert_eq!(tone, Tone::Warning);
+        routes[0].health = RouteHealth::Failed {
+            problem: "No.".into(),
+            fix: None,
+        };
+        assert_eq!(line(&routes).0, "1 does not work");
+    }
+
+    #[test]
     fn the_line_says_why_there_are_no_sounds() {
         let routes = [route("One", RouteHealth::Off)];
         let line = |is_enabled, down| {
@@ -848,15 +897,15 @@ mod tests {
         let starting = line(true, Some(ServiceError::Starting(ServiceId::Routing)));
         assert_eq!(
             (starting.0.as_str(), starting.2),
-            ("Starting\u{2026}", false)
+            ("Starting\u{2026}", Tone::Quiet)
         );
         let error = ServiceError::Unavailable {
             service: ServiceId::Routing,
             problem: "PipeWire does not run.".into(),
             fix: Some("Start it.".into()),
         };
-        let (line, detail, is_trouble) = line(true, Some(error));
-        assert_eq!((line.as_str(), is_trouble), ("Not available", true));
+        let (line, detail, tone) = line(true, Some(error));
+        assert_eq!((line.as_str(), tone), ("Not available", Tone::Problem));
         assert_eq!(detail, "PipeWire does not run. Start it.");
     }
 }

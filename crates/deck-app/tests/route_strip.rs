@@ -458,6 +458,34 @@ fn effects_that_do_not_work_leave_the_route_as_it_was() {
     eventually("the end of the warning", || route().warning.is_none());
 }
 
+/// The strip, which has the effects, says so, and its effects are not told to cost a delay that nobody has.
+#[gpui_kit::test]
+fn the_strip_says_that_its_effects_are_not_heard(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let (app, _sound) = start(folder.path());
+    let mut route = into_the_call();
+    route.id = "unknown".into();
+    app.services.routes.save(route).unwrap();
+    let target = ChainTarget::Channel(channel(&app, ROUTES_KEY).id);
+    let stage = show(app, cx);
+    let audio = &stage.app.services.audio;
+    let add = |chain: &mut ChainHandle| chain.add(gain(-6.0)).map(drop);
+    audio.with_chain(target, add).unwrap().unwrap();
+    stage.settle_line(cx, "1 without effects");
+    stage.click(cx, "effects");
+    let has = |cx: &mut TestAppContext, label: &str| {
+        stage.act(cx, |window, _| {
+            let all = window.elements().into_iter();
+            all.filter_map(|element| element.label().map(str::to_owned))
+                .any(|known| known == label)
+        })
+    };
+    assert!(has(cx, "1 route is heard without them"));
+    stage.press(cx, &["escape"]);
+    run(&stage.app, "toggle_effects");
+    stage.settle_line(cx, "1 route");
+}
+
 /// Where the application carries a route, the effects are a part of that, and nothing starts anew for them.
 #[test]
 fn carried_routes_pass_the_effects() {
