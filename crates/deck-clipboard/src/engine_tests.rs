@@ -146,6 +146,27 @@ fn every_format_comes_back_as_it_was() {
     assert_eq!(content(0).plain_text().unwrap(), "/tmp/a b\n/tmp/c");
 }
 
+#[test]
+fn a_photo_is_shown_upright() {
+    let mut photo = std::io::Cursor::new(Vec::new());
+    let picture = image::RgbImage::new(6, 2);
+    picture
+        .write_to(&mut photo, image::ImageFormat::Jpeg)
+        .unwrap();
+    let mut photo = photo.into_inner();
+    // A note that it is to be turned to the right.
+    let note =
+        b"\xff\xe1\0\x22Exif\0\0MM\0\x2a\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0\x06\0\0\0\0\0\0";
+    photo.splice(2..2, *note);
+    let setup = Setup::new(Config::default());
+    setup.fake.copy(Content::new().with("image/jpeg", photo));
+    let entry = &setup.list()[0];
+    let picture = entry.picture.as_ref().unwrap();
+    assert_eq!((picture.width, picture.height), (2, 6));
+    let pixels = setup.engine.scaled_image(entry, 2, 6).unwrap().unwrap();
+    assert_eq!((pixels.width, pixels.height), (2, 6));
+}
+
 fn passwords(passwords: Passwords) -> Config {
     Config {
         passwords,
