@@ -16,6 +16,33 @@ const KEY_STEP: f32 = 0.15;
 /// How far a notch of the wheel moves it, in pixels of the window.
 const NOTCH: f32 = 80.0;
 
+/// What covers a view while files are dragged over it that it would open.
+pub(crate) fn drop_target(cx: &App) -> impl IntoElement + use<> {
+    let tokens = cx.tokens();
+    let ground = Hsla {
+        a: 0.85,
+        ..tokens.window
+    };
+    div()
+        .id("drop-target")
+        .role(Role::Status)
+        .aria_label("Drop to open")
+        .test_support()
+        .absolute()
+        .inset(u(12.0))
+        .flex()
+        .items_center()
+        .justify_center()
+        .gap(u(8.0))
+        .rounded(px(radius::PANEL))
+        .border_1()
+        .border_color(tokens.accent)
+        .bg(ground)
+        .text_size(u(text::TITLE))
+        .child(icon("image-down", 20.0, tokens.accent_text))
+        .child("Drop to open")
+}
+
 impl ViewerView {
     /// The size of the stage in pixels of the screen.
     fn room(&self) -> Pair {
@@ -251,26 +278,7 @@ impl ViewerView {
                     .children(note)
                     .child(bar),
             )
-            .when(is_target, |this| {
-                this.child(
-                    div()
-                        .id("drop-target")
-                        .test_support()
-                        .absolute()
-                        .inset(u(12.0))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .gap(u(8.0))
-                        .rounded(px(radius::PANEL))
-                        .border_1()
-                        .border_color(tokens.accent)
-                        .bg(ground.opacity(0.85))
-                        .text_size(u(text::TITLE))
-                        .child(icon("image-down", 20.0, tokens.accent_text))
-                        .child("Drop to open"),
-                )
-            })
+            .when(is_target, |this| this.child(drop_target(cx)))
             .entry_menu_of(
                 cx.weak_entity(),
                 Some(&self.menu_focus),

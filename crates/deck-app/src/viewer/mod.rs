@@ -27,6 +27,7 @@ pub use bar::REST;
 pub(crate) use keys::loop_hint;
 pub use menu::{Act, Goal};
 pub use picture::Zoom;
+pub(crate) use stage::drop_target;
 
 use crate::pages::media::press_for_file;
 use crate::scan;
