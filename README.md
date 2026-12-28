@@ -131,7 +131,7 @@ Arch does not start on Debian 13 or Ubuntu 24.04. The script says so, and instal
   Each route's own volume comes first. The strip can be hidden, and what it is set to goes on. Its effects are
   one setting for all routes, which each has for itself. The button Apps at the top of the page and the menu of the
   strip lead to where you choose which application plays into which channel. On Linux they make the routes about 80 ms late, and only
-  while there are any; if they do not work, a route goes on without them and says so.
+  while there are any; if they do not work, a route goes on without them, and it and the strip say so.
   While it runs, its microphone can be the one of the system, so that calls hear your voice with its
   effects and the soundboard without choosing anything. Muting your microphone in the system mutes your voice,
   while sounds and routes stay on; a setting silences them with it [8]. The mute button of the call itself
@@ -146,7 +146,8 @@ Arch does not start on Debian 13 or Ubuntu 24.04. The script says so, and instal
     microphone of another application, or to a virtual microphone with a name of your choice.
   - **Apps**: what plays and records now, in which channel and why, and the devices that applications see. Each
     device opens to its rules, which send applications there: they are added, changed, switched and removed in
-    place, with the mouse or the keyboard, and one that never does anything says why. A rule goes by the name of
+    place, with the mouse or the keyboard. One that never does anything says why, and one that only waits, because a
+    rule before it has all that plays now, says that. A rule goes by the name of
     the application or of its program, with `*` and `?`, and with or without ".exe": a rule for "PEAK" also finds
     the "PEAK.exe" of Wine. It can also be for a launcher and everything that it starts, such as Steam and its
     games, also after the launcher was closed.
@@ -167,7 +168,7 @@ Arch does not start on Debian 13 or Ubuntu 24.04. The script says so, and instal
 - **Media**: what was recorded, on a page of its own under the Recorder: a list with moving previews, and a player
   that shows every video of a recording at once, in a spiral, in rows, in a grid, side by side, or where you put
   them. Every sound has a volume of its own. A right click opens the actions of a recording, a video or a sound.
-  While something is recorded, it can be marked, paused and stopped here, too.
+  While something is recorded, it can be marked, paused and stopped here, too, and the instant replay can be saved.
 - **Trimming and versions**: press E in the player to set where a recording begins and ends, on a timeline with
   pictures, sounds and your marks, or with I and O. It applies to every file of the recording. Saving makes the
   next version (v2, v3 and so on) and leaves the original alone; the versions are listed with the recording and

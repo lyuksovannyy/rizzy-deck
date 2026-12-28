@@ -1,7 +1,7 @@
 //! What was recorded: the list with moving pictures, and the player that also edits.
 //!
-//! The page starts no recording by a button, but one that runs can be marked, paused and stopped here, and the keys
-//! for that work as on the page [Recorder](super::recorder). Both share how that looks, in
+//! The page starts no recording by a button, but one that runs can be marked, paused and stopped here, the instant
+//! replay can be saved, and the keys for the recording work as on the page [Recorder](super::recorder). Both share how that looks, in
 //! [`controls`](super::recorder::controls).
 
 mod library;
@@ -15,11 +15,11 @@ use self::recordings::Recordings;
 use super::Page;
 use super::recorder::avatars::Avatars;
 use super::recorder::controls::{self, Shortcuts};
-use super::recorder::ffmpeg::{FfmpegFound, FfmpegNote, problem_with_ffmpeg};
+use super::recorder::ffmpeg::{FfmpegFound, FfmpegNote, problem_notes, problem_with_ffmpeg};
 use super::recorder::frame::{self, Section};
 use super::recorder::studio::{TIGHT_BELOW, is_stacked};
 use super::recorder::{SetMark, TogglePause, ToggleRecording};
-use crate::services::{ExportState, ServiceError, ServiceId, Services};
+use crate::services::{Diagnostic, ExportState, ServiceError, ServiceId, Services};
 use crate::shell::page_width;
 use crate::theme::{ActiveTokens as _, text as size, u};
 use crate::ui::{PageScaffold, Unsaved};
@@ -42,6 +42,8 @@ pub struct MediaPage {
     settings: RecorderSettings,
     /// Nothing can be played for want of it.
     lacks_ffmpeg: bool,
+    /// What does not work, of any service.
+    problems: Vec<Diagnostic>,
     ffmpeg: Entity<FfmpegNote>,
     shortcuts: Shortcuts,
     avatars: Avatars,
@@ -106,7 +108,7 @@ impl Page for MediaPage {
         bridge::deliver(
             services.diagnostics.subscribe(),
             cx,
-            |this: &mut Self, _, cx| this.follow_ffmpeg(cx),
+            |this: &mut Self, _, cx| this.follow_problems(cx),
         )
         .detach();
         bridge::deliver(
@@ -145,7 +147,7 @@ impl Page for MediaPage {
         .detach();
         let ffmpeg = cx.new(|_| FfmpegNote::new(services.clone()));
         cx.subscribe(&ffmpeg, |this, _, _: &FfmpegFound, cx| {
-            this.follow_ffmpeg(cx);
+            this.follow_problems(cx);
         })
         .detach();
 
@@ -155,6 +157,7 @@ impl Page for MediaPage {
             state: RecorderState::default(),
             settings: services.settings.get(),
             lacks_ffmpeg: problem_with_ffmpeg(&services).is_some(),
+            problems: services.diagnostics.list(),
             ffmpeg,
             shortcuts: Shortcuts::read(&services),
             avatars,
@@ -230,7 +233,8 @@ impl MediaPage {
     }
 
     /// Tries again what needed ffmpeg once it is there.
-    fn follow_ffmpeg(&mut self, cx: &mut Context<Self>) {
+    fn follow_problems(&mut self, cx: &mut Context<Self>) {
+        self.problems = self.services.diagnostics.list();
         let lacks = problem_with_ffmpeg(&self.services).is_some();
         if std::mem::replace(&mut self.lacks_ffmpeg, lacks) && !lacks {
             self.retry_playing(cx);
@@ -267,16 +271,17 @@ impl MediaPage {
         cx.notify();
     }
 
-    /// The buttons for the running recording. Without one there are none: recordings are started on the page
-    /// Recorder.
+    /// The buttons for the instant replay and for the running recording. There is none that starts one: that is
+    /// done on the page Recorder.
     fn render_controls(&self, is_tight: bool, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let Ok(recorder) = self.recorder.as_ref() else {
             return Vec::new();
         };
-        if !self.is_recording() {
-            return Vec::new();
-        }
         let (phase, shortcuts) = (self.state.phase, &self.shortcuts);
+        let replay = controls::replay_button(recorder, &self.state, is_tight, shortcuts, cx);
+        if !self.is_recording() {
+            return replay.into_iter().collect();
+        }
         let running = controls::render_running(recorder, phase, shortcuts, CONTEXT, cx);
         let stop = controls::stop_button(is_tight, shortcuts, CONTEXT, cx).on_click(cx.listener(
             |this, _, _, cx| {
@@ -284,18 +289,16 @@ impl MediaPage {
                 this.control(|_, recorder| drop(recorder.stop()), cx);
             },
         ));
-        running
+        replay
             .into_iter()
+            .chain(running)
             .chain([stop.into_any_element()])
             .collect()
     }
 
     /// What is wrong, and what is given below it.
     fn below_banners(&self, content: AnyElement, cx: &Context<Self>) -> AnyElement {
-        let notes = match self.lacks_ffmpeg {
-            true => vec![self.ffmpeg.clone().into_any_element()],
-            false => Vec::new(),
-        };
+        let notes = problem_notes(&self.problems, &self.ffmpeg, cx);
         frame::below_banners(frame::banners(notes, true, cx), content, &self.room, cx)
     }
 
@@ -361,7 +364,7 @@ impl Render for MediaPage {
             }
         };
         let mut scaffold = PageScaffold::new(Self::TITLE);
-        if self.is_recording() {
+        if controls::has_status(&self.state) {
             // In the header, or the list would move when a recording begins and ends. There is only room for the
             // time and what is wrong; the tooltip has the rest.
             scaffold = scaffold.action(controls::render_status(&self.state, None, true, cx));
@@ -375,13 +378,36 @@ impl Render for MediaPage {
 
 #[cfg(test)]
 mod tests {
-    use crate::assets::assert_icon_exists;
+    use crate::assets::{assert_icon_exists, icons_in};
     use core::prelude::v1::test;
 
-    /// A missing one would just not be there. Most are chosen by a match, so this is a list.
+    /// A missing one would just not be there.
     #[test]
     fn every_icon_exists() {
-        let names = [
+        let sources = [
+            include_str!("library.rs"),
+            include_str!("mod.rs"),
+            include_str!("moving.rs"),
+            include_str!("recordings.rs"),
+            include_str!("timeline.rs"),
+            include_str!("versions.rs"),
+            include_str!("player/actions.rs"),
+            include_str!("player/editing.rs"),
+            include_str!("player/effects.rs"),
+            include_str!("player/effects_panel.rs"),
+            include_str!("player/keys.rs"),
+            include_str!("player/mod.rs"),
+            include_str!("player/saving.rs"),
+            include_str!("player/stage.rs"),
+            include_str!("player/text_panel.rs"),
+            include_str!("player/texts.rs"),
+            include_str!("player/tracks.rs"),
+            include_str!("player/transport.rs"),
+        ];
+        let mut names: Vec<&str> = sources.into_iter().flat_map(icons_in).collect();
+        assert!(names.contains(&"ellipsis"), "the search still finds them");
+        // Chosen by a match.
+        names.extend([
             "audio-lines",
             "bold",
             "bookmark",
@@ -418,7 +444,7 @@ mod tests {
             "volume-x",
             "zoom-in",
             "zoom-out",
-        ];
+        ]);
         names.into_iter().for_each(assert_icon_exists);
     }
 }

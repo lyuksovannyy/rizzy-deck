@@ -52,6 +52,57 @@ fn a_running_recording_is_controlled_here_and_none_is_offered(cx: &mut TestAppCo
     assert!(!test.has(cx, "record"));
 }
 
+/// Recording is not the only thing that goes on while somebody looks at the recordings.
+#[gpui_kit::test]
+fn the_replay_is_saved_here_and_what_is_finished_is_told(cx: &mut TestAppContext) {
+    let test = Test::open(cx, &[("one", split())]);
+    assert!(!test.has(cx, "save-replay"));
+    let column = test.bounds(cx, "left-column");
+    let mut state = RecorderState::default();
+    state.replay.active = true;
+    state.replay.buffered = Duration::from_secs(30);
+    let replay = state.clone();
+    test.page.update(cx, |page, cx| page.pretend(replay, cx));
+    assert_eq!(test.label(cx, "save-replay"), "Save replay");
+    assert_eq!(test.label(cx, "recorder-status"), "Replay 0:30");
+    for id in CONTROLS {
+        assert!(!test.has(cx, id), "{id} without a recording");
+    }
+    state.finishing_folders.push(test.path("one"));
+    test.page.update(cx, |page, cx| page.pretend(state, cx));
+    let status = "Finishing files\u{2026}, Replay 0:30";
+    assert_eq!(test.label(cx, "recorder-status"), status);
+    assert_eq!(test.bounds(cx, "left-column"), column, "the list stays");
+    // With everything at once, nothing leaves the smallest window.
+    let mut all = running();
+    all.replay.active = true;
+    test.page.update(cx, |page, cx| page.pretend(all, cx));
+    cx.simulate_window_resize(test.window, size(px(410.0), px(520.0)));
+    for id in CONTROLS
+        .into_iter()
+        .chain(["save-replay", "recorder-status"])
+    {
+        let bounds = test.bounds(cx, id);
+        assert!(bounds.right() <= px(410.0), "{id}: {bounds:?}");
+    }
+}
+
+/// A recording that failed is missed here first.
+#[gpui_kit::test]
+fn problems_of_the_recorder_are_told_here(cx: &mut TestAppContext) {
+    let test = Test::open(cx, &[("one", split())]);
+    let diagnostics = &test.app.services.diagnostics;
+    let problem = |service, key| Diagnostic::warning(service, key, "It did not work.");
+    diagnostics.report(problem(ServiceId::Recorder, "disk"));
+    settle(cx, "the note", |cx| test.has(cx, "problem-disk"));
+    diagnostics.report(problem(ServiceId::Capture, "screens"));
+    settle(cx, "the other note", |cx| test.has(cx, "problem-screens"));
+    diagnostics.report(problem(ServiceId::Audio, "other"));
+    diagnostics.clear(ServiceId::Recorder, "disk");
+    settle(cx, "its end", |cx| !test.has(cx, "problem-disk"));
+    assert!(!test.has(cx, "problem-other"));
+}
+
 #[gpui_kit::test]
 fn what_is_still_written_is_not_deleted(cx: &mut TestAppContext) {
     let test = Test::open(cx, &[("one", split()), ("two", split())]);

@@ -1,6 +1,7 @@
 //! What controls a running recording and says how it is doing, for the pages Recorder and Media.
 
 use super::text::{bytes, clock, count, frames_lost, measured};
+use super::widgets::Titled as _;
 use super::{SetMark, TogglePause, ToggleRecording};
 use crate::services::{Media, Services, Sharing, Use, pictures_of};
 use crate::theme::{ActiveTokens as _, text, u};
@@ -139,6 +140,36 @@ pub fn render_running(
     ]
 }
 
+/// The button that saves the last seconds, while the instant replay runs.
+pub fn replay_button(
+    recorder: &RecorderHandle,
+    state: &RecorderState,
+    is_tight: bool,
+    shortcuts: &Shortcuts,
+    cx: &App,
+) -> Option<AnyElement> {
+    if !state.replay.active {
+        return None;
+    }
+    let length = clock(state.replay.buffered);
+    let recorder = recorder.clone();
+    let button = Button::new("save-replay")
+        .outline()
+        .icon(icon("rotate-ccw", 14.0, cx.tokens().text_secondary))
+        .tooltip(shortcuts.with(&format!("Save the last {length}"), "recorder.save_replay"))
+        .accessibility_label("Save replay")
+        .disabled(state.replay.buffered.is_zero())
+        .when(!is_tight, |this| this.title("Save replay"))
+        // A failure is told by the service.
+        .on_click(move |_, _, _| drop(recorder.save_replay(None)));
+    Some(button.into_any_element())
+}
+
+/// Whether there is something to say about the recorder on a page that does not start it.
+pub fn has_status(state: &RecorderState) -> bool {
+    state.phase != Phase::Idle || state.replay.active || !state.finishing_folders.is_empty()
+}
+
 /// The button that stops the recording, without what it does.
 pub fn stop_button(is_tight: bool, shortcuts: &Shortcuts, context: &str, cx: &App) -> Button {
     let title = if is_tight { "Stop" } else { "Stop recording" };
@@ -189,6 +220,8 @@ pub fn render_status(
         spoken.push(text);
     };
     let quiet = tokens.text_secondary;
+    // Nothing else is said then.
+    let is_alone = state.phase == Phase::Idle && plan.is_none();
     if state.phase == Phase::Idle {
         if let Some((what, is_problem)) = plan {
             add(what, quiet, is_problem);
@@ -234,11 +267,11 @@ pub fn render_status(
         }
     }
     if !state.finishing_folders.is_empty() {
-        add("Finishing files\u{2026}".into(), quiet, false);
+        add("Finishing files\u{2026}".into(), quiet, is_alone);
     }
     if state.replay.active {
         let held = clock(state.replay.buffered);
-        add(format!("Replay {held}"), quiet, false);
+        add(format!("Replay {held}"), quiet, is_alone);
     }
     let dot = match state.phase {
         Phase::Idle => None,

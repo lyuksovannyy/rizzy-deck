@@ -19,6 +19,26 @@ pub fn problem_with_ffmpeg(services: &Services) -> Option<Diagnostic> {
     problems.find(is_about_ffmpeg)
 }
 
+/// What is wrong with the recorder and with what it records from, as notes above a page.
+pub fn problem_notes(
+    problems: &[Diagnostic],
+    ffmpeg: &Entity<FfmpegNote>,
+    cx: &App,
+) -> Vec<AnyElement> {
+    let concerns = |service| matches!(service, ServiceId::Recorder | ServiceId::Capture);
+    let problems = problems.iter().filter(|p| concerns(p.service));
+    let shown = problems.map(|problem| {
+        if is_about_ffmpeg(problem) {
+            return ffmpeg.clone().into_any_element();
+        }
+        let id = SharedString::from(format!("problem-{}", problem.key));
+        let text = problem.problem.clone();
+        let fix = problem.fix.clone().map(SharedString::from);
+        note(id, Tone::Problem, text, fix, None, cx)
+    });
+    shown.collect()
+}
+
 /// The user had it looked for, and it is there now.
 pub struct FfmpegFound;
 

@@ -1,22 +1,24 @@
 //! The frame around the canvas: the recording controls, the scenes, and where the panels go.
 
-use super::controls::{advice, render_running, render_status, stop_button, worst_shortfall};
-use super::ffmpeg::is_about_ffmpeg;
+use super::controls::{
+    advice, render_running, render_status, replay_button, stop_button, worst_shortfall,
+};
+use super::ffmpeg::problem_notes;
 use super::frame::{self, PANEL_WIDTH, below_banners, beside_list};
 use super::geometry::area_height;
 use super::stage::MARGIN;
-use super::text::{clock, count, item_name, measured};
+use super::text::{count, item_name, measured};
 use super::widgets::{
-    PANEL_INSET, Titled as _, Tone, choice, icon_button, line, note, reveal, slim_note,
+    PANEL_INSET, Titled as _, Tone, choice, icon_button, line, reveal, slim_note,
 };
 use super::{RecorderPage, Tab, ToggleRecording};
 use crate::builtin_keys;
-use crate::services::{Media, ServiceId, Use};
+use crate::services::{Media, Use};
 use crate::shell::page_width;
 use crate::theme::{ActiveTokens as _, design_height, design_width, radius, text, u};
 pub use crate::ui::keyed_item;
 use crate::ui::{
-    ActionTooltip as _, EntryMenu as _, EntryMenus as _, Segmented, Weight, does, icon, page_action,
+    ActionTooltip as _, EntryMenu as _, EntryMenus as _, Segmented, Weight, does, page_action,
 };
 use deck_recorder::{CallRule, IsoSource, Phase, RecorderMode, SceneId, SourceError, SourceSpec};
 use gpui_kit::base::{ElementExt as _, TestSupportExt as _};
@@ -86,24 +88,17 @@ impl RecorderPage {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
-        let tokens = cx.tokens();
         let is_tight = page_width(window) < TIGHT_BELOW;
         let phase = self.state.phase;
         let mut controls = Vec::new();
-        if self.state.replay.active {
-            let length = clock(self.state.replay.buffered);
-            let save = Button::new("save-replay")
-                .outline()
-                .icon(icon("rotate-ccw", 14.0, tokens.text_secondary))
-                .tooltip(
-                    self.shortcuts
-                        .with(&format!("Save the last {length}"), "recorder.save_replay"),
-                )
-                .accessibility_label("Save replay")
-                .disabled(self.state.replay.buffered.is_zero())
-                .when(!is_tight, |this| this.title("Save replay"))
-                .on_click(cx.listener(|this, _, _, _| this.save_replay()));
-            controls.push(save.into_any_element());
+        if let Ok(recorder) = &self.recorder {
+            controls.extend(replay_button(
+                recorder,
+                &self.state,
+                is_tight,
+                &self.shortcuts,
+                cx,
+            ));
         }
         if phase != Phase::Idle
             && let Ok(recorder) = &self.recorder
@@ -406,17 +401,7 @@ impl RecorderPage {
             return None;
         };
         let mut banners = Vec::new();
-        let concerns = |service| matches!(service, ServiceId::Recorder | ServiceId::Capture);
-        for problem in self.problems.iter().filter(|p| concerns(p.service)) {
-            if is_about_ffmpeg(problem) {
-                banners.push(self.ffmpeg.clone().into_any_element());
-            } else {
-                let id = SharedString::from(format!("problem-{}", problem.key));
-                let text = problem.problem.clone();
-                let fix = problem.fix.clone().map(SharedString::from);
-                banners.push(note(id, Tone::Problem, text, fix, None, cx));
-            }
-        }
+        banners.extend(problem_notes(&self.problems, &self.ffmpeg, cx));
         banners.extend(self.render_shortfall(cx));
         if !self.is_split() {
             let is_other = self.scene().is_some_and(|scene| {
@@ -905,12 +890,6 @@ impl RecorderPage {
         let is_offered = self.media().discord().is_offered();
         let sources = self.setup.sources.iter();
         sources.filter(move |source| is_offered || !source.is_of_call())
-    }
-
-    fn save_replay(&self) {
-        if let Ok(recorder) = &self.recorder {
-            drop(recorder.save_replay(None));
-        }
     }
 }
 
