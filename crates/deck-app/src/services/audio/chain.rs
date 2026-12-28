@@ -158,14 +158,15 @@ impl Entry {
         processor
     }
 
-    /// The effects for one more route, and whether the readings come from that one now.
+    /// The effects for one more route, and whether the readings come from another route than before now: from this
+    /// one, or from one that goes on while the first has ended.
     pub fn route_processor(&mut self, spec: ProcessSpec) -> (ChainProcessor, bool) {
         self.is_for_routes = true;
-        // The readings may go on with one that runs.
-        self.maintain();
+        // The readings may go on with one that runs. Nobody is told that later: it happens once.
+        let is_moved = self.maintain();
         match self.running.strong_count() {
             0 => (self.processor(spec, None), true),
-            _ => (self.another_processor(spec, None), false),
+            _ => (self.another_processor(spec, None), is_moved),
         }
     }
 
@@ -403,6 +404,11 @@ mod tests {
         assert_eq!(level(&mut second), 0.05);
         let (mut third, is_read) = entry.route_processor(spec);
         assert!(!is_read);
+        // The one with the readings ends, and another route begins before anybody has looked.
+        drop(second);
+        let (mut second, is_moved) = entry.route_processor(spec);
+        assert!(is_moved, "whoever shows the readings has to know");
+        assert!(!entry.maintain());
         entry.handle.set_enabled(false);
         entry.follow();
         assert_eq!([level(&mut second), level(&mut third)], [0.5; 2]);
