@@ -274,11 +274,15 @@ fn a_turn_stays_with_what_it_began_on(cx: &mut TestAppContext) {
 
     // The page scrolls, and a fader comes under the pointer.
     hand.turn_at(on_game, -1.0, Modifiers::default());
-    let (on_game, on_music) = (at(&mut hand, game), at(&mut hand, music));
+    let on_game = at(&mut hand, game);
     hand.wait(soon);
     hand.turn_at(on_game, -1.0, ctrl());
     hand.assert_value(game, 0.0);
     hand.wait(LATER);
+    // That still belonged to the page, whose strips do not fit, so they went on.
+    let now = at(&mut hand, game);
+    assert!(now.x < on_game.x, "{now:?} after {on_game:?}");
+    let (on_game, on_music) = (now, at(&mut hand, music));
     hand.turn_at(on_game, -1.0, ctrl());
     hand.assert_value(game, -1.0);
     // The pointer goes on to the next one.

@@ -972,8 +972,8 @@ fn note(name: &str, text: &'static str, button: Button, cx: &App) -> impl IntoEl
         .child(button)
 }
 
-/// How a route is doing, in words. `muted` tells that the Mixer mutes all of them. Says what became of the sound where it usually plays, and of the
-/// microphone that it takes the place of.
+/// How a route is doing, in words. Says what became of the sound where it usually plays, and of the
+/// microphone that it takes the place of. `muted` tells that the Mixer mutes all routes.
 fn state_text(info: &RouteInfo, muted: bool) -> String {
     let route = &info.route;
     let unheard = match &route.source {
