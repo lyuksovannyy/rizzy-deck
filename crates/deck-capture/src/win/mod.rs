@@ -25,7 +25,7 @@ impl Platform for WindowsPlatform {
         let mut listing = SourceListing::default();
         listing.add(desktop::displays());
         listing.add(desktop::windows());
-        listing.add(media_foundation::cameras());
+        listing.add_cameras(media_foundation::cameras());
         listing
     }
 

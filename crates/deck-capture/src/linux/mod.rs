@@ -177,7 +177,7 @@ impl Platform for LinuxPlatform {
             listing.add(x11::displays());
             listing.add(x11::windows());
         }
-        listing.add(v4l2::cameras());
+        listing.add_cameras(v4l2::cameras());
         add_portal_camera(&mut listing, || self.portal_has_camera());
         listing
     }

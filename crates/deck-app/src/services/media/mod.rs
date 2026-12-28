@@ -321,6 +321,8 @@ struct Inner {
     own_camera: Mutex<Option<CameraDevice>>,
     /// The system does not let this program see the screen.
     screens_denied: AtomicBool,
+    /// Why there are cameras that are not in the listing.
+    camera_problem: Mutex<Option<CaptureError>>,
     /// The highest frame rate somebody records with.
     recorded_rate: AtomicU32,
     /// Whether the desktop keeps the asked rate, see [`asked_rate`].
@@ -355,6 +357,7 @@ impl Media {
             listing_state: AtomicU8::new(IDLE),
             own_camera: Mutex::default(),
             screens_denied: AtomicBool::new(false),
+            camera_problem: Mutex::default(),
             recorded_rate: AtomicU32::new(0),
             keeps_rate: AtomicBool::new(keeps_rate(
                 &std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default(),
@@ -571,6 +574,7 @@ impl Media {
                 if Permission::mentioned_in(hint) == Some(Permission::ScreenRecording))
         });
         self.0.screens_denied.store(is_denied, Ordering::Release);
+        *lock(&self.0.camera_problem) = found.camera_problem;
         let problems = found.problems.iter().enumerate().map(|(index, problem)| {
             let key = format!("list:{index}");
             Diagnostic::warning(ServiceId::Capture, key, problem.to_string())
@@ -588,6 +592,12 @@ impl Media {
     /// them, by the last [`Self::refresh`]. Only macOS does so.
     pub fn screens_denied(&self) -> bool {
         self.0.screens_denied.load(Ordering::Acquire)
+    }
+
+    /// What hides cameras, and what to do about it, by the last [`Self::refresh`]: a missing permission or
+    /// a missing part of the system.
+    pub fn camera_problem(&self) -> Option<CaptureError> {
+        lock(&self.0.camera_problem).clone()
     }
 
     /// Asks the user to let this program see the screen. macOS shows a dialog the first time, and

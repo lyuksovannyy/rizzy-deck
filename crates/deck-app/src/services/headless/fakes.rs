@@ -10,7 +10,7 @@ use deck_capture::{
 use deck_core::bus::Bus;
 use deck_core::flume::{self, Receiver, Sender};
 use deck_core::fs::{FsError, SetAside, load_json, save_json};
-use deck_core::media::{PixelFormat, SourceInfo, VideoFrame};
+use deck_core::media::{PixelFormat, SourceInfo, SourceKind, VideoFrame};
 use deck_core::paths::Paths;
 use deck_macros::{ActionError, Exit, RunningProgram};
 use deck_routing::{
@@ -64,6 +64,7 @@ fn sources() -> Vec<CaptureSource> {
 struct Screens {
     sources: Vec<CaptureSource>,
     problems: Vec<CaptureError>,
+    camera_problem: Option<CaptureError>,
     refused: Option<CaptureError>,
     opened: Vec<SourceSpec>,
     /// The pictures per second that were asked for with each.
@@ -144,6 +145,7 @@ impl FakeScreens {
             state: Arc::new(Mutex::new(Screens {
                 sources: sources(),
                 problems: Vec::new(),
+                camera_problem: None,
                 refused: None,
                 opened: Vec::new(),
                 rates: Vec::new(),
@@ -172,6 +174,15 @@ impl FakeScreens {
         let mut state = lock(&self.state);
         state.sources = sources;
         state.problems = problems;
+        state.camera_problem = None;
+    }
+
+    /// Hides every camera, for this reason, from the next refresh on.
+    pub fn hide_cameras(&self, problem: CaptureError) {
+        let mut state = lock(&self.state);
+        (state.sources).retain(|source| source.info.kind != SourceKind::Camera);
+        state.problems.push(problem.clone());
+        state.camera_problem = Some(problem);
     }
 
     /// What the user does with every dialog from now on, and with the ones that are open.
@@ -338,6 +349,7 @@ impl CaptureBackend for FakeScreens {
         SourceListing {
             sources: state.sources.clone(),
             problems: state.problems.clone(),
+            camera_problem: state.camera_problem.clone(),
         }
     }
 

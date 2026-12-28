@@ -37,7 +37,7 @@ impl Platform for MacPlatform {
     fn sources(&self) -> SourceListing {
         let mut listing = SourceListing::default();
         listing.add(screen_capture_kit::sources());
-        listing.add(av_foundation::cameras());
+        listing.add_cameras(av_foundation::cameras());
         listing
     }
 

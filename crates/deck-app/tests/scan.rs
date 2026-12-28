@@ -1602,6 +1602,69 @@ fn a_camera_that_does_not_work_says_why(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn what_hides_a_camera_is_named(cx: &mut TestAppContext) {
+    use rizzy_deck::services::CaptureBackend as _;
+    let mut stage = Stage::new(cx);
+    let sources = stage.app.screens.sources().sources;
+    stage
+        .app
+        .screens
+        .hide_cameras(CaptureError::PermissionDenied {
+            what: "/dev/video0".into(),
+            hint: "add your user to the `video` group and log in again".into(),
+        });
+    // The one from the start is not in the list any more.
+    let media = stage.app.services.media.clone();
+    media.refresh();
+    stage.until("the list", |_| media.camera_problem().is_some());
+    let window = stage.start_camera();
+    stage.until("the reason in the window", |cx| {
+        let label = cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            (window.try_find("empty-state")).and_then(|it| it.label().map(str::to_owned))
+        });
+        (label.unwrap()).is_some_and(|label| label.contains("`video` group"))
+    });
+    let said = stage.nothing(window);
+    assert!(said.starts_with("The camera does not work. "), "{said}");
+    // The user has done it.
+    stage.app.screens.list(sources, Vec::new());
+    stage.act(window, |window, cx| window.click("camera-again", cx));
+    stage.sees();
+    assert_eq!(media.camera_problem(), None);
+}
+
+#[gpui_kit::test]
+fn the_camera_does_not_end_what_is_being_read(cx: &mut TestAppContext) {
+    let mut stage = Stage::new(cx);
+    let frames = stage.app.screens.feed(&test_camera());
+    let reader = stage.app.reader.clone();
+    reader.hold(true);
+    stage.run(SCAN_TEXT, json!({"delivery": "copy"}));
+    stage.until("reading", |_| reader.read().len() == 1);
+    let window = stage.start_camera();
+    // Several looks, one after the other.
+    for _ in 0..3 {
+        frames.send(scene(&[])).unwrap();
+        stage.sees();
+        for _ in 0..10 {
+            stage.cx.executor().advance_clock(Duration::from_millis(50));
+            stage.cx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+    // Nor does the camera wait for the text.
+    frames.send(scene(&["https://example.org/menu"])).unwrap();
+    let (_, shown) = stage.read();
+    assert_ne!(shown, window);
+    stage.press(shown, "escape");
+    stage.until("closing", |cx| result(cx).is_none());
+    reader.hold(false);
+    stage.arrives(READ);
+    stage.told("Copied 3 lines");
+}
+
+#[gpui_kit::test]
 fn another_camera_is_chosen_and_kept(cx: &mut TestAppContext) {
     use rizzy_deck::services::CaptureBackend as _;
     let mut stage = Stage::new(cx);

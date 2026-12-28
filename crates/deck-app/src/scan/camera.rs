@@ -68,7 +68,7 @@ enum State {
     /// It looks for cameras, or the one that it has found is starting.
     Starting,
     Showing,
-    /// There is none.
+    /// There is none, and nothing that hides one.
     NoCamera,
     /// It cannot be used, for this reason.
     Failed(SharedString),
@@ -151,7 +151,12 @@ impl CameraView {
         let first = ids.clone().next();
         match ids.find(|id| Some(*id) == last.as_ref()).or(first).cloned() {
             Some(id) => self.open(id, cx),
-            None if is_known => self.state = State::NoCamera,
+            None if is_known => {
+                let problem = Services::global(cx).media.camera_problem();
+                self.state = problem.map_or(State::NoCamera, |problem| {
+                    State::Failed(sentence(&problem.to_string()).into())
+                });
+            }
             None => {}
         }
     }
@@ -464,8 +469,6 @@ async fn look(this: &WeakEntity<CameraView>, cx: &mut AsyncApp) {
             }
             // The next picture is another chance, also after a picture that nobody can read.
             Err(ScanError::Lost | ScanError::Code(CodeError::Busy | CodeError::TimedOut)) => false,
-            // Something else is read now.
-            Err(error) if error.is_cancelled() => false,
             Err(error) => {
                 this.fail(why(&error), cx);
                 true
