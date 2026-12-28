@@ -34,9 +34,13 @@ name = "radial_screenshots"
 # Wayland session cannot be recorded without it. It needs libclang and the headers of PipeWire.
 #
 # With --no-default-features a build needs no libclang on any system.
-default = ["tsx", "pipewire"]
+#
+# Recognizing songs through the interface of Shazam that its own apps use. A build without it has no part
+# that can ask Shazam, no commands for it, and no settings about it.
+default = ["tsx", "pipewire", "shazam"]
 tsx = ["deck-ext/tsx"]
 pipewire = ["deck-capture/pipewire"]
+shazam = ["deck-songs/shazam"]
 # Helpers for tests that open windows; see `services::headless`. Never in a build for users.
 test-support = ["gpui-kit/test-support", "deck-hotkeys/testing", "deck-input/testing", "deck-typing/testing"]
 
@@ -59,7 +63,7 @@ deck-palette = { path = "../deck-palette" }
 deck-radial = { path = "../deck-radial" }
 deck-recorder = { path = "../deck-recorder" }
 deck-routing = { path = "../deck-routing" }
-# Without its default feature it cannot reach the network.
+# Without its feature "shazam", which is one here as well, it cannot reach the network.
 deck-songs = { path = "../deck-songs", default-features = false }
 deck-soundboard = { path = "../deck-soundboard" }
 deck-sunbird = { path = "../deck-sunbird" }
@@ -67,8 +71,8 @@ deck-typing = { path = "../deck-typing" }
 deck-vcam = { path = "../deck-vcam" }
 deck-vision = { path = "../deck-vision" }
 gpui-kit.workspace = true
-# Pictures for GPUI: frames of the recorder's preview, and avatars, which are PNG.
-image = { version = "0.25", default-features = false, features = ["png"] }
+# Pictures for GPUI: frames of the recorder's preview, avatars, which are PNG, and the covers of songs.
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 interprocess = "2.4"
 log = "0.4"
 nsh-base.workspace = true
@@ -78,10 +82,10 @@ raw-window-handle = "0.6"
 # With `ring`, like deck-palette.
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1.0", features = ["derive"] }
-# Sunbird loads the library of the plugin by its hash.
+# Sunbird loads the library of the plugin by its hash. The covers of songs are named by one.
 sha2 = "0.11"
 thiserror = "2.0"
-# Avatars from Discord's server.
+# Avatars from Discord's server, and the covers of songs.
 ureq = { version = "3.5", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
 
 [target.'cfg(unix)'.dependencies]

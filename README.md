@@ -1,8 +1,8 @@
 # Rizzy Deck
 
 A desktop deck for Linux, Windows and macOS. One program with a command palette, global shortcuts, macros,
-radial menus, a clipboard history, an emoji picker, reading text and QR codes on the screen, a soundboard, an audio mixer with effects and routes, and a
-scene recorder with a virtual camera.
+radial menus, a clipboard history, an emoji picker, reading text and QR codes on the screen, a soundboard, song
+recognition, an audio mixer with effects and routes, and a scene recorder with a virtual camera.
 
 It is developed and run on Linux. **For Windows and macOS, GitHub's machines build the program and start
 it with `--version`, but nobody has used it on those systems yet.** [Status](#status) has the details.
@@ -68,9 +68,10 @@ Arch does not start on Debian 13 or Ubuntu 24.04. The script says so, and instal
 - **Currency conversion** in the palette: an amount and a currency, such as `10,3 USD`, `10 btc` or `10 canadian
   dollar`, show what that is in the currencies of your list, which is US dollar, euro and bitcoin at first. The
   start of a code or a name is enough, and Tab completes it. Each result has its rate and how old that is; copying
-  it as a plain number, as shown, with the code or only the rate, and changing the list, are its actions. Where
-  `1.000` could be one or a thousand, the number format in the settings of the calculator decides. It works once
-  you allow it to download [rates](#data-of-others).
+  it as a plain number, as shown, with the code or only the rate, and changing the list, are its actions. The
+  results have the order of the list in the settings: drag a currency there, or use its menu, Alt+Up, Alt+Down,
+  Alt+Home and Alt+End. Where `1.000` could be one or a thousand, the number format in the settings of the
+  calculator decides. It works once you allow it to download [rates](#data-of-others).
 - **Emoji picker**: Super+. opens every emoji and several thousand Unicode symbols over any app, sorted by
   category; Tab goes to the next one. The search knows the names, keywords and shortcodes of Unicode, GitHub,
   Slack and Discord, and writes what it does not find in other letters: 🇭​🇪​🇱​🇱​🇴, 𝓱𝓮𝓵𝓵𝓸, 1️⃣2️⃣3️⃣.
@@ -84,8 +85,8 @@ Arch does not start on Debian 13 or Ubuntu 24.04. The script says so, and instal
   sliders of colors and of extensions do not do this.
 - **Global shortcuts** for every command, sound, voice and macro. On Linux they come from the
   desktop's shortcut portal on Wayland, which takes keys only, and from the X11 server, which also takes mouse
-  buttons. One on F13 can also work while a game holds Ctrl, Shift or Alt; see
-  [A shortcut while Ctrl, Shift or Alt is held](#a-shortcut-while-ctrl-shift-or-alt-is-held).
+  buttons. One on F13 can also work while a game holds Ctrl, Shift, Alt or Super; see
+  [A shortcut while Ctrl, Shift, Alt or Super is held](#a-shortcut-while-ctrl-shift-alt-or-super-is-held).
 - **Macros**: keys, text, mouse, delays, loops, conditions on the focused window, programs, microphone rules
   and any command of the deck. They can be recorded, except on Wayland. The keys a macro presses do not run
   your shortcuts and are not recorded. The app in front gets them, also when they are one of your shortcuts,
@@ -117,6 +118,11 @@ Arch does not start on Debian 13 or Ubuntu 24.04. The script says so, and instal
   FLAC, Ogg Vorbis, Opus, ALAC and AAC-LC. The page says who hears sounds, and repairs what keeps somebody
   from hearing them. Its volumes for you and for others come before its channel in the Mixer, where the
   soundboard has two faders like everything else.
+- **Songs**: "Recognize Song" listens to what you hear for up to 12 seconds and asks Shazam which song it is. You see
+  title, artist, album, year and cover, and open the song in Spotify, SoundCloud, YouTube Music, YouTube, Apple
+  Music or Deezer. More sites can be switched on, and your own added, in the settings. The page Songs keeps what was
+  recognized. Shazam does not offer this to other programs, so the app asks you before the first time; see
+  [Recognizing songs](#recognizing-songs).
 - **Mixer**: channels from devices, applications and the soundboard, with separate volumes for what you hear
   and what others hear. What you hear, what the stream gets and what calls get stand at the left of the
   channels and stay there while those scroll; in a narrow window they are above them. Effects include
@@ -188,11 +194,16 @@ Arch does not start on Debian 13 or Ubuntu 24.04. The script says so, and instal
 
 ![The effects on one of three videos, another of which is left out](docs/screenshots/player-effects-large.png)
 
+![A recognized song with its cover and the sites it can be opened on](docs/screenshots/song-found.png)
+
+![The page Songs with what was recognized on the last days](docs/screenshots/songs-page.png)
+
 ![Ten dollars and thirty cents in the currencies of a list, with the rates and their age](docs/screenshots/currency-results.png)
 
 ![A text that was read on the screen, with a word that may be wrong](docs/screenshots/scan-text.png)
 
-[docs/ROADMAP.md](docs/ROADMAP.md) lists what is planned, Discord sources among it.
+[docs/ROADMAP.md](docs/ROADMAP.md) lists what is planned, among it Discord sources, rules for browser tabs and more
+for songs.
 
 ## Status
 
@@ -210,7 +221,7 @@ Arch does not start on Debian 13 or Ubuntu 24.04. The script says so, and instal
 | Emoji picker: the window, finding, copying | Partly: the window works in a nested KDE session (Wayland) [6]; keys and copying are tested without a display | Not run | Not run |
 | Emoji picker: pasting into the app you were in | Partly: the paste itself works on KDE (Wayland), run once into Kate with an emoji and a styled text; picking in the window with Enter is tested with a pretended keyboard only; needs access to `/dev/uinput`, else it copies | Not run | Not run, needs Accessibility |
 | Keyboard shortcuts | Works on KDE (Wayland) [1] | Not run | Not run |
-| Shortcuts that also work with Ctrl, Shift or Alt held | Not run; tested with a pretended desktop and a stand-in for KDE's shortcut service | Not run | Not run |
+| Shortcuts that also work with Ctrl, Shift, Alt or Super held | Not run; tested with a pretended desktop and a stand-in for KDE's shortcut service | Not run | Not run |
 | Mouse buttons as shortcuts | No on Wayland; partly in an X11 session, only tried under Xwayland [7] | Not run | Not run, needs Input Monitoring |
 | Macros: recording them | No on Wayland; partly in an X11 session, only tried under Xwayland [7] | Not run | Not run, needs Input Monitoring |
 | Macros: simulated input | Works, needs access to `/dev/uinput` | Not run | Not run, needs Accessibility |
@@ -224,6 +235,8 @@ Arch does not start on Debian 13 or Ubuntu 24.04. The script says so, and instal
 | Fix Keyboard Layout: what you just typed, off by default [10] | Partly: deleting and typing again works on KDE (Wayland) in a nested session, with Kate, Firefox and GTK windows (Wayland and Xwayland), where a pretended keyboard stood in for the real one. Reading a real keyboard, and stopping before the unlock password, were never run. KDE only; needs the group `input` and access to `/dev/uinput` | Not run | Not run, needs Accessibility, maybe Input Monitoring |
 | Copying text from the screen, and scanning QR codes and barcodes [11] | Partly: run once from the command to the result in a headless KDE session (Wayland), with Tesseract, on a made-up screen. Everything else is tested without a display. **Nobody has seen it in a real window yet**, and on other desktops nothing of it was run | No: it cannot take the picture of the screen yet, and says so | No: it cannot take the picture of the screen yet, and says so |
 | Mixer and soundboard | Works on PipeWire | Not run | Not run |
+| Recognizing songs through Shazam [12] | Partly: one request of a test program with a sound file was answered by Shazam. In the app everything is tested with a pretended Shazam and without a display, and listening in a sound session of its own. **Nobody has recognized a song in the app yet**, seen a real cover there or opened a song in a browser | Not run | Not run, macOS 14.6 or later for what you hear |
+| Songs: the page, the history and the music providers | Not run in a real window; tested without a display | Not run | Not run |
 | App Router as a page of its own | Not run in a real window; tested without a display | Not run | Not run |
 | Rules below their device, changed in place | Not run in a real window; tested without a display | Not run | Not run |
 | One level and mute for all routes, in the Mixer | Works on PipeWire, tested in a session of its own; the strip for it was not run in a real window | Not run | Not run |
@@ -276,7 +289,12 @@ Arch does not start on Debian 13 or Ubuntu 24.04. The script says so, and instal
 7. On Wayland only the desktop sees the keyboard and mouse. Its portal reports when the keys of a registered
    shortcut go down and up, so holding a shortcut works, but it has no mouse buttons and no single modifier keys,
    it always keeps the keys from the app in front, and it tells of no other key. A new shortcut is recorded only
-   while the window of Rizzy Deck has the keyboard.
+   while the window of Rizzy Deck has the keyboard, and not if the desktop has given its keys to something: then
+   that runs instead. Most Linux key maps call F13 to F18 and F20 to F23 something else, so look for these names
+   in the desktop's settings: Tools, Launch 5 to 9, Microphone Mute, Touchpad Toggle, On and Off. KDE opens System
+   Settings with F13 from the start, and mutes the microphone and switches the touchpad with F20 to F23. Take the
+   key away there first, under Keyboard, Shortcuts; the field says so when another window takes the keyboard. The
+   desktop does not tell F20 from a microphone key, so that key is recorded as F20.
 8. The microphone key of the desktop, its applet and the command of Rizzy Deck all switch the same mute, and
    so may a button on the microphone. Rizzy Deck Microphone shows as muted, and lets everything but the voices
    through. Windows and macOS have no such device: there the mute of Rizzy Deck mutes your real microphone, and
@@ -308,6 +326,9 @@ Arch does not start on Debian 13 or Ubuntu 24.04. The script says so, and instal
     soon as it has read it. On GNOME its own screenshot tool opens, which also puts the picture on the clipboard and shows a
     notification; Rizzy Deck cannot prevent that. Pasting at once works only if the window that you started from
     still has the keyboard when the text is read; otherwise it is copied, and a notice says so.
+12. It uses an interface that Shazam has not published, so it can stop working on every system at once. The app then
+    says what Shazam answered, and does not ask another service. The addresses of the music providers were looked
+    up, but the app has not opened one in a real browser yet.
 
 The Windows code is written for Windows 10 2004 or later, the macOS code for macOS 14.2 or later.
 [docs/windows.md](docs/windows.md) and [docs/macos.md](docs/macos.md) say what each feature needs there and what
@@ -316,17 +337,21 @@ has to be tried first.
 The **Diagnostics** page of the app shows what works on the computer it runs on, what is missing, and the
 command that adds it.
 
-### A shortcut while Ctrl, Shift or Alt is held
+### A shortcut while Ctrl, Shift, Alt or Super is held
 
 A desktop runs a shortcut on F13 only if nothing else is held, so it does nothing while a game has you hold Ctrl.
-"Also with Ctrl, Shift or Alt held" lets it work with every mix of the three. It is below the shortcut of a
-macro, a sound and a radial menu; on the Shortcuts page, the arrow beside the shortcut of a command opens it. The
-game goes on to get Ctrl, Shift and Alt as before. Only F13 is kept from it. Nothing of this was tried on a real
-desktop yet.
+"Also with Ctrl, Shift, Alt or Super held" lets it work with every mix of the four; the last one is Win on
+Windows and Command on macOS. It is below the shortcut of a macro, a sound and a radial menu; on the Shortcuts
+page, the arrow beside the shortcut of a command opens it. The game goes on to get Ctrl, Shift and Alt as before,
+and Super as far as the desktop passes it on. Only F13 is kept from it. Nothing of this was tried on a real desktop
+yet.
 
 - It is offered for F1 to F24, media and launch keys, alone or with modifiers of their own. Mouse buttons work
-  with more held anyway. The Super key stays with the desktop, and so do Alt+F4 and, on Linux, Ctrl+Alt with F1 to
-  F12.
+  with more held anyway.
+- Some mixes are left out, and the option names them: Alt+F4; on Linux, Ctrl+Alt with F1 to F12; on Linux and
+  Windows, Shift+Super with F23 and Ctrl+Super with F24, which the Copilot key and the touchpad key of many laptops
+  send, and on Linux Ctrl+Super with F21, which the usual key map makes of the latter; on macOS, Command+F5 and
+  Option+Command+F5.
 - It is on from the start for a newly recorded lone F13 to F24, except on GNOME and Hyprland. It is off for every
   shortcut that you already have.
 - A shortcut with exactly these keys goes first: with F13 for one macro and Ctrl+F13 for another, each runs its
@@ -335,14 +360,15 @@ desktop yet.
 | System | How it works |
 |---|---|
 | KDE (Wayland) | All combinations are keys of the one entry in KDE's shortcut settings, which lists them. Nothing is asked. One that you remove there stays away until you switch the option off and on |
-| GNOME (Wayland) | Each combination is a shortcut of its own, which GNOME lists and asks about: 8 for F13. If you press or let go of a modifier while you hold the key, GNOME may not report that you let go of the key; press it again to end the hold. If the shortcut does something once, that next press may do nothing |
+| GNOME (Wayland) | Each combination is a shortcut of its own, which GNOME lists and asks about: 16 for F13. If the option was on before Super was a part of it, GNOME asks about the 8 new ones. If you press or let go of a modifier while you hold the key, GNOME may not report that you let go of the key; press it again to end the hold. If the shortcut does something once, that next press may do nothing |
 | Hyprland | Only its own configuration can do it. The switch is replaced by a line to copy |
 | Sway and other wlroots desktops | Not offered: they have no shortcuts of ours |
 | X11, Windows, macOS | Each combination is registered. On X11 the app in front gets no other key while you hold a shortcut, as without the option |
 
 If another program has one of the combinations, the others work, and the shortcut says which one does not.
 
-What a macro presses combines with what you hold: if it presses M while you hold Ctrl, the app gets Ctrl+M.
+What a macro presses combines with what you hold: if it presses M while you hold Ctrl, the app gets Ctrl+M. With
+Super held, the desktop may take it instead: Super+L locks the screen on many.
 
 ### Keys that are also a shortcut
 
@@ -441,6 +467,41 @@ managers, password prompts, games of Steam and virtual machines, and can take th
 - On Windows, the keys of programs that run as administrator are not seen, and tools that press keys of their own,
   such as AutoHotkey or the remapping of PowerToys, make it forget what was typed.
 
+### Recognizing songs
+
+Run "Recognize Song" from the palette or press the button on the page Songs. No shortcut is set; you can give it one,
+or put it into a macro or a radial menu. "Recognize Song Without a Window" tells the result in a notification, for
+games. Nothing listens unless you start it.
+
+The app makes a fingerprint of the sound on your computer: the time, pitch and loudness of the points that
+stand out. It sends this after 5 seconds, and once more after 12 if Shazam did not know the song.
+
+**Shazam has not allowed this.** It is a service of Apple and has no public interface for a program like this one.
+Rizzy Deck gives its own name with each request, but the address it has to use is one made for phone apps. It can
+stop at any time, and Apple's terms may not allow the use. So the app asks once, and records and sends nothing before
+you choose Allow. Settings > Songs > Recognition service has Withdraw, and you can
+[build without Shazam](#build-without-shazam).
+
+| Who | Gets what, and when |
+|---|---|
+| Shazam (Apple) | With each request: the fingerprint, how long the sound is, your IP address and the time, the name and version of Rizzy Deck, and two random numbers that are new for each recognition. Never the recording, your location, or the name of the app that plays |
+| The server of the cover | Your IP address, the name and version of Rizzy Deck, and which cover it is, if the song has one. The address comes from Shazam's answer. Covers are kept, so a song in the history seldom needs a second request |
+| A music provider | Nothing until you open a song there. Then your browser goes to a search for artist and title, or to the page of the song at Apple Music |
+| Your desktop | Title, artist, album and year in a notification, if neither the window nor the page Songs is in front. Many desktops keep a list of notifications |
+| The files of Rizzy Deck | The history and its covers in the folder `songs` of the [data folder](#use): 500 songs at first, without any sound or fingerprint. "Keep a history" switches both off. A song that you remove, clear with "Clear History…" or that no longer fits in takes its cover along, unless another song has the same one. The times of the last requests are kept there as well |
+| The log | Neither songs nor fingerprints |
+
+**What I hear is everything that plays**, also a call: its sound is part of the fingerprint. To leave it out, choose
+another source under "Listen to". A microphone always works; a channel, a mix or, except on macOS, a single
+application needs the mixer to be on.
+
+- At most 30 requests an hour, and 10 seconds between two recognitions, also when a macro starts them. If Shazam wants
+  fewer, the app waits as long as it is told to.
+- If nothing plays, nothing is sent.
+- Talking or the sounds of a game over the music probably make it harder to find; this was not tried.
+- An own music provider is a name and an address with `{query}` for artist and title, or `{artist}` and `{title}`, such
+  as `https://example.com/find?q={query}`.
+
 ## What it needs at run time
 
 Everything here is optional except where it says so. A feature whose requirement is missing says so and the
@@ -452,6 +513,7 @@ rest keeps working.
 |---|---|
 | Starting at all | the libraries of PipeWire, ALSA, xkbcommon (with its X11 part) and xcb, and a graphics driver with Vulkan or OpenGL |
 | Virtual devices, moving applications | a running PipeWire with WirePlumber |
+| Recognizing songs | an internet connection, and PipeWire or PulseAudio. Nothing to install |
 | Capturing displays and windows on Wayland | an XDG desktop portal with screen casting |
 | Recording, playing recordings | `ffmpeg` 5.1 or later in the `PATH`. Opus needs a build with `libopus`, and MP3 one with `libmp3lame`, as the usual ones are |
 | Virtual camera | the kernel module `v4l2loopback`, loaded with `exclusive_caps=1`. Without it, a PipeWire camera is used, which fewer programs see |
@@ -517,12 +579,13 @@ too.
 |---|---|
 | Recording, playing recordings | `ffmpeg` 5.1 or later: `brew install ffmpeg` |
 | Virtual microphone | a virtual audio driver such as BlackHole |
-| Applications on mixer channels, recording what the computer plays | macOS 14.6 or later |
+| Applications on mixer channels, recording what the computer plays, recognizing songs from it | macOS 14.6 or later |
 | Virtual camera | OBS Studio 30 or later, or an app that you signed with a paid Developer ID and a profile for the camera extension |
 
 macOS asks for these permissions: Screen Recording to capture displays and windows, System Audio Recording for
-the sound of applications, Camera, Microphone, Accessibility for macros, radial menus and pasting, and Input
-Monitoring for shortcuts with mouse buttons, media keys or a lone modifier and for recording macros.
+the sound of applications and for recognizing songs, Camera, Microphone, Accessibility for macros, radial menus
+and pasting, and Input Monitoring for shortcuts with mouse buttons, media keys or a lone modifier and for
+recording macros.
 
 ## Build
 
@@ -599,8 +662,21 @@ trying things, but has no notifications and no login item under its name.
 
 ### Build without libclang
 
-`cargo build --release -p rizzy-deck --no-default-features` leaves out extensions in TypeScript and, on
-Linux, capturing the screen on Wayland, which needs PipeWire's files. With `--features tsx` added, extensions stay.
+`cargo build --release -p rizzy-deck --no-default-features` leaves out extensions in TypeScript, recognizing
+songs through Shazam and, on Linux, capturing the screen on Wayland, which needs PipeWire's files. With
+`--features tsx,shazam` added, extensions and songs stay.
+
+### Build without Shazam
+
+The feature `shazam` is on by default. This leaves it out and keeps the rest:
+
+```sh
+cargo build --release -p rizzy-deck --no-default-features --features tsx,pipewire
+```
+
+Such a program has no code that can ask Shazam, and neither the commands nor the page Songs. Of its settings, only
+the list of music providers stays. The files under Downloads and CI have Shazam in them, and it stays unused there
+until you allow it.
 
 ## Downloads and CI
 
@@ -659,7 +735,7 @@ rizzy-deck --help
 | | Linux | Windows | macOS |
 |---|---|---|---|
 | Settings | `~/.config/rizzy-deck` | `%APPDATA%\rizzy-deck` | `~/Library/Application Support/rizzy-deck` |
-| Macros, radial menus, sounds, scenes, clipboard history, recent emojis | `~/.local/share/rizzy-deck` | `%LOCALAPPDATA%\rizzy-deck\data` | `~/Library/Application Support/rizzy-deck/data` |
+| Macros, radial menus, sounds, scenes, clipboard history, recent emojis, recognized songs | `~/.local/share/rizzy-deck` | `%LOCALAPPDATA%\rizzy-deck\data` | `~/Library/Application Support/rizzy-deck/data` |
 | Log | `~/.local/state/rizzy-deck` | `%LOCALAPPDATA%\rizzy-deck\state` | `~/Library/Application Support/rizzy-deck/state` |
 
 `RIZZY_DECK_HOME` puts all of them below another folder, as a separate instance. On Wayland such an instance
@@ -698,10 +774,28 @@ Exchange rates are fetched about twice a day, and prices of crypto currencies at
 These are reference and market rates, not what a bank or an exchange gives you. Every result says how old its
 rate is.
 
+Songs are recognized by Shazam, and covers come from the address in its answer, once you have allowed it.
+[Recognizing songs](#recognizing-songs) has who gets what.
+
 Which language a text is in comes from the frequencies of words and letters in the sentences of
 [Tatoeba](https://tatoeba.org) (CC BY 2.0 FR), and the names and languages of keyboard layouts from
 [xkeyboard-config](https://www.freedesktop.org/wiki/Software/XKeyboardConfig/). Their licenses are in
 [crates/deck-layout/data](crates/deck-layout/data), and the packages install them, too.
+
+## Credits and notices
+
+Song recognition is in [crates/deck-songs](crates/deck-songs). Settings > Songs shows this notice in short.
+
+- It uses the service of Shazam. Rizzy Deck is not affiliated with or endorsed by Shazam or Apple. Shazam is a
+  trademark of Apple Inc.
+- The code is this project's own. The description of the method that it was written from was made from:
+  - "An Industrial-Strength Audio Search Algorithm" by Avery Li-Chun Wang (2003)
+  - [shazam-for-real](https://github.com/AlekseyMartynov/shazam-for-real) by AlekseyMartynov (ISC license)
+  - [shazamio-core](https://github.com/shazamio/shazamio-core) and
+    [ShazamIO](https://github.com/shazamio/ShazamIO) (MIT license)
+
+The full notice, with what was taken from each, is
+[crates/deck-songs/data/NOTICE.txt](crates/deck-songs/data/NOTICE.txt).
 
 ## License
 

@@ -14,10 +14,12 @@ mod notices;
 mod palette_window;
 mod scan_window;
 pub(crate) mod screen_window;
+mod song_window;
 
 pub use area_window::{AreaPicker, PickError, Wanted, pick};
 pub use main_window::{MainWindow, page_width};
 pub use scan_window::show_scan;
+pub use song_window::{show_songs, shows_songs};
 
 use crate::bridge;
 use crate::cli::RemoteCommand;
@@ -26,6 +28,7 @@ use crate::pages::{self, PageEntry, settings};
 use crate::scan;
 use crate::services::input::{HAND_OVER, LOOK, LOOKS};
 use crate::services::{OwnWindow, Request, Services, TextToFix, deliver_place, fix_layout};
+use crate::songs;
 use crate::system::tray::{Status, Tray};
 use crate::theme::{self, ActiveTokens as _, Tokens};
 use deck_core::command::Invocation;
@@ -59,6 +62,7 @@ struct Shell {
     clipboard: Slot,
     emoji: Slot,
     scan: Slot,
+    songs: Slot,
     /// What the window with a scan result that is opening shows.
     session: Option<scan_window::Waiting>,
     /// The selection of a part of the screen that the user is asked for.
@@ -103,6 +107,7 @@ pub fn install(requests: Receiver<Request>, cx: &mut App) {
         clipboard: Slot::Closed,
         emoji: Slot::Closed,
         scan: Slot::Closed,
+        songs: Slot::Closed,
         session: None,
         area: None,
         selections: 0,
@@ -118,6 +123,7 @@ pub fn install(requests: Receiver<Request>, cx: &mut App) {
         tray: None,
         quits: None,
     });
+    song_window::follow(cx);
     bridge::deliver_to_app(requests, cx, |requests, cx| {
         for request in requests {
             handle(request, cx);
@@ -155,7 +161,13 @@ pub fn open_without_tray(cx: &mut App) {
         cx.background_executor().timer(TRAY_PATIENCE).await;
         cx.update(|cx| {
             let shell = cx.global::<Shell>();
-            let popups = [&shell.palette, &shell.clipboard, &shell.emoji, &shell.scan];
+            let popups = [
+                &shell.palette,
+                &shell.clipboard,
+                &shell.emoji,
+                &shell.scan,
+                &shell.songs,
+            ];
             let is_closed = |slot: &Slot| matches!(slot, Slot::Closed);
             let hidden = is_closed(&shell.main)
                 && popups.into_iter().all(is_closed)
@@ -198,6 +210,7 @@ fn handle(request: Request, cx: &mut App) {
             clipboard_window::hide(cx);
             emoji_window::hide(cx);
             scan_window::hide(cx);
+            song_window::hide(cx);
             main_window::hide(cx);
         }
         Request::OpenPage(page) => open_page(&page, None, cx),
@@ -209,6 +222,11 @@ fn handle(request: Request, cx: &mut App) {
             open_page(<settings::SettingsPage as pages::Page>::ID, None, cx);
         }
         Request::Scan(job) => scan::begin(job, cx),
+        Request::RecognizeSong(job) => songs::begin(job, cx),
+        Request::AskAboutSongs => {
+            Services::global(cx).songs.ask_only();
+            show_songs(cx);
+        }
         Request::ShowPanel(target) => palette_window::show_panel(target, cx),
         Request::Invoke(invocation) => {
             let services = Services::global(cx).clone();
@@ -340,6 +358,7 @@ fn end(cx: &mut App, how: fn(&mut App)) {
     clipboard_window::hide(cx);
     emoji_window::hide(cx);
     scan_window::hide(cx);
+    song_window::hide(cx);
     main_window::hide(cx);
     // Fails when it does not run, and then no menu is open.
     let _ = Services::global(cx).radial.cancel();

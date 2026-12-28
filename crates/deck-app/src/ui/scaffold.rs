@@ -1,5 +1,6 @@
 use super::Segmented;
 use crate::theme::{ActiveTokens as _, text, u};
+use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -127,6 +128,10 @@ impl RenderOnce for PageScaffold {
             })
             .children(self.about.map(|about| {
                 div()
+                    .id("page-about")
+                    .role(Role::Label)
+                    .aria_label(about.clone())
+                    .test_support()
                     .flex_none()
                     .px(u(20.0))
                     // Closer to the row that it is about than to what follows.

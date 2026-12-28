@@ -1383,7 +1383,9 @@ fn a_macro_says_what_it_replaces_and_the_keys_leave_the_list(cx: &mut TestAppCon
     });
     let warning = warning.expect("the editor warns");
     assert!(
-        warning.contains("Duplicate (Macros, Recorder, Media) and Show details (command palette)"),
+        warning.contains(
+            "Duplicate (Macros, Recorder, Media, Settings) and Show details (command palette)"
+        ),
         "{warning}"
     );
 

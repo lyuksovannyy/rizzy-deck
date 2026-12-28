@@ -637,7 +637,7 @@ fn a_shortcut_that_is_recorded_holds_a_sound(cx: &mut TestAppContext) {
                 .any(|spec| spec.id == id && spec.also.len() == count)
         })
     };
-    assert!(has(7));
+    assert!(has(15));
     assert!(test.shows("more-modifiers"));
     keys.press(&id);
     test.wait("playing", |pad| pad.player().voices().len() == 1);

@@ -16,7 +16,7 @@
 //! 4. [`Input`], then [`Macros`], which press keys through it,
 //! 5. [`Typing`], which follows the focused window, and [`Clipboard`], which pastes through
 //!    [`Input`], too,
-//! 6. [`Ai`], [`Extensions`] and [`Scan`], then [`Radial`],
+//! 6. [`Ai`], [`Extensions`], [`Scan`] and [`Songs`], then [`Radial`],
 //! 7. [`Shortcuts`], last, because the desktop is told of all of them at once.
 //!
 //! A back end that cannot start adds a [`Diagnostic`] to [`Services::diagnostics`] and nothing else
@@ -57,6 +57,7 @@ mod routing;
 mod saving;
 mod scan;
 mod shortcuts;
+pub(crate) mod songs;
 mod soundboard;
 mod state;
 mod system;
@@ -116,10 +117,15 @@ pub use routes::{EFFECTS_DELAY_MS, RouteError, RouteHealth, RouteInfo, RouteMete
 pub use routing::{PlayingApp, Routing, RoutingServiceError};
 pub use scan::{Reading, SCAN_THREAD, Scan, ScanError, ScanJob, ScanSettings};
 pub(crate) use scan::{can_mark_secrets, deliver_read, deliver_secret, line_count, names_of};
+pub(crate) use shortcuts::shortcut_names;
 pub use shortcuts::{
     BindError, BindingFailure, BindingHealth, BindingId, BindingInfo, Capture, CaptureError,
     CaptureUpdate, Combinations, GlobalKeys, KeyUse, OnConflict, OwnedShortcut, ShortcutEvent,
     ShortcutOwner, Shortcuts,
+};
+pub use songs::{
+    Began, Cover, CoverSize, FetchPicture, Listen, RECOGNIZE, RECOGNIZE_QUIETLY, STOP_LISTENING,
+    SongBackend, SongJob, SongNews, SongState, Songs,
 };
 pub use soundboard::Soundboard;
 pub use state::{ServiceError, ServiceId};
@@ -195,6 +201,10 @@ pub enum Request {
     OpenSetting(Option<String>),
     /// Read a text or a code on the screen.
     Scan(ScanJob),
+    /// Recognize a song that plays.
+    RecognizeSong(SongJob),
+    /// Ask the user whether songs may be recognized.
+    AskAboutSongs,
     /// Show a panel of an extension in the palette.
     ShowPanel(deck_ext::Target),
     /// Invoke a command, and tell the user if it fails.
@@ -270,6 +280,8 @@ pub struct Services {
     pub extensions: Extensions,
     /// Reading text and codes in pictures.
     pub scan: Scan,
+    /// Recognizing songs.
+    pub songs: Songs,
     /// The search engine of the palette.
     pub finder: Finder,
     /// The keys that the deck itself presses. Whoever presses keys goes through it, and whoever
@@ -392,6 +404,7 @@ impl Services {
             radial: Radial::new(&settings, &diagnostics, requests.clone(), &states),
             emoji: Emoji::new(&settings, &diagnostics, &states),
             scan: Scan::new(&settings, &states),
+            songs: Songs::new(&settings, &audio, &diagnostics, &states),
             ai: Ai::new(&paths, &settings, &diagnostics, requests.clone(), &states),
             shortcuts,
             routing,
@@ -500,6 +513,7 @@ impl Services {
             macros,
             radial,
             text_reader,
+            songs,
             ai,
             extensions,
             shortcuts,
@@ -649,6 +663,17 @@ impl Services {
                 (all.scan).start(&open, &all.diagnostics, &all.lifecycle);
             });
         }
+        if let Some(backend) = songs {
+            self.step(ServiceId::Songs, move |all| {
+                (all.songs).start(
+                    backend,
+                    &all.paths,
+                    &all.commands,
+                    &all.requests,
+                    &all.lifecycle,
+                );
+            });
+        }
         if let Some(system) = radial {
             self.step(ServiceId::Radial, move |all| {
                 (all.radial).start(
@@ -789,6 +814,7 @@ fn register_sections(settings: &SettingsStore, defaults: &SettingsStore) {
         store.register::<deck_ai::AiSettings>();
         store.register::<EmojiSettings>();
         store.register::<ScanSettings>();
+        songs::register(store);
     }
     // The palette adds its own to the real store, with the choices of this system.
     deck_palette::settings::register(defaults, &deck_palette::engines::builtin(), &[]);

@@ -586,8 +586,8 @@ fn parse_xdg(text: &str) -> Option<Shortcut> {
     if let Some(shortcut) = Shortcut::from_portal_accelerator(text) {
         return Some(shortcut);
     }
-    // KDE names the keysyms that the Linux keyboard map puts on F13 to F18: XF86Tools and
-    // XF86Launch5 to XF86Launch9.
+    // KDE has words for the keysyms that the Linux keyboard map puts on F13 to F18 and F20 to F23, see
+    // `Key::to_linux_keysym`.
     let (modifiers, name) = match text.rsplit_once('+') {
         Some((modifiers, name)) => (Some(modifiers), name.trim()),
         None => (None, text.as_str()),
@@ -599,6 +599,10 @@ fn parse_xdg(text: &str) -> Option<Shortcut> {
         "Launch (7)" => Key::F16,
         "Launch (8)" => Key::F17,
         "Launch (9)" => Key::F18,
+        "Microphone Mute" => Key::F20,
+        "Touchpad Toggle" => Key::F21,
+        "Touchpad On" => Key::F22,
+        "Touchpad Off" => Key::F23,
         _ => return None,
     };
     match modifiers {
@@ -968,6 +972,10 @@ press_actions:
         for (text, expected) in [
             ("Tools", "F13"),
             ("Meta+Launch (6)", "Meta+F15"),
+            ("Microphone Mute", "F20"),
+            ("Ctrl+Touchpad Toggle", "Ctrl+F21"),
+            ("Touchpad On", "F22"),
+            ("Touchpad Off", "F23"),
             ("Ctrl+Alt+T", "Ctrl+Alt+T"),
             ("Press <Control>a", "Ctrl+A"),
         ] {

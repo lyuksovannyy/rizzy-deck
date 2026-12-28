@@ -39,6 +39,7 @@
 //! | `ai` | [`Ai`](services::Ai) | Providers, conversations, the prompt that waits | AI |
 //! | `extensions` | [`Extensions`](services::Extensions) | The extension host | Extensions |
 //! | `emoji` | [`Emoji`](services::Emoji) | What was picked in the emoji picker | the emoji picker and its page |
+//! | `songs` | [`Songs`](services::Songs) | Recognizing songs | [`songs`], a section of the page Settings |
 //! | `scan` | [`Scan`](services::Scan) | Reading text and codes in pictures | [`scan`], the page Scan |
 //! | `finder` | [`Finder`](services::Finder) | The palette's search engine and calculator | the palette |
 //!
@@ -83,6 +84,7 @@ pub mod palette;
 pub mod scan;
 pub mod services;
 pub mod shell;
+pub mod songs;
 pub mod startup;
 pub mod system;
 pub mod theme;

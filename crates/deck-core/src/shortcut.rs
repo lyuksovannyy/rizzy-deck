@@ -274,6 +274,20 @@ impl Shortcut {
         }
     }
 
+    /// These keys as far as the system tells them apart, to see whether two shortcuts are for the same: on
+    /// Linux the microphone key is F20, as
+    /// [`Key::from_linux_keysym_name`](crate::keys::Key::from_linux_keysym_name) says.
+    pub fn distinct(self) -> Self {
+        self.distinct_on(Platform::current())
+    }
+
+    fn distinct_on(self, platform: Platform) -> Self {
+        match (platform, self.key()) {
+            (Platform::Linux, Some(Key::MicMute)) => Self::new(self.modifiers, Key::F20),
+            _ => self,
+        }
+    }
+
     /// Whether the system takes these keys before any shortcut: Ctrl+Alt+F1 to F12 on Linux, which
     /// switch to another terminal.
     pub fn switches_terminal(self, platform: Platform) -> bool {
@@ -282,8 +296,9 @@ impl Shortcut {
             && self.key().is_some_and(is_terminal)
     }
 
-    /// These keys with every further mix of Ctrl, Shift and Alt, for a shortcut that is to work also
-    /// while the user holds those for something else. Meta stays with the desktop.
+    /// These keys with every further mix of Ctrl, Shift, Alt and Meta, for a shortcut that is to work
+    /// also while the user holds those for something else. Without those that the system
+    /// [keeps](Self::more_modifiers_left_out).
     ///
     /// Empty where that is not offered: only function, media and launch keys mean the same with a
     /// modifier. Ctrl+Alt with a letter is how AltGr types on Windows, and Shift makes another sign of a
@@ -292,7 +307,23 @@ impl Shortcut {
         self.with_more_modifiers_on(Platform::current())
     }
 
+    /// The mixes that [`Self::with_more_modifiers`] leaves out, because the system or the keyboard means
+    /// something else with them: they are never this key with something held.
+    pub fn more_modifiers_left_out(self) -> Vec<Self> {
+        self.more_modifiers_left_out_on(Platform::current())
+    }
+
     fn with_more_modifiers_on(self, platform: Platform) -> Vec<Self> {
+        let mixes = self.further_mixes().into_iter();
+        mixes.filter(|it| !it.is_kept_on(platform)).collect()
+    }
+
+    fn more_modifiers_left_out_on(self, platform: Platform) -> Vec<Self> {
+        let mixes = self.further_mixes().into_iter();
+        mixes.filter(|it| it.is_kept_on(platform)).collect()
+    }
+
+    fn further_mixes(self) -> Vec<Self> {
         if !self.key().is_some_and(is_free_of_modifiers) {
             return Vec::new();
         }
@@ -306,19 +337,46 @@ impl Shortcut {
             shift | alt,
             ctrl | shift | alt,
         ];
-        let closes_window = Self::new(alt, Key::F4);
-        // Which more modifiers still switch depends on the layout.
-        let may_switch = |it: Self| {
-            platform == Platform::Linux
-                && it.modifiers.contains(ctrl | alt)
-                && it.key().is_some_and(is_terminal)
-        };
-        (mixes.into_iter())
+        let with_meta =
+            std::iter::once(Modifiers::META).chain(mixes.map(|it| it | Modifiers::META));
+        (mixes.into_iter().chain(with_meta))
             // Each result once.
             .filter(|more| more.difference(self.modifiers) == *more)
             .map(|more| Self::new(self.modifiers | more, self.trigger))
-            .filter(|it| *it != closes_window && !may_switch(*it))
             .collect()
+    }
+
+    /// Whether these keys must stay what they are, even if nobody refuses them to a shortcut.
+    fn is_kept_on(self, platform: Platform) -> bool {
+        let (ctrl, shift, alt, meta) = (
+            Modifiers::CTRL,
+            Modifiers::SHIFT,
+            Modifiers::ALT,
+            Modifiers::META,
+        );
+        let Some(key) = self.key() else {
+            return false;
+        };
+        let holds = |these| self.modifiers.contains(these);
+        // It closes a window.
+        if key == Key::F4 && self.modifiers == alt {
+            return true;
+        }
+        match platform {
+            // Which more modifiers still switch to a terminal depends on the layout.
+            Platform::Linux if holds(ctrl | alt) && is_terminal(key) => true,
+            // The touchpad key of many laptops, which sends Ctrl+Meta+F24: the usual key map of Linux makes
+            // F21 with these modifiers of it.
+            Platform::Linux if key == Key::F21 && holds(ctrl | meta) => true,
+            // What that key and the Copilot key send.
+            Platform::Linux | Platform::Windows => {
+                (key == Key::F23 && holds(shift | meta)) || (key == Key::F24 && holds(ctrl | meta))
+            }
+            // VoiceOver, and the panel with the other aids.
+            Platform::MacOs => {
+                key == Key::F5 && (self.modifiers == meta || self.modifiers == alt | meta)
+            }
+        }
     }
 
     /// Whether a shortcut that was just recorded should work with more modifiers from the start: a lone
@@ -367,14 +425,16 @@ fn is_free_of_modifiers(key: Key) -> bool {
 /// 2. of those that want more, the one with more modifiers of its own;
 /// 3. the first of them.
 pub fn share_out(wanted: &[(Shortcut, bool)]) -> Vec<Vec<Shortcut>> {
-    let mut taken: HashSet<Shortcut> = wanted.iter().map(|(own, _)| *own).collect();
+    let mut taken: HashSet<Shortcut> = wanted.iter().map(|(own, _)| own.distinct()).collect();
     let mut order: Vec<usize> = (0..wanted.len()).filter(|index| wanted[*index].1).collect();
     // A stable sort: among equals the order stays.
     order.sort_by_key(|index| Reverse(wanted[*index].0.modifiers.iter().count()));
     let mut shares = vec![Vec::new(); wanted.len()];
     for index in order {
         let more = wanted[index].0.with_more_modifiers();
-        shares[index] = more.into_iter().filter(|it| taken.insert(*it)).collect();
+        shares[index] = (more.into_iter())
+            .filter(|it| taken.insert(it.distinct()))
+            .collect();
     }
     shares
 }
@@ -655,16 +715,34 @@ mod tests {
             "Ctrl+Alt+F13",
             "Alt+Shift+F13",
             "Ctrl+Alt+Shift+F13",
+            "Meta+F13",
+            "Ctrl+Meta+F13",
+            "Shift+Meta+F13",
+            "Alt+Meta+F13",
+            "Ctrl+Shift+Meta+F13",
+            "Ctrl+Alt+Meta+F13",
+            "Alt+Shift+Meta+F13",
+            "Ctrl+Alt+Shift+Meta+F13",
         ];
-        assert_eq!(more("F13", Platform::Linux), of_f13);
-        let of_ctrl_f9 = ["Ctrl+Shift+F9", "Ctrl+Alt+F9", "Ctrl+Alt+Shift+F9"];
+        for platform in [Platform::Linux, Platform::Windows, Platform::MacOs] {
+            assert_eq!(more("F13", platform), of_f13);
+        }
+        let of_ctrl_f9 = [
+            "Ctrl+Shift+F9",
+            "Ctrl+Alt+F9",
+            "Ctrl+Alt+Shift+F9",
+            "Ctrl+Meta+F9",
+            "Ctrl+Shift+Meta+F9",
+            "Ctrl+Alt+Meta+F9",
+            "Ctrl+Alt+Shift+Meta+F9",
+        ];
         assert_eq!(more("Ctrl+F9", Platform::Windows), of_ctrl_f9);
-        assert_eq!(more("Ctrl+F9", Platform::Linux), ["Ctrl+Shift+F9"]);
+        let on_linux = ["Ctrl+Shift+F9", "Ctrl+Meta+F9", "Ctrl+Shift+Meta+F9"];
+        assert_eq!(more("Ctrl+F9", Platform::Linux), on_linux);
         assert_eq!(more("Meta+VolumeUp", Platform::MacOs).len(), 7);
-        assert_eq!(more("Ctrl+Alt+Shift+F13", Platform::Linux), [""; 0]);
-        // It closes a window.
-        let of_f4 = more("F4", Platform::Windows);
-        assert!(of_f4.len() == 6 && !of_f4.contains(&"Alt+F4".to_owned()));
+        let last = ["Ctrl+Alt+Shift+Meta+F13"];
+        assert_eq!(more("Ctrl+Alt+Shift+F13", Platform::Linux), last);
+        assert_eq!(more(last[0], Platform::Linux), [""; 0]);
         for keys in [
             "Ctrl+A",
             "Ctrl+1",
@@ -677,6 +755,63 @@ mod tests {
             "ControlRight",
         ] {
             assert_eq!(more(keys, Platform::Windows), [""; 0], "{keys}");
+        }
+    }
+
+    #[test]
+    fn what_the_system_keeps_is_left_out_and_named() {
+        use Platform::{Linux, MacOs, Windows};
+        let left_out = |text, platform| {
+            let keys = parse(text);
+            let left_out = keys.more_modifiers_left_out_on(platform);
+            let more = keys.with_more_modifiers_on(platform);
+            assert_eq!(more.len() + left_out.len(), 15, "{text}");
+            assert!(left_out.iter().all(|it| !more.contains(it)), "{text}");
+            names(left_out)
+        };
+        assert_eq!(left_out("F13", Linux), [""; 0]);
+        // It closes a window.
+        assert_eq!(left_out("F4", Windows), ["Alt+F4"]);
+        assert_eq!(left_out("F4", MacOs), ["Alt+F4"]);
+        // Other terminals.
+        let terminals = [
+            "Ctrl+Alt+F9",
+            "Ctrl+Alt+Shift+F9",
+            "Ctrl+Alt+Meta+F9",
+            "Ctrl+Alt+Shift+Meta+F9",
+        ];
+        assert_eq!(left_out("F9", Linux), terminals);
+        assert_eq!(left_out("F9", Windows), [""; 0]);
+        // The Copilot key, and the one for the touchpad.
+        for platform in [Linux, Windows] {
+            let copilot = left_out("F23", platform);
+            assert!(copilot.len() == 4 && copilot[0] == "Shift+Meta+F23");
+            let touchpad = left_out("F24", platform);
+            assert!(touchpad.len() == 4 && touchpad[0] == "Ctrl+Meta+F24");
+        }
+        assert_eq!(left_out("F23", MacOs), [""; 0]);
+        // Linux makes F21 of the one for the touchpad.
+        let touchpad = [
+            "Ctrl+Meta+F21",
+            "Ctrl+Shift+Meta+F21",
+            "Ctrl+Alt+Meta+F21",
+            "Ctrl+Alt+Shift+Meta+F21",
+        ];
+        assert_eq!(left_out("F21", Linux), touchpad);
+        assert_eq!(left_out("F21", Windows), [""; 0]);
+        // VoiceOver.
+        assert_eq!(left_out("F5", MacOs), ["Meta+F5", "Alt+Meta+F5"]);
+        assert_eq!(parse("Ctrl+A").more_modifiers_left_out_on(Linux), []);
+    }
+
+    #[test]
+    fn linux_does_not_tell_the_microphone_key_from_f20() {
+        let on = |text, platform| parse(text).distinct_on(platform).to_string();
+        assert_eq!(on("Ctrl+MicMute", Platform::Linux), "Ctrl+F20");
+        assert_eq!(on("F20", Platform::Linux), "F20");
+        assert_eq!(on("VolumeMute", Platform::Linux), "VolumeMute");
+        for platform in [Platform::Windows, Platform::MacOs] {
+            assert_eq!(on("MicMute", platform), "MicMute");
         }
     }
 
@@ -703,12 +838,12 @@ mod tests {
         let has = |list: &[String], keys: &str| list.iter().any(|it| it == keys);
         // One whose own keys they are goes first, wherever it stands.
         let shares = share(&[("F13", true), ("Ctrl+F13", false)]);
-        assert!(shares[0].len() == 6 && !has(&shares[0], "Ctrl+F13"));
+        assert!(shares[0].len() == 14 && !has(&shares[0], "Ctrl+F13"));
         assert!(shares[1].is_empty());
         // Then the one that has more of its own.
         let shares = share(&[("F13", true), ("Ctrl+F13", true)]);
-        assert_eq!(shares[0], ["Shift+F13", "Alt+F13", "Alt+Shift+F13"]);
-        assert_eq!(shares[1].len(), 3);
+        assert!(shares[0].len() == 7 && !shares[0].iter().any(|it| it.contains("Ctrl")));
+        assert!(shares[1].len() == 7 && has(&shares[1], "Ctrl+Meta+F13"));
         // Then the first.
         let shares = share(&[("Shift+F13", true), ("Ctrl+F13", true)]);
         assert!(has(&shares[0], "Ctrl+Shift+F13") && !has(&shares[1], "Ctrl+Shift+F13"));

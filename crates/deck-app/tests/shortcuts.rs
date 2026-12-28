@@ -997,7 +997,7 @@ fn a_command_can_work_with_more_modifiers(cx: &mut TestAppContext) {
     assert!(find(cx, window, row, Some("more-modifiers")).is_none());
     record(cx, &app, window, row, "F14");
     settle(cx, "all combinations", |_| {
-        also("command:aaa.three") == Some(7)
+        also("command:aaa.three") == Some(15)
     });
     // The row offers the option at once, for what was just recorded.
     settle(cx, "the option", |cx| {
@@ -1008,7 +1008,7 @@ fn a_command_can_work_with_more_modifiers(cx: &mut TestAppContext) {
     });
     // Another one with these very keys goes first, and that is no conflict.
     record(cx, &app, window, "command-aaa.two", "Ctrl+F14");
-    settle(cx, "the share", |_| also("command:aaa.three") == Some(6));
+    settle(cx, "the share", |_| also("command:aaa.three") == Some(14));
     assert_eq!(also("command:aaa.two"), Some(0));
     settle(cx, "the status", |cx| {
         label(cx, window, row, "note").contains("Second")

@@ -50,10 +50,10 @@ application whose move to a mixer channel was refused before.
 
 | Permission | For | Applies |
 |---|---|---|
-| Microphone | The mixer, the recorder, virtual inputs such as BlackHole | at once |
+| Microphone | The mixer, the recorder, virtual inputs such as BlackHole, recognizing a song from a microphone | at once |
 | Camera | Camera sources in scenes | at once |
 | Screen & System Audio Recording | Screens and windows in scenes | after a restart |
-| System Audio Recording Only | Applications on mixer channels, system sound | at once |
+| System Audio Recording Only | Applications on mixer channels, system sound, recognizing songs from what you hear | at once |
 | Accessibility | Macros and everything that presses keys; titles of windows; fixing what you just typed | at once |
 | Input Monitoring | Shortcuts with mouse buttons, media keys or a lone modifier; recording macros; on some systems fixing what you just typed | after a restart |
 
@@ -71,7 +71,7 @@ menu bar, see that nothing opens it again, also after a restart, and that "Ask a
 | AI, HTTP and command line tools | Nothing | Tools installed with Homebrew or npm are found when started from the Finder |
 | Shortcuts with ordinary keys | Nothing (`RegisterEventHotKey`) | Press and release while another application has the focus |
 | Shortcuts with keys that the app uses itself | Nothing | With Command-Q on a macro, the app does not quit, with a window in front and without one: the menu bar has the same keys |
-| Shortcuts that also work with Control, Shift or Option held | Nothing; one `RegisterEventHotKey` for each combination | A macro on F13 with the option on runs with each mix of the three, and the application in front keeps getting them. As While held: press Control while F13 is down, let go of F13, and the macro ends; the same with Control let go of first. Whether Carbon reports the release after a modifier has changed is not known. Combinations with only Option may be refused before macOS 15.2: the shortcut then names them |
+| Shortcuts that also work with Control, Shift, Option or Command held | Nothing; one `RegisterEventHotKey` for each combination | A macro on F13 with the option on runs with each mix of the four, and the application in front keeps getting them. As While held: press Control while F13 is down, let go of F13, and the macro ends; the same with Control let go of first. Whether Carbon reports the release after a modifier has changed is not known. Combinations with only Option may be refused before macOS 15.2: the shortcut then names them. Whether Carbon refuses what macOS uses itself, such as Command+F1 and Command+F3, or registers it and never reports it, is not known; Command+F5 and Option+Command+F5 (VoiceOver and the accessibility panel) are left out |
 | Other shortcuts | Input Monitoring | A mouse button, a media key, a lone modifier |
 | Emoji picker | Accessibility to paste, else it copies | Control+Command+. over another application; Command-V arrives there and what was on the clipboard is as before; no emoji is missing or in pieces |
 | Macros | Accessibility | Typing text; a macro's own keys do not set off shortcuts |
@@ -86,6 +86,7 @@ menu bar, see that nothing opens it again, also after a restart, and that "Ask a
 | Rules for a launcher and its games ("Application and what it starts" in a rule on the page App Router) | As above | A game of Steam moves with a rule for "Steam", from the main library and from one on another drive. Whether a game has Steam above it, or `launchd` because Launch Services has started it: then only its folder tells. A Java game in a Java of the system is not found |
 | Default rules: launchers, browsers, music and calls go to their channels | As above. A new installation has them on, so the question for System Audio Recording may come with the first sound of a browser | Each application of the list that is installed: its tile says "Default, plays". The list is `crates/deck-routing/data/default-rules.toml`; its bundle ids were looked up, not seen. Safari and Apple Music are not in it yet |
 | System sound as a source | macOS 14.6, System Audio Recording | Levels in the mixer; nothing of our own is in it. A new recording has it as the track "Desktop Audio" beside the stream mix; an application on a mixer channel is then expected on both, see below |
+| Recognizing songs | macOS 14.6 and System Audio Recording for "What I hear"; Microphone for a microphone. An internet connection | See [below](#recognizing-songs) |
 | Routes to an output | macOS 14.6, System Audio Recording for an application as the source | An application is heard on two outputs; with "Keep it audible" off only on the second; its sound is back to normal when the route is off or the deck quits |
 | Routes to a microphone | A virtual device such as BlackHole that nothing else uses (BlackHole 2ch and 16ch are two) | The other application hears the source after the device is chosen as its microphone. macOS has no way to choose the microphone of another application, so the route offers only a virtual microphone |
 | The strip App Router in the Mixer: one level and mute for all routes | As for the routes | Its fader changes a route while it plays, without steps; its meter moves with the route; muted, and after a new start of the deck, no route is heard until the strip is unmuted |
@@ -113,6 +114,28 @@ these:
 - Take the desktop through the mixer: add "System sound" as a channel, mute the channel of the application in
   the stream mix, **and** remove the track "Desktop Audio" on the Recorder page. A recording that was set up
   before keeps that track until you remove it. The page warns while everything is in the video twice.
+
+### Recognizing songs
+
+"What I hear" is a tap of everything that other applications play, and the monitor mix of the mixer, as the tap leaves
+out Rizzy Deck itself. The louder of the two is used, so a song on the soundboard is found as well while the mixer is
+on. A single application cannot be chosen on macOS: put it on a mixer channel and choose that channel.
+
+On macOS 14.2 to 14.5 "What I hear" does not work, and the window says to choose a microphone or a mixer channel.
+
+To try on a Mac, with your own yes to the question, as each try asks Shazam:
+
+- macOS asks for System Audio Recording at the first try, and for nothing before "Allow". Its question has the sentence
+  about songs from `Info.plist`.
+- After a no to macOS, the window says what is missing. "Open System Settings" opens the right page, and after the
+  permission is given there, "Listen Again" works without a restart.
+- A song in Music and one in a browser are found, with the mixer on and off, and with headphones over Bluetooth. A song
+  on the soundboard is found with the mixer on.
+- With nothing playing, it says so and sends nothing.
+- From a microphone, with a song from a phone beside it.
+- If another application comes to the front while it listens, the window closes and the result is a notification.
+- Command-C, Shift-Command-C and Command-K in the window; Command-F, Command-. and Command-Z on the page Songs.
+- Opening a song in each music provider, and in the browser that is chosen in the settings.
 
 ### Fixing what you just typed
 

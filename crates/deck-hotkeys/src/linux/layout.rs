@@ -2,8 +2,11 @@
 //!
 //! A [`Key`] is a position, but the portal knows keys by what they type: on a French keyboard the
 //! key right of Tab has to be registered as "a". The X11 server knows the layout, under Wayland
-//! as well. Without one, the keys are taken to be those of a US keyboard.
+//! as well. Without one, the app may know [another way](crate::HotkeyConfig::key_map). Failing that, the
+//! keys are taken to be those of a US keyboard with the usual key map of Linux. That map has no F13: a
+//! shortcut with that name is on a key that no keyboard has.
 
+use crate::types::KeyMapReader;
 use deck_core::keys::Key;
 use deck_core::shortcut::Shortcut;
 use std::collections::BTreeMap;
@@ -35,11 +38,28 @@ pub(super) struct Layout {
 
 impl Layout {
     /// Reads the first layout the user has set up, which the desktops use for shortcuts.
-    pub fn read() -> Self {
+    /// `other` tells it where there is no X server.
+    pub fn read(other: Option<KeyMapReader>) -> Self {
         Self::from_x11().unwrap_or_else(|error| {
-            log::debug!("no keyboard layout from X11, using US names: {error}");
-            Self::default()
+            log::info!("no keyboard layout from X11: {error}");
+            Self::without_x11(other)
         })
+    }
+
+    fn without_x11(other: Option<KeyMapReader>) -> Self {
+        let found = other.and_then(|read| read()).filter(|it| !it.is_empty());
+        found.map_or_else(
+            || {
+                log::info!("taking the usual keyboard layout");
+                Self::usual()
+            },
+            Self::new,
+        )
+    }
+
+    /// The one of most keyboards, with US letters.
+    fn usual() -> Self {
+        Self::new(Key::all().map(|key| (key.to_evdev(), key.to_linux_keysym())))
     }
 
     fn from_x11() -> Result<Self, Box<dyn std::error::Error>> {
@@ -120,6 +140,13 @@ impl Layout {
     /// the user's language.
     pub fn is_renamed(&self, key: Key) -> bool {
         is_extra_function_key(key) && self.differing.contains_key(&key)
+    }
+
+    /// That word, as X11 has it: "Tools" for F13.
+    pub fn word_for(&self, key: Key) -> Option<String> {
+        let keysym = self.differing.get(&key).filter(|_| self.is_renamed(key))?;
+        let name = name_of(*keysym)?;
+        Some(name.strip_prefix("XF86").unwrap_or(&name).to_owned())
     }
 
     fn keysym_of(&self, key: Key) -> u32 {
@@ -251,6 +278,44 @@ mod tests {
         assert_eq!(layout.keys_named("Prior"), [Key::PageUp]);
         assert_eq!(layout.keys_named("nothing"), []);
         assert!(layout.is_renamed(Key::F13) && !layout.is_renamed(Key::F14));
+    }
+
+    #[test]
+    fn without_an_x_server_the_names_are_those_of_the_usual_key_map() {
+        let usual = Layout::usual();
+        let portal = |text| usual.to_portal(keys(text)).unwrap();
+        for (keys, expected) in [
+            ("F12", "F12"),
+            ("F13", "XF86Tools"),
+            ("Ctrl+F15", "CTRL+XF86Launch6"),
+            ("F18", "XF86Launch9"),
+            ("F19", "F19"),
+            ("F20", "XF86AudioMicMute"),
+            ("F21", "XF86TouchpadToggle"),
+            ("F22", "XF86TouchpadOn"),
+            ("F23", "XF86TouchpadOff"),
+            ("F24", "F24"),
+            ("Ctrl+Q", "CTRL+q"),
+        ] {
+            assert_eq!(portal(keys), expected);
+        }
+        assert_eq!(usual.word_for(Key::F15).as_deref(), Some("Launch6"));
+        assert_eq!(usual.word_for(Key::F19), None);
+    }
+
+    /// With the option "Use F13-F24 as usual function keys", F13 is F13.
+    #[test]
+    fn without_an_x_server_the_key_map_of_the_session_counts() {
+        let trigger = |read| Layout::without_x11(read).to_portal(keys("F13")).unwrap();
+        assert_eq!(trigger(Some(|| Some(vec![(183, 0xffca)]))), "F13");
+        assert_eq!(
+            trigger(Some(|| Some(vec![(183, 0x1008_ff81)]))),
+            "XF86Tools"
+        );
+        // Nothing found.
+        assert_eq!(trigger(Some(|| None)), "XF86Tools");
+        assert_eq!(trigger(Some(|| Some(Vec::new()))), "XF86Tools");
+        assert_eq!(trigger(None), "XF86Tools");
     }
 
     #[test]

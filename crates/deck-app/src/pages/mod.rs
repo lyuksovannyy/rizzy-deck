@@ -17,6 +17,7 @@ pub mod recorder;
 pub mod scan;
 pub mod settings;
 pub mod shortcuts;
+pub mod songs;
 pub mod soundboard;
 pub mod voice_changer;
 
@@ -152,6 +153,9 @@ pub fn all() -> &'static [PageEntry] {
         PageEntry::of::<mixer::MixerPage>(),
         PageEntry::of::<voice_changer::VoiceChangerPage>(),
         PageEntry::of::<soundboard::SoundboardPage>(),
+        // Without it, there is nothing to recognize songs with.
+        #[cfg(feature = "shazam")]
+        PageEntry::of::<songs::SongsPage>(),
         PageEntry::of::<app_router::AppRouterPage>(),
         PageEntry::of::<macros::MacrosPage>(),
         PageEntry::of::<radial::RadialPage>(),
@@ -224,6 +228,8 @@ mod tests {
             "mixer",
             "voice_changer",
             "soundboard",
+            #[cfg(feature = "shazam")]
+            "songs",
             "app_router",
             "macros",
             "radial_menus",

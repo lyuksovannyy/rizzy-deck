@@ -53,6 +53,7 @@
 //! | Screens, windows and cameras | [`FakeScreens`]: one of each, with a test pattern |
 //! | A picture of the screen, to select an area in | [`FakeScreens::put_still`], of 640x360 pixels at first |
 //! | Reading text in pictures | [`FakeReader`], not installed until a test does it. Codes are really read |
+//! | Shazam, what plays while a song is recognized, and the covers | [`FakeSongs`], which knows no song at first |
 //! | The virtual camera | [`FakeCamera`] |
 //! | The mouse of radial menus, and where it is | [`FakeRadial`] |
 //! | Audio devices | None: the mixer runs without any |
@@ -73,12 +74,14 @@ mod editor;
 mod fakes;
 mod radial;
 mod reader;
+mod songs;
 mod window;
 
 pub use editor::{FakeDesktop, FakeEditor};
 pub use fakes::{Answer, FakeCamera, FakeScreens, FakeSound};
 pub use radial::FakeRadial;
 pub use reader::FakeReader;
+pub use songs::FakeSongs;
 pub use window::settle;
 
 pub use super::rates::fake::{TestClock as RateClock, World as FakeRates};
@@ -176,6 +179,8 @@ pub struct Headless {
     pub radial: FakeRadial,
     /// What reads text in pictures.
     pub reader: FakeReader,
+    /// Who knows songs, and what plays.
+    pub songs: FakeSongs,
     /// The sources of exchange rates, which are asked once the settings allow it.
     pub rates: Arc<FakeRates>,
     /// The time by which the rates get old: 27 December 2026, 17:00, until a test moves it.
@@ -245,6 +250,7 @@ impl Headless {
             camera: FakeCamera::default(),
             radial: FakeRadial::default(),
             reader: FakeReader::default(),
+            songs: FakeSongs::default(),
             rates,
             rate_clock: clock,
             installed,
@@ -314,6 +320,7 @@ impl Headless {
             macros: Some(Arc::new(fakes::FakeComputer(self.opened.clone()))),
             radial: Some(self.radial.system()),
             text_reader: Some(Arc::new(move || Ok(Arc::new(reader.clone())))),
+            songs: Some(self.songs.backend()),
             ai: Some(Arc::new(move || {
                 // No environment, so no keys, and no folders, so no command line tools.
                 let secrets = deck_ai::Secrets::with_env(&paths, |_| None);

@@ -115,9 +115,10 @@ One pass on Windows 10 and one on Windows 11, as unit tests cannot tell:
 2. Shortcuts of each kind: registered ones, those with a mouse button or a single key, and hold-to-talk. The
    palette has the keyboard each time, also in front of a program that runs as administrator, where it may
    close at once but must not stay without the keyboard.
-   One on F13 with "Also with Ctrl, Shift or Alt held" runs with each mix of the three, also when one is pressed
-   or let go of while F13 is held, and the program in front keeps getting them. Whether Alt+F13 opens the menu
-   bar of a program is to be seen.
+   One on F13 with "Also with Ctrl, Shift, Alt or Win held" runs with each mix of the four, also when one is
+   pressed or let go of while F13 is held, and the program in front keeps getting them. Whether Alt+F13 opens the
+   menu bar of a program, and letting go of Win after Win+F13 the Start menu, is to be seen. Win+F1 is Windows'
+   own help: with the option on for F1, the shortcut has to name it as missing.
 3. A macro that types the shortcut of another macro does not start it, and the program in front gets the keys. A
    macro on F13 that presses F13 runs once, as Toggle goes on until F13 is pressed again, and as While held goes
    on until F13 is let go, also when that happens on the lock screen. If the program does not get F13, Windows
@@ -168,7 +169,11 @@ One pass on Windows 10 and one on Windows 11, as unit tests cannot tell:
     change; a maximized window, also with a taskbar that hides itself, and the desktop are not full screen.
 17. The page Scan says that no picture of the screen can be taken on Windows yet, and "Copy Text from the
     Screen" and "Scan a QR Code on the Screen" show a message with the same words.
-18. Fixing what you just typed, after switching it on under Settings, Keyboard layout fixing; see
+18. Recognize Song, after your own yes to the question, as each try asks Shazam: a song in a browser with "What I
+    hear", with the mixer on and off, and on headphones that are not the default output but play the monitor mix;
+    one application, which Windows can copy from 10 2004 on; a microphone. With nothing playing it says so and sends
+    nothing. The result as a notification while a game is in front, and opening the song in each music provider.
+19. Fixing what you just typed, after switching it on under Settings, Keyboard layout fixing; see
     [below](#fixing-what-you-just-typed).
 19. The voice changer on other channels: with a game on a channel that has a cable, its switch on the page Voice
     Changer, the button on its strip and Shift+V change its sound, and give it back without a click. On the

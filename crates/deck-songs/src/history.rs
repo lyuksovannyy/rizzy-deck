@@ -14,6 +14,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
 /// The format of the file. Raise it when an older version would lose something by saving.
+///
+/// Pictures, genre and the like came to [`Song`] without a new number, as the app did not write a
+/// history before.
 const VERSION: u64 = 1;
 
 const FILE: &str = "history.json";
@@ -44,6 +47,15 @@ impl HistoryEntry {
     pub fn time(&self) -> SystemTime {
         let time = UNIX_EPOCH.checked_add(Duration::from_secs(self.heard));
         time.unwrap_or(UNIX_EPOCH)
+    }
+
+    /// Whether every word of `query` is in the title, the artist or the album. Always for an empty query.
+    pub fn matches(&self, query: &str) -> bool {
+        let song = &self.song;
+        let album = song.album.as_deref().unwrap_or_default();
+        let text = format!("{}\n{}\n{album}", song.title, song.artist).to_lowercase();
+        let query = query.to_lowercase();
+        query.split_whitespace().all(|word| text.contains(word))
     }
 }
 
@@ -104,6 +116,13 @@ pub struct History {
     entries: Vec<HistoryEntry>,
 }
 
+impl RemovedEntry {
+    /// The entry.
+    pub fn entry(&self) -> &HistoryEntry {
+        &self.entry
+    }
+}
+
 impl History {
     /// Opens the history in the folder `dir`, which is made when there is something to save.
     ///
@@ -155,24 +174,16 @@ impl History {
         self.entries.iter().find(|entry| entry.id == id)
     }
 
-    /// The entries with every word of `query` in the title, artist or album, the newest first. All
-    /// for an empty query.
+    /// The entries that [match](HistoryEntry::matches) `query`, the newest first.
     pub fn search(&self, query: &str) -> Vec<&HistoryEntry> {
-        let query = query.to_lowercase();
-        let words: Vec<_> = query.split_whitespace().collect();
-        let has_all = |entry: &&HistoryEntry| {
-            let song = &entry.song;
-            let album = song.album.as_deref().unwrap_or_default();
-            let text = format!("{}\n{}\n{album}", song.title, song.artist).to_lowercase();
-            words.iter().all(|word| text.contains(word))
-        };
-        self.entries.iter().filter(has_all).collect()
+        let entries = self.entries.iter();
+        entries.filter(|entry| entry.matches(query)).collect()
     }
 
     /// Puts a song on top, and returns its entry's id.
     ///
-    /// The same song within the last 10 minutes is the same entry, which moves up. The id is valid
-    /// also when saving failed.
+    /// The same song within the last 10 minutes is the same entry, which moves up. It keeps what only the
+    /// earlier answer said. The id is valid also when saving failed.
     pub fn add(
         &mut self,
         song: Song,
@@ -184,9 +195,12 @@ impl History {
         let again = self.entries.iter().position(|entry| {
             entry.heard.abs_diff(heard) <= SAME_SONG && entry.song.is_same(&song)
         });
-        let id = match again {
-            Some(index) => self.entries.remove(index).id,
-            None => EntryId(Uuid::new_v4()),
+        let (id, song) = match again {
+            Some(index) => {
+                let before = self.entries.remove(index);
+                (before.id, song.completed_with(before.song))
+            }
+            None => (EntryId(Uuid::new_v4()), song),
         };
         let entry = HistoryEntry {
             id,
@@ -346,13 +360,13 @@ mod tests {
         let dir = root.path().join("songs");
         let mut history = open(&dir);
         assert!(!dir.exists());
-        let mut song = Song::new("One", "Artist");
-        song.ids.insert("apple-music".into(), "1".into());
+        let song = crate::fake::song();
+        let title = song.title.clone();
         history.add(song, SourceKind::Microphone, at(0)).1.unwrap();
         add(&mut history, "Two", 1);
         let again = open(&dir);
         assert!(again.entries() == history.entries());
-        assert_eq!(titles(&again), ["Two", "One"]);
+        assert_eq!(titles(&again), ["Two", &title]);
         assert_eq!(again.entries()[1].time(), at(0));
         #[cfg(unix)]
         {
@@ -360,6 +374,29 @@ mod tests {
             let mode = dir.join(FILE).metadata().unwrap().permissions().mode();
             assert_eq!(mode & 0o777, 0o600);
         }
+    }
+
+    #[test]
+    fn a_file_from_before_the_pictures_is_read() {
+        let root = tempfile::tempdir().unwrap();
+        let content = r#"{"version": 1, "entries": [{
+            "id": "5f0c3f4e-5b0a-4f6e-9a53-0d0f6f3a7f11",
+            "song": {
+                "title": "One", "artist": "Artist", "album": "Two", "year": "1990",
+                "ids": {"apple-music": "1"}, "page": "https://example.com/1"
+            },
+            "heard": 1000000, "source": "SOURCE"
+        }]}"#;
+        let source = serde_json::to_value(HEARD).unwrap();
+        let content = content.replace("\"SOURCE\"", &source.to_string());
+        std::fs::write(root.path().join(FILE), content).unwrap();
+        let mut song = Song::new("One", "Artist");
+        song.album = Some("Two".into());
+        song.year = Some("1990".into());
+        song.ids.insert("apple-music".into(), "1".into());
+        song.page = Some("https://example.com/1".into());
+        let history = open(root.path());
+        assert!(history.entries()[0].song == song);
     }
 
     #[test]
@@ -372,6 +409,21 @@ mod tests {
         assert_eq!(history.get(first).unwrap().time(), at(600));
         assert_ne!(add(&mut history, "One", 1201), first);
         assert_eq!(history.entries().len(), 3);
+    }
+
+    #[test]
+    fn a_poorer_second_answer_takes_nothing_away() {
+        let mut history = History::in_memory(500);
+        let song = crate::fake::song();
+        let (id, _) = history.add(song.clone(), HEARD, at(0));
+        let mut poor = Song::new(&song.title, &song.artist);
+        poor.album = Some("Another album".into());
+        poor.place_ms = Some(5);
+        history.add(poor, HEARD, at(5)).1.unwrap();
+        let kept = &history.get(id).unwrap().song;
+        assert_eq!(kept.album.as_deref(), Some("Another album"));
+        assert_eq!(kept.place_ms, Some(5), "of this recognition");
+        assert!(kept.pictures == song.pictures && kept.ids == song.ids && kept.year == song.year);
     }
 
     #[test]

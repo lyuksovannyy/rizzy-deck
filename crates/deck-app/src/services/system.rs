@@ -8,6 +8,7 @@ use super::radial::RadialSystem;
 use super::{
     CameraBackend, CaptureBackend, Copier, Factory, GlobalKeys, HeldModifiers, InputSettings,
     MacroSystem, PlaybackSystem, PluginKit, ReaderMaker, ServiceError, ServiceId, Services,
+    SongBackend,
 };
 use crate::shell::APP_ID;
 use deck_capture::CaptureError;
@@ -71,6 +72,8 @@ pub struct Backends {
     pub radial: Option<RadialSystem>,
     /// What reads text in pictures. Codes are read as well only if it is there.
     pub text_reader: Option<Factory<Arc<dyn TextReader>>>,
+    /// What songs are recognized with.
+    pub songs: Option<SongBackend>,
     /// Language models.
     pub ai: Option<Factory<deck_ai::Registry>>,
     /// Extensions, with the ones that are part of the application.
@@ -103,6 +106,7 @@ impl Backends {
             macros: None,
             radial: None,
             text_reader: None,
+            songs: None,
             ai: None,
             extensions: None,
             shortcuts: None,
@@ -147,6 +151,8 @@ impl Backends {
             let config = hotkeys(is_separate, deck_hotkeys::only_the_desktop())?;
             // The same as that of the simulator, or macros would run themselves.
             let config = config.with_own_input(own.clone());
+            #[cfg(target_os = "linux")]
+            let config = config.with_key_map(key_map);
             let keys: Arc<dyn GlobalKeys> =
                 Arc::new(HotkeyManager::new(config.with_state_dir(&state_dir)));
             Ok(keys)
@@ -191,6 +197,10 @@ impl Backends {
             macros: Some(Arc::new(ThisComputer)),
             radial: Some(RadialSystem::system()),
             text_reader: Some(Arc::new(|| Ok(Arc::new(Tesseract::new())))),
+            #[cfg(feature = "shazam")]
+            songs: Some(SongBackend::system()),
+            #[cfg(not(feature = "shazam"))]
+            songs: None,
             ai: Some(Arc::new(move || {
                 Ok(deck_ai::Registry::new(&ai_paths, ai_settings.get()))
             })),
@@ -210,6 +220,15 @@ fn find_ffmpeg(settings: &RecorderSettings) -> Result<PathBuf, CaptureError> {
         }),
         Err(error) => Err(CaptureError::Ffmpeg(error.to_string())),
     }
+}
+
+/// What the keys type, for a Wayland session without an X server.
+#[cfg(target_os = "linux")]
+fn key_map() -> Option<Vec<(u16, u32)>> {
+    let found = deck_input::layouts::linux::keysyms();
+    found
+        .inspect_err(|error| log::info!("no key map from the desktop: {error}"))
+        .ok()
 }
 
 /// How to get global shortcuts. The desktop keeps one list of them per application, and an instance

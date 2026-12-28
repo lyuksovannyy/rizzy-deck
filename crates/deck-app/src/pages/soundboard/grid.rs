@@ -7,7 +7,7 @@ use crate::builtin_keys;
 use crate::theme::{ActiveTokens as _, radius, text, u};
 use crate::ui::{
     DISABLED, EntryMenu as _, EntryMenus as _, Keycaps, SteadyTooltip as _, confirm, icon,
-    keyed_danger, keyed_item,
+    keyed_danger, keyed_item, landing,
 };
 use deck_core::platform::Platform;
 use deck_core::shortcut::Shortcut;
@@ -104,13 +104,6 @@ pub(super) fn columns(width: f32, wanted: Option<u8>) -> usize {
         }
         None => fitting,
     }
-}
-
-/// Where a pad goes from `from` in a grid of `count`, when it has to be before the pad that is at
-/// `before` now. The result does not count the pad itself. `None` if it stays.
-fn landing(from: usize, before: usize, count: usize) -> Option<usize> {
-    let to = if from < before { before - 1 } else { before };
-    (to != from && from < count).then_some(to.min(count.saturating_sub(1)))
 }
 
 impl SoundboardPage {
@@ -962,16 +955,5 @@ mod tests {
         assert_eq!(columns(326.0, Some(8)), 2);
         assert_eq!(columns(840.0, Some(8)), 7);
         assert_eq!(columns(40.0, Some(8)), 1);
-    }
-
-    #[test]
-    fn a_pad_lands_where_the_mark_is() {
-        // a b c d: a before d is b c a d.
-        assert_eq!(landing(0, 3, 4), Some(2));
-        assert_eq!(landing(3, 0, 4), Some(0));
-        assert_eq!(landing(0, 4, 4), Some(3));
-        // Next to itself.
-        assert_eq!(landing(1, 1, 4), None);
-        assert_eq!(landing(1, 2, 4), None);
     }
 }

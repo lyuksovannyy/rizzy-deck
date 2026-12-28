@@ -4,13 +4,15 @@
 #[path = "support/menu.rs"]
 mod menu;
 
+use deck_core::settings::SettingsStore;
 use deck_core::toml::Value;
 use deck_palette::apps::{App as Program, Launch};
 use deck_palette::open::CommandLine;
 use gpui_kit::base::Root;
-use gpui_kit::test::TestWindowExt as _;
+use gpui_kit::test::{TestEventExt as _, TestWindowExt as _};
 use gpui_kit::{
-    AnyWindowHandle, App, AppContext as _, ClipboardItem, Entity, TestAppContext, Window, px, size,
+    AnyWindowHandle, App, AppContext as _, ClipboardItem, Entity, MouseButton, Pixels, Point,
+    TestAppContext, Window, point, px, size,
 };
 use menu::Menus;
 use rizzy_deck::mod_key;
@@ -716,18 +718,164 @@ fn the_list_is_added_to_ordered_and_reset(cx: &mut TestAppContext) {
     assert_eq!(page.list(), ["USD", "BTC", "UAH", "USDT", "PLN"]);
 }
 
+/// Where a dragged currency goes when it is let go over the upper or the lower half of a row.
+fn half_of(window: &Window, index: usize, lower: bool) -> Point<Pixels> {
+    let row = window.find(("currency-row", index)).bounds();
+    let part = if lower { 0.75 } else { 0.25 };
+    point(row.center().x, row.top() + row.size.height * part)
+}
+
+#[gpui_kit::test]
+fn a_currency_is_dragged_to_another_place(cx: &mut TestAppContext) {
+    let page = Page::new(cx);
+    let drag = |cx: &mut TestAppContext, from: usize, to: usize, lower: bool| {
+        act(cx, page.window, |window, cx| {
+            let start = window.find(("currency-row", from)).bounds().center();
+            window.drag(start, half_of(window, to, lower), cx);
+        });
+    };
+    drag(cx, 0, 2, true);
+    assert_eq!(page.list(), ["EUR", "BTC", "USD"], "to the end");
+    drag(cx, 2, 0, false);
+    assert_eq!(page.list(), ["USD", "EUR", "BTC"], "to the top");
+    drag(cx, 0, 1, true);
+    assert_eq!(page.list(), ["EUR", "USD", "BTC"], "down by one");
+    // It is selected, and the keys go on with it.
+    page.press(cx, "alt-end");
+    assert_eq!(page.list(), ["EUR", "BTC", "USD"]);
+    page.press(cx, "alt-home");
+    assert_eq!(page.list(), ["USD", "EUR", "BTC"]);
+    page.press(cx, "alt-home");
+    // Next to itself nothing moves.
+    drag(cx, 1, 0, true);
+    drag(cx, 1, 2, false);
+    drag(cx, 1, 1, true);
+    assert_eq!(page.list(), ["USD", "EUR", "BTC"]);
+}
+
+#[gpui_kit::test]
+fn a_line_shows_where_a_dragged_currency_lands(cx: &mut TestAppContext) {
+    let page = Page::new(cx);
+    let held = Some(MouseButton::Left);
+    let mark = |cx: &mut TestAppContext| {
+        let mut place = None;
+        act(cx, page.window, |window, _| {
+            let mark = window.try_find("currency-drop-mark");
+            place = mark.map(|mark| mark.bounds().center().y);
+        });
+        place
+    };
+    let mut rows = Vec::new();
+    act(cx, page.window, |window, cx| {
+        rows.extend((0..3_usize).map(|index| window.find(("currency-row", index)).bounds()));
+        let start = rows[0].center();
+        window.pointer_move(start, None, cx);
+        window.pointer_down(start, MouseButton::Left, cx);
+        window.pointer_move(start + point(px(9.0), px(0.0)), held, cx);
+    });
+    assert_eq!(mark(cx), None, "it stays there");
+    let over = |cx: &mut TestAppContext, index: usize, lower: bool| {
+        act(cx, page.window, |window, cx| {
+            window.pointer_move(half_of(window, index, lower), held, cx);
+        });
+    };
+    over(cx, 1, false);
+    assert_eq!(mark(cx), None, "nor does it move before the next one");
+    over(cx, 1, true);
+    assert_eq!(mark(cx), Some(rows[2].top()));
+    over(cx, 2, true);
+    assert_eq!(mark(cx), Some(rows[2].bottom()));
+    act(cx, page.window, |window, _| {
+        for (index, before) in rows.iter().enumerate() {
+            let now = window.find(("currency-row", index)).bounds();
+            assert_eq!(now, *before, "the line moves nothing");
+        }
+    });
+    // Outside the list there is no place, and letting go there changes nothing.
+    let outside = point(rows[0].center().x, px(2.0));
+    act(cx, page.window, |window, cx| {
+        window.pointer_move(outside, held, cx);
+    });
+    assert_eq!(mark(cx), None);
+    act(cx, page.window, |window, cx| {
+        window.pointer_up(outside, MouseButton::Left, cx);
+    });
+    over(cx, 2, true);
+    assert_eq!(mark(cx), None, "nothing is dragged any more");
+    assert_eq!(page.list(), ["USD", "EUR", "BTC"]);
+}
+
+/// Dragged on the page, read from the file as the next start does, and shown in the palette.
+#[gpui_kit::test]
+fn the_order_is_kept_on_disk_and_the_palette_follows_it(cx: &mut TestAppContext) {
+    let page = Page::new(cx);
+    page.app
+        .services
+        .settings
+        .set_value("currency.download_rates", true)
+        .unwrap();
+    act(cx, page.window, |window, cx| {
+        let start = window.find(("currency-row", 2_usize)).bounds().center();
+        window.drag(start, half_of(window, 0, false), cx);
+    });
+    let order = ["BTC", "USD", "EUR"];
+    assert_eq!(page.list(), order);
+
+    // The application does this half a second after the last change, see `services::saving`.
+    page.app.services.settings.save().unwrap();
+    let stored = SettingsStore::open(&page.app.services.paths).unwrap();
+    stored.register::<CurrencySettings>();
+    assert_eq!(stored.get::<CurrencySettings>().currencies, order);
+
+    let mut view = None;
+    let window = cx.open_window(size(px(750.0), px(480.0)), |window, cx| {
+        let palette = cx.new(|cx| PaletteView::new(window, cx));
+        view = Some(palette.clone());
+        Root::new(palette, window, cx)
+    });
+    let (view, window) = (view.unwrap(), window.into());
+    act(cx, window, |window, cx| {
+        view.update(cx, |view, cx| view.set_query("10 uah", window, cx));
+    });
+    let mut shown = Vec::new();
+    settle(cx, "the amounts", |cx| {
+        shown = view.read_with(cx, |view, _| {
+            let ids = view.rows().map(|row| row.id.to_string());
+            ids.filter_map(|id| Some(id.strip_prefix("currency:to:")?.to_owned()))
+                .collect()
+        });
+        shown.len() == 3
+    });
+    assert_eq!(shown, order);
+}
+
 #[gpui_kit::test]
 fn a_right_click_on_a_currency_and_on_the_setting(cx: &mut TestAppContext) {
     let page = Page::new(cx);
     let menus = Menus(page.window);
-    menus.check(cx, ("currency-row", 0_usize), &["Move Down", "Remove"]);
+    menus.check(
+        cx,
+        ("currency-row", 0_usize),
+        &["Move Down", "Move to Bottom", "Remove"],
+    );
     menus.check(
         cx,
         ("currency-row", 1_usize),
-        &["Move Up", "Move Down", "Remove"],
+        &[
+            "Move Up",
+            "Move Down",
+            "Move to Top",
+            "Move to Bottom",
+            "Remove",
+        ],
     );
-    menus.check(cx, ("currency-row", 2_usize), &["Move Up", "Remove"]);
-    menus.check_keys(cx, &["Move Up", "Remove"]);
+    let of_the_last = ["Move Up", "Move to Top", "Remove"];
+    menus.check(cx, ("currency-row", 2_usize), &of_the_last);
+    menus.check_keys(cx, &of_the_last);
+    menus.take(cx, ("currency-row", 2_usize), "Move to Top");
+    assert_eq!(page.list(), ["BTC", "USD", "EUR"]);
+    menus.take(cx, ("currency-row", 0_usize), "Move to Bottom");
+    assert_eq!(page.list(), ["USD", "EUR", "BTC"]);
     menus.take(cx, ("currency-row", 2_usize), "Move Up");
     assert_eq!(page.list(), ["USD", "BTC", "EUR"]);
     menus.take(cx, ("currency-row", 0_usize), "Move Down");

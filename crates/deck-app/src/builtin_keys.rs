@@ -78,6 +78,8 @@ pub enum Where {
     ScanResult,
     /// In the list of languages on the page Scan.
     ScanLanguages,
+    /// In the window in which a song is recognized, and on the page Songs.
+    Songs,
 }
 
 impl Where {
@@ -110,6 +112,7 @@ impl Where {
             Self::AreaPicker => "area selection",
             Self::ScanResult => "scan result",
             Self::ScanLanguages => "Scan",
+            Self::Songs => "Songs",
         }
     }
 
@@ -395,7 +398,16 @@ builtin_keys! {
     SEARCH_SETTINGS: Settings, "Mod+F", "Search";
     MOVE_CURRENCY_UP: Settings, "Alt+Up", "Move";
     MOVE_CURRENCY_DOWN: Settings, "Alt+Down", "Move";
+    MOVE_CURRENCY_TO_TOP: Settings, "Alt+Home", "Move";
+    MOVE_CURRENCY_TO_BOTTOM: Settings, "Alt+End", "Move";
     REMOVE_CURRENCY: Settings, "Delete", "Remove";
+    EDIT_PROVIDER: Settings, "Enter", "Edit";
+    TOGGLE_PROVIDER: Settings, "Space", "Turn on or off";
+    DUPLICATE_PROVIDER: Settings, "Mod+D", "Duplicate";
+    MOVE_PROVIDER_UP: Settings, "Alt+Up", "Move";
+    MOVE_PROVIDER_DOWN: Settings, "Alt+Down", "Move";
+    REMOVE_PROVIDER: Settings, "Delete", "Remove";
+    UNDO_PROVIDER: Settings, "Mod+Z", "Undo";
 
     PALETTE_ACTIONS: Palette, "Mod+K", "Show actions";
     SECOND_ACTION: Palette, "Mod+Enter", "The second action";
@@ -470,6 +482,18 @@ builtin_keys! {
     MOVE_LANGUAGE_UP: ScanLanguages, "Alt+Up", "Move";
     MOVE_LANGUAGE_DOWN: ScanLanguages, "Alt+Down", "Move";
     REMOVE_LANGUAGE: ScanLanguages, "Delete", "Remove";
+
+    OPEN_SONG: Songs, "Enter", "Open the song or listen again";
+    COPY_SONG: Songs, "Mod+C", "Copy";
+    COPY_SONG_LINK: Songs, "Mod+Shift+C", "Copy the link of the song";
+    LISTEN_AGAIN: Songs, "Mod+R", "Recognize a song", "songs.recognize";
+    SONG_ACTIONS: Songs, "Mod+K", "Show actions";
+    CLOSE_SONG: Songs, "Escape", "Close";
+    // On the page, where Mod+K opens the palette.
+    SONG_PAGE_ACTIONS: Songs, "Mod+.", "Show actions";
+    SEARCH_SONGS: Songs, "Mod+F", "Search";
+    REMOVE_SONG: Songs, "Delete", "Remove";
+    UNDO_SONG: Songs, "Mod+Z", "Undo";
 }
 
 /// Lets the shortcuts of the user go first, in every window that is open now or later.

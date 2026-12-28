@@ -274,6 +274,16 @@ impl Services {
                 // The rest is on the line of the screens.
                 _ => scan_state(self.scan.status()?, &self.scan.languages()),
             },
+            ServiceId::Songs => {
+                self.songs.check()?;
+                match self.songs.is_allowed() {
+                    true => working("Songs can be recognized, through Shazam."),
+                    false => Ok((
+                        Condition::Off,
+                        "Nothing is recorded or sent before you allow it.".to_owned(),
+                    )),
+                }
+            }
             ServiceId::Extensions => {
                 self.extensions.host()?;
                 working("Extensions can be installed and run.")

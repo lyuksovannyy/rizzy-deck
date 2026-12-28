@@ -18,8 +18,8 @@ use deck_core::flume;
 use deck_core::media::{AudioFormat, SourceInfo, SourceKind};
 use deck_songs::service::QUESTION_VERSION;
 use deck_songs::{
-    Answer, Event, Limits, Outcome, Recognizer, Sample, Song, SongSettings, Sound, SoundError,
-    SoundStatus, WHAT_I_HEAR, fake,
+    Access, Answer, Event, Limits, Outcome, Recognizer, Sample, Song, SongSettings, Sound,
+    SoundError, SoundStatus, WHAT_I_HEAR, fake,
 };
 use rizzy_deck::services::headless::Headless;
 use rizzy_deck::services::{Audio, AudioSettings, Backends, tap_id};
@@ -461,6 +461,39 @@ fn channels_are_offered_but_not_the_routes_and_the_desktop() {
 }
 
 #[test]
+fn a_channel_needs_the_permission_of_its_device() {
+    let (computer, folder) = (Computer::default(), tempfile::tempdir().unwrap());
+    lock(&computer.0).refuses = Some(|| AudioError::PermissionDenied {
+        hint: "allow it".into(),
+    });
+    let app = computer.start(folder.path(), true);
+    let audio = &app.services.audio;
+    let mixer = audio.mixer().unwrap();
+    for (device, needed, words) in [
+        (MICROPHONE, Access::Input, "use this input"),
+        (
+            deck_audio::DESKTOP_SOUND,
+            Access::OtherApps,
+            "hear other applications",
+        ),
+    ] {
+        let source = SourceConfig::Device {
+            device: DeviceSelection::Id(DeviceId::new(device)),
+        };
+        let channel = mixer.add_channel(ChannelConfig::new("Channel", source));
+        let mut sound = audio
+            .open_listener(tap_id(channel.unwrap()).as_str())
+            .unwrap();
+        let error = failure(sound.as_mut());
+        assert!(
+            matches!(&error, SoundError::NoPermission(access, text)
+                if *access == needed && text.contains(words)),
+            "{device}: {error:?}"
+        );
+    }
+}
+
+#[test]
 fn it_says_why_there_is_no_sound() {
     let (computer, folder) = (Computer::default(), tempfile::tempdir().unwrap());
     let app = computer.start(folder.path(), false);
@@ -478,11 +511,16 @@ fn it_says_why_there_is_no_sound() {
     lock(&computer.0).refuses = Some(|| AudioError::PermissionDenied {
         hint: "allow it in the settings".into(),
     });
-    for source in [WHAT_I_HEAR, &input(MICROPHONE)] {
+    let microphone = input(MICROPHONE);
+    for (source, needed) in [
+        (WHAT_I_HEAR, Access::OtherApps),
+        (&microphone, Access::Input),
+    ] {
         let mut sound = audio.open_listener(source).unwrap();
         let error = failure(sound.as_mut());
         assert!(
-            matches!(&error, SoundError::NoPermission(text) if text.ends_with(": allow it in the settings")),
+            matches!(&error, SoundError::NoPermission(access, text)
+                if *access == needed && text.ends_with(": allow it in the settings")),
             "{error:?}"
         );
     }

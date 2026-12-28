@@ -8,7 +8,7 @@ use gpui_kit::AssetSource as _;
 use std::path::Path;
 
 /// The icon for a row; `fallback` names the one for what has none, or none that can be shown.
-pub(super) fn row_icon(icon: Option<&Icon>, fallback: &'static str) -> RowIcon {
+pub(crate) fn row_icon(icon: Option<&Icon>, fallback: &'static str) -> RowIcon {
     match icon {
         Some(Icon::Symbol(name)) => RowIcon::Named(symbol(name).unwrap_or(fallback.into()).into()),
         // SVG and PNG are what icon themes have; a program may point to anything.

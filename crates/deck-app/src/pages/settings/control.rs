@@ -5,12 +5,16 @@ use super::currencies::CurrencyList;
 use super::entries::{EntryKind, EntryList};
 use super::layout;
 use super::linked::{self, DeviceSetting, Owner};
+use super::music_providers::{self, ProviderList};
 use super::rates::RateSources;
+use super::song_service::{SongCredits, SongService};
 use super::typing::{self, TypingSetup};
 use crate::commands::TOGGLE_PALETTE;
+use crate::services::songs::{self, ACCEPTED, PROVIDERS, SOURCE};
 use crate::services::{
     BindError, BindingId, CURRENCIES, DOWNLOAD_RATES, FIX, OnConflict, Services,
 };
+use crate::songs::{SourceButton, SourceChosen};
 use crate::theme::{self, ActiveTokens as _, text, u};
 use crate::ui::list_field::place_of;
 use crate::ui::{
@@ -140,6 +144,8 @@ pub struct SettingControl {
     setup: Option<Entity<TypingSetup>>,
     /// Where the exchange rates come from, for the switch that allows them.
     rates: Option<Entity<RateSources>>,
+    /// Who is credited for the recognition of songs, for the setting that allows it.
+    credits: Option<Entity<SongCredits>>,
 }
 
 /// See [`SettingControl::shown`].
@@ -169,6 +175,12 @@ enum Kind {
     },
     /// Currencies in their order.
     Currencies(Entity<CurrencyList>),
+    /// Music providers in their order.
+    Providers(Entity<ProviderList>),
+    /// Whether songs may be recognized.
+    SongService(Entity<SongService>),
+    /// What songs are recognized from.
+    SongSource(Entity<SourceButton>),
     /// The entries of a table, below the text of the setting.
     Entries(Entity<EntryList>),
     /// Another page has the editor.
@@ -238,6 +250,7 @@ impl SettingControl {
             setup
         });
         let rates = (setting.id == DOWNLOAD_RATES).then(|| cx.new(RateSources::new));
+        let credits = (setting.id == ACCEPTED).then(|| cx.new(|_| SongCredits));
         Self {
             setting,
             values,
@@ -250,6 +263,7 @@ impl SettingControl {
             layouts: None,
             setup,
             rates,
+            credits,
         }
     }
 
@@ -268,6 +282,22 @@ impl SettingControl {
                 return Kind::Command(field);
             }
             CURRENCIES => return Kind::Currencies(cx.new(CurrencyList::new)),
+            PROVIDERS => return Kind::Providers(cx.new(ProviderList::new)),
+            ACCEPTED => return Kind::SongService(cx.new(|_| SongService)),
+            SOURCE => {
+                let chosen = value.and_then(Value::as_str).unwrap_or_default().to_owned();
+                let button = cx.new(|cx| SourceButton::new(chosen, cx));
+                cx.subscribe(&button, |this, _, SourceChosen(id), cx| {
+                    let store = Services::global(cx).settings.clone();
+                    let id = id.clone();
+                    // Not through the values, which take only what they were told of.
+                    let changed = songs::change(&store, |songs| songs.source = id);
+                    this.error = changed.err().map(|error| error.to_string().into());
+                    cx.notify();
+                })
+                .detach();
+                return Kind::SongSource(button);
+            }
             layout::APPS => {
                 let (title, apps) = (setting.title.clone(), texts(value));
                 let list =
@@ -532,7 +562,10 @@ impl SettingControl {
     pub fn is_wide(&self) -> bool {
         matches!(
             self.kind,
-            Kind::Entries(_) | Kind::Currencies(_) | Kind::Apps { is_open: true, .. }
+            Kind::Entries(_)
+                | Kind::Currencies(_)
+                | Kind::Providers(_)
+                | Kind::Apps { is_open: true, .. }
         )
     }
 
@@ -540,6 +573,9 @@ impl SettingControl {
     pub(super) fn below(&self, cx: &App) -> Option<AnyView> {
         if let Some(rates) = &self.rates {
             return Some(rates.clone().into());
+        }
+        if let Some(credits) = &self.credits {
+            return Some(credits.clone().into());
         }
         let setup = self.setup.as_ref()?;
         (!setup.read(cx).is_empty()).then(|| setup.clone().into())
@@ -570,7 +606,9 @@ impl SettingControl {
             return Some(format!("{} {layouts}", self.setting.description).into());
         }
         let unavailable = self.unavailable(cx).map(Into::into);
-        unavailable.or_else(|| layout::note(&self.setting.id, cx))
+        unavailable
+            .or_else(|| layout::note(&self.setting.id, cx))
+            .or_else(|| music_providers::note(&self.setting.id, cx))
     }
 
     /// Gives the control the keyboard. Works before the control was drawn, too.
@@ -588,12 +626,15 @@ impl SettingControl {
             Kind::Color(picker) => picker.focus_handle(cx).focus(window, cx),
             Kind::Entries(list) => list.update(cx, |list, cx| list.focus(window, cx)),
             Kind::Currencies(list) => list.update(cx, |list, cx| list.focus(window, cx)),
+            Kind::Providers(list) => list.update(cx, |list, cx| list.focus(window, cx)),
             Kind::Unknown => {}
             // Each of these is drawn with this handle.
             Kind::Toggle
             | Kind::Slider(_)
             | Kind::Segments
             | Kind::Apps { .. }
+            | Kind::SongService(_)
+            | Kind::SongSource(_)
             | Kind::Linked(_)
             | Kind::Device(_)
             | Kind::Theme
@@ -647,6 +688,9 @@ impl SettingControl {
             | Kind::List(_)
             | Kind::Entries(_)
             | Kind::Currencies(_)
+            | Kind::Providers(_)
+            | Kind::SongService(_)
+            | Kind::SongSource(_)
             | Kind::Linked(_)
             | Kind::Device(_)
             | Kind::Unknown
@@ -875,6 +919,13 @@ impl SettingControl {
             // It draws what the store has, too.
             Kind::Entries(list) => list.update(cx, |_, cx| cx.notify()),
             Kind::Currencies(list) => list.update(cx, |_, cx| cx.notify()),
+            Kind::Providers(list) => list.update(cx, |_, cx| cx.notify()),
+            Kind::SongService(service) => service.update(cx, |_, cx| cx.notify()),
+            Kind::SongSource(button) => {
+                let chosen = value.as_ref().and_then(Value::as_str);
+                let chosen = chosen.unwrap_or_default().to_owned();
+                button.update(cx, |button, cx| button.set_chosen(chosen, cx));
+            }
             Kind::Apps { list, .. } => {
                 let apps = texts(value.as_ref());
                 list.update(cx, |list, cx| list.set_entries(apps, cx));
@@ -1138,6 +1189,19 @@ impl SettingControl {
                 .min_w_0()
                 .child(list.clone())
                 .into_any_element(),
+            Kind::Providers(list) => div()
+                .flex_1()
+                .min_w_0()
+                .child(list.clone())
+                .into_any_element(),
+            Kind::SongService(service) => self
+                .focus_scope(false)
+                .child(service.clone())
+                .into_any_element(),
+            Kind::SongSource(button) => self
+                .focus_scope(false)
+                .child(button.clone())
+                .into_any_element(),
             Kind::Linked(owner) => {
                 let owner = *owner;
                 let id = self.setting.id.clone();
@@ -1265,7 +1329,12 @@ impl SettingControl {
         // Its own page resets a linked one, and to lose a list takes more than a click.
         let can_reset = !matches!(
             self.kind,
-            Kind::Linked(_) | Kind::Entries(_) | Kind::Currencies(_) | Kind::Command(_)
+            Kind::Linked(_)
+                | Kind::Entries(_)
+                | Kind::Currencies(_)
+                | Kind::Providers(_)
+                | Kind::SongService(_)
+                | Kind::Command(_)
         );
         let changed = can_reset && self.values.is_default(&self.setting.id) == Some(false);
         changed || self.draft && self.error.is_some()
@@ -1277,6 +1346,7 @@ impl SettingControl {
         let menu = match &this.read(cx).kind {
             Kind::Shortcut(field) | Kind::Command(field) => ShortcutField::menu(field, menu, cx),
             Kind::Currencies(list) => CurrencyList::menu(list, menu, cx),
+            Kind::Providers(list) => ProviderList::menu(list, menu, cx),
             _ => menu,
         };
         if !this.read(cx).can_reset() {

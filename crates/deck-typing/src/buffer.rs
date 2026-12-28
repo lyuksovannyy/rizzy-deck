@@ -486,6 +486,7 @@ mod tests {
         for (keys, name, is_it) in [
             (&[Key::F9][..], "F9", true),
             (&[Key::ControlLeft, Key::F9], "F9", true),
+            (&[Key::MetaLeft, Key::F9], "F9", true),
             (
                 &[Key::ControlLeft, Key::ShiftLeft, Key::F9],
                 "Ctrl+F9",

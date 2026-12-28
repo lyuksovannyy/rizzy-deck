@@ -313,7 +313,13 @@ pub struct HotkeyConfig {
     /// Knows the keys that the program itself presses, so that they run no shortcut. Share it with
     /// whatever presses them.
     pub own_input: OwnInput,
+    /// Reads what the keys type in the first layout of a Wayland session, as evdev codes and keysyms.
+    /// Used on Linux where no X server tells it. `None`, or nothing found, takes the usual key map.
+    pub key_map: Option<KeyMapReader>,
 }
+
+/// See [`HotkeyConfig::key_map`]. It may block for a moment.
+pub type KeyMapReader = fn() -> Option<Vec<(u16, u32)>>;
 
 impl HotkeyConfig {
     /// The defaults, remembering the desktop's shortcuts in deck-core's state directory.
@@ -327,6 +333,7 @@ impl HotkeyConfig {
             allow_any_shortcut: false,
             ask_for_permission: true,
             own_input: OwnInput::default(),
+            key_map: None,
         }
     }
 
@@ -345,6 +352,12 @@ impl HotkeyConfig {
     /// Sets [`Self::own_input`].
     pub fn with_own_input(mut self, own: OwnInput) -> Self {
         self.own_input = own;
+        self
+    }
+
+    /// Sets [`Self::key_map`].
+    pub fn with_key_map(mut self, read: KeyMapReader) -> Self {
+        self.key_map = Some(read);
         self
     }
 
