@@ -9,7 +9,7 @@
 //! | Wayland with layers (KDE Plasma, Hyprland, Sway, COSMIC) | a layer above everything, on the screen that the picture is of, with the keyboard to itself |
 //! | Wayland without (GNOME) | a window in full screen, on the screen that the desktop chooses |
 //! | X11 | a window in full screen, as a popup would never get the keyboard. Not run yet |
-//! | Windows, macOS | a popup as large as the screen. There is no picture for it there yet, see [`deck_capture::Capture::still`] |
+//! | Windows, macOS | a popup as large as the screen. Not run on these yet |
 //!
 //! The picture is fitted into the window, and what is selected is found through the place where it was
 //! drawn. So neither the scale of the screen matters, nor whether the picture is of several screens.
@@ -359,11 +359,15 @@ fn frames(screen: Option<&ScreenPlace>, cx: &App) -> Vec<Frame> {
     }
     #[cfg(not(target_os = "linux"))]
     {
+        #[cfg(target_os = "macos")]
+        let display = screen_window::mac_display(screen.map_or("", |screen| &screen.name), cx);
+        #[cfg(not(target_os = "macos"))]
         let at = screen.and_then(|screen| screen.corner).map(|(x, y)| {
             let (x, y) = (f64::from(x), f64::from(y));
             let scale = crate::system::native_window::desktop_scale(x, y);
             (x / scale, y / scale)
         });
+        #[cfg(not(target_os = "macos"))]
         let display = screen_window::display_at(at, cx);
         let bounds = display.as_ref().map(|display| display.bounds());
         vec![Frame {

@@ -620,9 +620,9 @@ impl Media {
         self.0.keeps_rate.store(keeps_rate, Ordering::Release);
     }
 
-    /// Whether [`StillRequest::hide_own_windows`] works on this desktop, which only KDE's does.
+    /// Whether [`StillRequest::hide_own_windows`] works here, which it does on KDE and macOS.
     pub fn can_hide_own_windows(&self) -> bool {
-        self.0.keeps_rate.load(Ordering::Acquire)
+        cfg!(target_os = "macos") || self.0.keeps_rate.load(Ordering::Acquire)
     }
 
     /// Whether [`Self::still`] is there for this system at all. Quick, and asks nobody.
