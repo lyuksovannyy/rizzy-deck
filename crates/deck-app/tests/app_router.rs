@@ -150,6 +150,7 @@ fn the_page_stands_under_the_soundboard() {
     let ids: Vec<&str> = pages::all().iter().map(|page| page.id).collect();
     let top = [
         "recorder",
+        "media",
         "mixer",
         "voice_changer",
         "soundboard",
