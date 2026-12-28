@@ -1,13 +1,15 @@
 //! What a file is.
 
 use image::ImageFormat;
+use serde::{Deserialize, Serialize};
 use std::path::Path;
 
 /// How many bytes of the start of a file [`of`] needs at most.
 pub const HEAD: usize = 4096;
 
 /// What kind of file it is, for somebody who looks at it or listens to it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Kind {
     /// Something that stands still.
     Picture,

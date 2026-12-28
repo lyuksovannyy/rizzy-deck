@@ -5,9 +5,9 @@
 
 use deck_clipboard::content::{Content, URIS};
 use deck_core::serde_json::{self, Value};
+pub use deck_media::AnyPath as SentPath;
 use serde::{Deserialize, Serialize};
 use std::ffi::{OsStr, OsString};
-use std::fmt;
 use std::path::{Path, PathBuf};
 
 /// What `--help` prints.
@@ -25,9 +25,10 @@ Commands, carried out by the running rizzy-deck (which is started if need be):
   hide                  Close the palette and the main window, and keep running
   quit                  Quit rizzy-deck
   settings [id]         Open the settings, at a setting such as \"appearance.accent\"
-  open [file]...        Show pictures in a window of their own, as rizzy-deck does with files and
-                        no command. Next and Previous go through the folder of a single file, and
-                        a folder opens at its first picture. Without a file you can drop one there
+  open [file]...        Show pictures, videos and sounds in a window of their own, as rizzy-deck
+                        does with files and no command. Next and Previous go through the
+                        folder of a single file, and a folder opens at its first picture.
+                        Without a file you can drop one there
   invoke <id> [json]    Run any command of the palette by its id, with JSON arguments:
                         \"invoke clipboard.history\" opens the clipboard history, and
                         \"invoke emoji.toggle\" the emoji picker
@@ -81,72 +82,6 @@ pub enum RemoteCommand {
         #[serde(default)]
         args: Value,
     },
-}
-
-/// The path of a file on its way to another process, which need not be Unicode. It never shows in a log.
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(from = "PathParts", into = "PathParts")]
-pub struct SentPath(pub PathBuf);
-
-impl fmt::Debug for SentPath {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("SentPath(..)")
-    }
-}
-
-/// What a path consists of on this system.
-#[cfg(unix)]
-type Part = u8;
-#[cfg(not(unix))]
-type Part = u16;
-
-/// A path as it is written.
-#[derive(Serialize, Deserialize)]
-#[serde(untagged)]
-enum PathParts {
-    Text(String),
-    /// Bytes on Unix, and units of UTF-16 on Windows.
-    Parts(Vec<Part>),
-}
-
-impl From<SentPath> for PathParts {
-    fn from(SentPath(path): SentPath) -> Self {
-        match path.into_os_string().into_string() {
-            Ok(text) => Self::Text(text),
-            #[cfg(unix)]
-            Err(name) => {
-                use std::os::unix::ffi::OsStringExt as _;
-                Self::Parts(name.into_vec())
-            }
-            #[cfg(windows)]
-            Err(name) => {
-                use std::os::windows::ffi::OsStrExt as _;
-                Self::Parts(name.encode_wide().collect())
-            }
-            #[cfg(not(any(unix, windows)))]
-            Err(name) => Self::Text(name.to_string_lossy().into_owned()),
-        }
-    }
-}
-
-impl From<PathParts> for SentPath {
-    fn from(path: PathParts) -> Self {
-        Self(match path {
-            PathParts::Text(text) => text.into(),
-            #[cfg(unix)]
-            PathParts::Parts(bytes) => {
-                use std::os::unix::ffi::OsStringExt as _;
-                OsString::from_vec(bytes).into()
-            }
-            #[cfg(windows)]
-            PathParts::Parts(units) => {
-                use std::os::windows::ffi::OsStringExt as _;
-                OsString::from_wide(&units).into()
-            }
-            #[cfg(not(any(unix, windows)))]
-            PathParts::Parts(units) => String::from_utf16_lossy(&units).into(),
-        })
-    }
 }
 
 impl RemoteCommand {
@@ -431,7 +366,7 @@ mod tests {
                 panic!("files");
             };
             assert_eq!(files[0].0.as_os_str(), name());
-            assert_eq!(format!("{:?}", files[0]), "SentPath(..)");
+            assert_eq!(format!("{:?}", files[0]), "AnyPath(..)");
         }
         let settings = ["settings".into(), name()];
         assert_eq!(Cli::parse(settings), Err(CliError::NotUnicode));
