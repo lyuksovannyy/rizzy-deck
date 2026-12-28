@@ -59,6 +59,9 @@ to the destination, which adds some tens of milliseconds, and only while the dec
   cable, so this needs a second one. The route says so when there is none.
 - The microphone that a program keeps besides goes into the same cable, once, and the volume and the mute of a
   route are not for it. To try: mute a route into a call, and talk.
+- The strip App Router in the Mixer has one level and mute for all routes. The deck applies them where it plays
+  each route, so they work without a cable. To try: move that fader with a program on a second output, then mute
+  it, start the deck again, and hear nothing until the strip is unmuted.
 
 ## The system microphone
 
