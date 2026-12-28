@@ -941,6 +941,34 @@ fn the_selected_section_is_brought_into_view(cx: &mut TestAppContext) {
     drop(services);
 }
 
+/// The system reports a move the same way as a change of the size.
+#[gpui_kit::test]
+fn moving_the_window_leaves_the_list_of_sections_alone(cx: &mut TestAppContext) {
+    setup(cx);
+    let (page, window) = open(cx, SettingsPage::new);
+    let small = size(px(880.0), px(420.0));
+    cx.simulate_window_resize(window, small);
+    act(cx, window, |window, cx| {
+        page.update(cx, |page, cx| page.show_section("general", window, cx));
+    });
+    assert!(section_is_in_view(cx, window, "general"));
+    act(cx, window, |window, cx| {
+        let position = window.find("settings-sections").bounds().center();
+        window.pointer_move(position, None, cx);
+        let turn = gpui_kit::ScrollEvent {
+            position,
+            delta: gpui_kit::ScrollDelta::Lines(point(0.0, -100.0)),
+            ..Default::default()
+        };
+        window.dispatch_event(gpui_kit::InputEvent::to_platform_input(turn), cx);
+    });
+    assert!(!section_is_in_view(cx, window, "general"));
+    cx.simulate_window_resize(window, small);
+    assert!(!section_is_in_view(cx, window, "general"), "moved");
+    cx.simulate_window_resize(window, size(px(880.0), px(400.0)));
+    assert!(section_is_in_view(cx, window, "general"), "resized");
+}
+
 #[gpui_kit::test]
 fn a_link_to_a_setting_brings_its_section_into_view(cx: &mut TestAppContext) {
     let _services = setup_with_shell(cx);

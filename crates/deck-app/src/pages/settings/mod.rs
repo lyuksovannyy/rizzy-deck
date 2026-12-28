@@ -158,9 +158,14 @@ impl Page for SettingsPage {
         .detach();
         cx.observe_global_in::<Target>(window, |this, window, cx| this.go_to_target(window, cx))
             .detach();
-        // The list may get lower, or become a row.
-        cx.observe_window_bounds(window, |this, _, cx| this.reveal_section(cx))
-            .detach();
+        // The list may get lower, or become a row. A window that is only moved comes here, too.
+        let mut size = window.viewport_size();
+        cx.observe_window_bounds(window, move |this, window, cx| {
+            if std::mem::replace(&mut size, window.viewport_size()) != window.viewport_size() {
+                this.reveal_section(cx);
+            }
+        })
+        .detach();
 
         let descriptors = layout::with_shortcut(services.settings.all_descriptors());
         let mut this = Self {
