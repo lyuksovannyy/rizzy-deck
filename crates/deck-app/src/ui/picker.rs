@@ -1,7 +1,7 @@
 //! A list to choose from that opens from a button: search field on top, sections below, and the
 //! keyboard does everything.
 
-use super::{ICON_GAP, ListRow, ROW_INSET, SectionHeader, SteadyTooltip as _, icon};
+use super::{ICON_GAP, ListRow, ROW_INSET, SectionHeader, icon};
 use crate::theme::{ActiveTokens as _, text, u};
 use deck_core::fuzzy::FuzzyMatcher;
 use gpui_kit::base::TestSupportExt as _;
@@ -9,7 +9,6 @@ use gpui_kit::component::button::Button;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::popover::Popover;
 use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
-use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::*;
 use std::ops::Range;
 use std::path::Path;
@@ -480,14 +479,9 @@ impl Render for Picker {
             {
                 lines.push(SectionHeader::new(section.clone()).into_any_element());
             }
-            let mut cut = None;
             let row = match found.row {
                 Row::Choice(choice) => {
                     let choice = &self.choices[choice];
-                    // The room for a title: without the insets of the row and the list, and the icon.
-                    let room = width - u(ROW_INSET * 2.0 + 16.0 + ICON_GAP + 8.0).to_pixels(rem);
-                    let is_cut = is_wider(&choice.title, room, window);
-                    cut = is_cut.then(|| choice.title.clone());
                     let row = ListRow::new(("choice", index), choice.title.clone())
                         .highlights(found.highlights.clone())
                         .subtitle(choice.detail.clone());
@@ -511,19 +505,11 @@ impl Render for Picker {
             };
             let row = row
                 .height(ROW)
+                .reveals()
                 .selected(index == self.selected)
                 .position(index, count)
                 .on_click(cx.listener(move |this, _, _, cx| this.take(index, cx)));
-            // One element for each line, or the list would scroll to another one.
-            lines.push(match cut {
-                None => row.into_any_element(),
-                Some(title) => div()
-                    .id(("cut", index))
-                    .flex_none()
-                    .steady_tooltip(move |window, cx| Tooltip::new(title.clone()).build(window, cx))
-                    .child(row)
-                    .into_any_element(),
-            });
+            lines.push(row.into_any_element());
         }
         let is_empty = lines.is_empty();
         let note = self.bottom_line(cx);

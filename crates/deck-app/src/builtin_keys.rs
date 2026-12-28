@@ -58,6 +58,8 @@ pub enum Where {
     TimelineEdge,
     /// On the page Radial Menus.
     Radial,
+    /// On the edge of the panel there, which makes it wider.
+    PanelEdge,
     /// On the page AI, or in the answer that the palette shows.
     Ai,
     /// On the page Extensions.
@@ -103,7 +105,7 @@ impl Where {
             | Self::Editing
             | Self::OnText
             | Self::TimelineEdge => "Media",
-            Self::Radial => "Radial Menus",
+            Self::Radial | Self::PanelEdge => "Radial Menus",
             Self::Ai => "AI",
             Self::Extensions => "Extensions",
             Self::Shortcuts => "Shortcuts",
@@ -392,6 +394,10 @@ builtin_keys! {
     MOVE_ITEM_TO_PREVIOUS: Radial, "Alt+PageUp", "Move to another page";
     MOVE_ITEM_TO_NEXT: Radial, "Alt+PageDown", "Move to another page";
     UNDO_ITEM: Radial, "Mod+Z", "Undo";
+    PANEL_EDGE_LEFT: PanelEdge, "Left", "Move the edge of the panel";
+    PANEL_EDGE_RIGHT: PanelEdge, "Right", "Move the edge of the panel";
+    PANEL_NARROWEST: PanelEdge, "Home", "Make the panel as narrow as it goes";
+    PANEL_WIDEST: PanelEdge, "End", "Make the panel as wide as it goes";
 
     BACK_TO_EXTENSIONS: Extensions, "Alt+Left", "Back";
     RELOAD_EXTENSION: Extensions, "Mod+R", "Reload", "extensions.reload";
