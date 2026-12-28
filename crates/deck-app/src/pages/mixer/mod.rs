@@ -20,13 +20,14 @@ mod values;
 pub(super) mod widgets;
 
 use super::Page;
+use super::app_router::{AppRouterPage, View};
 use crate::bridge;
 use crate::services::{
-    AudioNews, ChainTarget, Diagnostic, ServiceError, ServiceId, Services, VoiceChanger,
+    AudioNews, ChainTarget, Diagnostic, Request, ServiceError, ServiceId, Services, VoiceChanger,
 };
 use crate::shell::page_width;
 use crate::theme::ActiveTokens as _;
-use crate::ui::PageScaffold;
+use crate::ui::{PageScaffold, Weight, page_action};
 
 use channels::{Channels, ShowEffects};
 use deck_audio::{AudioEvent, ChannelId};
@@ -36,6 +37,7 @@ use deck_sunbird::Event;
 use down::render_down;
 use effects::EffectsView;
 use gpui_kit::base::TestSupportExt as _;
+use gpui_kit::component::button::Button;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -54,6 +56,14 @@ pub(super) fn is_about_channels(news: &AudioNews) -> bool {
         ),
         _ => true,
     }
+}
+
+/// Opens a part of the page App Router.
+fn open_router(services: &Services, part: &str) {
+    services.request(Request::OpenAt {
+        page: AppRouterPage::ID.into(),
+        part: part.into(),
+    });
 }
 
 /// The page's view.
@@ -162,6 +172,22 @@ impl MixerPage {
         if news.iter().any(is_about_channels) {
             self.check(cx);
         }
+    }
+
+    /// Leads to where it is chosen which application plays into which channel.
+    fn apps_link(&self, compact: bool, cx: &App) -> Button {
+        let services = self.services.clone();
+        page_action(
+            "open-apps",
+            "Apps",
+            Some("app-window"),
+            Weight::Side,
+            compact,
+            cx,
+        )
+        .accessibility_label("Apps: open the App Router")
+        .tooltip("Choose where each application plays: App Router, Apps")
+        .on_click(move |_, _, _| open_router(&services, View::Apps.part()))
     }
 
     /// The keys of the group itself, while nothing in it has the keyboard: into the channels, and back
@@ -311,7 +337,8 @@ impl Render for MixerPage {
                 })))
             })
             .when(shows_channels, |this| {
-                this.action(Channels::header_button(&self.channels, narrow, cx))
+                this.action(self.apps_link(narrow, cx))
+                    .action(Channels::header_button(&self.channels, narrow, cx))
             })
             .content(
                 div()

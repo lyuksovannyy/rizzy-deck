@@ -123,7 +123,8 @@ Arch does not start on Debian 13 or Ubuntu 24.04. The script says so, and instal
   equalizers, dynamics, noise removal (RNNoise), reverb and delay.
   The strip App Router has one level, one mute and a meter for everything that the routes carry past the mixer.
   Each route's own volume comes first. The strip can be hidden, and what it is set to goes on. Its effects are
-  one setting for all routes, which each has for itself. On Linux they make the routes about 80 ms late, and only
+  one setting for all routes, which each has for itself. The button Apps at the top of the page and the menu of the
+  strip lead to where you choose which application plays into which channel. On Linux they make the routes about 80 ms late, and only
   while there are any; if they do not work, a route goes on without them and says so.
   While it runs, its microphone can be the one of the system, so that calls hear your voice with its
   effects and the soundboard without choosing anything. Muting your microphone in the system mutes your voice,

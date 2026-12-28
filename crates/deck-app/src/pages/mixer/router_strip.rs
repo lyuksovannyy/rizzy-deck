@@ -3,6 +3,7 @@
 
 use super::level::{Fader, Scale, decibels, parse_level};
 use super::meter::{self, MeterView};
+use super::open_router;
 use super::strip::{active_effects, mute_icon};
 use super::strip_parts::{
     FLAT_LEVEL, HEAD, OfChannel, Place, StripEvent, axis_of, color_of, frame, header, look_items,
@@ -11,10 +12,9 @@ use super::strip_parts::{
 use super::widgets::{IconToggle, Typing, text_button, value_button, why};
 use crate::bridge;
 use crate::builtin_keys;
-use crate::pages::Page as _;
-use crate::pages::app_router::AppRouterPage;
+use crate::pages::app_router::View;
 use crate::services::{
-    ChainTarget, EFFECTS_DELAY_MS, Request, RouteHealth, RouteInfo, ServiceError, Services,
+    ChainTarget, EFFECTS_DELAY_MS, RouteHealth, RouteInfo, ServiceError, Services,
 };
 use crate::theme::{ActiveTokens as _, text, u};
 use crate::ui::SteadyTooltip as _;
@@ -368,10 +368,7 @@ impl RouterStrip {
 
     /// Opens a part of the page App Router.
     fn open(&self, part: &str) {
-        self.services.request(Request::OpenAt {
-            page: AppRouterPage::ID.into(),
-            part: part.into(),
-        });
+        open_router(&self.services, part);
     }
 
     /// Lets the user type the level in place of its number.
@@ -544,8 +541,15 @@ impl RouterStrip {
         let mute = keyed_item("Mute", builtin_keys::MUTE_MONITOR.shown(cx));
         let menu = menu
             .item(does(this, entry("Open App Router", ICON), |this, _, _| {
-                this.open("routes");
+                this.open(View::Routes.part());
             }))
+            .item(does(
+                this,
+                entry("Open Apps", "app-window"),
+                |this, _, _| {
+                    this.open(View::Apps.part());
+                },
+            ))
             .item(does(
                 this,
                 entry("Add route\u{2026}", "plus"),
@@ -617,7 +621,7 @@ impl RouterStrip {
             .focus_visible(|style| style.underline())
             .on_click(cx.listener(|this, _, _, cx| {
                 cx.stop_propagation();
-                this.open("routes");
+                this.open(View::Routes.part());
             }))
             .steady_tooltip(move |window, cx| Tooltip::new(detail.clone()).build(window, cx))
             .child(line)

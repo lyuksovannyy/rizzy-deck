@@ -22,8 +22,8 @@ use deck_routing::{
 };
 use gpui_kit::test::{TestEventExt as _, TestQueryExt as _, TestWindowExt as _};
 use gpui_kit::{
-    AnyWindowHandle, App, AppContext as _, Entity, Focusable as _, InputEvent as _, MouseButton,
-    ScrollDelta, ScrollEvent, TestAppContext, Window, point, px, size,
+    AnyWindowHandle, App, AppContext as _, Entity, Focusable as _, InputEvent as _, KeyUpEvent,
+    Keystroke, MouseButton, ScrollDelta, ScrollEvent, TestAppContext, Window, point, px, size,
 };
 use menu::Menus;
 use rizzy_deck::pages::app_router::{AppRouterPage, View};
@@ -990,6 +990,7 @@ fn a_right_click_opens_what_can_be_done_with_the_strip(cx: &mut TestAppContext) 
         items,
         [
             "Open App Router",
+            "Open Apps",
             "Add route\u{2026}",
             "Rename\u{2026}",
             "Icon",
@@ -1033,6 +1034,47 @@ fn a_right_click_opens_what_can_be_done_with_the_strip(cx: &mut TestAppContext) 
         let routes = page.read_with(cx, |page, _| page.routes().clone());
         routes.read_with(cx, |routes, _| routes.editor().is_some())
     });
+}
+
+/// From the head of the page, with the mouse and the keyboard, and from the menu of the strip.
+#[gpui_kit::test]
+fn the_mixer_leads_to_the_applications(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let (app, _sound) = start(folder.path());
+    let stage = show(app, cx);
+    let view = |cx: &mut TestAppContext| {
+        let page = stage.app_router(cx);
+        let view = page.read_with(cx, |page, _| page.view());
+        page.update(cx, |page, cx| page.show(View::Routes, cx));
+        stage.app.open_page::<MixerPage>(cx);
+        view
+    };
+    for width in [1080.0, 520.0] {
+        stage.resize(cx, width, 1400.0);
+        stage.act(cx, |window, cx| {
+            let label = window.find("open-apps").label().map(str::to_owned);
+            assert_eq!(label.as_deref(), Some("Apps: open the App Router"));
+            window.click("open-apps", cx);
+        });
+        assert_eq!(view(cx), View::Apps, "{width}");
+    }
+    stage.resize(cx, 1080.0, 1400.0);
+
+    let mut presses = 0;
+    while stage.act(cx, |window, _| window.find("open-apps").focused()) != Some(true) {
+        stage.press(cx, &["shift-tab"]);
+        presses += 1;
+        assert!(presses < 40, "the keyboard does not reach it");
+    }
+    stage.act(cx, |window, cx| {
+        window.press("enter", cx);
+        let keystroke = Keystroke::parse("enter").unwrap();
+        window.dispatch_event(KeyUpEvent { keystroke }.to_platform_input(), cx);
+    });
+    assert_eq!(view(cx), View::Apps);
+
+    Menus(stage.window).take(cx, stage.strip(), "Open Apps");
+    assert_eq!(view(cx), View::Apps);
 }
 
 /// With the keys of the other strips, and past it.
