@@ -13,13 +13,14 @@
 //! | Nothing is recorded or sent without a yes to [the question](deck_songs::service::QUESTION) | [`deck_songs::Recognizer::start`], and here |
 //! | A no holds until the user wants to recognize a song in the window or changes the setting | [`Songs::recognize`] |
 //! | How often Shazam is asked | [`deck_songs::limits`] |
+//! | Whoever deletes a song deletes its cover, too | [`Songs::remove`], [`Songs::clear_history`] |
 //! | Only the history and the covers of its songs are on the disk, and neither if it is switched off | [`Songs::start`], [`covers`] |
 
 mod covers;
 
 #[cfg(feature = "shazam")]
 pub(crate) use covers::Http;
-pub use covers::{Cover, FetchPicture};
+pub use covers::{Cover, CoverSize, FetchPicture};
 
 use super::state::{Slot, lock};
 use super::{Audio, Diagnostic, Diagnostics, Finder, Lifecycle, Request, STOP_LIMIT, ServiceError};
@@ -37,12 +38,12 @@ use deck_palette::{Action, PerformError};
 use deck_songs::service::QUESTION_VERSION;
 use deck_songs::settings::described;
 use deck_songs::{
-    Clock, Event, History, Limits, Outcome, Recognition, RecognitionService, RecognizeError,
-    Recognizer, ServiceError as NoAnswer, Signature, Song, SongSettings, Sound, SoundError, Stage,
-    WHAT_I_HEAR,
+    Clock, EntryId, Event, History, HistoryEntry, Limits, Outcome, Recognition, RecognitionService,
+    RecognizeError, Recognizer, RemovedEntry, ServiceError as NoAnswer, Signature, Song,
+    SongSettings, Sound, SoundError, Stage, WHAT_I_HEAR,
 };
 use serde::Deserialize;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -232,6 +233,8 @@ pub enum SongNews {
     Ended(u64, SongState),
     /// A cover was loaded, or is missing.
     Cover,
+    /// [`Songs::history`] is another one.
+    History,
 }
 
 struct Running {
@@ -264,7 +267,11 @@ struct Inner {
     level: AtomicU32,
     /// What there was to listen to the last time somebody asked.
     known: Mutex<Vec<SourceInfo>>,
+    /// The entries of the history, for whoever must not wait for the disk.
+    entries: Mutex<Arc<[HistoryEntry]>>,
     news: Bus<SongNews>,
+    /// Whether there is a file of a history that cannot be used, so that nothing is saved.
+    is_only_in_memory: AtomicBool,
     /// Apart from the news, which must not get lost among them.
     levels: Bus<()>,
     settings: SettingsStore,
@@ -288,7 +295,9 @@ impl Songs {
             current: Mutex::default(),
             level: AtomicU32::new(f32::NEG_INFINITY.to_bits()),
             known: Mutex::default(),
+            entries: Mutex::default(),
             news: Bus::new(),
+            is_only_in_memory: AtomicBool::new(false),
             levels: Bus::with_capacity(8),
             settings: settings.clone(),
             audio: audio.clone(),
@@ -315,6 +324,8 @@ impl Songs {
             let problem = Diagnostic::set_aside(ServiceId::Songs, aside, lost);
             inner.diagnostics.report(problem);
         }
+        let is_unusable = opened.error.is_some();
+        (inner.is_only_in_memory).store(is_unusable, Ordering::Relaxed);
         self.note_saved(opened.error.map_or(Ok(()), Err));
         let (limits, set_aside) = Limits::open(&folder);
         if let Some(aside) = &set_aside {
@@ -346,6 +357,7 @@ impl Songs {
             None => Recognizer::new(backend.service, limits),
         };
         let audio = inner.audio.clone();
+        self.publish(&opened.history);
         let running = Arc::new(Running {
             recognizer: recognizer.clone(),
             history: Mutex::new(opened.history),
@@ -429,11 +441,71 @@ impl Songs {
 
     /// The cover of a song, which begins to load if it is not known. [`Cover::Missing`] without the user's
     /// yes.
-    pub fn cover(&self, song: &Song) -> Cover {
+    pub fn cover(&self, song: &Song, size: CoverSize) -> Cover {
         match self.0.slot.get() {
-            Ok(running) if self.is_allowed() => running.covers.get(song),
+            Ok(running) if self.is_allowed() => running.covers.get(song, size),
             _ => Cover::Missing,
         }
+    }
+
+    /// The songs that were recognized, the newest first.
+    pub fn history(&self) -> Arc<[HistoryEntry]> {
+        lock(&self.0.entries).clone()
+    }
+
+    /// Whether the history is kept. If not, only the last song is in it, until the application quits.
+    pub fn keeps_history(&self) -> bool {
+        self.settings().keep_history
+    }
+
+    /// Deletes an entry of the history, and its cover if no other song has that. `None` if it was gone. It
+    /// waits for the disk, so not on the main thread, like the two below.
+    pub fn remove(&self, id: EntryId) -> Option<RemovedEntry> {
+        let running = self.0.slot.get().ok()?;
+        let mut history = lock(&running.history);
+        let (removed, saved) = history.remove(id);
+        self.publish(&history);
+        if let Some(removed) = &removed {
+            let rest = history.entries().iter().map(|entry| &entry.song);
+            (running.covers).forget(&removed.entry().song, rest);
+        }
+        drop(history);
+        self.note_saved(saved);
+        removed
+    }
+
+    /// Puts an entry back.
+    pub fn restore(&self, removed: RemovedEntry) {
+        let Ok(running) = self.0.slot.get() else {
+            return;
+        };
+        let mut history = lock(&running.history);
+        let saved = history.restore(removed);
+        self.publish(&history);
+        drop(history);
+        self.note_saved(saved);
+    }
+
+    /// Forgets every song for good, with the covers and with the result that is still shown.
+    pub fn clear_history(&self) -> Result<(), String> {
+        let running = self.0.slot.get().map_err(|error| error.to_string())?;
+        let mut history = lock(&running.history);
+        let cleared = history.clear();
+        self.publish(&history);
+        drop(history);
+        running.covers.clear();
+        if matches!(self.state(), SongState::Found(_)) {
+            self.cancel();
+        }
+        // It has nothing to save, so what could not be saved before does not matter any more.
+        self.note_saved(Ok(()));
+        cleared.map_err(|error| sentence(&error.to_string()))
+    }
+
+    /// Lets everybody see the history as it is now.
+    fn publish(&self, history: &History) {
+        *lock(&self.0.entries) = history.entries().into();
+        self.0.news.publish(SongNews::History);
     }
 
     /// What there is to listen to besides [`WHAT_I_HEAR`]. It may ask the audio system, so not on the main
@@ -667,6 +739,7 @@ impl Songs {
         let mut history = lock(&running.history);
         let now = std::time::SystemTime::now();
         let (_, saved) = history.add(song.clone(), kind, now);
+        self.publish(&history);
         drop(history);
         self.note_saved(saved);
     }
@@ -675,6 +748,8 @@ impl Songs {
     fn note_saved(&self, saved: Result<(), deck_songs::HistoryError>) {
         let diagnostics = &self.0.diagnostics;
         match saved {
+            // The file that is there was not even read, and stays as it is.
+            Ok(()) if self.0.is_only_in_memory.load(Ordering::Relaxed) => {}
             Ok(()) => diagnostics.clear(ServiceId::Songs, NOT_SAVED),
             Err(error) => {
                 let problem = format!("The history of songs is not saved: {error}");
@@ -733,6 +808,7 @@ impl Songs {
             if kept(&last) != kept(&now) {
                 let mut history = lock(&running.history);
                 let saved = history.configure(now.keep_history, now.history_limit);
+                self.publish(&history);
                 drop(history);
                 self.note_saved(saved);
                 running.covers.keep(now.keep_history);

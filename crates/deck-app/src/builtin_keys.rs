@@ -74,7 +74,7 @@ pub enum Where {
     ScanResult,
     /// In the list of languages on the page Scan.
     ScanLanguages,
-    /// In the window in which a song is recognized.
+    /// In the window in which a song is recognized, and on the page Songs.
     Songs,
 }
 
@@ -466,6 +466,11 @@ builtin_keys! {
     LISTEN_AGAIN: Songs, "Mod+R", "Recognize a song", "songs.recognize";
     SONG_ACTIONS: Songs, "Mod+K", "Show actions";
     CLOSE_SONG: Songs, "Escape", "Close";
+    // On the page, where Mod+K opens the palette.
+    SONG_PAGE_ACTIONS: Songs, "Mod+.", "Show actions";
+    SEARCH_SONGS: Songs, "Mod+F", "Search";
+    REMOVE_SONG: Songs, "Delete", "Remove";
+    UNDO_SONG: Songs, "Mod+Z", "Undo";
 }
 
 /// Lets the shortcuts of the user go first, in every window that is open now or later.

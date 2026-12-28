@@ -48,6 +48,11 @@ impl SourceButton {
         }
     }
 
+    /// The id of what is chosen.
+    pub fn chosen(&self) -> &str {
+        &self.chosen
+    }
+
     /// Whether the list is open, which has keys of its own.
     pub fn is_open(&self) -> bool {
         self.picker.is_some()

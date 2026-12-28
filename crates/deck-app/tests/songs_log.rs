@@ -8,7 +8,8 @@ use gpui_kit::base::Root;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AnyWindowHandle, AppContext as _, Entity, TestAppContext};
 use rizzy_deck::services::headless::{Headless, settle};
-use rizzy_deck::services::{RECOGNIZE, RECOGNIZE_QUIETLY, SongState};
+use rizzy_deck::services::{RECOGNIZE, RECOGNIZE_QUIETLY, Request, SongState};
+use rizzy_deck::shell::MainWindow;
 use rizzy_deck::songs::SongView;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -114,6 +115,41 @@ fn nothing_about_a_song_is_logged() {
         wait(cx, "the window closing", &|cx| shown(cx).is_none());
     }
     assert_eq!(app.songs.fetched().len(), 1);
+
+    // On the page: searched for, copied, opened in vain, removed, brought back, removed again.
+    app.services.request(Request::OpenPage("songs".into()));
+    let page = |cx: &mut TestAppContext| {
+        cx.windows().into_iter().find(|window| {
+            let root = window.downcast::<Root>();
+            let view = root.and_then(|root| root.read_with(cx, |root, _| root.view().clone()).ok());
+            view.is_some_and(|view| view.downcast::<MainWindow>().is_ok())
+        })
+    };
+    wait(cx, "the page", &|cx| page(cx).is_some());
+    let window = page(cx).unwrap();
+    for key in [
+        rizzy_deck::mod_key!("f"),
+        "c",
+        "a",
+        "enter",
+        rizzy_deck::mod_key!("c"),
+        rizzy_deck::mod_key!("shift-c"),
+        "enter",
+        "delete",
+        rizzy_deck::mod_key!("z"),
+        "delete",
+    ] {
+        cx.update_window(window, |_, window, cx| {
+            window.activate_window();
+            window.render_frame(cx);
+            window.press(key, cx);
+        })
+        .unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        cx.run_until_parked();
+    }
+    let songs = app.services.songs.clone();
+    wait(cx, "the empty history", &|_| songs.history().is_empty());
     drop(app);
 
     let log = LOG.0.lock().unwrap().to_lowercase();

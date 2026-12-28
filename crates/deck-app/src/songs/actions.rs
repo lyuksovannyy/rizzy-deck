@@ -3,12 +3,15 @@
 
 use crate::builtin_keys::{self, BuiltinKey};
 use crate::services::SongState;
-use deck_songs::{RecognizeError, ServiceError, SongSettings, SoundError};
-use gpui_kit::SharedString;
+use crate::services::{Services, songs};
+use crate::ui::{keyed_danger, keyed_item};
+use deck_songs::{RecognizeError, ServiceError, Song, SongSettings, SoundError};
+use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
+use gpui_kit::{App, AppContext as _, ClipboardItem, SharedString, Task};
 
 /// Something to do.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum Act {
+pub(crate) enum Act {
     /// Opens the song at the provider with this id.
     OpenIn(String),
     /// Copies "Artist - Title".
@@ -25,11 +28,13 @@ pub(super) enum Act {
     Permission,
     /// Opens the page Diagnostics.
     Diagnostics,
+    /// Removes the song from the history. Only its entry there has this.
+    Remove,
 }
 
 /// An action as it is shown.
 #[derive(Debug, Clone)]
-pub(super) struct Item {
+pub(crate) struct Item {
     pub act: Act,
     pub title: SharedString,
     pub key: Option<&'static BuiltinKey>,
@@ -50,7 +55,7 @@ const FIRST: Option<&BuiltinKey> = Some(&builtin_keys::OPEN_SONG);
 const AGAIN: Option<&BuiltinKey> = Some(&builtin_keys::LISTEN_AGAIN);
 
 /// What can be done now. The first is what Enter does, if it has that key.
-pub(super) fn items(state: &SongState, settings: &SongSettings) -> Vec<Item> {
+pub(crate) fn items(state: &SongState, settings: &SongSettings) -> Vec<Item> {
     match state {
         SongState::Found(_) => for_song(settings),
         SongState::NotFound => vec![item(Act::ListenAgain, "Listen Again", FIRST)],
@@ -62,7 +67,33 @@ pub(super) fn items(state: &SongState, settings: &SongSettings) -> Vec<Item> {
     }
 }
 
+/// What can be done with an entry of the history. The first is what Enter does, if it has that key.
+pub(crate) fn of_entry(settings: &SongSettings) -> Vec<Item> {
+    let mut items = with_song(settings);
+    items.push(Item {
+        starts_group: true,
+        ..item(Act::Providers, "Music Providers\u{2026}", None)
+    });
+    let key = Some(&builtin_keys::REMOVE_SONG);
+    items.push(Item {
+        starts_group: true,
+        ..item(Act::Remove, "Remove", key)
+    });
+    items
+}
+
 fn for_song(settings: &SongSettings) -> Vec<Item> {
+    let mut items = with_song(settings);
+    items.push(Item {
+        starts_group: true,
+        ..item(Act::ListenAgain, "Listen Again", AGAIN)
+    });
+    items.push(item(Act::Providers, "Music Providers\u{2026}", None));
+    items
+}
+
+/// What can be done with any song.
+fn with_song(settings: &SongSettings) -> Vec<Item> {
     let mut items = Vec::new();
     let default = settings.opens_in();
     if let Some(default) = &default {
@@ -88,11 +119,6 @@ fn for_song(settings: &SongSettings) -> Vec<Item> {
         let key = Some(&builtin_keys::COPY_SONG_LINK);
         items.push(item(Act::CopyLink, "Copy Link", key));
     }
-    items.push(Item {
-        starts_group: true,
-        ..item(Act::ListenAgain, "Listen Again", AGAIN)
-    });
-    items.push(item(Act::Providers, "Music Providers\u{2026}", None));
     items
 }
 
@@ -111,6 +137,54 @@ fn for_error(error: &RecognizeError, can_try_again: bool) -> Vec<Item> {
         RecognizeError::RateLimited { .. } | RecognizeError::OwnLimit { .. } => Vec::new(),
         _ => vec![again(FIRST)],
     }
+}
+
+/// The actions as a menu. `entry` lets an item of it do something.
+pub(crate) fn menu(
+    items: Vec<Item>,
+    menu: PopupMenu,
+    cx: &App,
+    entry: impl Fn(PopupMenuItem, Act) -> PopupMenuItem,
+) -> PopupMenu {
+    items.into_iter().fold(menu, |menu, item| {
+        let keys = item.key.and_then(|key| key.shown(cx));
+        let shown = match item.act {
+            Act::Remove => keyed_danger(item.title, keys),
+            _ => keyed_item(item.title, keys),
+        };
+        let menu = match item.starts_group {
+            true => menu.separator(),
+            false => menu,
+        };
+        menu.item(entry(shown, item.act))
+    })
+}
+
+/// Copies "Artist - Title", or the address at the provider that songs open in. It says what was copied;
+/// `None` if there is nothing to copy.
+pub(crate) fn copy(song: &Song, act: &Act, cx: &mut App) -> Option<String> {
+    let (text, said) = match act {
+        Act::CopyName => (song.label(), "Copied artist and title".to_owned()),
+        Act::CopyLink => {
+            let settings: SongSettings = Services::global(cx).settings.get();
+            let provider = settings.opens_in()?;
+            let said = format!("Copied the link to {}", provider.name);
+            (provider.link(song), said)
+        }
+        _ => return None,
+    };
+    cx.write_to_clipboard(ClipboardItem::new_string(text));
+    Some(said)
+}
+
+/// Opens a song at a provider, unless that is gone or off. The reason of an error does not name the song.
+pub(crate) fn open(song: &Song, provider: &str, cx: &App) -> Option<Task<Result<(), String>>> {
+    let services = Services::global(cx);
+    let settings: SongSettings = services.settings.get();
+    let mut offered = settings.offered().into_iter();
+    let url = offered.find(|it| it.id == provider)?.link(song);
+    let finder = services.finder.clone();
+    Some(cx.background_spawn(async move { songs::open(&finder, url) }))
 }
 
 #[cfg(test)]
@@ -164,6 +238,18 @@ mod tests {
                 "Music Providers\u{2026}"
             ]
         );
+    }
+
+    #[test]
+    fn an_entry_of_the_history_has_the_same_and_can_be_removed() {
+        let settings = SongSettings::default();
+        let found = SongState::Found(Arc::new(deck_songs::fake::song()));
+        let mut expected = titles(&found, &settings);
+        expected.retain(|title| title != "Listen Again");
+        expected.push("Remove".into());
+        let entry = of_entry(&settings).into_iter();
+        let entry: Vec<_> = entry.map(|item| item.title.to_string()).collect();
+        assert_eq!(entry, expected);
     }
 
     #[test]

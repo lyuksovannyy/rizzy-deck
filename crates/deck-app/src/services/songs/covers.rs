@@ -11,11 +11,11 @@ use deck_core::flume::{self, Sender};
 use deck_core::fs::write_atomic;
 use deck_songs::Song;
 use gpui_kit::RenderImage;
-use image::ImageFormat;
+use image::{ImageFormat, RgbaImage};
 use sha2::{Digest as _, Sha256};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
@@ -28,8 +28,13 @@ const PIXELS: u32 = 400;
 #[cfg(feature = "shazam")]
 const MOST_BYTES: u64 = 2 * 1024 * 1024;
 const MOST_PIXELS: u32 = 2048;
+/// The size in a list, which is enough for a screen with twice the pixels.
+const SMALL_PIXELS: u32 = 96;
 /// The most covers in memory. Each has up to 640 kB of pixels.
 const MOST_IN_MEMORY: usize = 24;
+/// The same for the small ones, with 37 kB each. There have to be more than fit into a window: otherwise
+/// drawing the list would load them without an end.
+const MOST_SMALL: usize = 160;
 /// The most files, and how large they may be together.
 const MOST_FILES: usize = 500;
 const MOST_ON_DISK: u64 = 40 * 1024 * 1024;
@@ -51,6 +56,15 @@ pub enum Cover {
     Ready(Arc<RenderImage>),
 }
 
+/// How large a cover is shown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CoverSize {
+    /// As the picture of the one song that it is about.
+    Large,
+    /// In a row of a list.
+    Small,
+}
+
 struct Known {
     address: String,
     cover: Cover,
@@ -58,13 +72,21 @@ struct Known {
     used: u64,
 }
 
-#[derive(Default)]
 struct Memory {
     known: Vec<Known>,
     uses: u64,
+    most: usize,
 }
 
 impl Memory {
+    fn new(most: usize) -> Self {
+        Self {
+            known: Vec::new(),
+            uses: 0,
+            most,
+        }
+    }
+
     fn find(&mut self, address: &str) -> Option<Cover> {
         self.uses += 1;
         let known = self
@@ -78,7 +100,7 @@ impl Memory {
     fn put(&mut self, address: &str, cover: Cover) {
         self.uses += 1;
         self.known.retain(|known| known.address != address);
-        if self.known.len() >= MOST_IN_MEMORY {
+        if self.known.len() >= self.most {
             let oldest = self.known.iter().enumerate().min_by_key(|(_, it)| it.used);
             if let Some((oldest, _)) = oldest {
                 self.known.swap_remove(oldest);
@@ -92,13 +114,49 @@ impl Memory {
     }
 }
 
+/// The covers in both sizes.
+struct Both {
+    large: Mutex<Memory>,
+    small: Mutex<Memory>,
+}
+
+impl Both {
+    fn of(&self, size: CoverSize) -> &Mutex<Memory> {
+        match size {
+            CoverSize::Large => &self.large,
+            CoverSize::Small => &self.small,
+        }
+    }
+}
+
+/// Whether what is loaded may stay on the disk.
+struct Keeping {
+    is_kept: AtomicBool,
+    /// Goes up when files are deleted. What was on its way then is not kept.
+    deleted: AtomicU64,
+}
+
+impl Keeping {
+    fn may_keep(&self, since: u64) -> bool {
+        self.is_kept.load(Ordering::Acquire) && self.deleted.load(Ordering::Acquire) == since
+    }
+}
+
+/// A cover that is to be loaded.
+struct Wish {
+    address: String,
+    size: CoverSize,
+    /// [`Keeping::deleted`] at that time.
+    since: u64,
+}
+
 /// The covers. The thread that loads them ends with the last clone.
 #[derive(Clone)]
 pub(super) struct Covers {
-    memory: Arc<Mutex<Memory>>,
+    memory: Arc<Both>,
     folder: PathBuf,
-    is_kept: Arc<AtomicBool>,
-    wanted: Sender<String>,
+    keeping: Arc<Keeping>,
+    wanted: Sender<Wish>,
 }
 
 impl Covers {
@@ -109,26 +167,24 @@ impl Covers {
         is_kept: bool,
         arrived: impl Fn() + Send + 'static,
     ) -> std::io::Result<Self> {
-        let (wanted, wishes) = flume::unbounded::<String>();
-        let memory: Arc<Mutex<Memory>> = Arc::default();
-        let is_kept = Arc::new(AtomicBool::new(is_kept));
+        let (wanted, wishes) = flume::unbounded::<Wish>();
+        let memory = Arc::new(Both {
+            large: Mutex::new(Memory::new(MOST_IN_MEMORY)),
+            small: Mutex::new(Memory::new(MOST_SMALL)),
+        });
+        let keeping = Arc::new(Keeping {
+            is_kept: AtomicBool::new(is_kept),
+            deleted: AtomicU64::new(0),
+        });
         let covers = Self {
             memory: memory.clone(),
             folder: folder.clone(),
-            is_kept: is_kept.clone(),
+            keeping: keeping.clone(),
             wanted,
         };
         let work = move || {
-            for address in wishes {
-                let picture = load(&*fetch, &address, &folder, &is_kept);
-                let cover = picture.map_or_else(
-                    |reason| {
-                        log::info!("the cover of a song was not loaded: {reason}");
-                        Cover::Missing
-                    },
-                    Cover::Ready,
-                );
-                lock(&memory).put(&address, cover);
+            for wish in wishes {
+                fulfil(&wish, &*fetch, &folder, &keeping, &memory);
                 arrived();
             }
         };
@@ -137,27 +193,109 @@ impl Covers {
     }
 
     /// The cover of a song, which begins to load if it is not known yet.
-    pub fn get(&self, song: &Song) -> Cover {
-        let Some(address) = song.pictures.cover_for(PIXELS) else {
+    pub fn get(&self, song: &Song, size: CoverSize) -> Cover {
+        let Some(address) = address_of(song) else {
             return Cover::Missing;
         };
-        let mut memory = lock(&self.memory);
+        let mut memory = lock(self.memory.of(size));
         if let Some(known) = memory.find(&address) {
             return known;
         }
         memory.put(&address, Cover::Loading);
+        let since = self.keeping.deleted.load(Ordering::Acquire);
         // Fails when the thread is gone, and then it stays without a picture.
-        let _ = self.wanted.send(address);
+        let _ = self.wanted.send(Wish {
+            address,
+            size,
+            since,
+        });
         Cover::Loading
     }
 
     /// Whether they may be on the disk. If not, those that are there are deleted.
     pub fn keep(&self, is_kept: bool) {
-        self.is_kept.store(is_kept, Ordering::Release);
+        self.keeping.is_kept.store(is_kept, Ordering::Release);
         if !is_kept {
+            self.keeping.deleted.fetch_add(1, Ordering::AcqRel);
             delete_all(&self.folder);
         }
     }
+
+    /// Deletes the file of a song that is no longer in the history. `rest` has the songs that are: those of
+    /// one album share a cover. It stays in memory, so that nobody is asked again if the song comes back.
+    pub fn forget<'a>(&self, song: &Song, rest: impl IntoIterator<Item = &'a Song>) {
+        let Some(address) = address_of(song) else {
+            return;
+        };
+        let mut rest = rest.into_iter().filter_map(address_of);
+        if rest.any(|other| other == address) {
+            return;
+        }
+        self.keeping.deleted.fetch_add(1, Ordering::AcqRel);
+        let file = self.folder.join(file_name(&address));
+        if let Err(error) = std::fs::remove_file(file)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            let error = error.kind();
+            log::warn!("the cover of a song was not deleted: {error}");
+        }
+    }
+
+    /// Forgets all of them, in memory and on the disk.
+    pub fn clear(&self) {
+        self.keeping.deleted.fetch_add(1, Ordering::AcqRel);
+        for size in [CoverSize::Large, CoverSize::Small] {
+            lock(self.memory.of(size)).known.clear();
+        }
+        delete_all(&self.folder);
+    }
+}
+
+fn address_of(song: &Song) -> Option<String> {
+    song.pictures.cover_for(PIXELS)
+}
+
+/// Loads a cover into the memory. One that came over the network is there in both sizes then, so that it is
+/// not asked for twice where there are no files.
+fn fulfil(wish: &Wish, fetch: &dyn FetchPicture, folder: &Path, keeping: &Keeping, memory: &Both) {
+    let Wish { address, size, .. } = wish;
+    // It came with the other size meanwhile.
+    if let Some(Cover::Ready(_)) = lock(memory.of(*size)).find(address) {
+        return;
+    }
+    let loaded = load(fetch, wish, folder, keeping);
+    let put = |size: CoverSize, picture: RgbaImage| {
+        let frame = image::Frame::new(picture);
+        let cover = Cover::Ready(Arc::new(RenderImage::new(vec![frame])));
+        lock(memory.of(size)).put(address, cover);
+    };
+    match loaded {
+        Ok((picture, is_new)) => {
+            if is_new || *size == CoverSize::Small {
+                put(CoverSize::Small, shrunk(&picture));
+            }
+            if is_new || *size == CoverSize::Large {
+                put(CoverSize::Large, picture);
+            }
+        }
+        Err(reason) => {
+            log::info!("the cover of a song was not loaded: {reason}");
+            lock(memory.of(*size)).put(address, Cover::Missing);
+        }
+    }
+}
+
+fn shrunk(picture: &RgbaImage) -> RgbaImage {
+    if picture.width().max(picture.height()) <= SMALL_PIXELS {
+        return picture.clone();
+    }
+    let largest = f64::from(picture.width().max(picture.height()));
+    let side = |side: u32| {
+        let side = f64::from(side) * f64::from(SMALL_PIXELS) / largest;
+        (side.round() as u32).max(1)
+    };
+    let (width, height) = (side(picture.width()), side(picture.height()));
+    image::imageops::thumbnail(picture, width, height)
 }
 
 fn delete_all(folder: &Path) {
@@ -168,36 +306,37 @@ fn delete_all(folder: &Path) {
     }
 }
 
+/// The picture, and whether it came over the network.
 fn load(
     fetch: &dyn FetchPicture,
-    address: &str,
+    wish: &Wish,
     folder: &Path,
-    is_kept: &AtomicBool,
-) -> Result<Arc<RenderImage>, String> {
-    let file = folder.join(file_name(address));
+    keeping: &Keeping,
+) -> Result<(RgbaImage, bool), String> {
+    let file = folder.join(file_name(&wish.address));
     if let Ok(content) = std::fs::read(&file) {
         if let Ok(picture) = decode(&content) {
             // The ones that are looked at stay the longest.
             let touched = std::fs::File::options().append(true).open(&file);
             let _ = touched.and_then(|file| file.set_modified(SystemTime::now()));
-            return Ok(picture);
+            return Ok((picture, false));
         }
         // Damaged; it is only a copy.
         let _ = std::fs::remove_file(&file);
     }
-    let content = fetch.fetch(address)?;
+    let content = fetch.fetch(&wish.address)?;
     let picture = decode(&content)?;
-    if is_kept.load(Ordering::Acquire) {
+    if keeping.may_keep(wish.since) {
         match write_atomic(&file, &content) {
             Ok(()) => trim(folder, MOST_FILES, MOST_ON_DISK),
             Err(error) => log::warn!("the cover of a song was not kept: {error}"),
         }
-        // Switched off meanwhile.
-        if !is_kept.load(Ordering::Acquire) {
-            delete_all(folder);
+        // Switched off or deleted meanwhile.
+        if !keeping.may_keep(wish.since) {
+            let _ = std::fs::remove_file(&file);
         }
     }
-    Ok(picture)
+    Ok((picture, true))
 }
 
 /// The name says nothing about the song.
@@ -230,7 +369,7 @@ fn trim(folder: &Path, most_files: usize, most_bytes: u64) {
     }
 }
 
-fn decode(content: &[u8]) -> Result<Arc<RenderImage>, String> {
+fn decode(content: &[u8]) -> Result<RgbaImage, String> {
     let format = image::guess_format(content).map_err(|_| "it is no picture".to_owned())?;
     if !matches!(format, ImageFormat::Jpeg | ImageFormat::Png) {
         return Err("it is another kind of picture".to_owned());
@@ -246,7 +385,7 @@ fn decode(content: &[u8]) -> Result<Arc<RenderImage>, String> {
     for pixel in picture.pixels_mut() {
         pixel.0.swap(0, 2);
     }
-    Ok(Arc::new(RenderImage::new(vec![image::Frame::new(picture)])))
+    Ok(picture)
 }
 
 /// Gets pictures over the network.
@@ -335,7 +474,7 @@ mod tests {
     fn wait(covers: &Covers, song: &Song) -> Cover {
         let until = std::time::Instant::now() + Duration::from_secs(20);
         loop {
-            match covers.get(song) {
+            match covers.get(song, CoverSize::Large) {
                 Cover::Loading => assert!(std::time::Instant::now() < until),
                 other => return other,
             }
@@ -398,7 +537,10 @@ mod tests {
         }
         assert_eq!(lock(&server.asked).len(), 1);
         let bare = Song::new("Title", "Artist");
-        assert!(matches!(covers.get(&bare), Cover::Missing));
+        assert!(matches!(
+            covers.get(&bare, CoverSize::Large),
+            Cover::Missing
+        ));
     }
 
     #[test]
@@ -409,13 +551,73 @@ mod tests {
         for number in 0..MOST_IN_MEMORY + 5 {
             wait(&covers, &song(number));
         }
-        assert_eq!(lock(&covers.memory).known.len(), MOST_IN_MEMORY);
+        assert_eq!(lock(&covers.memory.large).known.len(), MOST_IN_MEMORY);
         let count = || std::fs::read_dir(dir.path()).unwrap().count();
         assert_eq!(count(), MOST_IN_MEMORY + 5);
         trim(dir.path(), 3, u64::MAX);
         assert_eq!(count(), 3);
         trim(dir.path(), 3, 1);
         assert_eq!(count(), 0);
+    }
+
+    #[test]
+    fn one_request_is_enough_for_both_sizes() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = Arc::new(Server::default());
+        let covers = covers(&server, dir.path(), false);
+        covers.get(&song(1), CoverSize::Small);
+        wait(&covers, &song(1));
+        assert!(matches!(
+            covers.get(&song(1), CoverSize::Small),
+            Cover::Ready(_)
+        ));
+        assert_eq!(lock(&server.asked).len(), 1);
+        let small = shrunk(&RgbaImage::new(400, 200));
+        assert_eq!(small.dimensions(), (SMALL_PIXELS, SMALL_PIXELS / 2));
+        assert_eq!(shrunk(&RgbaImage::new(8, 8)).dimensions(), (8, 8));
+    }
+
+    #[test]
+    fn the_file_goes_with_the_last_song_that_has_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("covers");
+        let server = Arc::new(Server::default());
+        let covers = covers(&server, &folder, true);
+        for number in 1..=3 {
+            wait(&covers, &song(number));
+        }
+        let count = || std::fs::read_dir(&folder).map_or(0, Iterator::count);
+        covers.forget(&song(1), [&song(1), &song(2)]);
+        assert_eq!(count(), 3, "another song of the album is still there");
+        covers.forget(&song(1), [&song(2)]);
+        assert_eq!(count(), 2);
+        assert!(matches!(wait(&covers, &song(1)), Cover::Ready(_)));
+        assert_eq!(lock(&server.asked).len(), 3, "it is still in memory");
+        covers.clear();
+        assert!(!folder.exists());
+        wait(&covers, &song(2));
+        assert_eq!(lock(&server.asked).len(), 4);
+    }
+
+    #[test]
+    fn what_is_on_its_way_while_the_files_are_deleted_is_not_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("covers");
+        let keeping = Keeping {
+            is_kept: AtomicBool::new(true),
+            deleted: AtomicU64::new(0),
+        };
+        let wish = |since| Wish {
+            address: "https://images.example.com/1.jpg".into(),
+            size: CoverSize::Large,
+            since,
+        };
+        keeping.deleted.store(1, Ordering::Relaxed);
+        let server = Server::default();
+        assert!(load(&server, &wish(0), &folder, &keeping).is_ok());
+        assert!(!folder.exists());
+        assert!(load(&server, &wish(1), &folder, &keeping).is_ok());
+        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 1);
     }
 
     #[test]

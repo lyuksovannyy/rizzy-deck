@@ -6,7 +6,7 @@ use super::palette_window::{self, Popup};
 use super::{Shell, Slot};
 use crate::bridge;
 use crate::services::{Services, SongNews, SongState};
-use crate::songs::{self, SongEvent, SongView};
+use crate::songs::{self, SongEvent, SongPlace, SongView};
 use gpui_kit::base::Root;
 use gpui_kit::*;
 
@@ -42,7 +42,7 @@ pub(super) fn follow(cx: &App) {
     bridge::deliver_to_app(news, cx, |news, cx| {
         for news in news {
             if let SongNews::Ended(turn, state) = news
-                && !shows_songs(cx)
+                && !songs::is_watched(cx)
             {
                 songs::ended(turn, &state, cx);
             }
@@ -52,7 +52,7 @@ pub(super) fn follow(cx: &App) {
 }
 
 fn build(window: &mut Window, cx: &mut App) -> Entity<Root> {
-    let view = cx.new(|cx| SongView::new(window, cx));
+    let view = cx.new(|cx| SongView::new(SongPlace::Window, window, cx));
     cx.subscribe(&view, |_, event, cx| match event {
         SongEvent::Dismiss => hide(cx),
     })

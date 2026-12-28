@@ -4,25 +4,63 @@
 //! shows that it listens, and then the song with what can be done with it. When nobody looks at the
 //! window, or without one, the result comes as a notification ([`ended`]).
 //!
+//! While the page Songs is in front, it shows all of that itself, with the same view ([`SongPlace::Page`]).
+//!
 //! [`crate::services::Songs`] does the work, and says what is true of the user's privacy.
 
-mod actions;
+pub(crate) mod actions;
 mod render;
 mod source;
 mod view;
 
 pub(crate) use source::{SourceButton, SourceChosen};
-pub use view::{SongEvent, SongView};
+pub use view::{SongEvent, SongPlace, SongView};
 
 use crate::services::{Began, Level, Notice, Services, SongJob, SongState, sentence};
 use crate::shell;
 use deck_math::{Clock as _, SystemClock};
 use deck_songs::{RecognizeError, Song};
-use gpui_kit::App;
+use gpui_kit::{App, EntityId, Global};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+/// What the page Songs shows, for [`is_watched`].
+#[derive(Clone, Copy, Default)]
+struct OnPage {
+    /// Which page said it: the one of a window that is closed goes after the next one has come.
+    page: Option<EntityId>,
+    is_shown: bool,
+    /// Whether its window has the keyboard.
+    is_active: bool,
+}
+
+impl Global for OnPage {}
+
+/// The page says whether it is on the screen, and whether its window has the keyboard.
+pub(crate) fn on_page(page: EntityId, is_shown: bool, is_active: bool, cx: &mut App) {
+    let other = cx.try_global::<OnPage>().and_then(|last| last.page);
+    if !is_shown && other != Some(page) {
+        return;
+    }
+    cx.set_global(OnPage {
+        page: Some(page),
+        is_shown,
+        is_active,
+    });
+}
+
+/// Whether the user is on the page Songs, which shows everything itself.
+pub(crate) fn is_page_in_front(cx: &App) -> bool {
+    let page = cx.try_global::<OnPage>().copied().unwrap_or_default();
+    page.is_shown && page.is_active
+}
+
+/// Whether the user sees what is going on, so that a notification is not needed.
+pub(crate) fn is_watched(cx: &App) -> bool {
+    shell::shows_songs(cx) || is_page_in_front(cx)
+}
+
 /// Notices about songs take the place of each other.
-const TAG: &str = "song";
+pub(crate) const TAG: &str = "song";
 const NOT_FOUND: &str = "Shazam did not find this song. Try a part with less talking.";
 const NOT_FOUND_TITLE: &str = "No song found";
 const FAILED_TITLE: &str = "The song was not recognized";
@@ -37,12 +75,13 @@ pub(crate) fn begin(job: SongJob, cx: &mut App) {
     };
     if job.is_quiet && songs.is_running() {
         songs.cancel();
-        if !shell::shows_songs(cx) {
+        if !is_watched(cx) {
             tell("Stopped listening", "");
         }
         return;
     }
     match songs.recognize(job) {
+        Began::Show if is_page_in_front(cx) => {}
         Began::Show => shell::show_songs(cx),
         Began::Quietly => {}
         Began::Declined => tell(
@@ -71,11 +110,14 @@ pub(crate) fn ended(turn: u64, state: &SongState, cx: &App) {
         _ => return,
     };
     services.notify.show(notice);
-    services.songs.leave(turn);
+    // On the page it stays, for when the user comes back to that window.
+    if !cx.try_global::<OnPage>().is_some_and(|page| page.is_shown) {
+        services.songs.leave(turn);
+    }
 }
 
 /// The album and the year, as far as they are known.
-fn about(song: &Song) -> String {
+pub(crate) fn about(song: &Song) -> String {
     let parts = [song.album.as_deref(), song.year.as_deref()];
     let parts: Vec<_> = parts.into_iter().flatten().collect();
     parts.join(" \u{b7} ")

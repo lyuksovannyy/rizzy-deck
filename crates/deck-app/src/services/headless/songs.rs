@@ -5,6 +5,7 @@ use crate::services::{FetchPicture, SongBackend};
 use deck_core::flume::Sender;
 use deck_songs::fake::{FakeClock, FakeService, FakeSound, music};
 use deck_songs::{Answer, Clock, ServiceError, SoundError};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
@@ -27,6 +28,8 @@ struct State {
     problem: Option<SoundError>,
     is_silent: bool,
     picture: Option<Vec<u8>>,
+    /// Those with a picture of their own, by the address.
+    pictures: HashMap<String, Vec<u8>>,
     /// The addresses of the covers that were asked for.
     fetched: Vec<String>,
 }
@@ -92,6 +95,12 @@ impl FakeSongs {
         lock(&self.state).picture = Some(file);
     }
 
+    /// Lets the cover with this address be another one.
+    pub fn put_picture_at(&self, address: &str, file: Vec<u8>) {
+        let pictures = &mut lock(&self.state).pictures;
+        pictures.insert(address.to_owned(), file);
+    }
+
     /// The addresses of the covers that were asked for.
     pub fn fetched(&self) -> Vec<String> {
         lock(&self.state).fetched.clone()
@@ -136,7 +145,8 @@ impl FetchPicture for FakeSongs {
     fn fetch(&self, address: &str) -> Result<Vec<u8>, String> {
         let mut state = lock(&self.state);
         state.fetched.push(address.to_owned());
-        state.picture.clone().ok_or_else(|| "there is none".into())
+        let picture = state.pictures.get(address).or(state.picture.as_ref());
+        picture.cloned().ok_or_else(|| "there is none".into())
     }
 }
 

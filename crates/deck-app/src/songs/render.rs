@@ -1,7 +1,7 @@
 //! How the window in which a song is recognized looks.
 
-use super::actions::{Act, Item};
-use super::view::{BARS, SongView};
+use super::actions::{self, Act, Item};
+use super::view::{BARS, SongPlace, SongView};
 use super::{FAILED_TITLE, NOT_FOUND, NOT_FOUND_TITLE, about, why};
 use crate::builtin_keys::{self, Where};
 use crate::pages::settings::provider_icon;
@@ -9,8 +9,8 @@ use crate::services::{Services, SongState};
 use crate::system::permissions;
 use crate::theme::{ActiveTokens as _, radius, text, u};
 use crate::ui::{
-    EntryMenu as _, EntryMenus as _, ICON_GAP, Named as _, ROW_INSET, does, icon, key_button,
-    keyed_item,
+    EntryMenu as _, EntryMenus as _, ICON_GAP, Named as _, ROW_INSET, does, edge_fades, icon,
+    key_button,
 };
 use deck_macos::Permission;
 use deck_songs::service::{QUESTION, QUESTION_TITLE};
@@ -19,12 +19,16 @@ use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::menu::{PopupMenu, ShowContextMenu};
+use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 const HEADER_HEIGHT: f32 = 48.0;
 const FOOTER_HEIGHT: f32 = 40.0;
+/// The heights of what has a fixed one on the page: the bars, and the reason why there is no song.
+const RUNNING_HEIGHT: f32 = 136.0;
+const NOTHING_HEIGHT: f32 = 152.0;
 const PADDING: f32 = 20.0;
 const COVER: f32 = 120.0;
 /// The height of the loudest bar.
@@ -34,20 +38,8 @@ const STEPS: usize = 10;
 
 /// The actions as a menu.
 fn menu(view: &Entity<SongView>, menu: PopupMenu, cx: &App) -> PopupMenu {
-    let items = view.read(cx).items(cx);
-    items.into_iter().fold(menu, |menu, item| {
-        let Item {
-            act,
-            title,
-            key,
-            starts_group,
-        } = item;
-        let entry = keyed_item(title, key.and_then(|key| key.shown(cx)));
-        let menu = match starts_group {
-            true => menu.separator(),
-            false => menu,
-        };
-        menu.item(does(view, entry, move |view, _, cx| view.perform(&act, cx)))
+    actions::menu(view.read(cx).items(cx), menu, cx, |entry, act| {
+        does(view, entry, move |view, _, cx| view.perform(&act, cx))
     })
 }
 
@@ -104,6 +96,19 @@ impl SongView {
             .gap(u(12.0))
             .line_height(u(20.0))
             .text_color(tokens.text)
+            // The window has it in its header.
+            .when(self.place == SongPlace::Page, |this| {
+                this.child(
+                    div()
+                        .id("song-heading")
+                        .role(Role::Heading)
+                        .aria_label(QUESTION_TITLE)
+                        .test_support()
+                        .flex_none()
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(QUESTION_TITLE),
+                )
+            })
             .children(QUESTION.map(|words| div().flex_none().child(words)))
             .into_any_element()
     }
@@ -486,7 +491,7 @@ impl SongView {
                 this.child(div().w(px(1.0)).h(u(16.0)).bg(separator))
             })
             .when(is_song, |this| {
-                let keys = builtin_keys::SONG_ACTIONS.keys;
+                let keys = self.actions_key().keys;
                 this.child(
                     key_button("song-actions", "Actions", keys, quiet, place, cx).on_click(
                         cx.listener(|this, _: &ClickEvent, window, cx| {
@@ -495,12 +500,30 @@ impl SongView {
                     ),
                 )
             })
+            // A window closes by itself.
+            .when(self.place == SongPlace::Page, |this| {
+                this.child(
+                    Button::new("song-close")
+                        .ghost()
+                        .small()
+                        .icon(icon("x", 14.0, quiet))
+                        .accessibility_label("Close")
+                        .tooltip("Close")
+                        .on_click(cx.listener(|this, _, _, cx| this.stop(cx))),
+                )
+            })
     }
 }
 
 impl Render for SongView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let header = self.render_header(cx);
+        let is_page = self.place == SongPlace::Page;
+        let header = (!is_page).then(|| self.render_header(cx));
+        let height = match self.state {
+            SongState::Running(_) if is_page => Some(RUNNING_HEIGHT),
+            SongState::NotFound | SongState::Failed { .. } if is_page => Some(NOTHING_HEIGHT),
+            _ => None,
+        };
         let body = match self.state.clone() {
             // The window is about to close.
             SongState::Idle => div().into_any_element(),
@@ -520,8 +543,8 @@ impl Render for SongView {
             }
         };
         let footer = self.render_footer(cx);
-        let line = [line(cx), line(cx)];
-        let [above, below] = line;
+        let above = header.is_some().then(|| line(cx));
+        let below = line(cx);
         div()
             .id("songs")
             .role(Role::Group)
@@ -529,14 +552,30 @@ impl Render for SongView {
             .track_focus(&self.focus)
             .entry_menus(&self.current)
             .on_key_down(cx.listener(Self::key_pressed))
-            .size_full()
+            .w_full()
+            .map(|this| match is_page {
+                true => this.max_h_full(),
+                false => this.h_full(),
+            })
             .flex()
             .flex_col()
             .text_size(u(text::BODY))
             .text_color(cx.tokens().text)
-            .child(header)
-            .child(above)
-            .child(div().flex_1().min_h_0().child(body))
+            .children(header)
+            .children(above)
+            .child(match (is_page, height) {
+                (true, Some(height)) => div().h(u(height)).min_h_0().child(body),
+                // Whoever answers the question has to see that there is more of it.
+                (true, None) => div()
+                    .relative()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .child(body)
+                    .child(edge_fades(&self.scroll, Axis::Vertical, cx.tokens().panel))
+                    .vertical_scrollbar(&self.scroll),
+                (false, _) => div().flex_1().min_h_0().child(body),
+            })
             .child(below)
             .child(footer)
     }

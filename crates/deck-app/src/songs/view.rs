@@ -1,11 +1,12 @@
 //! The window in which a song is recognized; see [`SongView`]. How it looks is in [`super::render`].
 
-use super::actions::{Act, Item, items};
+use super::actions::{self, Act, Item, items};
 use super::source::{SourceButton, SourceChosen};
+use crate::bridge;
+use crate::builtin_keys::{self, BuiltinKey};
 use crate::pages::settings;
-use crate::services::{Began, Cover, Request, Services, SongNews, SongState, songs};
+use crate::services::{Began, Cover, CoverSize, Request, Services, SongNews, SongState, songs};
 use crate::system::permissions;
-use crate::{bridge, builtin_keys};
 use deck_core::media::SourceKind;
 use deck_macos::Permission;
 use deck_songs::{Song, SongSettings};
@@ -22,15 +23,25 @@ const BAR: Duration = Duration::from_millis(60);
 /// What counts as silence, in dBFS.
 const FLOOR: f32 = -60.0;
 
-/// What the window around it needs to know.
+/// Where it is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SongPlace {
+    /// In a window of its own, which goes as soon as something was done.
+    Window,
+    /// At the top of the page Songs, which says what is listened to.
+    Page,
+}
+
+/// What the window or the page around it needs to know.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SongEvent {
-    /// The user is done; close the window.
+    /// There is nothing to see any longer.
     Dismiss,
 }
 
 /// Asks whether songs may be recognized, listens, and shows the song.
 pub struct SongView {
+    pub(super) place: SongPlace,
     pub(super) state: SongState,
     /// Which question or recognition that is about.
     turn: u64,
@@ -55,7 +66,7 @@ impl EventEmitter<SongEvent> for SongView {}
 
 impl SongView {
     /// Shows what is going on, from now on.
-    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(place: SongPlace, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let songs = Services::global(cx).songs.clone();
         let source = cx.new(|cx| SourceButton::new(songs.source(), cx));
         cx.subscribe_in(&source, window, |this, _, SourceChosen(id), window, cx| {
@@ -83,6 +94,7 @@ impl SongView {
         })
         .detach();
         Self {
+            place,
             state: songs.state(),
             turn: songs.turn(),
             source,
@@ -155,7 +167,7 @@ impl SongView {
     /// The cover of the song.
     pub(super) fn cover(&mut self, cx: &mut Context<Self>) -> Option<Arc<RenderImage>> {
         let cover = match self.song() {
-            Some(song) => Services::global(cx).songs.cover(song),
+            Some(song) => Services::global(cx).songs.cover(song, CoverSize::Large),
             None => Cover::Missing,
         };
         let cover = match cover {
@@ -185,17 +197,10 @@ impl SongView {
         cx.notify();
         match act {
             Act::OpenIn(id) => self.open_in(id, cx),
-            Act::CopyName => {
-                if let Some(song) = self.song() {
-                    cx.write_to_clipboard(ClipboardItem::new_string(song.label()));
-                    self.said = Some("Copied artist and title".into());
-                }
-            }
-            Act::CopyLink => {
-                if let (Some(song), Some(provider)) = (self.song(), self.settings(cx).opens_in()) {
-                    cx.write_to_clipboard(ClipboardItem::new_string(provider.link(song)));
-                    self.said = Some(format!("Copied the link to {}", provider.name).into());
-                }
+            Act::CopyName | Act::CopyLink => {
+                let song = self.song().cloned();
+                let said = song.and_then(|song| actions::copy(&song, act, cx));
+                self.said = said.map(Into::into);
             }
             Act::ListenAgain => services.songs.listen_to(services.songs.source()),
             Act::TryAgain => {
@@ -203,7 +208,7 @@ impl SongView {
             }
             Act::Providers => {
                 settings::focus(songs::PROVIDERS, cx);
-                cx.emit(SongEvent::Dismiss);
+                self.close_window(cx);
             }
             Act::Permission => {
                 let is_input = self.is_microphone(cx);
@@ -215,8 +220,10 @@ impl SongView {
             }
             Act::Diagnostics => {
                 services.request(Request::OpenPage("diagnostics".into()));
-                cx.emit(SongEvent::Dismiss);
+                self.close_window(cx);
             }
+            // The song is not an entry of a list here.
+            Act::Remove => {}
         }
     }
 
@@ -226,20 +233,15 @@ impl SongView {
     }
 
     fn open_in(&mut self, id: &str, cx: &mut Context<Self>) {
-        let mut offered = self.settings(cx).offered().into_iter();
-        let (Some(song), Some(provider)) =
-            (self.song(), offered.find(|provider| provider.id == id))
-        else {
+        let opened = self.song().and_then(|song| actions::open(song, id, cx));
+        let Some(opened) = opened else {
             return;
         };
-        let url = provider.link(song);
         let services = Services::global(cx).clone();
-        let finder = services.finder.clone();
-        let opened = cx.background_spawn(async move { songs::open(&finder, url) });
         cx.spawn(async move |this, cx| {
             let Err(error) = opened.await else {
                 // Fails when the browser took the focus, which closes the window as well.
-                let _ = this.update(cx, |_, cx| cx.emit(SongEvent::Dismiss));
+                let _ = this.update(cx, |this, cx| this.close_window(cx));
                 return;
             };
             let problem = format!("The song could not be opened. {error}");
@@ -258,9 +260,40 @@ impl SongView {
     pub(super) fn answer(&mut self, is_yes: bool, window: &mut Window, cx: &mut Context<Self>) {
         match Services::global(cx).songs.answer(is_yes) {
             Some(Began::Show) => self.focus(window, cx),
+            // The page goes on showing it.
+            Some(_) if self.place == SongPlace::Page => self.focus(window, cx),
             // Nothing more to see here.
             _ => cx.emit(SongEvent::Dismiss),
         }
+    }
+
+    /// Something was done that ends the use of the window. On the page the song stays.
+    fn close_window(&self, cx: &mut Context<Self>) {
+        if self.place == SongPlace::Window {
+            cx.emit(SongEvent::Dismiss);
+        }
+    }
+
+    /// The keys that open the menu of the song.
+    pub(super) fn actions_key(&self) -> &'static BuiltinKey {
+        match self.place {
+            SongPlace::Window => &builtin_keys::SONG_ACTIONS,
+            SongPlace::Page => &builtin_keys::SONG_PAGE_ACTIONS,
+        }
+    }
+
+    /// Whether the keyboard is in it.
+    pub fn has_keyboard(&self, window: &Window, cx: &App) -> bool {
+        self.focus.contains_focused(window, cx)
+    }
+
+    /// Opens the menu of the song. False if there is no song.
+    pub fn open_menu(&self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let has_song = self.song().is_some();
+        if has_song {
+            self.current.dispatch_action(&ShowContextMenu, window, cx);
+        }
+        has_song
     }
 
     /// Ends everything.
@@ -285,7 +318,7 @@ impl SongView {
         let is_ours = self.focus.is_focused(window);
         if builtin_keys::CLOSE_SONG.pressed(key) {
             self.stop(cx);
-        } else if builtin_keys::SONG_ACTIONS.pressed(key) && self.song().is_some() {
+        } else if self.actions_key().pressed(key) && self.song().is_some() {
             self.current.dispatch_action(&ShowContextMenu, window, cx);
         } else {
             let items = self.items(cx);

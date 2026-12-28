@@ -11,20 +11,22 @@ use deck_core::shortcut::Shortcut;
 use deck_songs::service::QUESTION_VERSION;
 use deck_songs::{Answer, History, ServiceError, Song, SongSettings, SoundError, Stage, fake};
 use gpui_kit::base::Root;
-use gpui_kit::test::TestWindowExt as _;
+use gpui_kit::test::{TestEventExt as _, TestWindowExt as _};
 use gpui_kit::{
-    AnyWindowHandle, App, AppContext as _, Entity, TestAppContext, VisualTestContext, Window, px,
-    size,
+    AnyWindowHandle, App, AppContext as _, Entity, MouseButton, TestAppContext, VisualTestContext,
+    Window, px, size,
 };
 use menu::Menus;
 use rizzy_deck::mod_key;
 use rizzy_deck::pages::Page as _;
 use rizzy_deck::pages::settings::SettingsPage;
+use rizzy_deck::pages::songs::SongsPage;
 use rizzy_deck::services::headless::{Headless, settle};
 use rizzy_deck::services::{
     Backends, Condition, OnConflict, RECOGNIZE, RECOGNIZE_QUIETLY, Request, STOP_LISTENING,
     ServiceId, SongState,
 };
+use rizzy_deck::shell::MainWindow;
 use rizzy_deck::songs::SongView;
 use serde_json::json;
 use std::time::Duration;
@@ -796,4 +798,389 @@ fn without_a_service_there_are_no_commands(cx: &mut TestAppContext) {
     }
     app.services.request(Request::HideAll);
     cx.run_until_parked();
+}
+
+// The page Songs.
+
+impl Test<'_> {
+    /// The main window at the page, with the keyboard.
+    fn page(&mut self) -> (Entity<SongsPage>, AnyWindowHandle) {
+        self.app.services.request(Request::OpenPage("songs".into()));
+        self.until("the page", |cx| songs_page(cx).is_some());
+        let (page, window) = songs_page(self.cx).unwrap();
+        self.act(window, |window, _| window.activate_window());
+        (page, window)
+    }
+
+    /// Puts songs into the history, the last one on top.
+    fn heard(&mut self, songs: &[(&str, &str)]) {
+        for (title, artist) in songs {
+            self.app.songs.advance(Duration::from_secs(60));
+            self.app.songs.know(Song::new(*title, *artist));
+            let count = self.app.services.songs.history().len();
+            self.run(RECOGNIZE_QUIETLY);
+            let songs = self.app.services.songs.clone();
+            self.until("the song", |_| {
+                songs.history().len() > count && !songs.is_running()
+            });
+        }
+    }
+
+    fn titles_are(&mut self, page: &Entity<SongsPage>, expected: &[&str]) {
+        self.until("the titles", |cx| {
+            page.read_with(cx, |page, _| page.titles()) == expected
+        });
+    }
+
+    fn current(&self, page: &Entity<SongsPage>) -> String {
+        page.read_with(self.cx, |page, _| {
+            page.current().unwrap().song.title.clone()
+        })
+    }
+
+    fn now(&self, page: &Entity<SongsPage>) -> Option<SongState> {
+        page.read_with(self.cx, |page, cx| {
+            Some(page.now()?.read(cx).state().clone())
+        })
+    }
+}
+
+fn songs_page(cx: &mut TestAppContext) -> Option<(Entity<SongsPage>, AnyWindowHandle)> {
+    cx.windows().into_iter().find_map(|window| {
+        let root = window.downcast::<Root>()?;
+        let view = root.read_with(cx, |root, _| root.view().clone()).ok()?;
+        let main = view.downcast::<MainWindow>().ok()?;
+        let page = main.read_with(cx, |main, _| main.current_view())?;
+        Some((page.downcast::<SongsPage>().ok()?, window))
+    })
+}
+
+const HEARD: [(&str, &str); 3] = [("One", "Ann"), ("Two", "Bob"), ("Three", "Ann")];
+
+#[gpui_kit::test]
+fn the_page_asks_listens_and_shows_the_song_itself(cx: &mut TestAppContext) {
+    let mut stage = Test::unasked(cx);
+    let (page, window) = stage.page();
+    assert!(
+        stage
+            .label(window, "empty-state")
+            .unwrap()
+            .starts_with("No songs yet"),
+        "nothing there"
+    );
+    stage.click(window, "recognize-first");
+    stage.until("the question", |cx| {
+        page.read_with(cx, |page, _| page.now().is_some())
+    });
+    let text = stage.label(window, "song-question").unwrap();
+    assert!(text.contains("IP address"), "{text}");
+    for key in ["enter", "space"] {
+        stage.press(window, key);
+    }
+    assert_eq!(stage.state(), SongState::Question);
+    assert!(stage.app.songs.opened().is_empty());
+
+    let gate = stage.app.songs.hold();
+    stage.click(window, "song-allow");
+    let songs = stage.app.songs.clone();
+    stage.until("asking", |_| songs.asked() == 1);
+    let status = stage.label(window, "song-status").unwrap();
+    assert_eq!(status, "Asking Shazam\u{2026}");
+    drop(gate);
+    stage.titles_are(&page, &["Paper Boats (feat. Nobody)"]);
+    assert!(matches!(stage.now(&page), Some(SongState::Found(_))));
+    let found = stage.label(window, "song-found").unwrap();
+    assert!(found.starts_with("Paper Boats"), "{found}");
+    assert!(shown(stage.cx).is_none() && stage.told().is_empty());
+
+    // The song that was opened stays, unlike in the window.
+    stage.press(window, "enter");
+    let opened = stage.app.opened.clone();
+    stage.until("the browser", |_| opened.list().len() == 1);
+    assert!(stage.now(&page).is_some());
+    stage.press(window, mod_key!("."));
+    let menus = Menus(window);
+    assert!(menus.items(stage.cx).contains(&"Listen Again".to_owned()));
+    menus.press(stage.cx, "escape");
+    stage.press(window, "escape");
+    assert_eq!((stage.now(&page), stage.state()), (None, SongState::Idle));
+    // The keyboard is in the list again.
+    stage.press(window, "enter");
+    stage.until("the browser", |_| opened.list().len() == 2);
+
+    // The command shows it here as well.
+    stage.app.songs.advance(Duration::from_secs(60));
+    stage.app.songs.answer([]);
+    stage.run(RECOGNIZE);
+    stage.until("the answer", |cx| {
+        page.read_with(cx, |page, cx| {
+            let now = page.now().map(|now| now.read(cx).state().clone());
+            now == Some(SongState::NotFound)
+        })
+    });
+    assert!(shown(stage.cx).is_none() && stage.told().is_empty());
+    stage.click(window, "song-close");
+    assert_eq!(stage.now(&page), None);
+}
+
+#[gpui_kit::test]
+fn a_recognition_goes_on_without_the_page(cx: &mut TestAppContext) {
+    let mut stage = Test::new(cx);
+    let (page, window) = stage.page();
+    let gate = stage.app.songs.hold();
+    stage.press(window, mod_key!("r"));
+    let songs = stage.app.songs.clone();
+    stage.until("asking", |_| songs.asked() == 1);
+    assert!(stage.now(&page).is_some());
+    drop(page);
+    stage
+        .app
+        .services
+        .request(Request::OpenPage("macros".into()));
+    stage.until("the other page", |cx| songs_page(cx).is_none());
+    drop(gate);
+    // In the window, where the user is.
+    let service = stage.app.services.songs.clone();
+    stage.until("the end", |_| service.state() == SongState::Idle);
+    assert_eq!(service.history().len(), 1);
+    // The page has the song, and nothing on top of it.
+    let (page, window) = stage.page();
+    stage.titles_are(&page, &["Paper Boats (feat. Nobody)"]);
+    assert_eq!(stage.now(&page), None);
+
+    // Another program is in front: the result is told, and stays on the page.
+    let gate = stage.app.songs.hold();
+    stage.app.songs.advance(Duration::from_secs(60));
+    stage.press(window, mod_key!("r"));
+    VisualTestContext::from_window(window, stage.cx).deactivate_window();
+    stage.until("listening", |_| service.is_running());
+    drop(gate);
+    stage.is_told("No song found");
+    assert_eq!(stage.now(&page), Some(SongState::NotFound));
+    drop(page);
+    // The page of a window that was closed does not speak for the next one.
+    stage.app.services.request(Request::HideAll);
+    stage.until("the window closing", |cx| songs_page(cx).is_none());
+    let (page, window) = stage.page();
+    assert_eq!(stage.now(&page), None);
+    VisualTestContext::from_window(window, stage.cx).deactivate_window();
+    // And the command opens the window there.
+    stage.app.songs.advance(Duration::from_secs(60));
+    stage.app.songs.know(fake::song());
+    stage.run(RECOGNIZE);
+    stage.found();
+}
+
+#[gpui_kit::test]
+fn the_list_is_searched_and_used_with_the_keyboard(cx: &mut TestAppContext) {
+    let mut stage = Test::new(cx);
+    stage.heard(&HEARD);
+    let (page, window) = stage.page();
+    stage.titles_are(&page, &["Three", "Two", "One"]);
+    let row = stage.act(window, |window, _| {
+        window.find(("song", 1usize)).label().unwrap().to_owned()
+    });
+    assert!(
+        row.starts_with("Two, Bob, ") && row.ends_with(", What I hear"),
+        "{row}"
+    );
+    assert_eq!(stage.current(&page), "Three");
+    stage.press(window, "down");
+    stage.press(window, mod_key!("c"));
+    assert_eq!(stage.clipboard().as_deref(), Some("Bob - Two"));
+    stage.press(window, mod_key!("shift-c"));
+    let two = "https://open.spotify.com/search/Bob%20Two";
+    assert_eq!(stage.clipboard().as_deref(), Some(two));
+    stage.press(window, "enter");
+    let opened = stage.app.opened.clone();
+    stage.until("the browser", |_| opened.list() == [two]);
+    stage.press(window, "end");
+    assert_eq!(stage.current(&page), "One");
+
+    stage.press(window, mod_key!("f"));
+    stage.act(window, |window, cx| {
+        for key in ["a", "n", "n"] {
+            window.press(key, cx);
+        }
+    });
+    stage.titles_are(&page, &["Three", "One"]);
+    // Copying in the field is not about the song.
+    stage.press(window, "enter");
+    stage.press(window, "down");
+    assert_eq!(stage.current(&page), "One");
+    stage.press(window, mod_key!("f"));
+    stage.press(window, "z");
+    stage.titles_are(&page, &[]);
+    let nothing = stage.label(window, "songs-nothing").unwrap();
+    assert_eq!(nothing, "Nothing matches \u{201c}annz\u{201d}.");
+}
+
+#[gpui_kit::test]
+fn songs_are_removed_brought_back_and_cleared(cx: &mut TestAppContext) {
+    let mut stage = Test::new(cx);
+    stage.heard(&HEARD);
+    let (page, window) = stage.page();
+    stage.titles_are(&page, &["Three", "Two", "One"]);
+    stage.press(window, "down");
+    stage.press(window, "delete");
+    stage.titles_are(&page, &["Three", "One"]);
+    assert_eq!(stage.current(&page), "One", "the next one");
+    assert_eq!(stage.history().entries().len(), 2);
+    let mut bar = None;
+    for _ in 0..200 {
+        bar = stage.label(window, "undo-bar");
+        if bar.is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(bar.as_deref(), Some("Removed \u{201c}Two\u{201d}"));
+    stage.press(window, mod_key!("z"));
+    stage.titles_are(&page, &["Three", "Two", "One"]);
+    assert_eq!(stage.current(&page), "Two");
+    assert_eq!(stage.label(window, "undo-bar"), None);
+    assert_eq!(stage.history().entries().len(), 3);
+
+    Menus(window).take(stage.cx, ("song", 0usize), "Remove");
+    stage.titles_are(&page, &["Two", "One"]);
+    stage.click(window, "clear-songs");
+    stage.press(window, "escape");
+    assert_eq!(stage.history().entries().len(), 2, "only asked");
+    stage.click(window, "clear-songs");
+    stage.act(window, |window, cx| {
+        let all = gpui_kit::base::test_support::snapshots(window);
+        let button = all.iter().find(|it| it.label() == Some("Clear history"));
+        let at = button.unwrap().bounds().center();
+        window.pointer_move(at, None, cx);
+        window.pointer_down(at, MouseButton::Left, cx);
+        window.pointer_up(at, MouseButton::Left, cx);
+    });
+    stage.titles_are(&page, &[]);
+    assert!(stage.history().entries().is_empty());
+    let paths = deck_core::paths::Paths::with_root(stage.folder.path());
+    assert!(!paths.data_dir.join("songs/history.json").exists());
+    stage.press(window, mod_key!("z"));
+    stage.cx.run_until_parked();
+    assert!(stage.app.services.songs.history().is_empty(), "for good");
+}
+
+#[gpui_kit::test]
+fn the_menu_of_an_entry_is_the_same_everywhere(cx: &mut TestAppContext) {
+    let mut stage = Test::new(cx);
+    stage.set(|songs| {
+        for id in ["youtube", "youtube-music", "apple-music", "deezer"] {
+            songs.switch(id, false);
+        }
+    });
+    stage.heard(&HEARD);
+    let (page, window) = stage.page();
+    stage.titles_are(&page, &["Three", "Two", "One"]);
+    let expected = [
+        "Open in Spotify",
+        "Open in SoundCloud",
+        "Copy Artist and Title",
+        "Copy Link",
+        "Music Providers\u{2026}",
+        "Remove",
+    ];
+    let menus = Menus(window);
+    menus.check(stage.cx, ("song", 1usize), &expected);
+    assert_eq!(stage.current(&page), "Two");
+    menus.check_keys(stage.cx, &expected);
+    menus.press(stage.cx, mod_key!("."));
+    assert_eq!(menus.items(stage.cx), expected);
+    menus.press(stage.cx, "escape");
+    stage.act(window, |window, cx| window.click(("more-song", 2usize), cx));
+    assert_eq!(menus.items(stage.cx), expected);
+    menus.choose(stage.cx, "Open in SoundCloud");
+    let opened = stage.app.opened.clone();
+    stage.until("the browser", |_| {
+        opened.list() == ["https://soundcloud.com/search?q=Ann%20One"]
+    });
+    stage.act(window, |window, cx| window.click(("open-song", 0usize), cx));
+    stage.until("the browser", |_| {
+        opened.list().last().map(String::as_str)
+            == Some("https://open.spotify.com/search/Ann%20Three")
+    });
+}
+
+#[gpui_kit::test]
+fn the_page_listens_to_what_it_says(cx: &mut TestAppContext) {
+    let mut stage = Test::new(cx);
+    let (page, window) = stage.page();
+    let listen = |stage: &mut Test| {
+        stage.app.songs.advance(Duration::from_secs(60));
+        stage.app.songs.know(fake::song());
+        let songs = stage.app.songs.clone();
+        let count = songs.opened().len();
+        stage.press(window, mod_key!("r"));
+        let service = stage.app.services.songs.clone();
+        stage.until("the song", |_| {
+            songs.opened().len() > count && !service.is_running()
+        });
+    };
+    let source = stage.app.services.audio.listen_sources().remove(0);
+    stage.set(|songs| songs.source = source.id.as_str().to_owned());
+    stage.cx.run_until_parked();
+    listen(&mut stage);
+    assert_eq!(stage.app.songs.opened(), [source.id.as_str()]);
+    // Chosen here, it is only for this page.
+    stage.click(window, "song-source");
+    stage.act(window, |window, cx| {
+        for key in ["w", "h", "a", "t"] {
+            window.press(key, cx);
+        }
+    });
+    stage.press(window, "enter");
+    let label = stage.label(window, "song-source").unwrap();
+    assert_eq!(label, "Listen to: What I hear");
+    // Another setting changes nothing about it.
+    stage.set(|songs| songs.history_limit = 100);
+    stage.cx.run_until_parked();
+    listen(&mut stage);
+    assert_eq!(stage.app.songs.opened(), [source.id.as_str(), ""]);
+    assert_eq!(stage.settings().source, source.id.as_str());
+    assert!(stage.now(&page).is_some());
+}
+
+#[gpui_kit::test]
+fn covers_go_with_their_songs(cx: &mut TestAppContext) {
+    let mut stage = Test::new(cx);
+    let red = image::RgbImage::from_pixel(8, 8, image::Rgb([200, 0, 0]));
+    let mut file = std::io::Cursor::new(Vec::new());
+    red.write_to(&mut file, image::ImageFormat::Jpeg).unwrap();
+    stage.app.songs.put_picture(file.into_inner());
+    let (page, window) = stage.page();
+    let paths = deck_core::paths::Paths::with_root(stage.folder.path());
+    let folder = paths.data_dir.join("songs/covers");
+    let count = || std::fs::read_dir(&folder).map_or(0, Iterator::count);
+    stage.press(window, mod_key!("r"));
+    stage.titles_are(&page, &["Paper Boats (feat. Nobody)"]);
+    for _ in 0..200 {
+        stage.act(window, |_, _| {});
+        if count() == 1 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(count(), 1);
+    // One request for the large one above and the small one in the list.
+    assert_eq!(stage.app.songs.fetched(), [PICTURE]);
+    stage.press(window, "escape");
+    stage.press(window, "delete");
+    stage.titles_are(&page, &[]);
+    stage.until("the file going", |_| count() == 0);
+}
+
+#[gpui_kit::test]
+fn without_a_history_the_page_says_so(cx: &mut TestAppContext) {
+    let mut stage = Test::new(cx);
+    stage.set(|songs| songs.keep_history = false);
+    stage.heard(&HEARD[..1]);
+    stage.app.songs.advance(Duration::from_secs(60));
+    stage.app.songs.know(Song::new("Two", "Bob"));
+    stage.run(RECOGNIZE_QUIETLY);
+    let (page, _) = stage.page();
+    stage.titles_are(&page, &["Two"]);
+    assert!(stage.history().entries().is_empty());
 }

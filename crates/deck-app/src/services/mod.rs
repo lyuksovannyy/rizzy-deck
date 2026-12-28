@@ -123,8 +123,8 @@ pub use shortcuts::{
     ShortcutOwner, Shortcuts,
 };
 pub use songs::{
-    Began, Cover, FetchPicture, Listen, RECOGNIZE, RECOGNIZE_QUIETLY, STOP_LISTENING, SongBackend,
-    SongJob, SongNews, SongState, Songs,
+    Began, Cover, CoverSize, FetchPicture, Listen, RECOGNIZE, RECOGNIZE_QUIETLY, STOP_LISTENING,
+    SongBackend, SongJob, SongNews, SongState, Songs,
 };
 pub use soundboard::Soundboard;
 pub use state::{ServiceError, ServiceId};
