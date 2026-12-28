@@ -12,7 +12,9 @@ pub mod master;
 pub mod meter;
 mod panel;
 mod reduction;
+pub mod router_strip;
 pub mod strip;
+mod strip_parts;
 pub mod system_microphone;
 mod values;
 pub(super) mod widgets;
@@ -254,12 +256,14 @@ impl Page for MixerPage {
         };
         let config = self.services.audio.config().unwrap_or_default();
         let id = id.parse().map(ChannelId).ok();
-        let Some(id) = id.filter(|id| config.channel(*id).is_some()) else {
+        let channel = id.and_then(|id| config.channel(id));
+        let Some(channel) = channel.filter(|channel| !channel.hidden) else {
             log::debug!("the mixer has no part {part:?}");
             return;
         };
-        let target = ChainTarget::Channel(id);
-        if with_effects {
+        let target = ChainTarget::Channel(channel.id);
+        // That of the routes has none.
+        if with_effects && !channel.source.is_outside() {
             return self.open_effects(target, window, cx);
         }
         self.close_effects(window, cx);
@@ -349,7 +353,9 @@ mod tests {
             include_str!("master.rs"),
             include_str!("mod.rs"),
             include_str!("panel.rs"),
+            include_str!("router_strip.rs"),
             include_str!("strip.rs"),
+            include_str!("strip_parts.rs"),
             include_str!("system_microphone.rs"),
             include_str!("widgets.rs"),
         ];

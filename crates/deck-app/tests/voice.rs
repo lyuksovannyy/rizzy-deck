@@ -21,7 +21,6 @@ use std::time::{Duration, Instant};
 /// The application with its channels, that of the routes included.
 fn start(folder: &Path) -> Headless {
     let mut app = Headless::prepare(folder).unwrap();
-    app.services.audio.offer_routes();
     let system = FakeSound::with_links();
     let backends = Backends {
         routing: Some(Arc::new(move || Ok(Arc::new(system.clone())))),

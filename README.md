@@ -121,6 +121,8 @@ Arch does not start on Debian 13 or Ubuntu 24.04. The script says so, and instal
   and what others hear. What you hear, what the stream gets and what calls get stand at the left of the
   channels and stay there while those scroll; in a narrow window they are above them. Effects include
   equalizers, dynamics, noise removal (RNNoise), reverb and delay.
+  The strip App Router has one level, one mute and a meter for everything that the routes carry past the mixer.
+  Each route's own volume comes first. The strip can be hidden, and what it is set to goes on.
   While it runs, its microphone can be the one of the system, so that calls hear your voice with its
   effects and the soundboard without choosing anything. Muting your microphone in the system mutes your voice,
   while sounds and routes stay on; a setting silences them with it [8]. The mute button of the call itself
@@ -213,6 +215,7 @@ Arch does not start on Debian 13 or Ubuntu 24.04. The script says so, and instal
 | Copying text from the screen, and scanning QR codes and barcodes [11] | Partly: run once from the command to the result in a headless KDE session (Wayland), with Tesseract, on a made-up screen. Everything else is tested without a display. **Nobody has seen it in a real window yet**, and on other desktops nothing of it was run | No: it cannot take the picture of the screen yet, and says so | No: it cannot take the picture of the screen yet, and says so |
 | Mixer and soundboard | Works on PipeWire | Not run | Not run |
 | App Router as a page of its own | Not run in a real window; tested without a display | Not run | Not run |
+| One level and mute for all routes, in the Mixer | Works on PipeWire, tested in a session of its own; the strip for it was not run in a real window | Not run | Not run |
 | Voice Changer as a page of its own | Not run in a real window; tested without a display | Not run | Not run |
 | Voice Changer in several channels of the mixer | Works on PipeWire, tested in a session of its own | Not run | Not run |
 | Sliders with Ctrl and the wheel | Not run with a real mouse or touchpad; tested without a display | Not run | Not run |

@@ -238,8 +238,6 @@ struct Inner {
     extras_file: PathBuf,
     /// One of the two is damaged and could not be renamed, so nothing may be saved over it.
     is_locked: AtomicBool,
-    /// See [`Audio::offer_routes`].
-    offers_routes: AtomicBool,
     /// The mixer is new and gets a channel with the desktop once it runs.
     awaits_desktop: AtomicBool,
     presets: PathBuf,
@@ -309,7 +307,6 @@ impl Audio {
             mixer_file: MixerConfig::file(paths),
             extras_file: paths.config_dir.join("mixer-effects.json"),
             is_locked: AtomicBool::new(false),
-            offers_routes: AtomicBool::new(false),
             awaits_desktop: AtomicBool::new(false),
             presets: paths.data_dir.join("effect-presets"),
         }))
@@ -320,15 +317,26 @@ impl Audio {
         *lock(&self.0.player) = Some(player);
     }
 
-    /// Gives the mixer the channel of the routes, from the next start of the engine on. Tests ask for it;
-    /// the application does once the Mixer page has a strip for it.
-    pub fn offer_routes(&self) {
-        self.0.offers_routes.store(true, Ordering::Release);
-    }
-
     /// The mixer channel of the routes.
     pub fn routes_channel(&self) -> Option<ChannelId> {
         Some(outside_channel(&self.config().ok()?)?.id)
+    }
+
+    /// Whether the channel of the routes mutes all of them, as of the last [`AudioNews::MixerChanged`].
+    pub fn are_routes_muted(&self) -> bool {
+        let config = self.told_config();
+        config.is_ok_and(|config| outside_channel(&config).is_some_and(|channel| channel.muted))
+    }
+
+    /// Ends the mute of the channel of the routes, wherever it is shown.
+    pub fn unmute_routes(&self) -> Result<(), ServiceError> {
+        let mixer = self.mixer()?;
+        if let Some(channel) = outside_channel(&mixer.config()) {
+            let result = mixer.set_muted(channel.id, false);
+            result.map_err(|error| ServiceError::unavailable(ServiceId::Audio, error))?;
+        }
+        self.tell_route_master();
+        Ok(())
     }
 
     /// Lets the routes sound as their channel says now. The service does so by itself a moment after every
@@ -1668,9 +1676,7 @@ impl Keeper {
                 }
                 mixer.apply_config(self.config.clone())?;
                 layout::furnish(&mixer, self.is_new)?;
-                if inner.offers_routes.load(Ordering::Acquire) {
-                    layout::furnish_routes(&mixer)?;
-                }
+                layout::furnish_routes(&mixer)?;
                 if layout::HAS_DESKTOP && self.is_new {
                     layout::furnish_desktop(&mixer)?;
                 }

@@ -139,9 +139,18 @@ impl Mixer {
         config.channels.into_iter().map(|c| c.name).collect()
     }
 
-    /// Clicks a control of a channel.
+    /// Clicks a control of a channel, after scrolling to it if it is not in sight.
     fn click(&self, cx: &mut TestAppContext, channel: &str, control: &'static str) {
         let id = self.id(channel);
+        let channels = self.page.read_with(cx, |page, _| page.channels().clone());
+        act(cx, self.window, |window, cx| {
+            let list = window.find("strips").bounds();
+            let strip = window.find(("strip", id.0)).bounds();
+            if strip.left() < list.left() || strip.right() > list.right() {
+                let target = ChainTarget::Channel(id);
+                channels.update(cx, |channels, cx| channels.focus_on(target, window, cx));
+            }
+        });
         act(cx, self.window, |window, cx| {
             window.within(("strip", id.0)).click(control, cx);
         });
@@ -1015,11 +1024,18 @@ impl Mixer {
     /// Which of the mixes or channels has the keyboard, by its place in the order of the page.
     fn place_of_focus(&self, cx: &mut TestAppContext) -> Option<usize> {
         let channels = self.page.read_with(cx, |page, _| page.channels().clone());
+        let ids = self.names().into_iter().map(|name| self.id(&name));
         cx.update_window(self.window, |_, window, cx| {
             window.render_frame(cx);
             let channels = channels.read(cx);
             let masters = channels.masters().iter().map(|view| view.focus_handle(cx));
-            let strips = channels.strips().iter().map(|view| view.focus_handle(cx));
+            let strips = ids.map(|id| {
+                let mut strips = channels.strips().iter();
+                match strips.find(|strip| strip.read(cx).id() == id) {
+                    Some(strip) => strip.focus_handle(cx),
+                    None => channels.router().unwrap().focus_handle(cx),
+                }
+            });
             (masters.chain(strips)).position(|focus| focus.contains_focused(window, cx))
         })
         .unwrap()
@@ -2101,7 +2117,7 @@ fn bring_up_to_date(is_other_file_lost: bool) {
             std::thread::sleep(Duration::from_millis(5));
         }
     };
-    wait(&app, "the channels", &|c| c.channels.len() >= 7);
+    wait(&app, "the channels", &|c| c.channels.len() >= 8);
     let config_dir = app.services.paths.config_dir.clone();
     drop(app);
 
@@ -2354,7 +2370,7 @@ fn wait_for_outputs(app: &Headless) -> deck_audio::MixerConfig {
     loop {
         let config = app.services.audio.config().unwrap();
         let is_there = |mix| config.mix(mix).device != deck_audio::DeviceSelection::None;
-        if config.channels.len() >= 7 && is_there(MixId::Microphone) && is_there(MixId::Stream) {
+        if config.channels.len() >= 8 && is_there(MixId::Microphone) && is_there(MixId::Stream) {
             return config;
         }
         assert!(Instant::now() < until, "{config:?}");

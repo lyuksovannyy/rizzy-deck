@@ -195,7 +195,7 @@ fn mixer<'a>(app: &mut Headless, cx: &'a mut TestAppContext) -> Hand<'a, MixerPa
     let hand = Hand::<MixerPage>::open(app, cx);
     let page = hand.page.clone();
     settle(hand.cx, "the channels", |cx| {
-        audio.config().is_ok_and(|now| now.channels.len() >= 7)
+        audio.config().is_ok_and(|now| now.channels.len() >= 8)
             && page.read_with(cx, |page, cx| page.channels().read(cx).strips().len() >= 7)
     });
     hand

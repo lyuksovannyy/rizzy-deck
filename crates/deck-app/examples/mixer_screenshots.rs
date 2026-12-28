@@ -6,13 +6,14 @@
 //!
 //! The services are the application's own. The audio devices and the applications that play are
 //! made up: the inputs produce tones that rise and fall, and the outputs swallow what they get.
+//! With `ONLY=channels,app-router-routes` it renders only those pictures, though it goes through all states.
 //! With `--routes` it renders only the view of the routes, and with `--measure` it prints what a frame
 //! costs with twelve channels instead.
 
 #[path = "../tests/support/sound.rs"]
 mod sound;
 
-use deck_audio::{ChannelConfig, DeviceSelection, Meter, Meters, MixId};
+use deck_audio::{ChannelConfig, DeviceSelection, Meter, Meters, MixId, SourceConfig};
 use deck_core::accent::Accent;
 use deck_core::settings::{Appearance, Theme};
 use deck_dsp::{ChainSlot, CompressorParams, EffectConfig, EffectKind, EqBand, ParametricEqParams};
@@ -144,6 +145,11 @@ impl Studio {
     }
 
     fn shoot(&mut self, window: AnyWindowHandle, name: &str) -> Result<()> {
+        let only = std::env::var("ONLY");
+        if only.is_ok_and(|only| only.split(',').all(|one| one != name)) {
+            self.wait(Duration::from_millis(100));
+            return Ok(());
+        }
         self.wait(Duration::from_millis(700));
         let image = self.cx.capture_screenshot(window)?;
         let of_another =
@@ -349,8 +355,9 @@ fn main() -> Result<()> {
     while Instant::now() < until {
         studio.wait(Duration::from_millis(50));
         let config = studio.app.services.audio.config()?;
-        for channel in &config.channels {
-            // The one of the soundboard stays.
+        // What the application makes by itself stays.
+        let own = |source: &SourceConfig| source.is_split() || source.is_outside();
+        for channel in config.channels.iter().filter(|c| !own(&c.source)) {
             let _ = studio.app.services.audio.remove_channel(channel.id);
         }
     }
@@ -514,6 +521,7 @@ fn routes(folder: &Path, out: &Path) -> Result<()> {
     })?;
     studio.wait(Duration::from_millis(1500));
     studio.shoot(window, "app-router-routes")?;
+    router_strip(&mut studio, window)?;
     studio.wear(Accent::Orange, Theme::Light, 1.0)?;
     studio.shoot(window, "app-router-routes-light")?;
     studio.wear(Accent::Green, Theme::Dark, 1.0)?;
@@ -588,6 +596,29 @@ fn routes(folder: &Path, out: &Path) -> Result<()> {
     studio.wait(Duration::from_millis(1500));
     studio.shoot(window, "app-router-routes-wide")?;
     studio.close(window)?;
+    Ok(())
+}
+
+/// The strip that all routes have in the Mixer: standing and lying, and what the page of the routes says
+/// while it is muted. `window` has that page.
+fn router_strip(studio: &mut Studio, window: AnyWindowHandle) -> Result<()> {
+    for (size, name) in [
+        (WINDOW, "routes"),
+        (size(px(406.0), px(1100.0)), "routes-narrow"),
+    ] {
+        let (_page, window) = studio.window(size)?;
+        studio.wait(Duration::from_millis(1000));
+        studio.shoot(window, name)?;
+        studio.close(window)?;
+    }
+    let mixer = studio.app.services.audio.mixer()?;
+    let routes = studio.app.services.audio.routes_channel();
+    let routes = routes.ok_or("the routes have no channel")?;
+    mixer.set_muted(routes, true)?;
+    studio.wait(Duration::from_millis(300));
+    studio.shoot(window, "app-router-routes-muted")?;
+    mixer.set_muted(routes, false)?;
+    studio.wait(Duration::from_millis(300));
     Ok(())
 }
 
