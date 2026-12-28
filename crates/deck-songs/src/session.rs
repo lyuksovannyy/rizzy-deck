@@ -33,7 +33,9 @@ pub const THREAD: &str = "songs";
 pub const ASK_THREAD: &str = "songs-ask";
 
 /// The sound of the first request.
-const FIRST: Duration = Duration::from_secs(5);
+pub const FIRST: Duration = Duration::from_secs(5);
+/// The most sound that a recognition takes.
+pub const MOST: Duration = LONGEST;
 /// How much more sound the second one has at least.
 const MORE: Duration = Duration::from_secs(3);
 /// How long a source may take to open, be silent, or send nothing.
@@ -153,6 +155,9 @@ pub enum Event {
     Stage(Stage),
     /// How loud it is, in dBFS, many times a second while it listens. -200 is silence.
     Level(f32),
+    /// How much sound there is to recognize the song by, with every [`Self::Level`]. It does not grow while
+    /// there is only silence, and [`MOST`] is all that is ever needed.
+    Heard(Duration),
     /// It is over, and the source is closed. This is the last event, and another recognition can
     /// start.
     Done(Outcome),
@@ -551,6 +556,7 @@ impl Ear {
             self.last = now;
             let levels = self.samples.iter().map(Sample::level);
             job.send(Event::Level(levels.fold(f32::NEG_INFINITY, f32::max)));
+            job.send(Event::Heard(self.best().duration()));
         }
         // Before the status: enough is enough, whatever became of the source.
         if self.samples.iter().any(Sample::is_full) {
@@ -679,6 +685,7 @@ mod tests {
             match recognition.events().recv_timeout(60 * SECOND).unwrap() {
                 Event::Stage(stage) => stages.push(stage),
                 Event::Level(level) => assert!((-200.0..=0.0).contains(&level)),
+                Event::Heard(sound) => assert!(sound <= MOST),
                 Event::Done(outcome) => {
                     // Nothing comes after it.
                     assert!(recognition.events().recv_timeout(60 * SECOND).is_err());
@@ -741,6 +748,24 @@ mod tests {
         assert_eq!(asked[0].0, asked[1].0, "the same ids");
         setup.recognize();
         assert_ne!(setup.service.asked()[2].0, asked[0].0, "new ids");
+    }
+
+    #[test]
+    fn it_tells_how_much_it_has_heard() {
+        let heard = |sound: Vec<f32>| {
+            let setup = setup(vec![]);
+            let recognition = setup.start(setup.sound(vec![sound])).unwrap();
+            let events = recognition.events().iter();
+            let heard = events.filter_map(|event| match event {
+                Event::Heard(sound) => Some(sound),
+                _ => None,
+            });
+            heard.collect::<Vec<_>>()
+        };
+        let music = heard(music(20 * SECOND));
+        assert!(music.is_sorted() && music[0] < SECOND);
+        assert_eq!(music.last(), Some(&MOST));
+        assert!(heard(vec![0.0; 320_000]).iter().all(Duration::is_zero));
     }
 
     #[test]
