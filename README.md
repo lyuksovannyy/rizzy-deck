@@ -760,7 +760,8 @@ To install a download on Linux:
   the file with `--version`, for which an AppImage needs FUSE. It refuses Ubuntu 22.04 as too old: use
   `install.sh` there.
 - `scripts/make-desktop-entry.sh --binary FILE` leaves the program or the AppImage where it is and only adds it
-  to the application menu. Until then file managers do not know an AppImage, so it is not under "Open with" either;
+  to the application menu. Where you never chose a program for pictures, videos or sounds, your desktop may take
+  Rizzy Deck for them; the script then names the commands that bring the old one back. Until then file managers do not know an AppImage, so it is not under "Open with" either;
   `./rizzy-deck.AppImage photo.jpg` works at once.
 
 ffmpeg is in none of them: it is large, has a license of its own, and the program finds the one you install.

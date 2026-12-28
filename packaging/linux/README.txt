@@ -7,8 +7,9 @@ application menu and an icon:
   ./install.sh                into ~/.local; PREFIX=/another/folder changes that
   ./install.sh --uninstall    removes it again and keeps your settings
 
-Installed, it is also listed under "Open with" for pictures, videos and sounds. What opens them with a double
-click stays as it was, until you press "Make Default" in its settings under Viewer.
+Installed, it is also listed under "Open with" for pictures, videos and sounds. A program that you
+have chosen for them stays, until you press "Make Default" in the settings of Rizzy Deck under Viewer. Where you
+have chosen none, your desktop may take Rizzy Deck for a double click; install.sh then says how to go back.
 
 It needs glibc 2.35 or later (Ubuntu 22.04, Debian 12, Fedora 36 and later), a graphics driver with Vulkan
 or OpenGL, and these libraries, which most desktops have:

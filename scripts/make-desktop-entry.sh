@@ -2,6 +2,10 @@
 # Makes the launcher entry of Rizzy Deck for the program that is already there, and nothing else:
 # no packages, no build, no copy of the program. For all of that there is scripts/setup.sh.
 #
+# The entry lists the program under "Open with" for pictures, videos and sounds, and makes it the default for none of
+# them. Where nobody has chosen a program for a type, many desktops take the first that offers itself, and then this
+# script says how to keep the one from before.
+#
 # The program is looked for in this order:
 #   1. --binary FILE
 #   2. the folder of this script
@@ -51,6 +55,33 @@ done
 refresh() {
   if command -v update-desktop-database >/dev/null 2>&1; then
     update-desktop-database "$DATA/applications" 2>/dev/null || true
+  fi
+}
+
+# The next two are those of packaging/linux/install.sh.
+# What opens the usual files now, a line for each: type, launcher entry. Only asks.
+openers() {
+  local type
+  command -v xdg-mime >/dev/null || return 0
+  for type in image/png image/jpeg image/gif image/webp image/svg+xml video/mp4 video/x-matroska video/webm \
+    audio/mpeg audio/flac audio/ogg audio/x-wav; do
+    printf '%s %s\n' "$type" "$(xdg-mime query default "$type" 2>/dev/null || true)"
+  done
+}
+
+# Names the programs that opened files before and no longer do, and how to choose them.
+tell_changes() { # what openers said before
+  local type old now taken=""
+  now="$(openers)"
+  while read -r type old; do
+    if [[ -n "$old" && "$old" != rizzy-deck.desktop ]] && grep -qxF "$type rizzy-deck.desktop" <<<"$now"; then
+      taken+="  xdg-mime default $old $type"$'\n'
+    fi
+  done <<<"$1"
+  if [[ -n "$taken" ]]; then
+    echo "note: for some files no default program was chosen, and your desktop now takes Rizzy Deck for them. To"
+    echo "choose the programs from before:"
+    printf '%s' "$taken"
   fi
 }
 
@@ -172,6 +203,7 @@ if [[ $DRY -eq 1 ]]; then
   exit 0
 fi
 
+OPENERS="$(openers)"
 mkdir -p "$(dirname "$ENTRY")"
 printf '%s\n' "$entry" >"$ENTRY.new"
 mv -f "$ENTRY.new" "$ENTRY"
@@ -181,4 +213,5 @@ if [[ -n "$icon_from" ]]; then
   mv -f "$ICON.new" "$ICON"
 fi
 refresh
+tell_changes "$OPENERS"
 echo "Done. Take it away again with: $(basename "$0") --remove"

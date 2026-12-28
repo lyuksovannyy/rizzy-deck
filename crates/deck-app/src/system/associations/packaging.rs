@@ -66,10 +66,17 @@ fn the_app_for_macos_offers_itself_for_every_extension() {
 
 #[test]
 fn windows_lists_every_extension() {
-    assert_eq!(
-        each(INSTALLER, r#"Subkey: "Software\Classes\."#, "\\"),
-        extensions()
-    );
+    // First the key of the extension, so that it is taken away last, and only if it is empty by then.
+    let lines = INSTALLER.lines().filter(|it| it.contains(r"Classes\."));
+    let lines: Vec<_> = lines.collect();
+    let expected = extensions().into_iter().flat_map(|it| {
+        let key = format!(r#"Root: HKLM; Subkey: "Software\Classes\.{it}"#);
+        let own = format!(r#"{key}"; Flags: uninsdeletekeyifempty"#);
+        let value = r#"ValueType: string; ValueName: "RizzyDeck.Media"; ValueData: """#;
+        let flags = "Flags: uninsdeletevalue uninsdeletekeyifempty";
+        [own, format!(r#"{key}\OpenWithProgids"; {value}; {flags}"#)]
+    });
+    assert_eq!(lines, expected.collect::<Vec<_>>());
     let capabilities = each(INSTALLER, r#"ValueName: "."#, "\"");
     assert_eq!(capabilities, extensions());
     let list = between(SETUP, "$extensions = @(", ")");
@@ -90,21 +97,27 @@ fn windows_lists_every_extension() {
 #[test]
 fn no_package_takes_the_files() {
     for line in INSTALLER.lines().filter(|it| it.contains(r"Classes\.")) {
-        assert!(line.contains(r"\OpenWithProgids"), "{line}");
+        let has_value = line.contains("ValueType") || line.contains("ValueData");
+        assert!(line.contains(r"\OpenWithProgids") || !has_value, "{line}");
     }
     for word in ["UserChoice", "OpenWithList", "assoc "] {
         assert!(!INSTALLER.contains(word) && !SETUP.contains(word), "{word}");
     }
-    // It names the command that brings another program back, for the user to run.
+    // They name the command that brings another program back, for the user to run.
     let install = include_str!("../../../../../packaging/linux/install.sh");
-    let calls = install.lines().filter(|it| it.contains("xdg-mime default"));
-    assert!(calls.into_iter().all(|it| it.trim().starts_with("taken+=")));
-    for script in [
-        include_str!("../../../../../scripts/setup.sh"),
-        ENTRY_SCRIPT,
-    ] {
-        for word in ["xdg-mime", "mimeapps", "gio mime"] {
+    for script in [install, ENTRY_SCRIPT] {
+        let mut calls = script.lines().filter(|it| it.contains("xdg-mime default"));
+        assert!(calls.all(|it| it.trim().starts_with("taken+=")));
+        assert!(
+            script.contains("\n  tell_changes \"$OPENERS\"\n")
+                || script.contains("\ntell_changes \"$OPENERS\"\n")
+        );
+    }
+    let setup = include_str!("../../../../../scripts/setup.sh");
+    for word in ["mimeapps", "gio mime"] {
+        for script in [install, ENTRY_SCRIPT, setup] {
             assert!(!script.contains(word), "{word}");
         }
     }
+    assert!(!setup.contains("xdg-mime"));
 }

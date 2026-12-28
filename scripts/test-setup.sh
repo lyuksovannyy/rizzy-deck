@@ -718,6 +718,21 @@ place --install --yes --binary "$READY"
 expect "Installed."
 refute "xdg-mime default"
 place --uninstall --yes
+rm "$WORK/chosen" "$BIN/xdg-mime"
+stand_in xdg-mime "[ \"\$1\" = query ] || exit 9
+[ \"\$3\" = image/png ] || exit 0
+if [ -e '$WORK/taker/.local/share/applications/rizzy-deck.desktop' ]; then
+  echo rizzy-deck.desktop; else echo other.desktop; fi"
+entry_only() { # arguments of make-desktop-entry.sh
+  env -i PATH="$BIN" HOME="$WORK/taker" "$BASH_PATH" "$ROOT/scripts/make-desktop-entry.sh" \
+    --binary "$READY" "$@" >"$OUT" 2>&1 || problem "make-desktop-entry.sh failed"
+}
+entry_only
+expect "xdg-mime default other.desktop image/png"
+refute "image/jpeg"
+# The second time nothing changes, and there is nothing to bring back.
+entry_only
+refute "xdg-mime default"
 rm "$BIN/xdg-mime"
 
 CASE="a path that needs escapes is one word in the launcher entries"
