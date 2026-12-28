@@ -125,7 +125,7 @@ fn page(cx: &mut HeadlessAppContext, out: &Path, name: &str, size: Size<Pixels>)
 /// The list while its last currency but one is on the way up.
 fn dragging(cx: &mut HeadlessAppContext, out: &Path, name: &str) -> Outcome {
     let window = settings(cx, WINDOW)?;
-    cx.update_window(window, |_, window, cx| {
+    let from = cx.update_window(window, |_, window, cx| {
         let row = |index: usize| window.find(("currency-row", index)).bounds();
         let (from, to) = (row(4).center(), row(1));
         let to = point(to.center().x, to.top() + to.size.height * 0.25);
@@ -134,8 +134,16 @@ fn dragging(cx: &mut HeadlessAppContext, out: &Path, name: &str) -> Outcome {
         for at in [from + point(px(0.0), px(-9.0)), to] {
             window.pointer_move(at, Some(MouseButton::Left), cx);
         }
+        from
     })?;
-    save(cx, window, &out.join(format!("{name}.png")))
+    let path = out.join(format!("{name}.png"));
+    capture(cx, window, &path)?;
+    // Let go where it was, or the next windows show what is dragged, too.
+    cx.update_window(window, |_, window, cx| {
+        window.pointer_move(from, Some(MouseButton::Left), cx);
+        window.pointer_up(from, MouseButton::Left, cx);
+    })?;
+    close(cx, window)
 }
 
 /// A window with the settings of currency conversion.
@@ -180,10 +188,19 @@ fn settle(cx: &mut HeadlessAppContext, window: AnyWindowHandle) -> Outcome {
 }
 
 fn save(cx: &mut HeadlessAppContext, window: AnyWindowHandle, path: &Path) -> Outcome {
+    capture(cx, window, path)?;
+    close(cx, window)
+}
+
+fn capture(cx: &mut HeadlessAppContext, window: AnyWindowHandle, path: &Path) -> Outcome {
     settle(cx, window)?;
     cx.capture_screenshot(window)?.save(path)?;
+    println!("{}", path.display());
+    Ok(())
+}
+
+fn close(cx: &mut HeadlessAppContext, window: AnyWindowHandle) -> Outcome {
     cx.update_window(window, |_, window, _| window.remove_window())?;
     cx.run_until_parked();
-    println!("{}", path.display());
     Ok(())
 }

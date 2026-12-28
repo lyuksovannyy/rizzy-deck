@@ -418,10 +418,12 @@ impl Studio {
             window.within(row.clone()).find("record");
             // From the search field, since a row below the edge cannot be clicked.
             window.press(rizzy_deck::mod_key!("f"), cx);
-            for _ in 0..100 {
+            // More steps than there are commands.
+            for step in 0.. {
                 if window.within(row.clone()).find("record").focused() == Some(true) {
                     break;
                 }
+                assert!(step < 2000, "{row} cannot be reached with the keyboard");
                 window.press("down", cx);
                 window.render_frame(cx);
             }

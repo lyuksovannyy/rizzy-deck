@@ -52,7 +52,7 @@ fn main() -> Result<()> {
             .unwrap_or_else(|| "docs/screenshots".into()),
     );
     std::fs::create_dir_all(&out)?;
-    let folder = tempfile::tempdir()?;
+    let folder = plain_folder()?;
     let sound = FakeSound::default();
     sound.allow_copies();
     for name in ["Spotify", "Firefox", "Celeste"] {
@@ -359,6 +359,14 @@ fn context(app: &Headless) -> HeadlessAppContext {
     cx
 }
 
+/// A folder with a plain name, because pages show it. It is the same for every run, so that the pictures are.
+fn plain_folder() -> std::io::Result<tempfile::TempDir> {
+    tempfile::Builder::new()
+        .prefix("rizzy-deck")
+        .rand_bytes(0)
+        .tempdir()
+}
+
 /// Lets the page follow what was pressed.
 fn settle(cx: &mut HeadlessAppContext, window: AnyWindowHandle) -> Result<()> {
     for _ in 0..12 {
@@ -639,7 +647,10 @@ fn split(shots: &mut Shots, recorder: &RecorderHandle) -> Result<()> {
     shots.app.screens.answer(Answer::Cancel);
     let asks = shots.app.screens.asks();
     shots.take("recorder-split-not-shared", WINDOW, |_, _| {})?;
-    wait("the question", || shots.app.screens.asks() > asks);
+    // Without the page nobody asks.
+    if is_wanted("recorder-split-not-shared") {
+        wait("the question", || shots.app.screens.asks() > asks);
+    }
     shots.take("recorder-split-not-shared", WINDOW, |_, _| {})?;
     shots.app.screens.answer(Answer::Choose);
     recorder.set_setup(ticked);
@@ -780,6 +791,11 @@ fn shaped(width: u32, height: u32, folder: &Path) -> Scene {
     scene
 }
 
+/// Whether this picture is asked for: with `ONLY=recorder-studio,recorder-output` only those are made.
+fn is_wanted(name: &str) -> bool {
+    std::env::var("ONLY").map_or(true, |only| only.split(',').any(|one| one == name))
+}
+
 struct Shots<'a> {
     cx: HeadlessAppContext,
     out: PathBuf,
@@ -806,9 +822,7 @@ impl Shots<'_> {
         size: Size<Pixels>,
         prepare: impl FnOnce(&mut RecorderPage, &mut Context<RecorderPage>),
     ) -> Result<()> {
-        // With `ONLY=recorder-studio,recorder-output` only those are made.
-        let only = std::env::var("ONLY");
-        if only.is_ok_and(|only| only.split(',').all(|one| one != name)) {
+        if !is_wanted(name) {
             return Ok(());
         }
         let cx = &mut self.cx;
