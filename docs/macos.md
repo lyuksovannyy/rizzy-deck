@@ -135,7 +135,8 @@ To try on a Mac, with your own yes to the question, as each try asks Shazam:
   on the soundboard is found with the mixer on.
 - With nothing playing, it says so and sends nothing.
 - From a microphone, with a song from a phone beside it.
-- If another application comes to the front while it listens, the window closes and the result is a notification.
+- If another application comes to the front while it listens, the window stays above it, on every space, without the
+  keyboard, and grows from the bar into the result. The list of sources opens below the bar.
 - Command-C, Shift-Command-C and Command-K in the window; Command-F, Command-. and Command-Z on the page Songs.
 - Opening a song in each music provider, and in the browser that is chosen in the settings.
 

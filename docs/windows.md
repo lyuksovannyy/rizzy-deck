@@ -185,7 +185,10 @@ One pass on Windows 10 and one on Windows 11, as unit tests cannot tell:
 18. Recognize Song, after your own yes to the question, as each try asks Shazam: a song in a browser with "What I
     hear", with the mixer on and off, and on headphones that are not the default output but play the monitor mix;
     one application, which Windows can copy from 10 2004 on; a microphone. With nothing playing it says so and sends
-    nothing. The result as a notification while a game is in front, and opening the song in each music provider.
+    nothing. The window stays above the others when another one is clicked, also above a game in a borderless window,
+    does not take the keyboard back, and grows from the bar into the result without flicker. The list of sources opens
+    below the bar. "Recognize Song Without a Window" tells the result in a notification while a game is in front.
+    Opening the song in each music provider.
 19. Fixing what you just typed, after switching it on under Settings, Keyboard layout fixing; see
     [below](#fixing-what-you-just-typed).
 19. The voice changer on other channels: with a game on a channel that has a cable, its switch on the page Voice

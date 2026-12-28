@@ -126,7 +126,8 @@ Arch does not start on Debian 13 or Ubuntu 24.04. The script says so, and instal
 - **Songs**: "Recognize Song" listens to what you hear for up to 12 seconds and asks Shazam which song it is. You see
   title, artist, album, year and cover, and open the song in Spotify, SoundCloud, YouTube Music, YouTube, Apple
   Music or Deezer. More sites can be switched on, and your own added, in the settings. The page Songs keeps what was
-  recognized. Shazam does not offer this to other programs, so the app asks you before the first time; see
+  recognized. The window is a small bar while it listens and grows into the result; it stays above the other
+  windows until you close it. Shazam does not offer this to other programs, so the app asks you before the first time; see
   [Recognizing songs](#recognizing-songs).
 - **Mixer**: channels from devices, applications and the soundboard, with separate volumes for what you hear
   and what others hear. What you hear, what the stream gets and what calls get stand at the left of the
@@ -199,6 +200,8 @@ Arch does not start on Debian 13 or Ubuntu 24.04. The script says so, and instal
 ![A recording being trimmed on the timeline](docs/screenshots/player-trim.png)
 
 ![The effects on one of three videos, another of which is left out](docs/screenshots/player-effects-large.png)
+
+![The bar while it listens to a song, with how much it has heard](docs/screenshots/song-listening.png)
 
 ![A recognized song with its cover and the sites it can be opened on](docs/screenshots/song-found.png)
 
@@ -482,6 +485,17 @@ Run "Recognize Song" from the palette or press the button on the page Songs. No 
 or put it into a macro or a radial menu. "Recognize Song Without a Window" tells the result in a notification, for
 games. Nothing listens unless you start it.
 
+The window stays open and above the others when you click elsewhere. It closes with Escape while it has the keyboard,
+with its X, and when you open the song or go to a page from it. It has the keyboard when it opens and does not take
+it back after a click elsewhere, also not with the result. A desktop decides what is above what:
+
+| System | Above the other windows |
+|---|---|
+| KDE Plasma, Hyprland, Sway and COSMIC on Wayland | Yes |
+| GNOME on Wayland | No. It stays open, but other windows can cover it: there is no way to ask for more |
+| X11 | If the window manager follows `_NET_WM_STATE_ABOVE`, as most do. Not run |
+| Windows, macOS | Yes. Not run |
+
 The app makes a fingerprint of the sound on your computer: the time, pitch and loudness of the points that
 stand out. It sends this after 5 seconds, and once more after 12 if Shazam did not know the song.
 
@@ -496,7 +510,7 @@ you choose Allow. Settings > Songs > Recognition service has Withdraw, and you c
 | Shazam (Apple) | With each request: the fingerprint, how long the sound is, your IP address and the time, the name and version of Rizzy Deck, and two random numbers that are new for each recognition. Never the recording, your location, or the name of the app that plays |
 | The server of the cover | Your IP address, the name and version of Rizzy Deck, and which cover it is, if the song has one. The address comes from Shazam's answer. Covers are kept, so a song in the history seldom needs a second request |
 | A music provider | Nothing until you open a song there. Then your browser goes to a search for artist and title, or to the page of the song at Apple Music |
-| Your desktop | Title, artist, album and year in a notification, if neither the window nor the page Songs is in front. Many desktops keep a list of notifications |
+| Your desktop | Title, artist, album and year in a notification, if the window is closed and the page Songs is not in front. Many desktops keep a list of notifications |
 | The files of Rizzy Deck | The history and its covers in the folder `songs` of the [data folder](#use): 500 songs at first, without any sound or fingerprint. "Keep a history" switches both off. A song that you remove, clear with "Clear History…" or that no longer fits in takes its cover along, unless another song has the same one. The times of the last requests are kept there as well |
 | The log | Neither songs nor fingerprints |
 
@@ -821,6 +835,11 @@ Song recognition is in [crates/deck-songs](crates/deck-songs). Settings > Songs 
 
 The full notice, with what was taken from each, is
 [crates/deck-songs/data/NOTICE.txt](crates/deck-songs/data/NOTICE.txt), and `songs-notice.txt` in the packages.
+
+The marks of Shazam and the music providers are drawings of [Simple Icons](https://simpleicons.org) (CC0 1.0). The
+names and marks belong to their owners, and Rizzy Deck is not affiliated with any of them. See
+[crates/deck-app/assets/marks/NOTICE.txt](crates/deck-app/assets/marks/NOTICE.txt), which is `song-marks.txt` in the
+packages.
 
 ## License
 
