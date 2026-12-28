@@ -86,6 +86,8 @@ struct State {
     opened: usize,
     is_forbidden: bool,
     has_uinput: bool,
+    /// How long the kernel takes to end a grab, and to close a file. It waits for every processor then.
+    waits: Duration,
 }
 
 /// Events that a file can have waiting. More are thrown away, as the kernel does for a mouse.
@@ -181,6 +183,7 @@ impl Kernel {
                 opened: 0,
                 is_forbidden: false,
                 has_uinput: true,
+                waits: Duration::ZERO,
             })),
             news: Arc::new(eventfd_file()),
         }
@@ -224,6 +227,11 @@ impl Kernel {
 
     fn with<R>(&self, mouse: usize, run: impl FnOnce(&mut MouseState) -> R) -> R {
         run(&mut self.state.lock().mice[mouse])
+    }
+
+    fn wait(&self) {
+        let waits = self.state.lock().waits;
+        std::thread::sleep(waits);
     }
 
     /// The user's hand.
@@ -315,6 +323,7 @@ struct Opened {
 
 impl Drop for Opened {
     fn drop(&mut self) {
+        self.kernel.wait();
         self.kernel.with(self.index, |mouse| {
             mouse.readers.retain(|reader| reader.id != self.id);
             mouse.grabbed_by.take_if(|by| *by == self.id);
@@ -452,6 +461,9 @@ struct FakeGrab(Arc<Opened>);
 
 impl GrabHandle for FakeGrab {
     fn grab(&self, on: bool) -> io::Result<()> {
+        if !on {
+            self.0.kernel.wait();
+        }
         self.0.kernel.with(self.0.index, |mouse| {
             let is_ours = mouse.grabbed_by == Some(self.0.id);
             match (mouse.is_plugged, on) {
@@ -790,6 +802,34 @@ fn a_click_that_outlasts_its_menu_is_not_made_again() {
     assert_eq!((bench.next(), bench.next()), (left(false), None));
     let seen = [key(LEFT, 0), key(LEFT, 1), key(LEFT, 0)];
     assert_eq!(bench.desktop(), seen);
+}
+
+/// The kernel makes everyone wait who ends a grab, and many receivers and keyboards say that they are a
+/// mouse as well: one after the other, that was most of a second without a mouse.
+#[test]
+fn many_mice_come_back_as_fast_as_one() {
+    let mut bench = Bench::with(CaptureMode::WhileOpen, |kernel, _| {
+        for _ in 0..6 {
+            kernel.plug("Another");
+        }
+    });
+    let waits = Duration::from_millis(100);
+    assert_eq!(bench.capture.begin().unwrap().devices.len(), 7);
+    bench.kernel.state.lock().waits = waits;
+    for _ in 0..2 {
+        bench.send(&[rel(0, 3)]);
+        assert_eq!(bench.next(), moved(3.0, 0.0));
+        let start = Instant::now();
+        bench.capture.end();
+        let took = start.elapsed();
+        assert!(took >= waits && took < 4 * waits, "{took:?}");
+        assert!((0..7).all(|mouse| !bench.kernel.is_grabbed(mouse)));
+        // Nor does the next menu wait until each file is closed.
+        let start = Instant::now();
+        assert_eq!(bench.capture.begin().unwrap().devices.len(), 7);
+        let took = start.elapsed();
+        assert!(took < 6 * waits, "{took:?}");
+    }
 }
 
 /// The files are closed as soon as nothing has to be remembered.
