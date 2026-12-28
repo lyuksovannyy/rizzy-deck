@@ -468,8 +468,8 @@ builtin_keys! {
 
     ACCEPT_SCAN: ScanResult, "Enter", "Copy or paste";
     ACCEPT_SCAN_OTHERWISE: ScanResult, "Shift+Enter", "Copy or paste instead";
-    COPY_SCAN_REST: ScanResult, "Mod+Shift+C", "Copy the network name or the whole link";
-    OPEN_SCANNED_LINK: ScanResult, "Mod+O", "Open in browser";
+    COPY_SCAN_REST: ScanResult, "Mod+Shift+C", "Copy the other part of a code";
+    OPEN_SCANNED: ScanResult, "Mod+O", "Open, write, call or search";
     SHOW_SCANNED_SECRET: ScanResult, "Mod+R", "Show or hide the password";
     SHOW_RAW: ScanResult, "Mod+U", "Show what is in the code as it is";
     EDIT_SCAN: ScanResult, "Mod+E", "Edit text";

@@ -10,6 +10,7 @@ use crate::services::{
 };
 use crate::shell::Wanted;
 use crate::ui::picker::{Choice, Picker, PickerEvent};
+use deck_palette::query::Config;
 use deck_vision::codes::Code;
 use deck_vision::language::Tag;
 use deck_vision::ocr::TextResult;
@@ -156,6 +157,19 @@ impl Session {
                 _ => None,
             },
         }
+    }
+
+    /// The file to save, of what is shown now, and the name to suggest for it.
+    pub fn file(&self, cx: &App) -> Option<(&'static str, Vec<u8>)> {
+        let code = self.code().filter(|_| self.wanted == Wanted::Code);
+        Some(match code.map(|code| (&code.payload, &code.bytes)) {
+            Some((Payload::Contact(contact), _)) => {
+                ("Contact.vcf", contact.file.clone().into_bytes())
+            }
+            Some((Payload::Event(event), _)) => ("Event.ics", event.file.clone().into_bytes()),
+            Some((Payload::Binary, bytes)) => ("Scanned data.bin", bytes.clone()),
+            _ => ("Scanned text.txt", self.to_save(cx)?.into_bytes()),
+        })
     }
 }
 
@@ -406,16 +420,21 @@ impl ScanView {
                 }
                 self.copy(part, cx);
             }
-            Act::OpenLink => {
-                let Some(Payload::Link(link)) = self.session.code().map(|code| &code.payload)
+            Act::Open => {
+                if let Some(address) = self.session.code().and_then(address_of) {
+                    self.open(&address, cx);
+                }
+            }
+            Act::Search => {
+                let Some(Payload::Product(number)) = self.session.code().map(|code| &code.payload)
                 else {
                     return;
                 };
-                match Services::global(cx).finder.opener().open_url(&link.url) {
-                    Ok(()) => cx.emit(ScanEvent::Dismiss),
-                    // Without the address, which may have a password in it.
-                    Err(error) => {
-                        self.problem = Some(crate::services::sentence(&unopened(error)).into());
+                let config = Config::new(Services::global(cx).settings.get());
+                match config.default_engine() {
+                    Some(engine) => self.open(&engine.search_url(number), cx),
+                    None => {
+                        self.problem = Some("Every search engine is off in the settings.".into());
                     }
                 }
             }
@@ -460,11 +479,20 @@ impl ScanView {
         }
     }
 
+    fn open(&mut self, address: &str, cx: &mut Context<Self>) {
+        match Services::global(cx).finder.opener().open_url(address) {
+            Ok(()) => cx.emit(ScanEvent::Dismiss),
+            // Without the address, which may have a password in it.
+            Err(error) => {
+                self.problem = Some(crate::services::sentence(&unopened(error)).into());
+            }
+        }
+    }
+
     fn copy(&mut self, part: Part, cx: &mut Context<Self>) {
         let Some((text, is_secret)) = part_of(self.session.code(), part) else {
             return;
         };
-        let text = text.to_owned();
         // In front of the closing of the window, which is deferred, too: some desktops let only the
         // focused window copy.
         cx.defer(move |cx| match is_secret {
@@ -725,16 +753,43 @@ fn follow<T: 'static>(
 }
 
 /// A part of a code, and whether it is a secret.
-fn part_of(code: Option<&Code>, part: Part) -> Option<(&str, bool)> {
+fn part_of(code: Option<&Code>, part: Part) -> Option<(String, bool)> {
     let code = code?;
-    Some(match (&code.payload, part) {
-        (Payload::Link(link), Part::Whole) => (&link.url, false),
-        (Payload::Wifi(wifi), Part::Secret) => (wifi.password.as_ref()?.reveal(), true),
-        (Payload::Wifi(wifi), Part::Network) => (&wifi.network, false),
-        (Payload::OneTimePassword(otp), Part::Secret) => (otp.key.as_ref()?.reveal(), true),
-        (_, Part::Whole) => (&code.text, code.payload.is_secret()),
+    let secret = match (&code.payload, part) {
+        (Payload::Wifi(wifi), Part::Secret) => Some(wifi.password.as_ref()?),
+        (Payload::OneTimePassword(otp), Part::Secret) => Some(otp.key.as_ref()?),
+        _ => None,
+    };
+    if let Some(secret) = secret {
+        return Some((secret.reveal().to_owned(), true));
+    }
+    let text = match (&code.payload, part) {
+        (Payload::Link(link), Part::Whole) => link.url.clone(),
+        (Payload::Wifi(wifi), Part::Network) => wifi.network.clone(),
+        (Payload::Mail(mail), Part::Whole) => mail.to.join(", "),
+        (Payload::Mail(mail), Part::Body) => mail.body.clone(),
+        (Payload::Phone(phone), Part::Whole) => phone.number.clone(),
+        (Payload::Message(message), Part::Whole) => message.number.clone(),
+        (Payload::Message(message), Part::Body) => message.body.clone(),
+        (Payload::Place(place), Part::Whole) => place.coordinates(),
+        (Payload::Contact(contact), Part::Whole) => contact.text(),
+        (Payload::Event(event), Part::Whole) => event.text(),
+        (_, Part::Whole) => return Some((code.text.clone(), code.payload.is_secret())),
         _ => return None,
-    })
+    };
+    Some((text, false))
+}
+
+/// What opens the application that a code is for. Never an address of a kind that is not known here.
+fn address_of(code: &Code) -> Option<String> {
+    match &code.payload {
+        Payload::Link(link) => Some(link.url.clone()),
+        Payload::Mail(mail) => Some(mail.address()),
+        Payload::Phone(phone) => Some(phone.address()),
+        Payload::Message(message) => Some(message.address()),
+        Payload::Place(place) => Some(place.address()),
+        _ => None,
+    }
 }
 
 /// The languages to read in: one of those that are ready alone, or one more.

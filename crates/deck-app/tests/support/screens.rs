@@ -52,3 +52,27 @@ pub fn selected(texts: &[&str]) -> Still {
         ..with_codes(texts)
     }
 }
+
+/// One of the barcodes that `deck-vision` is tested with, by the name of its file.
+pub fn with_barcode(name: &str) -> Still {
+    let folder = concat!(env!("CARGO_MANIFEST_DIR"), "/../deck-vision/tests/fixtures");
+    let file = std::path::Path::new(folder).join(format!("{name}.png"));
+    let picture = deck_vision::picture::Picture::open(&file).unwrap();
+    // The lines are one pixel wide in it.
+    const SCALE: usize = 3;
+    let mut pixels = Vec::new();
+    for row in picture.frame().rows(0) {
+        let row: Vec<u8> = (row.as_chunks::<4>().0.iter())
+            .flat_map(|pixel| [*pixel; SCALE])
+            .flatten()
+            .collect();
+        pixels.extend(row.repeat(SCALE));
+    }
+    let side = |side: u32| side * SCALE as u32;
+    let (width, height) = (side(picture.width()), side(picture.height()));
+    let frame = VideoFrame::packed(width, height, PixelFormat::Bgra8, pixels, Duration::ZERO);
+    Still {
+        is_area: true,
+        ..Still::of_screen(frame.unwrap(), None)
+    }
+}

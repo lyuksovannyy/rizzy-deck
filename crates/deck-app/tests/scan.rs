@@ -659,6 +659,80 @@ fn a_link_is_copied_or_opened_and_warned_of(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn other_codes_open_what_they_are_for(cx: &mut TestAppContext) {
+    let mut stage = Stage::new(cx);
+    for (code, address, copied) in [
+        (
+            "mailto:me@example.org?bcc=spy@example.org&subject=Hi",
+            "mailto:me@example.org?subject=Hi",
+            "me@example.org",
+        ),
+        ("SMSTO:+44 20:Hi you", "sms:+4420?body=Hi%20you", "+44 20"),
+        ("geo:52.5,13.4?z=9", "geo:52.5,13.4", "52.5, 13.4"),
+    ] {
+        let (_, window) = stage.codes(&[code]);
+        stage.press(window, rizzy_deck::mod_key!("o"));
+        stage.until("closing", |cx| result(cx).is_none());
+        let opened = stage.app.opened.list();
+        assert_eq!(opened.last().map(String::as_str), Some(address));
+        let (_, window) = stage.codes(&[code]);
+        stage.press(window, "enter");
+        assert!(!stage.arrives(copied));
+    }
+
+    // Nobody knows what this does, so it can only be copied.
+    let opened = stage.app.opened.list().len();
+    let (_, window) = stage.codes(&["steam://run/1"]);
+    stage.press(window, rizzy_deck::mod_key!("o"));
+    assert!(result(stage.cx).is_some());
+    assert_eq!(stage.app.opened.list().len(), opened);
+    stage.act(window, |window, _| {
+        let warning = window.within(("scan-warning", 0usize)).find("words");
+        assert!(warning.label().unwrap().contains("another application"));
+    });
+    stage.press(window, "enter");
+    stage.arrives("steam://run/1");
+
+    (stage.app.screens).put_still(Ok(screens::with_barcode("ean13")));
+    stage.run(SCAN_CODE, json!(null));
+    let (_, window) = stage.read();
+    stage.press(window, rizzy_deck::mod_key!("o"));
+    stage.until("closing", |cx| result(cx).is_none());
+    let opened = stage.app.opened.list();
+    let search = opened.last().unwrap();
+    assert!(search.starts_with("https://") && search.contains("4006381333931"));
+}
+
+#[gpui_kit::test]
+fn contacts_events_and_data_are_saved_as_files(cx: &mut TestAppContext) {
+    let mut stage = Stage::new(cx);
+    for (code, key, name, start) in [
+        (
+            "MECARD:N:Example,Ada;TEL:12;;",
+            rizzy_deck::mod_key!("s"),
+            "Contact.vcf",
+            &b"BEGIN:VCARD\r\n"[..],
+        ),
+        (
+            "BEGIN:VEVENT\nSUMMARY:Party\nDTSTART:20261228T190000\nEND:VEVENT",
+            rizzy_deck::mod_key!("s"),
+            "Event.ics",
+            b"BEGIN:VCALENDAR\r\n",
+        ),
+        ("a\0b", "enter", "Scanned data.bin", b"a\0b"),
+    ] {
+        let (_, window) = stage.codes(&[code]);
+        stage.press(window, key);
+        stage.until("the dialog", |cx| cx.did_prompt_for_new_path());
+        let file = stage.folder.path().join(name);
+        stage.cx.simulate_new_path_selection(|_| Some(file.clone()));
+        stage.until("the file", |_| file.exists());
+        assert!(std::fs::read(&file).unwrap().starts_with(start), "{name}");
+    }
+    assert_eq!(stage.app.clipboard.puts(), []);
+}
+
+#[gpui_kit::test]
 fn a_password_is_hidden_marked_and_in_no_history(cx: &mut TestAppContext) {
     let mut stage = Stage::new(cx);
     for (code, field, secret, rest) in [

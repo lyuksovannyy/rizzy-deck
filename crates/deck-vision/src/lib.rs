@@ -5,7 +5,7 @@
 //! | [`picture`] | A picture to read: from a frame or an image file, with limits, and parts of it |
 //! | [`selection`] | What part of a picture somebody drew a rectangle over |
 //! | [`codes`] | QR codes and barcodes, with nothing to install |
-//! | [`payload`] | What is in a code: a link, a Wi-Fi network, a one-time password, text |
+//! | [`payload`] | What is in a code: a link, a password, a contact, a place, text and more |
 //! | [`language`] | The languages, by tag and by the names the engines have for them |
 //! | [`ocr`] | Text, through Tesseract; the recognition of Windows and macOS comes later |
 //!

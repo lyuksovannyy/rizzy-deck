@@ -516,7 +516,7 @@ impl ScanView {
     fn render_code(&self, code: &Code, cx: &App) -> impl IntoElement + use<> {
         let tokens = cx.tokens();
         let mono = cx.theme().mono_font_family.clone();
-        let is_warning = matches!(code.payload, Payload::Link(_));
+        let is_warning = matches!(code.payload, Payload::Link(_) | Payload::Address { .. });
         let notes: Vec<_> = (facts::notes(code).into_iter().enumerate())
             .map(|(index, words)| {
                 div()
@@ -565,17 +565,22 @@ impl ScanView {
                     )
                     .into_any_element()
             }
-            Payload::Text(words) => {
-                let words = SharedString::from(visible(words));
+            Payload::Text(_) | Payload::Product(_) | Payload::Address { .. } | Payload::Binary => {
+                let is_binary = code.payload == Payload::Binary;
+                let words = SharedString::from(match is_binary {
+                    true => facts::bytes(code),
+                    false => visible(&code.text),
+                });
                 div()
                     .id("scan-text")
                     .role(Role::Label)
                     .aria_label(words.clone())
                     .test_support()
+                    .when(is_binary, |this| this.font_family(mono))
                     .child(words)
                     .into_any_element()
             }
-            Payload::Wifi(_) | Payload::OneTimePassword(_) => self.render_facts(code, cx),
+            _ => self.render_facts(code, cx),
         };
         div()
             .flex()

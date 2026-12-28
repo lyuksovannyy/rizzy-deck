@@ -3,6 +3,7 @@
 
 use deck_vision::codes::Code;
 use deck_vision::payload::{Link, LinkWarning, OtpKind, Payload, visible};
+use std::fmt::Write as _;
 
 /// A line of what is in a code.
 pub(super) struct Fact {
@@ -33,7 +34,15 @@ pub(super) fn kind(code: &Code) -> &'static str {
         Payload::Link(_) => "Web link",
         Payload::Wifi(_) => "Wi-Fi network",
         Payload::OneTimePassword(_) => "One-time password",
-        Payload::Text(_) if code.format.is_product() => "Product number",
+        Payload::Mail(_) => "Mail",
+        Payload::Phone(_) => "Phone number",
+        Payload::Message(_) => "Message",
+        Payload::Place(_) => "Place",
+        Payload::Contact(_) => "Contact",
+        Payload::Event(_) => "Event",
+        Payload::Product(_) => "Product number",
+        Payload::Address { .. } => "Address of an application",
+        Payload::Binary => "Data",
         Payload::Text(_) => "Text",
     }
 }
@@ -47,10 +56,19 @@ pub(super) fn heading(code: &Code) -> String {
             let name = otp.issuer.as_ref().or(otp.account.as_ref());
             name.map_or_else(String::new, |name| visible(name))
         }
-        Payload::Text(text) => {
-            let first = text.lines().find(|line| !line.trim().is_empty());
-            visible(first.unwrap_or_default().trim())
+        Payload::Mail(mail) => {
+            let name = mail.to.first().unwrap_or(&mail.subject);
+            visible(name)
         }
+        Payload::Phone(phone) => visible(&phone.number),
+        Payload::Message(message) => visible(&message.number),
+        Payload::Place(place) => visible(&place.name.clone().unwrap_or(place.coordinates())),
+        Payload::Contact(contact) => first_line(&contact.text()),
+        Payload::Event(event) => first_line(&event.text()),
+        Payload::Product(number) => visible(number),
+        Payload::Address { .. } => first_line(&code.text),
+        Payload::Binary => String::new(),
+        Payload::Text(text) => first_line(text),
     };
     match name.is_empty() {
         true => kind(code).to_owned(),
@@ -58,11 +76,64 @@ pub(super) fn heading(code: &Code) -> String {
     }
 }
 
-/// What it says, line by line. Empty for a link and a text, which are shown whole.
+fn first_line(text: &str) -> String {
+    let first = text.lines().find(|line| !line.trim().is_empty());
+    visible(first.unwrap_or_default().trim())
+}
+
+/// The bytes of a code that is no text.
+pub(super) fn bytes(code: &Code) -> String {
+    let mut shown = String::with_capacity(code.bytes.len() * 3);
+    for (index, byte) in code.bytes.iter().enumerate() {
+        let before = if index == 0 { "" } else { " " };
+        // Writing into a string never fails.
+        let _ = write!(shown, "{before}{byte:02x}");
+    }
+    shown
+}
+
+/// What it says, line by line. Empty for what is shown whole.
 pub(super) fn facts(code: &Code) -> Vec<Fact> {
     let mut facts = Vec::new();
     match &code.payload {
-        Payload::Link(_) | Payload::Text(_) => {}
+        Payload::Link(_)
+        | Payload::Text(_)
+        | Payload::Product(_)
+        | Payload::Address { .. }
+        | Payload::Binary => {}
+        Payload::Mail(mail) => facts.extend(filled([
+            ("To", mail.to.join("\n")),
+            ("Subject", mail.subject.clone()),
+            ("Message", mail.body.clone()),
+        ])),
+        Payload::Phone(phone) => facts.push(fact("Number", visible(&phone.number))),
+        Payload::Message(message) => facts.extend(filled([
+            ("Number", message.number.clone()),
+            ("Message", message.body.clone()),
+        ])),
+        Payload::Place(place) => {
+            facts.extend(place.name.as_ref().map(|name| fact("Name", visible(name))));
+            if !place.is_only_named() {
+                facts.push(fact("Coordinates", place.coordinates()));
+            }
+        }
+        Payload::Contact(contact) => facts.extend(filled([
+            ("Name", contact.name.clone()),
+            ("Title", contact.title.clone()),
+            ("Company", contact.organization.clone()),
+            ("Phone", contact.phones.join("\n")),
+            ("Mail", contact.mails.join("\n")),
+            ("Address", contact.addresses.join("\n")),
+            ("Web site", contact.sites.join("\n")),
+            ("Note", contact.note.clone()),
+        ])),
+        Payload::Event(event) => facts.extend(filled([
+            ("Title", event.title.clone()),
+            ("Begins", event.start.clone()),
+            ("Ends", event.end.clone()),
+            ("Place", event.place.clone()),
+            ("About", event.about.clone()),
+        ])),
         Payload::Wifi(wifi) => {
             if !wifi.network.is_empty() {
                 facts.push(fact("Network", visible(&wifi.network)));
@@ -95,6 +166,12 @@ pub(super) fn facts(code: &Code) -> Vec<Fact> {
     facts
 }
 
+/// Those that have a value.
+fn filled<const N: usize>(fields: [(&'static str, String); N]) -> impl Iterator<Item = Fact> {
+    let fields = fields.into_iter().filter(|(_, value)| !value.is_empty());
+    fields.map(|(label, value)| fact(label, visible(&value)))
+}
+
 fn type_of(kind: OtpKind) -> String {
     match kind {
         OtpKind::Timed { period } => format!("A new password every {period} seconds"),
@@ -114,7 +191,13 @@ pub(super) fn notes(code: &Code) -> Vec<String> {
         Payload::Wifi(wifi) if wifi.network.is_empty() => {
             vec!["The code does not say which network the password is for.".to_owned()]
         }
-        Payload::Wifi(_) | Payload::Text(_) => Vec::new(),
+        Payload::Address { scheme } => {
+            vec![format!(
+                "This opens another application, for \u{201c}{scheme}\u{201d}. Rizzy Deck does not know \
+                 what it does there."
+            )]
+        }
+        _ => Vec::new(),
     }
 }
 
@@ -160,7 +243,7 @@ mod tests {
             text: text.to_owned(),
             bytes: Vec::new(),
             corners: Vec::new(),
-            payload: Payload::parse(text),
+            payload: Payload::of(format, text, text.as_bytes()),
         }
     }
 
@@ -189,6 +272,30 @@ mod tests {
             let code = qr(text);
             assert_eq!((kind(&code), heading(&code).as_str()), (kind_of, name));
         }
+        for (text, kind_of, name) in [
+            ("mailto:a@example.org", "Mail", "a@example.org"),
+            ("tel:+44 20", "Phone number", "+44 20"),
+            ("sms:12?body=x", "Message", "12"),
+            ("geo:1,2?q=Here", "Place", "Here"),
+            ("MECARD:N:Example,Ada;TEL:12;;", "Contact", "Ada Example"),
+            ("BEGIN:VEVENT\nSUMMARY:Party", "Event", "Party"),
+            (
+                "steam://run/1",
+                "Address of an application",
+                "steam://run/1",
+            ),
+            ("a\0b", "Data", "Data"),
+        ] {
+            let code = qr(text);
+            assert_eq!((kind(&code), heading(&code).as_str()), (kind_of, name));
+        }
+        assert_eq!(
+            bytes(&Code {
+                bytes: vec![0, 171],
+                ..qr("a\0b")
+            }),
+            "00 ab"
+        );
         let product = code(Format::Ean13, "4006381333931");
         assert_eq!(kind(&product), "Product number");
     }
@@ -207,6 +314,23 @@ mod tests {
             assert!(of(true).all(|fact| fact.value == "HUNTER"));
             assert!(of(false).all(|fact| !fact.value.contains("HUNTER")));
         }
+    }
+
+    #[test]
+    fn a_contact_and_a_mail_have_only_the_fields_that_are_there() {
+        let shown = |text: &str| -> Vec<String> {
+            let facts = facts(&qr(text)).into_iter();
+            facts
+                .map(|fact| format!("{}: {}", fact.label, fact.value))
+                .collect()
+        };
+        assert_eq!(
+            shown("MECARD:N:Example,Ada;TEL:1;TEL:2\u{202e};;"),
+            ["Name: Ada Example", "Phone: 1\n2<U+202E>"]
+        );
+        assert_eq!(shown("mailto:?subject=Hi"), ["Subject: Hi"]);
+        assert_eq!(shown("geo:0,0?q=Here"), ["Name: Here"]);
+        assert_eq!(notes(&qr("steam://run/1")).len(), 1);
     }
 
     #[test]

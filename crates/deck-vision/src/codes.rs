@@ -366,7 +366,7 @@ fn code(result: &RXingResult, place: impl Fn(&Point) -> (f32, f32)) -> Option<Co
         text: text.to_owned(),
         bytes: bytes.to_vec(),
         corners: result.getPoints().iter().map(place).collect(),
-        payload: Payload::parse(text),
+        payload: Payload::of(format, text, bytes),
     })
 }
 
