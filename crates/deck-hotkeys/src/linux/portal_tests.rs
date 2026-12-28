@@ -925,7 +925,7 @@ fn tells_a_refusal_from_keys_the_user_removed() {
         app.expect("b", BindingState::Failed, None);
         let status = app.settle();
         let reason = &status.binding("b").unwrap().reason;
-        let is_renamed = Layout::read().is_renamed(Key::F13);
+        let is_renamed = Layout::read(None).is_renamed(Key::F13);
         assert_eq!(
             reason.contains("calls F13 \"Tools\""),
             is_renamed,

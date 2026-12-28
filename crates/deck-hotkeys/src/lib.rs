@@ -153,8 +153,8 @@ pub use error::HotkeyError;
 pub use manager::HotkeyManager;
 pub use types::{
     BackendAttempt, BackendKind, BackendStatus, BindingState, BindingStatus, CaptureOptions,
-    DesktopEntry, HotkeyConfig, HotkeyEvent, HotkeySpec, HotkeyState, HotkeyStatus, KeyUse,
-    MoreModifiers, RawEvent,
+    DesktopEntry, HotkeyConfig, HotkeyEvent, HotkeySpec, HotkeyState, HotkeyStatus, KeyMapReader,
+    KeyUse, MoreModifiers, RawEvent,
 };
 
 /// Marks simulated input that must not trigger shortcuts, or macros could trigger each other.

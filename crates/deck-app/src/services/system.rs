@@ -147,6 +147,8 @@ impl Backends {
             let config = hotkeys(is_separate, deck_hotkeys::only_the_desktop())?;
             // The same as that of the simulator, or macros would run themselves.
             let config = config.with_own_input(own.clone());
+            #[cfg(target_os = "linux")]
+            let config = config.with_key_map(key_map);
             let keys: Arc<dyn GlobalKeys> =
                 Arc::new(HotkeyManager::new(config.with_state_dir(&state_dir)));
             Ok(keys)
@@ -210,6 +212,15 @@ fn find_ffmpeg(settings: &RecorderSettings) -> Result<PathBuf, CaptureError> {
         }),
         Err(error) => Err(CaptureError::Ffmpeg(error.to_string())),
     }
+}
+
+/// What the keys type, for a Wayland session without an X server.
+#[cfg(target_os = "linux")]
+fn key_map() -> Option<Vec<(u16, u32)>> {
+    let found = deck_input::layouts::linux::keysyms();
+    found
+        .inspect_err(|error| log::info!("no key map from the desktop: {error}"))
+        .ok()
 }
 
 /// How to get global shortcuts. The desktop keeps one list of them per application, and an instance

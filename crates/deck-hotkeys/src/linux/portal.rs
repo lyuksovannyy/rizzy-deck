@@ -934,7 +934,7 @@ impl Worker {
             self.own.set_in_force(Source::Portal, Vec::new());
             return Ok(());
         }
-        self.layout = Layout::read();
+        self.layout = Layout::read(self.config.key_map);
         let bindings = self.wanted.clone();
         let mut wanted: Vec<Wanted> = Vec::new();
         for binding in &bindings {
