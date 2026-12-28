@@ -1,6 +1,7 @@
 //! Small pieces that several parts of the page are made of.
 
 use super::RecorderPage;
+use crate::services::copy_text;
 use crate::theme::{ActiveTokens as _, radius, text, u};
 use crate::ui::{DISABLED, ROW_INSET, SteadyTooltip as _, icon};
 use gpui_kit::base::{ElementExt as _, TestSupportExt as _};
@@ -325,9 +326,8 @@ pub fn copy_button(id: &'static str, title: &'static str, content: String, cx: &
         .small()
         .icon(icon("copy", 12.0, cx.tokens().text_secondary))
         .title(title)
-        .on_click(move |_, _, cx| {
-            cx.write_to_clipboard(ClipboardItem::new_string(content.clone()));
-        })
+        // The viewer has it, too, which may end before somebody pastes.
+        .on_click(move |_, _, cx| copy_text(content.clone(), cx))
 }
 
 /// What stands in front of a [`Row`].

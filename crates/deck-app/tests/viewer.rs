@@ -751,6 +751,18 @@ fn what_was_copied_outlives_the_viewer_alone(cx: &mut TestAppContext) {
         );
         assert!(stage.cx.windows().is_empty() && !stage.runs_all());
     }
+    // The command that installs ffmpeg is of use only elsewhere.
+    let missing = || StillError::Recorder(RecorderError::FfmpegMissing { hint: "".into() });
+    stage.app.stills.fail(Some(missing));
+    let photo = stage.file("b.heic", b"\0\0\0\x18ftypheic\0\0\0\0mif1heic");
+    let viewer = stage.open(&[photo]);
+    if stage.says(&viewer, "copy-ffmpeg").is_some() {
+        let puts = clipboard.puts().len();
+        stage.click(&viewer, "copy-ffmpeg");
+        stage.until("the command", |_| clipboard.puts().len() > puts);
+    }
+    stage.press(&viewer, "escape");
+    assert_eq!(stage.send(RemoteCommand::Hide), Some(Ok(())));
     // Something else is copied elsewhere.
     clipboard.copy(Content::text("other"));
     stage.wait(SECOND * 2);

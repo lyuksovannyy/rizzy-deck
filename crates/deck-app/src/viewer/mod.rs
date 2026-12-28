@@ -46,6 +46,7 @@ use deck_clipboard::{Entry, Kind};
 use deck_media::folder;
 use deck_media::kind::{self, FileType};
 use deck_media::{PictureError, Source, Turn};
+use deck_palette::open::OpenError;
 use deck_recorder::takes::Halt;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::menu::DropdownMenu as _;
@@ -879,7 +880,7 @@ impl ViewerView {
         let show = cx.background_spawn(async move { opener.reveal_path(&file) });
         cx.spawn(async move |this, cx| {
             if let Err(error) = show.await {
-                log::warn!("a folder was not shown: {error}");
+                log::warn!("a folder was not shown: {}", without_path(&error));
                 // Fails when the viewer is gone.
                 let _ = this.update(cx, |this, cx| {
                     this.say("The folder could not be shown", cx);
@@ -1158,10 +1159,37 @@ pub(crate) fn open_entry(entry: Arc<Entry>, cx: &mut App) {
     cx.background_spawn(async move { read() }).detach();
 }
 
+/// Why something was not opened, without its name, which is nobody's business in a log.
+fn without_path(error: &OpenError) -> String {
+    match error {
+        OpenError::Refused { reason, .. } => reason.clone(),
+        OpenError::Missing(_) => "it does not exist".to_owned(),
+        error => error.to_string(),
+    }
+}
+
 /// Brings a viewer to the front.
 pub(crate) fn bring_to_front(window: &mut Window, token: Option<&str>) {
     window.activate_window();
     if let Some(token) = token {
         activation::activate(window, token);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    // GPUI has a `test` of its own.
+    use core::prelude::v1::test;
+
+    #[test]
+    fn a_folder_that_is_not_shown_is_not_named_in_the_log() {
+        let refused = OpenError::Refused {
+            target: "/home/you/a.png".into(),
+            reason: "nothing opens it".into(),
+        };
+        assert_eq!(without_path(&refused), "nothing opens it");
+        let missing = OpenError::Missing("/home/you/a.png".into());
+        assert!(!without_path(&missing).contains("/home/you"));
     }
 }
