@@ -5,6 +5,7 @@ use crate::fingerprint::Signature;
 use crate::sample::Sample;
 use crate::service::{Answer, CancelToken, Ids, RecognitionService, ServiceError};
 use crate::session::{Clock, Sound, SoundStatus};
+use crate::song::{Pictures, Song};
 use deck_core::flume::{self, Receiver, Sender};
 use deck_core::media::{AudioChunk, AudioFormat, AudioRx, AudioTx};
 use std::collections::VecDeque;
@@ -12,6 +13,9 @@ use std::f32::consts::TAU;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+/// An answer of Shazam to a match, in the form of a real one, with an invented song: [`song`].
+pub const ANSWER: &str = include_str!("../data/answer.json");
 
 const FORMAT: AudioFormat = AudioFormat {
     sample_rate: 16_000,
@@ -211,6 +215,31 @@ impl Sound for FakeSound {
             }
         }
         status
+    }
+}
+
+/// The invented song of [`ANSWER`], of which everything is known. Nothing is at its addresses.
+pub fn song() -> Song {
+    let picture = |name: &str| Some(format!("https://images.example.com/{name}cc.jpg"));
+    Song {
+        album: Some("Paper Boats - Single".to_owned()),
+        year: Some("2026".to_owned()),
+        ids: [("apple-music".to_owned(), "1900000001".to_owned())].into(),
+        genre: Some("Alternative".to_owned()),
+        record_label: Some("Example Records".to_owned()),
+        isrc: Some("QZXYZ2600001".to_owned()),
+        is_explicit: true,
+        length_ms: Some(187_500),
+        place_ms: Some(61_250),
+        pictures: Pictures {
+            cover: picture("paper-boats/400x400"),
+            large_cover: picture("paper-boats/800x800"),
+            any_cover: picture("paper-boats/{w}x{h}"),
+            artist: picture("the-example/800x800"),
+        },
+        preview: Some("https://audio.example.com/paper-boats.p.m4a".to_owned()),
+        page: Some("https://www.shazam.com/track/1100000001/paper-boats".to_owned()),
+        ..Song::new("Paper Boats (feat. Nobody)", "The Example & Nobody")
     }
 }
 

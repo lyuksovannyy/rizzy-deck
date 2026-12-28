@@ -150,7 +150,11 @@ One pass on Windows 10 and one on Windows 11, as unit tests cannot tell:
     change; a maximized window, also with a taskbar that hides itself, and the desktop are not full screen.
 17. The page Scan says that no picture of the screen can be taken on Windows yet, and "Copy Text from the
     Screen" and "Scan a QR Code on the Screen" show a message with the same words.
-18. Fixing what you just typed, after switching it on under Settings, Keyboard layout fixing; see
+18. Recognize Song, after your own yes to the question, as each try asks Shazam: a song in a browser with "What I
+    hear", with the mixer on and off, and on headphones that are not the default output but play the monitor mix;
+    one application, which Windows can copy from 10 2004 on; a microphone. With nothing playing it says so and sends
+    nothing. The result as a notification while a game is in front, and opening the song in each music provider.
+19. Fixing what you just typed, after switching it on under Settings, Keyboard layout fixing; see
     [below](#fixing-what-you-just-typed).
 
 ## Fixing what you just typed

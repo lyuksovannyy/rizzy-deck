@@ -50,10 +50,10 @@ application whose move to a mixer channel was refused before.
 
 | Permission | For | Applies |
 |---|---|---|
-| Microphone | The mixer, the recorder, virtual inputs such as BlackHole | at once |
+| Microphone | The mixer, the recorder, virtual inputs such as BlackHole, recognizing a song from a microphone | at once |
 | Camera | Camera sources in scenes | at once |
 | Screen & System Audio Recording | Screens and windows in scenes | after a restart |
-| System Audio Recording Only | Applications on mixer channels, system sound | at once |
+| System Audio Recording Only | Applications on mixer channels, system sound, recognizing songs from what you hear | at once |
 | Accessibility | Macros and everything that presses keys; titles of windows; fixing what you just typed | at once |
 | Input Monitoring | Shortcuts with mouse buttons, media keys or a lone modifier; recording macros; on some systems fixing what you just typed | after a restart |
 
@@ -85,6 +85,7 @@ menu bar, see that nothing opens it again, also after a restart, and that "Ask a
 | Applications on channels | macOS 14.6, System Audio Recording | One application moves and is silent on its old output; it comes back when the mixer stops; refuse the question, see the problem in the list, then allow it and the application moves |
 | Rules for a launcher and its games (`with_children = true` in a rule) | As above | A game of Steam moves with a rule for "Steam", from the main library and from one on another drive. Whether a game has Steam above it, or `launchd` because Launch Services has started it: then only its folder tells. A Java game in a Java of the system is not found |
 | System sound as a source | macOS 14.6, System Audio Recording | Levels in the mixer; nothing of our own is in it. A new recording has it as the track "Desktop Audio" beside the stream mix; an application on a mixer channel is then expected on both, see below |
+| Recognizing songs | macOS 14.6 and System Audio Recording for "What I hear"; Microphone for a microphone. An internet connection | See [below](#recognizing-songs) |
 | Routes to an output | macOS 14.6, System Audio Recording for an application as the source | An application is heard on two outputs; with "Keep it audible" off only on the second; its sound is back to normal when the route is off or the deck quits |
 | Routes to a microphone | A virtual device such as BlackHole that nothing else uses (BlackHole 2ch and 16ch are two) | The other application hears the source after the device is chosen as its microphone. macOS has no way to choose the microphone of another application, so the route offers only a virtual microphone |
 | Voice changer and soundboard as a microphone | [BlackHole](https://existential.audio/blackhole/) or another virtual device | Discord hears it |
@@ -109,6 +110,28 @@ these:
 - Take the desktop through the mixer: add "System sound" as a channel, mute the channel of the application in
   the stream mix, **and** remove the track "Desktop Audio" on the Recorder page. A recording that was set up
   before keeps that track until you remove it. The page warns while everything is in the video twice.
+
+### Recognizing songs
+
+"What I hear" is a tap of everything that other applications play, and the monitor mix of the mixer, as the tap leaves
+out Rizzy Deck itself. The louder of the two is used, so a song on the soundboard is found as well while the mixer is
+on. A single application cannot be chosen on macOS: put it on a mixer channel and choose that channel.
+
+On macOS 14.2 to 14.5 "What I hear" does not work, and the window says to choose a microphone or a mixer channel.
+
+To try on a Mac, with your own yes to the question, as each try asks Shazam:
+
+- macOS asks for System Audio Recording at the first try, and for nothing before "Allow". Its question has the sentence
+  about songs from `Info.plist`.
+- After a no to macOS, the window says what is missing. "Open System Settings" opens the right page, and after the
+  permission is given there, "Listen Again" works without a restart.
+- A song in Music and one in a browser are found, with the mixer on and off, and with headphones over Bluetooth. A song
+  on the soundboard is found with the mixer on.
+- With nothing playing, it says so and sends nothing.
+- From a microphone, with a song from a phone beside it.
+- If another application comes to the front while it listens, the window closes and the result is a notification.
+- Command-C, Shift-Command-C and Command-K in the window; Command-F, Command-. and Command-Z on the page Songs.
+- Opening a song in each music provider, and in the browser that is chosen in the settings.
 
 ### Fixing what you just typed
 

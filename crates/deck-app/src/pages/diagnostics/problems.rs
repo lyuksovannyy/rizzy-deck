@@ -62,6 +62,7 @@ pub(crate) fn place(service: ServiceId) -> Option<Place> {
         ServiceId::Ai => Place::Page("ai"),
         ServiceId::Emoji => Place::Page("emoji"),
         ServiceId::Scan => Place::Page("scan"),
+        ServiceId::Songs => Place::Settings(deck_songs::SongSettings::NAME),
         ServiceId::Extensions => Place::Page("extensions"),
     })
 }

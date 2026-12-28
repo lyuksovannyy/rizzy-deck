@@ -26,6 +26,9 @@ from a description of the method in words and numbers, which was made from these
   https://github.com/shazamio/ShazamIO
   api.py: only that there is no answer to 15 s of sound and more. So src/sample.rs keeps 12 s at most.
 
+- One answer of the service itself, to one request on 2026-12-28 that the user of this project ordered.
+  Only the names and places of its fields: data/answer.json has them, with an invented song.
+
 SongRec (https://github.com/marin-m/SongRec) is under the GPL-3.0. The author of one of the two drafts of
 the description had read its code to understand the method. The description names the sources above for
 everything it says about the signature and the request, and none of SongRec's code is in it. It also tells

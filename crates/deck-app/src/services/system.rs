@@ -8,6 +8,7 @@ use super::radial::RadialSystem;
 use super::{
     CameraBackend, CaptureBackend, Copier, Factory, GlobalKeys, HeldModifiers, InputSettings,
     MacroSystem, PlaybackSystem, PluginKit, ReaderMaker, ServiceError, ServiceId, Services,
+    SongBackend,
 };
 use crate::shell::APP_ID;
 use deck_capture::CaptureError;
@@ -71,6 +72,8 @@ pub struct Backends {
     pub radial: Option<RadialSystem>,
     /// What reads text in pictures. Codes are read as well only if it is there.
     pub text_reader: Option<Factory<Arc<dyn TextReader>>>,
+    /// What songs are recognized with.
+    pub songs: Option<SongBackend>,
     /// Language models.
     pub ai: Option<Factory<deck_ai::Registry>>,
     /// Extensions, with the ones that are part of the application.
@@ -103,6 +106,7 @@ impl Backends {
             macros: None,
             radial: None,
             text_reader: None,
+            songs: None,
             ai: None,
             extensions: None,
             shortcuts: None,
@@ -193,6 +197,10 @@ impl Backends {
             macros: Some(Arc::new(ThisComputer)),
             radial: Some(RadialSystem::system()),
             text_reader: Some(Arc::new(|| Ok(Arc::new(Tesseract::new())))),
+            #[cfg(feature = "shazam")]
+            songs: Some(SongBackend::system()),
+            #[cfg(not(feature = "shazam"))]
+            songs: None,
             ai: Some(Arc::new(move || {
                 Ok(deck_ai::Registry::new(&ai_paths, ai_settings.get()))
             })),

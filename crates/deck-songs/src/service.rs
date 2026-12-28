@@ -9,15 +9,17 @@ use uuid::Uuid;
 
 /// The version of the question about sending signatures to Shazam. Raise it when [`QUESTION_TITLE`]
 /// or [`QUESTION`] says something else than before: the user is asked again then.
-pub const QUESTION_VERSION: u32 = 1;
+pub const QUESTION_VERSION: u32 = 2;
 /// The title of the question.
 pub const QUESTION_TITLE: &str = "Recognize songs with Shazam?";
 /// What the user has to know before the first recognition, in paragraphs. Nothing is recorded or sent
 /// before a yes.
-pub const QUESTION: [&str; 2] = [
+pub const QUESTION: [&str; 3] = [
     "Rizzy Deck listens for up to 12 seconds and sends a fingerprint of the sound to Shazam, a \
      service of Apple. Everything you hear is part of it, also a call. The recording itself stays on \
      this computer. Apple sees the fingerprint, the time and your IP address.",
+    "If Shazam knows the song, its cover is loaded from the address in the answer. The server there sees \
+     your IP address and which cover it is.",
     "Shazam does not offer this to other programs. It can stop working at any time, and Apple's terms \
      may not allow this use.",
 ];

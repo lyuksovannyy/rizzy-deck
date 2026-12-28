@@ -32,10 +32,10 @@
     <key>NSSupportsAutomaticGraphicsSwitching</key>
     <true/>
     <key>NSMicrophoneUsageDescription</key>
-    <string>The mixer passes your microphone on, with effects and voice changers, and the recorder can record it.</string>
+    <string>The mixer passes your microphone on, with effects and voice changers, and the recorder can record it. Songs can be recognized from it when you choose it for that.</string>
     <key>NSCameraUsageDescription</key>
     <string>Your camera can be a part of the scenes that you record or send to the virtual camera.</string>
     <key>NSAudioCaptureUsageDescription</key>
-    <string>The mixer controls and records the sound of the applications that you put on a channel.</string>
+    <string>The mixer controls and records the sound of the applications that you put on a channel. Recognizing a song listens to what plays, for a few seconds.</string>
 </dict>
 </plist>

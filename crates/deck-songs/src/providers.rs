@@ -38,6 +38,9 @@ pub struct MusicProvider {
     pub url: String,
     /// The address of the page of one song, with `{id}`, for a provider whose ids are in
     /// [`Song::ids`]. The editor does not offer it.
+    ///
+    /// There is none by [`Song::isrc`]: no page of a built-in provider is known that leads to a song
+    /// by it, and a search for it finds nothing where the site has another release of the song.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub song_url: Option<String>,
 }
