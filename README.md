@@ -68,9 +68,10 @@ Arch does not start on Debian 13 or Ubuntu 24.04. The script says so, and instal
 - **Currency conversion** in the palette: an amount and a currency, such as `10,3 USD`, `10 btc` or `10 canadian
   dollar`, show what that is in the currencies of your list, which is US dollar, euro and bitcoin at first. The
   start of a code or a name is enough, and Tab completes it. Each result has its rate and how old that is; copying
-  it as a plain number, as shown, with the code or only the rate, and changing the list, are its actions. Where
-  `1.000` could be one or a thousand, the number format in the settings of the calculator decides. It works once
-  you allow it to download [rates](#data-of-others).
+  it as a plain number, as shown, with the code or only the rate, and changing the list, are its actions. The
+  results have the order of the list in the settings: drag a currency there, or use its menu, Alt+Up, Alt+Down,
+  Alt+Home and Alt+End. Where `1.000` could be one or a thousand, the number format in the settings of the
+  calculator decides. It works once you allow it to download [rates](#data-of-others).
 - **Emoji picker**: Super+. opens every emoji and several thousand Unicode symbols over any app, sorted by
   category; Tab goes to the next one. The search knows the names, keywords and shortcodes of Unicode, GitHub,
   Slack and Discord, and writes what it does not find in other letters: 🇭​🇪​🇱​🇱​🇴, 𝓱𝓮𝓵𝓵𝓸, 1️⃣2️⃣3️⃣.

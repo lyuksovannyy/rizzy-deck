@@ -6,6 +6,7 @@
 pub(crate) mod apps;
 mod ask_name;
 mod confirm;
+mod drag;
 mod empty_state;
 mod entry_menu;
 mod fade;
@@ -34,6 +35,7 @@ pub(crate) mod wheel;
 
 pub use ask_name::ask_name;
 pub use confirm::confirm;
+pub(crate) use drag::{DragLabel, landing};
 pub use empty_state::EmptyState;
 pub use entry_menu::{EntryMenu, EntryMenus, FieldMenu, does, keyed_danger, keyed_item};
 pub use fade::edge_fades;

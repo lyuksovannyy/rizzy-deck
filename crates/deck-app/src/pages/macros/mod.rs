@@ -21,14 +21,14 @@ use crate::shell::page_width;
 use crate::theme::{ActiveTokens as _, radius, text, u};
 pub(crate) use crate::ui::picker;
 use crate::ui::{
-    ActionTooltip as _, EmptyState, EntryMenu as _, EntryMenus as _, History, Keycaps, ListRow,
-    PageScaffold, ROW_INSET, Removed, SearchField, Switch, Unavailable, UndoBar, Weight, icon,
-    page_action, row_frame,
+    ActionTooltip as _, DragLabel, EmptyState, EntryMenu as _, EntryMenus as _, History, Keycaps,
+    ListRow, PageScaffold, ROW_INSET, Removed, SearchField, Switch, Unavailable, UndoBar, Weight,
+    icon, page_action, row_frame,
 };
 use crate::{bridge, builtin_keys};
 use deck_core::platform::Platform;
 use deck_macros::{ActiveMacro, AppFilter, Macro, MacroEvent, MacroId, Phase, TriggerMode};
-use editor::{DragLabel, EditorEvent, MacroAct, drop_mark, mode_text};
+use editor::{EditorEvent, MacroAct, drop_mark, mode_text};
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::Button;
@@ -816,7 +816,7 @@ impl MacrosPage {
                 .when(can_move, |this| {
                     this.on_drag(Dragged(id), move |_, _, _, cx| {
                         cx.stop_propagation();
-                        cx.new(|_| DragLabel(label.clone().into()))
+                        cx.new(|_| DragLabel::new(label.clone()))
                     })
                 })
                 .entry_menu_of(

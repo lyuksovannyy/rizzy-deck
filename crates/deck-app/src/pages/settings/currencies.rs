@@ -1,13 +1,14 @@
 //! The list of currencies that an amount of money is converted into: its order, what is taken out and what
 //! is added.
 
-use crate::builtin_keys;
+use crate::builtin_keys::{self, BuiltinKey};
 use crate::services::{CURRENCIES, CurrencySettings, Services};
 use crate::theme::{ActiveTokens as _, radius, u};
 use crate::ui::list_field::place_of;
 use crate::ui::picker::{Choice, Picker, PickerEvent, picker_button};
 use crate::ui::{
-    EntryMenu as _, EntryMenus as _, ListRow, Named as _, does, icon, keyed_danger, keyed_item,
+    DragLabel, EntryMenu as _, EntryMenus as _, ListRow, Named as _, does, icon, keyed_danger,
+    keyed_item, landing,
 };
 use deck_core::toml::Value;
 use deck_math::Currency;
@@ -29,6 +30,10 @@ actions!(
         MoveUp,
         /// Moves the currency down.
         MoveDown,
+        /// Moves the currency to the top.
+        MoveToTop,
+        /// Moves the currency to the bottom.
+        MoveToBottom,
         /// Removes the currency.
         Remove,
     ]
@@ -43,8 +48,67 @@ pub(super) fn bind_keys(cx: &mut App) {
         KeyBinding::new("down", NextCurrency, context),
         builtin_keys::MOVE_CURRENCY_UP.bind(MoveUp, context, cx),
         builtin_keys::MOVE_CURRENCY_DOWN.bind(MoveDown, context, cx),
+        builtin_keys::MOVE_CURRENCY_TO_TOP.bind(MoveToTop, context, cx),
+        builtin_keys::MOVE_CURRENCY_TO_BOTTOM.bind(MoveToBottom, context, cx),
         builtin_keys::REMOVE_CURRENCY.bind(Remove, context, cx),
     ]);
+}
+
+/// A way to move a currency without dragging it, for the menu and the keys.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Move {
+    Up,
+    Down,
+    ToTop,
+    ToBottom,
+}
+
+impl Move {
+    const ALL: [Self; 4] = [Self::Up, Self::Down, Self::ToTop, Self::ToBottom];
+
+    fn title(self) -> &'static str {
+        match self {
+            Self::Up => "Move Up",
+            Self::Down => "Move Down",
+            Self::ToTop => "Move to Top",
+            Self::ToBottom => "Move to Bottom",
+        }
+    }
+
+    fn key(self) -> &'static BuiltinKey {
+        match self {
+            Self::Up => &builtin_keys::MOVE_CURRENCY_UP,
+            Self::Down => &builtin_keys::MOVE_CURRENCY_DOWN,
+            Self::ToTop => &builtin_keys::MOVE_CURRENCY_TO_TOP,
+            Self::ToBottom => &builtin_keys::MOVE_CURRENCY_TO_BOTTOM,
+        }
+    }
+
+    /// Where it leads from `index` in a list of `count`, or `None` if nothing moves.
+    fn target(self, index: usize, count: usize) -> Option<usize> {
+        let last = count.checked_sub(1)?;
+        let to = match self {
+            Self::Up => index.checked_sub(1)?,
+            Self::Down => index + 1,
+            Self::ToTop => 0,
+            Self::ToBottom => last,
+        };
+        (index <= last && to <= last && to != index).then_some(to)
+    }
+}
+
+/// A currency on its way to another place.
+struct DraggedCurrency {
+    index: usize,
+    entry: String,
+}
+
+impl DraggedCurrency {
+    /// Where it goes when it is dropped before what is at `before` now: from and to.
+    fn landing(&self, before: usize, list: &[String]) -> Option<(usize, usize)> {
+        let from = place_of(list, self.index, &self.entry)?;
+        Some((from, landing(from, before, list.len())?))
+    }
 }
 
 /// The list before a change that can be taken back.
@@ -59,6 +123,8 @@ pub(super) struct CurrencyList {
     before: Option<Before>,
     error: Option<SharedString>,
     selected: usize,
+    /// The place before which a dragged currency would land now. None where it would not move.
+    drop_before: Option<usize>,
     focus: FocusHandle,
     /// Where the selected currency is, for its menu.
     current: FocusHandle,
@@ -91,6 +157,7 @@ impl CurrencyList {
             before: None,
             error: None,
             selected: 0,
+            drop_before: None,
             focus: cx.focus_handle().tab_index(0).tab_stop(true),
             current: cx.focus_handle(),
             add: cx.focus_handle(),
@@ -139,18 +206,46 @@ impl CurrencyList {
         }
     }
 
-    /// Moves a currency by one place, if there is one.
-    fn shift(&mut self, index: usize, down: bool, cx: &mut Context<Self>) {
+    /// Moves a currency to a place in the list, which counts without it.
+    fn relocate(&mut self, from: usize, to: usize, cx: &mut Context<Self>) {
         let mut list = listed(cx);
-        let to = match down {
-            true => index + 1,
-            false => index.wrapping_sub(1),
-        };
-        if index < list.len() && to < list.len() {
-            list.swap(index, to);
+        if from < list.len() && to < list.len() {
+            let entry = list.remove(from);
+            list.insert(to, entry);
             self.before = None;
             self.selected = to;
             self.set(list, cx);
+        }
+    }
+
+    /// Does one of the moves, if it leads anywhere.
+    fn shift(&mut self, index: usize, by: Move, cx: &mut Context<Self>) {
+        if let Some(to) = by.target(index, listed(cx).len()) {
+            self.relocate(index, to, cx);
+        }
+    }
+
+    /// Marks where the dragged currency would land.
+    fn drag_over(&mut self, before: Option<usize>, cx: &mut Context<Self>) {
+        if self.drop_before != before {
+            self.drop_before = before;
+            cx.notify();
+        }
+    }
+
+    /// Puts the dragged currency where the mark is.
+    fn drop_here(
+        &mut self,
+        dragged: &DraggedCurrency,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let before = self.drop_before.take();
+        cx.notify();
+        let place = before.and_then(|before| dragged.landing(before, &listed(cx)));
+        if let Some((from, to)) = place {
+            self.select(to, window, cx);
+            self.relocate(from, to, cx);
         }
     }
 
@@ -244,28 +339,32 @@ impl CurrencyList {
         menu: PopupMenu,
         cx: &App,
     ) -> PopupMenu {
-        let last = listed(cx).len().saturating_sub(1);
+        let count = listed(cx).len();
         // The keys are for the one that is selected.
         let is_selected = this.read(cx).selected == index;
         let key = |key: &builtin_keys::BuiltinKey| key.shown(cx).filter(|_| is_selected);
-        let act = |item, act: fn(&mut Self, usize, &mut Window, &mut Context<Self>)| {
+        let moves = Move::ALL.into_iter();
+        let moves = moves.filter(|by| by.target(index, count).is_some());
+        let menu = moves.fold(menu, |menu, by| {
             let entry = entry.to_owned();
-            does(this, item, move |list, window, cx| {
+            let item = keyed_item(by.title(), key(by.key()));
+            menu.item(does(this, item, move |list, _, cx| {
                 if let Some(index) = place_of(&listed(cx), index, &entry) {
-                    act(list, index, window, cx);
+                    list.shift(index, by, cx);
                 }
-            })
-        };
-        let up = keyed_item("Move Up", key(&builtin_keys::MOVE_CURRENCY_UP));
-        let down = keyed_item("Move Down", key(&builtin_keys::MOVE_CURRENCY_DOWN));
+            }))
+        });
+        let entry = entry.to_owned();
         let remove = keyed_danger("Remove", key(&builtin_keys::REMOVE_CURRENCY));
-        menu.when(index > 0, |menu| {
-            menu.item(act(up, |list, index, _, cx| list.shift(index, false, cx)))
-        })
-        .when(index < last, |menu| {
-            menu.item(act(down, |list, index, _, cx| list.shift(index, true, cx)))
-        })
-        .item(act(remove, Self::remove))
+        menu.when(count > 1, PopupMenu::separator).item(does(
+            this,
+            remove,
+            move |list, window, cx| {
+                if let Some(index) = place_of(&listed(cx), index, &entry) {
+                    list.remove(index, window, cx);
+                }
+            },
+        ))
     }
 
     fn row(
@@ -283,6 +382,7 @@ impl CurrencyList {
             before.any(|other| Currency::find(other) == Some(currency))
         });
         let name = SharedString::from(name_of(entry));
+        let at_pointer = name.clone();
         let (detail, problem) = match currency {
             None => ("", Some("Not a known currency, so it is left out")),
             Some(currency) if is_repeated => (currency.code(), Some("Already in the list")),
@@ -328,10 +428,51 @@ impl CurrencyList {
             _ => row.icon("triangle-alert").icon_color(Some(tokens.warning)),
         };
         let of_menu = entry.to_owned();
+        let dragged = DraggedCurrency {
+            index,
+            entry: entry.to_owned(),
+        };
+        // Over the edge between two rows, so that nothing moves.
+        let mark = || {
+            div()
+                .id("currency-drop-mark")
+                .test_support()
+                .absolute()
+                .left_0()
+                .right_0()
+                .h(px(2.0))
+                .rounded_full()
+                .bg(tokens.accent)
+        };
+        let is_last = index + 1 == list.len();
         div()
             .id(("currency-row", index))
             .test_support()
+            .relative()
             .child(row)
+            .when(self.drop_before == Some(index), |this| {
+                this.child(mark().top(px(-1.0)))
+            })
+            .when(is_last && self.drop_before == Some(index + 1), |this| {
+                this.child(mark().bottom(px(-1.0)))
+            })
+            .when(list.len() > 1, |this| {
+                this.on_drag(dragged, move |_, grabbed, _, cx| {
+                    cx.stop_propagation();
+                    cx.new(|_| DragLabel::new(at_pointer.clone()).beside(grabbed))
+                })
+            })
+            .on_drag_move(cx.listener(
+                move |this, event: &DragMoveEvent<DraggedCurrency>, _, cx| {
+                    let position = event.event.position;
+                    if event.bounds.contains(&position) {
+                        let is_below = position.y > event.bounds.center().y;
+                        let before = index + usize::from(is_below);
+                        let place = event.drag(cx).landing(before, &listed(cx));
+                        this.drag_over(place.map(|_| before), cx);
+                    }
+                },
+            ))
             .entry_menu_of(
                 cx.weak_entity(),
                 (index == self.selected).then_some(&self.current),
@@ -346,6 +487,10 @@ impl Render for CurrencyList {
         let list = listed(cx);
         // Another change, such as one in the palette, may have made it shorter.
         self.selected = self.selected.min(list.len().saturating_sub(1));
+        // It may have ended somewhere else.
+        if !cx.has_active_drag() {
+            self.drop_before = None;
+        }
         let rows: Vec<_> = (list.iter().enumerate())
             .map(|(index, entry)| self.row(index, entry, &list, window, cx))
             .collect();
@@ -421,13 +566,29 @@ impl Render for CurrencyList {
                         }))
                         .on_action(cx.listener(|this, _: &NextCurrency, _, cx| this.step(true, cx)))
                         .on_action(cx.listener(|this, _: &MoveUp, _, cx| {
-                            this.shift(this.selected, false, cx);
+                            this.shift(this.selected, Move::Up, cx);
                         }))
                         .on_action(cx.listener(|this, _: &MoveDown, _, cx| {
-                            this.shift(this.selected, true, cx);
+                            this.shift(this.selected, Move::Down, cx);
+                        }))
+                        .on_action(cx.listener(|this, _: &MoveToTop, _, cx| {
+                            this.shift(this.selected, Move::ToTop, cx);
+                        }))
+                        .on_action(cx.listener(|this, _: &MoveToBottom, _, cx| {
+                            this.shift(this.selected, Move::ToBottom, cx);
                         }))
                         .on_action(cx.listener(|this, _: &Remove, window, cx| {
                             this.remove(this.selected, window, cx);
+                        }))
+                        .on_drag_move(cx.listener(
+                            |this, event: &DragMoveEvent<DraggedCurrency>, _, cx| {
+                                if !event.bounds.contains(&event.event.position) {
+                                    this.drag_over(None, cx);
+                                }
+                            },
+                        ))
+                        .on_drop(cx.listener(|this, dragged: &DraggedCurrency, window, cx| {
+                            this.drop_here(dragged, window, cx);
                         }))
                         .rounded(px(radius::CONTROL))
                         .border_1()
@@ -457,5 +618,37 @@ impl Render for CurrencyList {
                     .child(add)
                     .children(reset),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    // GPUI has a `test` of its own.
+    use core::prelude::v1::test;
+
+    #[test]
+    fn a_move_leads_somewhere_or_is_not_offered() {
+        let targets = |index, count| Move::ALL.map(|by| by.target(index, count));
+        assert_eq!(targets(0, 3), [None, Some(1), None, Some(2)]);
+        assert_eq!(targets(1, 3), [Some(0), Some(2), Some(0), Some(2)]);
+        assert_eq!(targets(2, 3), [Some(1), None, Some(0), None]);
+        assert_eq!(targets(0, 1), [None; 4]);
+        assert_eq!(targets(0, 0), [None; 4]);
+        assert_eq!(targets(5, 3), [None; 4], "one that is gone");
+    }
+
+    #[test]
+    fn a_dragged_currency_is_found_where_it_is_now() {
+        let list = ["EUR", "USD", "BTC"].map(str::to_owned);
+        let dragged = |index, entry: &str| DraggedCurrency {
+            index,
+            entry: entry.to_owned(),
+        };
+        assert_eq!(dragged(0, "EUR").landing(3, &list), Some((0, 2)));
+        assert_eq!(dragged(0, "EUR").landing(1, &list), None, "it stays");
+        // The list was changed meanwhile, such as in the palette.
+        assert_eq!(dragged(1, "BTC").landing(0, &list), Some((2, 0)));
+        assert_eq!(dragged(1, "UAH").landing(0, &list), None);
     }
 }

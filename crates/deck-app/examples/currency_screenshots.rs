@@ -8,10 +8,10 @@
 use deck_core::accent::Accent;
 use deck_core::settings::{Appearance, Theme};
 use gpui_kit::base::Root;
-use gpui_kit::test::TestWindowExt as _;
+use gpui_kit::test::{TestEventExt as _, TestWindowExt as _};
 use gpui_kit::{
-    AnyWindowHandle, App, AppContext as _, HeadlessAppContext, Pixels, Render, Size, Window, px,
-    size,
+    AnyWindowHandle, App, AppContext as _, HeadlessAppContext, MouseButton, Pixels, Render, Size,
+    Window, point, px, size,
 };
 use rizzy_deck::assets::Assets;
 use rizzy_deck::pages;
@@ -76,6 +76,7 @@ fn main() -> Outcome {
     currencies(&usual, true)?;
     page(&mut cx, &out, "currency-settings", WINDOW)?;
     page(&mut cx, &out, "currency-settings-narrow", NARROW)?;
+    dragging(&mut cx, &out, "currency-settings-drag")?;
     look(Theme::Light, Accent::Blue)?;
     cx.run_until_parked();
     palette(&mut cx, &out, "currency-light", "25 canadian dollar", &[])?;
@@ -117,6 +118,28 @@ fn palette(
 }
 
 fn page(cx: &mut HeadlessAppContext, out: &Path, name: &str, size: Size<Pixels>) -> Outcome {
+    let window = settings(cx, size)?;
+    save(cx, window, &out.join(format!("{name}.png")))
+}
+
+/// The list while its last currency but one is on the way up.
+fn dragging(cx: &mut HeadlessAppContext, out: &Path, name: &str) -> Outcome {
+    let window = settings(cx, WINDOW)?;
+    cx.update_window(window, |_, window, cx| {
+        let row = |index: usize| window.find(("currency-row", index)).bounds();
+        let (from, to) = (row(4).center(), row(1));
+        let to = point(to.center().x, to.top() + to.size.height * 0.25);
+        window.pointer_move(from, None, cx);
+        window.pointer_down(from, MouseButton::Left, cx);
+        for at in [from + point(px(0.0), px(-9.0)), to] {
+            window.pointer_move(at, Some(MouseButton::Left), cx);
+        }
+    })?;
+    save(cx, window, &out.join(format!("{name}.png")))
+}
+
+/// A window with the settings of currency conversion.
+fn settings(cx: &mut HeadlessAppContext, size: Size<Pixels>) -> Outcome<AnyWindowHandle> {
     let entry = pages::find("settings").ok_or("no settings page")?;
     let mut main = None;
     let window = open(cx, size, |window, cx| {
@@ -131,7 +154,7 @@ fn page(cx: &mut HeadlessAppContext, out: &Path, name: &str, size: Size<Pixels>)
         }
     })?;
     settle(cx, window)?;
-    save(cx, window, &out.join(format!("{name}.png")))
+    Ok(window)
 }
 
 fn open<V: Render>(
