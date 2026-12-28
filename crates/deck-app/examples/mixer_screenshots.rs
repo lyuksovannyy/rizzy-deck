@@ -36,7 +36,8 @@ use rizzy_deck::pages::voice_changer::VoiceChangerPage;
 use rizzy_deck::pages::{self, Page};
 use rizzy_deck::services::headless::{FakeSound, Headless};
 use rizzy_deck::services::{
-    AudioSettings, Backends, ChainTarget, OnConflict, ServiceError, Services, VoiceChanger,
+    AudioSettings, Backends, ChainTarget, OnConflict, ServiceError, ServiceId, Services,
+    VoiceChanger,
 };
 use rizzy_deck::shell::MainWindow;
 use sound::{FakeAudio, RoutesAudio, fill_mixer};
@@ -385,18 +386,41 @@ fn main() -> Result<()> {
     Ok(())
 }
 
-/// The page Voice Changer: with a voice, with shortcuts, and narrow.
+/// The voice in several channels, in the Mixer and on the page Voice Changer: with shortcuts, and narrow.
 fn voice_changer(studio: &mut Studio) -> Result<()> {
-    // Before the page is there, as its switch would be seen halfway.
-    studio.app.services.voice.choose("Demon")?;
+    // Before the page is there, as its switches would be seen halfway.
+    let services = studio.app.services.clone();
+    let voice = &services.voice;
+    voice.choose("Demon")?;
+    for name in ["Soundboard", "Voice Chat"] {
+        let ChainTarget::Channel(channel) = find_channel(&services, name)? else {
+            return Err("a mix".into());
+        };
+        voice.set_on(channel, true)?;
+    }
+    // That of the Mixer, whose strips have the button.
+    let (_page, window) = studio.window(WINDOW)?;
+    studio.shoot(window, "voices")?;
+    studio.close(window)?;
     let (_page, window) = studio.window_at::<VoiceChangerPage>(WINDOW)?;
     studio.shoot(window, "voice-changer")?;
-    bind_voices(&studio.app.services)?;
+    bind_voices(&services)?;
+    // A computer that builds something else meanwhile may not keep up, which is not what this shows.
+    services.diagnostics.clear(ServiceId::Audio, "voice-load");
     studio.shoot(window, "voice-changer-shortcuts")?;
     studio.close(window)?;
     let (_page, window) = studio.window_at::<VoiceChangerPage>(size(px(406.0), px(720.0)))?;
     studio.shoot(window, "voice-changer-narrow")?;
-    studio.close(window)
+    studio.close(window)?;
+    // The other pictures have the voice on the microphone alone.
+    voice.off()?;
+    voice.choose("Demon")?;
+    for (id, _) in voice.channels() {
+        if !voice.microphones().iter().any(|(own, _)| *own == id) {
+            voice.set_on(id, false)?;
+        }
+    }
+    Ok(())
 }
 
 /// The applications and the rules on the page App Router.

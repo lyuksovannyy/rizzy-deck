@@ -161,6 +161,9 @@ One pass on Windows 10 and one on Windows 11, as unit tests cannot tell:
     Screen" and "Scan a QR Code on the Screen" show a message with the same words.
 18. Fixing what you just typed, after switching it on under Settings, Keyboard layout fixing; see
     [below](#fixing-what-you-just-typed).
+19. The voice changer on other channels: with a game on a channel that has a cable, its switch on the page Voice
+    Changer, the button on its strip and Shift+V change its sound, and give it back without a click. On the
+    soundboard it changes what you hear and what a call hears.
 
 ## Fixing what you just typed
 

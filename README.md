@@ -127,9 +127,11 @@ Arch does not start on Debian 13 or Ubuntu 24.04. The script says so, and instal
   effects and the soundboard without choosing anything. Muting your microphone in the system mutes your voice,
   while sounds and routes stay on; a setting silences them with it [8]. The mute button of the call itself
   always silences everything: the deck cannot get around that.
-- **Voice Changer**: a robot, a ghost, a radio and more voices for your microphone, on a page of their own under
-  the Mixer. Each can have a shortcut, and you can hear yourself while you try them. The commands "Toggle Voice
-  Changer on Game" and so on turn it on in other channels of the Mixer as well, with the same voice for all.
+- **Voice Changer**: a robot, a ghost, a radio and more voices, on a page of their own under the Mixer. One voice
+  is for all channels, and each channel of the Mixer has a switch for it: your microphone, a game, a call or the
+  soundboard. It is on the page, and as a button, a menu entry and Shift+V on the strips of the Mixer. The page
+  says where a voice is not heard as you may think, and how much later the sound comes. Each voice can have a
+  shortcut, and you can hear yourself while you try them.
 - **App Router**: which sound goes where, on a page of its own under the Soundboard, with two views.
   - **Routes**: the sound of an application, a microphone or a device sent live to another output, into the
     microphone of another application, or to a virtual microphone with a name of your choice.
