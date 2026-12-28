@@ -659,6 +659,8 @@ fn a_rule_is_made_where_it_belongs(cx: &mut TestAppContext) {
     );
     // What was typed stays when another one is wanted.
     apps.stage.press(cx, "ctrl-n");
+    apps.click(cx, "device-game");
+    assert!(apps.stage.shows(cx, "rule-editor"));
     apps.click(cx, "device-system");
     apps.click(cx, ("rule", 0_usize));
     assert!(apps.has_focus(cx, "rule-name"));

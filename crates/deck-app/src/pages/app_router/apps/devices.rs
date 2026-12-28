@@ -296,6 +296,13 @@ impl Apps {
     }
 
     fn set_open(&mut self, device: &DeviceRef, open: bool, cx: &mut Context<Self>) {
+        let editor = self.editor.as_ref();
+        let is_edited = editor.is_some_and(|e| e.home() == device && e.is_changed());
+        if !open && is_edited {
+            // What was typed would be gone, or out of sight.
+            self.wanted = Some(Place::Editor);
+            return cx.notify();
+        }
         self.section(device, cx).open = open;
         if open {
             // The first of them show that there is something.

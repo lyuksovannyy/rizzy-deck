@@ -83,7 +83,8 @@ impl RuleEditor {
         }
     }
 
-    fn is_changed(&self) -> bool {
+    /// Whether something was typed or chosen that is not saved.
+    pub fn is_changed(&self) -> bool {
         self.draft != self.first
     }
 
