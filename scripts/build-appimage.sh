@@ -90,6 +90,9 @@ LICENSES="$(dirname "$BINARY")/licenses"
 for program in curl file readelf sha256sum; do
   command -v "$program" >/dev/null || fail "$program is missing"
 done
+LOCK="$(sha256sum <"$ROOT/Cargo.lock")"
+grep -qF "Cargo.lock: ${LOCK%% *}" "$LICENSES/third-party.txt" ||
+  fail "the notices in $LICENSES are not of this Cargo.lock. Make them again with: scripts/make-notices.py $LICENSES"
 
 # Prints the path of a tool, after downloading it if need be. Checked every time.
 tool() {

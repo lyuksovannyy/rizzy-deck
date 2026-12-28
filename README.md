@@ -818,14 +818,16 @@ library and some data, whose licenses ask for their notices to come along. Every
 makes it from `Cargo.lock` for each build, with Python 3.8 or later, cargo and nothing else. It is not in the
 repository, because it is another one for each system and version of Rust, and would be out of date after each
 change of `Cargo.lock`. The build scripts, `scripts/setup.sh`, `scripts/setup.ps1` and the workflow run it.
+`scripts/build-tarball.sh` and `scripts/build-appimage.sh` do not: they stop at notices of another `Cargo.lock`.
 
 It fails when a crate has a license that is not on the list at its top, which has those that ask for a notice at
 most: MIT, Apache-2.0, BSD, ISC, Zlib and the like. `scripts/make-notices.py --check` only checks, for all
 systems. Licenses that ask for more are allowed for single crates, and these are in the program:
 
-- **MPL-2.0:** the crates of [Symphonia](https://github.com/pdeljanov/Symphonia), which decode sounds for the
-  soundboard, and `option-ext`. The license covers their own files only. Whoever passes the program on has to say
-  where their source is, as `third-party.txt` does, and has to publish changes to them.
+- **MPL-2.0:** the crates of [Symphonia](https://github.com/pdeljanov/Symphonia), and
+  [symphonia-opus](https://github.com/jiztastamablastamarang/symphonia-opus) by Yevhen Bilyk, which decode sounds
+  for the soundboard, and `option-ext`. The license covers their own files only. Whoever passes the program on
+  has to say where their source is, as `third-party.txt` does, and has to publish changes to them.
 - **LGPL-2.1-or-later, on Linux:** some descriptions of KDE's Wayland protocols in `wayland-protocols-plasma` and
   `wayland-protocols-misc`, and `crates/deck-input/protocols/fake-input.xml`. The names and numbers of messages
   are generated from them. `third-party.txt` has the license and the source.

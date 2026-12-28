@@ -110,6 +110,14 @@ if [[ -f "$LICENSES/third-party.txt" ]]; then
   for file in "$LICENSES"/*; do
     put 644 "$file" "$NOTICES/$(basename "$file")"
   done
+  # In a checkout, the program may be newer than its notices. That one was unpacked from elsewhere is possible, too.
+  if [[ -n "$ROOT" ]] && command -v sha256sum >/dev/null; then
+    LOCK="$(sha256sum <"$ROOT/Cargo.lock")"
+    grep -qF "Cargo.lock: ${LOCK%% *}" "$LICENSES/third-party.txt" || {
+      echo "note: the notices in $LICENSES are not of the Cargo.lock here. If you built the program from" >&2
+      echo "it, make them again with scripts/make-notices.py before you pass the program on to others." >&2
+    }
+  fi
 else
   # Of a program that was built or copied by hand. Those of an older one would be wrong. What this project
   # has of its own can still come along.

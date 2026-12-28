@@ -23,7 +23,7 @@ CHECKS=0
 CASE=""
 mkdir "$BIN"
 
-for tool in bash env sed grep head tr cat dirname mkdir rm rmdir mktemp basename cmp cp cut install mv chmod sleep; do
+for tool in bash env sed grep head tr cat dirname mkdir rm rmdir mktemp basename cmp cp cut install mv chmod sleep sha256sum; do
   ln -s "$(command -v "$tool")" "$BIN/$tool"
 done
 
@@ -655,7 +655,14 @@ grep -qF "Exec=\"$WORK/prefix dir/bin/rizzy-deck\"" \
   "$WORK/prefix dir/share/applications/rizzy-deck.desktop" || problem "the entry has another program"
 CHECKS=$((CHECKS + 1))
 diff -r "$WORK/target/release/licenses" "$PLACED" || problem "the notices are not those beside the program"
+expect "are not of the Cargo.lock here"
 refute "do not pass it on"
+LOCK="$(sha256sum <"$ROOT/Cargo.lock")"
+CRATES="Cargo.lock: ${LOCK%% *}"
+notices "$WORK/target/release" "$CRATES"
+place --install --yes
+expect_code 0
+refute "are not of the Cargo.lock here"
 CASE="installing twice"
 place --install --yes
 expect_code 0
@@ -716,7 +723,11 @@ ARCHIVE="$WORK/rizzy-deck-9-linux-x86_64"
 CHECKS=$((CHECKS + 1))
 if "$ROOT/scripts/build-tarball.sh" "$READY" "$ARCHIVE.tar.gz" >"$OUT" 2>&1; then problem "packed without notices"; fi
 expect "there are no notices in"
-notices "$(dirname "$READY")" crates
+notices "$(dirname "$READY")" "Cargo.lock: of older crates"
+CHECKS=$((CHECKS + 1))
+if "$ROOT/scripts/build-tarball.sh" "$READY" "$ARCHIVE.tar.gz" >"$OUT" 2>&1; then problem "packed with old notices"; fi
+expect "are not of this Cargo.lock"
+notices "$(dirname "$READY")" "$CRATES"
 "$ROOT/scripts/build-tarball.sh" "$READY" "$ARCHIVE.tar.gz" >"$OUT" 2>&1 || problem "build-tarball.sh failed"
 tar --extract --file "$ARCHIVE.tar.gz" --directory "$WORK"
 archive() { # arguments of install.sh
@@ -729,7 +740,7 @@ CHECKS=$((CHECKS + 5))
 [[ "$("$WORK/unpacked/.local/bin/rizzy-deck")" == "rizzy-deck 9" ]] || problem "the program is not there"
 [[ "$(find "$WORK/unpacked" -type f | wc -l)" == 6 ]] || problem "not six files"
 CHECKS=$((CHECKS + 1))
-[[ "$(cat "$WORK/unpacked/.local/share/licenses/rizzy-deck/third-party.txt")" == crates ]] || problem "no notices"
+[[ "$(cat "$WORK/unpacked/.local/share/licenses/rizzy-deck/third-party.txt")" == "$CRATES" ]] || problem "no notices"
 archive
 expect "nothing was changed"
 archive --uninstall

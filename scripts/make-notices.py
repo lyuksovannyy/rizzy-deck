@@ -21,6 +21,7 @@ Needs Python 3.8 or later, cargo and rustc, and nothing from PyPI.
 
 import argparse
 import fnmatch
+import hashlib
 import json
 import os
 import re
@@ -34,6 +35,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 TEXTS = ROOT / "packaging/licenses/texts"
 FILES = ROOT / "packaging/licenses/files.txt"
+LOCK = ROOT / "Cargo.lock"
 GENERATED = "third-party.txt"
 RUST = "rust-standard-library.html"
 
@@ -77,7 +79,25 @@ ALLOWED = (
 Copyleft = namedtuple("Copyleft", "crates means")
 COPYLEFT = {
     "MPL-2.0": Copyleft(
-        ("symphonia", "symphonia-*", "option-ext"),
+        (
+            "symphonia",
+            "symphonia-bundle-flac",
+            "symphonia-bundle-mp3",
+            "symphonia-codec-aac",
+            "symphonia-codec-adpcm",
+            "symphonia-codec-alac",
+            "symphonia-codec-pcm",
+            "symphonia-codec-vorbis",
+            "symphonia-common",
+            "symphonia-core",
+            "symphonia-format-isomp4",
+            "symphonia-format-mkv",
+            "symphonia-format-ogg",
+            "symphonia-format-riff",
+            "symphonia-metadata",
+            "symphonia-opus",  # by someone else than the others, in a repository of its own
+            "option-ext",
+        ),
         "The Mozilla Public License covers the files of these crates and nothing else, so Rizzy Deck stays under\n"
         "the MIT license. Whoever passes the program on has to say where the source of the crates is, which is\n"
         "below. They are used unchanged. Changed files of theirs would have to be published under the same license.",
@@ -216,9 +236,7 @@ def recognize(text):
 
 
 def is_allowed(name, crate):
-    return name in ALLOWED or (
-        name in COPYLEFT and any(fnmatch.fnmatchcase(crate, pattern) for pattern in COPYLEFT[name].crates)
-    )
+    return name in ALLOWED or (name in COPYLEFT and crate in COPYLEFT[name].crates)
 
 
 def rank(name):
@@ -401,8 +419,9 @@ class Notices:
         except Problem:
             return  # Not a license, but a text about the tags.
         for name in min(choices, key=lambda choice: sum(not is_allowed(name, crate.name) for name in choice)):
-            # Others than copyleft are in the files of the crate, or the crate would break its own license.
-            if COPYLEFT_NAMES.match(name) and name not in self.licenses[crate]:
+            # Those in ALLOWED only ask for their notice, which is in the files of the crate, or the crate would
+            # break its own license. Any other has to be looked at.
+            if name not in ALLOWED and name not in self.licenses[crate]:
                 self.judge(crate, name, path)
                 self.licenses[crate].append(name)
 
@@ -425,8 +444,8 @@ class Notices:
 
     # ------------------------------------------------------------ the file
 
-    def write(self, target):
-        """The content of third-party.txt."""
+    def write(self, target, lock):
+        """The content of third-party.txt. `lock` is the sum of Cargo.lock."""
         out = []
         line = out.append
 
@@ -444,6 +463,8 @@ class Notices:
         line(f"parts of the {len(self.crates)} packages below. Their licenses ask for these notices. The other files beside this")
         line(f"one are about Rust's standard library ({RUST}), and about data in the program.")
         line("scripts/make-notices.py made this file; do not change it by hand.")
+        # The scripts that make packages look for it, so that no notices of older crates get into one.
+        line(f"SHA-256 of its Cargo.lock: {lock}")
 
         by_license = defaultdict(list)
         for crate in self.crates:
@@ -586,7 +607,8 @@ def main(arguments=None):
     if (options.folder / GENERATED).exists():
         (options.folder / GENERATED).unlink()
     target = options.target or host()
-    text = collect(target).write(target)
+    # cargo is asked with --locked, so it does not change the file.
+    text = collect(target).write(target, hashlib.sha256(LOCK.read_bytes()).hexdigest())
     rust = Path(ask("rustc", "--print", "sysroot").strip(), "share/doc/rust/COPYRIGHT-library.html")
     if not rust.is_file():
         raise Problem(f"Rust's own notices are missing: {rust}. The Rust of rustup (https://rustup.rs) has them.")

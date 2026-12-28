@@ -21,6 +21,11 @@ LICENSES="$(dirname "$1")/licenses"
   echo "error: there are no notices in $LICENSES. Make them with: scripts/make-notices.py $LICENSES" >&2
   exit 1
 }
+LOCK="$(sha256sum <"$ROOT/Cargo.lock")"
+grep -qF "Cargo.lock: ${LOCK%% *}" "$LICENSES/third-party.txt" || {
+  echo "error: the notices in $LICENSES are not of this Cargo.lock. Make them again with: scripts/make-notices.py $LICENSES" >&2
+  exit 1
+}
 
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT

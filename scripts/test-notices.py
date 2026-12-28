@@ -4,6 +4,7 @@
     scripts/test-notices.py
 """
 
+import hashlib
 import importlib.util
 import json
 import os
@@ -123,7 +124,7 @@ class Crates(Made):
     def test_notices_are_always_kept(self):
         self.crate("noted", "MIT OR Apache-2.0", {"LICENSE": mit("N"), "NOTICE": "Made by N.", "COPYRIGHT": APACHE})
         self.assertEqual({text.where for text in self.collect().texts}, {"LICENSE", "NOTICE", "COPYRIGHT"})
-        self.assertIn("Made by N.", self.collect().write("a-system"))
+        self.assertIn("Made by N.", self.collect().write("a-system", "a-sum"))
 
     def test_a_license_that_is_not_on_the_list(self):
         for license in ("GPL-3.0-or-later", "AGPL-3.0-only", "LGPL-2.1-only", "MPL-2.0", "SSPL-1.0", "Made-up-1.0"):
@@ -136,13 +137,16 @@ class Crates(Made):
         self.assertIn("copyleft", " ".join(self.collect().problems))
 
     def test_copyleft_is_allowed_for_named_crates_and_shown(self):
-        self.crate("symphonia-codec-made-up", "MPL-2.0", {"LICENSE": MPL})
+        self.crate("symphonia-opus", "MPL-2.0", {"LICENSE": MPL})
         made = self.collect()
         self.assertEqual(made.problems, [])
-        text = made.write("a-system")
-        self.assertLess(text.index("MPL-2.0: symphonia-codec-made-up 1.0.0"), text.index("Packages by license"))
-        self.assertIn(
-            "https://static.crates.io/crates/symphonia-codec-made-up/symphonia-codec-made-up-1.0.0.crate", text)
+        text = made.write("a-system", "a-sum")
+        self.assertLess(text.index("MPL-2.0: symphonia-opus 1.0.0"), text.index("Packages by license"))
+        self.assertIn("https://static.crates.io/crates/symphonia-opus/symphonia-opus-1.0.0.crate", text)
+
+    def test_copyleft_is_not_allowed_for_a_crate_with_a_name_like_those(self):
+        self.crate("symphonia-made-up", "MPL-2.0", {"LICENSE": MPL})
+        self.assertIn("symphonia-made-up 1.0.0: MPL-2.0 (MPL-2.0) is copyleft", " ".join(self.collect().problems))
 
     def test_licenses_that_cargo_toml_does_not_name(self):
         self.crate("hidden", "MIT", {"LICENSE": mit("H"), "vendor/lib/COPYING": GPL})
@@ -153,6 +157,13 @@ class Crates(Made):
         self.assertIn("hidden 1.0.0: GPL-2.0 (vendor/lib/COPYING) is copyleft", made.problems[0])
         self.assertIn("tagged 1.0.0: LGPL-2.1-or-later (api.xml) is copyleft", made.problems[1])
         self.assertEqual(self.licenses(made, "fonts"), ["MIT", "OFL-1.1"])
+
+    def test_a_tag_with_a_license_that_is_not_on_the_list(self):
+        for tag in ("BUSL-1.1", "LicenseRef-Shop"):
+            self.packages = []
+            self.crate("tagged", "MIT", {"LICENSE": mit("T"), "a.c": f"/* SPDX-License-Identifier: {tag} */"})
+            self.assertEqual(len(self.collect().problems), 1, tag)
+            self.assertIn(f"tagged 1.0.0: {tag} (a.c) is not on the list", self.collect().problems[0])
 
     def test_what_is_only_for_tests_does_not_count(self):
         self.crate("tested", "MIT", {"LICENSE": mit("T"), "tests/data/LICENSE": GPL, "benches/COPYING": GPL})
@@ -188,7 +199,7 @@ class Crates(Made):
     def test_the_same_text_is_there_once(self):
         self.crate("a", "MIT", {"LICENSE": mit("Same")})
         self.crate("b", "MIT", {"LICENSE": mit("Same").replace("\n", "\r\n")})
-        text = self.collect().write("a-system")
+        text = self.collect().write("a-system", "a-sum")
         self.assertEqual(text.count("Copyright (c) Same"), 1)
         self.assertIn("a 1.0.0 (LICENSE)\nb 1.0.0 (LICENSE)\n", text)
         self.assertIn("https://crates.io/crates/a/1.0.0", text)
@@ -200,7 +211,7 @@ class Crates(Made):
         entry = struct.pack("<I", 1) + string(mit("Syntax")) + string("syntaxes/Some/LICENSE")
         packed = zlib.compress(struct.pack("<Q", 1) + entry + struct.pack("<Q", 0))
         self.crate("two-face", "MIT", {"LICENSE": mit("Two"), "generated/acknowledgements_full.bin": packed})
-        self.assertIn("two-face 1.0.0 (syntaxes/Some/LICENSE)", self.collect().write("a-system"))
+        self.assertIn("two-face 1.0.0 (syntaxes/Some/LICENSE)", self.collect().write("a-system", "a-sum"))
         self.packages[0]["manifest_path"] = str(self.folder / "x/Cargo.toml")
         (self.folder / "x/generated").mkdir(parents=True)
         (self.folder / "x/generated/acknowledgements_full.bin").write_bytes(packed[:-20])
@@ -241,7 +252,10 @@ class Program(Made):
         names = {name for name, _ in notices.own_files()} | {"third-party.txt", "rust-standard-library.html"}
         self.assertEqual({path.name for path in self.out.iterdir()}, names)
         self.assertIn("songs-notice.txt", names)
-        self.assertIn("This build for a-system", (self.out / "third-party.txt").read_text())
+        text = (self.out / "third-party.txt").read_text()
+        self.assertIn("This build for a-system", text)
+        # build-tarball.sh and build-appimage.sh look for this.
+        self.assertIn(f"Cargo.lock: {hashlib.sha256(notices.LOCK.read_bytes()).hexdigest()}\n", text)
         log = (self.folder / "log").read_text()
         self.assertIn("--locked --filter-platform a-system", log)
         self.assertIn("--edges normal", log)
