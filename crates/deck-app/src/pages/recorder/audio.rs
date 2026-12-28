@@ -4,7 +4,7 @@ use super::heard_twice::Program;
 use super::meters::{MeterView, VALUE};
 use super::text::{MAX_DB, MIN_DB, decibels, from_db, to_db};
 use super::widgets::{Titled as _, hint, icon_button, line, reveal};
-use super::{RecorderPage, Tab, View};
+use super::{RecorderPage, Tab};
 use crate::services::DiscordChannels;
 use crate::theme::{ActiveTokens as _, radius, text, u};
 use crate::ui::{EntryMenu as _, ROW_INSET, does, icon};
@@ -75,10 +75,7 @@ impl RecorderPage {
 
     /// Listens to the tracks while they are on the screen.
     pub(super) fn follow_meters(&mut self, cx: &mut Context<Self>) {
-        let is_seen = self.is_shown
-            && self.view == View::Studio
-            && self.tab == Tab::Audio
-            && !self.is_split();
+        let is_seen = self.is_shown && self.tab == Tab::Audio && !self.is_split();
         if !is_seen || self.recorder.is_err() {
             self.audio.meters.clear();
             return;

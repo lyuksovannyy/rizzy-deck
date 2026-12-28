@@ -22,10 +22,11 @@ use gpui_kit::{
 use playing::Made;
 use rizzy_deck::pages::Page;
 use rizzy_deck::pages::app_router::AppRouterPage;
+use rizzy_deck::pages::media::MediaPage;
+use rizzy_deck::pages::media::player::RecordingPlayer;
 use rizzy_deck::pages::mixer::MixerPage;
 use rizzy_deck::pages::radial::RadialPage;
-use rizzy_deck::pages::recorder::player::RecordingPlayer;
-use rizzy_deck::pages::recorder::{RecorderPage, Tab as Panel, View};
+use rizzy_deck::pages::recorder::{RecorderPage, Tab as Panel};
 use rizzy_deck::pages::settings::SettingsPage;
 use rizzy_deck::pages::soundboard::SoundboardPage;
 use rizzy_deck::services::headless::{FakeSound, Headless, settle};
@@ -194,7 +195,7 @@ fn mixer<'a>(app: &mut Headless, cx: &'a mut TestAppContext) -> Hand<'a, MixerPa
     let hand = Hand::<MixerPage>::open(app, cx);
     let page = hand.page.clone();
     settle(hand.cx, "the channels", |cx| {
-        audio.config().is_ok_and(|now| now.channels.len() >= 7)
+        audio.config().is_ok_and(|now| now.channels.len() >= 8)
             && page.read_with(cx, |page, cx| page.channels().read(cx).strips().len() >= 7)
     });
     hand
@@ -273,11 +274,15 @@ fn a_turn_stays_with_what_it_began_on(cx: &mut TestAppContext) {
 
     // The page scrolls, and a fader comes under the pointer.
     hand.turn_at(on_game, -1.0, Modifiers::default());
-    let (on_game, on_music) = (at(&mut hand, game), at(&mut hand, music));
+    let on_game = at(&mut hand, game);
     hand.wait(soon);
     hand.turn_at(on_game, -1.0, ctrl());
     hand.assert_value(game, 0.0);
     hand.wait(LATER);
+    // That still belonged to the page, whose strips do not fit, so they went on.
+    let now = at(&mut hand, game);
+    assert!(now.x < on_game.x, "{now:?} after {on_game:?}");
+    let (on_game, on_music) = (now, at(&mut hand, music));
     hand.turn_at(on_game, -1.0, ctrl());
     hand.assert_value(game, -1.0);
     // The pointer goes on to the next one.
@@ -606,7 +611,7 @@ fn player<'a>(
     folder: &Path,
     app: &mut Headless,
     cx: &'a mut TestAppContext,
-) -> Hand<'a, RecorderPage> {
+) -> Hand<'a, MediaPage> {
     let made = Made {
         videos: &[("Wide", (1920, 1080)), ("Left", (1920, 1080))],
         sounds: &["Microphone", "Music"],
@@ -619,14 +624,12 @@ fn player<'a>(
     });
     let backends = app.backends();
     app.run(backends).unwrap();
-    let mut hand = Hand::<RecorderPage>::open(app, cx);
-    let page = hand.page.clone();
-    page.update(hand.cx, |page, cx| page.show(View::Recordings, cx));
+    let mut hand = Hand::<MediaPage>::open(app, cx);
     hand.wait_for_pictures();
     hand
 }
 
-impl Hand<'_, RecorderPage> {
+impl Hand<'_, MediaPage> {
     fn wait_for_pictures(&mut self) {
         let (window, page) = (self.window, self.page.clone());
         settle(self.cx, "the first pictures", |cx| {
@@ -723,7 +726,7 @@ fn the_effects_on_a_recording_go_by_what_they_show(cx: &mut TestAppContext) {
     // Whole, two videos, then the sounds.
     hand.act(|window, cx| window.click(("effect", 3_usize), cx));
     hand.check("Volume", 1.0);
-    let volume = |hand: &Hand<RecorderPage>| {
+    let volume = |hand: &Hand<MediaPage>| {
         hand.ask(|player| player.edit().track("Microphone").sound.volume_db)
     };
     assert_eq!(volume(&hand), -2.0);
@@ -937,12 +940,12 @@ fn the_player_goes_by_a_second_a_decibel_and_a_percent(cx: &mut TestAppContext) 
     let mut app = Headless::prepare(folder.path()).unwrap();
     let mut hand = player(folder.path(), &mut app, cx);
     let page = hand.page.clone();
-    let position = |hand: &Hand<RecorderPage>| {
+    let position = |hand: &Hand<MediaPage>| {
         page.read_with(hand.cx, |page, cx| {
             page.recording_player().unwrap().read(cx).position()
         })
     };
-    let settle_at = |hand: &mut Hand<RecorderPage>, millis: u64| {
+    let settle_at = |hand: &mut Hand<MediaPage>, millis: u64| {
         let wanted = Duration::from_millis(millis);
         settle(hand.cx, &format!("{wanted:?}"), |cx| {
             let position = page.read_with(cx, |page, cx| {

@@ -59,6 +59,25 @@ to the destination, which adds some tens of milliseconds, and only while the dec
   cable, so this needs a second one. The route says so when there is none.
 - The microphone that a program keeps besides goes into the same cable, once, and the volume and the mute of a
   route are not for it. To try: mute a route into a call, and talk.
+- The strip App Router in the Mixer has one level and mute for all routes. The deck applies them where it plays
+  each route, so they work without a cable. To try: move that fader with a program on a second output, then mute
+  it, start the deck again, and hear nothing until the strip is unmuted.
+- The effects of that strip are for every route. The deck applies them between the volume of the route and the
+  level of the strip, so they need nothing and add no delay but their own. The microphone that a program keeps
+  besides has none of them. To try: add a delay with that program playing, hear the echo on the second output and
+  not on the first, switch the effects off and on without a gap, and mute the strip while an echo sounds.
+
+## Rules for applications
+
+On the page App Router, view Apps, each device shows its rules. A rule moves the whole program, and needs an
+installed cable for its channel. Windows does not tell the media role of a sound, and cannot send a program to
+several devices by a rule: a rule that asks for that says so on its tile. To try: a rule for Steam and what it
+starts, with a game; "Started by Steam" beside the game; the tile of the rule says that it plays.
+
+A new installation has the default rules on: launchers and their games, browsers, music and calls go to their
+channels, as far as those have a cable. They know a program by its file, such as `GalaxyClient.exe`. The list is
+`crates/deck-routing/data/default-rules.toml`, and its names for Windows were looked up, not seen. To try: each
+program of the list that is installed, and whether its tile says "Default, plays".
 
 ## The system microphone
 
@@ -156,6 +175,9 @@ One pass on Windows 10 and one on Windows 11, as unit tests cannot tell:
     nothing. The result as a notification while a game is in front, and opening the song in each music provider.
 19. Fixing what you just typed, after switching it on under Settings, Keyboard layout fixing; see
     [below](#fixing-what-you-just-typed).
+19. The voice changer on other channels: with a game on a channel that has a cable, its switch on the page Voice
+    Changer, the button on its strip and Shift+V change its sound, and give it back without a click. On the
+    soundboard it changes what you hear and what a call hears.
 
 ## Fixing what you just typed
 

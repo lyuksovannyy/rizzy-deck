@@ -590,7 +590,7 @@ mod tests {
                 }},
             })]);
             let graph = objects.graph();
-            let decision = decide(&graph, &Default::default(), &rules, own, |_, _| {
+            let decision = decide(&graph, &Default::default(), &rules, &[], own, |_, _| {
                 Some(NodeId(9))
             });
             decision.planned.len()

@@ -194,7 +194,12 @@ fn the_chain_never_allocates_or_frees() {
                 _ => {}
             }
             block.copy_from_slice(&source);
-            made += allocations(|| chain.process(&mut block));
+            // Some of the time nobody hears it.
+            let rests = i % 3 == 0 && (4..16).contains(&step);
+            made += allocations(|| match rests {
+                true => chain.rest(&mut block),
+                false => chain.process(&mut block),
+            });
             assert!(block.iter().all(|x| x.is_finite()), "{}", preset.name);
         }
         analyzer.update(0.2);

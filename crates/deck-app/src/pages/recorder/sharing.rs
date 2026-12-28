@@ -2,8 +2,9 @@
 //! after one of these was pressed; [`crate::services::Media`] sees to that.
 
 use super::RecorderPage;
+use super::controls::unanswered;
 use super::text::{item_name, sentence, source_icon};
-use crate::services::{Media, Sharing, Use, pictures_of};
+use crate::services::{Media, Sharing, Use};
 use deck_capture::NotShared;
 use deck_macos::Permission;
 use deck_recorder::{ItemId, SceneItem, SourceSpec};
@@ -164,13 +165,7 @@ impl RecorderPage {
             Use::Camera => self.camera_scene(),
             Use::Recording | Use::Replay => self.scene(),
         };
-        let used = pictures_of(what, &self.setup, scene, &self.settings).into_iter();
-        used.map(|(_, source)| source)
-            .filter(|source| {
-                let media = self.media();
-                media.sharing(source) == Sharing::NotChosen && !media.is_asking(source)
-            })
-            .collect()
+        unanswered(self.media(), what, &self.setup, scene, &self.settings)
     }
 
     /// Asks once for everything that a button uses and nobody has chosen anything for. Never for what is

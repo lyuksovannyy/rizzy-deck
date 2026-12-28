@@ -1,11 +1,11 @@
 //! The videos and sounds of a recording: which are shown and heard, how loud, and their files.
 
-use super::super::studio::main_width;
-use super::super::text::{bytes, sentence, track_kind};
-use super::super::widgets::{PANEL_INSET, icon_button};
 use super::actions::{Entry, Offer, opening, own};
 use super::effects::{Control, Tab, Target};
 use super::{RecordingPlayer, Standing};
+use crate::pages::recorder::studio::main_width;
+use crate::pages::recorder::text::{bytes, sentence, track_kind};
+use crate::pages::recorder::widgets::{PANEL_INSET, icon_button};
 use crate::theme::{ActiveTokens as _, text, u};
 use crate::ui::{SteadyTooltip as _, icon, number};
 use deck_recorder::takes::{MAX_DB, Part, ProblemWith, SILENT_DB, Sound, Tile, TrackView};

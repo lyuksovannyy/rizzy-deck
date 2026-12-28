@@ -1,9 +1,9 @@
 //! The time, the buttons for playing, the layout and the volume.
 
-use super::super::text::clock;
-use super::super::widgets::{Titled as _, icon_button};
 use super::RecordingPlayer;
 use super::keys::{Press, hint};
+use crate::pages::recorder::text::clock;
+use crate::pages::recorder::widgets::{Titled as _, icon_button};
 use crate::theme::{ActiveTokens as _, text, u};
 use crate::ui::{SteadyTooltip as _, percent};
 use deck_recorder::takes::{LayoutMode, Seek};

@@ -3,9 +3,9 @@
 use super::discord;
 use super::master::{self, Master, MasterState, OpenEffects, stream_of};
 use super::meter::MeterView;
-use super::strip::{
-    self, Strip, StripEvent, StripState, active_effects, input_icon, source_name, sources,
-};
+use super::router_strip::RouterStrip;
+use super::strip::{self, Strip, StripState, active_effects, input_icon, source_name, sources};
+use super::strip_parts::{OfChannel as _, Place, StripEvent};
 use super::widgets::report;
 use crate::bridge;
 use crate::pages::recorder::heard_twice;
@@ -39,10 +39,44 @@ const GAP: f32 = 4.0;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ShowEffects(pub ChainTarget);
 
+/// One of the strips that stand beside each other.
+#[derive(Clone)]
+enum AnyStrip {
+    /// A channel in the mixes.
+    Channel(Entity<Strip>),
+    /// That of the routes.
+    Router(Entity<RouterStrip>),
+}
+
+impl AnyStrip {
+    fn id(&self, cx: &App) -> ChannelId {
+        match self {
+            Self::Channel(strip) => strip.read(cx).id(),
+            Self::Router(strip) => strip.read(cx).id(),
+        }
+    }
+
+    fn focus_handle(&self, cx: &App) -> FocusHandle {
+        match self {
+            Self::Channel(strip) => strip.focus_handle(cx),
+            Self::Router(strip) => strip.focus_handle(cx),
+        }
+    }
+
+    fn element(self) -> AnyElement {
+        match self {
+            Self::Channel(strip) => strip.into_any_element(),
+            Self::Router(strip) => strip.into_any_element(),
+        }
+    }
+}
+
 /// The strips of the mixer.
 pub struct Channels {
     services: Services,
     strips: Vec<Entity<Strip>>,
+    /// The one of the routes, unless the user hides it.
+    router: Option<Entity<RouterStrip>>,
     masters: [Entity<Master>; MixId::COUNT],
     /// Which channel gets the keyboard once it exists.
     wanted_focus: Option<ChannelId>,
@@ -55,7 +89,9 @@ pub struct Channels {
     /// page opens above them counts, so only the layout knows it.
     is_low: bool,
     scroll: ScrollHandle,
-    /// Reads the levels while somebody looks.
+    /// Whether somebody looks.
+    live: bool,
+    /// Reads the levels meanwhile.
     levels: Option<Task<()>>,
     /// How often it was drawn, for tests and measurements.
     pub renders: usize,
@@ -84,6 +120,7 @@ impl Channels {
         let mut this = Self {
             services,
             strips: Vec::new(),
+            router: None,
             masters,
             wanted_focus: None,
             focused: None,
@@ -91,6 +128,7 @@ impl Channels {
             width: 0.0,
             is_low: false,
             scroll: ScrollHandle::new(),
+            live: false,
             levels: None,
             renders: 0,
         };
@@ -98,9 +136,25 @@ impl Channels {
         this
     }
 
-    /// The strips, in order.
+    /// The strips of the channels that are in the mixes, in order.
     pub fn strips(&self) -> &[Entity<Strip>] {
         &self.strips
+    }
+
+    /// The strip of the routes, unless the user hides it.
+    pub fn router(&self) -> Option<&Entity<RouterStrip>> {
+        self.router.as_ref()
+    }
+
+    /// All strips, in order.
+    fn list(&self, cx: &App) -> Vec<AnyStrip> {
+        let strips = self.strips.iter().cloned();
+        let mut list: Vec<AnyStrip> = strips.map(AnyStrip::Channel).collect();
+        if let Some(router) = &self.router {
+            let at = router.read(cx).place().index.min(list.len());
+            list.insert(at, AnyStrip::Router(router.clone()));
+        }
+        list
     }
 
     /// The mixes, in the order of [`MixId::ALL`].
@@ -130,18 +184,23 @@ impl Channels {
 
     /// Gives the keyboard to the first channel or to the last one, if there is any.
     pub fn enter(&mut self, at_last: bool, cx: &mut Context<Self>) {
+        let list = self.list(cx);
         let strip = match at_last {
-            true => self.strips.last(),
-            false => self.strips.first(),
+            true => list.last(),
+            false => list.first(),
         };
         if let Some(strip) = strip {
-            self.wanted_focus = Some(strip.read(cx).id());
+            self.wanted_focus = Some(strip.id(cx));
             cx.notify();
         }
     }
 
     /// Reads the levels from now on, or stops.
     pub fn set_live(&mut self, live: bool, cx: &mut Context<Self>) {
+        self.live = live;
+        if let Some(router) = &self.router {
+            router.update(cx, |router, cx| router.set_live(live, cx));
+        }
         if !live {
             self.levels = None;
         } else if self.levels.is_none() {
@@ -199,21 +258,28 @@ impl Channels {
 
     fn refresh_strips(&mut self, config: &MixerConfig, cx: &mut Context<Self>) {
         let mixer = self.services.audio.mixer().ok();
-        // The one of the routes has no faders for the mixes, so it is not a strip like these.
-        let channels = config.channels.iter();
-        let channels: Vec<&ChannelConfig> = channels.filter(|c| !c.source.is_outside()).collect();
-        let count = channels.len();
-        let order: Vec<ChannelId> = self
-            .strips
-            .iter()
+        let shown = config.channels.iter().enumerate();
+        let shown: Vec<_> = shown.filter(|(_, channel)| !channel.hidden).collect();
+        let places = Place::of(&shown.iter().map(|(at, _)| *at).collect::<Vec<_>>());
+        let ids = |this: &Self, cx: &App| -> Vec<ChannelId> {
+            this.list(cx).iter().map(|strip| strip.id(cx)).collect()
+        };
+        let before = ids(self, cx);
+        let order: Vec<ChannelId> = (self.strips.iter())
             .map(|strip| strip.read(cx).id())
             .collect();
         let soloed = config.channels.iter().any(|channel| channel.solo);
         let sounds: SoundboardSettings = self.services.settings.get();
         let volumes = [sounds.monitor_volume, sounds.microphone_volume];
         let volumes = volumes.map(|volume| volume * sounds.volume);
-        let mut strips = Vec::with_capacity(count);
-        for (index, channel) in channels.iter().copied().enumerate() {
+        let chosen_voice = SharedString::from(self.services.voice.chosen());
+        let mut strips = Vec::with_capacity(shown.len());
+        let mut router = None;
+        for ((_, channel), place) in shown.into_iter().zip(places) {
+            if channel.source.is_outside() {
+                router = Some(self.router_strip(channel, place, cx));
+                continue;
+            }
             let route = self.services.audio.app_channel(channel.id);
             let stream = mixer
                 .as_ref()
@@ -227,10 +293,11 @@ impl Channels {
                 volumes: channel.source.is_split().then_some(volumes),
                 source: self.source_of(channel, route.as_deref(), mixer.as_ref()),
                 effects: active_effects(&self.services, ChainTarget::Channel(channel.id)),
+                voice: self.services.voice.voice_in(channel.id),
+                chosen_voice: chosen_voice.clone(),
                 stream: stream.unwrap_or_default(),
                 config: channel.clone(),
-                index,
-                count,
+                place,
                 route,
             };
             let known = order.iter().position(|id| *id == channel.id);
@@ -243,17 +310,44 @@ impl Channels {
                 None => {
                     let narrow = self.narrow;
                     let strip = cx.new(|cx| Strip::new(state, narrow, cx));
-                    cx.subscribe(&strip, Self::on_strip).detach();
+                    cx.subscribe(&strip, |this, strip, event, cx| {
+                        let id = strip.read(cx).id();
+                        this.on_strip(id, *event, cx);
+                    })
+                    .detach();
                     strip
                 }
             });
         }
-        let changed = order.len() != count
-            || (order.iter().zip(&channels)).any(|(id, channel)| *id != channel.id);
         self.strips = strips;
-        if changed {
+        self.router = router;
+        if ids(self, cx) != before {
             cx.notify();
         }
+    }
+
+    /// The strip of the routes with this channel: the one there is, or a new one.
+    fn router_strip(
+        &self,
+        channel: &ChannelConfig,
+        place: Place,
+        cx: &mut Context<Self>,
+    ) -> Entity<RouterStrip> {
+        let known = self.router.as_ref();
+        if let Some(router) = known.filter(|router| router.read(cx).id() == channel.id) {
+            let channel = channel.clone();
+            router.update(cx, |router, cx| router.set_channel(channel, place, cx));
+            return router.clone();
+        }
+        let (narrow, live) = (self.narrow, self.live);
+        let router = cx.new(|cx| RouterStrip::new(channel.clone(), place, narrow, cx));
+        router.update(cx, |router, cx| router.set_live(live, cx));
+        cx.subscribe(&router, |this, router, event, cx| {
+            let id = router.read(cx).id();
+            this.on_strip(id, *event, cx);
+        })
+        .detach();
+        router
     }
 
     fn source_of(
@@ -280,19 +374,19 @@ impl Channels {
         }
     }
 
-    fn on_strip(&mut self, strip: Entity<Strip>, event: &StripEvent, cx: &mut Context<Self>) {
-        match *event {
+    fn on_strip(&mut self, id: ChannelId, event: StripEvent, cx: &mut Context<Self>) {
+        match event {
             StripEvent::OpenEffects => {
-                let target = ChainTarget::Channel(strip.read(cx).id());
-                cx.emit(ShowEffects(target));
+                cx.emit(ShowEffects(ChainTarget::Channel(id)));
             }
             StripEvent::Rearranged => self.refresh(cx),
             StripEvent::FocusStep(by) => {
-                let Some(at) = self.strips.iter().position(|other| *other == strip) else {
+                let list = self.list(cx);
+                let Some(at) = list.iter().position(|strip| strip.id(cx) == id) else {
                     return;
                 };
-                let to = at.saturating_add_signed(by).min(self.strips.len() - 1);
-                self.wanted_focus = Some(self.strips[to].read(cx).id());
+                let to = at.saturating_add_signed(by).min(list.len() - 1);
+                self.wanted_focus = Some(list[to].id(cx));
                 cx.notify();
             }
         }
@@ -347,6 +441,9 @@ impl Channels {
         self.narrow = narrow;
         for strip in &self.strips {
             strip.update(cx, |strip, cx| strip.set_narrow(narrow, cx));
+        }
+        if let Some(router) = &self.router {
+            router.update(cx, |router, cx| router.set_narrow(narrow, cx));
         }
         for master in &self.masters {
             master.update(cx, |master, cx| master.set_narrow(narrow, cx));
@@ -433,6 +530,29 @@ impl Channels {
         added.is_some()
     }
 
+    /// What the channel of the routes is called, while it is hidden.
+    fn hidden_router(&self) -> Option<String> {
+        let id = self.services.audio.routes_channel()?;
+        let channel = self.services.audio.mixer().ok()?.channel(id)?;
+        channel.hidden.then_some(channel.name)
+    }
+
+    /// Shows the strip of the routes again, and gives it the keyboard.
+    fn show_router(&mut self, cx: &mut Context<Self>) {
+        let Some(id) = self.services.audio.routes_channel() else {
+            return;
+        };
+        let mixer = self.services.audio.mixer();
+        let result = mixer.map_err(|error| error.to_string()).and_then(|mixer| {
+            let shown = mixer.set_hidden(id, false);
+            shown.map_err(|error| error.to_string())
+        });
+        if report("The strip was not shown", result, &self.services).is_some() {
+            self.wanted_focus = Some(id);
+        }
+        self.refresh(cx);
+    }
+
     /// The button that adds a channel.
     pub fn add_button(
         this: &Entity<Self>,
@@ -490,6 +610,17 @@ impl Channels {
                         );
                     }),
             )
+            .when_some(this.read(cx).hidden_router(), |menu, name| {
+                let this = this.downgrade();
+                menu.item(
+                    PopupMenuItem::new(name)
+                        .icon(icon("route", 14.0, quiet))
+                        .on_click(move |_, _, cx| {
+                            // Fails only while the window is being closed.
+                            let _ = this.update(cx, |this, cx| this.show_router(cx));
+                        }),
+                )
+            })
             .separator()
             .label(match cfg!(any(windows, target_os = "macos")) {
                 true => "Microphones and what the computer plays",
@@ -659,7 +790,8 @@ impl Channels {
             .is_bare(cx)
             .then(|| self.render_bare(cx).into_any_element());
         let room = self.width - MixId::COUNT as f32 * master::WIDTH - GAP;
-        let cut = cut_width(self.strips.len(), room);
+        let list = self.list(cx);
+        let cut = cut_width(list.len(), room);
         div()
             .size_full()
             .flex()
@@ -685,7 +817,7 @@ impl Channels {
                         .flex()
                         .overflow_x_scroll()
                         .track_scroll(&self.scroll)
-                        .children(self.strips.iter().map(|strip| {
+                        .children(list.into_iter().map(|strip| {
                             div()
                                 .flex()
                                 .h_full()
@@ -704,7 +836,7 @@ impl Channels {
                                         .h_full()
                                         .px(px(1.0))
                                         .py(px(2.0))
-                                        .child(strip.clone()),
+                                        .child(strip.element()),
                                 )
                                 .child(separator())
                         }))
@@ -746,12 +878,12 @@ impl Channels {
                         .overflow_y_scroll()
                         .track_scroll(&self.scroll)
                         .children(inside.into_iter().flatten())
-                        .children(self.strips.iter().map(|strip| {
+                        .children(self.list(cx).into_iter().map(|strip| {
                             div()
                                 .p(px(2.0))
                                 .border_b_1()
                                 .border_color(line)
-                                .child(strip.clone())
+                                .child(strip.element())
                         }))
                         .children(bare),
                     false,
@@ -779,23 +911,20 @@ impl Render for Channels {
             true => &self.masters[..],
             false => &[],
         };
+        let list = self.list(cx);
         if let Some(id) = self.wanted_focus
-            && let Some(at) = self
-                .strips
-                .iter()
-                .position(|strip| strip.read(cx).id() == id)
+            && let Some(at) = list.iter().position(|strip| strip.id(cx) == id)
         {
             self.wanted_focus = None;
             self.scroll.scroll_to_item(masters.len() + at);
-            let focus = self.strips[at].read(cx).focus_handle(cx);
+            let focus = list[at].focus_handle(cx);
             window.defer(cx, move |window, cx| focus.focus(window, cx));
         }
         let masters = masters
             .iter()
             .map(|master| master.read(cx).focus_handle(cx));
-        let strips = self.strips.iter();
         let focused = masters
-            .chain(strips.map(|strip| strip.read(cx).focus_handle(cx)))
+            .chain(list.iter().map(|strip| strip.focus_handle(cx)))
             .position(|focus| focus.contains_focused(window, cx));
         if self.focused != focused {
             self.focused = focused;

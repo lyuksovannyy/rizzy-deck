@@ -25,6 +25,8 @@ actions!(
     [
         /// Opens the editor for a new route.
         AddRoute,
+        /// Opens the editor for a new rule.
+        AddRule,
     ]
 );
 
@@ -118,7 +120,11 @@ impl Page for AppRouterPage {
     const ICON: &'static str = "route";
 
     fn install(cx: &mut App) {
-        cx.bind_keys([builtin_keys::ADD_ROUTE.bind(AddRoute, Some(CONTEXT), cx)]);
+        // The same keys. Each does something only in its own view, and the other one is asked then.
+        cx.bind_keys([
+            builtin_keys::ADD_ROUTE.bind(AddRoute, Some(CONTEXT), cx),
+            builtin_keys::ADD_RULE.bind(AddRule, Some(CONTEXT), cx),
+        ]);
     }
 
     fn new(_: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -154,7 +160,8 @@ impl Page for AppRouterPage {
             View::Apps => {
                 let device = rest.strip_prefix("device/");
                 if let Some(Ok(device)) = device.map(str::parse) {
-                    self.apps.update(cx, |apps, cx| apps.go_to(device, cx));
+                    self.apps
+                        .update(cx, |apps, cx| apps.go_to(device, window, cx));
                 }
             }
         }
@@ -167,26 +174,39 @@ impl Page for AppRouterPage {
 
 impl Render for AppRouterPage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let narrow = page_width(window) < NARROW;
+        let width = page_width(window);
+        let narrow = width < NARROW;
         self.routes
             .update(cx, |routes, cx| routes.set_narrow(narrow, cx));
-        self.apps.update(cx, |apps, cx| apps.set_narrow(narrow, cx));
+        self.apps
+            .update(cx, |apps, cx| apps.set_width(width, narrow, cx));
         let (content, add) = match self.view {
             View::Routes => (
                 self.routes.clone().into_any_element(),
-                RoutesView::header_button(&self.routes, narrow, cx),
+                RoutesView::header_button(&self.routes, narrow, cx).map(|button| {
+                    let title = builtin_keys::ADD_ROUTE.title;
+                    button.tooltip_with_keys(title, &AddRoute, CONTEXT, cx)
+                }),
             ),
-            View::Apps => (self.apps.clone().into_any_element(), None),
+            View::Apps => (
+                self.apps.clone().into_any_element(),
+                Apps::header_button(&self.apps, narrow, cx).map(|button| {
+                    let title = builtin_keys::ADD_RULE.title;
+                    button.tooltip_with_keys(title, &AddRule, CONTEXT, cx)
+                }),
+            ),
         };
-        let add = add.map(|button| {
-            button.tooltip_with_keys(builtin_keys::ADD_ROUTE.title, &AddRoute, CONTEXT, cx)
-        });
         div()
             .key_context(CONTEXT)
             .size_full()
             .when(self.view == View::Routes, |this| {
                 this.on_action(cx.listener(|this, _: &AddRoute, window, cx| {
                     this.routes.update(cx, |routes, cx| routes.add(window, cx));
+                }))
+            })
+            .when(self.view == View::Apps, |this| {
+                this.on_action(cx.listener(|this, _: &AddRule, window, cx| {
+                    this.apps.update(cx, |apps, cx| apps.add(window, cx));
                 }))
             })
             .child(
@@ -206,7 +226,11 @@ mod tests {
     #[test]
     fn every_icon_exists() {
         let sources = [
+            include_str!("apps/defaults.rs"),
+            include_str!("apps/devices.rs"),
             include_str!("apps/mod.rs"),
+            include_str!("apps/rule_editor.rs"),
+            include_str!("apps/tile.rs"),
             include_str!("route_choices.rs"),
             include_str!("route_editor.rs"),
             include_str!("routes.rs"),
@@ -215,6 +239,8 @@ mod tests {
         assert!(names.contains(&"ellipsis"), "the search still finds them");
         // Chosen by a match.
         names.extend([
+            "chevron-down",
+            "chevron-right",
             "app-window",
             "audio-lines",
             "ear",

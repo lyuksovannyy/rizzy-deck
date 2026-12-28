@@ -7,7 +7,9 @@ use crate::pages::mixer::level::{Fader, Scale};
 use crate::pages::mixer::meter::MeterView;
 use crate::pages::mixer::strip::mute_icon;
 use crate::pages::mixer::widgets::{IconToggle, Name, report, text_button, why};
-use crate::services::{AudioSettings, RouteHealth, RouteInfo, RouteMeters, ServiceError, Services};
+use crate::services::{
+    AudioNews, AudioSettings, RouteHealth, RouteInfo, RouteMeters, ServiceError, Services,
+};
 use crate::theme::{ActiveTokens as _, radius, text, u};
 use crate::ui::{
     DISABLED, EmptyState, EntryMenu as _, ICON_GAP, ROW_INSET, Removed, Switch, UndoBar, Weight,
@@ -58,6 +60,8 @@ pub struct RoutesView {
     levels: Option<Task<()>>,
     down: Option<ServiceError>,
     pause: Option<Pause>,
+    /// The strip in the Mixer silences all of them.
+    muted: bool,
     editor: Option<Entity<RouteEditor>>,
     /// A volume that is being changed.
     held: Option<(String, u16, Task<()>)>,
@@ -68,7 +72,7 @@ pub struct RoutesView {
     /// the editor is closed.
     rows: BTreeMap<String, FocusHandle>,
     add_focus: FocusHandle,
-    _tasks: [Task<()>; 4],
+    _tasks: [Task<()>; 5],
 }
 
 impl RoutesView {
@@ -83,6 +87,14 @@ impl RoutesView {
                 this.refresh(cx);
             }),
             bridge::deliver(services.changes(), cx, |this, _, cx| this.refresh(cx)),
+            bridge::deliver(services.audio.subscribe(), cx, |this, news, cx| {
+                if news
+                    .iter()
+                    .any(|news| matches!(news, AudioNews::MixerChanged))
+                {
+                    this.refresh(cx);
+                }
+            }),
             bridge::deliver(services.routing.subscribe_graph(), cx, |this, _, cx| {
                 // Applications come and go while the user looks for one.
                 if let Some(editor) = &this.editor {
@@ -98,6 +110,7 @@ impl RoutesView {
             levels: None,
             down: None,
             pause: None,
+            muted: false,
             editor: None,
             held: None,
             removed: None,
@@ -170,10 +183,12 @@ impl RoutesView {
         } else {
             None
         };
-        if self.routes == routes && self.down == down && self.pause == pause {
+        let muted = self.services.audio.are_routes_muted();
+        if self.routes == routes && self.down == down && self.pause == pause && self.muted == muted
+        {
             return;
         }
-        (self.routes, self.down, self.pause) = (routes, down, pause);
+        (self.routes, self.down, self.pause, self.muted) = (routes, down, pause, muted);
         let routes = &self.routes;
         (self.meters).retain(|id, _| routes.iter().any(|info| info.route.id == *id));
         (self.rows).retain(|id, _| routes.iter().any(|info| info.route.id == *id));
@@ -187,7 +202,7 @@ impl RoutesView {
             }
         }
         for info in &self.routes {
-            let is_quiet = info.health != RouteHealth::Active || info.route.muted;
+            let is_quiet = info.health != RouteHealth::Active || info.route.muted || muted;
             let meter = &self.meters[&info.route.id];
             meter.update(cx, |meter, cx| {
                 meter.set_dimmed(is_quiet, cx);
@@ -285,7 +300,8 @@ impl RoutesView {
         let index = self.routes.iter().position(|info| info.route.id == id);
         if let Some(index) = index {
             // Those that stand above the routes in the same list.
-            let above = usize::from(self.editor.is_some()) + usize::from(self.pause.is_some());
+            let has_note = self.pause.is_some() || self.shows_mute();
+            let above = usize::from(self.editor.is_some()) + usize::from(has_note);
             self.scroll.scroll_to_item(above + index);
         }
     }
@@ -397,39 +413,35 @@ impl RoutesView {
                 "Turn them on",
             ),
         };
-        div()
-            .mx(u(8.0))
-            .my(u(4.0))
-            .px(u(ROW_INSET))
-            .py(u(8.0))
-            .flex()
-            .items_center()
-            .gap(u(ICON_GAP))
-            .rounded(px(radius::CONTROL))
-            .bg(cx.tokens().raised)
-            .child(icon("power", 16.0, cx.tokens().text_secondary))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .text_size(u(text::BODY))
-                    .line_height(u(20.0))
-                    .text_color(cx.tokens().text_secondary)
-                    .child(text),
-            )
-            .child(text_button("resume", None, label, cx).on_click(cx.listener(
-                move |this, _, _, cx| {
-                    let settings = &this.services.settings;
-                    let result = match pause {
-                        Pause::Mixer => settings.update::<AudioSettings>(|s| s.enabled = true),
-                        Pause::Devices => {
-                            settings.update::<RoutingConfig>(|config| config.enabled = true)
-                        }
-                    };
-                    report("It was not switched on", result, &this.services);
-                    this.refresh(cx);
-                },
-            )))
+        let button =
+            text_button("resume", None, label, cx).on_click(cx.listener(move |this, _, _, cx| {
+                let settings = &this.services.settings;
+                let result = match pause {
+                    Pause::Mixer => settings.update::<AudioSettings>(|s| s.enabled = true),
+                    Pause::Devices => {
+                        settings.update::<RoutingConfig>(|config| config.enabled = true)
+                    }
+                };
+                report("It was not switched on", result, &this.services);
+                this.refresh(cx);
+            }));
+        note("power", text, button, cx)
+    }
+
+    /// Whether to say that the Mixer mutes the routes. While all of them are off, that does not matter.
+    fn shows_mute(&self) -> bool {
+        self.muted && self.pause.is_none() && !self.routes.is_empty()
+    }
+
+    /// Says that the strip in the Mixer mutes all routes, which may be hidden there.
+    fn render_mute(&self, cx: &Context<Self>) -> impl IntoElement {
+        let unmute = cx.listener(|this, _, _, cx| {
+            let result = this.services.audio.unmute_routes();
+            report("The routes are still muted", result, &this.services);
+            this.refresh(cx);
+        });
+        let button = text_button("unmute-routes", None, "Unmute", cx).on_click(unmute);
+        note("volume-x", "All routes are muted in the Mixer.", button, cx)
     }
 
     /// The picture of an end: that of the application, or an icon.
@@ -691,7 +703,7 @@ impl RoutesView {
         let tokens = cx.tokens();
         let is_failed = matches!(info.health, RouteHealth::Failed { .. });
         let warns = info.health == RouteHealth::Active && info.warning.is_some();
-        let state = state_text(info);
+        let state = state_text(info, self.muted);
         let dot = |color: Hsla, is_filled: bool| {
             div()
                 .h(u(16.0))
@@ -724,7 +736,9 @@ impl RoutesView {
         let mark = match &info.health {
             RouteHealth::Failed { .. } => alert(tokens.danger),
             RouteHealth::Active if warns => alert(tokens.warning),
-            RouteHealth::Active if info.route.muted => dot(tokens.text_tertiary, true),
+            RouteHealth::Active if info.route.muted || self.muted => {
+                dot(tokens.text_tertiary, true)
+            }
             RouteHealth::Active => dot(tokens.accent, true),
             RouteHealth::Waiting(_) => dot(tokens.warning, false),
             RouteHealth::Off => dot(tokens.text_tertiary, false),
@@ -933,9 +947,34 @@ impl RoutesView {
     }
 }
 
+/// Something about all routes, with a button that changes it, above them.
+fn note(name: &str, text: &'static str, button: Button, cx: &App) -> impl IntoElement + use<> {
+    div()
+        .mx(u(8.0))
+        .my(u(4.0))
+        .px(u(ROW_INSET))
+        .py(u(8.0))
+        .flex()
+        .items_center()
+        .gap(u(ICON_GAP))
+        .rounded(px(radius::CONTROL))
+        .bg(cx.tokens().raised)
+        .child(icon(name, 16.0, cx.tokens().text_secondary))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_size(u(text::BODY))
+                .line_height(u(20.0))
+                .text_color(cx.tokens().text_secondary)
+                .child(text),
+        )
+        .child(button)
+}
+
 /// How a route is doing, in words. Says what became of the sound where it usually plays, and of the
-/// microphone that it takes the place of.
-fn state_text(info: &RouteInfo) -> String {
+/// microphone that it takes the place of. `muted` tells that the Mixer mutes all routes.
+fn state_text(info: &RouteInfo, muted: bool) -> String {
     let route = &info.route;
     let unheard = match &route.source {
         RouteSource::App { app, .. } if !route.keep_audible => Some(app.label()),
@@ -950,6 +989,7 @@ fn state_text(info: &RouteInfo) -> String {
             return format!("{problem} {fix}").trim().to_owned();
         }
         RouteHealth::Active if route.muted => "Muted".to_owned(),
+        RouteHealth::Active if muted => "Muted in the Mixer".to_owned(),
         RouteHealth::Active => match (&info.microphone, &route.destination) {
             (Some(name), _) => {
                 format!(
@@ -1027,6 +1067,7 @@ impl Render for RoutesView {
                         self.pause
                             .map(|pause| wide().child(self.render_pause(pause, cx))),
                     )
+                    .children((self.shows_mute()).then(|| wide().child(self.render_mute(cx))))
                     .children(rows.into_iter().map(|row| wide().child(row))),
             )
             .vertical_scrollbar(&self.scroll)

@@ -1,6 +1,6 @@
 //! What has been recorded: the folders of the recorder, and those of the Discord call recorder.
 
-use super::text::{ago, moment};
+use crate::pages::recorder::text::{ago, moment};
 use deck_recorder::takes::{EDITS_FILE, EditsFile, Version, inside};
 use deck_recorder::{MANIFEST_FILE, Manifest};
 use deck_sunbird::SunbirdSettings;

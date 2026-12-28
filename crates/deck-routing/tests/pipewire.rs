@@ -328,6 +328,62 @@ fn private_a_rule_for_a_launcher_moves_what_it_starts() {
     backend.remove_device(&hardware).unwrap();
 }
 
+/// A script stands in for Steam. What it starts has a name that no rule knows.
+#[test]
+#[ignore = "needs the session of private-pipewire.sh"]
+fn private_the_default_rules_sort_what_plays() {
+    require_private();
+    let dir = tempfile::tempdir().unwrap();
+    let sine = dir.path().join("sine.raw");
+    write_sine(&sine, 440.0, 0.1, 30.0);
+    let script = dir.path().join("steam");
+    let play = "pw-cat --playback --raw --format f32 --channels 2 --rate 48000";
+    let play = format!(r#"{play} -P '{{ "application.name": "Rizzy Game" }}' "$1" & wait"#);
+    std::fs::write(&script, play).unwrap();
+
+    let backend = open("rizzy-test-defaults");
+    let hardware = speakers(backend.as_ref());
+    let mut config = RoutingConfig {
+        channels: RoutingConfig::default().channels,
+        ..settings()
+    };
+    config.rules = vec![RoutingRule::playback(
+        "*",
+        DeviceRef::Channel("system".into()),
+    )];
+    let options = options("rizzy-test-defaults");
+    let router = Router::start(backend.clone(), config.clone(), options).unwrap();
+    assert_eq!(router.reconcile(), []);
+    let launcher = Command::new("sh")
+        .args([&script, &sine])
+        .stdin(Stdio::null())
+        .spawn();
+    let launcher = Stream(launcher.unwrap());
+    let _spotify = Stream::new("--playback", "Spotify", None, &sine);
+    let _other = Stream::new("--playback", "Rizzy Other", None, &sine);
+    let is_at = |app: &str, channel: &str| {
+        let device = DeviceRef::Channel(channel.into());
+        let device = router.resolve(&device, Direction::Playback)?.id;
+        let graph = backend.graph();
+        let mut streams = graph.streams(Direction::Playback);
+        let stream = streams.find(|node| node.app.name == app)?.id;
+        (graph.devices_of(stream) == [device].into()).then_some(())
+    };
+    for app in ["Rizzy Game", "Spotify", "Rizzy Other"] {
+        eventually("the rule for everything", || is_at(app, "system"));
+    }
+    config.default_rules.enabled = Some(true);
+    router.set_config(config);
+    eventually("the game", || is_at("Rizzy Game", "game"));
+    eventually("the music", || is_at("Spotify", "music"));
+    assert_eq!(is_at("Rizzy Other", "system"), Some(()));
+    let _ = Command::new("pkill")
+        .args(["-P", &launcher.0.id().to_string()])
+        .status();
+    assert_eq!(router.shutdown(), []);
+    backend.remove_device(&hardware).unwrap();
+}
+
 /// Leaves devices behind. Only does so for the test below.
 #[test]
 #[ignore = "a helper of another test"]

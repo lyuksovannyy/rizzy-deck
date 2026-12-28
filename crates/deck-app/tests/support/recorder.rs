@@ -16,6 +16,7 @@ use std::time::Duration;
 /// Services with this change of their back ends, as a user has them.
 pub fn start(folder: &Path, change: impl FnOnce(Backends) -> Backends) -> Headless {
     let mut app = Headless::prepare(folder).unwrap();
+    app.without_default_rules().unwrap();
     let backends = change(app.backends());
     app.run(backends).unwrap();
     app
@@ -25,6 +26,7 @@ pub fn start(folder: &Path, change: impl FnOnce(Backends) -> Backends) -> Headle
 /// from "calls" in the folder, never from the user's own library.
 pub fn start_with_calls(folder: &Path, change: impl FnOnce(Backends) -> Backends) -> Headless {
     let mut app = Headless::prepare(folder).unwrap();
+    app.without_default_rules().unwrap();
     app.offer_discord().unwrap();
     let calls = folder.join("calls").display().to_string();
     app.services.settings.register::<SunbirdSettings>();

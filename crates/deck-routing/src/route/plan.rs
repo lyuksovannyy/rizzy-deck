@@ -1,7 +1,7 @@
 //! What each route needs in a graph, without changing anything.
 
 use super::{
-    APP_MICROPHONE, AppRef, AudioRoute, CarryInput, CarryJob, DeckSound, MixerEnd,
+    APP_MICROPHONE, AppRef, AudioRoute, CarryEffects, CarryInput, CarryJob, DeckSound, MixerEnd,
     RouteDestination, RouteDevice, RouteMaster, RouteSource, devices, own_sound,
 };
 use crate::config::{DeckDevice, RoutingConfig};
@@ -33,6 +33,8 @@ pub(crate) struct World<'a> {
     /// `Some(None)` if there is none now. The default microphone of a route is this one: with the
     /// deck's own, the user would be heard with everything that the mixer plays into it.
     pub inherited: Option<Option<NodeId>>,
+    /// The routes whose way through the effects works.
+    pub effects_ready: &'a BTreeSet<String>,
     /// The node of a virtual device of the deck.
     pub node_of: &'a dyn Fn(&DeckDevice) -> Option<NodeId>,
     /// Why a virtual device of the deck is missing.
@@ -65,6 +67,8 @@ impl From<RoutingError> for Stop {
 pub(crate) struct Need {
     /// Its bus, where it has one.
     pub bus: Option<NodeId>,
+    /// What the destinations hear: the bus, or the one behind the effects.
+    pub last: Option<NodeId>,
     /// The streams or the device it hears, unless they come by a job.
     pub sources: Vec<NodeId>,
     /// The streams or the device that hear it.
@@ -73,12 +77,19 @@ pub(crate) struct Need {
     pub moves: Vec<PlannedRoute>,
     /// The streams that its private output copies (macOS).
     pub copies: Option<Vec<NodeId>>,
-    /// The level and mute of the bus.
-    pub level: Option<(f32, bool)>,
-    pub job: Option<CarryJob>,
+    /// The level and mute of each bus.
+    pub levels: Vec<(NodeId, f32, bool)>,
+    pub jobs: Vec<CarryJob>,
     pub warning: Option<String>,
     /// What applications call the virtual microphone it plays into.
     pub microphone: Option<String>,
+}
+
+impl Need {
+    /// Whether the destinations hear what is in this bus.
+    pub fn is_heard(&self, bus: NodeId) -> bool {
+        self.bus == Some(bus) || self.last == Some(bus)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -719,9 +730,10 @@ impl Planner<'_> {
             RouteDestination::Microphone { .. } => Vec::new(),
         };
         // Refused before anything is made for it.
+        let behind = (self.world.node_of)(&DeckDevice::RouteEffects(route.id.clone()));
         let made = [Some(&bus), microphone.as_ref()].into_iter().flatten();
         let made = made.filter_map(|device| (self.world.node_of)(device));
-        let heard = made.chain(destinations.iter().copied());
+        let heard = made.chain(behind).chain(destinations.iter().copied());
         let heard: Vec<Place> = heard.map(Place::Node).collect();
         let twice = match &route.destination {
             RouteDestination::App {
@@ -742,6 +754,10 @@ impl Planner<'_> {
             });
         }
         let bus = self.own(&bus)?;
+        // Until it is there, the route goes without effects.
+        let behind = behind.filter(|_| self.world.config.route_effects);
+        let is_ready = self.world.effects_ready.contains(&route.id);
+        let last = behind.filter(|_| is_ready).unwrap_or(bus);
         let microphone = microphone.map(|device| self.own(&device)).transpose()?;
         let destinations = match destinations.is_empty() {
             true => microphone.into_iter().collect(),
@@ -750,6 +766,7 @@ impl Planner<'_> {
 
         let mut need = Need {
             bus: Some(bus),
+            last: Some(last),
             warning,
             ..Need::default()
         };
@@ -772,17 +789,17 @@ impl Planner<'_> {
         if source.nodes.is_empty()
             && let RouteSource::Deck { sound } = &route.source
         {
-            need.job = Some(CarryJob {
-                route: route.id.clone(),
-                inputs: vec![CarryInput::Deck(sound.clone())],
-                besides: Vec::new(),
-                output: self.node(bus).map(|n| n.name.clone()).unwrap_or_default(),
-                // The bus does the rest.
-                volume: 100,
-                muted: false,
-                mono: false,
-                master: RouteMaster::default(),
-            });
+            let input = CarryInput::Deck(sound.clone());
+            let job = self.job_into(route, input, bus, CarryEffects::None);
+            need.jobs.push(job);
+        }
+        if let Some(behind) = behind {
+            let input = CarryInput::Device {
+                name: self.node(bus).map(|n| n.name.clone()).unwrap_or_default(),
+                side: Direction::Playback,
+            };
+            let job = self.job_into(route, input, behind, CarryEffects::Detour);
+            need.jobs.push(job);
         }
 
         // Who hears the bus itself: everybody but the applications that are moved to the microphone.
@@ -806,18 +823,50 @@ impl Planner<'_> {
         let inputs = |node| audio_ports(graph, node, PortDirection::Input);
         let is_folded = route.mono || direct.iter().any(|node| inputs(*node).len() == 1);
         for node in &direct {
-            need.links.extend(out_of_bus(graph, bus, *node, is_folded));
+            need.links.extend(out_of_bus(graph, last, *node, is_folded));
         }
         let volume = f32::from(route.volume) / 100.0;
         let (level, muted) = (self.world.config.route_master).apply(volume, route.muted);
-        let level = if is_folded { level * HALF } else { level };
-        need.level = Some((level, muted));
+        let fold = if is_folded { HALF } else { 1.0 };
+        need.levels = match last == bus {
+            true => vec![(bus, level * fold, muted)],
+            // The effects are between the two. The mute is behind them as well, for what they still sound.
+            false => vec![(bus, volume, route.muted)],
+        };
+        if let Some(behind) = behind {
+            let level = RouteMaster::rest(volume, level);
+            need.levels.push((behind, level * fold, muted));
+        }
         if let RouteDestination::Microphone { .. } = &route.destination {
             let node = microphone.and_then(|id| self.node(id));
             need.microphone = node.map(|node| node.label().to_owned());
         }
         need.destinations = destinations;
         Ok(need)
+    }
+
+    /// The job that takes a sound into an output of this route, which does the rest.
+    fn job_into(
+        &self,
+        route: &AudioRoute,
+        input: CarryInput,
+        output: NodeId,
+        effects: CarryEffects,
+    ) -> CarryJob {
+        CarryJob {
+            route: route.id.clone(),
+            inputs: vec![input],
+            besides: Vec::new(),
+            output: self
+                .node(output)
+                .map(|n| n.name.clone())
+                .unwrap_or_default(),
+            volume: 100,
+            muted: false,
+            mono: false,
+            master: RouteMaster::default(),
+            effects,
+        }
     }
 
     /// The cable that `user` has, or the next one that is left. `name` prefers one that is called so.
@@ -1010,7 +1059,7 @@ impl Planner<'_> {
         heard.extend(need.destinations.iter().copied().map(Place::Node));
         need.warning = both(self.connect(route, source, &heard)?, twice);
         self.voiced.extend(voiced);
-        need.job = Some(CarryJob {
+        need.jobs.push(CarryJob {
             route: route.id.clone(),
             inputs,
             besides,
@@ -1019,6 +1068,8 @@ impl Planner<'_> {
             muted: route.muted,
             mono: route.mono,
             master: self.world.config.route_master,
+            // Also while there are none, so that nothing starts anew with the first.
+            effects: CarryEffects::Inside,
         });
         Ok(need)
     }

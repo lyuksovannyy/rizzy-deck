@@ -1,0 +1,447 @@
+# The rules that come with the program. `src/defaults.rs` reads them.
+#
+# id             for ever: settings of users name it. One that goes away is added to `retired`.
+# title          what the user sees
+# channel        the id of a channel that a new mixer has
+# with_children  a launcher: also what it starts
+# role           a media role instead of an application (Linux)
+# except         programs that say this role whatever they play
+# browser        shows websites
+# linux, windows, macos
+#   names        what it calls itself in the mixer of the system. Only names that were seen, and that nobody else
+#                uses: programs made with Chromium play as "Chromium" or "WEBRTC VoiceEngine".
+#   programs     its executables, without ".exe"
+#   apps         ids of Flatpaks and bundles; "com.example.App" is for "com.example.App.helper", too
+#
+# A rule without anything for a system is not there on that system.
+#
+# Each entry was checked against one of these in December 2026, and what could not be checked was left out:
+# the ids against the list of Flathub and the casks of Homebrew; the executables for Linux against the packages
+# of Arch and the sources of the programs; those for Windows against the manifests of Scoop, the sources of
+# Playnite and the documentation of Microsoft. The names were seen in PipeWire, or are in the sources. Left out for
+# now: Safari, whose sound comes from a process of WebKit; Apple Music; the EA app and Deezer on Windows.
+#
+# Never add "java", "wine", "electron", "python" or another program that only runs others.
+
+retired = []
+
+# ---- Games ----
+
+[[rule]]
+id = "game.steam"
+title = "Steam"
+channel = "game"
+with_children = true
+linux = { programs = ["steam"], apps = ["com.valvesoftware.Steam"] }
+windows = { programs = ["steam"] }
+macos = { programs = ["steam_osx"], apps = ["com.valvesoftware.steam"] }
+
+[[rule]]
+id = "game.epic"
+title = "Epic Games Launcher"
+channel = "game"
+with_children = true
+windows = { programs = ["EpicGamesLauncher"] }
+macos = { apps = ["com.epicgames.EpicGamesLauncher"] }
+
+[[rule]]
+id = "game.gog"
+title = "GOG Galaxy"
+channel = "game"
+with_children = true
+windows = { programs = ["GalaxyClient"] }
+macos = { apps = ["com.gog.galaxy"] }
+
+[[rule]]
+id = "game.heroic"
+title = "Heroic Games Launcher"
+channel = "game"
+with_children = true
+linux = { programs = ["heroic"], apps = ["com.heroicgameslauncher.hgl"] }
+windows = { programs = ["Heroic"] }
+macos = { apps = ["com.heroicgameslauncher.hgl"] }
+
+[[rule]]
+id = "game.lutris"
+title = "Lutris"
+channel = "game"
+with_children = true
+linux = { programs = ["lutris"], apps = ["net.lutris.Lutris"] }
+
+[[rule]]
+id = "game.bottles"
+title = "Bottles"
+channel = "game"
+with_children = true
+linux = { programs = ["bottles"], apps = ["com.usebottles.bottles"] }
+
+[[rule]]
+id = "game.battle-net"
+title = "Battle.net"
+channel = "game"
+with_children = true
+windows = { programs = ["Battle.net"] }
+macos = { apps = ["net.battle.app"] }
+
+[[rule]]
+id = "game.ea"
+title = "EA app"
+channel = "game"
+with_children = true
+macos = { apps = ["com.ea.mac.eaapp"] }
+
+[[rule]]
+id = "game.ubisoft"
+title = "Ubisoft Connect"
+channel = "game"
+with_children = true
+windows = { programs = ["UbisoftConnect"] }
+
+[[rule]]
+id = "game.itch"
+title = "itch"
+channel = "game"
+with_children = true
+linux = { programs = ["itch"], apps = ["io.itch.itch"] }
+windows = { programs = ["itch"] }
+macos = { apps = ["io.itch.mac"] }
+
+[[rule]]
+id = "game.minecraft"
+title = "Minecraft Launcher"
+channel = "game"
+with_children = true
+linux = { programs = ["minecraft-launcher"], apps = ["com.mojang.Minecraft"] }
+windows = { programs = ["Minecraft"] }
+macos = { apps = ["com.mojang.minecraftlauncher"] }
+
+[[rule]]
+id = "game.prism"
+title = "Prism Launcher"
+channel = "game"
+with_children = true
+linux = { programs = ["prismlauncher"], apps = ["org.prismlauncher.PrismLauncher"] }
+windows = { programs = ["prismlauncher"] }
+macos = { programs = ["prismlauncher"], apps = ["org.prismlauncher.PrismLauncher"] }
+
+[[rule]]
+id = "game.freesm"
+title = "Freesm Launcher"
+channel = "game"
+with_children = true
+linux = { programs = ["freesmlauncher"] }
+windows = { programs = ["freesmlauncher"] }
+macos = { programs = ["freesmlauncher"] }
+
+[[rule]]
+id = "game.gamescope"
+title = "gamescope"
+channel = "game"
+with_children = true
+linux = { programs = ["gamescope"] }
+
+[[rule]]
+id = "game.sober"
+title = "Sober"
+channel = "game"
+linux = { names = ["Sober", "ALSA plug-in [sober]"], programs = ["sober"], apps = ["org.vinegarhq.Sober"] }
+
+[[rule]]
+id = "game.role"
+title = "Game"
+channel = "game"
+role = "Game"
+
+# ---- Browsers ----
+
+[[rule]]
+id = "browser.firefox"
+title = "Firefox"
+channel = "browser"
+browser = true
+linux = { names = ["Firefox"], programs = ["firefox", "firefox-bin"], apps = ["org.mozilla.firefox"] }
+windows = { programs = ["firefox"] }
+macos = { apps = ["org.mozilla.firefox"] }
+
+[[rule]]
+id = "browser.brave"
+title = "Brave"
+channel = "browser"
+browser = true
+linux = { names = ["Brave"], programs = ["brave"], apps = ["com.brave.Browser"] }
+windows = { programs = ["brave"] }
+macos = { apps = ["com.brave.Browser"] }
+
+[[rule]]
+id = "browser.chrome"
+title = "Google Chrome"
+channel = "browser"
+browser = true
+linux = { names = ["Google Chrome"], programs = ["chrome"], apps = ["com.google.Chrome"] }
+windows = { programs = ["chrome"] }
+macos = { apps = ["com.google.Chrome"] }
+
+[[rule]]
+id = "browser.chromium"
+title = "Chromium"
+channel = "browser"
+browser = true
+linux = { programs = ["chromium"], apps = ["org.chromium.Chromium", "io.github.ungoogled_software.ungoogled_chromium"] }
+# On Windows its program is called like that of Chrome.
+macos = { apps = ["org.chromium.Chromium"] }
+
+[[rule]]
+id = "browser.edge"
+title = "Microsoft Edge"
+channel = "browser"
+browser = true
+linux = { programs = ["msedge"], apps = ["com.microsoft.Edge"] }
+windows = { programs = ["msedge"] }
+macos = { apps = ["com.microsoft.edgemac"] }
+
+[[rule]]
+id = "browser.opera"
+title = "Opera"
+channel = "browser"
+browser = true
+linux = { programs = ["opera"], apps = ["com.opera.Opera", "com.opera.opera-gx"] }
+windows = { programs = ["opera"] }
+macos = { apps = ["com.operasoftware.Opera", "com.operasoftware.OperaGX"] }
+
+[[rule]]
+id = "browser.vivaldi"
+title = "Vivaldi"
+channel = "browser"
+browser = true
+linux = { programs = ["vivaldi", "vivaldi-bin"], apps = ["com.vivaldi.Vivaldi"] }
+windows = { programs = ["vivaldi"] }
+macos = { apps = ["com.vivaldi.Vivaldi"] }
+
+[[rule]]
+id = "browser.librewolf"
+title = "LibreWolf"
+channel = "browser"
+browser = true
+linux = { programs = ["librewolf"], apps = ["io.gitlab.librewolf-community"] }
+windows = { programs = ["librewolf"] }
+macos = { apps = ["io.gitlab.librewolf-community.librewolf", "net.librewolf.librewolf"] }
+
+[[rule]]
+id = "browser.zen"
+title = "Zen"
+channel = "browser"
+browser = true
+linux = { apps = ["app.zen_browser.zen"] }
+windows = { programs = ["zen"] }
+macos = { apps = ["app.zen-browser.zen"] }
+
+[[rule]]
+id = "browser.waterfox"
+title = "Waterfox"
+channel = "browser"
+browser = true
+linux = { programs = ["waterfox"], apps = ["net.waterfox.waterfox"] }
+windows = { programs = ["waterfox"] }
+macos = { apps = ["net.waterfox.waterfox"] }
+
+[[rule]]
+id = "browser.floorp"
+title = "Floorp"
+channel = "browser"
+browser = true
+linux = { apps = ["one.ablaze.floorp"] }
+windows = { programs = ["floorp"] }
+
+# ---- Music ----
+
+[[rule]]
+id = "music.spotify"
+title = "Spotify"
+channel = "music"
+linux = { names = ["Spotify"], programs = ["spotify"], apps = ["com.spotify.Client"] }
+windows = { programs = ["Spotify"] }
+macos = { apps = ["com.spotify.client"] }
+
+[[rule]]
+id = "music.rhythmbox"
+title = "Rhythmbox"
+channel = "music"
+linux = { programs = ["rhythmbox"], apps = ["org.gnome.Rhythmbox3"] }
+
+[[rule]]
+id = "music.elisa"
+title = "Elisa"
+channel = "music"
+linux = { programs = ["elisa"], apps = ["org.kde.elisa"] }
+
+[[rule]]
+id = "music.strawberry"
+title = "Strawberry"
+channel = "music"
+linux = { programs = ["strawberry"], apps = ["org.strawberrymusicplayer.strawberry"] }
+
+[[rule]]
+id = "music.audacious"
+title = "Audacious"
+channel = "music"
+linux = { programs = ["audacious"], apps = ["org.atheme.audacious"] }
+windows = { programs = ["audacious"] }
+
+[[rule]]
+id = "music.tidal"
+title = "TIDAL"
+channel = "music"
+linux = { programs = ["tidal-hifi"], apps = ["com.mastermindzh.tidal-hifi"] }
+windows = { programs = ["TIDAL"] }
+macos = { apps = ["com.tidal.desktop"] }
+
+[[rule]]
+id = "music.deezer"
+title = "Deezer"
+channel = "music"
+linux = { apps = ["dev.aunetx.deezer"] }
+macos = { apps = ["com.deezer.deezer-desktop"] }
+
+[[rule]]
+id = "music.foobar2000"
+title = "foobar2000"
+channel = "music"
+windows = { programs = ["foobar2000"] }
+
+[[rule]]
+id = "music.musicbee"
+title = "MusicBee"
+channel = "music"
+windows = { programs = ["MusicBee"] }
+
+[[rule]]
+id = "music.aimp"
+title = "AIMP"
+channel = "music"
+windows = { programs = ["AIMP"] }
+
+[[rule]]
+id = "music.role"
+title = "Music"
+channel = "music"
+role = "Music"
+except = ["pw-cat", "pw-play"]
+
+# ---- Calls ----
+
+[[rule]]
+id = "voice.discord"
+title = "Discord"
+channel = "voice-chat"
+linux = { names = ["Discord"], programs = ["Discord"], apps = ["com.discordapp.Discord"] }
+windows = { programs = ["Discord"] }
+macos = { apps = ["com.hnc.Discord"] }
+
+[[rule]]
+id = "voice.vesktop"
+title = "Vesktop"
+channel = "voice-chat"
+linux = { programs = ["vesktop"], apps = ["dev.vencord.Vesktop"] }
+windows = { programs = ["Vesktop"] }
+macos = { apps = ["dev.vencord.vesktop"] }
+
+[[rule]]
+id = "voice.equibop"
+title = "Equibop"
+channel = "voice-chat"
+linux = { apps = ["org.equicord.equibop"] }
+windows = { programs = ["Equibop"] }
+macos = { apps = ["org.equicord.equibop"] }
+
+[[rule]]
+id = "voice.legcord"
+title = "Legcord"
+channel = "voice-chat"
+windows = { programs = ["Legcord"] }
+macos = { apps = ["app.legcord.Legcord"] }
+
+[[rule]]
+id = "voice.telegram"
+title = "Telegram"
+channel = "voice-chat"
+linux = { programs = ["Telegram"], apps = ["org.telegram.desktop"] }
+windows = { programs = ["Telegram"] }
+macos = { apps = ["ru.keepcoder.Telegram", "com.tdesktop.Telegram"] }
+
+[[rule]]
+id = "voice.ayugram"
+title = "AyuGram"
+channel = "voice-chat"
+linux = { programs = ["AyuGram"] }
+windows = { programs = ["AyuGram"] }
+macos = { apps = ["one.ayugram.AyuGramDesktop"] }
+
+[[rule]]
+id = "voice.64gram"
+title = "64Gram"
+channel = "voice-chat"
+linux = { programs = ["64gram-desktop"] }
+windows = { programs = ["64Gram"] }
+
+[[rule]]
+id = "voice.teams"
+title = "Microsoft Teams"
+channel = "voice-chat"
+linux = { apps = ["com.github.IsmaelMartinez.teams_for_linux"] }
+windows = { programs = ["ms-teams", "Teams"] }
+macos = { apps = ["com.microsoft.teams", "com.microsoft.teams2"] }
+
+[[rule]]
+id = "voice.zoom"
+title = "Zoom"
+channel = "voice-chat"
+linux = { programs = ["zoom"], apps = ["us.zoom.Zoom"] }
+windows = { programs = ["Zoom"] }
+macos = { apps = ["us.zoom.xos"] }
+
+[[rule]]
+id = "voice.slack"
+title = "Slack"
+channel = "voice-chat"
+linux = { programs = ["slack"], apps = ["com.slack.Slack"] }
+windows = { programs = ["slack"] }
+macos = { apps = ["com.tinyspeck.slackmacgap"] }
+
+[[rule]]
+id = "voice.signal"
+title = "Signal"
+channel = "voice-chat"
+linux = { programs = ["signal-desktop"], apps = ["org.signal.Signal"] }
+windows = { programs = ["Signal"] }
+macos = { apps = ["org.whispersystems.signal-desktop"] }
+
+[[rule]]
+id = "voice.element"
+title = "Element"
+channel = "voice-chat"
+linux = { programs = ["element-desktop"], apps = ["im.riot.Riot"] }
+windows = { programs = ["Element"] }
+macos = { apps = ["im.riot.app"] }
+
+[[rule]]
+id = "voice.teamspeak"
+title = "TeamSpeak"
+channel = "voice-chat"
+linux = { apps = ["com.teamspeak.TeamSpeak", "com.teamspeak.TeamSpeak3"] }
+windows = { programs = ["ts3client_win64"] }
+macos = { apps = ["com.teamspeak.TeamSpeak3"] }
+
+# It says of itself that it is a game.
+[[rule]]
+id = "voice.mumble"
+title = "Mumble"
+channel = "voice-chat"
+linux = { names = ["Mumble"], programs = ["mumble"], apps = ["info.mumble.Mumble"] }
+windows = { programs = ["mumble"] }
+macos = { apps = ["net.sourceforge.mumble.Mumble"] }
+
+[[rule]]
+id = "voice.role"
+title = "Communication"
+channel = "voice-chat"
+role = "Communication"

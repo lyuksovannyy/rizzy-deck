@@ -13,6 +13,7 @@ use crate::processor::Processor;
 use crate::source::PushSpec;
 use deck_core::flume::RecvTimeoutError;
 use deck_core::media::AudioRx;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::thread::JoinHandle;
@@ -39,27 +40,61 @@ pub struct RelayProblem {
     pub reason: String,
 }
 
-/// The volume and mono switch of a [`Relay`], shared with the mix thread.
-#[derive(Debug, Default)]
-struct Level {
-    /// Linear, as `f32` bits.
-    gain: AtomicU32,
-    mono: AtomicBool,
+/// How loud a [`Relay`] is.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RelayLevel {
+    /// The volume of the inputs before their effects, as a linear factor.
+    pub before: f32,
+    /// The volume behind the effects, as a linear factor. At 0 there is silence, whatever the effects do.
+    pub behind: f32,
+    /// Whether both sides get the same.
+    pub mono: bool,
 }
 
-impl Level {
-    fn set(&self, gain: f32, mono: bool) {
-        let gain = if gain.is_finite() { gain.max(0.0) } else { 0.0 };
-        self.gain.store(gain.to_bits(), Ordering::Relaxed);
-        self.mono.store(mono, Ordering::Relaxed);
+impl Default for RelayLevel {
+    /// As loud as the inputs.
+    fn default() -> Self {
+        Self {
+            before: 1.0,
+            behind: 1.0,
+            mono: false,
+        }
     }
 }
 
-/// Applies a [`Level`] to an input. A change takes some milliseconds, so that it does not click.
+/// The [`RelayLevel`] and what became of the effects, shared with the mix thread.
+#[derive(Debug, Default)]
+struct Level {
+    /// Linear, as `f32` bits.
+    before: AtomicU32,
+    behind: AtomicU32,
+    mono: AtomicBool,
+    /// Some effects have crashed.
+    broken: AtomicBool,
+}
+
+impl Level {
+    fn set(&self, level: RelayLevel) {
+        let store = |place: &AtomicU32, gain: f32| {
+            let gain = if gain.is_finite() { gain.max(0.0) } else { 0.0 };
+            place.store(gain.to_bits(), Ordering::Relaxed);
+        };
+        store(&self.before, level.before);
+        store(&self.behind, level.behind);
+        self.mono.store(level.mono, Ordering::Relaxed);
+    }
+}
+
+/// Applies a [`Level`] to an input, with the effects between its two volumes. A change takes some
+/// milliseconds, so that it does not click.
 struct Leveler {
     level: Arc<Level>,
-    /// Gain now, and how far both sides are mixed into one, from 0 to 1.
-    gain: f32,
+    effects: Option<Box<dyn Processor>>,
+    /// The effects have crashed, and the sound goes on without them.
+    is_broken: bool,
+    /// The two gains now, and how far both sides are mixed into one, from 0 to 1.
+    before: f32,
+    behind: f32,
     mono: f32,
     /// The share of a change that is made with each frame.
     step: f32,
@@ -67,38 +102,71 @@ struct Leveler {
 }
 
 impl Leveler {
-    fn new(level: Arc<Level>) -> Self {
+    fn new(level: Arc<Level>, effects: Option<Box<dyn Processor>>) -> Self {
         Self {
             level,
-            gain: 0.0,
+            effects,
+            is_broken: false,
+            before: 0.0,
+            behind: 0.0,
             mono: 0.0,
             step: 1.0,
             channels: 2,
         }
     }
 
-    fn target(&self) -> (f32, f32) {
+    fn target(&self) -> (f32, f32, f32) {
+        let gain = |place: &AtomicU32| f32::from_bits(place.load(Ordering::Relaxed));
         let mono = self.level.mono.load(Ordering::Relaxed);
-        let gain = f32::from_bits(self.level.gain.load(Ordering::Relaxed));
-        (gain, f32::from(u8::from(mono)))
+        let mono = f32::from(u8::from(mono));
+        (gain(&self.level.before), gain(&self.level.behind), mono)
+    }
+
+    /// Runs the effects. The mixer would take all of this out after a panic, and the volume and the mute
+    /// with it.
+    fn affect(&mut self, samples: &mut [f32]) {
+        let Some(effects) = self.effects.as_mut().filter(|_| !self.is_broken) else {
+            return;
+        };
+        // Nothing uses the effects again after a panic, so their state may be broken.
+        let result = catch_unwind(AssertUnwindSafe(|| effects.process(samples)));
+        if let Err(payload) = result {
+            // Freeing it here would take too long.
+            std::mem::forget(payload);
+            self.is_broken = true;
+            self.level.broken.store(true, Ordering::Release);
+            samples.fill(0.0);
+        } else if !samples.iter().all(|sample| sample.is_finite()) {
+            samples.fill(0.0);
+        }
     }
 }
 
 impl Processor for Leveler {
-    fn prepare(&mut self, sample_rate: u32, channels: u16, _: usize) {
+    fn prepare(&mut self, sample_rate: u32, channels: u16, max_block: usize) {
         self.channels = usize::from(channels.max(1));
         self.step = 1.0 - (-1.0 / (0.003 * sample_rate as f32)).exp();
-        (self.gain, self.mono) = self.target();
+        (self.before, self.behind, self.mono) = self.target();
+        if let Some(effects) = &mut self.effects {
+            effects.prepare(sample_rate, channels, max_block);
+        }
     }
 
     fn process(&mut self, samples: &mut [f32]) {
-        let (gain, mono) = self.target();
+        let (before, behind, mono) = self.target();
         let glide = |from: f32, to: f32, step: f32| match (to - from).abs() < 1e-5 {
             true => to,
             false => from + (to - from) * step,
         };
         for frame in samples.chunks_exact_mut(self.channels) {
-            self.gain = glide(self.gain, gain, self.step);
+            self.before = glide(self.before, before, self.step);
+            for sample in frame {
+                *sample *= self.before;
+            }
+        }
+        self.affect(samples);
+        for frame in samples.chunks_exact_mut(self.channels) {
+            self.behind = glide(self.behind, behind, self.step);
             self.mono = glide(self.mono, mono, self.step);
             if let [left, right] = frame {
                 let middle = (*left + *right) / 2.0;
@@ -106,9 +174,19 @@ impl Processor for Leveler {
                 *right += (middle - *right) * self.mono;
             }
             for sample in frame {
-                *sample *= self.gain;
+                *sample *= self.behind;
             }
         }
+    }
+
+    fn is_active(&self) -> bool {
+        let effects = self.effects.as_ref().filter(|_| !self.is_broken);
+        effects.is_some_and(|effects| effects.is_active())
+    }
+
+    fn latency_samples(&self) -> usize {
+        let effects = self.effects.as_ref().filter(|_| !self.is_broken);
+        effects.map_or(0, |effects| effects.latency_samples())
     }
 }
 
@@ -129,25 +207,29 @@ pub struct Relay {
 }
 
 impl Relay {
-    /// Starts a relay at this volume, a linear factor. That is for the `inputs`, while what is heard
-    /// `besides` goes to the output as it is. With [`DeviceSelection::None`] as the output it only measures.
+    /// Starts a relay at this volume. That is for the `inputs`, while what is heard `besides` goes to the
+    /// output as it is. With [`DeviceSelection::None`] as the output it only measures.
+    ///
+    /// `effects` makes what an input passes between the two volumes, if anything, and is called once for
+    /// each of the `inputs`. It is for the format of [`EngineConfig::default`].
     pub fn start(
         backend: Box<dyn Backend>,
         inputs: Vec<RelayInput>,
         besides: Vec<RelayInput>,
         output: DeviceSelection,
-        gain: f32,
-        mono: bool,
+        level: RelayLevel,
+        effects: &mut dyn FnMut() -> Option<Box<dyn Processor>>,
     ) -> Result<Self, AudioError> {
         let engine = AudioEngine::start_with(EngineConfig::default(), backend)?;
         let mixer = engine.handle();
+        let wanted = level;
         let level = Arc::new(Level::default());
         // Before anything can sound: one that is muted must not be heard for a moment.
-        level.set(gain, mono);
+        level.set(wanted);
         // A mixer that nobody hears opens its inputs only to measure them.
         mixer.set_metering(output == DeviceSelection::None);
         let leveled = inputs.len();
-        let (inputs, fed) = connect(&mixer, inputs, besides, output, &level)?;
+        let (inputs, fed) = connect(&mixer, inputs, besides, output, &level, effects)?;
         let mut relay = Self {
             engine,
             level,
@@ -170,9 +252,28 @@ impl Relay {
         Ok(relay)
     }
 
-    /// Changes the volume, as a linear factor, and whether both sides get the same.
-    pub fn set_level(&self, gain: f32, mono: bool) {
-        self.level.set(gain, mono);
+    /// Changes how loud it is.
+    pub fn set_level(&self, level: RelayLevel) {
+        self.level.set(level);
+    }
+
+    /// Whether some of the effects have crashed. The sound goes on without those.
+    pub fn has_broken_effects(&self) -> bool {
+        self.level.broken.load(Ordering::Acquire)
+    }
+
+    /// Whether everything is open and sound can pass. An input that rests may be closed later, which is no
+    /// [`Self::problem`].
+    pub fn is_open(&self) -> bool {
+        let mixer = self.engine.handle();
+        let is_open = |end| matches!(mixer.stream_status(end).state, StreamState::Running { .. });
+        let is_fed = |id: &ChannelId| {
+            let channel = mixer.channel(*id);
+            channel.is_some_and(|channel| matches!(channel.source, SourceConfig::Push { .. }))
+        };
+        let mut inputs = self.inputs.iter();
+        is_open(Endpoint::Mix(MixId::Monitor))
+            && inputs.all(|id| is_fed(id) || is_open(Endpoint::Channel(*id)))
     }
 
     /// Whether [`Self::meter`] is asked for. A relay without an output always measures.
@@ -259,6 +360,7 @@ fn connect(
     besides: Vec<RelayInput>,
     output: DeviceSelection,
     level: &Arc<Level>,
+    effects: &mut dyn FnMut() -> Option<Box<dyn Processor>>,
 ) -> Result<(Vec<ChannelId>, Fed), AudioError> {
     // Nothing is to be played on the default output before the right one is chosen.
     let mut config = MixerConfig::default();
@@ -283,7 +385,7 @@ fn connect(
         channel.muted = has_level;
         let id = mixer.add_channel(channel)?;
         if has_level {
-            let leveler = Leveler::new(level.clone());
+            let leveler = Leveler::new(level.clone(), effects());
             mixer.set_processor(id, Some(Box::new(leveler)))?;
             mixer.set_muted(id, false)?;
         }
@@ -329,11 +431,70 @@ mod tests {
     };
     use deck_core::media::{AudioChunk, AudioFormat, AudioTx, audio_channel};
 
+    fn at(before: f32, mono: bool) -> RelayLevel {
+        RelayLevel {
+            before,
+            mono,
+            ..RelayLevel::default()
+        }
+    }
+
+    /// An effect with a noise of its own, for which the volume before it matters. It breaks at a sample
+    /// above 2.
+    struct Clipper;
+
+    impl Processor for Clipper {
+        fn prepare(&mut self, _: u32, _: u16, _: usize) {}
+
+        fn process(&mut self, samples: &mut [f32]) {
+            assert!(samples.iter().all(|sample| *sample <= 2.0), "too loud");
+            for sample in samples {
+                *sample = (*sample).min(0.5) + 0.01;
+            }
+        }
+
+        fn latency_samples(&self) -> usize {
+            7
+        }
+    }
+
+    #[test]
+    fn effects_are_between_the_two_volumes() {
+        let level = Arc::new(Level::default());
+        let wanted = |before, behind| RelayLevel {
+            before,
+            behind,
+            mono: false,
+        };
+        level.set(wanted(1.0, 0.5));
+        let mut leveler = Leveler::new(level.clone(), Some(Box::new(Clipper)));
+        leveler.prepare(48_000, 2, 480);
+        assert_eq!(leveler.latency_samples(), 7);
+        let mut run = |input: f32| {
+            let mut samples = vec![input; 9_600];
+            leveler.process(&mut samples);
+            (samples[9_599], leveler.latency_samples())
+        };
+        assert!((run(0.8).0 - 0.255).abs() < 1e-3);
+        level.set(wanted(0.25, 0.5));
+        assert!((run(0.8).0 - 0.105).abs() < 1e-3);
+        // Nothing is left of the noise either.
+        level.set(wanted(1.0, 0.0));
+        assert_eq!(run(0.8).0, 0.0);
+        // The volume outlives the effects.
+        level.set(wanted(1.0, 0.5));
+        run(0.8);
+        assert!(!level.broken.load(Ordering::Relaxed));
+        assert_eq!(run(4.0).0, 0.0);
+        assert!(level.broken.load(Ordering::Relaxed));
+        assert_eq!(run(4.0), (2.0, 0));
+    }
+
     #[test]
     fn the_level_glides_and_mono_is_the_mean() {
         let level = Arc::new(Level::default());
-        level.set(1.0, false);
-        let mut leveler = Leveler::new(level.clone());
+        level.set(at(1.0, false));
+        let mut leveler = Leveler::new(level.clone(), None);
         leveler.prepare(48_000, 2, 480);
         let mut run = |frames: usize| {
             let mut samples = [0.5, 0.1].repeat(frames);
@@ -341,12 +502,12 @@ mod tests {
             samples
         };
         assert_eq!(run(1), [0.5, 0.1], "no fade at the start");
-        level.set(8.0, true);
+        level.set(at(8.0, true));
         let samples = run(4_800);
         assert!((samples[0] - 0.5).abs() < 0.05, "no jump: {}", samples[0]);
         let end = &samples[samples.len() - 2..];
         assert!(end.iter().all(|s| (s - 2.4).abs() < 1e-3), "{end:?}");
-        level.set(f32::NAN, false);
+        level.set(at(f32::NAN, false));
         assert_eq!(run(4_800)[9_598..], [0.0, 0.0]);
     }
 
@@ -450,12 +611,20 @@ mod tests {
         let backend = Box::new(Listener(loudest.clone()));
         let inputs = vec![RelayInput::Fed(rx)];
         let output = DeviceSelection::Default;
-        let relay = Relay::start(backend, inputs, Vec::new(), output, 0.0, false).unwrap();
+        let relay = Relay::start(
+            backend,
+            inputs,
+            Vec::new(),
+            output,
+            at(0.0, false),
+            &mut || None,
+        );
+        let relay = relay.unwrap();
         // Whoever starts it may be late with the next word.
         std::thread::sleep(Duration::from_millis(500));
         let heard = || f32::from_bits(loudest.load(Ordering::Relaxed));
         assert_eq!(heard(), 0.0);
-        relay.set_level(1.0, false);
+        relay.set_level(at(1.0, false));
         let until = std::time::Instant::now() + Duration::from_secs(20);
         while heard() < 0.4 {
             assert!(std::time::Instant::now() < until, "{}", heard());
@@ -470,12 +639,12 @@ mod tests {
         let mut mixer = OfflineMixer::new(EngineConfig::default()).unwrap();
         let handle = mixer.handle();
         let level = Arc::new(Level::default());
-        level.set(0.5, false);
+        level.set(at(0.5, false));
         let (tx, rx) = audio_channel();
         let (_other, silent) = audio_channel();
         let inputs = vec![RelayInput::Fed(rx), RelayInput::Fed(silent)];
         let none = DeviceSelection::None;
-        let (ids, fed) = connect(&handle, inputs, Vec::new(), none, &level).unwrap();
+        let (ids, fed) = connect(&handle, inputs, Vec::new(), none, &level, &mut || None).unwrap();
         assert_eq!((ids.len(), fed.len()), (2, 2));
         assert_eq!(handle.config().monitor.device, DeviceSelection::None);
         say(&handle, &fed[0], tx, 0.4);
@@ -490,13 +659,13 @@ mod tests {
             let mut mixer = OfflineMixer::new(EngineConfig::default()).unwrap();
             let handle = mixer.handle();
             let level = Arc::new(Level::default());
-            level.set(gain, true);
+            level.set(at(gain, true));
             let (game, game_rx) = audio_channel();
             let (voice, voice_rx) = audio_channel();
             let inputs = vec![RelayInput::Fed(game_rx)];
             let besides = vec![RelayInput::Fed(voice_rx)];
             let none = DeviceSelection::None;
-            let (_, fed) = connect(&handle, inputs, besides, none, &level).unwrap();
+            let (_, fed) = connect(&handle, inputs, besides, none, &level, &mut || None).unwrap();
             say(&handle, &fed[0], game, 0.2);
             say(&handle, &fed[1], voice, 0.4);
             let heard = loudest(&mut mixer)[0];

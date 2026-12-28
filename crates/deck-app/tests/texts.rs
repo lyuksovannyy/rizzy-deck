@@ -14,7 +14,7 @@ use gpui_kit::{
     Bounds, ElementId, Modifiers, MouseButton, Pixels, Point, TestAppContext, point, px, size,
 };
 use menu::Menus;
-use rizzy_deck::pages::recorder::player::RecordingPlayer;
+use rizzy_deck::pages::media::player::RecordingPlayer;
 use rizzy_deck::services::headless::settle;
 use std::time::Duration;
 use support::{Test, split, write};

@@ -28,7 +28,7 @@
 //! | `shortcuts` | [`Shortcuts`](services::Shortcuts) | Global shortcuts, their recording and their state | Shortcuts, Macros, Soundboard, settings |
 //! | `routing` | [`Routing`](services::Routing) | Virtual devices, routes of applications, the graph of who plays where, the microphone switch | App Router; Mixer for its outputs and the system microphone |
 //! | `audio` | [`Audio`](services::Audio) | The mixer, effect chains, meters, spectra, taps | Mixer, Voice Changer; Soundboard for its channels |
-//! | `voice` | [`VoiceChanger`](services::VoiceChanger) | The voice that is on, and its effects in the mixer | Voice Changer; Mixer for its effects |
+//! | `voice` | [`VoiceChanger`](services::VoiceChanger) | The voice, the channels where it is on, and its effects in the mixer | Voice Changer; Mixer for its effects |
 //! | `soundboard` | [`Soundboard`](services::Soundboard) | The sound library and its voices | Soundboard |
 //! | `media` | [`Media`](services::Media) | Live pictures and sounds by source id, Discord calls | Recorder |
 //! | `recorder` | [`Recorder`](services::Recorder) | Scenes, recording, replay | Recorder |

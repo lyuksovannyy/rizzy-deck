@@ -1,19 +1,22 @@
 //! The recordings of the past: the list with their moving pictures, and the player of the one that is chosen.
 
-use super::RecorderPage;
+use super::MediaPage;
 use super::library::{Session, Sessions, delete};
 use super::moving::MovingPreviews;
 use super::player::{PlayerRequest, RecordingPlayer, Soon, Standing, length_of};
-use super::studio::{BAR, TIGHT_BELOW, is_stacked, keyed_item};
-use super::text::{ago, bytes, clock, count, moment};
 use super::versions::version_menu;
-use super::widgets::{
+use crate::builtin_keys;
+use crate::pages::recorder::RecorderPage;
+use crate::pages::recorder::studio::{BAR, TIGHT_BELOW, is_stacked};
+use crate::pages::recorder::text::{ago, bytes, clock, count, moment};
+use crate::pages::recorder::widgets::{
     PANEL_INSET, Titled as _, Tone, hint, icon_button, line, note, person_picture, reveal,
 };
-use crate::builtin_keys;
+use crate::pages::{Page as _, hand_over};
+use crate::services::{Request, Services};
 use crate::shell::page_width;
 use crate::theme::{ActiveTokens as _, radius, text, u};
-use crate::ui::{EmptyState, ROW_INSET, SteadyTooltip as _, confirm, icon};
+use crate::ui::{EmptyState, ROW_INSET, SteadyTooltip as _, confirm, icon, keyed_item};
 use deck_palette::open::Opener;
 use deck_recorder::RecorderState;
 use deck_recorder::takes::Version;
@@ -78,10 +81,10 @@ enum Look {
     Fold { is_tight: bool },
 }
 
-impl RecorderPage {
+impl MediaPage {
     /// Reads the folders again, if the list is on the screen.
-    pub(super) fn scan_recordings(&mut self, cx: &mut Context<Self>) {
-        if !self.is_shown || self.view != super::View::Recordings {
+    pub fn scan_recordings(&mut self, cx: &mut Context<Self>) {
+        if !self.is_shown {
             return;
         }
         if self.recordings.is_scanning {
@@ -125,22 +128,6 @@ impl RecorderPage {
         })
     }
 
-    /// Opens something with the program of the system, which may take a moment to answer.
-    pub(super) fn hand_over(
-        &self,
-        problem: &'static str,
-        open: impl FnOnce(&dyn Opener) -> Result<(), String> + Send + 'static,
-        cx: &mut Context<Self>,
-    ) {
-        let (finder, notify) = (self.services.finder.clone(), self.services.notify.clone());
-        cx.background_spawn(async move {
-            if let Err(error) = open(finder.opener().as_ref()) {
-                notify.error(problem, error);
-            }
-        })
-        .detach();
-    }
-
     fn open_file(&self, file: Option<PathBuf>, cx: &mut Context<Self>) {
         let Some(file) = file else {
             self.services.notify.error(
@@ -153,7 +140,7 @@ impl RecorderPage {
             let opened = opener.open_path(&file);
             opened.map_err(|error| error.to_string())
         };
-        self.hand_over("The file could not be opened", open, cx);
+        hand_over(&self.services, "The file could not be opened", open, cx);
     }
 
     fn reveal(&self, session: &Session, cx: &mut Context<Self>) {
@@ -162,7 +149,7 @@ impl RecorderPage {
             let shown = opener.reveal_path(&target);
             shown.map_err(|error| error.to_string())
         };
-        self.hand_over("The folder could not be opened", reveal, cx);
+        hand_over(&self.services, "The folder could not be opened", reveal, cx);
     }
 
     /// Whether the recorder still writes to this folder.
@@ -298,7 +285,7 @@ impl RecorderPage {
     /// Opens the player of the recording that is shown, and closes that of another one. Away from the list
     /// nothing plays.
     pub(super) fn follow_player(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let is_seen = self.is_shown && self.view == super::View::Recordings;
+        let is_seen = self.is_shown;
         if is_seen {
             let is_wide = !is_stacked(window);
             // The first of the list was opened by itself. Once it is used it stays, also when a new recording
@@ -366,6 +353,7 @@ impl RecorderPage {
         self.recordings.player.as_ref()
     }
 
+    /// What is beside the list, or the list where there is no room for something beside it.
     pub(super) fn render_recordings(
         &mut self,
         window: &mut Window,
@@ -387,28 +375,21 @@ impl RecorderPage {
                 );
                 Some(
                     state.action(
-                        Button::new("go-to-studio")
+                        Button::new("open-recorder")
                             .outline()
-                            .title("Go to Studio")
-                            .on_click(
-                                cx.listener(|this, _, _, cx| this.show(super::View::Studio, cx)),
-                            ),
+                            .title("Open Recorder")
+                            .on_click(|_, _, cx| {
+                                let page = Request::OpenPage(RecorderPage::ID.into());
+                                Services::global(cx).request(page);
+                            }),
                     ),
                 )
             }
             Some(_) => None,
         };
-        let [.., list] = self.sections.clone();
-        let list = list.cached(StyleRefinement::default().size_full());
-        if is_wide {
-            let main = match state {
-                Some(state) => state.into_any_element(),
-                None => self.render_shown(cx),
-            };
-            return self.beside_list(list, main, cx);
-        }
         match state {
             Some(state) => state.into_any_element(),
+            None if is_wide => self.render_shown(cx),
             // The player is in it.
             None => self.render_recording_list(window, cx),
         }
@@ -1049,15 +1030,15 @@ struct RowMenu {
 }
 
 /// The menu of a recording, for the button and for the row. `is_busy` while its files are written, and `can_copy` as
-/// [`RecorderPage::can_copy`] says.
+/// [`MediaPage::can_copy`] says.
 fn actions_menu(
     menu: PopupMenu,
-    page: &WeakEntity<RecorderPage>,
+    page: &WeakEntity<MediaPage>,
     session: &Session,
     (is_busy, can_copy): (bool, bool),
     row: Option<RowMenu>,
 ) -> PopupMenu {
-    type Run = fn(&mut RecorderPage, &Session, &mut Window, &mut Context<RecorderPage>);
+    type Run = fn(&mut MediaPage, &Session, &mut Window, &mut Context<MediaPage>);
     let item = |item: PopupMenuItem, run: Run| {
         let (page, session) = (page.clone(), session.clone());
         item.on_click(move |_, window, cx| {
@@ -1116,7 +1097,7 @@ fn actions_menu(
 /// The menu of the original in the list of versions, where the recording has a row of its own above.
 pub(super) fn original_menu(
     menu: PopupMenu,
-    page: &Entity<RecorderPage>,
+    page: &Entity<MediaPage>,
     session: &Session,
     cx: &App,
 ) -> PopupMenu {

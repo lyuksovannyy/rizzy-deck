@@ -5,9 +5,9 @@
 //! for them, and only what can be seen moves. A step costs nothing but drawing the list once, so all rows
 //! that are visible move, and not only the one under the pointer.
 
-use super::RecorderPage;
+use super::MediaPage;
 use super::library::{Session, Sessions};
-use super::picture::to_picture;
+use crate::pages::recorder::picture::to_picture;
 use crate::services::{Playback, PlaybackError, PreviewTask};
 use crate::theme::{ActiveTokens as _, radius, text, u};
 use crate::ui::icon;
@@ -261,13 +261,12 @@ pub struct MovingPreviews {
     _clock: Option<Task<()>>,
 }
 
-impl RecorderPage {
+impl MediaPage {
     /// Starts or stops the clock of the previews. While the list is not on the screen nothing moves, and no
     /// pictures are kept.
     pub(super) fn follow_previews(&mut self, cx: &mut Context<Self>) {
-        let is_seen = self.is_shown && self.view == super::View::Recordings;
         let previews = &mut self.recordings.previews;
-        if !is_seen {
+        if !self.is_shown {
             previews._clock = None;
             for preview in previews.all.values() {
                 preview.update(cx, |preview, cx| preview.move_to(Place::Away, cx));

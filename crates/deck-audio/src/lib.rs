@@ -141,7 +141,7 @@ pub use handle::{
 pub use loopback::{DESKTOP_SOUND, desktop_is_without_us};
 pub use meter::{METER_RATE, Meter};
 pub use processor::Processor;
-pub use relay::{Relay, RelayInput, RelayProblem};
+pub use relay::{Relay, RelayInput, RelayLevel, RelayProblem};
 pub use source::{PushSource, PushSpec};
 pub use system::SystemBackend;
 pub use tap::{Tap, TapPoint};

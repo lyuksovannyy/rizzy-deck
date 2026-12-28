@@ -249,6 +249,7 @@ pub(super) fn with_setting(error: RoutingError, device: &DeckDevice) -> RoutingE
         | DeckDevice::App(_)
         | DeckDevice::Silence
         | DeckDevice::Route(_)
+        | DeckDevice::RouteEffects(_)
         | DeckDevice::RouteMicrophone(_) => {
             return RoutingError::Unsupported(PlatformError::Unsupported { feature, os, hint });
         }

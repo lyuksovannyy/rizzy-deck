@@ -1,13 +1,13 @@
 //! What can be done with one video, sound or text: the same for its button, its keys and the menu that a right
 //! click opens.
 
-use super::super::studio::keyed_item;
 use super::effects::{Tab, Target};
 use super::keys::{Press, key_of};
 use super::texts::TextAct;
 use super::{PlayerRequest, RecordingPlayer};
 use crate::builtin_keys::BuiltinKey;
 use crate::ui::keyed_danger;
+use crate::ui::keyed_item;
 use deck_recorder::takes::{Part, Sound, Tile, TrackView};
 use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::*;

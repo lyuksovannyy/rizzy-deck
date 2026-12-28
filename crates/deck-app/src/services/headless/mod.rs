@@ -116,6 +116,7 @@ use deck_recorder::takes::{
     self,
     fake::{FakeMedia, FakeWriter},
 };
+use deck_routing::RoutingConfig;
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -266,6 +267,14 @@ impl Headless {
     pub fn offer_discord(&self) -> Result<(), HeadlessError> {
         let settings = &self.services.settings;
         settings.update::<ExperimentalSettings>(|experimental| experimental.discord = true)?;
+        Ok(())
+    }
+
+    /// Leaves the rules that come with the program off, which a new installation has on, so that made-up
+    /// applications play where the test or the system puts them. Before [`Self::run`].
+    pub fn without_default_rules(&self) -> Result<(), HeadlessError> {
+        let settings = &self.services.settings;
+        settings.update::<RoutingConfig>(|config| config.default_rules.enabled = Some(false))?;
         Ok(())
     }
 

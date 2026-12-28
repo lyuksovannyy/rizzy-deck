@@ -24,6 +24,10 @@
 //! ([outside](SourceConfig::is_outside)): it has no processor, no tap and no part in a mix. Whoever moves
 //! its fader or mutes it calls [`Audio::tell_route_master`] right after that.
 //!
+//! Its effects are edited like those of any channel, with [`Audio::with_chain`]. Each route has a copy of
+//! them, which [`Routes`](super::Routes) runs: mixed first, the sound of one route would come out at the
+//! destination of another. The readings and the spectrum are those of one route.
+//!
 //! # For the Soundboard page
 //!
 //! [`super::Soundboard`] is all it needs. The player has two outputs, with a volume for each: what the
@@ -46,6 +50,7 @@ mod listen;
 mod own;
 
 pub use chain::ChainTarget;
+pub(super) use commands::{Name as ChannelName, find as find_channel, key as channel_key};
 
 use super::diagnostics::{Diagnostic, Diagnostics};
 use super::routing::{Copied, MicrophoneInputs, SoundCopy};
@@ -73,7 +78,7 @@ use deck_soundboard::{Player, Target};
 use layout::FeedbackGuard;
 use own::{Guarded, OwnInputs};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -153,6 +158,8 @@ pub enum AudioNews {
     MixerChanged,
     /// The effects of a channel or a mix were changed.
     ChainChanged(ChainTarget),
+    /// The readings and the spectrum of a chain come from another place now: ask for them again.
+    ChainMoved(ChainTarget),
     /// There is a new engine, so [`Audio::mixer`] gives another handle, and taps ended.
     EngineRestarted,
     /// The output of a mix is there now, or is not there any more.
@@ -219,6 +226,8 @@ struct Inner {
     extras: Mutex<Extras>,
     /// Something in `chains` or `extras` is not in the file yet.
     dirty: AtomicBool,
+    /// The channels with a [voice](super::VoiceChanger).
+    voiced: Mutex<BTreeSet<ChannelId>>,
     /// The mixer as it was seen last, for as long as the service runs.
     known: Mutex<Option<MixerConfig>>,
     player: Mutex<Option<Player>>,
@@ -235,15 +244,13 @@ struct Inner {
     extras_file: PathBuf,
     /// One of the two is damaged and could not be renamed, so nothing may be saved over it.
     is_locked: AtomicBool,
-    /// See [`Audio::offer_routes`].
-    offers_routes: AtomicBool,
     /// The mixer is new and gets a channel with the desktop once it runs.
     awaits_desktop: AtomicBool,
     presets: PathBuf,
 }
 
-// The locks are taken in the order `chains`, `extras`, the mixer's own. `known`, `player` and `own` are
-// held for a moment only, with nothing else taken meanwhile.
+// The locks are taken in the order `chains`, `extras`, the mixer's own. `known`, `voiced`, `player` and `own`
+// are held for a moment only, with nothing else taken meanwhile.
 
 /// Where an application plays, from [`Audio::discord_place`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -293,6 +300,7 @@ impl Audio {
             chains: Mutex::default(),
             extras: Mutex::default(),
             dirty: AtomicBool::new(false),
+            voiced: Mutex::default(),
             known: Mutex::default(),
             player: Mutex::default(),
             own: Mutex::default(),
@@ -305,7 +313,6 @@ impl Audio {
             mixer_file: MixerConfig::file(paths),
             extras_file: paths.config_dir.join("mixer-effects.json"),
             is_locked: AtomicBool::new(false),
-            offers_routes: AtomicBool::new(false),
             awaits_desktop: AtomicBool::new(false),
             presets: paths.data_dir.join("effect-presets"),
         }))
@@ -316,15 +323,26 @@ impl Audio {
         *lock(&self.0.player) = Some(player);
     }
 
-    /// Gives the mixer the channel of the routes, from the next start of the engine on. Tests ask for it;
-    /// the application does once the Mixer page has a strip for it.
-    pub fn offer_routes(&self) {
-        self.0.offers_routes.store(true, Ordering::Release);
-    }
-
     /// The mixer channel of the routes.
     pub fn routes_channel(&self) -> Option<ChannelId> {
         Some(outside_channel(&self.config().ok()?)?.id)
+    }
+
+    /// Whether the channel of the routes mutes all of them, as of the last [`AudioNews::MixerChanged`].
+    pub fn are_routes_muted(&self) -> bool {
+        let config = self.told_config();
+        config.is_ok_and(|config| outside_channel(&config).is_some_and(|channel| channel.muted))
+    }
+
+    /// Ends the mute of the channel of the routes, wherever it is shown.
+    pub fn unmute_routes(&self) -> Result<(), ServiceError> {
+        let mixer = self.mixer()?;
+        if let Some(channel) = outside_channel(&mixer.config()) {
+            let result = mixer.set_muted(channel.id, false);
+            result.map_err(|error| ServiceError::unavailable(ServiceId::Audio, error))?;
+        }
+        self.tell_route_master();
+        Ok(())
     }
 
     /// Lets the routes sound as their channel says now. The service does so by itself a moment after every
@@ -332,6 +350,61 @@ impl Audio {
     pub fn tell_route_master(&self) {
         let read = || Some(route_master(&self.config().ok()?));
         self.0.routing.set_route_master(read);
+    }
+
+    /// Tells the routing whether the routes have effects. Before the mixer runs these are the ones of the
+    /// last time.
+    fn tell_route_effects(&self) {
+        let is_active = self.routes_channel().is_some_and(|id| {
+            let target = ChainTarget::Channel(id);
+            let chains = lock(&self.0.chains);
+            let edited = chains.get(&target).map(Entry::stored);
+            let stored = edited.unwrap_or_else(|| lock(&self.0.extras).chain(target));
+            stored.is_active()
+        });
+        self.0.routing.set_route_effects(is_active);
+    }
+
+    /// The effects of all routes for one more of them, which has them until it drops this. `None` as long as
+    /// there is no channel for the routes. It is for the format of [`EngineConfig::default`].
+    pub(super) fn route_processor(&self) -> Option<Box<dyn deck_audio::Processor>> {
+        let target = ChainTarget::Channel(self.routes_channel()?);
+        let spec = spec_for(EngineConfig::default().format);
+        let (processor, is_read) = {
+            let mut chains = lock(&self.0.chains);
+            self.entry(&mut chains, target, spec).route_processor(spec)
+        };
+        if is_read {
+            self.0.news.publish(AudioNews::ChainMoved(target));
+        }
+        Some(Box::new(processor))
+    }
+
+    /// Switches the effects of the routes off, because one of them has crashed.
+    pub(super) fn drop_route_effects(&self) {
+        if let Some(id) = self.routes_channel() {
+            self.on_crashed_chain(ChainTarget::Channel(id), "it was on the routes");
+        }
+    }
+
+    /// Switches a chain off and says why.
+    fn on_crashed_chain(&self, target: ChainTarget, reason: &str) {
+        if let Some(entry) = lock(&self.0.chains).get_mut(&target) {
+            entry.handle.set_enabled(false);
+            entry.follow();
+            entry.attached = false;
+        }
+        self.0.dirty.store(true, Ordering::Release);
+        self.0.diagnostics.report(
+            Diagnostic::warning(
+                ServiceId::Audio,
+                format!("chain:{target:?}"),
+                format!("an effect crashed, so the effects there are off now: {reason}"),
+            )
+            .with_fix("Remove the effect that was added or changed last, then switch them on."),
+        );
+        self.tell_route_effects();
+        self.0.news.publish(AudioNews::ChainChanged(target));
     }
 
     /// The level and mute of the routes in the file, for the time before the mixer runs. What is wrong with
@@ -369,6 +442,9 @@ impl Audio {
             }
         };
         let mut is_new = !self.0.mixer_file.exists();
+        if is_new {
+            self.0.routing.begin_with_defaults();
+        }
         let (mut config, version) = match MixerConfig::load_versioned(&self.0.mixer_file) {
             Ok(loaded) => loaded,
             Err(error) => {
@@ -411,10 +487,14 @@ impl Audio {
         }
         *lock(&self.0.extras) = extras;
         *lock(&self.0.known) = Some(config.clone());
+        // Before there are routes, like their level.
+        self.tell_route_effects();
         let awaits_desktop = is_new && layout::HAS_DESKTOP;
         (self.0.awaits_desktop).store(awaits_desktop, Ordering::Release);
         let mut commands = commands::Commands::new(self.clone(), registry, notifier);
         commands.sync(&config);
+        // There was no configuration to read before.
+        self.0.news.publish(AudioNews::MixerChanged);
         let mut keeper = Keeper {
             commands,
             service: self.clone(),
@@ -621,9 +701,30 @@ impl Audio {
         };
         if changed {
             self.0.dirty.store(true, Ordering::Release);
+            self.tell_route_effects();
             self.0.news.publish(AudioNews::ChainChanged(target));
         }
         Ok(result)
+    }
+
+    /// Tells which channels have a voice of the voice changer. Where that is not a microphone, the noise that
+    /// some voices make by themselves ends a few seconds after the sound.
+    pub(super) fn set_voiced(&self, channels: BTreeSet<ChannelId>) {
+        *lock(&self.0.voiced) = channels;
+        self.update_rests();
+    }
+
+    /// Lets the chains rest that may. Again from time to time, because a channel can get another source.
+    fn update_rests(&self) {
+        let voiced = lock(&self.0.voiced).clone();
+        let mut rests = voiced;
+        if !rests.is_empty() {
+            rests.retain(|id| !self.is_microphone(*id));
+        }
+        for (target, entry) in &*lock(&self.0.chains) {
+            let rests = matches!(target, ChainTarget::Channel(id) if rests.contains(id));
+            entry.rests.store(rests, Ordering::Relaxed);
+        }
     }
 
     /// The entry of `target`, which is made from the file if it is the first time.
@@ -649,11 +750,11 @@ impl Audio {
         let entry = self.entry(chains, target, spec);
         if !entry.attached {
             match target {
-                // It would only work on silence.
+                // It would only work on silence. See `route_processor`.
                 ChainTarget::Channel(id) if is_outside(mixer, id) => {}
                 ChainTarget::Channel(id) if is_soundboard(mixer, id) => {
                     let others = entry.processor(spec, self.renderer(Target::Microphone));
-                    let user = entry.twin_processor(spec, self.renderer(Target::Monitor));
+                    let user = entry.another_processor(spec, self.renderer(Target::Monitor));
                     for (side, processor) in [(Side::User, user), (Side::Others, others)] {
                         mixer.set_side_processor(id, side, Some(Box::new(processor)))?;
                     }
@@ -1191,6 +1292,15 @@ impl Audio {
         channel.to_microphone && self.has_voice(channel, devices)
     }
 
+    /// Whether a channel records a microphone, and not what an application or the computer plays.
+    pub fn is_microphone(&self, id: ChannelId) -> bool {
+        let Ok(config) = self.config() else {
+            return false;
+        };
+        let devices = (self.mixer().map(|mixer| mixer.devices())).unwrap_or_default();
+        (config.channel(id)).is_some_and(|channel| self.has_voice(channel, &devices))
+    }
+
     /// Whether a channel records a microphone, or another input that is not known to be what the
     /// computer plays.
     fn has_voice(
@@ -1272,6 +1382,10 @@ impl Audio {
 
     /// The names under which the deck's own devices may appear in a list of devices.
     fn own_names(&self, config: &RoutingConfig) -> Vec<String> {
+        let config = RoutingConfig {
+            route_effects: true,
+            ..config.clone()
+        };
         let mut own: Vec<String> = config
             .device_specs(deck_routing::DEFAULT_NAMESPACE)
             .into_iter()
@@ -1432,7 +1546,7 @@ fn is_named(device: &deck_audio::DeviceInfo, names: &[String]) -> bool {
 }
 
 /// What a chain in a mixer of this format has to process.
-fn spec_for(format: deck_core::media::AudioFormat) -> ProcessSpec {
+pub(super) fn spec_for(format: deck_core::media::AudioFormat) -> ProcessSpec {
     ProcessSpec {
         sample_rate: format.sample_rate,
         channels: usize::from(format.channels),
@@ -1633,9 +1747,7 @@ impl Keeper {
                 }
                 mixer.apply_config(self.config.clone())?;
                 layout::furnish(&mixer, self.is_new)?;
-                if inner.offers_routes.load(Ordering::Acquire) {
-                    layout::furnish_routes(&mixer)?;
-                }
+                layout::furnish_routes(&mixer)?;
                 if layout::HAS_DESKTOP && self.is_new {
                     layout::furnish_desktop(&mixer)?;
                 }
@@ -1712,20 +1824,7 @@ impl Keeper {
             MeterPoint::Channel(id) => ChainTarget::Channel(id),
             MeterPoint::Mix(mix) => ChainTarget::Mix(mix),
         };
-        if let Some(entry) = lock(&self.service.0.chains).get_mut(&target) {
-            entry.handle.set_enabled(false);
-            entry.attached = false;
-        }
-        self.service.0.dirty.store(true, Ordering::Release);
-        self.service.0.diagnostics.report(
-            Diagnostic::warning(
-                ServiceId::Audio,
-                format!("chain:{target:?}"),
-                format!("an effect crashed, so the effects there are off now: {reason}"),
-            )
-            .with_fix("Remove the effect that was added or changed last, then switch them on."),
-        );
-        self.service.0.news.publish(AudioNews::ChainChanged(target));
+        self.service.on_crashed_chain(target, reason);
         if let Some(engine) = &self.engine {
             self.attach_chains(&engine.handle());
         }
@@ -1941,8 +2040,17 @@ impl Keeper {
         if self.restart_at.is_some_and(|at| Instant::now() >= at) {
             self.start_engine();
         }
-        for entry in lock(&self.service.0.chains).values_mut() {
-            entry.maintain();
+        let mut moved = Vec::new();
+        for (target, entry) in &mut *lock(&self.service.0.chains) {
+            if entry.maintain() {
+                moved.push(*target);
+            }
+        }
+        for target in moved {
+            self.service.0.news.publish(AudioNews::ChainMoved(target));
+        }
+        if !lock(&self.service.0.voiced).is_empty() {
+            self.service.update_rests();
         }
         self.look();
         if self
@@ -1957,6 +2065,8 @@ impl Keeper {
     fn look(&mut self) {
         if self.service.0.dirty.swap(false, Ordering::AcqRel) {
             self.changed_at = Some(Instant::now());
+            // Of two edits at once the routing may have heard in the wrong order.
+            self.service.tell_route_effects();
         }
         let Some(engine) = &self.engine else {
             return;

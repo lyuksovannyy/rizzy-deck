@@ -33,6 +33,17 @@
 //! microphone that hears the bus, because the session manager would restore links that are cut by
 //! hand. One that is to hear it *besides* its microphone is linked to the bus as well.
 //!
+//! The effects of all routes are the one thing that the server cannot do. While there are any, the
+//! application records the bus and plays it, with the effects, into a second one that takes the place of
+//! the first towards the destination:
+//!
+//! ```text
+//! Firefox -> bus (volume) -> effects in this program -> second bus (level of all, mute) -> Discord's input
+//! ```
+//!
+//! That has a delay, and needs this program. So the first bus is linked to the destination until the way
+//! through the effects works, and again when it does not any more.
+//!
 //! # Elsewhere
 //!
 //! Windows and macOS have no links. There a route is a [`CarryJob`]: the application records the
@@ -42,7 +53,7 @@ mod plan;
 
 use crate::config::{DeckDevice, RoutingConfig};
 use crate::error::{Result, RoutingError};
-use crate::graph::{Direction, Node};
+use crate::graph::{Direction, Node, level_to_linear};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::fmt;
 use std::str::FromStr;
@@ -623,6 +634,13 @@ impl RouteMaster {
         let highest = f32::from(MAX_ROUTE_VOLUME) / 100.0;
         ((level * factor).min(highest), muted || self.muted)
     }
+
+    /// What is left to do for `level` behind something that has the volume `volume` already. Both are those
+    /// of volume sliders.
+    pub(crate) fn rest(volume: f32, level: f32) -> f32 {
+        // An effect may have a noise of its own, which is not to be heard at a volume of 0.
+        if volume > 0.0 { level / volume } else { 0.0 }
+    }
 }
 
 /// The part of a route that the audio system cannot do: somebody has to record the inputs and play
@@ -646,9 +664,37 @@ pub struct CarryJob {
     pub mono: bool,
     /// The level of all routes. Where the audio system applies that, this one changes nothing.
     pub master: RouteMaster,
+    /// Whether the effects of all routes are for these inputs.
+    pub effects: CarryEffects,
+}
+
+/// What a [`CarryJob`] has to do with the effects of all routes. They come behind the volume of the route and
+/// before the level of all routes, and are not for what is heard [besides](CarryJob::besides).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CarryEffects {
+    /// Nothing.
+    #[default]
+    None,
+    /// The sound passes them on its way.
+    Inside,
+    /// The job is there for nothing else: it takes the sound from one output of the route to the other.
+    /// The router uses that way once [`Router::set_effects_ready`](crate::Router::set_effects_ready) has
+    /// the route.
+    Detour,
 }
 
 impl CarryJob {
+    /// The volume to play the inputs at before the effects, and the level behind those, both as linear
+    /// factors. A mute is in the second, so that nothing is left of an echo either.
+    pub fn factors(&self) -> (f32, f32) {
+        let volume = f32::from(self.volume) / 100.0;
+        let behind = match self.master.apply(volume, self.muted) {
+            (_, true) => 0.0,
+            (level, false) => RouteMaster::rest(volume, level),
+        };
+        (level_to_linear(volume), level_to_linear(behind))
+    }
+
     /// The level of a volume slider to play the inputs at; 0 if they are not to be heard.
     pub fn level(&self) -> f32 {
         let level = f32::from(self.volume) / 100.0;
@@ -681,7 +727,8 @@ pub struct MixerPath {
     pub to: MixerEnd,
 }
 
-/// The devices of a route: its bus, and the virtual microphone it needs.
+/// The devices of a route: its bus, and the virtual microphone it needs. Behind effects it has another
+/// bus, [`DeckDevice::RouteEffects`].
 pub(crate) fn devices(route: &AudioRoute) -> (DeckDevice, Option<DeckDevice>) {
     let microphone = route.destination.microphone();
     (
@@ -734,6 +781,36 @@ mod tests {
         let muted = RouteMaster::new(-6.0, true);
         assert!(muted.apply(1.0, false).1);
         assert!(RouteMaster::default().apply(1.0, true).1);
+    }
+
+    #[test]
+    fn the_effects_are_between_the_volume_and_the_level_of_all() {
+        let mut job = CarryJob {
+            route: "1".into(),
+            inputs: Vec::new(),
+            besides: Vec::new(),
+            output: String::new(),
+            volume: 50,
+            muted: false,
+            mono: false,
+            master: RouteMaster::new(-6.0, false),
+            effects: CarryEffects::Inside,
+        };
+        let is_near = |job: &CarryJob, before: f32, behind: f32| {
+            let is = job.factors();
+            let whole = level_to_linear(job.level());
+            assert!((is.0 * is.1 - whole).abs() < 1e-4, "{is:?}");
+            assert!((is.0 - before).abs() < 1e-3, "{is:?}");
+            assert!((is.1 - behind).abs() < 1e-3, "{is:?}");
+        };
+        is_near(&job, 0.125, 0.501);
+        job.muted = true;
+        is_near(&job, 0.125, 0.0);
+        job.muted = false;
+        (job.volume, job.master) = (200, RouteMaster::new(12.0, false));
+        is_near(&job, 8.0, 1.0);
+        job.volume = 0;
+        is_near(&job, 0.0, 0.0);
     }
 
     #[test]

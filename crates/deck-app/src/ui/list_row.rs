@@ -52,6 +52,7 @@ pub struct ListRow {
     subtitle: SharedString,
     detail: SharedString,
     trailing: Option<AnyElement>,
+    expanded: Option<bool>,
     selected: bool,
     destructive: bool,
     disabled: bool,
@@ -89,6 +90,7 @@ impl ListRow {
             subtitle: SharedString::default(),
             detail: SharedString::default(),
             trailing: None,
+            expanded: None,
             selected: false,
             destructive: false,
             disabled: false,
@@ -165,6 +167,12 @@ impl ListRow {
     /// more than half of the row.
     pub fn trailing(mut self, trailing: impl IntoElement) -> Self {
         self.trailing = Some(trailing.into_any_element());
+        self
+    }
+
+    /// Shows in front of the icon whether what belongs to the row is open below it.
+    pub fn expanded(mut self, expanded: bool) -> Self {
+        self.expanded = Some(expanded);
         self
     }
 
@@ -270,6 +278,7 @@ impl RenderOnce for ListRow {
         });
         let has_detail = !self.detail.is_empty();
         let label = self.label.unwrap_or_else(|| match has_detail {
+            true if self.subtitle.is_empty() => format!("{}. {}", self.title, self.detail).into(),
             true => format!("{}, {}. {}", self.title, self.subtitle, self.detail).into(),
             false => self.title.clone(),
         });
@@ -305,6 +314,7 @@ impl RenderOnce for ListRow {
             .aria_label(label.clone())
             .aria_selected(selected)
             .aria_disabled(disabled)
+            .when_some(self.expanded, |this, expanded| this.aria_expanded(expanded))
             .when_some(self.position, |this, (index, count)| {
                 this.aria_position_in_set(index + 1).aria_size_of_set(count)
             })
@@ -334,6 +344,13 @@ impl RenderOnce for ListRow {
             .when(self.tab_stop, |this| {
                 this.when(!disabled, |this| this.tab_index(0))
                     .focus_visible(|style| style.border_color(ring))
+            })
+            .when_some(self.expanded, |this, expanded| {
+                let name = match expanded {
+                    true => "chevron-down",
+                    false => "chevron-right",
+                };
+                this.child(icon(name, 14.0, tokens.text_tertiary))
             })
             .when_some(self.icon, |this, name| {
                 this.child(icon(&name, 16.0, icon_color))

@@ -1,10 +1,11 @@
 //! Chain presets: the built-in library and helpers for the user's own.
 
-use crate::chain::ChainSlot;
+use crate::chain::{ChainSlot, ProcessSpec};
 use crate::config::*;
 use deck_core::fs::{FsError, load_json, save_json};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 /// Where a preset is offered.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -77,6 +78,20 @@ impl ChainPreset {
             category: PresetCategory::User,
             effects,
         }
+    }
+
+    /// How much later a sound comes out of a chain with this preset. It makes every effect for that, so do
+    /// not ask while drawing.
+    pub fn latency(&self, spec: ProcessSpec) -> Duration {
+        let effects = self.effects.iter().filter(|slot| !slot.bypassed);
+        let frames: usize = effects
+            .map(|slot| {
+                let mut effect = slot.effect.clone().clamped().build();
+                effect.prepare(spec.sample_rate, spec.channels, spec.max_block);
+                effect.latency_samples()
+            })
+            .sum();
+        Duration::from_secs_f64(frames as f64 / f64::from(spec.sample_rate.max(1)))
     }
 
     /// File name without extension: lowercase letters and digits, words joined by dashes.
@@ -943,7 +958,7 @@ pub fn voice_presets() -> Vec<ChainPreset> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::chain::{Chain, ProcessSpec};
+    use crate::chain::Chain;
     use crate::test_util::{peak, rms, spread, voice};
     use std::collections::HashSet;
 
@@ -981,6 +996,37 @@ mod tests {
             }
         }
         assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    #[test]
+    fn latency_is_that_of_the_running_chain() {
+        for spec in [
+            ProcessSpec::default(),
+            ProcessSpec {
+                sample_rate: 44_100,
+                channels: 2,
+                max_block: 240,
+            },
+        ] {
+            for preset in builtin_presets() {
+                let (mut chain, mut handle) = Chain::new(spec);
+                handle.load_preset(&preset).unwrap();
+                chain.process(&mut [0.0; 480]);
+                let frames = handle.latency_samples() as f64;
+                let running = frames / f64::from(spec.sample_rate);
+                let told = preset.latency(spec).as_secs_f64();
+                assert!(
+                    (running - told).abs() < 1e-6,
+                    "{}: {running} and {told}",
+                    preset.name
+                );
+            }
+        }
+        let mut half = voice_presets().remove(0);
+        half.effects
+            .iter_mut()
+            .for_each(|slot| slot.bypassed = true);
+        assert_eq!(half.latency(ProcessSpec::default()), Duration::ZERO);
     }
 
     #[test]

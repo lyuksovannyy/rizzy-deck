@@ -180,6 +180,8 @@ pub struct Meters {
 pub(crate) struct EngineStats {
     /// Share of the available time the last blocks took, as `f32` bits.
     pub load: AtomicU32,
+    /// The same for the slowest block of the last second.
+    pub peak_load: AtomicU32,
     pub late_blocks: AtomicU64,
 }
 
@@ -830,6 +832,12 @@ impl MixerHandle {
     /// How much of the available time mixing takes: at 1 the audio breaks up.
     pub fn load(&self) -> f32 {
         f32::from_bits(self.shared.engine.load.load(Ordering::Relaxed))
+    }
+
+    /// The same for the block of the last second that took the longest, which [`Self::load`] hides. A
+    /// computer that is busy with something else can raise it, too.
+    pub fn peak_load(&self) -> f32 {
+        f32::from_bits(self.shared.engine.peak_load.load(Ordering::Relaxed))
     }
 
     /// Receives every event from now on. A receiver that is not read misses events.

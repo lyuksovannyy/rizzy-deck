@@ -673,6 +673,8 @@ fn the_rule_that_moved_a_stream_is_known() {
     fake.move_stream(spotify, Some(speakers)).unwrap();
     router.reconcile();
     assert_eq!(router.why(), [(alarm, user(1))].into());
+    let by_hand = BTreeMap::from([(spotify, MovedBy::Hand)]);
+    assert_eq!(router.moved(), by_hand);
     fake.move_stream(spotify, Some(device)).unwrap();
     router.reconcile();
     assert_eq!(router.why(), both);
@@ -680,9 +682,11 @@ fn the_rule_that_moved_a_stream_is_known() {
     router.move_stream(spotify, Some(&music())).unwrap();
     router.reconcile();
     assert_eq!(router.why(), [(alarm, user(1))].into());
+    assert_eq!(router.moved(), by_hand);
     router.move_stream(spotify, None).unwrap();
     router.reconcile();
     assert_eq!(router.why(), both);
+    assert!(router.moved().is_empty());
 
     reconfigure(&router, |config| drop(config.rules.remove(0)));
     assert_eq!(router.why(), [(spotify, user(1)), (alarm, user(0))].into());
@@ -2077,4 +2081,22 @@ mod taps {
         assert_eq!(router.reconcile(), []);
         assert_eq!(router.shutdown(), []);
     }
+}
+
+/// Nobody looks at processes before the default rules are on, and a channel that is gone is no problem.
+#[test]
+fn default_rules_are_quiet() {
+    let fake = Fake::new();
+    let game = with_a_game(&fake);
+    let router = start(&fake, RoutingConfig::default());
+    assert_eq!(fake.device_of(game), ["speakers"], "nobody has said yes");
+    assert!(fake.processes.looks.lock().is_empty());
+    reconfigure(&router, |config| config.default_rules.enabled = Some(true));
+    eventually(|| fake.device_of(game) == ["test.channel.game"]);
+    let steam = &crate::defaults::default_rule("game.steam").unwrap().id;
+    assert_eq!(router.why(), [(game, RuleOwner::Default(steam))].into());
+    reconfigure(&router, |config| config.channels.retain(|c| c.id != "game"));
+    eventually(|| fake.device_of(game) == ["speakers"]);
+    assert!(router.failures().is_empty(), "{:?}", router.failures());
+    assert!(router.why().is_empty());
 }

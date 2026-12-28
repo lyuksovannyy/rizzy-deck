@@ -10,6 +10,7 @@ pub mod diagnostics;
 pub mod emoji;
 pub mod extensions;
 pub mod macros;
+pub mod media;
 pub mod mixer;
 pub mod radial;
 pub mod recorder;
@@ -20,7 +21,9 @@ pub mod songs;
 pub mod soundboard;
 pub mod voice_changer;
 
+use crate::services::Services;
 use crate::ui::Unsaved;
+use deck_palette::open::Opener;
 use gpui_kit::{AnyView, App, AppContext as _, Context, FocusHandle, Render, Window};
 use std::rc::Rc;
 
@@ -146,6 +149,7 @@ impl PageEntry {
 pub fn all() -> &'static [PageEntry] {
     const PAGES: &[PageEntry] = &[
         PageEntry::of::<recorder::RecorderPage>(),
+        PageEntry::of::<media::MediaPage>(),
         PageEntry::of::<mixer::MixerPage>(),
         PageEntry::of::<voice_changer::VoiceChangerPage>(),
         PageEntry::of::<soundboard::SoundboardPage>(),
@@ -183,6 +187,23 @@ pub fn install(cx: &mut App) {
     }
 }
 
+/// Opens something with the program of the system, which may take a moment to answer. If it does not work, the
+/// user gets `problem` with the reason.
+fn hand_over(
+    services: &Services,
+    problem: &'static str,
+    open: impl FnOnce(&dyn Opener) -> Result<(), String> + Send + 'static,
+    cx: &App,
+) {
+    let (finder, notify) = (services.finder.clone(), services.notify.clone());
+    cx.background_spawn(async move {
+        if let Err(error) = open(finder.opener().as_ref()) {
+            notify.error(problem, error);
+        }
+    })
+    .detach();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -203,6 +224,7 @@ mod tests {
         let ids: Vec<_> = all().iter().map(|page| page.id).collect();
         let wanted = [
             "recorder",
+            "media",
             "mixer",
             "voice_changer",
             "soundboard",

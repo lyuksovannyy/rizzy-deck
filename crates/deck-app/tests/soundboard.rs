@@ -1560,7 +1560,7 @@ fn a_pad_is_heard_by_whom_it_is_for(cx: &mut TestAppContext) {
         test.wait_for_status(FINE);
         let mixer = test.app.services.audio.mixer().unwrap();
         // The inputs play tones here.
-        test.wait("the channels", |_| mixer.config().channels.len() >= 7);
+        test.wait("the channels", |_| mixer.config().channels.len() >= 8);
         for channel in mixer.config().channels {
             if !channel.source.is_split() {
                 mixer.set_muted(channel.id, true).unwrap();

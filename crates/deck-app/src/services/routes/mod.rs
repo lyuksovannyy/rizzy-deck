@@ -14,6 +14,11 @@
 //! that is [outside](deck_audio::SourceConfig::is_outside) of the mixes. [`Audio::tell_route_master`] hands
 //! them to the router.
 //!
+//! That channel has effects as well, one setting for all routes. Where this service carries a route, they are
+//! a part of that. On Linux it takes the sound from the output of the route to a second one while there are
+//! any ([`CarryEffects::Detour`](deck_routing::CarryEffects::Detour)), which costs a delay of
+//! [`EFFECTS_DELAY_MS`] or so. If that does not work, the route goes on without effects and has a warning.
+//!
 //! | Command | Does |
 //! |---|---|
 //! | `mixer.route.<id>.toggle` | Switches a route on or off |
@@ -43,6 +48,17 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+/// How much later a route is heard while it has effects, in milliseconds and besides the delay of the effects
+/// themselves: a recording and a playback more. Measured with `private_the_routes_have_effects` in
+/// `tests/system_microphone.rs`. `None` where it is no later than without them.
+pub const EFFECTS_DELAY_MS: Option<u32> = if cfg!(target_os = "linux") {
+    Some(80)
+} else {
+    None
+};
+
+/// How often to look at effects that are about to start, as the sound is without them until then.
+const SOON: Duration = Duration::from_millis(50);
 /// How often levels are sent.
 const METER_INTERVAL: Duration = Duration::from_millis(1000 / deck_audio::METER_RATE as u64);
 /// How often everything else is looked after.
@@ -102,6 +118,9 @@ pub struct RouteInfo {
     pub health: RouteHealth,
     /// Something the user may not want, although it works.
     pub warning: Option<String>,
+    /// Why the effects of the App Router are not heard on it, although there are some. It is in
+    /// [`Self::warning`], too.
+    pub effects_problem: Option<String>,
     /// What applications call the virtual microphone, if that is the destination.
     pub microphone: Option<String>,
 }
@@ -137,8 +156,16 @@ struct Inner {
     news: Bus<()>,
     meters: Bus<Arc<RouteMeters>>,
     strip: Bus<Meter>,
-    /// What does not work with a sound that this service carries, by the id of the route.
-    problems: Mutex<BTreeMap<String, RouteHealth>>,
+    /// What does not work with a sound that this service carries.
+    problems: Mutex<Problems>,
+}
+
+/// What does not work with the part of the routes that this service does, by their ids.
+#[derive(Debug, Default, Clone, PartialEq)]
+struct Problems {
+    routes: BTreeMap<String, RouteHealth>,
+    /// The effects do not work, and the route is heard without them.
+    effects: BTreeMap<String, String>,
 }
 
 /// The routes. Clones share them; any thread may use them.
@@ -195,7 +222,7 @@ impl Routes {
                 }
                 Err(error) => log::error!("the audio routes had no thread: {error}"),
             }
-            lock(&this.0.problems).clear();
+            *lock(&this.0.problems) = Problems::default();
         });
     }
 
@@ -218,7 +245,11 @@ impl Routes {
         loop {
             let (meters, strip) = (&self.0.meters, &self.0.strip);
             let watched = meters.subscriber_count() + strip.subscriber_count() > 0;
-            let pause = if watched { METER_INTERVAL } else { TICK };
+            let pause = match watched {
+                true => METER_INTERVAL,
+                false if relays.has_effects_soon() => SOON,
+                false => TICK,
+            };
             let next = Selector::new()
                 .recv(ended, |_| Next::End)
                 .recv(changes, |change| {
@@ -252,7 +283,13 @@ impl Routes {
                 Some((id, status.bus.filter(|_| is_active && watched)?))
             });
             relays.follow(&self.0.audio, jobs, buses.collect(), watched);
-            let problems = relays.problems(&self.config());
+            let ready = relays.effects_ready();
+            // Without a router nobody asks for them.
+            let _ = (self.0.routing).with_router(|router| router.set_effects_ready(ready));
+            let problems = Problems {
+                routes: relays.problems(&self.config()),
+                effects: relays.effect_problems(),
+            };
             let is_different = {
                 let mut known = lock(&self.0.problems);
                 let is_different = *known != problems;
@@ -287,12 +324,17 @@ impl Routes {
         let problems = lock(&self.0.problems).clone();
         let info = |route: &AudioRoute| {
             let status = statuses.remove(&route.id).unwrap_or_default();
+            let effects_problem = problems.effects.get(&route.id).cloned();
             RouteInfo {
                 title: route.title(&config),
                 source: route.source_label(&config),
                 destination: route.destination_label(),
-                health: health(route, &status, problems.get(&route.id)),
-                warning: status.warning,
+                health: health(route, &status, problems.routes.get(&route.id)),
+                warning: match (status.warning, &effects_problem) {
+                    (Some(one), Some(other)) => Some(format!("{one} {other}")),
+                    (one, other) => one.or_else(|| other.clone()),
+                },
+                effects_problem,
                 microphone: status.microphone,
                 route: route.clone(),
             }

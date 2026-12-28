@@ -1,40 +1,40 @@
 //! The voices to choose from.
 
+use super::SIDE;
 use crate::bridge;
-use crate::pages::Page as _;
-use crate::pages::mixer::MixerPage;
-use crate::pages::mixer::meter::MeterView;
-use crate::pages::mixer::widgets::{picker, report};
-use crate::services::{Request, Services, VoiceChanger};
+use crate::builtin_keys;
+use crate::pages::mixer::widgets::report;
+use crate::services::{Services, VoiceChanger};
 use crate::theme::{ActiveTokens as _, radius, text, u};
-use crate::ui::{EmptyState, ShortcutField, SteadyTooltip as _, Weight, page_action};
+use crate::ui::{
+    EntryMenu as _, EntryMenus as _, ROW_INSET, SectionHeader, ShortcutField, SteadyTooltip as _,
+    does, keyed_item,
+};
 use deck_audio::ChannelId;
 use deck_core::platform::Platform;
 use deck_core::shortcut::Shortcut;
 use gpui_kit::base::TestSupportExt as _;
-use gpui_kit::component::Sizable as _;
-use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
+use gpui_kit::component::menu::PopupMenu;
 use gpui_kit::component::scroll::ScrollableElement as _;
-use gpui_kit::component::switch::Switch;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::*;
-use std::time::Instant;
+use std::time::Duration;
 
 /// The least width of a tile, in design pixels.
 const TILE: f32 = 136.0;
 /// The space between tiles, in design pixels.
 const GAP: f32 = 8.0;
-/// The space at the sides, in design pixels.
-const SIDE: f32 = 20.0;
 
-/// The view. The page tells it when the mixer changes.
+/// A sound that comes later by less is not worth a word.
+const NOTICED: Duration = Duration::from_millis(1);
+
+/// The view. The page tells it when the mixer or the voice changes.
 pub struct Voices {
     services: Services,
     voice: VoiceChanger,
     current: Option<String>,
-    channel: Option<ChannelId>,
-    channels: Vec<(ChannelId, String)>,
-    heard: bool,
+    /// The channel that the user wants to have the next voice, with its name.
+    wanted: Option<(ChannelId, SharedString)>,
     /// The keys of each voice.
     shortcuts: Vec<Option<Shortcut>>,
     /// The voice that the keyboard is at, whose details are shown.
@@ -42,12 +42,16 @@ pub struct Voices {
     /// Edits the keys of that voice.
     field: Entity<ShortcutField>,
     field_of: usize,
-    meter: Entity<MeterView>,
-    levels: Option<Task<()>>,
+    /// How much later the sound comes with that voice, and which voice it is. Not known while there is no
+    /// mixer.
+    delay: Option<(usize, Duration)>,
     focus: FocusHandle,
+    /// The tile that the menu keys are for.
+    current_tile: FocusHandle,
     scroll: ScrollHandle,
+    /// The width of the view, in design pixels.
     width: f32,
-    _tasks: [Task<()>; 2],
+    _task: Task<()>,
 }
 
 impl Voices {
@@ -55,29 +59,29 @@ impl Voices {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let services = Services::global(cx).clone();
         let voice = services.voice.clone();
-        let tasks = [
-            bridge::deliver(voice.subscribe(), cx, |this, _, cx| this.refresh(cx)),
-            bridge::deliver(services.settings.subscribe(), cx, |this, _, cx| {
-                this.refresh(cx);
-            }),
-        ];
+        let task = bridge::deliver(services.settings.subscribe(), cx, |this, _, cx| {
+            this.refresh(cx);
+        });
+        let chosen = voice.chosen();
+        let mut presets = voice.presets().iter();
+        // Where the switch would begin.
+        let cursor = presets.position(|preset| preset.name == chosen);
+        let cursor = cursor.unwrap_or_default();
         let mut this = Self {
-            field: Self::shortcut_field(&voice, 0, window, cx),
+            field: Self::shortcut_field(&voice, cursor, window, cx),
             services,
             voice,
             current: None,
-            channel: None,
-            channels: Vec::new(),
-            heard: false,
+            wanted: None,
             shortcuts: Vec::new(),
-            cursor: 0,
-            field_of: 0,
-            meter: cx.new(|_| MeterView::new(Axis::Horizontal)),
-            levels: None,
+            cursor,
+            field_of: cursor,
+            delay: None,
             focus: cx.focus_handle().tab_stop(true),
+            current_tile: cx.focus_handle(),
             scroll: ScrollHandle::new(),
             width: 0.0,
-            _tasks: tasks,
+            _task: task,
         };
         this.refresh(cx);
         this
@@ -93,9 +97,17 @@ impl Voices {
         &self.voice.presets()[self.cursor].name
     }
 
-    /// Whether the voices are there to choose from, which takes a microphone.
-    pub fn has_microphone(&self) -> bool {
-        self.channel.is_some()
+    /// The channel that gets the next voice that is chosen, although it has none now.
+    pub fn wanted(&self) -> Option<ChannelId> {
+        self.wanted.as_ref().map(|(channel, _)| *channel)
+    }
+
+    /// Chooses the next voice for this channel, so that it does not come on where it was last.
+    pub fn want(&mut self, wanted: Option<(ChannelId, SharedString)>, cx: &mut Context<Self>) {
+        if self.wanted != wanted {
+            self.wanted = wanted;
+            cx.notify();
+        }
     }
 
     /// What has the keyboard while a voice is chosen with it.
@@ -103,29 +115,9 @@ impl Voices {
         &self.focus
     }
 
-    /// The width of the page, in design pixels, which says how many tiles stand in a row.
+    /// The width of the view, in design pixels, which says how many tiles stand in a row.
     pub fn set_width(&mut self, width: f32) {
         self.width = width;
-    }
-
-    /// Shows the level of the microphone from now on, or stops.
-    pub fn set_live(&mut self, live: bool, cx: &mut Context<Self>) {
-        if !live {
-            self.levels = None;
-        } else if self.levels.is_none() {
-            let levels = self.services.audio.subscribe_meters();
-            self.levels = Some(bridge::deliver(levels, cx, |this, batch, cx| {
-                let Some(levels) = batch.last() else { return };
-                let level = levels
-                    .channels
-                    .iter()
-                    .find(|(channel, _)| Some(*channel) == this.channel)
-                    .map(|(_, level)| *level)
-                    .unwrap_or_default();
-                this.meter
-                    .update(cx, |meter, cx| meter.follow(level, Instant::now(), cx));
-            }));
-        }
     }
 
     fn index_of_current(&self) -> Option<usize> {
@@ -137,9 +129,6 @@ impl Voices {
     /// Looks again at the voice, its channel and the shortcuts.
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
         let current = self.voice.current();
-        let channels = self.voice.channels();
-        let channel = self.voice.channel();
-        let heard = self.voice.is_heard();
         let shortcuts: Vec<_> = (self.voice.presets().iter())
             .map(|preset| {
                 self.services
@@ -147,22 +136,52 @@ impl Voices {
                     .of(&VoiceChanger::command(&preset.name))
             })
             .collect();
-        if self.current != current
-            || self.channels != channels
-            || self.channel != channel
-            || self.heard != heard
-            || self.shortcuts != shortcuts
+        if self
+            .wanted()
+            .is_some_and(|channel| self.voice.is_on(channel))
         {
+            self.want(None, cx);
+        }
+        if self.current != current || self.shortcuts != shortcuts {
             let changed = self.current != current;
             self.current = current;
             if changed && let Some(at) = self.index_of_current() {
                 self.cursor = at;
             }
-            self.channels = channels;
-            self.channel = channel;
-            self.heard = heard;
             self.shortcuts = shortcuts;
             cx.notify();
+        }
+        self.measure(cx);
+    }
+
+    /// Another mixer may work at another rate.
+    pub fn forget_delay(&mut self) {
+        self.delay = None;
+    }
+
+    /// Asks for the delay of the voice that is shown, unless it is known.
+    fn measure(&mut self, cx: &mut Context<Self>) {
+        if self.delay.is_some_and(|(of, _)| of == self.cursor) {
+            return;
+        }
+        let delay = self.voice.latency(&self.voice.presets()[self.cursor]);
+        self.delay = delay.map(|delay| (self.cursor, delay));
+        cx.notify();
+    }
+
+    /// Goes to a voice, whose details are shown.
+    fn select(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.cursor = index;
+        self.measure(cx);
+        cx.notify();
+    }
+
+    /// The field for the keys of the voice that is shown.
+    fn update_field(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.field_of != self.cursor {
+            self.field_of = self.cursor;
+            let voice = self.voice.clone();
+            self.field = Self::shortcut_field(&voice, self.cursor, window, cx);
         }
     }
 
@@ -179,9 +198,13 @@ impl Voices {
 
     /// Puts a voice on.
     pub fn apply(&mut self, index: usize, cx: &mut Context<Self>) {
-        self.cursor = index;
+        self.select(index, cx);
         let name = self.voice.presets()[index].name.clone();
-        let result = self.voice.set(&name);
+        // Once it has a voice, [`Self::refresh`] ends that.
+        let result = match self.wanted() {
+            Some(channel) => self.voice.choose_for(channel, &name),
+            None => self.voice.choose(&name),
+        };
         report("The voice was not changed", result, &self.services);
         self.refresh(cx);
         cx.notify();
@@ -207,130 +230,30 @@ impl Voices {
             "home" => 0,
             "end" => last,
             "enter" | "space" => {
-                self.apply(self.cursor, cx);
+                // Once, however long it is held.
+                if !event.is_held {
+                    self.apply(self.cursor, cx);
+                }
                 cx.stop_propagation();
                 return;
             }
             _ => return,
         };
         cx.stop_propagation();
-        self.cursor = to;
+        self.select(to, cx);
         self.scroll.scroll_to_item(to / columns);
-        cx.notify();
     }
 
-    fn render_bar(&self, cx: &Context<Self>) -> impl IntoElement {
-        let tokens = cx.tokens();
-        let name = self
-            .channels
-            .iter()
-            .find(|(channel, _)| Some(*channel) == self.channel)
-            .map(|(_, name)| SharedString::from(name.clone()))
-            .unwrap_or_default();
-        let switch = |id: &'static str, label: &'static str, on: bool| {
-            (
-                div()
-                    .text_size(u(text::BODY))
-                    .text_color(tokens.text_secondary)
-                    .child(label),
-                Switch::new(id)
-                    .small()
-                    .checked(on)
-                    .accessibility_label(label),
-            )
-        };
-        let (on_label, on_switch) = switch("voice-on", "Voice changer", self.current.is_some());
-        let (hear_label, hear_switch) = switch("voice-hear", "Hear yourself", self.heard);
-        let this = cx.weak_entity();
-        let several = self.channels.len() > 1;
-        let channels = self.channels.clone();
-        let chosen = self.channel;
-        div()
-            .flex_none()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap_x(u(20.0))
-            .gap_y(u(8.0))
-            .px(u(SIDE))
-            .py(u(12.0))
-            .border_b_1()
-            .border_color(tokens.separator)
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(u(8.0))
-                    .child(on_switch.on_change(cx.listener(|this, on: &bool, _, cx| {
-                        let result = match (*on, this.index_of_current()) {
-                            (true, None) => this.voice.toggle(),
-                            (false, _) => this.voice.off(),
-                            _ => Ok(()),
-                        };
-                        report("The voice was not changed", result, &this.services);
-                        this.refresh(cx);
-                        cx.notify();
-                    })))
-                    .child(on_label),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(u(8.0))
-                    .child(hear_switch.on_change(cx.listener(|this, on: &bool, _, cx| {
-                        let result = this.voice.set_heard(*on);
-                        report("The microphone was not changed", result, &this.services);
-                        this.refresh(cx);
-                        cx.notify();
-                    })))
-                    .child(hear_label),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w(u(160.0))
-                    .flex()
-                    .items_center()
-                    .gap(u(12.0))
-                    .child(match several {
-                        false => div()
-                            .flex_none()
-                            .text_size(u(text::BODY))
-                            .text_color(tokens.text_secondary)
-                            .child(name)
-                            .into_any_element(),
-                        true => picker(
-                            "voice-channel",
-                            "Channel",
-                            name,
-                            Some(132.0),
-                            tokens.text,
-                            1,
-                            cx,
-                        )
-                        .dropdown_menu(move |menu, _, _| {
-                            channels.iter().fold(menu, |menu, (id, name)| {
-                                let (this, id) = (this.clone(), *id);
-                                menu.item(
-                                    PopupMenuItem::new(name.clone())
-                                        .checked(Some(id) == chosen)
-                                        .on_click(move |_, _, cx| {
-                                            // Fails only while the window is being closed.
-                                            let _ = this.update(cx, |this, cx| {
-                                                let result = this.voice.use_channel(id);
-                                                let what = "The channel was not changed";
-                                                report(what, result, &this.services);
-                                                this.refresh(cx);
-                                            });
-                                        }),
-                                )
-                            })
-                        })
-                        .into_any_element(),
-                    })
-                    .child(div().flex_1().min_w_0().child(self.meter.clone())),
-            )
+    /// What can be done with a voice, which is the one that is shown by now.
+    fn menu(this: &Entity<Self>, menu: PopupMenu, index: usize, cx: &App) -> PopupMenu {
+        let used = keyed_item(
+            builtin_keys::USE_VOICE.title,
+            builtin_keys::USE_VOICE.shown(cx),
+        );
+        let menu = menu
+            .item(does(this, used, move |this, _, cx| this.apply(index, cx)))
+            .separator();
+        ShortcutField::menu(&this.read(cx).field, menu, cx)
     }
 
     fn render_tile(
@@ -410,11 +333,39 @@ impl Voices {
                 this.focus.focus(window, cx);
                 this.apply(index, cx);
             }))
+            .entry_menu_of(
+                cx.weak_entity(),
+                (index == self.cursor).then_some(&self.current_tile),
+                move |this, window, cx| {
+                    this.focus.focus(window, cx);
+                    this.select(index, cx);
+                    this.update_field(window, cx);
+                },
+                move |this, menu, _, cx| Self::menu(this, menu, index, cx),
+            )
     }
 
     fn render_details(&self, cx: &Context<Self>) -> impl IntoElement {
         let tokens = cx.tokens();
         let preset = &self.voice.presets()[self.cursor];
+        let delay = self.delay.filter(|(of, _)| *of == self.cursor);
+        let delay = delay.map(|(_, delay)| delay).filter(|it| *it >= NOTICED);
+        let delay = delay.map(|delay| {
+            let text = format!("Adds {:.0} ms", delay.as_secs_f64() * 1000.0);
+            div()
+                .id("voice-delay")
+                .role(Role::Label)
+                .aria_label(text.clone())
+                .test_support()
+                .flex_none()
+                .text_color(tokens.text_tertiary)
+                .steady_tooltip(|window, cx| {
+                    let what = "A channel with this voice is that much later than the others, and than the \
+                                picture of a game or a video.";
+                    Tooltip::new(what).build(window, cx)
+                })
+                .child(text)
+        });
         div()
             .flex_none()
             .flex()
@@ -432,7 +383,14 @@ impl Voices {
                 div()
                     .flex_1()
                     .min_w(u(180.0))
-                    .child(div().text_color(tokens.text).child(preset.name.clone()))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap_x(u(12.0))
+                            .child(div().text_color(tokens.text).child(preset.name.clone()))
+                            .children(delay),
+                    )
                     .child(
                         div()
                             .text_color(tokens.text_secondary)
@@ -445,26 +403,7 @@ impl Voices {
 
 impl Render for Voices {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if self.channel.is_none() {
-            return EmptyState::new(
-                "mic-off",
-                "No channel records a microphone",
-                "Add your microphone in the Mixer. Its voice can be changed here then.",
-            )
-            .action(
-                page_action("open-mixer", "Open Mixer", None, Weight::Main, false, cx).on_click(
-                    |_, _, cx| {
-                        Services::global(cx).request(Request::OpenPage(MixerPage::ID.into()));
-                    },
-                ),
-            )
-            .into_any_element();
-        }
-        if self.field_of != self.cursor {
-            self.field_of = self.cursor;
-            let voice = self.voice.clone();
-            self.field = Self::shortcut_field(&voice, self.cursor, window, cx);
-        }
+        self.update_field(window, cx);
         let columns = self.columns();
         let count = self.voice.presets().len();
         let focused = self.focus.is_focused(window) && window.last_input_was_keyboard();
@@ -492,7 +431,17 @@ impl Render for Voices {
             .size_full()
             .flex()
             .flex_col()
-            .child(self.render_bar(cx))
+            .child(
+                div()
+                    .id("voices-title")
+                    .test_support()
+                    .pt(u(4.0))
+                    .px(u(SIDE - ROW_INSET))
+                    .child(SectionHeader::new(match &self.wanted {
+                        Some((_, name)) => format!("Choose a voice for {name}"),
+                        None => "Voices".into(),
+                    })),
+            )
             .child(
                 div()
                     .relative()
@@ -505,18 +454,18 @@ impl Render for Voices {
                             .aria_label("Voices")
                             .test_support()
                             .track_focus(&self.focus)
+                            .entry_menus(&self.current_tile)
                             .on_key_down(cx.listener(Self::on_key))
                             .size_full()
                             .overflow_y_scroll()
                             .track_scroll(&self.scroll)
                             .px(u(SIDE))
-                            .pt(u(12.0))
+                            .pt(u(4.0))
                             .pb(u(4.0))
                             .children(rows),
                     )
                     .vertical_scrollbar(&self.scroll),
             )
             .child(self.render_details(cx))
-            .into_any_element()
     }
 }

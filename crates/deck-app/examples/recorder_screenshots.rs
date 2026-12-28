@@ -806,6 +806,11 @@ impl Shots<'_> {
         size: Size<Pixels>,
         prepare: impl FnOnce(&mut RecorderPage, &mut Context<RecorderPage>),
     ) -> Result<()> {
+        // With `ONLY=recorder-studio,recorder-output` only those are made.
+        let only = std::env::var("ONLY");
+        if only.is_ok_and(|only| only.split(',').all(|one| one != name)) {
+            return Ok(());
+        }
         let cx = &mut self.cx;
         let entry = pages::find("recorder").ok_or("no such page")?;
         let mut main = None;

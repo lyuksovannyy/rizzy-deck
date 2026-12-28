@@ -1,11 +1,11 @@
 //! Saving what was changed: as a version, in place, or as a copy somewhere else; and how that goes on.
 
 use super::super::library::Session;
-use super::super::widgets::{Titled as _, Tone, slim_note};
 use super::editing::because;
 use super::keys::{Press, hint, key_of};
 use super::{PlayerRequest, RecordingPlayer, Status};
 use crate::builtin_keys::BuiltinKey;
+use crate::pages::recorder::widgets::{Titled as _, Tone, slim_note};
 use crate::services::{Export, ExportState};
 use crate::theme::{ActiveTokens as _, radius, text, u};
 use crate::ui::{confirm, icon, keyed_item, percent};

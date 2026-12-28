@@ -15,6 +15,8 @@
 //!   put a stream where it is.
 //! - A rule can be about an application and what it starts ([`RoutingRule::with_children`]): a launcher and
 //!   its games. [`Router::families`] and [`launcher_of`] say what an application was started by.
+//! - [`default_rules`] come with the program: games, browsers, music and calls go to their channels. What the
+//!   user has changed about them is in [`DefaultRules`].
 //! - The router also makes the deck's microphone the default input of the system, and says which
 //!   real microphone the mixer has to record instead ([`Router::system_microphone`]).
 //! - [`MicControl`] and [`MicRules`] are the microphone actions of macros, with pushie's rules.
@@ -77,6 +79,7 @@
 
 mod backend;
 mod config;
+mod defaults;
 mod device;
 mod error;
 mod family;
@@ -101,6 +104,9 @@ pub mod windows;
 
 pub use backend::{GraphEvent, MoveOutcome, RoutingBackend, open_backend};
 pub use config::{ChannelConfig, DeckDevice, RoutingConfig};
+pub use defaults::{
+    ActiveDefault, DefaultRule, DefaultRules, default_rule, default_rules, is_browser,
+};
 pub use device::{
     AggregateSpec, Capabilities, DeviceSpec, VirtualCable, VirtualDevice, VirtualProduct,
     detect_cables, virtual_product,
@@ -117,12 +123,12 @@ pub use graph::{
 pub use mic::{MicControl, MicRules};
 pub use ownership::{DEFAULT_NAMESPACE, OwnerTag, ParseOwnerError, stale_devices};
 pub use route::{
-    AppRef, AudioRoute, CarryInput, CarryJob, DeckSound, MAX_ROUTE_VOLUME, MixerEnd, MixerPath,
-    ParseSoundError, RouteDestination, RouteDevice, RouteMaster, RouteSource, RouteState,
-    RouteStatus,
+    AppRef, AudioRoute, CarryEffects, CarryInput, CarryJob, DeckSound, MAX_ROUTE_VOLUME, MixerEnd,
+    MixerPath, ParseSoundError, RouteDestination, RouteDevice, RouteMaster, RouteSource,
+    RouteState, RouteStatus,
 };
 pub use router::{
-    DirectRecorder, MicrophoneMute, MicrophoneState, RealMicrophone, Router, RouterEvent,
+    DirectRecorder, MicrophoneMute, MicrophoneState, MovedBy, RealMicrophone, Router, RouterEvent,
     RouterOptions, SystemMicrophone,
 };
 pub use rules::{

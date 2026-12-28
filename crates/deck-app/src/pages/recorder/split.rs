@@ -4,6 +4,7 @@
 //! group of it is one stop for Tab, with the arrow keys inside. The column at the left has what was
 //! ticked with the name of its file, and while it is recorded the state of every file.
 
+use super::RecorderPage;
 use super::inspector::rate_options;
 use super::meters::MeterView;
 use super::output::free_name;
@@ -17,7 +18,6 @@ use super::widgets::{
     Align, FocusRows, Lead, PANEL_INSET, ROW_WITH_DETAIL, Row, Titled as _, bring, check_box,
     choice, hint, icon_button, list_focus,
 };
-use super::{RecorderPage, View};
 use crate::builtin_keys;
 use crate::services::{Audio, Media, MediaSource, Sharing, is_matched, split_source};
 use crate::theme::{ActiveTokens as _, radius, text, u};
@@ -426,8 +426,7 @@ impl RecorderPage {
 
     /// Opens the pictures and meters that are on the screen, and closes the others.
     pub(super) fn follow_split(&mut self, cx: &mut Context<Self>) {
-        let is_seen =
-            self.is_shown && self.view == View::Studio && self.recorder.is_ok() && self.is_split();
+        let is_seen = self.is_shown && self.recorder.is_ok() && self.is_split();
         if !is_seen {
             self.split.thumbs.clear();
             self.split.meters.clear();

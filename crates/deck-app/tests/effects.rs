@@ -11,7 +11,7 @@ use deck_recorder::takes::{EDITS_FILE, Edit, EditsFile, TrackEdit};
 use gpui_kit::test::{TestEventExt as _, TestQueryExt as _, TestWindowExt as _};
 use gpui_kit::{Bounds, ElementId, MouseButton, TestAppContext, point, px, size};
 use menu::Menus;
-use rizzy_deck::pages::recorder::player::effects::Target;
+use rizzy_deck::pages::media::player::effects::Target;
 use rizzy_deck::services::headless::settle;
 use std::time::Duration;
 use support::{Made, Test, split};

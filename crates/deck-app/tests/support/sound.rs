@@ -168,7 +168,11 @@ impl Backend for RoutesAudio {
             id: DeviceId::new("pulseaudio:test.speakers"),
             ..device("", "Test Speakers", Direction::Output, false)
         });
-        for route in ROUTES {
+        // With the second output, which a route has while there are effects.
+        let outputs = ROUTES
+            .iter()
+            .flat_map(|route| [(*route).to_owned(), format!("{route}.effects")]);
+        for route in outputs {
             let id = format!("pulseaudio:{NAMESPACE}.route.{route}");
             devices.0.push(DeviceInfo {
                 id: DeviceId::new(&id),
@@ -222,7 +226,7 @@ pub fn fill_mixer(services: &Services) -> Result<(), Box<dyn std::error::Error>>
     // The service adds its channels a moment after the start.
     let mixer = loop {
         let mixer = services.audio.mixer()?;
-        if mixer.config().channels.len() >= 7 {
+        if mixer.config().channels.len() >= 8 {
             break mixer;
         }
         if Instant::now() > until {

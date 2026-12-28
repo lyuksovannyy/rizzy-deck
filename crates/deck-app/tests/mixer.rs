@@ -45,6 +45,7 @@ fn start_with(
     change: impl FnOnce(&mut Backends),
 ) -> (Headless, FakeSound) {
     let mut app = Headless::prepare(folder).unwrap();
+    app.without_default_rules().unwrap();
     app.offer_discord().unwrap();
     let sound = FakeSound::default();
     let system = sound.clone();
@@ -139,9 +140,18 @@ impl Mixer {
         config.channels.into_iter().map(|c| c.name).collect()
     }
 
-    /// Clicks a control of a channel.
+    /// Clicks a control of a channel, after scrolling to it if it is not in sight.
     fn click(&self, cx: &mut TestAppContext, channel: &str, control: &'static str) {
         let id = self.id(channel);
+        let channels = self.page.read_with(cx, |page, _| page.channels().clone());
+        act(cx, self.window, |window, cx| {
+            let list = window.find("strips").bounds();
+            let strip = window.find(("strip", id.0)).bounds();
+            if strip.left() < list.left() || strip.right() > list.right() {
+                let target = ChainTarget::Channel(id);
+                channels.update(cx, |channels, cx| channels.focus_on(target, window, cx));
+            }
+        });
         act(cx, self.window, |window, cx| {
             window.within(("strip", id.0)).click(control, cx);
         });
@@ -600,7 +610,7 @@ fn a_removed_effect_of_the_voice_is_one_again(cx: &mut TestAppContext) {
     let folder = tempfile::tempdir().unwrap();
     let mixer = open(folder.path(), cx);
     let voice = mixer.services().voice.clone();
-    voice.set("Robot").unwrap();
+    voice.choose("Robot").unwrap();
     let target = ChainTarget::Channel(mixer.id("Microphone"));
     mixer.click(cx, "Microphone", "effects");
     mixer.add_effect(cx, "gate");
@@ -687,8 +697,13 @@ fn a_rule_for_a_launcher_takes_its_games(cx: &mut TestAppContext) {
 
     // The list says what the rule is for, and brings it back whole.
     act(cx, mixer.window, |window, cx| {
-        click_label(window, "Remove the rule for Steam and what it starts", cx);
+        window.click("device-game", cx);
     });
+    act(cx, mixer.window, |window, _| {
+        let label = window.find(("rule", 0_usize)).label().map(str::to_owned);
+        assert!(label.is_some_and(|label| label.starts_with("Steam, and what it starts.")));
+    });
+    Menus(mixer.window).take(cx, ("rule", 0_usize), "Remove");
     assert!(settings.get::<RoutingConfig>().rules.is_empty());
     act(cx, mixer.window, |window, cx| {
         window.click("undo-removal", cx);
@@ -711,8 +726,9 @@ fn a_removed_rule_comes_back_to_its_place(cx: &mut TestAppContext) {
     mixer.sound.play("Spotify");
     mixer.show_applications(cx);
     act(cx, mixer.window, |window, cx| {
-        click_label(window, "Remove the rule for Firefox", cx);
+        window.click("device-game", cx)
     });
+    Menus(mixer.window).take(cx, ("rule", 1_usize), "Remove");
     assert_eq!(settings.get::<RoutingConfig>().rules.len(), 2);
     act(cx, mixer.window, |window, cx| {
         window.click("undo-removal", cx);
@@ -939,7 +955,8 @@ fn tab_reaches_every_part(cx: &mut TestAppContext) {
     assert_eq!(mixer.channel(&name).monitor.gain_db, -1.0);
 
     let reaches = |cx: &mut TestAppContext, id: &'static str| {
-        (0..40).any(|_| {
+        // Once around, past every page in the sidebar.
+        (0..60).any(|_| {
             press(cx, window, &["tab"]);
             cx.update_window(window, |_, window, cx| {
                 window.render_frame(cx);
@@ -1015,11 +1032,18 @@ impl Mixer {
     /// Which of the mixes or channels has the keyboard, by its place in the order of the page.
     fn place_of_focus(&self, cx: &mut TestAppContext) -> Option<usize> {
         let channels = self.page.read_with(cx, |page, _| page.channels().clone());
+        let ids = self.names().into_iter().map(|name| self.id(&name));
         cx.update_window(self.window, |_, window, cx| {
             window.render_frame(cx);
             let channels = channels.read(cx);
             let masters = channels.masters().iter().map(|view| view.focus_handle(cx));
-            let strips = channels.strips().iter().map(|view| view.focus_handle(cx));
+            let strips = ids.map(|id| {
+                let mut strips = channels.strips().iter();
+                match strips.find(|strip| strip.read(cx).id() == id) {
+                    Some(strip) => strip.focus_handle(cx),
+                    None => channels.router().unwrap().focus_handle(cx),
+                }
+            });
             (masters.chain(strips)).position(|focus| focus.contains_focused(window, cx))
         })
         .unwrap()
@@ -1341,7 +1365,7 @@ fn a_voice_with_fewer_effects_ends_in_another_run(cx: &mut TestAppContext) {
     let left = {
         let mixer = open(folder.path(), cx);
         let voice = mixer.services().voice.clone();
-        voice.set("Robot").unwrap();
+        voice.choose("Robot").unwrap();
         let target = ChainTarget::Channel(mixer.id("Microphone"));
         mixer.click(cx, "Microphone", "effects");
         let effects = mixer.effects(cx).unwrap();
@@ -1383,11 +1407,11 @@ fn the_voice_stays_with_its_microphone(cx: &mut TestAppContext) {
     let first = mixer.id("Microphone");
     let source = deck_audio::SourceConfig::default_input();
     let second = (audio.add_channel(ChannelConfig::new("Guitar", source))).unwrap();
-    voice.set("Robot").unwrap();
+    voice.choose("Robot").unwrap();
     assert_eq!(voice.channel(), Some(first));
     // The other microphone is the first one now.
     audio.move_channel(second, 0).unwrap();
-    voice.set("Ghost").unwrap();
+    voice.choose("Ghost").unwrap();
     assert_eq!(voice.channel(), Some(first));
     assert!(mixer.chain("Guitar").is_empty());
     voice.off().unwrap();
@@ -1414,12 +1438,12 @@ fn a_voice_leaves_effects_that_were_off_alone(cx: &mut TestAppContext) {
         chain.set_enabled(false);
     });
     own.unwrap();
-    voice.set("Robot").unwrap();
+    voice.choose("Robot").unwrap();
     assert!(is_enabled());
     let chain = mixer.chain("Microphone");
     assert_eq!(chain[..2], [(Gate, true), (Reverb, true)]);
     assert!(!chain[2].1);
-    voice.set("Ghost").unwrap();
+    voice.choose("Ghost").unwrap();
     voice.off().unwrap();
     assert!(!is_enabled());
     assert_eq!(mixer.chain("Microphone"), [(Gate, false), (Reverb, true)]);
@@ -2101,7 +2125,7 @@ fn bring_up_to_date(is_other_file_lost: bool) {
             std::thread::sleep(Duration::from_millis(5));
         }
     };
-    wait(&app, "the channels", &|c| c.channels.len() >= 7);
+    wait(&app, "the channels", &|c| c.channels.len() >= 8);
     let config_dir = app.services.paths.config_dir.clone();
     drop(app);
 
@@ -2354,7 +2378,7 @@ fn wait_for_outputs(app: &Headless) -> deck_audio::MixerConfig {
     loop {
         let config = app.services.audio.config().unwrap();
         let is_there = |mix| config.mix(mix).device != deck_audio::DeviceSelection::None;
-        if config.channels.len() >= 7 && is_there(MixId::Microphone) && is_there(MixId::Stream) {
+        if config.channels.len() >= 8 && is_there(MixId::Microphone) && is_there(MixId::Stream) {
             return config;
         }
         assert!(Instant::now() < until, "{config:?}");
@@ -2907,6 +2931,90 @@ fn the_menu_of_a_channel_does_what_its_buttons_do(cx: &mut TestAppContext) {
     assert!(mixer.effects(cx).is_some());
 }
 
+/// The button, the key and the menu do the same.
+#[gpui_kit::test]
+fn a_strip_turns_the_voice_changer_on_and_off(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let mixer = open(folder.path(), cx);
+    let menus = Menus(mixer.window);
+    let voice = mixer.services().voice.clone();
+    let game = mixer.id("Game");
+    let strip = ("strip", game.0);
+    let button = |cx: &mut TestAppContext| {
+        settle_quietly(cx, Duration::from_millis(50));
+        let mut found = None;
+        act(cx, mixer.window, |window, _| {
+            let button = window.within(strip).find("voice");
+            assert_eq!(button.label(), Some("Game, voice changer"));
+            found = button.checked();
+        });
+        found
+    };
+    let effects = |cx: &mut TestAppContext| {
+        let channels = mixer.page.read_with(cx, |page, _| page.channels().clone());
+        channels.read_with(cx, |channels, cx| {
+            let mut strips = channels.strips().iter().map(|strip| strip.read(cx));
+            let strip = strips.find(|strip| strip.id() == game).unwrap();
+            strip.state().effects
+        })
+    };
+    let own = mixer
+        .services()
+        .audio
+        .with_chain(ChainTarget::Channel(game), |chain| {
+            chain.add(EffectKind::Gate.default_config()).unwrap();
+        });
+    own.unwrap();
+    assert_eq!(button(cx), Some(false));
+    assert_eq!(effects(cx), 1);
+
+    for turn in 0..3 {
+        for expected in [true, false] {
+            match turn {
+                0 => mixer.click(cx, "Game", "voice"),
+                1 => press(cx, mixer.window, &["shift-v"]),
+                _ => menus.take(cx, strip, "Voice changer"),
+            }
+            assert_eq!(voice.is_on(game), expected, "{turn}");
+            assert_eq!(button(cx), Some(expected), "{turn}");
+            // Those of the voice do not count, and the user's own stays.
+            assert_eq!(effects(cx), 1, "{turn}");
+            assert_eq!(mixer.chain("Game")[0], (EffectKind::Gate, false));
+        }
+    }
+    assert!(!voice.is_on(mixer.id("Microphone")));
+    // V alone is another key, and still for calls.
+    let before = mixer.channel("Game").to_microphone;
+    press(cx, mixer.window, &["v"]);
+    assert_ne!(mixer.channel("Game").to_microphone, before);
+    assert!(!voice.is_on(game));
+
+    // The voice is in the chain, so it goes with the effects as a whole. The button knows.
+    voice.set_on(game, true).unwrap();
+    assert_eq!(button(cx), Some(true));
+    run(
+        mixer.services(),
+        &format!("mixer.channel.{game}.toggle_effects"),
+    )
+    .unwrap();
+    assert_eq!(button(cx), Some(false));
+
+    // The strip of the routes has none.
+    let router = mixer.services().audio.routes_channel().unwrap();
+    act(cx, mixer.window, |window, _| {
+        assert!(
+            window
+                .within(("strip", router.0))
+                .try_find("voice")
+                .is_none()
+        );
+    });
+    // Lying on its side, a strip has the button, too.
+    mixer.resize(cx, 600.0, 900.0);
+    mixer.click(cx, "Microphone", "voice");
+    assert!(voice.is_on(mixer.id("Microphone")));
+}
+
 /// The field of a level has a menu of its own, to paste with.
 #[gpui_kit::test]
 fn a_right_click_on_a_level_that_is_typed_is_for_the_field(cx: &mut TestAppContext) {
@@ -3066,11 +3174,19 @@ fn a_right_click_opens_what_can_be_done_with_an_application_and_its_rule(cx: &mu
     menus.right_click(cx, ("app", 0_usize));
     let of_app = menus.items(cx);
     press(cx, window, &["escape"]);
-    assert_eq!(of_app.len(), 2, "{of_app:?}");
+    assert_eq!(of_app, ["Plays into", "Choose a channel first"]);
     let of_app: Vec<_> = of_app.iter().map(String::as_str).collect();
     menus.check(cx, ("app", 0_usize), &of_app);
 
-    let of_rule = ["Use the rule", "Device", "Remove the rule"];
+    act(cx, window, |window, cx| window.click("device-game", cx));
+    let of_rule = [
+        "Turn off",
+        "Edit\u{2026}",
+        "Move to",
+        "Check this rule first",
+        "Duplicate\u{2026}",
+        "Remove",
+    ];
     menus.check(cx, ("rule", 1_usize), &of_rule);
     let config = || settings.get::<RoutingConfig>();
     for _ in 0..2 {
@@ -3079,12 +3195,12 @@ fn a_right_click_opens_what_can_be_done_with_an_application_and_its_rule(cx: &mu
         });
     }
     menus.check_keys(cx, &of_rule);
-    menus.take(cx, ("rule", 1_usize), "Use the rule");
+    menus.take(cx, ("rule", 1_usize), "Turn off");
     assert!(!config().rules[1].enabled && config().rules[0].enabled);
-    menus.take(cx, ("rule", 1_usize), "Use the rule");
+    menus.take(cx, ("rule", 1_usize), "Turn on");
     assert_eq!(config().rules, rules);
     menus.right_click(cx, ("rule", 0_usize));
-    press(cx, window, &["down", "down", "right"]);
+    press(cx, window, &["down", "down", "down", "right"]);
     let devices = menus.items(cx);
     assert!(
         devices.iter().any(|name| name.contains("Music")),
@@ -3093,7 +3209,7 @@ fn a_right_click_opens_what_can_be_done_with_an_application_and_its_rule(cx: &mu
     let music = devices.iter().find(|name| name.contains("Music")).unwrap();
     menus.choose(cx, music);
     assert_eq!(config().rules[0].target, DeviceRef::Channel("music".into()));
-    menus.take(cx, ("rule", 0_usize), "Remove the rule");
+    menus.take(cx, ("rule", 0_usize), "Remove");
     assert_eq!(config().rules, rules[1..]);
     act(cx, window, |window, cx| window.click("undo-removal", cx));
     assert_eq!(config().rules.len(), 2);
@@ -3111,13 +3227,14 @@ fn a_right_click_opens_what_can_be_done_with_an_application_and_its_rule(cx: &mu
     assert_eq!(mixer.names().len(), count);
     act(cx, window, |window, cx| click_label(window, "Remove", cx));
     settle(cx, "the end of the output", |_| mixer.names().len() < count);
-    // The rows below it move up when the page has heard of it.
-    settle(cx, "the end of its row", |cx| {
-        let mut is_gone = false;
+    // A rule leads there still, so it has a row until that is gone.
+    settle(cx, "the row of what was removed", |cx| {
+        let mut is_told = false;
         act(cx, window, |window, _| {
-            is_gone = window.try_find("device-music").is_none();
+            let label = window.find("device-music").label().map(str::to_owned);
+            is_told = label.as_deref() == Some("music (removed)");
         });
-        is_gone
+        is_told
     });
     settle_quietly(cx, Duration::from_millis(300));
 

@@ -167,8 +167,10 @@ struct Inner {
     devices: Arc<Mutex<Arc<DeviceMap>>>,
     /// How the routes are doing. Only held for a moment.
     seen: Mutex<Seen>,
-    /// See [`Router::why`]. Only held for a moment.
-    why: Mutex<Why>,
+    /// See [`Router::set_effects_ready`]. Only held for a moment.
+    effects_ready: Mutex<BTreeSet<String>>,
+    /// See [`Router::why`] and [`Router::moved`]. Only held for a moment.
+    why: Mutex<Reasons>,
     /// What the applications were started by. Held for the time it takes to ask the system, which is some
     /// milliseconds.
     families: Mutex<Families>,
@@ -194,6 +196,22 @@ struct Inner {
 
 type DeviceMap = BTreeMap<DeckDevice, VirtualDevice>;
 type Why = BTreeMap<NodeId, RuleOwner>;
+
+/// What has put the streams where they are.
+#[derive(Debug, Default, PartialEq)]
+struct Reasons {
+    rules: Why,
+    others: BTreeMap<NodeId, MovedBy>,
+}
+
+/// What comes before the rules when it is decided where a stream goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MovedBy {
+    /// An [`AudioRoute`] that takes the stream away from where it was.
+    Route,
+    /// Somebody has moved it, here or in the mixer of the system. That counts until the stream ends.
+    Hand,
+}
 
 /// The devices that are for use. Every change is there at once for those who do not wait for the
 /// router, so that nobody is given a device which is being removed.
@@ -428,6 +446,7 @@ impl Router {
             devices: state.devices.shown.clone(),
             state: Mutex::new(state),
             seen: Mutex::default(),
+            effects_ready: Mutex::default(),
             why: Mutex::default(),
             events: Bus::new(),
             wake,
@@ -520,8 +539,31 @@ impl Router {
         self.inner.wake();
     }
 
-    /// The rule of [`RoutingConfig::rules`] that has put a stream where it plays or records, or that
-    /// leaves it where the system puts it. Returns at once.
+    /// Says whether all routes have effects, without trying again what failed. [`CarryJob::effects`] says
+    /// who applies them. Returns at once.
+    pub fn set_route_effects(&self, on: bool) {
+        let mut config = self.inner.config.lock();
+        if std::mem::replace(&mut config.route_effects, on) == on {
+            return;
+        }
+        drop(config);
+        self.inner.wake();
+    }
+
+    /// Whoever carries the jobs says for which routes the [detour](crate::CarryEffects::Detour) through the effects
+    /// works now, by their ids. The others are heard without effects, so that a route is never silent
+    /// because of them. Returns at once.
+    pub fn set_effects_ready(&self, routes: BTreeSet<String>) {
+        let mut ready = self.inner.effects_ready.lock();
+        if std::mem::replace(&mut *ready, routes) == *ready {
+            return;
+        }
+        drop(ready);
+        self.inner.wake();
+    }
+
+    /// The rule that has put a stream where it plays or records, or that leaves it where the system puts it: one
+    /// of [`RoutingConfig::rules`], or of the [`default_rules`](crate::default_rules). Returns at once.
     ///
     /// A stream is not in here if no rule is about it, or if something else comes first: an
     /// [`AudioRoute`], or somebody who has moved it, here or in the mixer of the system. Rules that copy
@@ -530,7 +572,14 @@ impl Router {
     /// This is as of the last look at the graph and the configuration, which is a moment after either
     /// has changed. [`RouterEvent::WhyChanged`] says when to ask again.
     pub fn why(&self) -> BTreeMap<NodeId, RuleOwner> {
-        self.inner.why.lock().clone()
+        self.inner.why.lock().rules.clone()
+    }
+
+    /// The streams that something else than a rule has put where they are, as far as this router knows:
+    /// one that was moved in the mixer of the system and that no rule is about is not in here. No stream is
+    /// in [`Self::why`] as well. Returns at once, and [`RouterEvent::WhyChanged`] is for this, too.
+    pub fn moved(&self) -> BTreeMap<NodeId, MovedBy> {
+        self.inner.why.lock().others.clone()
     }
 
     /// What the applications that play or record now were started by, for
@@ -788,7 +837,7 @@ impl Inner {
             self.note(&mut state.failed, MANAGER, "route audio", error);
             self.tell_resolved(state);
             self.suspend_routes(&config);
-            self.show_why(Why::default());
+            self.show_why(Reasons::default());
             return state.errors(Vec::new());
         }
         state.failed.remove(MANAGER);
@@ -921,7 +970,10 @@ impl Inner {
         for (kind, device) in unwanted {
             state.devices.remove(&kind);
             let linger = match kind {
-                DeckDevice::Desktop | DeckDevice::App(_) => self.options.linger,
+                // Whoever compares the sound with and without effects switches back in a moment.
+                DeckDevice::Desktop | DeckDevice::App(_) | DeckDevice::RouteEffects(_) => {
+                    self.options.linger
+                }
                 _ => Duration::ZERO,
             };
             self.events
@@ -994,7 +1046,7 @@ impl Inner {
                 continue;
             }
             // Without it a bus could become the default output.
-            let is_early = matches!(device, DeckDevice::Route(_))
+            let is_early = matches!(device, DeckDevice::Route(_) | DeckDevice::RouteEffects(_))
                 && names.contains(&DeckDevice::Silence)
                 && !state.devices.contains_key(&DeckDevice::Silence);
             if is_early {
@@ -1284,6 +1336,7 @@ impl Inner {
         let graph = self.backend.graph();
         self.follow_streams(&graph, config, state);
         let planned = self.plan_audio_routes(&graph, config, state, false);
+        self.forget_effects(&planned);
         let forced = route_moves(&planned);
         let mut rules = if config.enabled {
             config.active_rules()
@@ -1293,10 +1346,22 @@ impl Inner {
         rules.retain(|active| active.rule.enabled);
         self.check_rules(&graph, config, &mut rules, state);
         let own = std::process::id();
-        let families = self.families_for(&graph, &rules);
-        let mut decision = decide(&graph, &families, &rules, own, |device, direction| {
-            resolve(&graph, config, state, device, direction)
-        });
+        let mut defaults = config.active_defaults();
+        if !self.backend.capabilities().move_playback {
+            // Nobody has asked for them, so that is no failure.
+            defaults.clear();
+        }
+        let is_for_games = (rules.iter()).any(|active| active.rule.kind() == RuleKind::Launcher)
+            || (defaults.iter()).any(|active| active.rule.kind() == RuleKind::Launcher);
+        let families = self.families_for(&graph, is_for_games);
+        let mut decision = decide(
+            &graph,
+            &families,
+            &rules,
+            &defaults,
+            own,
+            |device, direction| resolve(&graph, config, state, device, direction),
+        );
         self.plan_direct_recorders(&graph, config, state, &mut decision);
         let planned_moves = decision.planned.into_iter();
         let (mut moves, copies): (Vec<_>, Vec<_>) =
@@ -1330,9 +1395,8 @@ impl Inner {
         finished
     }
 
-    /// What the applications were started by, if there is a rule that wants to know.
-    fn families_for(&self, graph: &Graph, rules: &[ActiveRule]) -> StreamFamilies {
-        let is_wanted = (rules.iter()).any(|active| active.rule.kind() == RuleKind::Launcher);
+    /// What the applications were started by, if a rule wants to know.
+    fn families_for(&self, graph: &Graph, is_wanted: bool) -> StreamFamilies {
         let mut families = self.families.lock();
         families.remember(is_wanted);
         match is_wanted {
@@ -1343,21 +1407,30 @@ impl Inner {
 
     /// Says which rules have put the streams where they are, without those that something else has
     /// moved.
-    fn tell_why(&self, mut why: Why, state: &State) {
+    fn tell_why(&self, mut rules: Why, state: &State) {
         let by_process = self.backend.capabilities().moves_whole_process;
         let graph = self.backend.graph();
-        why.retain(|stream, _| {
-            // Where a move replaces the streams, there is another look at the new ones.
-            let Some(stream) = graph.node(*stream) else {
-                return false;
-            };
+        let mut others = BTreeMap::new();
+        for stream in graph.nodes.values() {
+            if stream.stream_direction().is_none() {
+                continue;
+            }
             let moved = state.moves.get(&self.key_of(stream, by_process));
-            moved.is_none_or(|m| !m.route && m.manual.is_none() && !m.is_overridden(stream))
-        });
-        self.show_why(why);
+            let by = moved.and_then(|moved| {
+                if moved.route {
+                    return Some(MovedBy::Route);
+                }
+                let by_hand = moved.manual.is_some() || moved.is_overridden(stream);
+                by_hand.then_some(MovedBy::Hand)
+            });
+            others.extend(by.map(|by| (stream.id, by)));
+        }
+        // Where a move replaces the streams, there is another look at the new ones.
+        rules.retain(|id, _| graph.node(*id).is_some() && !others.contains_key(id));
+        self.show_why(Reasons { rules, others });
     }
 
-    fn show_why(&self, why: Why) {
+    fn show_why(&self, why: Reasons) {
         let mut shown = self.why.lock();
         if *shown != why {
             *shown = why;
@@ -1926,7 +1999,7 @@ impl Inner {
         }
         let graph = self.backend.graph();
         self.show_routes(Seen::default());
-        self.show_why(Why::default());
+        self.show_why(Reasons::default());
         if graph.nodes.is_empty() {
             // The server is gone, and so is everything in it.
             return errors;

@@ -113,7 +113,7 @@ pub use playback::{
 pub use radial::Radial;
 pub use rates::{FetchNow, RateCredit, RatesReport, SourceReport, rate_credits};
 pub use recorder::{Recorder, Use, ffmpeg_command, is_matched, pictures_of, split_source};
-pub use routes::{RouteError, RouteHealth, RouteInfo, RouteMeters, Routes};
+pub use routes::{EFFECTS_DELAY_MS, RouteError, RouteHealth, RouteInfo, RouteMeters, Routes};
 pub use routing::{PlayingApp, Routing, RoutingServiceError};
 pub use scan::{Reading, SCAN_THREAD, Scan, ScanError, ScanJob, ScanSettings};
 pub(crate) use scan::{can_mark_secrets, deliver_read, deliver_secret, line_count, names_of};
@@ -132,7 +132,7 @@ pub use state::{ServiceError, ServiceId};
 pub use system::Backends;
 pub(crate) use typing::Typed;
 pub use typing::{OwnWindow, ReaderMaker, Recording, Typing};
-pub use voice::{VoiceChanger, VoiceError};
+pub use voice::{ChannelVoice, VoiceChanger, VoiceError};
 
 use crate::cli::RemoteCommand;
 use crate::emoji::EmojiStart;
@@ -244,7 +244,7 @@ pub struct Services {
     pub routing: Routing,
     /// The mixer.
     pub audio: Audio,
-    /// The voice changer, which works in the effects of the mixer.
+    /// The voice changer, which works in the effects of the channels of the mixer.
     pub voice: VoiceChanger,
     /// Sounds that are sent from one application or device to another.
     pub routes: Routes,
@@ -357,7 +357,8 @@ impl Services {
         );
         let routing = Routing::new(&settings, &diagnostics, &states);
         let audio = Audio::new(&paths, &settings, &diagnostics, &routing, &states);
-        let voice = VoiceChanger::new(&paths, &audio, &diagnostics);
+        let notify = Notifier::new(requests.clone());
+        let voice = VoiceChanger::new(&paths, &audio, &diagnostics, &notify);
         let routes = Routes::new(&settings, &routing, &audio, &diagnostics);
         let recorder = Recorder::new(&settings, &diagnostics, &states);
         let extensions = Extensions::new(&diagnostics, requests.clone(), &states);
@@ -365,7 +366,6 @@ impl Services {
         let (palette, rates) = palette(settings.clone(), commands.clone(), &paths);
         let finder = Finder::new(palette, rates, &extensions, &paths);
         let media = Media::new(&settings, &diagnostics, &audio, &states);
-        let notify = Notifier::new(requests.clone());
         let reader = typing::ReaderSlot::default();
         let input = Input::new(
             &settings,

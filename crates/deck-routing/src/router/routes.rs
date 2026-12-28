@@ -7,7 +7,8 @@ use crate::config::{DeckDevice, RoutingConfig, is_route_name};
 use crate::error::{Result, RoutingError};
 use crate::graph::{Direction, Graph, Link, Node, NodeId, PortId};
 use crate::route::{
-    APP_MICROPHONE, AudioRoute, CarryJob, Need, Planned, RouteState, RouteStatus, Stop, World, plan,
+    APP_MICROPHONE, AudioRoute, CarryEffects, CarryJob, Need, Planned, RouteState, RouteStatus,
+    Stop, World, plan,
 };
 use crate::rules::{PlannedRoute, is_routable};
 use std::collections::hash_map::Entry;
@@ -26,7 +27,7 @@ pub(super) struct Work {
     /// Streams that were moved away from where a route had put them, and the serial of that device.
     overridden: HashMap<StreamKey, u64>,
     /// The serial of each bus with the level and mute it was given.
-    levels: BTreeMap<String, (u64, f32, bool)>,
+    levels: BTreeMap<(String, NodeId), (u64, f32, bool)>,
     copies: BTreeMap<String, (NodeId, Vec<NodeId>)>,
     /// How often each stream was sent away from the device of a route, by the serial of that.
     sent_away: HashMap<(StreamKey, u64), u32>,
@@ -92,6 +93,14 @@ impl Inner {
                     .is_some_and(|node| is_routable(node, own_process))
         };
         let by_process = capabilities.moves_whole_process;
+        // At the wrong volume the way through them is not better than none.
+        let has_level = |id: &String| {
+            let device = state.devices.get(&DeckDevice::RouteEffects(id.clone()));
+            let bus = device.and_then(|device| own_node(graph, device));
+            bus.is_some_and(|bus| work.levels.contains_key(&(id.clone(), bus.id)))
+        };
+        let mut effects_ready = self.effects_ready.lock().clone();
+        effects_ready.retain(has_level);
         let world = World {
             graph,
             config,
@@ -105,6 +114,7 @@ impl Inner {
                     .contains_key(&self.key_of(stream, by_process))
             },
             inherited: self.inherited_node(graph, config, state),
+            effects_ready: &effects_ready,
             node_of: &|device| Some(own_node(graph, state.devices.get(device)?)?.id),
             problem_of: &|device| {
                 // Without the silence there is no bus either.
@@ -116,6 +126,15 @@ impl Inner {
             cables: spare_cables(graph, config),
         };
         plan(&world)
+    }
+
+    /// Forgets that the way through the effects works for a route that has none now: when it gets one again,
+    /// that takes a moment.
+    pub(super) fn forget_effects(&self, planned: &[Planned]) {
+        let is_detour = |job: &CarryJob| job.effects == CarryEffects::Detour;
+        let detours = needs(planned).filter(|(_, need)| need.jobs.iter().any(is_detour));
+        let ids: BTreeSet<&str> = detours.map(|(id, _)| id).collect();
+        (self.effects_ready.lock()).retain(|id| ids.contains(id.as_str()));
     }
 
     /// Notes which streams belong to a route by their title, and which the user has taken away.
@@ -160,7 +179,7 @@ impl Inner {
         let mut devices = state.devices.iter();
         devices.any(|(kind, device)| {
             let is_private = match kind {
-                DeckDevice::Route(_) => true,
+                DeckDevice::Route(_) | DeckDevice::RouteEffects(_) => true,
                 DeckDevice::RouteMicrophone(name) => name.starts_with(APP_MICROPHONE),
                 _ => false,
             };
@@ -246,16 +265,23 @@ impl Inner {
     /// Sets the volumes. Before the links, so that nothing is heard too loud.
     pub(super) fn sync_route_levels(&self, graph: &Graph, planned: &[Planned], state: &mut State) {
         let State { routes, failed, .. } = state;
-        let ids: BTreeSet<&str> = needs(planned).map(|(id, _)| id).collect();
-        routes.levels.retain(|id, _| ids.contains(id.as_str()));
-        for (id, need) in needs(planned) {
-            let bus = need.bus.and_then(|bus| graph.node(bus));
-            let (Some((level, muted)), Some(bus)) = (need.level, bus) else {
+        let wanted = needs(planned).flat_map(|(id, need)| {
+            let levels = need.levels.iter();
+            levels.map(move |level| (id, *level))
+        });
+        let wanted: Vec<(&str, (NodeId, f32, bool))> = wanted.collect();
+        (routes.levels).retain(|(id, bus), _| {
+            let mut wanted = wanted.iter();
+            wanted.any(|(other, (node, ..))| other == id && node == bus)
+        });
+        for (id, (bus, level, muted)) in wanted {
+            let Some(bus) = graph.node(bus) else {
                 continue;
             };
-            let known = routes.levels.get(id);
+            let place = (id.to_owned(), bus.id);
+            let known = routes.levels.get(&place);
             let same = known.filter(|(serial, ..)| *serial == bus.serial);
-            let key = level_key(id);
+            let key = level_key(id, bus.id);
             if same == Some(&(bus.serial, level, muted))
                 || failed.get(&key).is_some_and(Failure::blocks)
             {
@@ -280,7 +306,7 @@ impl Inner {
                 Ok(()) => {
                     failed.remove(&key);
                     let level = (bus.serial, level, muted);
-                    routes.levels.insert(id.to_owned(), level);
+                    routes.levels.insert(place, level);
                 }
                 Err(error) => {
                     let action = format!("set the volume of {}", bus.label());
@@ -295,7 +321,12 @@ impl Inner {
         let graph = self.backend.graph();
         for (id, need) in needs(planned) {
             // At the wrong volume it is better not heard at all.
-            if need.level.is_some() && !state.routes.levels.contains_key(id) {
+            let is_set = |(bus, ..): &(NodeId, f32, bool)| {
+                let place = (id.to_owned(), *bus);
+                state.routes.levels.contains_key(&place)
+            };
+            let mut levels = need.levels.iter().filter(|(bus, ..)| need.is_heard(*bus));
+            if !levels.all(is_set) {
                 continue;
             }
             for pair in &need.links {
@@ -403,9 +434,9 @@ impl Inner {
                     status.warning = need.warning;
                     status.microphone = need.microphone;
                     let is_metered = self.backend.capabilities().port_links;
-                    let bus = need.bus.filter(|_| is_metered);
+                    let bus = need.last.filter(|_| is_metered);
                     status.bus = bus.and_then(|bus| Some(graph.node(bus)?.name.clone()));
-                    seen.jobs.extend(need.job);
+                    seen.jobs.extend(need.jobs);
                 }
                 Err(Stop::Off) => {}
                 Err(Stop::Waiting(what)) => status.state = RouteState::Waiting(what),
@@ -478,7 +509,9 @@ impl Inner {
             .iter()
             .filter_map(|pair| state.routes.links.get(pair));
         let of_links = links.filter_map(|made| made.failure.as_ref());
-        let own = [level_key(id), format!("route copies {id}")];
+        let levels = need.levels.iter().filter(|(bus, ..)| need.is_heard(*bus));
+        let levels = levels.map(|(bus, ..)| level_key(id, *bus));
+        let own: Vec<_> = levels.chain([format!("route copies {id}")]).collect();
         let own = own.iter().filter_map(|key| state.failed.get(key));
         if let Some(failure) = of_moves.chain(of_links).chain(own).next() {
             return RouteState::Failed(failure.error.clone());
@@ -501,18 +534,20 @@ impl Inner {
         let is_heard = |from, to| graph.links_between(from, to).next().is_some();
         // Nothing arrives if no source is connected, or no destination.
         let mut sources = need.sources.iter();
-        if need.job.is_none() && !sources.clone().any(|source| is_heard(*source, bus)) {
+        let is_carried = (need.jobs.iter()).any(|job| job.effects != CarryEffects::Detour);
+        if !is_carried && !sources.clone().any(|source| is_heard(*source, bus)) {
             let what = sources.next().map_or_else(String::new, label);
             return RouteState::Waiting(format!("{what} to play"));
         }
+        let last = need.last.unwrap_or(bus);
         let mut hears = need.destinations.iter();
         let is_moved = |stream: NodeId| {
             let mut steps = need.moves.iter().filter(|step| step.stream == stream);
-            steps.any(|step| is_heard(bus, step.device) && is_heard(step.device, stream))
+            steps.any(|step| is_heard(last, step.device) && is_heard(step.device, stream))
         };
         if !hears
             .clone()
-            .any(|node| is_heard(bus, *node) || is_moved(*node))
+            .any(|node| is_heard(last, *node) || is_moved(*node))
         {
             let what = hears.next().map_or_else(String::new, label);
             return RouteState::Waiting(format!("{what} to record"));
@@ -551,8 +586,8 @@ impl Inner {
 /// Starts the names of failures that are about a route as a whole.
 const ROUTE: &str = "route: ";
 
-fn level_key(id: &str) -> String {
-    format!("route level {id}")
+fn level_key(id: &str, bus: NodeId) -> String {
+    format!("route level {id} {bus}")
 }
 
 fn needs(planned: &[Planned]) -> impl Iterator<Item = (&str, &Need)> {
@@ -587,7 +622,9 @@ pub(super) fn has_device(
                 && capabilities.virtual_sinks
                 && routes.any(|route| route.id == *id && of_app(route))
         }
-        DeckDevice::Silence | DeckDevice::RouteMicrophone(_) => capabilities.port_links,
+        DeckDevice::Silence | DeckDevice::RouteEffects(_) | DeckDevice::RouteMicrophone(_) => {
+            capabilities.port_links
+        }
         _ => true,
     }
 }

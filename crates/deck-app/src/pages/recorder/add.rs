@@ -9,7 +9,7 @@ use super::text::{kind_icon, source_icon};
 use super::widgets::{
     Lead, Row, Tone, commands, copy_button, hint, icon_button, line, list_focus, note, reveal,
 };
-use super::{RecorderPage, Tab, View};
+use super::{RecorderPage, Tab};
 use crate::services::{Audio, Media, MediaSource, PluginState, Request, Services};
 use crate::system::permissions;
 use crate::theme::{ActiveTokens as _, text, u};
@@ -792,8 +792,7 @@ impl RecorderPage {
 
     /// Whether the open list is about sound.
     pub(super) fn is_adding(&self) -> bool {
-        self.view == View::Studio
-            && !self.is_split()
+        !self.is_split()
             && match self.tab {
                 Tab::Sources => self.adding,
                 Tab::Audio => self.audio.adding,

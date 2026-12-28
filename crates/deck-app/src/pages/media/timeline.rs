@@ -4,8 +4,9 @@
 //! It knows times, pictures and sounds, and nothing about recordings or players: whoever has one tells it what to
 //! show and does what its [`TimelineEvent`]s ask for. All times count from the start of what is shown, uncut.
 
-use super::text::clock;
 use crate::builtin_keys::{self as all, BuiltinKey};
+use crate::pages::recorder::picture;
+use crate::pages::recorder::text::clock;
 use crate::theme::{ActiveTokens as _, radius, text, to_px, u};
 use crate::ui::wheel::Turning;
 use crate::ui::{DISABLED, EntryMenu as _, SteadyTooltip as _};
@@ -1101,7 +1102,7 @@ impl Timeline {
 }
 
 fn to_render(pictures: &KeyPictures, number: usize) -> Option<Arc<RenderImage>> {
-    super::picture::to_picture(pictures.pictures.get(number)?)
+    picture::to_picture(pictures.pictures.get(number)?)
 }
 
 /// What is drawn below everything else: the pictures and the sounds.

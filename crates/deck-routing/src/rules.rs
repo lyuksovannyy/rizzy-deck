@@ -1,5 +1,6 @@
 //! Which application goes where.
 
+use crate::defaults::ActiveDefault;
 use crate::family::{Family, StreamFamilies, kinship};
 use crate::graph::{Direction, Graph, Node, NodeId};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -285,9 +286,38 @@ impl RoutingRule {
     }
 
     /// Whether the pattern is nothing but stars.
-    fn is_for_all(&self) -> bool {
+    pub fn is_for_all(&self) -> bool {
         let pattern = self.pattern.trim();
         !pattern.is_empty() && pattern.chars().all(|c| c == '*')
+    }
+
+    /// Whether a rule behind this one never decides anything, whatever plays: this one takes all of its
+    /// streams. That is only said where the two rules alone tell it, so `false` means nothing.
+    pub fn hides(&self, later: &RoutingRule) -> bool {
+        let both_move = self.mode == RouteMode::Move && later.mode == RouteMode::Move;
+        if !self.enabled || !both_move || self.direction != later.direction {
+            return false;
+        }
+        if self.is_for_all() && self.field == MatchField::App {
+            // A recorder of the screen is only for a rule that names it.
+            return self.direction == Direction::Playback || later.is_for_all();
+        }
+        let covers = self.field == later.field
+            || (self.field == MatchField::App
+                && matches!(later.field, MatchField::Name | MatchField::Binary));
+        let is_same = self.pattern.trim().to_lowercase() == later.pattern.trim().to_lowercase();
+        // Without a star the later one is about a single name, which this one may fit as well.
+        let name = later.pattern.trim();
+        let is_name = !name.contains(['*', '?'])
+            // As above.
+            && (self.direction == Direction::Playback || !self.is_for_all());
+        let fits = |text: &str| matches_pattern(&self.pattern, text);
+        let is_app = !matches!(later.field, MatchField::Role | MatchField::Media);
+        // That name may be the one of a file, and be written with or without its end.
+        let short = strip_exe(name).filter(|_| is_app);
+        let takes_name = is_name && (fits(name) || short.is_some_and(fits));
+        let takes_games = self.with_children || later.kind() != RuleKind::Launcher;
+        covers && (is_same || takes_name) && takes_games
     }
 
     /// Where to put this rule into a list, so that no rule of a wider kind hides it: before the first
@@ -332,7 +362,7 @@ pub enum RuleKind {
 pub enum RuleOwner {
     /// The user's, by its place in [`RoutingConfig::rules`](crate::RoutingConfig::rules).
     User(usize),
-    /// One that comes with the program, by its id. There are none yet.
+    /// One that comes with the program, by its id; see [`default_rule`](crate::default_rule).
     Default(&'static str),
 }
 
@@ -384,11 +414,16 @@ pub struct Decision {
 /// is only touched by a rule that names it, not by a pattern of nothing but stars or by one for the
 /// launcher that has started it.
 ///
+/// `defaults` count for a stream that no rule moves, and before a rule for every application: otherwise one
+/// such rule would hide them all. Of those that are about a stream, one for the application goes before one for
+/// its launcher, and that before one for a media role. The nearest launcher counts.
+///
 /// `families` says what the launcher rules need to know; see [`Router::families`](crate::Router::families).
 pub fn decide(
     graph: &Graph,
     families: &StreamFamilies,
     rules: &[ActiveRule],
+    defaults: &[ActiveDefault],
     own_process: u32,
     resolve: impl Fn(&DeviceRef, Direction) -> Option<NodeId>,
 ) -> Decision {
@@ -397,34 +432,60 @@ pub fn decide(
     for stream in streams {
         let mut moved = false;
         let subject = Subject::new(stream, families);
+        // The rule that comes with the program, and its device, if it does not leave the stream alone.
+        let by_default = || {
+            let found = defaults.iter().filter_map(|active| {
+                let nearness = active.rule.nearness(subject)?;
+                let device = match &active.target {
+                    DeviceRef::Default => None,
+                    // A channel that is not there is no problem.
+                    target => Some(resolve(target, Direction::Playback)?),
+                };
+                let owner = RuleOwner::Default(&active.rule.id);
+                Some(((active.rule.kind(), nearness), (Some(owner), device)))
+            });
+            found.min_by_key(|(order, _)| *order).map(|(_, it)| it)
+        };
+        let plan = |device, mode| PlannedRoute {
+            stream: stream.id,
+            device,
+            mode,
+            direction: stream.stream_direction().unwrap_or_default(),
+        };
         for ActiveRule { owner, rule } in rules.iter().filter(|r| r.rule.matches(subject)) {
             let is_move = rule.mode == RouteMode::Move;
             let is_named = !rule.is_for_all() && rule.names(stream);
             if (stream.captures_monitor && !is_named) || (moved && is_move) {
                 continue;
             }
-            if rule.target == DeviceRef::Default && is_move {
-                moved = true;
-                decision.why.extend(owner.map(|owner| (stream.id, owner)));
-                continue;
-            }
-            let Some(device) = resolve(&rule.target, rule.direction) else {
-                log::debug!("no device for the rule {} -> {}", rule.pattern, rule.target);
-                continue;
+            let device = match rule.target {
+                DeviceRef::Default if is_move => None,
+                _ => match resolve(&rule.target, rule.direction) {
+                    Some(device) => Some(device),
+                    None => {
+                        log::debug!("no device for the rule {} -> {}", rule.pattern, rule.target);
+                        continue;
+                    }
+                },
+            };
+            let own = (*owner, device);
+            let (owner, device) = match is_move && rule.is_for_all() {
+                true => by_default().unwrap_or(own),
+                false => own,
             };
             if is_move {
                 moved = true;
                 decision.why.extend(owner.map(|owner| (stream.id, owner)));
             }
-            let route = PlannedRoute {
-                stream: stream.id,
-                device,
-                mode: rule.mode,
-                direction: rule.direction,
-            };
-            if !decision.planned.contains(&route) {
+            let route = device.map(|device| plan(device, rule.mode));
+            if let Some(route) = route.filter(|route| !decision.planned.contains(route)) {
                 decision.planned.push(route);
             }
+        }
+        if !moved && let Some((owner, device)) = by_default() {
+            decision.why.extend(owner.map(|owner| (stream.id, owner)));
+            let route = device.map(|device| plan(device, RouteMode::Move));
+            decision.planned.extend(route);
         }
     }
     decision
@@ -496,6 +557,41 @@ mod tests {
             ..RoutingRule::playback("*", DeviceRef::Default)
         };
         assert!(!off.matches(&*node));
+    }
+
+    #[test]
+    fn a_rule_can_hide_a_later_one() {
+        let rule = |pattern: &str| RoutingRule::playback(pattern, DeviceRef::Stream);
+        assert!(rule("Spotify").hides(&rule(" spotify ")));
+        assert!(rule("*").hides(&rule("Spotify")));
+        assert!(!rule("Spotify").hides(&rule("*")));
+        assert!(rule("Spot*").hides(&rule("Spotify")));
+        assert!(rule("PEAK").hides(&rule("peak.exe")));
+        assert!(!rule("Spotify").hides(&rule("Spot*")));
+        assert!(
+            !rule("*fox").hides(&rule("*fire*")),
+            "not told by these alone"
+        );
+        let title = |pattern: &str| rule(pattern).with_field(MatchField::Media);
+        assert!(!title("setup").hides(&title("setup.exe")));
+        let by_name = rule("Spotify").with_field(MatchField::Name);
+        assert!(rule("Spotify").hides(&by_name));
+        assert!(!by_name.hides(&rule("Spotify")));
+        // The games are left.
+        assert!(!rule("Steam").hides(&rule("Steam").with_children()));
+        assert!(rule("Steam").with_children().hides(&rule("Steam")));
+        // Copies add up, and what is off or about recordings is something else.
+        assert!(!rule("*").copying().hides(&rule("Spotify")));
+        assert!(!rule("*").hides(&rule("Spotify").copying()));
+        let recording = |pattern: &str| RoutingRule::recording(pattern, DeviceRef::Microphone);
+        assert!(!rule("*").hides(&recording("OBS")));
+        assert!(!recording("*").hides(&recording("OBS")));
+        assert!(recording("*").hides(&recording("*")));
+        let off = RoutingRule {
+            enabled: false,
+            ..rule("*")
+        };
+        assert!(!off.hides(&rule("Spotify")));
     }
 
     #[test]
@@ -582,7 +678,14 @@ mod tests {
             let rules = [(first, "50"), (second, "51")].map(|((pattern, field), device)| {
                 RoutingRule::playback(*pattern, channel(device)).with_field(*field)
             });
-            let decision = decide(&graph, &StreamFamilies::new(), &active(&rules), 0, resolve);
+            let decision = decide(
+                &graph,
+                &StreamFamilies::new(),
+                &active(&rules),
+                &[],
+                0,
+                resolve,
+            );
             let devices: Vec<_> = decision.planned.iter().map(|r| r.device.0).collect();
             assert_eq!(devices, [50], "{first:?} before {second:?}");
             assert_eq!(decision.why, [(id, RuleOwner::User(0))].into());
@@ -598,7 +701,7 @@ mod tests {
             owner: None,
             rule: RoutingRule::playback("*", DeviceRef::Microphone).copying(),
         });
-        let decision = decide(&graph, &StreamFamilies::new(), &rules, 0, resolve);
+        let decision = decide(&graph, &StreamFamilies::new(), &rules, &[], 0, resolve);
         assert_eq!(decision.planned.len(), 2);
         assert!(decision.planned.iter().all(|route| route.stream == app));
         assert!(decision.why.is_empty());
@@ -640,10 +743,24 @@ mod tests {
             RoutingRule::playback("app", DeviceRef::Default),
             rules[2].clone(),
         ];
-        let decision = decide(&graph, &StreamFamilies::new(), &active(&exempt), 0, resolve);
+        let decision = decide(
+            &graph,
+            &StreamFamilies::new(),
+            &active(&exempt),
+            &[],
+            0,
+            resolve,
+        );
         assert!(decision.planned.is_empty());
         assert_eq!(decision.why, [(app, RuleOwner::User(0))].into());
-        let decision = decide(&graph, &StreamFamilies::new(), &active(&rules), 0, resolve);
+        let decision = decide(
+            &graph,
+            &StreamFamilies::new(),
+            &active(&rules),
+            &[],
+            0,
+            resolve,
+        );
         // Not the first one, whose device is missing.
         assert_eq!(decision.why, [(app, RuleOwner::User(1))].into());
         let plan: Vec<_> = decision
@@ -670,7 +787,14 @@ mod tests {
         add(4, |_| {});
         let all = [RoutingRule::recording("*", channel("50"))];
         let streams = |rules: &[_]| -> Vec<u64> {
-            let decision = decide(&graph, &StreamFamilies::new(), &active(rules), 7, resolve);
+            let decision = decide(
+                &graph,
+                &StreamFamilies::new(),
+                &active(rules),
+                &[],
+                7,
+                resolve,
+            );
             let streams: Vec<_> = decision.planned.iter().map(|r| r.stream).collect();
             assert_eq!(decision.why.into_keys().collect::<Vec<_>>(), streams);
             streams.iter().map(|id| id.0).collect()

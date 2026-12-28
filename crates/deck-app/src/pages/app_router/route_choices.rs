@@ -122,7 +122,7 @@ fn find_app<'a>(installed: &'a [App], app: &AppRef) -> Option<&'a App> {
 }
 
 /// The installed applications. Looks at the disk at times, so not while something is drawn.
-fn installed(services: &Services) -> Arc<Vec<App>> {
+pub(super) fn installed(services: &Services) -> Arc<Vec<App>> {
     let apps = services.finder.engine().apps();
     apps.refresh_if_older(FRESH);
     apps.get()

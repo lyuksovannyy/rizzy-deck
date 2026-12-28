@@ -28,6 +28,8 @@ pub enum Where {
     MainWindow,
     /// On the page Mixer.
     Mixer,
+    /// On the page Voice Changer.
+    VoiceChanger,
     /// On the page Soundboard.
     Soundboard,
     /// On the page App Router.
@@ -40,6 +42,8 @@ pub enum Where {
     MacroActions,
     /// On the page Recorder.
     Recorder,
+    /// On the page Media.
+    Media,
     /// In the list of recordings.
     Recordings,
     /// In the player of a recording.
@@ -85,16 +89,18 @@ impl Where {
             Self::Everywhere => "every window",
             Self::MainWindow => "main window",
             Self::Mixer => "Mixer",
+            Self::VoiceChanger => "Voice Changer",
             Self::Soundboard => "Soundboard",
             Self::AppRouter => "App Router",
             Self::Macros | Self::MacroList | Self::MacroActions => "Macros",
-            Self::Recorder
+            Self::Recorder => "Recorder",
+            Self::Media
             | Self::Recordings
             | Self::Player
             | Self::Arranging
             | Self::Editing
             | Self::OnText
-            | Self::TimelineEdge => "Recorder",
+            | Self::TimelineEdge => "Media",
             Self::Radial => "Radial Menus",
             Self::Ai => "AI",
             Self::Extensions => "Extensions",
@@ -111,7 +117,7 @@ impl Where {
     }
 
     /// The place with this key context, where a tooltip names keys that a command of the user may
-    /// have as well. The recorder is not one: its tooltips name the keys of the command themselves.
+    /// have as well. The recorder and the page Media are none: their tooltips name the keys of the command themselves.
     pub(crate) fn of_context(context: &str) -> Option<Self> {
         match context {
             "Ai" => Some(Self::Ai),
@@ -217,10 +223,15 @@ builtin_keys! {
     SOLO_CHANNEL: Mixer, "S", "Solo";
     LINK_FADERS: Mixer, "L", "Move both faders together or not";
     OPEN_EFFECTS: Mixer, "E", "Effects";
+    TOGGLE_VOICE: Mixer, "Shift+V", "Voice changer";
     REMOVE_CHANNEL: Mixer, "Delete", "Remove";
     MOVE_EFFECT_UP: Mixer, "Alt+Up", "Move";
     MOVE_EFFECT_DOWN: Mixer, "Alt+Down", "Move";
     UNDO_EFFECT: Mixer, "Mod+Z", "Undo";
+
+    // For the channel in the list, and for the voice in the grid.
+    TOGGLE_VOICE_THERE: VoiceChanger, "Shift+V", "Voice changer";
+    USE_VOICE: VoiceChanger, "Enter", "Use this voice";
 
     NEW_MACRO: Macros, "Mod+N", "New macro";
     SEARCH_MACROS: Macros, "Mod+F", "Search";
@@ -268,6 +279,11 @@ builtin_keys! {
     MOVE_SOUND_DOWN: Soundboard, "Alt+Down", "Move";
 
     ADD_ROUTE: AppRouter, "Mod+N", "Add route";
+    // The view of the applications has this in its place.
+    ADD_RULE: AppRouter, "Mod+N", "Add rule";
+    EDIT_RULE: AppRouter, "Enter", "Edit";
+    TOGGLE_RULE: AppRouter, "Space", "Turn on or off";
+    REMOVE_RULE: AppRouter, "Delete", "Remove";
 
     TOGGLE_RECORDING: Recorder, "Mod+R", "Record", "recorder.toggle";
     TOGGLE_PAUSE: Recorder, "Mod+P", "Pause", "recorder.pause";
@@ -283,6 +299,11 @@ builtin_keys! {
     MOVE_SOURCE_DOWN: Recorder, "Alt+Down", "Move";
     // For what is not shared, in the list of sources and in the cards of split mode.
     SHARE_AGAIN: Recorder, "A", "Ask to share again";
+
+    // The same as on the page Recorder.
+    TOGGLE_RECORDING_IN_MEDIA: Media, "Mod+R", "Record", "recorder.toggle";
+    TOGGLE_PAUSE_IN_MEDIA: Media, "Mod+P", "Pause", "recorder.pause";
+    SET_MARK_IN_MEDIA: Media, "Mod+B", "Set a mark", "recorder.mark";
 
     PLAY_CHOSEN: Recordings, "Space", "Play or pause";
     GO_TO_PLAYER: Recordings, "Enter", "Go to the player";
@@ -671,12 +692,12 @@ mod tests {
         let detail = describe(keys::parse("F2").unwrap(), None, ALL).unwrap();
         assert_eq!(
             detail.detail,
-            "In this app F2 was for Rename (Mixer, AI, Soundboard, Recorder). Remove this shortcut \
-             or choose other keys to get it back."
+            "In this app F2 was for Rename (Mixer, AI, Soundboard, Recorder, Media). Remove this \
+             shortcut or choose other keys to get it back."
         );
         assert_eq!(
             text("Mod+N", None).as_deref(),
-            Some("Replaces New macro, New chat, Add board and 1 more in this app.")
+            Some("Replaces New macro, New chat, Add board and 2 more in this app.")
         );
         assert_eq!(text("F9", None), None);
         let more = describe_more(keys::parse("Shift+F6").unwrap(), None, ALL).unwrap();

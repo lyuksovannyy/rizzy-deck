@@ -127,20 +127,34 @@ Arch does not start on Debian 13 or Ubuntu 24.04. The script says so, and instal
   and what others hear. What you hear, what the stream gets and what calls get stand at the left of the
   channels and stay there while those scroll; in a narrow window they are above them. Effects include
   equalizers, dynamics, noise removal (RNNoise), reverb and delay.
+  The strip App Router has one level, one mute and a meter for everything that the routes carry past the mixer.
+  Each route's own volume comes first. The strip can be hidden, and what it is set to goes on. Its effects are
+  one setting for all routes, which each has for itself. The button Apps at the top of the page and the menu of the
+  strip lead to where you choose which application plays into which channel. On Linux they make the routes about 80 ms late, and only
+  while there are any; if they do not work, a route goes on without them, and it and the strip say so.
   While it runs, its microphone can be the one of the system, so that calls hear your voice with its
   effects and the soundboard without choosing anything. Muting your microphone in the system mutes your voice,
   while sounds and routes stay on; a setting silences them with it [8]. The mute button of the call itself
   always silences everything: the deck cannot get around that.
-- **Voice Changer**: a robot, a ghost, a radio and more voices for your microphone, on a page of their own under
-  the Mixer. Each can have a shortcut, and you can hear yourself while you try them.
+- **Voice Changer**: a robot, a ghost, a radio and more voices, on a page of their own under the Mixer. One voice
+  is for all channels, and each channel of the Mixer has a switch for it: your microphone, a game, a call or the
+  soundboard. It is on the page, and as a button, a menu entry and Shift+V on the strips of the Mixer. The page
+  says where a voice is not heard as you may think, and how much later the sound comes. Each voice can have a
+  shortcut, and you can hear yourself while you try them.
 - **App Router**: which sound goes where, on a page of its own under the Soundboard, with two views.
   - **Routes**: the sound of an application, a microphone or a device sent live to another output, into the
     microphone of another application, or to a virtual microphone with a name of your choice.
-  - **Apps**: what plays and records now and in which channel, the devices that applications see, and the rules
-    that send applications to channels by their name or their program, with or without ".exe": a rule for "PEAK"
-    also finds the "PEAK.exe" of Wine. A rule can also be for a launcher and everything that it starts, such as
-    Steam and its games, also after the launcher was closed. For now that is a line in the settings file,
-    `with_children = true` in a rule below `[[routing.rules]]`: no page makes such rules yet.
+  - **Apps**: what plays and records now, in which channel and why, and the devices that applications see. Each
+    device opens to its rules, which send applications there: they are added, changed, switched and removed in
+    place, with the mouse or the keyboard. One that never does anything says why, and one that only waits, because a
+    rule before it has all that plays now, says that. A rule goes by the name of
+    the application or of its program, with `*` and `?`, and with or without ".exe": a rule for "PEAK" also finds
+    the "PEAK.exe" of Wine. It can also be for a launcher and everything that it starts, such as Steam and its
+    games, also after the launcher was closed.
+    Rules for well-known launchers, browsers, music players and programs for calls come with Rizzy Deck and send
+    each to its channel. A new installation has them on. If you had Rizzy Deck before, they are off, and the view
+    offers to turn them on. Your own rules come first, except one for every application, and each default can be
+    switched off, sent to another device or changed into a rule of your own.
 - **Recorder**: scenes of displays, windows, cameras and images. It records the scene, each
   source in a file of its own, or both. Split mode needs no scene: every display, window, camera and sound
   you tick gets a file of its own, all on one timeline. The last seconds can be kept as an instant replay.
@@ -151,9 +165,10 @@ Arch does not start on Debian 13 or Ubuntu 24.04. The script says so, and instal
   also after a restart, until you press "Ask again". Quitting while the question is open counts as closing it.
   On X11 without a portal for screens nobody asks, and a screen is there at once. A recording, a replay or the
   virtual camera started with a shortcut never asks: it goes on without what is not shared, and says so.
-- **Recordings**: a list with moving previews, and a player that shows every video of a recording at once, in a
-  spiral, in rows, in a grid, side by side, or where you put them. Every sound has a volume of its own.
-  A right click opens the actions of a recording, a video or a sound.
+- **Media**: what was recorded, on a page of its own under the Recorder: a list with moving previews, and a player
+  that shows every video of a recording at once, in a spiral, in rows, in a grid, side by side, or where you put
+  them. Every sound has a volume of its own. A right click opens the actions of a recording, a video or a sound.
+  While something is recorded, it can be marked, paused and stopped here, too, and the instant replay can be saved.
 - **Trimming and versions**: press E in the player to set where a recording begins and ends, on a timeline with
   pictures, sounds and your marks, or with I and O. It applies to every file of the recording. Saving makes the
   next version (v2, v3 and so on) and leaves the original alone; the versions are listed with the recording and
@@ -174,7 +189,7 @@ Arch does not start on Debian 13 or Ubuntu 24.04. The script says so, and instal
   and command line tools such as `claude` and `codex`.
 - **Extensions** in TypeScript, which run in a sandbox. See [Extensions](#extensions).
 
-![The recordings with their previews, and one with three videos in the player](docs/screenshots/recorder-recordings.png)
+![The recordings with their previews, and one with three videos in the player](docs/screenshots/media.png)
 
 ![A recording being trimmed on the timeline](docs/screenshots/player-trim.png)
 
@@ -224,13 +239,18 @@ for songs.
 | Recognizing songs through Shazam [12] | Partly: one request of a test program with a sound file was answered by Shazam. In the app everything is tested with a pretended Shazam and without a display, and listening in a sound session of its own. **Nobody has recognized a song in the app yet**, seen a real cover there or opened a song in a browser | Not run | Not run, macOS 14.6 or later for what you hear |
 | Songs: the page, the history and the music providers | Not run in a real window; tested without a display | Not run | Not run |
 | App Router as a page of its own | Not run in a real window; tested without a display | Not run | Not run |
+| Rules below their device, changed in place | Not run in a real window; tested without a display | Not run | Not run |
+| One level and mute for all routes, in the Mixer | Works on PipeWire, tested in a session of its own; the strip for it was not run in a real window | Not run | Not run |
+| Effects on all routes, from the strip App Router | Works on PipeWire, tested in a session of its own; not run in a real window | Not run | Not run |
 | Voice Changer as a page of its own | Not run in a real window; tested without a display | Not run | Not run |
+| Voice Changer in several channels of the mixer | Works on PipeWire, tested in a session of its own | Not run | Not run |
 | Sliders with Ctrl and the wheel | Not run with a real mouse or touchpad; tested without a display | Not run | Not run |
 | Being the system microphone: calls hear effects and sounds with nothing to choose [5] | Works on PipeWire, tested in a session of its own | Not run, needs a driver such as VB-CABLE | Not run, needs a driver such as BlackHole |
 | Muting the microphone mutes the voice, and calls still hear sounds [8] | Works on PipeWire, tested in a session of its own; not yet tried with the microphone key of a desktop or in a call | Not run; only with the mute of Rizzy Deck | Not run; only with the mute of Rizzy Deck |
 | Virtual microphone, output for streaming software | Works on PipeWire | Not run, needs a driver such as VB-CABLE | Not run, needs a driver such as BlackHole |
 | Moving an application to a mixer channel | Works on PipeWire | Not run, needs a cable of VB-CABLE for each channel | Not run, macOS 14.6 or later |
 | Rules for a launcher and what it starts | Works on PipeWire, tested in a session of its own with a script as the launcher; not tried with a game of Steam, Proton or a Flatpak | Not run; by the parents and the folder of a program | Not run; mostly by the folder of a program |
+| Rules that come with Rizzy Deck, for launchers, browsers, music and calls | Works on PipeWire, tested in a session of its own with made-up applications; the names of most programs were only looked up | Not run; the names were only looked up | Not run; the names were only looked up |
 | Routes: the sound of an application or device into an application's microphone, a virtual microphone or another output | Works on PipeWire, tested in a session of its own | Not run; an application is copied to an output or a virtual cable | Not run, macOS 14.6 or later for applications; needs a virtual device to be a microphone |
 | Recording what the computer plays; needs the mixer to be on | Works on PipeWire | Not run | Not run, macOS 14.6 or later |
 | Capturing displays and windows | Works on KDE (Wayland); X11 only under Xwayland | Not run | Not run, needs Screen Recording |

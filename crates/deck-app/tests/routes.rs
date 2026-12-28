@@ -36,6 +36,7 @@ fn open(folder: &Path, cx: &mut TestAppContext) -> Stage {
 
 fn open_with(sound: FakeSound, folder: &Path, cx: &mut TestAppContext) -> Stage {
     let mut app = Headless::prepare(folder).unwrap();
+    app.without_default_rules().unwrap();
     let system = sound.clone();
     let backends = Backends {
         routing: Some(Arc::new(move || Ok(Arc::new(system.clone())))),

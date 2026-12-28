@@ -1,14 +1,15 @@
 //! The versions of a recording in the list: rows below the recording that is open. Each is played, edited, renamed
 //! and deleted by itself.
 
-use super::RecorderPage;
+use super::MediaPage;
 use super::library::Session;
 use super::player::{Soon, length_of, progress_words};
 use super::recordings::Row;
-use super::studio::is_stacked;
-use super::text::{bytes, moment};
-use super::widgets::{list_focus, reveal};
 use crate::builtin_keys::{self, BuiltinKey};
+use crate::pages::hand_over;
+use crate::pages::recorder::studio::is_stacked;
+use crate::pages::recorder::text::{bytes, moment};
+use crate::pages::recorder::widgets::{list_focus, reveal};
 use crate::theme::{ActiveTokens as _, radius, text, u};
 use crate::ui::{EntryMenu as _, ask_name, confirm, does, icon, keyed_danger, keyed_item};
 use deck_recorder::takes::{Version, inside};
@@ -22,7 +23,7 @@ use std::time::SystemTime;
 /// One place in the list for the arrow keys: a recording, or a version of the one that is open.
 type Stop = (PathBuf, Option<u32>);
 
-impl RecorderPage {
+impl MediaPage {
     /// Goes on with `then` once the user has said what becomes of changes that are not saved.
     pub(super) fn leave_player(
         &mut self,
@@ -358,7 +359,7 @@ impl RecorderPage {
             let shown = opener.reveal_path(&folder);
             shown.map_err(|error| error.to_string())
         };
-        self.hand_over("The folder could not be opened", reveal, cx);
+        hand_over(&self.services, "The folder could not be opened", reveal, cx);
     }
 
     /// How the save of a recording goes on, for its row.
@@ -520,7 +521,7 @@ impl RecorderPage {
 /// first ones.
 pub(super) fn version_menu(
     menu: PopupMenu,
-    page: &Entity<RecorderPage>,
+    page: &Entity<MediaPage>,
     session: &Session,
     version: &Version,
     is_row: bool,
@@ -528,7 +529,7 @@ pub(super) fn version_menu(
 ) -> PopupMenu {
     let number = version.number;
     let session = Rc::new(session.clone());
-    type Run = fn(&mut RecorderPage, &Session, &Version, &mut Window, &mut Context<RecorderPage>);
+    type Run = fn(&mut MediaPage, &Session, &Version, &mut Window, &mut Context<MediaPage>);
     let version_of = version.clone();
     let item = |item: PopupMenuItem, run: Run| {
         let (session, version) = (session.clone(), version_of.clone());
