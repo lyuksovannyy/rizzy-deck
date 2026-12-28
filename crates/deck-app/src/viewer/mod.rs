@@ -35,6 +35,7 @@ use crate::services::viewer::{
     Item, MOST_HELD, Ready, Shown, Stamp, ViewError, ViewJob, fits, png_of, prepare, stamp, turned,
 };
 use crate::services::{Request, ScanJob, ScanSource, Services};
+use crate::shell;
 use crate::system::activation;
 use crate::theme::{ActiveTokens as _, text, u};
 use crate::ui::{EntryMenus as _, icon};
@@ -862,8 +863,12 @@ impl ViewerView {
 
     /// Whether something is being read, for this file or for its neighbors.
     pub fn is_reading(&self) -> bool {
-        let is_opening = matches!(self.state, State::Loading { .. });
-        !self.running.is_empty() || self.turning.is_some() || is_opening
+        !self.running.is_empty() || self.turning.is_some() || self.is_opening()
+    }
+
+    /// Whether the file that was asked for is still being read.
+    pub(crate) fn is_opening(&self) -> bool {
+        matches!(self.state, State::Loading { .. })
     }
 
     fn on_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -1020,7 +1025,7 @@ async fn choose(cx: &mut AsyncApp) -> Result<Vec<Item>, String> {
 
 /// Lets the user choose what to look at, and opens a viewer with it.
 pub(crate) fn choose_and_open(cx: &mut App) {
-    cx.spawn(async move |cx| {
+    let ask = async move |cx: &mut AsyncApp| {
         let answer = choose(cx).await;
         cx.update(|cx| {
             let services = Services::global(cx);
@@ -1033,8 +1038,8 @@ pub(crate) fn choose_and_open(cx: &mut App) {
                 Err(problem) => services.notify.error(problem, ""),
             }
         });
-    })
-    .detach();
+    };
+    shell::spawn_unseen(ask, cx);
 }
 
 /// Opens a viewer with a picture of the clipboard history.

@@ -3,7 +3,7 @@
 
 use crate::assets::Assets;
 use crate::cli::RemoteCommand;
-use crate::ipc::Instance;
+use crate::ipc::{Instance, Refusal};
 use crate::pages::shortcuts::labeled;
 use crate::services::{Services, sentence};
 use crate::shell::APP_ID;
@@ -93,13 +93,16 @@ pub(crate) fn show(problem: Problem, instance: Option<Instance>) {
     if let Some(instance) = &instance {
         let refusal = format!("{}. {}", problem.title, problem.text);
         let served = instance.serve(move |command| {
-            let answered = matches!(command, RemoteCommand::Quit | RemoteCommand::Show);
+            let answered = matches!(
+                command,
+                RemoteCommand::Quit | RemoteCommand::Show | RemoteCommand::StartDeck
+            );
             // Fails only while the process ends.
             let _ = asked.send(command);
             if answered {
                 Ok(())
             } else {
-                Err(refusal.clone())
+                Err(Refusal::Failed(refusal.clone()))
             }
         });
         if let Err(error) = served {

@@ -4,19 +4,20 @@
 //! from any thread, and exists from the start, whether or not its back end runs: calls then return
 //! a [`ServiceError`] that says what is missing. Pages keep state of their own, never a back end.
 //!
-//! [`Services::start`] starts the back ends in the background, in this order, and
-//! [`Services::shutdown`] stops them in the reverse order:
+//! They start in two parts, both in the background. [`Services::start_viewing`] starts what the viewer needs when
+//! it runs alone: [`Playback`], [`Recent`] and [`Scan`], which touch no device before the user plays something.
+//! [`Services::start_rest`] starts everything else, now or once it is wanted, in this order. [`Services::start`]
+//! does both. [`Services::shutdown`] stops all of them, the last one first:
 //!
-//! 1. [`Emoji`] and [`Recent`], which need nothing, then [`Routing`]: the virtual devices, which the mixer plays
-//!    into,
+//! 1. [`Emoji`], which needs nothing, then [`Routing`]: the virtual devices, which the mixer plays into,
 //! 2. [`Soundboard`], whose player is a source of the mixer, then [`Audio`] and [`Routes`]. The
 //!    [`VoiceChanger`], which works in the effects of the mixer, is there before all of them,
 //! 3. [`Media`]: the screens, and Discord if [`ExperimentalSettings`] say so, then [`Recorder`], then
-//!    [`VirtualCamera`]. [`Playback`] and [`Exports`] have nothing to start,
+//!    [`VirtualCamera`]. [`Exports`] have nothing to start,
 //! 4. [`Input`], then [`Macros`], which press keys through it,
 //! 5. [`Typing`], which follows the focused window, and [`Clipboard`], which pastes through
 //!    [`Input`], too,
-//! 6. [`Ai`], [`Extensions`], [`Scan`] and [`Songs`], then [`Radial`],
+//! 6. [`Ai`], [`Extensions`] and [`Songs`], then [`Radial`],
 //! 7. [`Shortcuts`], last, because the desktop is told of all of them at once.
 //!
 //! A back end that cannot start adds a [`Diagnostic`] to [`Services::diagnostics`] and nothing else
@@ -189,6 +190,8 @@ pub enum Request {
     /// A window of ours is closed and the focus is back. This comes behind what was asked for in that
     /// window.
     GiveBack(OwnWindow),
+    /// Something is over that went on for the user without a window. This comes behind what it asked for.
+    UnseenIsDone,
     /// Open the main window or bring it to the front.
     ShowWindow,
     /// Close every window and keep running.
@@ -304,8 +307,15 @@ pub struct Services {
     requests: Sender<Request>,
     states: Bus<ServiceId>,
     lifecycle: Lifecycle,
-    /// Disconnected once the start is through.
-    starting: Arc<Mutex<Option<Receiver<()>>>>,
+    starting: Arc<Mutex<Starting>>,
+}
+
+/// How far the start is. Each receiver is disconnected once its part is through, and there is none before its part
+/// has begun.
+#[derive(Clone, Default)]
+struct Starting {
+    viewing: Option<Receiver<()>>,
+    rest: Option<Receiver<()>>,
 }
 
 impl Global for Services {}
@@ -466,21 +476,19 @@ impl Services {
         cx.set_global(self);
     }
 
-    /// Starts the back ends in the background and returns at once. Call it after every page was
-    /// [installed](crate::pages::Page::install), so that the shortcuts they own are there when the
-    /// desktop is told of them. Only the first call does something.
+    /// Starts the back ends in the background and returns at once: [`Self::start_viewing`] and
+    /// [`Self::start_rest`].
     pub fn start(&self, mut backends: Backends) {
-        let (done, running) = flume::bounded::<()>(0);
-        {
-            let mut starting = lock(&self.starting);
-            if starting.is_some() {
-                log::warn!("the services were started twice");
-                return;
-            }
-            *starting = Some(running);
-        }
-        register_microphone(self);
-        self.voice.start(&self.commands, &self.lifecycle);
+        self.start_viewing(&mut backends);
+        self.start_rest(backends);
+    }
+
+    /// Starts those of the back ends that the viewer needs, in the background, and returns at once. It takes them.
+    /// Only the first call does something.
+    pub fn start_viewing(&self, backends: &mut Backends) {
+        let Some(done) = self.begin(|starting| &mut starting.viewing) else {
+            return;
+        };
         // Nothing is opened before a recording is watched, so there is nothing to wait for.
         if let Some(system) = backends.playback.take() {
             self.playback.set(system);
@@ -492,21 +500,61 @@ impl Services {
                 playback.finish(STOP_LIMIT);
             });
         }
+        let text_reader = backends.text_reader.take();
+        self.in_background(done, move |all| {
+            all.step(ServiceId::Files, |all| {
+                all.recent.start(&all.paths, &all.lifecycle);
+            });
+            if let Some(open) = text_reader {
+                all.step(ServiceId::Scan, move |all| {
+                    (all.scan).start(&open, &all.diagnostics, &all.lifecycle);
+                });
+            }
+        });
+    }
+
+    /// Starts the other back ends in the background, and returns at once. Call it after every page was
+    /// [installed](crate::pages::Page::install), so that the shortcuts they own are there when the
+    /// desktop is told of them. Only the first call does something.
+    pub fn start_rest(&self, backends: Backends) {
+        let Some(done) = self.begin(|starting| &mut starting.rest) else {
+            return;
+        };
+        register_microphone(self);
+        self.voice.start(&self.commands, &self.lifecycle);
         if self.settings.get::<ExperimentalSettings>().discord {
             self.media.discord().offer();
             self.register_section::<deck_sunbird::SunbirdSettings>();
         }
+        self.in_background(done, move |all| all.run_rest(backends));
+    }
+
+    /// Notes that a part of the start begins. It is through when the result is dropped. `None` if it was begun
+    /// before.
+    fn begin(&self, part: fn(&mut Starting) -> &mut Option<Receiver<()>>) -> Option<Sender<()>> {
+        let (done, running) = flume::bounded::<()>(0);
+        let mut starting = lock(&self.starting);
+        let part = part(&mut starting);
+        if part.is_some() {
+            log::warn!("the services were started twice");
+            return None;
+        }
+        *part = Some(running);
+        Some(done)
+    }
+
+    fn in_background(&self, done: Sender<()>, start: impl FnOnce(&Self) + Send + 'static) {
         let this = self.clone();
         let spawned = spawn("services", move || {
             let _done = done;
-            this.run_start(backends);
+            start(&this);
         });
         if let Err(error) = spawned {
-            log::error!("no service could be started: {error}");
+            log::error!("services could not be started: {error}");
         }
     }
 
-    fn run_start(&self, backends: Backends) {
+    fn run_rest(&self, backends: Backends) {
         let Backends {
             routing,
             copy_linger,
@@ -527,7 +575,7 @@ impl Services {
             typing,
             macros,
             radial,
-            text_reader,
+            text_reader: _,
             songs,
             ai,
             extensions,
@@ -553,9 +601,6 @@ impl Services {
         let has_routing = routing.is_some();
         self.step(ServiceId::Emoji, |all| {
             all.emoji.start(&all.paths, &all.lifecycle);
-        });
-        self.step(ServiceId::Files, |all| {
-            all.recent.start(&all.paths, &all.lifecycle);
         });
         if let Some(open) = routing {
             self.step(ServiceId::Routing, move |all| {
@@ -676,11 +721,6 @@ impl Services {
                 );
             });
         }
-        if let Some(open) = text_reader {
-            self.step(ServiceId::Scan, move |all| {
-                (all.scan).start(&open, &all.diagnostics, &all.lifecycle);
-            });
-        }
         if let Some(backend) = songs {
             self.step(ServiceId::Songs, move |all| {
                 (all.songs).start(
@@ -744,12 +784,13 @@ impl Services {
         );
     }
 
-    /// Waits until everything has started or failed. False if that takes longer than `limit`.
+    /// Waits until everything that was begun has started or failed. False if that takes longer than `limit`.
     pub fn wait_started(&self, limit: Duration) -> bool {
-        let starting = lock(&self.starting).clone();
-        starting.is_none_or(|starting| {
+        let until = std::time::Instant::now() + limit;
+        let Starting { viewing, rest } = lock(&self.starting).clone();
+        viewing.into_iter().chain(rest).all(|part| {
             !matches!(
-                starting.recv_timeout(limit),
+                part.recv_deadline(until),
                 Err(flume::RecvTimeoutError::Timeout)
             )
         })

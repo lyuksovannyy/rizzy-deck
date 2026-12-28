@@ -8,7 +8,7 @@ use deck_clipboard::content::{Content, PNG};
 use deck_core::flume;
 use deck_recorder::RecorderError;
 use deck_recorder::takes::fake::FakeFile;
-use deck_recorder::takes::{About, AboutSound, StillError};
+use deck_recorder::takes::{About, AboutSound, SaveEnd, Saved, StillError};
 use gpui_kit::base::Root;
 use gpui_kit::test::{ClickOptions, TestEventExt as _, TestQueryExt as _, TestWindowExt as _};
 use gpui_kit::{
@@ -28,9 +28,13 @@ use rizzy_deck::pages::soundboard::SoundboardPage;
 use rizzy_deck::scan::ScanView;
 use rizzy_deck::services::headless::{Headless, settle};
 use rizzy_deck::services::viewer::ViewJob;
-use rizzy_deck::services::{PlaybackSystem, Request};
+use rizzy_deck::services::{
+    Backends, ExportWork, PlaybackSystem, Request, ServiceError, ServiceId,
+};
+use rizzy_deck::shell;
 use rizzy_deck::viewer::{REST, ViewerView, Zoom};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 const SECOND: Duration = Duration::from_secs(1);
@@ -60,6 +64,46 @@ impl<'a> Stage<'a> {
         app.install(cx);
         std::fs::create_dir(folder.path().join("pictures")).unwrap();
         Self { cx, app, folder }
+    }
+
+    /// Only the viewer, as when nothing ran before a file was opened. The rest starts these back ends once it is
+    /// wanted.
+    fn alone(cx: &'a mut TestAppContext, change: impl FnOnce(&mut Backends)) -> Self {
+        let folder = tempfile::tempdir().unwrap();
+        let app = Headless::prepare(folder.path()).unwrap();
+        app.install(cx);
+        let mut backends = app.backends();
+        change(&mut backends);
+        app.services.start_viewing(&mut backends);
+        assert!(app.services.wait_started(SECOND * 20));
+        let services = app.services.clone();
+        cx.update(|cx| shell::run_viewer_alone(move |_| services.start_rest(backends), cx));
+        std::fs::create_dir(folder.path().join("pictures")).unwrap();
+        Self { cx, app, folder }
+    }
+
+    /// Whether more than the viewer was started, as far as the shortcuts show it, which come last.
+    fn runs_all(&self) -> bool {
+        let shortcuts = self.app.services.shortcuts.system_status();
+        !matches!(shortcuts, Err(ServiceError::Off(_)))
+    }
+
+    /// Has a command of a second process carried out. `None` if this one is about to end and does not answer.
+    fn send(&mut self, command: RemoteCommand) -> Option<Result<(), String>> {
+        let (reply, answer) = flume::bounded(1);
+        self.app.services.request(Request::Remote(command, reply));
+        self.until("the answer", |_| {
+            !answer.is_empty() || answer.is_disconnected()
+        });
+        answer.try_recv().ok()
+    }
+
+    /// Whether the process is about to end.
+    fn is_ending(&mut self) -> bool {
+        self.send(RemoteCommand::Settings {
+            id: Some("not.there".into()),
+        })
+        .is_none()
     }
 
     fn path(&self, name: &str) -> PathBuf {
@@ -772,6 +816,190 @@ fn a_viewer_outlives_the_main_window(cx: &mut TestAppContext) {
     stage.act(main, |window, _| window.activate_window());
     stage.press(&(viewer.0.clone(), main), mod_key!("w"));
     assert_eq!(stage.cx.windows(), [viewer.1]);
+}
+
+#[gpui_kit::test]
+fn the_viewer_alone_starts_nothing_else(cx: &mut TestAppContext) {
+    let mut stage = Stage::alone(cx, |_| {});
+    let files = stage.pictures(&[("a.png", 400), ("b.png", 500)]);
+    let first = stage.open(&files[..1]);
+    let second = stage.open(&files[1..]);
+    let film = FakeFile {
+        sounds: 1,
+        ..FakeFile::video(640, 360)
+    };
+    let film = stage.media("film.mkv", film);
+    let third = stage.open(&[film]);
+    let player = stage.player(&third);
+    stage.until_player("playing", &player, RecordingPlayer::is_playing);
+    // What was opened is remembered, and what is in a picture can be read.
+    let services = stage.app.services.clone();
+    assert_eq!(services.recent.status(), Ok(()));
+    assert_eq!(services.scan.check(), Ok(()));
+    assert_eq!(recent(&stage), ["film.mkv", "b.png", "a.png"]);
+
+    stage.press(&third, mod_key!("w"));
+    stage.press(&first, "escape");
+    assert_eq!(stage.cx.windows(), [second.1]);
+    assert!(!stage.runs_all());
+    let off = |id| Err(ServiceError::Off(id));
+    assert_eq!(services.audio.mixer().map(drop), off(ServiceId::Audio));
+    assert_eq!(
+        services.recorder.handle().map(drop),
+        off(ServiceId::Recorder)
+    );
+    assert_eq!(
+        services.clipboard.engine().map(drop),
+        off(ServiceId::Clipboard)
+    );
+    assert!(stage.app.keys.bound().is_empty());
+    // Nothing is left to show that it runs.
+    stage.press(&second, "escape");
+    assert!(stage.cx.windows().is_empty());
+    assert!(!stage.runs_all());
+    // A file that is opened now is for the next process.
+    let open = RemoteCommand::Open {
+        files: files.into_iter().map(SentPath).collect(),
+        activation: None,
+    };
+    assert_eq!(stage.send(open), None);
+}
+
+#[gpui_kit::test]
+fn the_deck_starts_from_the_viewer(cx: &mut TestAppContext) {
+    let mut stage = Stage::alone(cx, |_| {});
+    let files = stage.pictures(&[("a.png", 400)]);
+    let viewer = stage.open(&files);
+    stage.act(viewer.1, |window, cx| window.click("viewer-menu", cx));
+    Menus(viewer.1).choose(stage.cx, "Open Rizzy Deck");
+    stage.until("the main window", |cx| cx.windows().len() == 2);
+    let services = stage.app.services.clone();
+    stage.until("the shortcuts", |_| {
+        services.shortcuts.system_status().is_ok()
+    });
+    assert!(services.audio.mixer().is_ok());
+    // It is the usual application from now on.
+    stage.press(&viewer, "escape");
+    assert_eq!(stage.cx.windows().len(), 1);
+    assert!(!stage.is_ending());
+}
+
+#[gpui_kit::test]
+fn a_start_in_the_tray_reaches_a_viewer_that_runs_alone(cx: &mut TestAppContext) {
+    let mut stage = Stage::alone(cx, |_| {});
+    let files = stage.pictures(&[("a.png", 400)]);
+    let viewer = stage.open(&files);
+    assert_eq!(stage.send(RemoteCommand::StartDeck), Some(Ok(())));
+    assert!(stage.app.services.wait_started(SECOND * 20));
+    assert!(stage.runs_all());
+    assert_eq!(stage.cx.windows(), [viewer.1], "no window opens for it");
+    // Another one changes nothing.
+    assert_eq!(stage.send(RemoteCommand::StartDeck), Some(Ok(())));
+    // It goes on without the viewer, as the user did not start it for that.
+    stage.press(&viewer, "escape");
+    assert!(!stage.is_ending());
+}
+
+#[gpui_kit::test]
+fn a_command_waits_for_the_deck_to_start(cx: &mut TestAppContext) {
+    let slow = |backends: &mut Backends| {
+        let open = backends.audio.clone().unwrap();
+        backends.audio = Some(Arc::new(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            open()
+        }));
+    };
+    let mut stage = Stage::alone(cx, slow);
+    let files = stage.pictures(&[("a.png", 400)]);
+    stage.open(&files);
+    let invoke = |id: &str| RemoteCommand::Invoke {
+        id: id.into(),
+        args: Default::default(),
+    };
+    // The mixer has it.
+    assert_eq!(stage.send(invoke("mixer.mix.monitor.unmute")), Some(Ok(())));
+    let unknown = stage.send(invoke("nobody.has_this")).unwrap();
+    assert!(unknown.is_err());
+}
+
+#[gpui_kit::test]
+fn hiding_ends_the_viewer_that_runs_alone(cx: &mut TestAppContext) {
+    let mut stage = Stage::alone(cx, |_| {});
+    let files = stage.pictures(&[("a.png", 400)]);
+    stage.open(&files);
+    assert_eq!(stage.send(RemoteCommand::Hide), Some(Ok(())));
+    stage.until("closing", |cx| cx.windows().is_empty());
+    assert!(stage.is_ending());
+    assert!(!stage.runs_all());
+}
+
+#[gpui_kit::test]
+fn a_deck_without_a_tray_does_not_go_on_unseen(cx: &mut TestAppContext) {
+    // There is no tray icon in a test.
+    let mut stage = Stage::alone(cx, |_| {});
+    let files = stage.pictures(&[("a.png", 400)]);
+    let viewer = stage.open(&files);
+    stage.send(RemoteCommand::StartDeck);
+    stage.wait(SECOND * 15);
+    assert_eq!(stage.cx.windows(), [viewer.1]);
+    stage.press(&viewer, "escape");
+    assert!(stage.cx.windows().is_empty());
+    stage.wait(SECOND * 15);
+    stage.until("the main window", |cx| cx.windows().len() == 1);
+}
+
+#[gpui_kit::test]
+fn the_viewer_alone_waits_for_a_choice_of_files(cx: &mut TestAppContext) {
+    let mut stage = Stage::alone(cx, |_| {});
+    let files = stage.pictures(&[("a.png", 400), ("b.png", 500)]);
+    let viewer = stage.open(&files[..1]);
+    stage.app.services.request(Request::OpenFile);
+    stage.until("the dialog", |cx| cx.did_prompt_for_paths());
+    stage.press(&viewer, "escape");
+    assert!(stage.cx.windows().is_empty());
+    let chosen = files[1].clone();
+    stage
+        .cx
+        .simulate_path_prompt_response(|_| Some(vec![chosen]));
+    stage.until("the viewer", |cx| views::<ViewerView>(cx).len() == 1);
+    // The same, but they change their mind.
+    let viewer = views(stage.cx).pop().unwrap();
+    stage.app.services.request(Request::OpenFile);
+    stage.until("the dialog", |cx| cx.did_prompt_for_paths());
+    stage.press(&viewer, "escape");
+    stage.cx.simulate_path_prompt_response(|_| None);
+    stage.cx.run_until_parked();
+    assert!(stage.is_ending());
+    assert!(!stage.runs_all());
+}
+
+#[gpui_kit::test]
+fn the_viewer_alone_waits_for_what_is_being_saved(cx: &mut TestAppContext) {
+    let mut stage = Stage::alone(cx, |_| {});
+    let files = stage.pictures(&[("a.png", 400)]);
+    let viewer = stage.open(&files);
+    let (go, goes) = flume::unbounded::<()>();
+    let work: ExportWork = Arc::new(move |_: &_, _: &mut dyn FnMut(_)| {
+        let _ = goes.recv();
+        Ok(SaveEnd::Saved(Saved {
+            version: None,
+            files: Vec::new(),
+            damage: None,
+        }))
+    });
+    let exports = stage.app.services.exports.clone();
+    exports.add("Film", "/nowhere", work.clone());
+    stage.press(&viewer, "escape");
+    assert!(stage.cx.windows().is_empty());
+    // Another file can be opened meanwhile.
+    let viewer = stage.open(&files);
+    go.send(()).unwrap();
+    stage.until("the end of the work", |_| !exports.is_busy());
+    stage.wait(SECOND);
+    assert!(stage.cx.windows().contains(&viewer.1));
+    assert!(!stage.runs_all());
+    stage.press(&viewer, "escape");
+    assert!(stage.is_ending());
 }
 
 #[gpui_kit::test]

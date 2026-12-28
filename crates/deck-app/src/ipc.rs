@@ -31,6 +31,12 @@ const MAX_MESSAGE: u64 = 1024 * 1024;
 /// How long a client waits for a process that holds the lock to listen: it may still be starting.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// How long a client waits for a process that is quitting, which completes recordings first.
+const QUIT_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// How long it waits between two tries.
+const RETRY: Duration = Duration::from_millis(20);
+
 /// A failure of the link between two processes.
 #[derive(Debug, thiserror::Error)]
 pub enum IpcError {
@@ -54,15 +60,45 @@ pub enum IpcError {
     /// The command is longer than [`MAX_MESSAGE`].
     #[error("these are too many files to open at once")]
     TooLong,
+    /// The running instance is about to end, so another one can take its place in a moment.
+    #[error("the running rizzy-deck is quitting")]
+    Quitting,
     /// The command was refused or failed.
     #[error("{0}")]
     Refused(String),
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+/// Why the running instance did not carry out a command.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Refusal {
+    /// It is quitting.
+    Quitting,
+    /// It did not work. The text is for the user.
+    Failed(String),
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
 struct Reply {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     error: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    is_quitting: bool,
+}
+
+impl From<Result<(), Refusal>> for Reply {
+    fn from(result: Result<(), Refusal>) -> Self {
+        match result {
+            Ok(()) => Self::default(),
+            Err(Refusal::Quitting) => Self {
+                error: Some(IpcError::Quitting.to_string()),
+                is_quitting: true,
+            },
+            Err(Refusal::Failed(error)) => Self {
+                error: Some(error),
+                is_quitting: false,
+            },
+        }
+    }
 }
 
 /// The right to be the only instance, held until dropped.
@@ -100,12 +136,49 @@ pub fn claim(paths: &Paths) -> Result<Option<Instance>, IpcError> {
     }
 }
 
+/// What became of a command line.
+#[derive(Debug)]
+pub enum Reached {
+    /// No other process runs, and this one is the instance now.
+    Alone(Instance),
+    /// The running instance has carried out the command.
+    Answered,
+}
+
+/// Becomes the instance for `paths`, or has the one that runs carry out `command`. One that is just quitting is
+/// waited for, so that a file is not lost that is opened while the last window closes.
+pub fn claim_or_send(
+    paths: &Paths,
+    command: impl FnOnce() -> RemoteCommand,
+) -> Result<Reached, IpcError> {
+    if let Some(instance) = claim(paths)? {
+        return Ok(Reached::Alone(instance));
+    }
+    let command = command();
+    let begun = Instant::now();
+    loop {
+        let (error, limit) = match send(paths, &command) {
+            Ok(()) => return Ok(Reached::Answered),
+            Err(error @ IpcError::Connect(_)) => (error, CONNECT_TIMEOUT),
+            Err(error @ IpcError::Quitting) => (error, QUIT_TIMEOUT),
+            Err(error) => return Err(error),
+        };
+        if begun.elapsed() >= limit {
+            return Err(error);
+        }
+        thread::sleep(RETRY);
+        if let Some(instance) = claim(paths)? {
+            return Ok(Reached::Alone(instance));
+        }
+    }
+}
+
 impl Instance {
     /// Answers later processes on a background thread. `handler` runs on a thread of its own for
     /// each command and may block; the text of its error is shown to the user of that process.
     pub fn serve(
         &self,
-        handler: impl Fn(RemoteCommand) -> Result<(), String> + Send + Sync + 'static,
+        handler: impl Fn(RemoteCommand) -> Result<(), Refusal> + Send + Sync + 'static,
     ) -> Result<(), IpcError> {
         let listener = listen(&self.paths).map_err(IpcError::Listen)?;
         let handler = Arc::new(handler);
@@ -131,19 +204,21 @@ impl Instance {
     }
 }
 
-fn answer(stream: Stream, handler: &(dyn Fn(RemoteCommand) -> Result<(), String> + Send + Sync)) {
+type Handler = dyn Fn(RemoteCommand) -> Result<(), Refusal> + Send + Sync;
+
+fn answer(stream: Stream, handler: &Handler) {
     let result = (|| -> io::Result<()> {
         let mut reader = BufReader::new(stream);
         let mut line = String::new();
         reader.by_ref().take(MAX_MESSAGE).read_line(&mut line)?;
-        let error = match serde_json::from_str(&line) {
+        let result = match serde_json::from_str(&line) {
             Ok(command) => {
                 log::debug!("ipc: {}", describe(&command));
-                handler(command).err()
+                handler(command)
             }
-            Err(error) => Some(format!("not understood: {error}")),
+            Err(error) => Err(Refusal::Failed(format!("not understood: {error}"))),
         };
-        write_line(reader.get_mut(), &Reply { error })
+        write_line(reader.get_mut(), &Reply::from(result))
     })();
     if let Err(error) = result {
         log::warn!("ipc: {error}");
@@ -167,25 +242,22 @@ fn describe(command: &RemoteCommand) -> String {
         },
         RemoteCommand::TogglePalette => "toggle-palette".to_owned(),
         RemoteCommand::Show => "show".to_owned(),
+        RemoteCommand::StartDeck => "start-deck".to_owned(),
         RemoteCommand::Hide => "hide".to_owned(),
         RemoteCommand::Quit => "quit".to_owned(),
     }
 }
 
-/// Sends `command` to the running instance and waits until it was carried out.
+/// Sends `command` to the running instance and waits until it was carried out. [`IpcError::Connect`] if nobody
+/// listens, as while the instance is starting: [`claim_or_send`] tries again then.
 pub fn send(paths: &Paths, command: &RemoteCommand) -> Result<(), IpcError> {
     let message = line_of(command)?;
     if message.len() as u64 > MAX_MESSAGE {
         return Err(IpcError::TooLong);
     }
-    let give_up = Instant::now() + CONNECT_TIMEOUT;
-    let mut stream = loop {
-        match name(paths).and_then(Stream::connect) {
-            Ok(stream) => break stream,
-            Err(error) if Instant::now() >= give_up => return Err(IpcError::Connect(error)),
-            Err(_) => thread::sleep(Duration::from_millis(50)),
-        }
-    };
+    let mut stream = name(paths)
+        .and_then(Stream::connect)
+        .map_err(IpcError::Connect)?;
     // The command may open a window there, and only this process was started by the user.
     #[cfg(windows)]
     match stream.peer_creds() {
@@ -203,10 +275,19 @@ pub fn send(paths: &Paths, command: &RemoteCommand) -> Result<(), IpcError> {
                 .take(MAX_MESSAGE)
                 .read_line(&mut line)
         })
-        .map_err(IpcError::Connect)?;
-    match serde_json::from_str::<Reply>(&line)?.error {
-        Some(error) => Err(IpcError::Refused(error)),
-        None => Ok(()),
+        // It was there a moment ago.
+        .map_err(|_| IpcError::Quitting)?;
+    if line.is_empty() {
+        return Err(IpcError::Quitting);
+    }
+    match serde_json::from_str::<Reply>(&line)? {
+        Reply {
+            is_quitting: true, ..
+        } => Err(IpcError::Quitting),
+        Reply {
+            error: Some(error), ..
+        } => Err(IpcError::Refused(error)),
+        Reply { error: None, .. } => Ok(()),
     }
 }
 
@@ -391,7 +472,7 @@ mod tests {
                 let refuse = command == RemoteCommand::Hide;
                 tx.send(command).unwrap();
                 if refuse {
-                    Err("no window".into())
+                    Err(Refusal::Failed("no window".into()))
                 } else {
                     Ok(())
                 }
@@ -446,11 +527,33 @@ mod tests {
         let instance = claim(&paths).unwrap().unwrap();
         let client = thread::spawn({
             let paths = paths.clone();
-            move || send(&paths, &RemoteCommand::Show)
+            move || claim_or_send(&paths, || RemoteCommand::Show)
         });
         thread::sleep(Duration::from_millis(120));
         instance.serve(|_| Ok(())).unwrap();
-        client.join().unwrap().unwrap();
+        let reached = client.join().unwrap().unwrap();
+        assert!(matches!(reached, Reached::Answered));
+    }
+
+    #[test]
+    fn a_client_takes_the_place_of_an_instance_that_is_quitting() {
+        let (_dir, paths) = temporary();
+        let instance = claim(&paths).unwrap().unwrap();
+        let (tx, asked) = flume::unbounded();
+        instance
+            .serve(move |command| {
+                tx.send(command).unwrap();
+                Err(Refusal::Quitting)
+            })
+            .unwrap();
+        let client = thread::spawn({
+            let paths = paths.clone();
+            move || claim_or_send(&paths, || RemoteCommand::Show)
+        });
+        assert_eq!(asked.recv(), Ok(RemoteCommand::Show));
+        drop(instance);
+        let reached = client.join().unwrap().unwrap();
+        assert!(matches!(reached, Reached::Alone(_)));
     }
 
     #[cfg(unix)]

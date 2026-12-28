@@ -13,7 +13,8 @@
 //! - Back ends report through channels. [`bridge`] delivers their messages to an entity on the main
 //!   thread without polling.
 //! - The [`palette`] talks to one [`palette::PaletteModel`], so the search engine can be swapped.
-//! - The [`viewer`] shows pictures in windows of their own, with `deck-media`.
+//! - The [`viewer`] shows pictures in windows of their own, with `deck-media`. A process that was started for a
+//!   file runs only that, until something else is wanted ([`shell::run_viewer_alone`]).
 //! - Each feature page is one module under [`pages`] and one entry in its registry.
 //!
 //! # Services

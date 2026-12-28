@@ -2,6 +2,7 @@
 //! for the same file, which comes to the front.
 
 use super::{APP_ID, Shell, Slot, palette_window};
+use crate::app::BEGUN;
 use crate::services::Services;
 use crate::services::viewer::{Item, ViewJob, measure};
 use crate::system::foreground;
@@ -11,7 +12,7 @@ use deck_recorder::takes::Halt;
 use gpui_kit::base::Root;
 use gpui_kit::component::TitleBar;
 use gpui_kit::*;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// The size without a picture, in design pixels.
 const SIZE: (f32, f32) = (900.0, 640.0);
@@ -42,7 +43,7 @@ pub(super) struct Viewers {
     count: u64,
     /// The size that the user has given to one, for the next ones.
     size: Option<Size<Pixels>>,
-    /// Whether the application ends with the last one: it was started for them, or the main window was closed.
+    /// Whether the application ends with the last one, as the main window was closed.
     pub end_with_last: bool,
 }
 
@@ -72,6 +73,7 @@ fn with_view<T>(
 
 /// Opens a window with these things, or brings the one to the front that has them.
 pub(super) fn show(job: ViewJob, cx: &mut App) {
+    let asked = Instant::now();
     foreground::claim();
     let ViewJob { items, activation } = job;
     let windows: Vec<_> = (cx.global::<Shell>().viewers.windows.iter())
@@ -130,7 +132,7 @@ pub(super) fn show(job: ViewJob, cx: &mut App) {
         };
         let opened = cx.update(|cx| {
             let size = size.unwrap_or_else(|| first_size(picture, cx));
-            open(id, items, activation, size, cx)
+            open(id, items, activation, size, asked, cx)
         });
         let opened = opened.await;
         cx.update(|cx| {
@@ -145,6 +147,7 @@ pub(super) fn show(job: ViewJob, cx: &mut App) {
                 (Err(error), _) => {
                     log::error!("the viewer did not open: {error:#}");
                     closed(id, cx);
+                    super::end_if_unused(cx);
                 }
             }
         });
@@ -178,6 +181,7 @@ fn open(
     items: Vec<Item>,
     activation: Option<String>,
     size: Size<Pixels>,
+    asked: Instant,
     cx: &mut App,
 ) -> Task<Result<WindowHandle<Root>>> {
     let options = WindowOptions {
@@ -206,6 +210,7 @@ fn open(
             }
         })
         .detach();
+        log_when_shown(&view, asked, window, cx);
         view.focus_handle(cx).focus(window, cx);
         if activation.is_some() {
             bring_to_front(window, activation.as_deref());
@@ -236,6 +241,30 @@ fn open(
     })
 }
 
+/// Notes in the log how long the user waited for the first file of a window.
+fn log_when_shown(view: &Entity<ViewerView>, asked: Instant, window: &mut Window, cx: &mut App) {
+    let mut asked = Some(asked);
+    let when_read = move |view: Entity<ViewerView>, window: &mut Window, cx: &mut App| {
+        if view.read(cx).is_opening() {
+            return;
+        }
+        let Some(asked) = asked.take() else {
+            return;
+        };
+        // The next one is still about to be drawn.
+        window.on_next_frame(move |window, _| {
+            window.on_next_frame(move |_, _| {
+                log::debug!(
+                    "a viewer shows its first file {} ms after it was asked for, and {} ms after the process began",
+                    asked.elapsed().as_millis(),
+                    BEGUN.elapsed().as_millis(),
+                );
+            });
+        });
+    };
+    window.observe(view, cx, when_read).detach();
+}
+
 /// Closes a window the way its close button does.
 fn close(id: u64, window: &mut Window, cx: &mut App) {
     window.remove_window();
@@ -246,8 +275,9 @@ fn close(id: u64, window: &mut Window, cx: &mut App) {
 fn closed(id: u64, cx: &mut App) {
     let viewers = all(cx);
     viewers.windows.retain(|viewer| viewer.id != id);
-    if viewers.is_empty() && std::mem::take(&mut viewers.end_with_last) {
-        super::last_viewer_closed(cx);
+    if viewers.is_empty() {
+        let may_end = std::mem::take(&mut viewers.end_with_last);
+        super::last_viewer_closed(may_end, cx);
     }
 }
 

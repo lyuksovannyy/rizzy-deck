@@ -22,20 +22,21 @@ Usage: rizzy-deck [--minimized]
 Commands, carried out by the running rizzy-deck (which is started if need be):
   toggle-palette        Open the command palette, or close it
   show                  Open the main window
-  hide                  Close the palette and the main window, and keep running
+  hide                  Close all windows. The tray icon and the shortcuts go on working
   quit                  Quit rizzy-deck
   settings [id]         Open the settings, at a setting such as \"appearance.accent\"
   open [file]...        Show pictures, videos and sounds in a window of their own, as rizzy-deck
                         does with files and no command. Next and Previous go through the
                         folder of a single file, and a folder opens at its first picture.
-                        Without a file you can drop one there
+                        Without a file you can drop one there. When rizzy-deck is not running,
+                        only this window starts, and ends when you close it
   invoke <id> [json]    Run any command of the palette by its id, with JSON arguments:
                         \"invoke clipboard.history\" opens the clipboard history, and
                         \"invoke emoji.toggle\" the emoji picker
 
 Options:
   --minimized           Start in the tray without opening a window; does nothing when
-                        rizzy-deck is running
+                        rizzy-deck is running, unless that is only a window with files
   --                    What follows are files, whatever they are called
   -h, --help            Print this help
   -V, --version         Print the version
@@ -56,6 +57,9 @@ pub enum RemoteCommand {
     TogglePalette,
     /// Open the main window.
     Show,
+    /// Start what the process leaves out that was started for the viewer alone. The whole application ignores it.
+    /// Nobody types this: a second process sends it that was started without a window.
+    StartDeck,
     /// Close every window.
     Hide,
     /// End the process.
@@ -101,6 +105,11 @@ impl RemoteCommand {
     /// Whether it makes sense to start the application just to carry this out.
     pub fn starts_app(&self) -> bool {
         !matches!(self, Self::Hide | Self::Quit)
+    }
+
+    /// Whether it takes more than the viewer.
+    pub fn needs_deck(&self) -> bool {
+        !matches!(self, Self::Open { .. } | Self::Hide | Self::Quit)
     }
 }
 
@@ -377,6 +386,7 @@ mod tests {
         for command in [
             RemoteCommand::open(["a.png".into()]),
             RemoteCommand::TogglePalette,
+            RemoteCommand::StartDeck,
             RemoteCommand::Settings { id: None },
             RemoteCommand::Invoke {
                 id: "a.b".into(),

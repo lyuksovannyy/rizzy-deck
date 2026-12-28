@@ -2,7 +2,7 @@
 
 use crate::assets::Assets;
 use crate::cli::{Cli, HELP, RemoteCommand};
-use crate::ipc::{self, IpcError};
+use crate::ipc::{self, IpcError, Reached, Refusal};
 use crate::services::{Backends, Request, Services};
 use crate::system::{activation, autostart, console, signals};
 use crate::{
@@ -15,12 +15,18 @@ use deck_core::settings::{General, SettingsStore};
 use gpui_kit::{App, AppContext as _, QuitMode};
 use std::ffi::OsString;
 use std::process::ExitCode;
+use std::sync::LazyLock;
+use std::time::Instant;
 
 /// What a wrong command line exits with, as is usual.
 const USAGE: u8 = 2;
 
+/// When the process began.
+pub(crate) static BEGUN: LazyLock<Instant> = LazyLock::new(Instant::now);
+
 /// Runs the program with these arguments, without the program's name.
 pub fn main(args: impl IntoIterator<Item = OsString>) -> ExitCode {
+    LazyLock::force(&BEGUN);
     let args: Vec<OsString> = args.into_iter().collect();
     if !args.is_empty() {
         console::attach();
@@ -52,19 +58,15 @@ fn start(command: Option<RemoteCommand>, minimized: bool) -> ExitCode {
         Ok(paths) => paths,
         Err(error) => return cannot_start(&command, startup::Problem::folders(&error)),
     };
-    let instance = match ipc::claim(&paths) {
-        Ok(Some(instance)) => instance,
-        Ok(None) => {
-            let Some(command) = for_running_instance(command, minimized) else {
-                return ExitCode::SUCCESS;
-            };
-            return match ipc::send(&paths, &command) {
-                Ok(()) => ExitCode::SUCCESS,
-                Err(error @ (IpcError::Refused(_) | IpcError::TooLong)) => fail(&error),
-                Err(error) => cannot_start(&Some(command), startup::Problem::no_answer(&error)),
-            };
+    let message = || for_running_instance(command.clone(), minimized);
+    let instance = match ipc::claim_or_send(&paths, message) {
+        Ok(Reached::Alone(instance)) => instance,
+        Ok(Reached::Answered) => return ExitCode::SUCCESS,
+        Err(error @ (IpcError::Refused(_) | IpcError::TooLong)) => return fail(&error),
+        Err(error @ IpcError::Lock { .. }) => {
+            return cannot_start(&command, startup::Problem::folders(&error));
         }
-        Err(error) => return cannot_start(&command, startup::Problem::folders(&error)),
+        Err(error) => return cannot_start(&command, startup::Problem::no_answer(&error)),
     };
     if command
         .as_ref()
@@ -92,10 +94,12 @@ fn start(command: Option<RemoteCommand>, minimized: bool) -> ExitCode {
         let (reply, result) = flume::bounded(1);
         remote
             .send(Request::Remote(command, reply))
-            .map_err(|_| "rizzy-deck is quitting".to_owned())?;
-        result
-            .recv()
-            .unwrap_or_else(|_| Err("rizzy-deck is quitting".to_owned()))
+            .map_err(|_| Refusal::Quitting)?;
+        match result.recv() {
+            Ok(result) => result.map_err(Refusal::Failed),
+            // Nobody carries out anything any more.
+            Err(_) => Err(Refusal::Quitting),
+        }
     });
     if let Err(error) = served {
         services.notify.error(
@@ -127,23 +131,22 @@ fn start(command: Option<RemoteCommand>, minimized: bool) -> ExitCode {
         let inside = EndingInside(Some(Ending(services.clone())));
         // Kept for as long as GPUI runs.
         std::mem::forget(cx.new(|_| inside));
-        services.start(Backends::system(&services));
+        services.start_viewing(&mut Backends::viewing(&services));
         cx.on_app_quit(move |_| {
             // Not in the future, for which GPUI waits only a moment: recordings are completed here.
             end(&services);
             async {}
         })
         .detach();
-        pages::shortcuts::greet(cx);
-        shell::show_tray(cx);
-        follow_autostart(cx);
-        match first {
-            First::Command(command) => {
-                if matches!(command, RemoteCommand::Open { .. }) {
-                    shell::end_with_viewers(cx);
-                }
-                carry_out_first(command, cx);
+        match first.extent() {
+            Extent::Viewer => {
+                log::info!("only the viewer starts");
+                shell::run_viewer_alone(start_rest, cx);
             }
+            Extent::Full => start_rest(cx),
+        }
+        match first {
+            First::Command(command) => carry_out_first(command, cx),
             First::Window => Services::global(cx).request(Request::ShowWindow),
             First::Tray => shell::open_without_tray(cx),
         }
@@ -152,6 +155,15 @@ fn start(command: Option<RemoteCommand>, minimized: bool) -> ExitCode {
     log::info!("rizzy-deck ends");
     drop(instance);
     ExitCode::SUCCESS
+}
+
+/// Starts everything that the viewer does without: the devices, the shortcuts, the tray icon.
+fn start_rest(cx: &mut App) {
+    let services = Services::global(cx).clone();
+    services.start_rest(Backends::system(&services));
+    pages::shortcuts::greet(cx);
+    shell::show_tray(cx);
+    follow_autostart(cx);
 }
 
 /// Stops the services and saves the settings. The second time there is nothing to do.
@@ -206,6 +218,24 @@ enum First {
     Tray,
 }
 
+/// How much of the application runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Extent {
+    /// The windows with files, and nothing that the rest of the system would notice. Any other command makes it
+    /// [`Self::Full`], and it ends with its last window otherwise.
+    Viewer,
+    Full,
+}
+
+impl First {
+    fn extent(&self) -> Extent {
+        match self {
+            Self::Command(command) if !command.needs_deck() => Extent::Viewer,
+            _ => Extent::Full,
+        }
+    }
+}
+
 fn first(command: Option<RemoteCommand>, minimized: bool, general: &General) -> First {
     match command {
         Some(command) => First::Command(command),
@@ -229,15 +259,17 @@ pub(crate) fn carry_out_first(command: RemoteCommand, cx: &mut App) {
 }
 
 /// What to tell the instance that runs already.
-fn for_running_instance(command: Option<RemoteCommand>, minimized: bool) -> Option<RemoteCommand> {
+fn for_running_instance(command: Option<RemoteCommand>, minimized: bool) -> RemoteCommand {
     match command {
-        Some(RemoteCommand::Open { files, .. }) => Some(RemoteCommand::Open {
+        Some(RemoteCommand::Open { files, .. }) => RemoteCommand::Open {
             files,
             activation: activation::take_token(),
-        }),
-        Some(command) => Some(command),
-        // Starting it in the tray again, as a restored session does, should not open its window.
-        None => (!minimized).then_some(RemoteCommand::Show),
+        },
+        Some(command) => command,
+        // Starting it in the tray again, as a restored session does, should not open its window. But the one that
+        // runs may be the viewer alone.
+        None if minimized => RemoteCommand::StartDeck,
+        None => RemoteCommand::Show,
     }
 }
 
@@ -325,6 +357,30 @@ mod tests {
     }
 
     #[test]
+    fn files_need_only_the_viewer() {
+        let general = General::default();
+        let extent = |command: Option<RemoteCommand>| first(command, false, &general).extent();
+        let open = RemoteCommand::Open {
+            files: Vec::new(),
+            activation: None,
+        };
+        assert_eq!(extent(Some(open)), Extent::Viewer);
+        assert_eq!(extent(None), Extent::Full);
+        assert_eq!(first(None, true, &general).extent(), Extent::Full);
+        for command in [
+            RemoteCommand::Show,
+            RemoteCommand::TogglePalette,
+            RemoteCommand::Settings { id: None },
+            RemoteCommand::Invoke {
+                id: "a.b".into(),
+                args: Default::default(),
+            },
+        ] {
+            assert_eq!(extent(Some(command)), Extent::Full);
+        }
+    }
+
+    #[test]
     fn a_crash_ends_the_services_and_saves_the_settings() {
         use crate::services::ServiceError;
         use crate::services::headless::Headless;
@@ -350,11 +406,11 @@ mod tests {
 
     #[test]
     fn a_second_start_shows_the_window_unless_minimized() {
-        assert_eq!(for_running_instance(None, false), Some(RemoteCommand::Show));
-        assert_eq!(for_running_instance(None, true), None);
+        assert_eq!(for_running_instance(None, false), RemoteCommand::Show);
+        assert_eq!(for_running_instance(None, true), RemoteCommand::StartDeck);
         assert_eq!(
             for_running_instance(Some(RemoteCommand::Hide), false),
-            Some(RemoteCommand::Hide)
+            RemoteCommand::Hide
         );
     }
 }

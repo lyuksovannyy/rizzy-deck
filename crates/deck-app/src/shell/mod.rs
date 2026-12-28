@@ -31,7 +31,9 @@ use crate::pages::{self, PageEntry, settings};
 use crate::scan;
 use crate::services::input::{HAND_OVER, LOOK, LOOKS};
 use crate::services::viewer::ViewJob;
-use crate::services::{OwnWindow, Request, Services, TextToFix, deliver_place, fix_layout};
+use crate::services::{
+    OwnWindow, Request, ScanSource, Services, TextToFix, deliver_place, fix_layout, spawn,
+};
 use crate::songs;
 use crate::system::tray::{Status, Tray};
 use crate::theme::{self, ActiveTokens as _, Tokens};
@@ -41,7 +43,7 @@ use deck_core::flume::Receiver;
 use deck_core::renamed;
 use deck_core::settings::General;
 use gpui_kit::base::Root;
-use gpui_kit::{App, ClipboardItem, Global, Task, WindowBounds, WindowHandle};
+use gpui_kit::{App, AsyncApp, ClipboardItem, Global, Task, WindowBounds, WindowHandle};
 use std::time::Duration;
 
 /// Identifies the windows to the desktop, which finds the icon and the name of the application by
@@ -50,6 +52,9 @@ pub const APP_ID: &str = "rizzy-deck";
 
 /// How long the process lives on after "quit", for the answer to reach whoever asked.
 const QUIT_DELAY: Duration = Duration::from_millis(50);
+
+/// How long a command waits for the services to start, one of which may have it.
+const START_PATIENCE: Duration = Duration::from_secs(20);
 
 /// How long a desktop that is still starting has to come up with a tray.
 const TRAY_PATIENCE: Duration = Duration::from_secs(10);
@@ -97,7 +102,15 @@ struct Shell {
     tray: Option<Tray>,
     /// Waits for what is being saved, and then quits.
     quits: Option<Task<()>>,
+    /// Starts the rest of the application while only the viewer runs.
+    rest: Option<Rest>,
+    /// How many things go on for the user that have no window right now, such as a file dialog.
+    unseen: usize,
+    /// Whether the process ends in a moment.
+    is_ending: bool,
 }
+
+type Rest = Box<dyn FnOnce(&mut App)>;
 
 impl Global for Shell {}
 
@@ -131,6 +144,9 @@ pub fn install(requests: Receiver<Request>, cx: &mut App) {
         bounds: None,
         tray: None,
         quits: None,
+        rest: None,
+        unseen: 0,
+        is_ending: false,
     });
     song_window::follow(cx);
     bridge::deliver_to_app(requests, cx, |requests, cx| {
@@ -169,21 +185,10 @@ pub fn open_without_tray(cx: &mut App) {
     cx.spawn(async move |cx| {
         cx.background_executor().timer(TRAY_PATIENCE).await;
         cx.update(|cx| {
-            let shell = cx.global::<Shell>();
-            let popups = [
-                &shell.palette,
-                &shell.clipboard,
-                &shell.emoji,
-                &shell.scan,
-                &shell.camera,
-                &shell.songs,
-            ];
-            let is_closed = |slot: &Slot| matches!(slot, Slot::Closed);
-            let hidden = is_closed(&shell.main)
-                && popups.into_iter().all(is_closed)
-                && shell.viewers.is_empty()
-                && !area_window::is_open(shell);
-            if hidden && tray_status(cx) != Status::Shown {
+            if !cx.global::<Shell>().is_ending
+                && !has_window(cx)
+                && tray_status(cx) != Status::Shown
+            {
                 log::warn!("there is no tray icon, so the window opens");
                 main_window::show(cx);
             }
@@ -192,7 +197,107 @@ pub fn open_without_tray(cx: &mut App) {
     .detach();
 }
 
+/// Whether a window is open or on its way.
+fn has_window(cx: &App) -> bool {
+    let shell = cx.global::<Shell>();
+    let slots = [
+        &shell.main,
+        &shell.palette,
+        &shell.clipboard,
+        &shell.emoji,
+        &shell.scan,
+        &shell.camera,
+        &shell.songs,
+    ];
+    let is_closed = |slot: &Slot| matches!(slot, Slot::Closed);
+    !slots.into_iter().all(is_closed) || !shell.viewers.is_empty() || area_window::is_open(shell)
+}
+
+/// Leaves it at the viewer for now. `rest` starts the other parts of the application as soon as something needs
+/// them; until then the process ends with its last window.
+pub fn run_viewer_alone(rest: impl FnOnce(&mut App) + 'static, cx: &mut App) {
+    cx.global_mut::<Shell>().rest = Some(Box::new(rest));
+    cx.on_window_closed(|cx, _| end_if_unused(cx)).detach();
+}
+
+/// Whether the rest of the application was not started.
+fn is_viewer_alone(cx: &App) -> bool {
+    cx.global::<Shell>().rest.is_some()
+}
+
+/// Starts the rest of the application if only the viewer runs so far.
+fn start_deck(cx: &mut App) {
+    let Some(rest) = cx.global_mut::<Shell>().rest.take() else {
+        return;
+    };
+    log::info!("the rest of the application starts");
+    rest(cx);
+    open_without_tray(cx);
+}
+
+/// Ends the viewer that runs alone when nothing is left of it that the user sees or waits for.
+fn end_if_unused(cx: &mut App) {
+    let shell = cx.global::<Shell>();
+    if !is_viewer_alone(cx) || shell.is_ending || shell.unseen > 0 || has_window(cx) {
+        return;
+    }
+    if Services::global(cx).exports.is_busy() {
+        leaving::when_saved(cx, end_if_unused);
+    } else {
+        end_now(cx);
+    }
+}
+
+/// Does something for the user that may have no window for a while, such as a file dialog. The viewer that runs alone
+/// does not end meanwhile.
+pub(crate) fn spawn_unseen(work: impl AsyncFnOnce(&mut AsyncApp) + 'static, cx: &mut App) {
+    cx.global_mut::<Shell>().unseen += 1;
+    cx.spawn(async move |cx| {
+        work(cx).await;
+        // Behind what was asked for at the end of the work, such as a window.
+        cx.update(|cx| Services::global(cx).request(Request::UnseenIsDone));
+    })
+    .detach();
+}
+
+/// Whether it takes more than the viewer to carry this out.
+fn needs_deck(request: &Request) -> bool {
+    match request {
+        Request::HidePalette
+        | Request::HideAll
+        | Request::GiveBack(_)
+        | Request::UnseenIsDone
+        | Request::View(_)
+        | Request::OpenFile
+        | Request::Notify(_)
+        | Request::Copy(_)
+        | Request::Quit
+        | Request::End
+        | Request::Restart => false,
+        Request::Scan(job) => matches!(job.source, ScanSource::Screen | ScanSource::Camera),
+        Request::Remote(command, _) => command.needs_deck(),
+        Request::TogglePalette
+        | Request::ShowPalette
+        | Request::ToggleClipboard
+        | Request::PasteEntry(_)
+        | Request::ToggleEmoji(_)
+        | Request::FixText(_)
+        | Request::FixLayout
+        | Request::ShowWindow
+        | Request::OpenPage(_)
+        | Request::OpenAt { .. }
+        | Request::OpenSetting(_)
+        | Request::RecognizeSong(_)
+        | Request::AskAboutSongs
+        | Request::ShowPanel(_)
+        | Request::Invoke(_) => true,
+    }
+}
+
 fn handle(request: Request, cx: &mut App) {
+    if needs_deck(&request) && !cx.global::<Shell>().is_ending {
+        start_deck(cx);
+    }
     match request {
         Request::TogglePalette => match cx.global::<Shell>().palette {
             Slot::Closed => palette_window::show(cx),
@@ -214,6 +319,10 @@ fn handle(request: Request, cx: &mut App) {
         Request::FixText(text) => palette_window::fix_text(text, cx),
         Request::FixLayout => fix_layout(cx),
         Request::GiveBack(window) => drop(window),
+        Request::UnseenIsDone => {
+            cx.global_mut::<Shell>().unseen -= 1;
+            end_if_unused(cx);
+        }
         Request::ShowWindow => main_window::show(cx),
         Request::HideAll => {
             area_window::hide(cx);
@@ -256,6 +365,18 @@ fn handle(request: Request, cx: &mut App) {
         Request::Quit => leaving::quit(cx, end_now),
         Request::End => end_now(cx),
         Request::Restart => leaving::quit(cx, |cx| end(cx, App::restart)),
+        // Without an answer the other process tries again, and may become the instance.
+        Request::Remote(_, reply) if cx.global::<Shell>().is_ending => drop(reply),
+        Request::Remote(command, reply) if is_to_come(&command, cx) => {
+            let services = Services::global(cx).clone();
+            let spawned = spawn("early command", move || {
+                services.wait_started(START_PATIENCE);
+                services.request(Request::Remote(command, reply));
+            });
+            if let Err(error) = spawned {
+                log::error!("a command is not carried out: {error}");
+            }
+        }
         Request::Remote(command, reply) => {
             let result = carry_out(command, cx);
             if reply.send(result).is_err() {
@@ -263,6 +384,15 @@ fn handle(request: Request, cx: &mut App) {
             }
         }
     }
+}
+
+/// Whether a command is not known only because the service that has it is still starting.
+fn is_to_come(command: &RemoteCommand, cx: &App) -> bool {
+    let RemoteCommand::Invoke { id, .. } = command else {
+        return false;
+    };
+    let services = Services::global(cx);
+    services.commands.get(id.as_str()).is_none() && !services.wait_started(Duration::ZERO)
 }
 
 /// Lets what is typed be read again once a window of ours has given the keyboard back. A command that was
@@ -287,6 +417,8 @@ fn carry_out(command: RemoteCommand, cx: &mut App) -> Result<(), String> {
     let request = match command {
         RemoteCommand::TogglePalette => Request::TogglePalette,
         RemoteCommand::Show => Request::ShowWindow,
+        // It runs by now.
+        RemoteCommand::StartDeck => return Ok(()),
         RemoteCommand::Hide => Request::HideAll,
         RemoteCommand::Quit => Request::Quit,
         RemoteCommand::Settings { id } => {
@@ -350,16 +482,16 @@ fn take_part(cx: &mut App) -> Option<String> {
     }
 }
 
-/// Lets the application end with the last window of the viewer if nothing else shows that it runs by then: it was
-/// started for that window alone.
-pub(crate) fn end_with_viewers(cx: &mut App) {
-    cx.global_mut::<Shell>().viewers.end_with_last = true;
-}
-
-/// What was put off for the viewer.
-fn last_viewer_closed(cx: &mut App) {
-    if matches!(cx.global::<Shell>().main, Slot::Closed) && closing_quits(cx) {
+/// What was put off for the viewer. `may_end` says whether the application may end with its last window.
+fn last_viewer_closed(may_end: bool, cx: &mut App) {
+    // Alone, it ends once nothing else goes on.
+    if is_viewer_alone(cx) || !matches!(cx.global::<Shell>().main, Slot::Closed) {
+        return;
+    }
+    if may_end && closing_quits(cx) {
         leaving::quit(cx, end_now);
+    } else if tray_status(cx) != Status::Shown {
+        open_without_tray(cx);
     }
 }
 
@@ -383,6 +515,7 @@ fn end_now(cx: &mut App) {
 
 /// Closes the windows, and then ends the process with `how`.
 fn end(cx: &mut App, how: fn(&mut App)) {
+    cx.global_mut::<Shell>().is_ending = true;
     // GPUI's Wayland client panics when quitting itself has to close a window that holds a Native
     // Shell or composition surface (gpui-fast-linux 0.1.24), so they go first.
     area_window::hide(cx);
