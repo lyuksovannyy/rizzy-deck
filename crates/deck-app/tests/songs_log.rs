@@ -116,6 +116,33 @@ fn nothing_about_a_song_is_logged() {
     }
     assert_eq!(app.songs.fetched().len(), 1);
 
+    // A cover that loads and cannot be written: the name of its file is a hash of the address, which could be
+    // compared with those of known covers.
+    let paths = deck_core::paths::Paths::with_root(folder.path());
+    std::fs::write(paths.data_dir.join("songs/covers"), "not a folder").unwrap();
+    let mut file = std::io::Cursor::new(Vec::new());
+    let red = image::RgbImage::from_pixel(8, 8, image::Rgb([200, 0, 0]));
+    red.write_to(&mut file, image::ImageFormat::Jpeg).unwrap();
+    app.songs.put_picture(file.into_inner());
+    let mut song = Song::new("Canary Two", "The Nest");
+    song.pictures.cover = Some("https://images.example.com/canary-two.jpg".into());
+    app.songs.know(song);
+    run(RECOGNIZE);
+    wait(cx, "the cover", &|cx| {
+        if let Some((_, window)) = shown(cx) {
+            let _ = cx.update_window(window, |_, window, cx| window.render_frame(cx));
+        }
+        LOG.0.lock().unwrap().contains("was not kept")
+    });
+    let (_, window) = shown(cx).unwrap();
+    cx.update_window(window, |_, window, cx| {
+        window.activate_window();
+        window.render_frame(cx);
+        window.press("escape", cx);
+    })
+    .unwrap();
+    wait(cx, "the window closing", &|cx| shown(cx).is_none());
+
     // On the page: searched for, copied, opened in vain, removed, brought back, removed again.
     app.services.request(Request::OpenPage("songs".into()));
     let page = |cx: &mut TestAppContext| {
@@ -138,6 +165,7 @@ fn nothing_about_a_song_is_logged() {
         "delete",
         rizzy_deck::mod_key!("z"),
         "delete",
+        "delete",
     ] {
         cx.update_window(window, |_, window, cx| {
             window.activate_window();
@@ -153,6 +181,9 @@ fn nothing_about_a_song_is_logged() {
     drop(app);
 
     let log = LOG.0.lock().unwrap().to_lowercase();
+    let is_hash = |word: &str| word.len() >= 64 && word.chars().all(|c| c.is_ascii_hexdigit());
+    let mut words = log.split(|c: char| !c.is_alphanumeric());
+    assert!(!words.any(is_hash), "{log}");
     assert!(log.contains("a notice about \"song\""), "{log}");
     for word in ["canary", "nest", "feathers", "images.example"] {
         assert!(!log.contains(word), "{word}: {log}");

@@ -4,19 +4,24 @@
 //! cover it is and the address of this computer, so nothing is loaded without the user's yes to the question
 //! that says so. Failing to load one is not an error: the song is there without its picture.
 //!
-//! The files are named by a hash of the address, and are gone when the history is switched off.
+//! Covers wait in a line, so what was true when one was asked for may be over when its turn comes. The thread
+//! that loads them looks again before each request: whether the yes still stands, and whether the song is still
+//! in the history or on the screen ([`Songs`]).
+//!
+//! The files are named by a hash of the address. Only covers of songs in the history have one, and none if the
+//! history is switched off.
 
 use crate::services::state::lock;
 use deck_core::flume::{self, Sender};
-use deck_core::fs::write_atomic;
+use deck_core::fs::{FsError, write_atomic};
 use deck_songs::Song;
 use gpui_kit::RenderImage;
 use image::{ImageFormat, RgbaImage};
 use sha2::{Digest as _, Sha256};
+use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::SystemTime;
 
 /// The name of the thread that loads them. What a panic says there may be about a song.
@@ -112,33 +117,34 @@ impl Memory {
             used: self.uses,
         });
     }
-}
 
-/// The covers in both sizes.
-struct Both {
-    large: Mutex<Memory>,
-    small: Mutex<Memory>,
-}
-
-impl Both {
-    fn of(&self, size: CoverSize) -> &Mutex<Memory> {
-        match size {
-            CoverSize::Large => &self.large,
-            CoverSize::Small => &self.small,
-        }
+    /// Forgets that a cover is on its way, so that it can be asked for again.
+    fn give_up(&mut self, address: &str) {
+        (self.known).retain(|it| it.address != address || !matches!(it.cover, Cover::Loading));
     }
 }
 
-/// Whether what is loaded may stay on the disk.
-struct Keeping {
-    is_kept: AtomicBool,
-    /// Goes up when files are deleted. What was on its way then is not kept.
-    deleted: AtomicU64,
+/// The songs whose covers may be loaded, by the addresses of the covers.
+#[derive(Default)]
+struct Songs {
+    /// Whether there may be files.
+    is_kept: bool,
+    /// Those in the history.
+    listed: HashSet<String>,
+    /// The one that was recognized last, which is on the screen.
+    latest: Option<String>,
+    /// Whether that one is about to come into the history.
+    is_coming: bool,
 }
 
-impl Keeping {
-    fn may_keep(&self, since: u64) -> bool {
-        self.is_kept.load(Ordering::Acquire) && self.deleted.load(Ordering::Acquire) == since
+impl Songs {
+    fn may_load(&self, address: &str) -> bool {
+        self.listed.contains(address) || self.latest.as_deref() == Some(address)
+    }
+
+    fn may_keep(&self, address: &str) -> bool {
+        let is_coming = self.is_coming && self.latest.as_deref() == Some(address);
+        self.is_kept && (is_coming || self.listed.contains(address))
     }
 }
 
@@ -146,46 +152,67 @@ impl Keeping {
 struct Wish {
     address: String,
     size: CoverSize,
-    /// [`Keeping::deleted`] at that time.
-    since: u64,
+}
+
+/// What the thread that loads them shares with [`Covers`].
+struct Shelf {
+    large: Mutex<Memory>,
+    small: Mutex<Memory>,
+    folder: PathBuf,
+    /// Held while files are written or deleted, so never wait for it on the main thread.
+    songs: Mutex<Songs>,
+}
+
+impl Shelf {
+    fn memory(&self, size: CoverSize) -> MutexGuard<'_, Memory> {
+        lock(match size {
+            CoverSize::Large => &self.large,
+            CoverSize::Small => &self.small,
+        })
+    }
+
+    fn file(&self, address: &str) -> PathBuf {
+        self.folder.join(file_name(address))
+    }
 }
 
 /// The covers. The thread that loads them ends with the last clone.
 #[derive(Clone)]
 pub(super) struct Covers {
-    memory: Arc<Both>,
-    folder: PathBuf,
-    keeping: Arc<Keeping>,
+    shelf: Arc<Shelf>,
     wanted: Sender<Wish>,
 }
 
 impl Covers {
-    /// None yet. `arrived` hears of each one that is loaded or missing.
+    /// None yet. `may_ask` says whether there may be a request now, and `arrived` hears of each cover that is
+    /// loaded or missing.
     pub fn new(
         fetch: Arc<dyn FetchPicture>,
         folder: PathBuf,
         is_kept: bool,
+        may_ask: impl Fn() -> bool + Send + 'static,
         arrived: impl Fn() + Send + 'static,
     ) -> std::io::Result<Self> {
         let (wanted, wishes) = flume::unbounded::<Wish>();
-        let memory = Arc::new(Both {
+        let shelf = Arc::new(Shelf {
             large: Mutex::new(Memory::new(MOST_IN_MEMORY)),
             small: Mutex::new(Memory::new(MOST_SMALL)),
-        });
-        let keeping = Arc::new(Keeping {
-            is_kept: AtomicBool::new(is_kept),
-            deleted: AtomicU64::new(0),
+            folder,
+            songs: Mutex::new(Songs {
+                is_kept,
+                ..Songs::default()
+            }),
         });
         let covers = Self {
-            memory: memory.clone(),
-            folder: folder.clone(),
-            keeping: keeping.clone(),
+            shelf: shelf.clone(),
             wanted,
         };
         let work = move || {
             for wish in wishes {
-                fulfil(&wish, &*fetch, &folder, &keeping, &memory);
-                arrived();
+                // Nobody is told of one that was given up: they would only ask again.
+                if fulfil(&wish, &*fetch, &may_ask, &shelf) {
+                    arrived();
+                }
             }
         };
         (std::thread::Builder::new().name(COVER_THREAD.into())).spawn(work)?;
@@ -197,57 +224,71 @@ impl Covers {
         let Some(address) = address_of(song) else {
             return Cover::Missing;
         };
-        let mut memory = lock(self.memory.of(size));
+        let mut memory = self.shelf.memory(size);
         if let Some(known) = memory.find(&address) {
             return known;
         }
         memory.put(&address, Cover::Loading);
-        let since = self.keeping.deleted.load(Ordering::Acquire);
         // Fails when the thread is gone, and then it stays without a picture.
-        let _ = self.wanted.send(Wish {
-            address,
-            size,
-            since,
-        });
+        let _ = self.wanted.send(Wish { address, size });
         Cover::Loading
     }
 
     /// Whether they may be on the disk. If not, those that are there are deleted.
     pub fn keep(&self, is_kept: bool) {
-        self.keeping.is_kept.store(is_kept, Ordering::Release);
+        let mut songs = lock(&self.shelf.songs);
+        songs.is_kept = is_kept;
         if !is_kept {
-            self.keeping.deleted.fetch_add(1, Ordering::AcqRel);
-            delete_all(&self.folder);
+            delete_all(&self.shelf.folder);
         }
     }
 
-    /// Deletes the file of a song that is no longer in the history. `rest` has the songs that are: those of
-    /// one album share a cover. It stays in memory, so that nobody is asked again if the song comes back.
-    pub fn forget<'a>(&self, song: &Song, rest: impl IntoIterator<Item = &'a Song>) {
-        let Some(address) = address_of(song) else {
-            return;
-        };
-        let mut rest = rest.into_iter().filter_map(address_of);
-        if rest.any(|other| other == address) {
-            return;
+    /// A song was recognized. It is shown, and comes into the history next.
+    pub fn expect(&self, song: &Song) {
+        let mut songs = lock(&self.shelf.songs);
+        songs.latest = address_of(song);
+        songs.is_coming = true;
+    }
+
+    /// These songs are in the history now, and no others. The files of those that are gone are deleted, whether
+    /// the user removed them or there were too many; songs of one album may share one. A cover stays in memory,
+    /// so that nobody is asked again if the song comes back.
+    pub fn follow<'a>(&self, history: impl IntoIterator<Item = &'a Song>) {
+        let listed = history.into_iter().filter_map(address_of).collect();
+        let mut songs = lock(&self.shelf.songs);
+        let mut gone = std::mem::replace(&mut songs.listed, listed);
+        if std::mem::take(&mut songs.is_coming) {
+            gone.extend(songs.latest.clone());
         }
-        self.keeping.deleted.fetch_add(1, Ordering::AcqRel);
-        let file = self.folder.join(file_name(&address));
-        if let Err(error) = std::fs::remove_file(file)
-            && error.kind() != std::io::ErrorKind::NotFound
-        {
-            let error = error.kind();
-            log::warn!("the cover of a song was not deleted: {error}");
+        for address in gone.difference(&songs.listed) {
+            delete(&self.shelf.file(address));
         }
     }
 
-    /// Forgets all of them, in memory and on the disk.
+    /// Deletes the files that belong to no song of the history, such as those that were left behind when the
+    /// program was ended.
+    pub fn tidy(&self) {
+        let songs = lock(&self.shelf.songs);
+        let names: HashSet<_> = songs.listed.iter().map(|it| file_name(it)).collect();
+        let files = std::fs::read_dir(&self.shelf.folder).into_iter().flatten();
+        for file in files.flatten() {
+            if !(file.file_name().to_str()).is_some_and(|name| names.contains(name)) {
+                delete(&file.path());
+            }
+        }
+    }
+
+    /// Forgets all of them, in memory and on the disk. What still waits is not asked for.
     pub fn clear(&self) {
-        self.keeping.deleted.fetch_add(1, Ordering::AcqRel);
+        let mut songs = lock(&self.shelf.songs);
+        *songs = Songs {
+            is_kept: songs.is_kept,
+            ..Songs::default()
+        };
         for size in [CoverSize::Large, CoverSize::Small] {
-            lock(self.memory.of(size)).known.clear();
+            self.shelf.memory(size).known.clear();
         }
-        delete_all(&self.folder);
+        delete_all(&self.shelf.folder);
     }
 }
 
@@ -255,19 +296,31 @@ fn address_of(song: &Song) -> Option<String> {
     song.pictures.cover_for(PIXELS)
 }
 
-/// Loads a cover into the memory. One that came over the network is there in both sizes then, so that it is
-/// not asked for twice where there are no files.
-fn fulfil(wish: &Wish, fetch: &dyn FetchPicture, folder: &Path, keeping: &Keeping, memory: &Both) {
-    let Wish { address, size, .. } = wish;
+/// Loads a cover into the memory, unless it may not be loaded any more: then it is false, and the cover can be
+/// asked for again. One that came over the network is there in both sizes then, so that it is not asked for twice
+/// where there are no files.
+fn fulfil(
+    wish: &Wish,
+    fetch: &dyn FetchPicture,
+    may_ask: &dyn Fn() -> bool,
+    shelf: &Shelf,
+) -> bool {
+    let Wish { address, size } = wish;
     // It came with the other size meanwhile.
-    if let Some(Cover::Ready(_)) = lock(memory.of(*size)).find(address) {
-        return;
+    if let Some(Cover::Ready(_)) = shelf.memory(*size).find(address) {
+        return true;
     }
-    let loaded = load(fetch, wish, folder, keeping);
+    let may_load = || may_ask() && lock(&shelf.songs).may_load(address);
+    let loaded = may_load().then(|| load(fetch, address, shelf));
+    // The user may have deleted everything while the server took its time.
+    let Some(loaded) = loaded.filter(|_| may_load()) else {
+        shelf.memory(*size).give_up(address);
+        return false;
+    };
     let put = |size: CoverSize, picture: RgbaImage| {
         let frame = image::Frame::new(picture);
         let cover = Cover::Ready(Arc::new(RenderImage::new(vec![frame])));
-        lock(memory.of(size)).put(address, cover);
+        shelf.memory(size).put(address, cover);
     };
     match loaded {
         Ok((picture, is_new)) => {
@@ -280,9 +333,10 @@ fn fulfil(wish: &Wish, fetch: &dyn FetchPicture, folder: &Path, keeping: &Keepin
         }
         Err(reason) => {
             log::info!("the cover of a song was not loaded: {reason}");
-            lock(memory.of(*size)).put(address, Cover::Missing);
+            shelf.memory(*size).put(address, Cover::Missing);
         }
     }
+    true
 }
 
 fn shrunk(picture: &RgbaImage) -> RgbaImage {
@@ -306,14 +360,22 @@ fn delete_all(folder: &Path) {
     }
 }
 
+fn delete(file: &Path) {
+    if let Err(error) = std::fs::remove_file(file)
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        let error = error.kind();
+        log::warn!("the cover of a song was not deleted: {error}");
+    }
+}
+
 /// The picture, and whether it came over the network.
 fn load(
     fetch: &dyn FetchPicture,
-    wish: &Wish,
-    folder: &Path,
-    keeping: &Keeping,
+    address: &str,
+    shelf: &Shelf,
 ) -> Result<(RgbaImage, bool), String> {
-    let file = folder.join(file_name(&wish.address));
+    let file = shelf.file(address);
     if let Ok(content) = std::fs::read(&file) {
         if let Ok(picture) = decode(&content) {
             // The ones that are looked at stay the longest.
@@ -324,19 +386,26 @@ fn load(
         // Damaged; it is only a copy.
         let _ = std::fs::remove_file(&file);
     }
-    let content = fetch.fetch(&wish.address)?;
+    let content = fetch.fetch(address)?;
     let picture = decode(&content)?;
-    if keeping.may_keep(wish.since) {
+    // Held until it is written, so that whoever deletes the song meanwhile deletes the file after it.
+    let songs = lock(&shelf.songs);
+    if songs.may_keep(address) {
         match write_atomic(&file, &content) {
-            Ok(()) => trim(folder, MOST_FILES, MOST_ON_DISK),
-            Err(error) => log::warn!("the cover of a song was not kept: {error}"),
-        }
-        // Switched off or deleted meanwhile.
-        if !keeping.may_keep(wish.since) {
-            let _ = std::fs::remove_file(&file);
+            Ok(()) => trim(&shelf.folder, MOST_FILES, MOST_ON_DISK),
+            Err(error) => log::warn!("the cover of a song was not kept: {}", why(&error)),
         }
     }
     Ok((picture, true))
+}
+
+/// What went wrong with a file, without its name: that is made from the address of the cover, and whoever has
+/// the log could try the covers there are.
+fn why(error: &FsError) -> String {
+    match error {
+        FsError::Read { source, .. } | FsError::Write { source, .. } => source.kind().to_string(),
+        _ => "the file is not as it should be".to_owned(),
+    }
 }
 
 /// The name says nothing about the song.
@@ -439,6 +508,7 @@ impl FetchPicture for Http {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
 
     /// Answers with a green picture, and counts how often it is asked.
@@ -446,6 +516,8 @@ mod tests {
     struct Server {
         asked: Mutex<Vec<String>>,
         is_broken: AtomicBool,
+        /// Held by a test, it lets a request wait.
+        gate: Mutex<()>,
     }
 
     fn picture(format: ImageFormat) -> Vec<u8> {
@@ -458,6 +530,7 @@ mod tests {
     impl FetchPicture for Server {
         fn fetch(&self, address: &str) -> Result<Vec<u8>, String> {
             lock(&self.asked).push(address.to_owned());
+            drop(lock(&self.gate));
             match self.is_broken.load(Ordering::Relaxed) {
                 true => Err("broken".into()),
                 false => Ok(picture(ImageFormat::Jpeg)),
@@ -482,8 +555,33 @@ mod tests {
         }
     }
 
+    /// With the songs 0 to 39 in the history.
     fn covers(server: &Arc<Server>, folder: &Path, is_kept: bool) -> Covers {
-        Covers::new(server.clone(), folder.to_owned(), is_kept, || {}).unwrap()
+        let folder = folder.to_owned();
+        let covers = Covers::new(server.clone(), folder, is_kept, || true, || {}).unwrap();
+        covers.follow(&songs(0..40));
+        covers
+    }
+
+    fn songs(numbers: impl IntoIterator<Item = usize>) -> Vec<Song> {
+        numbers.into_iter().map(song).collect()
+    }
+
+    fn address(number: usize) -> String {
+        address_of(&song(number)).unwrap()
+    }
+
+    /// Waits until this many requests were made.
+    fn asked(server: &Server, count: usize) {
+        let until = std::time::Instant::now() + Duration::from_secs(20);
+        while lock(&server.asked).len() < count {
+            assert!(std::time::Instant::now() < until);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    fn files(folder: &Path) -> usize {
+        std::fs::read_dir(folder).map_or(0, Iterator::count)
     }
 
     #[test]
@@ -551,7 +649,7 @@ mod tests {
         for number in 0..MOST_IN_MEMORY + 5 {
             wait(&covers, &song(number));
         }
-        assert_eq!(lock(&covers.memory.large).known.len(), MOST_IN_MEMORY);
+        assert_eq!(lock(&covers.shelf.large).known.len(), MOST_IN_MEMORY);
         let count = || std::fs::read_dir(dir.path()).unwrap().count();
         assert_eq!(count(), MOST_IN_MEMORY + 5);
         trim(dir.path(), 3, u64::MAX);
@@ -586,38 +684,137 @@ mod tests {
         for number in 1..=3 {
             wait(&covers, &song(number));
         }
-        let count = || std::fs::read_dir(&folder).map_or(0, Iterator::count);
-        covers.forget(&song(1), [&song(1), &song(2)]);
-        assert_eq!(count(), 3, "another song of the album is still there");
-        covers.forget(&song(1), [&song(2)]);
-        assert_eq!(count(), 2);
+        covers.follow(&songs([1, 1, 2, 3]));
+        covers.follow(&songs([1, 2, 3]));
+        assert_eq!(
+            files(&folder),
+            3,
+            "another song of the album is still there"
+        );
+        covers.follow(&songs([2, 3]));
+        assert_eq!(files(&folder), 2);
         assert!(matches!(wait(&covers, &song(1)), Cover::Ready(_)));
         assert_eq!(lock(&server.asked).len(), 3, "it is still in memory");
         covers.clear();
         assert!(!folder.exists());
+        covers.follow(&songs([2]));
         wait(&covers, &song(2));
         assert_eq!(lock(&server.asked).len(), 4);
     }
 
     #[test]
-    fn what_is_on_its_way_while_the_files_are_deleted_is_not_kept() {
+    fn what_waits_is_not_asked_for_after_the_yes_is_taken_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = Arc::new(Server::default());
+        let is_allowed = Arc::new(AtomicBool::new(true));
+        let may_ask = {
+            let is_allowed = is_allowed.clone();
+            move || is_allowed.load(Ordering::Acquire)
+        };
+        let folder = dir.path().to_owned();
+        let covers = Covers::new(server.clone(), folder, true, may_ask, || {}).unwrap();
+        covers.follow(&songs(0..5));
+        let gate = lock(&server.gate);
+        for number in 0..5 {
+            covers.get(&song(number), CoverSize::Small);
+        }
+        asked(&server, 1);
+        is_allowed.store(false, Ordering::Release);
+        drop(gate);
+        let until = std::time::Instant::now() + Duration::from_secs(20);
+        while !lock(&covers.shelf.small).known.is_empty() {
+            assert!(std::time::Instant::now() < until);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(*lock(&server.asked), [address(0)]);
+        // With another yes they come after all.
+        is_allowed.store(true, Ordering::Release);
+        assert!(matches!(wait(&covers, &song(4)), Cover::Ready(_)));
+    }
+
+    #[test]
+    fn what_waits_is_not_asked_for_after_its_song_was_deleted() {
         let dir = tempfile::tempdir().unwrap();
         let folder = dir.path().join("covers");
-        let keeping = Keeping {
-            is_kept: AtomicBool::new(true),
-            deleted: AtomicU64::new(0),
-        };
-        let wish = |since| Wish {
-            address: "https://images.example.com/1.jpg".into(),
-            size: CoverSize::Large,
-            since,
-        };
-        keeping.deleted.store(1, Ordering::Relaxed);
-        let server = Server::default();
-        assert!(load(&server, &wish(0), &folder, &keeping).is_ok());
-        assert!(!folder.exists());
-        assert!(load(&server, &wish(1), &folder, &keeping).is_ok());
-        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 1);
+        let server = Arc::new(Server::default());
+        let covers = covers(&server, &folder, true);
+        let gate = lock(&server.gate);
+        for number in 0..5 {
+            covers.get(&song(number), CoverSize::Large);
+        }
+        asked(&server, 1);
+        // The first one is on its way, the third one stays.
+        covers.follow(&songs([2]));
+        drop(gate);
+        assert!(matches!(wait(&covers, &song(2)), Cover::Ready(_)));
+        assert_eq!(*lock(&server.asked), [address(0), address(2)]);
+        assert_eq!(files(&folder), 1);
+    }
+
+    #[test]
+    fn a_view_that_is_not_gone_yet_brings_nothing_back_after_clearing() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("covers");
+        let server = Arc::new(Server::default());
+        let covers = covers(&server, &folder, true);
+        covers.expect(&song(1));
+        wait(&covers, &song(1));
+        covers.clear();
+        covers.get(&song(1), CoverSize::Large);
+        // One that may be loaded comes after it.
+        covers.expect(&song(50));
+        wait(&covers, &song(50));
+        assert_eq!(*lock(&server.asked), [address(1), address(50)]);
+        assert_eq!(files(&folder), 1);
+    }
+
+    #[test]
+    fn a_new_song_has_a_file_only_if_it_comes_into_the_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("covers");
+        let server = Arc::new(Server::default());
+        let covers = covers(&server, &folder, true);
+        covers.expect(&song(50));
+        wait(&covers, &song(50));
+        assert_eq!(files(&folder), 1, "before it is in the history");
+        covers.follow(&songs([50]));
+        assert_eq!(files(&folder), 1);
+        covers.expect(&song(51));
+        wait(&covers, &song(51));
+        covers.follow(&songs([50]));
+        assert_eq!(files(&folder), 1);
+        // The answer had another cover than the entry that it went into. It is shown, and has no file.
+        covers.expect(&song(52));
+        covers.follow(&songs([50]));
+        assert!(matches!(wait(&covers, &song(52)), Cover::Ready(_)));
+        assert_eq!(files(&folder), 1);
+    }
+
+    #[test]
+    fn files_that_belong_to_no_song_are_tidied_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = Arc::new(Server::default());
+        let covers = covers(&server, dir.path(), true);
+        for number in [1, 2] {
+            wait(&covers, &song(number));
+        }
+        let again = Covers::new(server, dir.path().to_owned(), true, || true, || {}).unwrap();
+        again.follow(&songs([2]));
+        again.tidy();
+        let left: Vec<_> = std::fs::read_dir(dir.path()).unwrap().flatten().collect();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].file_name().to_str(), Some(&*file_name(&address(2))));
+    }
+
+    #[test]
+    fn an_error_about_a_file_does_not_name_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("covers");
+        std::fs::write(&folder, "a file where the folder should be").unwrap();
+        let name = file_name(&address(1));
+        let error = write_atomic(folder.join(&name), b"x").unwrap_err();
+        assert!(error.to_string().contains(&name));
+        assert!(!why(&error).contains(&name), "{}", why(&error));
     }
 
     #[test]

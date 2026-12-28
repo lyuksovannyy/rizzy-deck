@@ -13,7 +13,8 @@
 //! | Nothing is recorded or sent without a yes to [the question](deck_songs::service::QUESTION) | [`deck_songs::Recognizer::start`], and here |
 //! | A no holds until the user wants to recognize a song in the window or changes the setting | [`Songs::recognize`] |
 //! | How often Shazam is asked | [`deck_songs::limits`] |
-//! | Whoever deletes a song deletes its cover, too | [`Songs::remove`], [`Songs::clear_history`] |
+//! | A song that leaves the history takes its cover along, whether it was deleted or there were too many | `Songs::publish` |
+//! | A cover that waits for its turn is not asked for once the yes is taken back or its song is gone | [`covers`] |
 //! | Only the history and the covers of its songs are on the disk, and neither if it is switched off | [`Songs::start`], [`covers`] |
 
 mod covers;
@@ -226,7 +227,7 @@ pub enum SongState {
 /// Something is new.
 #[derive(Debug, Clone, PartialEq)]
 pub enum SongNews {
-    /// [`Songs::state`] is another one.
+    /// [`Songs::state`] is another one, or nobody shows it any longer.
     Changed,
     /// The recognition with this [number](Songs::turn) came to this end. It is not told of one that was
     /// cancelled.
@@ -335,10 +336,13 @@ impl Songs {
         }
 
         let news = inner.news.clone();
+        let answers = inner.settings.clone();
         let covers = Covers::new(
             backend.pictures,
             folder.join("covers"),
-            settings.keep_history,
+            // A history that cannot be saved would leave them behind.
+            settings.keep_history && !is_unusable,
+            move || (answers.get::<SongSettings>()).is_accepted(QUESTION_VERSION),
             move || {
                 news.publish(SongNews::Cover);
             },
@@ -351,13 +355,18 @@ impl Songs {
                 return inner.slot.failed(error);
             }
         };
-        covers.keep(settings.keep_history);
+        self.publish(&covers, &opened.history);
+        match settings.keep_history {
+            // Those of a history that is only not readable now stay.
+            true if is_unusable => {}
+            true => covers.tidy(),
+            false => covers.keep(false),
+        }
         let recognizer = match backend.clock {
             Some(clock) => Recognizer::with_clock(backend.service, limits, clock),
             None => Recognizer::new(backend.service, limits),
         };
         let audio = inner.audio.clone();
-        self.publish(&opened.history);
         let running = Arc::new(Running {
             recognizer: recognizer.clone(),
             history: Mutex::new(opened.history),
@@ -464,11 +473,7 @@ impl Songs {
         let running = self.0.slot.get().ok()?;
         let mut history = lock(&running.history);
         let (removed, saved) = history.remove(id);
-        self.publish(&history);
-        if let Some(removed) = &removed {
-            let rest = history.entries().iter().map(|entry| &entry.song);
-            (running.covers).forget(&removed.entry().song, rest);
-        }
+        self.publish(&running.covers, &history);
         drop(history);
         self.note_saved(saved);
         removed
@@ -481,7 +486,7 @@ impl Songs {
         };
         let mut history = lock(&running.history);
         let saved = history.restore(removed);
-        self.publish(&history);
+        self.publish(&running.covers, &history);
         drop(history);
         self.note_saved(saved);
     }
@@ -491,9 +496,9 @@ impl Songs {
         let running = self.0.slot.get().map_err(|error| error.to_string())?;
         let mut history = lock(&running.history);
         let cleared = history.clear();
-        self.publish(&history);
-        drop(history);
+        self.publish(&running.covers, &history);
         running.covers.clear();
+        drop(history);
         if matches!(self.state(), SongState::Found(_)) {
             self.cancel();
         }
@@ -502,8 +507,10 @@ impl Songs {
         cleared.map_err(|error| sentence(&error.to_string()))
     }
 
-    /// Lets everybody see the history as it is now.
-    fn publish(&self, history: &History) {
+    /// Lets everybody see the history as it is now, first of all the covers: those of the songs that are gone go
+    /// as well.
+    fn publish(&self, covers: &Covers, history: &History) {
+        covers.follow(history.entries().iter().map(|entry| &entry.song));
         *lock(&self.0.entries) = history.entries().into();
         self.0.news.publish(SongNews::History);
     }
@@ -684,6 +691,11 @@ impl Songs {
         match outcome {
             Outcome::Found(song) => {
                 let song = Arc::new(*song);
+                if self.turn() == run
+                    && let Ok(running) = self.0.slot.get()
+                {
+                    running.covers.expect(&song);
+                }
                 if self.finish(run, SongState::Found(song.clone()), None) {
                     self.0.diagnostics.clear(ServiceId::Songs, REFUSED);
                     self.remember(&song, source);
@@ -739,7 +751,7 @@ impl Songs {
         let mut history = lock(&running.history);
         let now = std::time::SystemTime::now();
         let (_, saved) = history.add(song.clone(), kind, now);
-        self.publish(&history);
+        self.publish(&running.covers, &history);
         drop(history);
         self.note_saved(saved);
     }
@@ -776,7 +788,10 @@ impl Songs {
     /// over: a question that was not answered, and a result that was seen. Something that began since is not
     /// touched, as a window may be cleaned up only after it.
     pub fn leave(&self, turn: u64) {
-        if self.turn() == turn && !self.is_running() {
+        if self.is_running() {
+            // The page may show it now.
+            self.0.news.publish(SongNews::Changed);
+        } else if self.turn() == turn {
             self.cancel();
         }
     }
@@ -808,10 +823,12 @@ impl Songs {
             if kept(&last) != kept(&now) {
                 let mut history = lock(&running.history);
                 let saved = history.configure(now.keep_history, now.history_limit);
-                self.publish(&history);
+                self.publish(&running.covers, &history);
                 drop(history);
                 self.note_saved(saved);
-                running.covers.keep(now.keep_history);
+                if !now.keep_history || !self.0.is_only_in_memory.load(Ordering::Relaxed) {
+                    running.covers.keep(now.keep_history);
+                }
             }
             last = now;
         }

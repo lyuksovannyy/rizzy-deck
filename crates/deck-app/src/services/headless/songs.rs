@@ -7,7 +7,7 @@ use deck_songs::fake::{FakeClock, FakeService, FakeSound, music};
 use deck_songs::{Answer, Clock, ServiceError, SoundError};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime};
 
 /// What stands in for Shazam, for what plays, and for the server with the covers. There is no song in it
@@ -17,6 +17,8 @@ pub struct FakeSongs {
     answers: Arc<Mutex<Option<Arc<FakeService>>>>,
     state: Arc<Mutex<State>>,
     clock: Arc<SongClock>,
+    /// Locked, it lets the covers wait.
+    pictures: Arc<Mutex<()>>,
 }
 
 #[derive(Default)]
@@ -101,6 +103,11 @@ impl FakeSongs {
         pictures.insert(address.to_owned(), file);
     }
 
+    /// Makes the server with the covers wait with its answers, until the guard is dropped.
+    pub fn hold_pictures(&self) -> MutexGuard<'_, ()> {
+        lock(&self.pictures)
+    }
+
     /// The addresses of the covers that were asked for.
     pub fn fetched(&self) -> Vec<String> {
         lock(&self.state).fetched.clone()
@@ -143,8 +150,9 @@ impl deck_songs::RecognitionService for FakeSongs {
 
 impl FetchPicture for FakeSongs {
     fn fetch(&self, address: &str) -> Result<Vec<u8>, String> {
-        let mut state = lock(&self.state);
-        state.fetched.push(address.to_owned());
+        lock(&self.state).fetched.push(address.to_owned());
+        drop(lock(&self.pictures));
+        let state = lock(&self.state);
         let picture = state.pictures.get(address).or(state.picture.as_ref());
         picture.cloned().ok_or_else(|| "there is none".into())
     }
