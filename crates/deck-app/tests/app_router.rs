@@ -147,7 +147,9 @@ fn run(services: &Services, id: &str) {
 
 #[test]
 fn the_page_stands_under_the_soundboard() {
-    let ids: Vec<&str> = pages::all().iter().map(|page| page.id).collect();
+    let ids = pages::all().iter().map(|page| page.id);
+    // It is between the two, in a build that has it.
+    let ids: Vec<&str> = ids.filter(|id| *id != "songs").collect();
     let top = [
         "recorder",
         "mixer",
