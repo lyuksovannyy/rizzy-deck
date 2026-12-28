@@ -48,6 +48,15 @@ impl HistoryEntry {
         let time = UNIX_EPOCH.checked_add(Duration::from_secs(self.heard));
         time.unwrap_or(UNIX_EPOCH)
     }
+
+    /// Whether every word of `query` is in the title, the artist or the album. Always for an empty query.
+    pub fn matches(&self, query: &str) -> bool {
+        let song = &self.song;
+        let album = song.album.as_deref().unwrap_or_default();
+        let text = format!("{}\n{}\n{album}", song.title, song.artist).to_lowercase();
+        let query = query.to_lowercase();
+        query.split_whitespace().all(|word| text.contains(word))
+    }
 }
 
 /// Why the history is not on the disk as it should be.
@@ -107,6 +116,13 @@ pub struct History {
     entries: Vec<HistoryEntry>,
 }
 
+impl RemovedEntry {
+    /// The entry.
+    pub fn entry(&self) -> &HistoryEntry {
+        &self.entry
+    }
+}
+
 impl History {
     /// Opens the history in the folder `dir`, which is made when there is something to save.
     ///
@@ -158,18 +174,10 @@ impl History {
         self.entries.iter().find(|entry| entry.id == id)
     }
 
-    /// The entries with every word of `query` in the title, artist or album, the newest first. All
-    /// for an empty query.
+    /// The entries that [match](HistoryEntry::matches) `query`, the newest first.
     pub fn search(&self, query: &str) -> Vec<&HistoryEntry> {
-        let query = query.to_lowercase();
-        let words: Vec<_> = query.split_whitespace().collect();
-        let has_all = |entry: &&HistoryEntry| {
-            let song = &entry.song;
-            let album = song.album.as_deref().unwrap_or_default();
-            let text = format!("{}\n{}\n{album}", song.title, song.artist).to_lowercase();
-            words.iter().all(|word| text.contains(word))
-        };
-        self.entries.iter().filter(has_all).collect()
+        let entries = self.entries.iter();
+        entries.filter(|entry| entry.matches(query)).collect()
     }
 
     /// Puts a song on top, and returns its entry's id.
