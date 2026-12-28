@@ -13,7 +13,8 @@
 #
 # It runs on distributions with the glibc of this computer or a newer one, and packs the libraries of
 # this computer. For one to give away, build and pack on an old distribution, as
-# .github/workflows/build.yml does. ffmpeg is not packed: the program finds the one of the computer.
+# .github/workflows/build.yml does. The notices of others are taken from the folder "licenses" beside BINARY,
+# which scripts/make-notices.py writes. ffmpeg is not packed: the program finds the one of the computer.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -83,6 +84,9 @@ if [[ -n "$DRY" ]]; then
 fi
 
 [[ -x "$BINARY" ]] || fail "there is no program at $BINARY. Build it with: cargo build --release -p rizzy-deck"
+LICENSES="$(dirname "$BINARY")/licenses"
+[[ -f "$LICENSES/third-party.txt" ]] ||
+  fail "there are no notices in $LICENSES. Make them with: scripts/make-notices.py $LICENSES"
 for program in curl file readelf sha256sum; do
   command -v "$program" >/dev/null || fail "$program is missing"
 done
@@ -131,14 +135,14 @@ done
   --icon-file "$ROOT/packaging/rizzy-deck.svg" \
   "${EXCLUDES[@]}"
 
-# The names and aliases in the emoji picker, and what recognizes texts typed in the wrong keyboard layout,
-# are under these, which ask to come along.
+# The notices of others, and those of what only an AppImage has: the packed libraries and its start.
 NOTICES="$APPDIR/usr/share/licenses/rizzy-deck"
-install -Dm644 "$ROOT/LICENSE" "$NOTICES/LICENSE"
-install -Dm644 "$ROOT/crates/deck-emoji/data/LICENSE-UNICODE.txt" "$NOTICES/emoji-unicode.txt"
-install -Dm644 "$ROOT/crates/deck-emoji/data/LICENSE-ALIASES.txt" "$NOTICES/emoji-aliases.txt"
-install -Dm644 "$ROOT/crates/deck-layout/data/LICENSE-TATOEBA.txt" "$NOTICES/layout-tatoeba.txt"
-install -Dm644 "$ROOT/crates/deck-layout/data/LICENSE-XKB.txt" "$NOTICES/layout-xkb.txt"
+install -d "$NOTICES"
+install -m644 "$LICENSES"/* "$NOTICES"
+for file in "$ROOT"/packaging/licenses/appimage/*.txt; do
+  install -m644 "$file" "$NOTICES/appimage-$(basename "$file")"
+done
+install -m644 "$ROOT/packaging/licenses/texts/LGPL-2.1.txt" "$NOTICES/appimage-lgpl-2.1.txt"
 
 # What is packed has to be what the recipe says, no more and no less.
 packed="$(cd "$APPDIR/usr/lib" && find . -name '*.so*' -printf '%f\n' | sort)"

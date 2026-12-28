@@ -1,7 +1,7 @@
 ; The installer. build.ps1 builds the files and compiles this with their paths.
 
 #ifndef Version
-  #error Run build.ps1, which passes Version, Program and Camera.
+  #error Run build.ps1, which passes Version, Program, Camera and Licenses.
 #endif
 #ifdef Arm64
   #define Architecture "arm64"
@@ -42,16 +42,8 @@ Source: "{#Camera}"; DestDir: "{app}"; DestName: "rizzy_deck_camera_source.dll";
   MinVersion: 10.0.22000; \
   Check: {#CameraCheck}; \
   Flags: ignoreversion regserver noregerror restartreplace uninsrestartdelete
-; The names and aliases in the emoji picker, and what recognizes texts typed in the wrong keyboard layout,
-; are under these, which ask to come along.
-Source: "..\..\crates\deck-emoji\data\LICENSE-UNICODE.txt"; DestDir: "{app}\licenses"; \
-  DestName: "emoji-unicode.txt"; Flags: ignoreversion
-Source: "..\..\crates\deck-emoji\data\LICENSE-ALIASES.txt"; DestDir: "{app}\licenses"; \
-  DestName: "emoji-aliases.txt"; Flags: ignoreversion
-Source: "..\..\crates\deck-layout\data\LICENSE-TATOEBA.txt"; DestDir: "{app}\licenses"; \
-  DestName: "layout-tatoeba.txt"; Flags: ignoreversion
-Source: "..\..\crates\deck-layout\data\LICENSE-XKB.txt"; DestDir: "{app}\licenses"; \
-  DestName: "layout-xkb.txt"; Flags: ignoreversion
+; The notices of others: the crates in the program, Rust, emojis, keyboard layouts and songs.
+Source: "{#Licenses}\*"; DestDir: "{app}\licenses"; Flags: ignoreversion
 
 [Icons]
 Name: "{autoprograms}\Rizzy Deck"; Filename: "{app}\rizzy-deck.exe"

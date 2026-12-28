@@ -3,6 +3,7 @@
 # is packed has to be decided, not guessed.
 #
 #   bundle  is packed into usr/lib
+#           (its license goes into packaging/licenses/appimage)
 #   host    comes from the computer it runs on
 #
 # "host" follows https://github.com/AppImageCommunity/pkg2appimage/blob/master/excludelist. The program

@@ -14,4 +14,6 @@ Recording needs FFmpeg 5.1 or later, in the PATH or beside rizzy-deck.exe:
 
   winget install Gyan.FFmpeg
 
+The folder licenses has the notices about the software and data in the program.
+
 What the other features need: https://github.com/lyuksovannyy/rizzy-deck#windows

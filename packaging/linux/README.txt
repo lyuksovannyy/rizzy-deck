@@ -29,4 +29,7 @@ Not needed to start:
 The page Diagnostics in the program shows what is missing and how to get it. All of it is explained at
 https://github.com/lyuksovannyy/rizzy-deck#linux
 
+The folder licenses has the notices about the software and data in the program; install.sh puts it into
+share/licenses/rizzy-deck.
+
 This build is not signed. The page you got it from lists its SHA-256; compare it with "sha256sum".
