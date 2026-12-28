@@ -107,8 +107,11 @@ Arch does not start on Debian 13 or Ubuntu 24.04. The script says so, and instal
   in full size, `[` and `]` turn it for the eye only, `F` fills the screen, and in an animation Space stops and `,`
   and `.` go through its pictures. A video or a sound plays at once and has the keys of the player for recordings,
   `L` begins it anew at its end, and a film with several sounds lets you choose one. Nothing changes the file. Open
-  one with "Open File…" in the palette, "Open in Viewer" in the clipboard history (Ctrl+O), by dropping it on the
-  viewer, or with `rizzy-deck open`; a right click has the rest.
+  one with "Open File…" in the palette or on the page Media (Ctrl+O), "Open in Viewer" in the clipboard history
+  (Ctrl+O), by dropping it on the viewer or the main window, or with `rizzy-deck open`; a right click has the rest.
+- **Recent files**: the last 50 files that you opened in the viewer are listed on the page Media, and the palette
+  finds them by their name or folder. The list stays on this computer. "Remember opened files" in the settings turns
+  it off and deletes it.
 - **Fix Keyboard Layout**: select a text that was typed in the wrong keyboard layout, such as `ghbdtn vbh` for
   `привет мир`, and press the shortcut you gave the command. The text is replaced and the layout switched. If it
   is not clear what was meant, the palette asks. "Fix Keyboard Layout of a Text…" does the same for a text you
@@ -223,6 +226,8 @@ Arch does not start on Debian 13 or Ubuntu 24.04. The script says so, and instal
 
 ![A video in the viewer, with its controls and a choice of its sounds](docs/screenshots/viewer-film.png)
 
+![The files that were opened last, on the page Media](docs/screenshots/media-files.png)
+
 [docs/ROADMAP.md](docs/ROADMAP.md) lists what is planned, among it Discord sources, rules for browser tabs and more
 for songs.
 
@@ -254,6 +259,7 @@ for songs.
 | Clipboard history: pasting into the app in front | Works on KDE (Wayland), run once into Kate through the command, with Copy, Paste and Copy and paste; needs access to `/dev/uinput` | Not run | Not run, needs Accessibility |
 | Viewer: pictures, animations and their folder | Partly: opening files with the command, a second window and closing work in a nested KDE session (Wayland); keys, mouse, zoom and the menu are tested without a display, and nobody has used it with a real mouse or touchpad | Not run | Not run |
 | Viewer: videos, sounds, HEIC, AVIF and JPEG XL | Partly: made-up files of each kind open, play and are gone through in it, read by the real ffmpeg 9.1, without a display and without sound; nobody has seen or heard it in a real window yet; needs ffmpeg | Not run, needs ffmpeg | Not run, needs ffmpeg |
+| Viewer: recent files, and dropping a file on the main window | Partly: tested without a display, with made-up files and drops; not tried with a real file manager | Not run | Not run |
 | Fix Keyboard Layout: the selected text, and a text in the palette [9] | Partly: works on KDE (Wayland) in a nested session, with Kate, Firefox and GTK windows (Wayland and Xwayland), where the command was started from code and not with a shortcut; needs access to `/dev/uinput`, without which the palette copies the text. Not run on GNOME, Sway, Hyprland and X.Org | Not run | Not run, needs Accessibility |
 | Fix Keyboard Layout: what you just typed, off by default [10] | Partly: deleting and typing again works on KDE (Wayland) in a nested session, with Kate, Firefox and GTK windows (Wayland and Xwayland), where a pretended keyboard stood in for the real one. Reading a real keyboard, and stopping before the unlock password, were never run. KDE only; needs the group `input` and access to `/dev/uinput` | Not run | Not run, needs Accessibility, maybe Input Monitoring |
 | Copying text from the screen, and scanning QR codes and barcodes [11] | Partly: run once from the command to the result in a headless KDE session (Wayland), with Tesseract, on a made-up screen. Everything else is tested without a display, also copied pictures, files and the download of languages, which was tried only against a stand-in server. **Nobody has seen it in a real window yet**, and on other desktops nothing of it was run | Written, not run; the text recognition of Windows, too | Written, not run; the text recognition of macOS, too |

@@ -188,7 +188,8 @@ One pass on Windows 10 and one on Windows 11, as unit tests cannot tell:
     nothing. The result as a notification while a game is in front, and opening the song in each music provider.
 19. Videos, sounds and HEIC photos in the viewer: a photo and a video of a phone are upright; a video pauses when its
     window is minimized, and a sound goes on; no console window flashes; without FFmpeg the viewer shows the command
-    for it, and "Try Again" finds it afterwards.
+    for it, and "Try Again" finds it afterwards. Files dropped from Explorer on the main window open in the viewer,
+    but not on the pages Soundboard and Scan; the page Media lists what was opened, and "Show in Folder" selects it.
 20. Fixing what you just typed, after switching it on under Settings, Keyboard layout fixing; see
     [below](#fixing-what-you-just-typed).
 19. The voice changer on other channels: with a game on a channel that has a cable, its switch on the page Voice

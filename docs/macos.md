@@ -99,6 +99,7 @@ menu bar, see that nothing opens it again, also after a restart, and that "Ask a
 | Recording | ffmpeg (`brew install ffmpeg`), Screen Recording | VideoToolbox encoders; cameras; separate files |
 | Playing recordings | ffmpeg | Pictures and sound together, also over Bluetooth; F fills the screen and Esc leaves it, also after the green button of the window; deleting a recording that is open |
 | Videos, sounds and HEIC photos in the viewer | ffmpeg | A photo and a video of an iPhone are upright, also the ones filmed in HDR; a video pauses when its window goes to the Dock, and a sound goes on; without ffmpeg the viewer shows the command for Homebrew, and "Try Again" finds it afterwards |
+| Recent files, and dropping files | Nothing | Files dropped from Finder on the main window open in the viewer, but not on the pages Soundboard and Scan; the page Media lists what was opened, and "Show in Folder" selects it in Finder |
 | Trimming recordings | ffmpeg | Dragging both ends, Cmd+S, Cmd+Shift+S with the folder dialog; saving in place while the recording is open; Cmd+Q with unsaved changes asks |
 | Texts on recordings | ffmpeg | T adds a text; dragging it, its corners and its bar on the timeline; Cmd+D copies it; a font of the Mac chosen in the list looks the same in the player and in the saved file |
 | Effects on recordings | ffmpeg | Moving the sliders under Effects while it plays; "Reduce noise" on a microphone; a saved file against the player, in picture and sound |
