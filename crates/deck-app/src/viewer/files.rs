@@ -5,9 +5,10 @@
 
 use super::{Files, LONG_NOTE, State, ViewerView};
 use crate::services::viewer::Item;
-use crate::services::{Known, RenameError, Services, sentence};
+use crate::services::{Known, RenameError, Services, Undo, sentence};
 use crate::shell;
 use crate::ui::{Removed, ask_name, confirm};
+use deck_media::save::SaveError;
 use deck_media::trash::{TrashError, Trashed};
 use deck_media::{Source, folder, names};
 use gpui_kit::*;
@@ -29,13 +30,37 @@ pub(super) enum WayBack {
         /// Its place in a list that was given.
         at: usize,
     },
+    /// Another picture has taken its place.
+    Replaced {
+        item: Item,
+        undo: Box<Undo>,
+        /// It was a file in the way of a copy, and not the one that was edited.
+        is_beside: bool,
+    },
 }
 
 impl WayBack {
     /// What it is called in the menu.
     pub fn title(&self) -> String {
-        let Self::Deleted { item, .. } = self;
-        format!("Bring Back \u{201c}{}\u{201d}", item.source.name())
+        match self {
+            Self::Deleted { item, .. } => {
+                format!("Bring Back \u{201c}{}\u{201d}", item.source.name())
+            }
+            Self::Replaced { item, .. } => {
+                format!("Bring Back the Old \u{201c}{}\u{201d}", item.source.name())
+            }
+        }
+    }
+
+    /// Whether it is about another file than the one that is edited.
+    pub fn is_beside(&self) -> bool {
+        matches!(
+            self,
+            Self::Replaced {
+                is_beside: true,
+                ..
+            }
+        )
     }
 }
 
@@ -60,6 +85,9 @@ impl ViewerView {
         if self.known.as_ref().map(|(known, _)| known) != file.as_ref() {
             self.known = None;
         }
+        if file.is_none() {
+            self.versions.clear();
+        }
         self.looking = file.map(|file| {
             let edits = Services::global(cx).edits.clone();
             let asked = file.clone();
@@ -69,6 +97,7 @@ impl ViewerView {
                 // Fails when the viewer is gone.
                 let _ = this.update(cx, |this, cx| {
                     if this.file() == Some(&*file) {
+                        this.versions.clone_from(&known.versions);
                         this.known = Some((file, known));
                         cx.notify();
                     }
@@ -97,7 +126,7 @@ impl ViewerView {
         let Some(file) = item.source.file().map(Path::to_owned) else {
             return;
         };
-        if self.is_moving || self.is_gone() {
+        if self.is_moving || self.is_gone() || self.editing.is_some() {
             return;
         }
         if let Some(why) = self.why_not_touch() {
@@ -244,17 +273,114 @@ impl ViewerView {
     // Taking back
 
     /// Takes back what was done last to a file.
-    pub(super) fn take_back(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn take_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.is_moving {
+            return;
+        }
+        // While something is edited only what is not about it is taken back.
+        let is_editing = self.editing.is_some();
+        if is_editing && !self.ways.last().is_some_and(WayBack::is_beside) {
             return;
         }
         let Some(way) = self.ways.pop() else {
             return;
         };
         self.note = None;
-        let WayBack::Deleted { item, trashed, at } = way;
-        self.bring_back(item, trashed, at, cx);
+        match way {
+            WayBack::Deleted { item, trashed, at } => self.bring_back(item, trashed, at, cx),
+            WayBack::Replaced {
+                item,
+                undo,
+                is_beside,
+            } => self.bring_old_back(item, undo, is_beside, false, window, cx),
+        }
         cx.notify();
+    }
+
+    /// Puts the file back that was replaced. If somebody has changed the new one since, it asks first.
+    fn bring_old_back(
+        &mut self,
+        item: Item,
+        undo: Box<Undo>,
+        is_beside: bool,
+        is_agreed: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.is_moving = true;
+        let edits = Services::global(cx).edits.clone();
+        let (busy, back) = (edits.begin(), undo.clone());
+        let done = cx.background_spawn(async move {
+            let _busy = busy;
+            edits.undo_replaced(&back, is_agreed)
+        });
+        let (view, window) = (cx.weak_entity(), window.window_handle());
+        let work = async move |cx: &mut AsyncApp| {
+            let done = done.await;
+            // Both fail when the window is gone.
+            let _ = window.update(cx, |_, window, cx| {
+                let _ = view.update(cx, |view, cx| {
+                    view.is_moving = false;
+                    let name = item.source.name();
+                    let way = WayBack::Replaced {
+                        item: item.clone(),
+                        undo: undo.clone(),
+                        is_beside,
+                    };
+                    let words = match done {
+                        Ok(()) => {
+                            view.held.retain(|held| held.source != item.source);
+                            if !is_beside && view.editing.is_none() {
+                                view.show_beside(item, cx);
+                            }
+                            let words = format!("The old \u{201c}{name}\u{201d} is back");
+                            return view.say(words, cx);
+                        }
+                        Err(SaveError::Changed) => {
+                            view.ways.push(way);
+                            let title = format!("Bring back the old \u{201c}{name}\u{201d}?");
+                            let text = "The new one was changed since. It goes to the trash.";
+                            let view = cx.weak_entity();
+                            return confirm(
+                                title,
+                                text,
+                                "Bring Back",
+                                window,
+                                cx,
+                                move |window, cx| {
+                                    let (item, undo) = (item.clone(), undo.clone());
+                                    // Fails when the viewer is gone.
+                                    let _ = view.update(cx, |view, cx| {
+                                        if view.is_moving {
+                                            return;
+                                        }
+                                        view.ways.pop();
+                                        view.bring_old_back(
+                                            item, undo, is_beside, true, window, cx,
+                                        );
+                                    });
+                                },
+                            );
+                        }
+                        Err(error) => {
+                            log::warn!("a replaced file did not come back: {error}");
+                            // It may be possible later.
+                            view.ways.push(way);
+                            let why = sentence(&error.to_string());
+                            format!("The old \u{201c}{name}\u{201d} is not back. {why}")
+                        }
+                    };
+                    view.say_for(words, LONG_NOTE, cx);
+                });
+            });
+        };
+        shell::spawn_unseen(work, cx);
+    }
+
+    /// Shows a file that belongs beside the current one, also if that is not in the list that was given.
+    pub(super) fn show_beside(&mut self, item: Item, cx: &mut Context<Self>) {
+        self.add_file(&item, self.position().unwrap_or(0));
+        self.go_to(item, cx);
     }
 
     fn bring_back(&mut self, item: Item, trashed: Trashed, at: usize, cx: &mut Context<Self>) {
@@ -322,7 +448,7 @@ impl ViewerView {
         let Some(file) = self.file().map(Path::to_owned) else {
             return;
         };
-        if self.is_gone() {
+        if self.is_gone() || self.editing.is_some() {
             return;
         }
         if let Some(why) = self.why_not_touch() {

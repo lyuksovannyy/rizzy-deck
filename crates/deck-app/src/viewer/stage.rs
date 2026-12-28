@@ -1,8 +1,9 @@
 //! The place where the picture is, and what the mouse does there.
 
+use super::edit::crop::ROOM;
 use super::keys::hint;
 use super::menu::{self, Act, Goal};
-use super::picture::{Pair, Squares, Zoom, paint, size_of};
+use super::picture::{Pair, Squares, Zoom, paint};
 use super::{Note, ViewerView};
 use crate::system::wheel::lines_per_notch;
 use crate::theme::{ActiveTokens as _, radius, text, u};
@@ -48,7 +49,7 @@ pub(crate) fn drop_target(cx: &App) -> impl IntoElement + use<> {
 
 impl ViewerView {
     /// The size of the stage in pixels of the screen.
-    fn room(&self) -> Pair {
+    pub(super) fn room(&self) -> Pair {
         let (size, scale) = (self.stage.get().size, self.scale_factor);
         (
             f32::from(size.width) * scale,
@@ -57,23 +58,23 @@ impl ViewerView {
     }
 
     /// A place in the window, on the stage and in its pixels.
-    fn on_stage(&self, at: Point<Pixels>) -> Pair {
+    pub(super) fn on_stage(&self, at: Point<Pixels>) -> Pair {
         let (at, scale) = (at - self.stage.get().origin, self.scale_factor);
         (f32::from(at.x) * scale, f32::from(at.y) * scale)
     }
 
     /// Whether some of the picture is outside of the stage.
     fn is_larger(&self) -> bool {
-        let shown = self.shown.as_ref();
-        shown.is_some_and(|shown| self.placement.is_larger(size_of(shown), self.room()))
+        let size = self.seen_size();
+        size.is_some_and(|size| self.placement.is_larger(size, self.room()))
     }
 
     /// Makes it larger or smaller around a place, or the middle.
     fn zoom_by(&mut self, factor: f32, around: Option<Point<Pixels>>, cx: &mut Context<Self>) {
-        let Some(shown) = &self.shown else {
+        let Some(size) = self.seen_size() else {
             return;
         };
-        let (size, room) = (size_of(shown), self.room());
+        let room = self.room();
         let around = around.map_or((room.0 / 2.0, room.1 / 2.0), |at| self.on_stage(at));
         self.placement.zoom_by(factor, around, size, room);
         cx.notify();
@@ -86,29 +87,26 @@ impl ViewerView {
 
     /// Shows it in this size.
     pub fn zoom_to(&mut self, zoom: Zoom, cx: &mut Context<Self>) {
-        let Some(shown) = &self.shown else {
+        let Some(size) = self.seen_size() else {
             return;
         };
         let room = self.room();
         let middle = (room.0 / 2.0, room.1 / 2.0);
-        self.placement.zoom_to(zoom, middle, size_of(shown), room);
+        self.placement.zoom_to(zoom, middle, size, room);
         cx.notify();
     }
 
     fn pan(&mut self, by: Pair, cx: &mut Context<Self>) {
-        if let Some(shown) = &self.shown {
-            let (size, room) = (size_of(shown), self.room());
-            self.placement.pan(by, size, room);
+        if let Some(size) = self.seen_size() {
+            self.placement.pan(by, size, self.room());
             cx.notify();
         }
     }
 
     /// Moves along a picture that is larger than the stage in this direction. False if it is not.
     pub(super) fn pan_step(&mut self, (x, y): (i8, i8), cx: &mut Context<Self>) -> bool {
-        let overflows = self.shown.as_ref().map(|shown| {
-            let (size, room) = (size_of(shown), self.room());
-            self.placement.overflows(size, room)
-        });
+        let size = self.seen_size();
+        let overflows = size.map(|size| self.placement.overflows(size, self.room()));
         let is_larger = overflows
             .is_some_and(|(is_wider, is_higher)| (x != 0 && is_wider) || (y != 0 && is_higher));
         if is_larger {
@@ -160,6 +158,9 @@ impl ViewerView {
     fn on_press(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         self.focus.focus(window, cx);
         self.wake_bar(cx);
+        if self.grab_crop(event.position) {
+            return cx.notify();
+        }
         if event.click_count == 2 {
             self.dragged = None;
             self.perform(Act::FullScreen, window, cx);
@@ -169,6 +170,9 @@ impl ViewerView {
     }
 
     fn on_drag(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
+        if self.drag_crop(event, cx) {
+            return;
+        }
         let Some(from) = self.dragged else {
             return;
         };
@@ -184,7 +188,7 @@ impl ViewerView {
 
     /// Follows the pointer wherever it goes while something is dragged.
     fn drawing(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let (shown, placement) = (self.shown.clone(), self.placement);
+        let (shown, placement) = (self.picture_seen().cloned(), self.placement);
         let tokens = cx.tokens();
         let squares = Squares {
             one: tokens.panel,
@@ -212,7 +216,15 @@ impl ViewerView {
             },
         )
         .absolute()
-        .inset_0()
+        .map(|this| match self.is_cropping() {
+            // All handles have to be within reach.
+            true => {
+                let (around, below) = (px(ROOM.0), px(ROOM.1));
+                let this = this.top(around).left(around);
+                this.right(around).bottom(below)
+            }
+            false => this.inset_0(),
+        })
     }
 
     pub(super) fn render_stage(
@@ -220,7 +232,9 @@ impl ViewerView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
-        let is_larger = self.is_larger();
+        self.draw_changes(cx);
+        let crop = self.render_crop(cx);
+        let is_larger = self.is_larger() && crop.is_none();
         // The end of a drag outside of the window is not told.
         let is_target = self.is_target && cx.has_active_drag();
         let state = self.render_state(cx);
@@ -263,6 +277,7 @@ impl ViewerView {
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
                     this.dragged = None;
+                    this.drop_crop();
                     cx.notify();
                 }),
             )
@@ -271,6 +286,7 @@ impl ViewerView {
                 this.zoom_by((1.0 + event.delta).max(0.1), Some(event.position), cx);
             }))
             .child(drawing)
+            .children(crop)
             .children(self.render_clip(cx))
             .children(state)
             .child(
@@ -297,18 +313,25 @@ impl ViewerView {
 
     /// A word about what was just done, above the bar.
     fn render_note(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
-        let Note {
-            words, has_undo, ..
-        } = self.note.as_ref()?;
-        let undo = has_undo.then(|| {
-            Button::new("viewer-undo")
+        let Note { words, button, .. } = self.note.as_ref()?;
+        let button = button.map(|(title, act)| {
+            let (id, about) = match act {
+                Act::Undo => ("viewer-undo", "Bring it back"),
+                _ => ("viewer-note-act", title),
+            };
+            let about = match act {
+                // The key is for what is edited then.
+                Act::Undo if self.is_editing() => about.to_owned(),
+                act => hint(about, act, cx),
+            };
+            Button::new(id)
                 .outline()
                 .small()
-                .named("Undo")
-                .tooltip(hint("Bring it back", Act::Undo, cx))
-                .on_click(cx.listener(|this, _, window, cx| {
+                .named(title)
+                .tooltip(about)
+                .on_click(cx.listener(move |this, _, window, cx| {
                     this.focus.focus(window, cx);
-                    this.perform(Act::Undo, window, cx);
+                    this.perform(act, window, cx);
                 }))
         });
         let tokens = cx.tokens();
@@ -331,7 +354,7 @@ impl ViewerView {
                 .bg(tokens.panel)
                 .text_size(u(text::BODY))
                 .child(div().min_w_0().child(words.clone()))
-                .children(undo),
+                .children(button),
         )
     }
 }

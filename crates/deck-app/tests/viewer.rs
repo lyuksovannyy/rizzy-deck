@@ -664,8 +664,9 @@ fn an_empty_window_takes_what_is_dropped_or_chosen(cx: &mut TestAppContext) {
     stage.until("the window", |cx| views::<ViewerView>(cx).len() == 2);
 }
 
-const STILL: [&str; 13] = [
+const STILL: [&str; 14] = [
     "Open File…",
+    "Edit",
     "Copy",
     "Copy Path",
     "Show in Folder",

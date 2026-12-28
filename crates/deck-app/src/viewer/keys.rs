@@ -1,6 +1,8 @@
 //! What the [built-in keys](crate::builtin_keys) of the viewer do, in one table. The tooltips and the menu take
 //! theirs from it.
 
+use super::edit::EditAct;
+use super::edit::save::SaveAct;
 use super::menu::{Act, Goal};
 use crate::builtin_keys::{self as all, BuiltinKey};
 use gpui_kit::{App, Keystroke};
@@ -10,9 +12,15 @@ use gpui_kit::{App, Keystroke};
 pub enum When {
     /// Whatever is shown.
     Always,
+    /// The same, but not while it is edited: it is about the file, or about others.
+    Viewing,
+    /// While a picture is looked at, whether or not it moves.
+    Looking,
+    /// While a picture is edited.
+    Editing,
     /// While something stands still.
     Still,
-    /// While a picture is shown, whether or not it moves.
+    /// While a picture is shown, whether or not it moves, or is edited.
     Picture,
     /// While a picture moves.
     Animation,
@@ -23,13 +31,15 @@ pub enum When {
 }
 
 impl When {
-    /// Whether keys of this kind work now, which is `Still`, `Animation` or `Clip`.
+    /// Whether keys of this kind work now, which is `Still`, `Animation`, `Clip` or `Editing`.
     fn is_on(self, now: Self) -> bool {
         match self {
             Self::Always => true,
+            Self::Viewing => now != Self::Editing,
+            Self::Looking => matches!(now, Self::Still | Self::Animation),
             Self::Picture => now != Self::Clip,
-            Self::Moving => now != Self::Still,
-            Self::Still | Self::Animation | Self::Clip => self == now,
+            Self::Moving => matches!(now, Self::Animation | Self::Clip),
+            Self::Still | Self::Animation | Self::Clip | Self::Editing => self == now,
         }
     }
 }
@@ -37,16 +47,16 @@ impl When {
 /// All keys of the viewer. The first one for something is the one that is shown.
 #[rustfmt::skip]
 pub const KEYS: &[(&BuiltinKey, When, Act)] = &[
-    (&all::NEXT_FILE, When::Always, Act::Go(Goal::Next)),
-    (&all::PREVIOUS_FILE, When::Always, Act::Go(Goal::Previous)),
+    (&all::NEXT_FILE, When::Viewing, Act::Go(Goal::Next)),
+    (&all::PREVIOUS_FILE, When::Viewing, Act::Go(Goal::Previous)),
     (&all::RIGHT_IN_VIEWER, When::Picture, Act::Sideways(1)),
     (&all::LEFT_IN_VIEWER, When::Picture, Act::Sideways(-1)),
     (&all::DOWN_IN_VIEWER, When::Picture, Act::Up(-1)),
     (&all::UP_IN_VIEWER, When::Picture, Act::Up(1)),
     (&all::NEXT_FILE_TOO, When::Still, Act::Go(Goal::Next)),
     (&all::PLAY_ANIMATION, When::Animation, Act::Play),
-    (&all::FIRST_FILE, When::Picture, Act::Go(Goal::First)),
-    (&all::LAST_FILE, When::Picture, Act::Go(Goal::Last)),
+    (&all::FIRST_FILE, When::Looking, Act::Go(Goal::First)),
+    (&all::LAST_FILE, When::Looking, Act::Go(Goal::Last)),
     (&all::PREVIOUS_FRAME, When::Animation, Act::Frame(-1)),
     (&all::NEXT_FRAME, When::Animation, Act::Frame(1)),
     (&all::LOOP_ANIMATION, When::Moving, Act::Loop),
@@ -63,11 +73,19 @@ pub const KEYS: &[(&BuiltinKey, When, Act)] = &[
     (&all::COPY_FILE_PATH, When::Always, Act::CopyPath),
     (&all::OPEN_FILE, When::Always, Act::Open),
     (&all::SHOW_IN_FOLDER, When::Always, Act::ShowInFolder),
-    (&all::RENAME_SHOWN, When::Always, Act::Rename),
-    (&all::DELETE_SHOWN, When::Always, Act::Delete),
-    (&all::UNDO_SHOWN, When::Always, Act::Undo),
+    (&all::RENAME_SHOWN, When::Viewing, Act::Rename),
+    (&all::DELETE_SHOWN, When::Viewing, Act::Delete),
+    (&all::UNDO_SHOWN, When::Viewing, Act::Undo),
     (&all::CLOSE_VIEWER, When::Always, Act::Close),
     (&all::LEAVE_VIEWER, When::Always, Act::Back),
+    (&all::EDIT_PICTURE, When::Still, Act::Edit),
+    (&all::CROP_PICTURE, When::Editing, Act::Editor(EditAct::Crop)),
+    (&all::APPLY_CROP, When::Editing, Act::Editor(EditAct::Apply)),
+    (&all::SAVE_PICTURE, When::Editing, Act::Editor(EditAct::Save(SaveAct::Version))),
+    (&all::SAVE_PICTURE_AS, When::Editing, Act::Editor(EditAct::Save(SaveAct::Elsewhere))),
+    (&all::UNDO_PICTURE, When::Editing, Act::Editor(EditAct::Undo)),
+    (&all::REDO_PICTURE, When::Editing, Act::Editor(EditAct::Redo)),
+    (&all::REDO_PICTURE_TOO, When::Editing, Act::Editor(EditAct::Redo)),
 ];
 
 /// What was pressed, with exactly these modifiers.
@@ -108,7 +126,7 @@ mod tests {
     fn every_key_does_one_thing() {
         for (index, (key, when, _)) in KEYS.iter().enumerate() {
             let clash = KEYS[index + 1..].iter().find(|(other, at, _)| {
-                let mut all = [When::Still, When::Animation, When::Clip].into_iter();
+                let mut all = [When::Still, When::Animation, When::Clip, When::Editing].into_iter();
                 let together = all.any(|now| when.is_on(now) && at.is_on(now));
                 together && other.shortcut() == key.shortcut()
             });
@@ -148,9 +166,24 @@ mod tests {
 
     #[test]
     fn the_viewer_has_the_keys_of_the_list_and_no_others() {
-        for key in all::ALL.iter().filter(|key| key.place == Where::Viewer) {
+        let is_ours = |key: &BuiltinKey| matches!(key.place, Where::Viewer | Where::PictureEditor);
+        for key in all::ALL.iter().filter(|key| is_ours(key)) {
             assert!(KEYS.iter().any(|(own, ..)| own == key), "{}", key.keys);
         }
-        assert!(KEYS.iter().all(|(key, ..)| key.place == Where::Viewer));
+        for (key, when, _) in KEYS {
+            assert!(is_ours(key));
+            let is_of_editor = key.place == Where::PictureEditor;
+            assert_eq!(is_of_editor, *when == When::Editing, "{}", key.keys);
+        }
+    }
+
+    #[test]
+    fn nothing_is_done_to_a_file_while_it_is_edited() {
+        let editing = |key: &'static str| pressed(&Keystroke::parse(key).unwrap(), When::Editing);
+        for key in ["delete", "f2", "pagedown", "pageup", "home", "end", "space"] {
+            assert_eq!(editing(key), None, "{key}");
+        }
+        let undo = editing(crate::mod_key!("z"));
+        assert_eq!(undo, Some(Act::Editor(EditAct::Undo)));
     }
 }

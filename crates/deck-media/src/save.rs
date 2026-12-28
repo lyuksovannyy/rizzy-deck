@@ -14,6 +14,9 @@ use std::io;
 use std::path::{Path, PathBuf};
 use tempfile::TempPath;
 
+/// A finished file without a name, which is gone if nobody gives it one.
+pub type NewFile = TempPath;
+
 /// Why something was not saved. What was there is still there.
 #[derive(Debug, thiserror::Error)]
 pub enum SaveError {
@@ -141,7 +144,7 @@ pub fn save_version(
     });
     let doc = version.map_err(StoreError::File).and_then(|version| {
         store.update(original, |doc| {
-            doc.content = content.clone();
+            doc.count_from(content);
             // What was changed since then is a draft still, and goes on from the version.
             if doc.draft.as_ref() == Some(edit) {
                 doc.draft = None;
@@ -259,6 +262,31 @@ impl Replaced {
         }
         Ok(old.restore_over()?)
     }
+}
+
+/// Puts a finished file where the user wants it, which may be read by those who may read `like`. If another file is
+/// there, it is replaced, and goes into the trash. `Ok(None)` if there was none.
+pub fn save_elsewhere(
+    new: TempPath,
+    target: &Path,
+    like: &Path,
+    trash: &dyn Trash,
+    may_lose: bool,
+) -> Result<Option<Replaced>, SaveError> {
+    if target.symlink_metadata().is_ok() {
+        let replacing = Replacing {
+            target,
+            expected: None,
+            trash,
+            may_lose,
+        };
+        return replacing.with(new).map(Some);
+    }
+    permit_as(&new, like)?;
+    // Another one may have come just now.
+    (new.persist_noclobber(target)).map_err(|error| read_only(error.error))?;
+    sync_folder(folder_of(target));
+    Ok(None)
 }
 
 /// Notes that the original or a version of it was replaced, and returns what was known before, for
@@ -687,5 +715,40 @@ mod tests {
         let (doc, _) = desk.store.owner_of(&second).unwrap().unwrap();
         assert_eq!((doc.draft, &doc.versions[0].edit), (None, &Some(edit(0.2))));
         assert_eq!(read(&file), "old");
+    }
+
+    #[test]
+    fn a_file_that_is_in_the_way_goes_into_the_trash() {
+        let desk = desk();
+        let at = |name: &str| desk.root.path().join("photos").join(name);
+        std::fs::write(at("a.png"), "photo").unwrap();
+        let save = |trash: &dyn Trash, words: &str, may_lose| {
+            let write = |file: &mut File| file.write_all(words.as_bytes());
+            let new = write_beside(&at("b.png"), write, |_| Ok(())).unwrap();
+            save_elsewhere(new, &at("b.png"), &at("a.png"), trash, may_lose)
+        };
+        let read = || std::fs::read_to_string(at("b.png")).unwrap();
+        assert!(save(&desk.moves, "one", false).unwrap().is_none());
+        assert_eq!(read(), "one");
+        let replaced = save(&desk.moves, "two", false).unwrap().unwrap();
+        assert_eq!(read(), "two");
+        replaced.undo(&desk.moves, false).unwrap();
+        assert_eq!(read(), "one");
+        let refused = save(&NoTrash, "three", false);
+        assert!(matches!(refused, Err(SaveError::NoTrash)));
+        assert_eq!(read(), "one");
+        assert!(
+            save(&NoTrash, "three", true)
+                .unwrap()
+                .unwrap()
+                .old
+                .is_none()
+        );
+        assert_eq!(read(), "three");
+        assert_eq!(
+            at("").read_dir().unwrap().count(),
+            2,
+            "nothing is left over"
+        );
     }
 }

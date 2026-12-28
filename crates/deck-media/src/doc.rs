@@ -59,6 +59,15 @@ impl ContentId {
         })
     }
 
+    /// Whether both are about the same content, as far as they say. Another date alone is no other content.
+    pub fn is_same(&self, other: &Self) -> bool {
+        self.bytes == other.bytes
+            && match (&self.sha256, &other.sha256) {
+                (Some(own), Some(other)) => own == other,
+                _ => self.modified.is_some() && self.modified == other.modified,
+            }
+    }
+
     /// Whether the file still has the content that this is about. It is read only if its date is another one. Without
     /// a hash to compare with, another date means another content.
     pub fn is_still(&self, file: &Path) -> io::Result<bool> {
@@ -165,6 +174,26 @@ impl EditDoc {
         self.versions.iter().find(|it| it.path.0 == file)
     }
 
+    /// Edits count from this content from now on. If it is another one, those that are there count from pixels that
+    /// are gone.
+    pub fn count_from(&mut self, content: &ContentId) {
+        if !self.content.is_same(content) {
+            self.replaced(content.clone());
+        }
+        self.content = content.clone();
+    }
+
+    /// What is not saved is this from now on, counted from this content and begun with this version.
+    pub fn set_draft(&mut self, content: &ContentId, base: Option<u32>, edit: &FileEdit) {
+        self.count_from(content);
+        self.base = base.filter(|number| self.version(*number).is_some());
+        let saved = self
+            .base
+            .and_then(|number| self.version(number)?.edit.as_ref());
+        let is_saved = saved.map_or(edit.is_empty(), |saved| saved == edit);
+        self.draft = (!is_saved).then(|| edit.clone());
+    }
+
     /// The original was replaced: every edit counts from pixels that are gone.
     pub fn replaced(&mut self, content: ContentId) {
         self.content = content;
@@ -221,5 +250,46 @@ mod tests {
         assert!(!whole.is_still(&file).unwrap() && !quick.is_still(&file).unwrap());
         std::fs::remove_file(&file).unwrap();
         assert!(whole.is_still(&file).is_err());
+    }
+
+    fn brighter(brightness: f32) -> FileEdit {
+        let mut edit = PictureEdit::default();
+        edit.look.brightness = brightness;
+        FileEdit::Picture(edit)
+    }
+
+    #[test]
+    fn edits_count_only_from_the_pixels_they_were_made_of() {
+        let id = |hash: &str, modified| ContentId {
+            bytes: 9,
+            modified: Some(modified),
+            sha256: Some(hash.to_owned()),
+        };
+        let mut doc = EditDoc::new(Path::new("/a.png"), id("one", 1));
+        doc.versions.push(FileVersion {
+            number: 2,
+            path: AnyPath("/a v2.png".into()),
+            content: id("two", 5),
+            created_unix_ms: 0,
+            edit: Some(brighter(0.5)),
+        });
+        doc.set_draft(&id("one", 1), Some(2), &brighter(0.1));
+        assert_eq!((&doc.draft, doc.base), (&Some(brighter(0.1)), Some(2)));
+        // Back at what was saved, nothing is unsaved.
+        doc.set_draft(&id("one", 1), Some(2), &brighter(0.5));
+        assert_eq!((&doc.draft, doc.base), (&None, Some(2)));
+        let nothing = FileEdit::Picture(PictureEdit::default());
+        doc.set_draft(&id("one", 1), None, &nothing);
+        assert_eq!((&doc.draft, doc.base), (&None, None));
+        // The original again is something else than the version.
+        doc.set_draft(&id("one", 1), Some(2), &nothing);
+        assert!(doc.draft.is_some());
+        // Only touched.
+        doc.set_draft(&id("one", 7), None, &brighter(0.1));
+        assert!(doc.versions[0].edit.is_some());
+        doc.set_draft(&id("other", 7), Some(2), &brighter(0.1));
+        assert!(doc.versions[0].edit.is_none());
+        assert_eq!(doc.draft, Some(brighter(0.1)));
+        assert_eq!(doc.content, id("other", 7));
     }
 }

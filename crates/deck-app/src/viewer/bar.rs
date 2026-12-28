@@ -214,7 +214,8 @@ impl ViewerView {
     /// The buttons for a picture.
     fn render_buttons(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let mut parts: Vec<AnyElement> = Vec::new();
-        if self.count() > 1 {
+        let is_editing = self.is_editing();
+        if self.count() > 1 && !is_editing {
             parts.extend(self.next_buttons(cx));
             parts.push(gap());
         }
@@ -234,8 +235,11 @@ impl ViewerView {
             parts.push(self.render_sizes(cx).into_any_element());
             parts.push(larger.into_any_element());
             parts.push(gap());
-            parts.extend(self.turn_buttons(cx));
-            parts.push(gap());
+            // While it is edited they are beside the picture.
+            if !is_editing {
+                parts.extend(self.turn_buttons(cx));
+                parts.push(gap());
+            }
         }
         parts.push(self.full_screen_button(cx));
         parts

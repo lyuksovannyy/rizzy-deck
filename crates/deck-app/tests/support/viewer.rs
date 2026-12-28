@@ -5,6 +5,7 @@ use deck_clipboard::content::PNG;
 use deck_core::flume;
 use deck_recorder::takes::fake::FakeFile;
 use gpui_kit::base::Root;
+use gpui_kit::component::WindowExt as _;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{
     AnyWindowHandle, App, AppContext as _, Entity, ScrollDelta, TestAppContext, Window,
@@ -299,4 +300,65 @@ pub fn gif(times: &[u32]) -> Vec<u8> {
     }
     drop(encoder);
     data
+}
+
+impl Stage<'_> {
+    pub fn names(&self) -> Vec<String> {
+        let files = self.folder.path().join("pictures").read_dir().unwrap();
+        let names = files.map(|file| file.unwrap().file_name().into_string().unwrap());
+        let mut names: Vec<_> = names.collect();
+        names.sort();
+        names
+    }
+
+    pub fn until_named(&mut self, viewer: &Viewer, name: &str) {
+        let view = viewer.0.clone();
+        self.until(name, |cx| {
+            view.read_with(cx, |view, _| {
+                let now = view.file().and_then(|file| file.file_name());
+                now.map_or(name.is_empty(), |now| now == name)
+            })
+        });
+        self.read(viewer);
+    }
+
+    pub fn until_said(&mut self, viewer: &Viewer, words: &str) {
+        for _ in 0..500 {
+            let said = self.says(viewer, "viewer-note");
+            if said.as_ref().is_some_and(|said| said.contains(words)) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+            self.cx.run_until_parked();
+        }
+        panic!("{words}: {:?}", self.says(viewer, "viewer-note"));
+    }
+
+    /// Waits until a dialog is not even fading any more.
+    pub fn until_closed(&mut self, viewer: &Viewer) {
+        assert!(!self.has_dialog(viewer));
+        let window = viewer.1;
+        self.until("the end of the dialog", |cx| {
+            let gone = cx.update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                window.try_find("ok").is_none()
+            });
+            gone.unwrap()
+        });
+    }
+
+    pub fn has_dialog(&mut self, viewer: &Viewer) -> bool {
+        self.act(viewer.1, |window, cx| window.has_active_dialog(cx))
+    }
+}
+
+/// Makes a folder that of a recording with this file.
+pub fn manifest(folder: &std::path::Path, file: &str) {
+    let text = format!(
+        r#"{{ "kind": "recording", "date": "2026-12-26", "created_unix_ms": 1, "duration_ms": 1,
+        "full_audio": null,
+        "tracks": [{{ "id": "a", "kind": "stream_video", "label": "", "user_id": null,
+        "file": "{file}", "start_offset_ms": 0, "duration_ms": 1, "bytes": 1 }}] }}"#
+    );
+    std::fs::write(folder.join("manifest.json"), text).unwrap();
 }

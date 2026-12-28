@@ -7,15 +7,23 @@ use super::diagnostics::{Diagnostic, Diagnostics};
 use super::state::{ServiceId, lock};
 use deck_core::paths::Paths;
 use deck_core::serde_json::Value;
+use deck_media::edit::{Part, PictureEdit, render};
+use deck_media::save::{
+    NewFile, Replaced, Replacing, SaveError, note_replaced, save_elsewhere, save_version,
+    unnote_replaced, write_beside,
+};
 use deck_media::store::real_path;
 use deck_media::trash::{NoTrash, Trash, TrashError, Trashed};
-use deck_media::{EditDoc, EditStore, StoreError, names};
+use deck_media::write::{Format, Keep, Original, Output, QUALITY, check, encode};
+use deck_media::{ContentId, EditDoc, EditStore, FileEdit, FileVersion, StoreError, names};
 use deck_recorder::MANIFEST_FILE;
 use deck_recorder::takes::{VERSION_FILE, VERSIONS_FOLDER, inside};
-use std::io;
+use std::collections::HashMap;
+use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 /// How long quitting waits for a file that is being written. A large picture takes a few seconds.
 const STOP_LIMIT: Duration = Duration::from_secs(60);
@@ -30,6 +38,9 @@ struct Inner {
     /// How many files are being written, moved or renamed.
     busy: Mutex<usize>,
     done: Condvar,
+    /// The last turn in which something was written about what is changed and not saved.
+    drafts: Mutex<HashMap<PathBuf, u64>>,
+    turns: AtomicU64,
 }
 
 /// Changes to the files of the user. Clones share it; any thread may use it.
@@ -57,6 +68,117 @@ pub struct Known {
     pub version: Option<u32>,
     /// A newer version of the application has edited it. This one keeps its hands off.
     pub is_newer: bool,
+    /// Something about it is changed and not saved.
+    pub has_draft: bool,
+    /// The versions that are there, the newest one first and the original last. None if there is only that.
+    pub versions: Vec<KnownVersion>,
+}
+
+/// One of the versions of a file, or the original.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KnownVersion {
+    /// Its number. `None` for the original.
+    pub number: Option<u32>,
+    /// Where it is.
+    pub file: PathBuf,
+    /// When it was saved, in milliseconds since 1970.
+    pub saved_unix_ms: u64,
+    /// How long it is.
+    pub bytes: u64,
+}
+
+/// What an edit of a file is about.
+#[derive(Debug, Clone)]
+pub struct EditTarget {
+    /// The file with the pixels that the edits count from.
+    pub original: PathBuf,
+    /// The version whose edits it begins with.
+    pub version: Option<u32>,
+    /// What is kept about the original.
+    pub doc: Option<EditDoc>,
+}
+
+/// Where a changed picture goes.
+#[derive(Debug, Clone)]
+pub enum SaveTo {
+    /// Beside the original, with the next number.
+    Version,
+    /// Over the original, or over the version that the edit began with.
+    InPlace,
+    /// Where the user wants it.
+    Elsewhere {
+        /// The file, which may be there.
+        file: PathBuf,
+        /// What it is to be like.
+        output: Output,
+    },
+}
+
+/// A changed picture to be saved.
+#[derive(Clone)]
+pub struct SaveJob {
+    /// The file with the original pixels.
+    pub original: PathBuf,
+    /// What was read from it.
+    pub source: Arc<Original>,
+    /// What is changed.
+    pub edit: PictureEdit,
+    /// The version that the edit began with.
+    pub base: Option<u32>,
+    /// Where it goes.
+    pub to: SaveTo,
+    /// From [`Edits::take_turn`], when it was asked for.
+    pub turn: u64,
+    /// The user has agreed that a file that another program has changed is replaced.
+    pub may_replace_changed: bool,
+    /// The user has agreed that the old file is gone for good.
+    pub may_lose: bool,
+}
+
+/// A picture that was saved.
+#[derive(Debug, Clone)]
+pub struct Saved {
+    /// Where it is.
+    pub file: PathBuf,
+    /// In which format.
+    pub format: Format,
+    /// Its number, if it is a new version.
+    pub number: Option<u32>,
+    /// What it replaced.
+    pub replaced: Option<Undo>,
+    /// Whether that was the file that is edited, so that the edits are in its pixels now.
+    pub is_in_place: bool,
+    /// Why the application does not know about it next time.
+    pub problem: Option<String>,
+}
+
+/// The way back after a file was replaced.
+#[derive(Debug, Clone)]
+pub struct Undo {
+    /// The files.
+    pub replaced: Replaced,
+    /// What was known about it.
+    pub before: Option<EditDoc>,
+}
+
+/// Why a picture was not saved.
+#[derive(Debug, thiserror::Error)]
+pub enum NotSaved {
+    /// The file could not be written or put in its place.
+    #[error("{0}")]
+    Save(#[from] SaveError),
+    /// The format cannot have it.
+    #[error("{0}")]
+    Encode(#[from] image::ImageError),
+    /// The file that is to be replaced is one of a recording.
+    #[error("this file belongs to a recording")]
+    OfRecording,
+    /// The file has more pictures than the one that is edited.
+    #[error("the file has {0} pages, and only the first one would be left")]
+    Pages(u32),
+    /// The version that is to be replaced is not known any more.
+    #[error("the version is not there any more")]
+    Gone,
 }
 
 impl Edits {
@@ -71,6 +193,8 @@ impl Edits {
             trash: Mutex::new(Arc::new(NoTrash)),
             busy: Mutex::default(),
             done: Condvar::new(),
+            drafts: Mutex::default(),
+            turns: AtomicU64::new(0),
         }))
     }
 
@@ -160,6 +284,13 @@ impl Edits {
         let owner = self.0.store.owner_of(&file);
         match owner {
             Ok(Some((doc, number))) => {
+                known.versions = versions_of(&doc);
+                known.has_draft = match doc.version(number).map(|it| &it.edit) {
+                    Some(Some(_)) => doc.base == Some(number) && doc.draft.is_some(),
+                    // It is edited as a file of its own then.
+                    _ => (self.0.store.get(&file).ok().flatten())
+                        .is_some_and(|doc| doc.draft.is_some()),
+                };
                 known.doc = Some(doc);
                 known.version = Some(number);
                 return known;
@@ -168,12 +299,245 @@ impl Edits {
             Err(error) => known.is_newer = matches!(error, StoreError::Newer),
         }
         match self.0.store.get(&file) {
-            Ok(doc) => known.doc = doc,
+            Ok(Some(doc)) => {
+                known.versions = versions_of(&doc);
+                known.has_draft = doc.draft.is_some();
+                known.doc = Some(doc);
+            }
+            Ok(None) => {}
             Err(StoreError::Newer) => known.is_newer = true,
             Err(error) => log::warn!("what is known about a file cannot be read: {error}"),
         }
         known
     }
+
+    // Editing
+
+    /// What an edit of this file is about: the original, if the file is a version whose edits still count from it.
+    /// Otherwise the file is an original itself.
+    pub fn target_of(&self, file: &Path) -> Result<EditTarget, StoreError> {
+        let file = real_path(file).map_err(StoreError::File)?;
+        if let Some((doc, number)) = self.0.store.owner_of(&file)? {
+            let has_edit = doc.version(number).is_some_and(|it| it.edit.is_some());
+            if has_edit && doc.content.is_still(&doc.path.0).unwrap_or(false) {
+                return Ok(EditTarget {
+                    original: doc.path.0.clone(),
+                    version: Some(number),
+                    doc: Some(doc),
+                });
+            }
+        }
+        Ok(EditTarget {
+            doc: self.0.store.get(&file)?,
+            original: file,
+            version: None,
+        })
+    }
+
+    /// The place of something that is about to be written among everything else about the same file. What is asked for
+    /// later counts, whichever thread is faster.
+    pub fn take_turn(&self) -> u64 {
+        self.0.turns.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Keeps what is changed and not saved.
+    pub fn keep_draft(
+        &self,
+        turn: u64,
+        original: &Path,
+        content: &ContentId,
+        base: Option<u32>,
+        edit: PictureEdit,
+    ) -> Result<(), StoreError> {
+        let mut last = lock(&self.0.drafts);
+        if last.get(original).is_some_and(|last| *last > turn) {
+            return Ok(());
+        }
+        last.insert(original.to_owned(), turn);
+        let edit = FileEdit::Picture(edit);
+        (self.0.store).update(original, |doc| doc.set_draft(content, base, &edit))?;
+        Ok(())
+    }
+
+    /// Makes the changed picture and saves it. Whatever goes wrong, no file is lost.
+    pub fn save(&self, job: &SaveJob) -> Result<Saved, NotSaved> {
+        let SaveJob {
+            original, source, ..
+        } = job;
+        let usual = |format| Output {
+            format,
+            quality: QUALITY,
+            keep: Keep::All,
+        };
+        let edit = FileEdit::Picture(job.edit);
+        let store = &self.0.store;
+        // If it is not kept, saving says so later.
+        let _ = self.keep_draft(job.turn, original, &source.content, job.base, job.edit);
+        let (file, output, over) = match &job.to {
+            SaveTo::Version => {
+                let output = usual(source.format());
+                let new = self.make(job, original, output)?;
+                let ending = ending(original, output.format);
+                let saved = save_version(store, original, &source.content, new, &ending, &edit)?;
+                return Ok(Saved {
+                    file: saved.file,
+                    format: output.format,
+                    number: Some(saved.number),
+                    replaced: None,
+                    is_in_place: false,
+                    problem: saved.doc.err().map(|error| error.to_string()),
+                });
+            }
+            SaveTo::InPlace => {
+                let over = Over::of(store, original, job.base)?;
+                let file = over.file(original);
+                let format = match over.0 {
+                    None => source.notes.format,
+                    Some(_) => Format::by_name(&file),
+                };
+                (file, usual(format.unwrap_or(source.format())), Some(over))
+            }
+            SaveTo::Elsewhere { file, output } => {
+                // The file itself, or one of its versions, however it was chosen.
+                let real = real_path(file).map_err(SaveError::Io)?;
+                let version = match real == *original {
+                    true => Some(None),
+                    false => (store.owner_of(&real).ok().flatten())
+                        .filter(|(doc, _)| doc.path.0 == *original)
+                        .map(|(_, number)| Some(number)),
+                };
+                let over = version.map(|version| Over::of(store, original, version));
+                (file.clone(), *output, over.transpose()?)
+            }
+        };
+        if recording_of(&file).is_some() {
+            return Err(NotSaved::OfRecording);
+        }
+        let is_original = over.as_ref().is_some_and(|over| over.0.is_none());
+        if is_original && source.notes.pages > 1 {
+            return Err(NotSaved::Pages(source.notes.pages));
+        }
+        let new = self.make(job, &file, output)?;
+        let trash = self.trash();
+        let mut saved = Saved {
+            file: file.clone(),
+            format: output.format,
+            number: None,
+            replaced: None,
+            is_in_place: over.is_some(),
+            problem: None,
+        };
+        let Some(over) = over else {
+            let replaced = save_elsewhere(new, &file, original, &*trash, job.may_lose)?;
+            saved.replaced = replaced.map(|replaced| Undo {
+                replaced,
+                before: None,
+            });
+            return Ok(saved);
+        };
+        let expected = match &over.0 {
+            Some(version) => &version.content,
+            None => &source.content,
+        };
+        let replacing = Replacing {
+            target: &file,
+            expected: (!job.may_replace_changed).then_some(expected),
+            trash: &*trash,
+            may_lose: job.may_lose,
+        };
+        let replaced = replacing.with(new)?;
+        let number = over.0.map(|version| version.number);
+        let noted = note_replaced(store, original, number, &replaced.content, &edit);
+        let before = match noted {
+            Ok(before) => Some(before),
+            Err(error) => {
+                saved.problem = Some(error.to_string());
+                None
+            }
+        };
+        saved.replaced = Some(Undo { replaced, before });
+        Ok(saved)
+    }
+
+    /// Writes the changed picture beside where it goes.
+    fn make(&self, job: &SaveJob, target: &Path, output: Output) -> Result<NewFile, NotSaved> {
+        let source = &job.source;
+        let whole = source.pixels.dimensions();
+        let pixels = render(&source.pixels, whole, &job.edit, Part::Result);
+        let size = pixels.dimensions();
+        let data = encode(pixels, &source.notes, output)?;
+        let write = |file: &mut std::fs::File| file.write_all(&data);
+        Ok(write_beside(target, write, |file| check(file, size))?)
+    }
+
+    /// Brings back a file that was replaced, and what was known about it. If another program has
+    /// [changed](SaveError::Changed) the new one, that needs `anyway`.
+    pub fn undo_replaced(&self, undo: &Undo, anyway: bool) -> Result<(), SaveError> {
+        undo.replaced.undo(&*self.trash(), anyway)?;
+        if let Some(before) = &undo.before
+            && let Err(error) = unnote_replaced(&self.0.store, before)
+        {
+            log::warn!("what was changed about a file did not come back with it: {error}");
+        }
+        Ok(())
+    }
+}
+
+/// The version that is replaced, or `None` for the original.
+struct Over(Option<FileVersion>);
+
+impl Over {
+    fn of(store: &EditStore, original: &Path, number: Option<u32>) -> Result<Self, NotSaved> {
+        let Some(number) = number else {
+            return Ok(Self(None));
+        };
+        let doc = store.get(original).ok().flatten();
+        let version = doc.and_then(|doc| doc.version(number).cloned());
+        Ok(Self(Some(version.ok_or(NotSaved::Gone)?)))
+    }
+
+    fn file(&self, original: &Path) -> PathBuf {
+        let version = self.0.as_ref();
+        version.map_or_else(|| original.to_owned(), |version| version.path.0.clone())
+    }
+}
+
+/// The ending of a version: that of the original, if it is one of the format.
+fn ending(original: &Path, format: Format) -> String {
+    let own = original.extension().and_then(|ending| ending.to_str());
+    match own {
+        Some(own) if Format::by_name(original) == Some(format) => own.to_owned(),
+        _ => format.ending().to_owned(),
+    }
+}
+
+/// Those that are there and that nobody else has changed.
+fn versions_of(doc: &EditDoc) -> Vec<KnownVersion> {
+    let of_version = |version: &FileVersion| {
+        let file = &version.path.0;
+        let is_it = version.content.is_still(file).unwrap_or(false);
+        is_it.then(|| KnownVersion {
+            number: Some(version.number),
+            file: file.clone(),
+            saved_unix_ms: version.created_unix_ms,
+            bytes: version.content.bytes,
+        })
+    };
+    let mut versions: Vec<_> = doc.versions.iter().rev().filter_map(of_version).collect();
+    if versions.is_empty() {
+        return versions;
+    }
+    if let Ok(about) = doc.path.0.metadata() {
+        let since = about.modified().ok();
+        let since = since.and_then(|time| time.duration_since(UNIX_EPOCH).ok());
+        versions.push(KnownVersion {
+            number: None,
+            file: doc.path.0.clone(),
+            saved_unix_ms: since.unwrap_or_default().as_millis() as u64,
+            bytes: about.len(),
+        });
+    }
+    versions
 }
 
 /// Why a file was not renamed. It has its old name.

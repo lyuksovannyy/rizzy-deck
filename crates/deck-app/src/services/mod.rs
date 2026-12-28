@@ -90,7 +90,10 @@ pub(crate) use deliver::deliver_fixed;
 pub use deliver::{Delivery, deliver};
 pub use diagnostics::{Diagnostic, Diagnostics, Severity};
 pub use discord_channels::DiscordChannels;
-pub use edits::{Busy, Edits, Known, RenameError};
+pub use edits::{
+    Busy, EditTarget, Edits, Known, KnownVersion, NotSaved, RenameError, SaveJob, SaveTo, Saved,
+    Undo,
+};
 pub use emoji::{Emoji, EmojiSettings, StyleRows};
 pub use experimental::ExperimentalSettings;
 pub use exports::{Export, ExportId, ExportState, ExportWork, Exports};

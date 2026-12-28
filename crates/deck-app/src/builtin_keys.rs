@@ -60,6 +60,8 @@ pub enum Where {
     TimelineEdge,
     /// In a window that shows a picture.
     Viewer,
+    /// There, while the picture is edited. The keys of the viewer work as well.
+    PictureEditor,
     /// On the page Radial Menus.
     Radial,
     /// On the edge of the panel there, which makes it wider.
@@ -110,7 +112,7 @@ impl Where {
             | Self::Editing
             | Self::OnText
             | Self::TimelineEdge => "Media",
-            Self::Viewer => "viewer",
+            Self::Viewer | Self::PictureEditor => "viewer",
             Self::Radial | Self::PanelEdge => "Radial Menus",
             Self::Ai => "AI",
             Self::Extensions => "Extensions",
@@ -435,6 +437,14 @@ builtin_keys! {
     UNDO_SHOWN: Viewer, "Mod+Z", "Undo";
     CLOSE_VIEWER: Viewer, "Mod+W", "Close window";
     LEAVE_VIEWER: Viewer, "Escape", "One step back";
+    EDIT_PICTURE: Viewer, "E", "Edit";
+    CROP_PICTURE: PictureEditor, "C", "Crop";
+    APPLY_CROP: PictureEditor, "Enter", "Apply the crop";
+    SAVE_PICTURE: PictureEditor, "Mod+S", "Save as a version";
+    SAVE_PICTURE_AS: PictureEditor, "Mod+Shift+S", "Save as";
+    UNDO_PICTURE: PictureEditor, "Mod+Z", "Undo";
+    REDO_PICTURE: PictureEditor, "Mod+Shift+Z", "Redo";
+    REDO_PICTURE_TOO: PictureEditor, "Mod+Y", "Redo";
 
     MOVE_ITEM_LEFT: Radial, "Alt+Left", "Move";
     MOVE_ITEM_RIGHT: Radial, "Alt+Right", "Move";

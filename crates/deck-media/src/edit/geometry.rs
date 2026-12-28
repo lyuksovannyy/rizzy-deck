@@ -108,6 +108,14 @@ impl Geometry {
         });
     }
 
+    /// Gives the new picture a size of its own.
+    pub fn set_size(&mut self, (width, height): (u32, u32), original: (u32, u32)) {
+        let area = self.area(original);
+        self.size = Some((width, height));
+        // Within its limits.
+        self.size = Some(self.size(original)).filter(|size| *size != (area.width, area.height));
+    }
+
     fn change(&mut self, original: (u32, u32), change: impl FnOnce(&mut Self)) {
         let before = self.area(original);
         change(self);
@@ -328,5 +336,16 @@ mod tests {
             (read.turn, read.area(SIZE)),
             (Turn::quarters(3), area(1, 2, 3, 4))
         );
+    }
+
+    #[test]
+    fn a_size_of_its_own_has_limits() {
+        let mut geometry = Geometry::default();
+        geometry.set_size((50, 40), (100, 80));
+        assert_eq!(geometry.size((100, 80)), (50, 40));
+        geometry.set_size((0, 1_000_000), (100, 80));
+        assert_eq!(geometry.size((100, 80)), (1, MOST_SIDE));
+        geometry.set_size((100, 80), (100, 80));
+        assert_eq!(geometry, Geometry::default());
     }
 }
