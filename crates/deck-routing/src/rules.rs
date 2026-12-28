@@ -290,6 +290,25 @@ impl RoutingRule {
         !pattern.is_empty() && pattern.chars().all(|c| c == '*')
     }
 
+    /// Whether a rule behind this one never decides anything, whatever plays: this one takes all of its
+    /// streams. That is only said where the two rules alone tell it, so `false` means nothing.
+    pub fn hides(&self, later: &RoutingRule) -> bool {
+        let both_move = self.mode == RouteMode::Move && later.mode == RouteMode::Move;
+        if !self.enabled || !both_move || self.direction != later.direction {
+            return false;
+        }
+        if self.is_for_all() && self.field == MatchField::App {
+            // A recorder of the screen is only for a rule that names it.
+            return self.direction == Direction::Playback || later.is_for_all();
+        }
+        let covers = self.field == later.field
+            || (self.field == MatchField::App
+                && matches!(later.field, MatchField::Name | MatchField::Binary));
+        let is_same = self.pattern.trim().to_lowercase() == later.pattern.trim().to_lowercase();
+        let takes_games = self.with_children || later.kind() != RuleKind::Launcher;
+        covers && is_same && takes_games
+    }
+
     /// Where to put this rule into a list, so that no rule of a wider kind hides it: before the first
     /// one of those, and behind everything else. The list itself may have any order.
     pub fn place_in(&self, rules: &[RoutingRule]) -> usize {
@@ -496,6 +515,36 @@ mod tests {
             ..RoutingRule::playback("*", DeviceRef::Default)
         };
         assert!(!off.matches(&*node));
+    }
+
+    #[test]
+    fn a_rule_can_hide_a_later_one() {
+        let rule = |pattern: &str| RoutingRule::playback(pattern, DeviceRef::Stream);
+        assert!(rule("Spotify").hides(&rule(" spotify ")));
+        assert!(rule("*").hides(&rule("Spotify")));
+        assert!(!rule("Spotify").hides(&rule("*")));
+        assert!(
+            !rule("Spot*").hides(&rule("Spotify")),
+            "not told by these alone"
+        );
+        let by_name = rule("Spotify").with_field(MatchField::Name);
+        assert!(rule("Spotify").hides(&by_name));
+        assert!(!by_name.hides(&rule("Spotify")));
+        // The games are left.
+        assert!(!rule("Steam").hides(&rule("Steam").with_children()));
+        assert!(rule("Steam").with_children().hides(&rule("Steam")));
+        // Copies add up, and what is off or about recordings is something else.
+        assert!(!rule("*").copying().hides(&rule("Spotify")));
+        assert!(!rule("*").hides(&rule("Spotify").copying()));
+        let recording = |pattern: &str| RoutingRule::recording(pattern, DeviceRef::Microphone);
+        assert!(!rule("*").hides(&recording("OBS")));
+        assert!(!recording("*").hides(&recording("OBS")));
+        assert!(recording("*").hides(&recording("*")));
+        let off = RoutingRule {
+            enabled: false,
+            ..rule("*")
+        };
+        assert!(!off.hides(&rule("Spotify")));
     }
 
     #[test]

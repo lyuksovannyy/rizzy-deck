@@ -167,8 +167,8 @@ struct Inner {
     devices: Arc<Mutex<Arc<DeviceMap>>>,
     /// How the routes are doing. Only held for a moment.
     seen: Mutex<Seen>,
-    /// See [`Router::why`]. Only held for a moment.
-    why: Mutex<Why>,
+    /// See [`Router::why`] and [`Router::moved`]. Only held for a moment.
+    why: Mutex<Reasons>,
     /// What the applications were started by. Held for the time it takes to ask the system, which is some
     /// milliseconds.
     families: Mutex<Families>,
@@ -194,6 +194,22 @@ struct Inner {
 
 type DeviceMap = BTreeMap<DeckDevice, VirtualDevice>;
 type Why = BTreeMap<NodeId, RuleOwner>;
+
+/// What has put the streams where they are.
+#[derive(Debug, Default, PartialEq)]
+struct Reasons {
+    rules: Why,
+    others: BTreeMap<NodeId, MovedBy>,
+}
+
+/// What comes before the rules when it is decided where a stream goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MovedBy {
+    /// An [`AudioRoute`] that takes the stream away from where it was.
+    Route,
+    /// Somebody has moved it, here or in the mixer of the system. That counts until the stream ends.
+    Hand,
+}
 
 /// The devices that are for use. Every change is there at once for those who do not wait for the
 /// router, so that nobody is given a device which is being removed.
@@ -530,7 +546,14 @@ impl Router {
     /// This is as of the last look at the graph and the configuration, which is a moment after either
     /// has changed. [`RouterEvent::WhyChanged`] says when to ask again.
     pub fn why(&self) -> BTreeMap<NodeId, RuleOwner> {
-        self.inner.why.lock().clone()
+        self.inner.why.lock().rules.clone()
+    }
+
+    /// The streams that something else than a rule has put where they are, as far as this router knows:
+    /// one that was moved in the mixer of the system and that no rule is about is not in here. No stream is
+    /// in [`Self::why`] as well. Returns at once, and [`RouterEvent::WhyChanged`] is for this, too.
+    pub fn moved(&self) -> BTreeMap<NodeId, MovedBy> {
+        self.inner.why.lock().others.clone()
     }
 
     /// What the applications that play or record now were started by, for
@@ -788,7 +811,7 @@ impl Inner {
             self.note(&mut state.failed, MANAGER, "route audio", error);
             self.tell_resolved(state);
             self.suspend_routes(&config);
-            self.show_why(Why::default());
+            self.show_why(Reasons::default());
             return state.errors(Vec::new());
         }
         state.failed.remove(MANAGER);
@@ -1343,21 +1366,30 @@ impl Inner {
 
     /// Says which rules have put the streams where they are, without those that something else has
     /// moved.
-    fn tell_why(&self, mut why: Why, state: &State) {
+    fn tell_why(&self, mut rules: Why, state: &State) {
         let by_process = self.backend.capabilities().moves_whole_process;
         let graph = self.backend.graph();
-        why.retain(|stream, _| {
-            // Where a move replaces the streams, there is another look at the new ones.
-            let Some(stream) = graph.node(*stream) else {
-                return false;
-            };
+        let mut others = BTreeMap::new();
+        for stream in graph.nodes.values() {
+            if stream.stream_direction().is_none() {
+                continue;
+            }
             let moved = state.moves.get(&self.key_of(stream, by_process));
-            moved.is_none_or(|m| !m.route && m.manual.is_none() && !m.is_overridden(stream))
-        });
-        self.show_why(why);
+            let by = moved.and_then(|moved| {
+                if moved.route {
+                    return Some(MovedBy::Route);
+                }
+                let by_hand = moved.manual.is_some() || moved.is_overridden(stream);
+                by_hand.then_some(MovedBy::Hand)
+            });
+            others.extend(by.map(|by| (stream.id, by)));
+        }
+        // Where a move replaces the streams, there is another look at the new ones.
+        rules.retain(|id, _| graph.node(*id).is_some() && !others.contains_key(id));
+        self.show_why(Reasons { rules, others });
     }
 
-    fn show_why(&self, why: Why) {
+    fn show_why(&self, why: Reasons) {
         let mut shown = self.why.lock();
         if *shown != why {
             *shown = why;
@@ -1926,7 +1958,7 @@ impl Inner {
         }
         let graph = self.backend.graph();
         self.show_routes(Seen::default());
-        self.show_why(Why::default());
+        self.show_why(Reasons::default());
         if graph.nodes.is_empty() {
             // The server is gone, and so is everything in it.
             return errors;

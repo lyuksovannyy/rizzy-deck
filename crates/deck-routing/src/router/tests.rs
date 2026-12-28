@@ -673,6 +673,8 @@ fn the_rule_that_moved_a_stream_is_known() {
     fake.move_stream(spotify, Some(speakers)).unwrap();
     router.reconcile();
     assert_eq!(router.why(), [(alarm, user(1))].into());
+    let by_hand = BTreeMap::from([(spotify, MovedBy::Hand)]);
+    assert_eq!(router.moved(), by_hand);
     fake.move_stream(spotify, Some(device)).unwrap();
     router.reconcile();
     assert_eq!(router.why(), both);
@@ -680,9 +682,11 @@ fn the_rule_that_moved_a_stream_is_known() {
     router.move_stream(spotify, Some(&music())).unwrap();
     router.reconcile();
     assert_eq!(router.why(), [(alarm, user(1))].into());
+    assert_eq!(router.moved(), by_hand);
     router.move_stream(spotify, None).unwrap();
     router.reconcile();
     assert_eq!(router.why(), both);
+    assert!(router.moved().is_empty());
 
     reconfigure(&router, |config| drop(config.rules.remove(0)));
     assert_eq!(router.why(), [(spotify, user(1)), (alarm, user(0))].into());

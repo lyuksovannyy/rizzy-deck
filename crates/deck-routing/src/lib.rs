@@ -122,7 +122,7 @@ pub use route::{
     RouteStatus,
 };
 pub use router::{
-    DirectRecorder, MicrophoneMute, MicrophoneState, RealMicrophone, Router, RouterEvent,
+    DirectRecorder, MicrophoneMute, MicrophoneState, MovedBy, RealMicrophone, Router, RouterEvent,
     RouterOptions, SystemMicrophone,
 };
 pub use rules::{
