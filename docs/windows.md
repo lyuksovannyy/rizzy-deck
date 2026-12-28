@@ -62,6 +62,10 @@ to the destination, which adds some tens of milliseconds, and only while the dec
 - The strip App Router in the Mixer has one level and mute for all routes. The deck applies them where it plays
   each route, so they work without a cable. To try: move that fader with a program on a second output, then mute
   it, start the deck again, and hear nothing until the strip is unmuted.
+- The effects of that strip are for every route. The deck applies them between the volume of the route and the
+  level of the strip, so they need nothing and add no delay but their own. The microphone that a program keeps
+  besides has none of them. To try: add a delay with that program playing, hear the echo on the second output and
+  not on the first, switch the effects off and on without a gap, and mute the strip while an echo sounds.
 
 ## Rules for applications
 

@@ -747,6 +747,15 @@ fn routes(folder: &Path, out: &Path) -> Result<()> {
 /// The strip that all routes have in the Mixer: standing and lying, and what the page of the routes says
 /// while it is muted. `window` has that page.
 fn router_strip(studio: &mut Studio, window: AnyWindowHandle) -> Result<()> {
+    let routes = studio.app.services.audio.routes_channel();
+    let routes = routes.ok_or("the routes have no channel")?;
+    let target = ChainTarget::Channel(routes);
+    studio.app.services.audio.with_chain(target, |chain| {
+        chain.add(CompressorParams::default())?;
+        chain.add(EffectKind::Delay.default_config())
+    })??;
+    // The way through them takes a moment.
+    studio.wait(Duration::from_millis(3000));
     for (size, name) in [
         (WINDOW, "routes"),
         (size(px(406.0), px(1100.0)), "routes-narrow"),
@@ -756,9 +765,13 @@ fn router_strip(studio: &mut Studio, window: AnyWindowHandle) -> Result<()> {
         studio.shoot(window, name)?;
         studio.close(window)?;
     }
+    let (page, effects) = studio.window(WINDOW)?;
+    studio.open_effects(&page, effects, target)?;
+    studio.wait(Duration::from_millis(1500));
+    studio.shoot(effects, "routes-effects")?;
+    studio.close(effects)?;
+    (studio.app.services.audio).with_chain(target, |chain| chain.replace_all(&[]))??;
     let mixer = studio.app.services.audio.mixer()?;
-    let routes = studio.app.services.audio.routes_channel();
-    let routes = routes.ok_or("the routes have no channel")?;
     mixer.set_muted(routes, true)?;
     studio.wait(Duration::from_millis(300));
     studio.shoot(window, "app-router-routes-muted")?;
