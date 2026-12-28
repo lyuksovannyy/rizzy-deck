@@ -337,6 +337,7 @@ impl Playback {
                     file: part.file.clone(),
                     stream: part.stream,
                     file_start: part.file_start,
+                    origin: part.origin,
                 };
                 let ask = SoundAsk {
                     at: part.file_start,

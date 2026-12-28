@@ -12,10 +12,15 @@
 //!   on at the time asked for. For sounds, it cuts at the wrong place in a file that does not begin at zero:
 //!   it adds the start of the file to the time. Instead everything from the key frame on is decoded, and the
 //!   filters `fps` and `aresample` drop what is too early. The latter leaves up to a millisecond as it is.
+//! - MPEG-TS and MPEG-PS have no list of their key frames. There ffmpeg goes to about the time asked for, wherever
+//!   that is, and the first picture that comes out is a later one. So [`FfmpegMedia::before_key`] looks for a key
+//!   frame first, further and further back.
+//! - Files of others may begin at any time ([`Part::origin`](super::Part::origin)). `-itsoffset` takes that away from
+//!   all their timestamps right after they are read, but not from the time to go to.
 
 use super::media::{
-    Halt, KeyAsk, Media, PictureAsk, PictureInfo, PictureStream, Probe, SoundAsk, SoundStream,
-    Stopper,
+    About, AboutSound, Halt, KeyAsk, Media, PictureAsk, PictureInfo, PictureStream, Probe,
+    SoundAsk, SoundStream, Stopper,
 };
 use super::sound::{SOUND_RATE, frame_at};
 use crate::compositor::BufferPool;
@@ -60,6 +65,25 @@ const BATCH: usize = 10;
 /// Decoders of compressed sound need some of it before the first sample is right: their blocks overlap, and some
 /// remember more than that.
 pub(super) const WARM_UP: Duration = Duration::from_secs(1);
+/// How far before a time a key frame is looked for in a file without a list of them. If there is none in the last
+/// of these, the file is read from its start.
+const KEYS_WITHIN: [Duration; 3] = [
+    Duration::from_secs(3),
+    Duration::from_secs(15),
+    Duration::from_secs(90),
+];
+/// How long that may take each time. It reads no more than that part of the file, without decoding it.
+const KEYS_LIMIT: Duration = Duration::from_secs(10);
+/// How much further back than it is to be sure of something in such a file: a second of a film and more is stored
+/// before the sound that belongs to it, and the other way round.
+const ROUGHLY: Duration = Duration::from_secs(2);
+/// What a file may open: nothing from the network, which a list of addresses in the place of a film would.
+const MAY_OPEN: [&str; 2] = ["-protocol_whitelist", "file,pipe"];
+/// The first picture and the start of a file are the same moment, unless they are this far apart. Then something is
+/// heard first, or there are pictures that are not meant to be seen.
+const TOGETHER: Duration = Duration::from_millis(500);
+/// Sound that begins this late has a gap at its start, and does not count from another time.
+const LATE_START: Duration = Duration::from_millis(100);
 /// The lines of ffmpeg's messages that are kept.
 const WORDS: usize = 20;
 
@@ -70,12 +94,21 @@ const WORDS: usize = 20;
 #[derive(Clone)]
 pub struct FfmpegMedia {
     ffmpeg: Ffmpeg,
-    known: Arc<Mutex<HashMap<PathBuf, (Stamp, Probe)>>>,
+    known: Arc<Mutex<HashMap<PathBuf, Known>>>,
     hardware_fails: Arc<AtomicBool>,
 }
 
 /// What changes when a file does.
 type Stamp = (u64, Option<SystemTime>);
+
+/// What was found out about a file.
+#[derive(Clone)]
+struct Known {
+    stamp: Stamp,
+    probe: Probe,
+    /// It is a stream without a list of its key frames.
+    is_rough: bool,
+}
 
 impl fmt::Debug for FfmpegMedia {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -111,18 +144,52 @@ impl FfmpegMedia {
         let data = file.metadata();
         let data = data.map_err(RecorderError::io(file.display().to_string()))?;
         let stamp = (data.len(), data.modified().ok());
-        if let Some((then, probe)) = self.known.lock().get(file)
-            && *then == stamp
+        if let Some(known) = self.known.lock().get(file)
+            && known.stamp == stamp
         {
-            return Ok(probe.clone());
+            return Ok(known.probe.clone());
         }
-        let probe = self.look_into(file, stop)?;
-        let known = (stamp, probe.clone());
+        let (probe, is_rough) = self.look_into(file, stop)?;
+        let known = Known {
+            stamp,
+            probe: probe.clone(),
+            is_rough,
+        };
         self.known.lock().insert(file.to_owned(), known);
         Ok(probe)
     }
 
-    fn look_into(&self, file: &Path, stop: &StopSwitch) -> Result<Probe, RecorderError> {
+    /// Whether ffmpeg only roughly goes to a time in this file. What the recorder writes is not like that, so a file
+    /// that nobody has looked into counts as a good one.
+    fn is_rough(&self, file: &Path) -> bool {
+        self.known.lock().get(file).is_some_and(|it| it.is_rough)
+    }
+
+    /// The timestamp to go to, so that the picture of this time comes out. `None` to read from the start.
+    fn before_key(&self, ask: &PictureAsk, at: Duration) -> Option<Duration> {
+        if at <= ask.file_start {
+            return None;
+        }
+        let to = at + ask.origin;
+        if !self.is_rough(&ask.file) {
+            return Some(to);
+        }
+        for within in KEYS_WITHIN {
+            if at <= ask.file_start + within {
+                break;
+            }
+            let args = packet_args(&ask.file, to - within, to);
+            let found = (self.ffmpeg).ask("looking for a key frame", args, KEYS_LIMIT, |_| {});
+            let packets = found.inspect_err(|error| log::debug!("{error}")).ok()?;
+            if let Some(key) = last_key(&packets.stdout, to) {
+                // Not every picture has a timestamp of its own in such a file. After some of them ffmpeg knows better.
+                return Some(key.saturating_sub(ROUGHLY));
+            }
+        }
+        None
+    }
+
+    fn look_into(&self, file: &Path, stop: &StopSwitch) -> Result<(Probe, bool), RecorderError> {
         let what = format!("reading {}", file.display());
         let ask = |args, limit| {
             if stop.is_off() {
@@ -142,15 +209,20 @@ impl FfmpegMedia {
                 message: found.message(),
             });
         };
-        let picture = first_picture(&found.stdout);
+        // Otherwise it is one that belongs to a sound, such as its cover.
+        let picture = first_picture(&found.stdout).filter(|_| said.has_video);
         if said.has_video && picture.is_none() {
-            return Err(RecorderError::Ffmpeg {
-                what,
-                message: found.message(),
+            return Err(match missing_decoder(&found.stderr) {
+                Some(codec) => RecorderError::NoDecoder(codec),
+                None => RecorderError::Ffmpeg {
+                    what,
+                    message: found.message(),
+                },
             });
         }
         let mut damage = None;
-        let end = match said.end {
+        let is_guessed = found.stderr.contains("Estimating duration from bitrate");
+        let end = match said.end.filter(|_| !is_guessed) {
             Some(end) => Some(end),
             None => match ask(scan_args(file), SCAN_LIMIT) {
                 Ok(packets) => {
@@ -164,14 +236,18 @@ impl FfmpegMedia {
                     log::debug!("the end is not known: {error}");
                     None
                 }
-            },
+            }
+            .or(said.end),
         };
-        Ok(Probe {
+        let probe = Probe {
             picture,
-            sounds: said.sounds,
+            sounds: said.about.sounds.len(),
+            start: start_of(said.start, picture.and(first_time(&found.stderr))),
             end,
             damage,
-        })
+            about: said.about,
+        };
+        Ok((probe, said.is_rough))
     }
 }
 
@@ -191,14 +267,15 @@ impl Media for FfmpegMedia {
             black += 1;
         }
         let is_hardware = ask.use_hardware && !self.hardware_fails.load(Ordering::Relaxed);
-        let args = picture_args(ask, time_of(black), is_hardware);
+        let from = self.before_key(ask, time_of(black));
+        let args = picture_args(ask, time_of(black), from, is_hardware);
         let running = self.start(&ask.file, args)?;
         let stop = StopSwitch::default();
         stop.watch(&running.tree);
         Ok(Box::new(FfmpegPictures {
             running,
             frames: Frames::new(ask.size),
-            retry: is_hardware.then(|| (self.clone(), ask.clone())),
+            retry: is_hardware.then(|| (self.clone(), ask.clone(), from)),
             stop,
             first,
             rate: ask.rate,
@@ -224,7 +301,9 @@ impl Media for FfmpegMedia {
         let Some(first) = ask.sounds.first() else {
             return Err(RecorderError::NothingToPlay);
         };
-        let running = self.start(&first.file, sound_args(ask, true))?;
+        let is_rough = ask.sounds.iter().any(|sound| self.is_rough(&sound.file));
+        let warm_up = WARM_UP + if is_rough { ROUGHLY } else { Duration::ZERO };
+        let running = self.start(&first.file, sound_args(ask, warm_up, true))?;
         Ok(Box::new(FfmpegSounds::new(running)))
     }
 }
@@ -250,20 +329,39 @@ pub(super) fn seek_args(at: Duration, file_start: Duration) -> Vec<OsString> {
     if at <= file_start {
         return Vec::new();
     }
-    let args = strings(["-noaccurate_seek", "-seek_timestamp", "1", "-ss"]);
-    args.chain([seconds(at).into()]).collect()
+    go_to(at).collect()
 }
 
-fn picture_args(ask: &PictureAsk, at: Duration, is_hardware: bool) -> Vec<OsString> {
+/// Goes to this timestamp, or to what comes before it.
+fn go_to(timestamp: Duration) -> impl Iterator<Item = OsString> {
+    let args = strings(["-noaccurate_seek", "-seek_timestamp", "1", "-ss"]);
+    args.chain([seconds(timestamp).into()])
+}
+
+/// Opens a file whose timestamps count from `origin`.
+fn open_args(file: &Path, origin: Duration) -> impl Iterator<Item = OsString> {
+    let offset =
+        (!origin.is_zero()).then(|| ["-itsoffset".into(), format!("-{}", seconds(origin))]);
+    let offset = offset.into_iter().flatten().map(OsString::from);
+    (strings(MAY_OPEN).chain(offset)).chain(["-i".into(), input(file)])
+}
+
+/// The pictures from `at` on. `from` is the timestamp to begin reading at.
+fn picture_args(
+    ask: &PictureAsk,
+    at: Duration,
+    from: Option<Duration>,
+    is_hardware: bool,
+) -> Vec<OsString> {
     let mut args = Vec::new();
     if is_hardware {
         args.extend(strings(["-hwaccel", "auto"]));
     } else if !ask.use_hardware {
         args.extend(strings(["-threads", THREADS]));
     }
-    args.extend(seek_args(at, ask.file_start));
-    args.extend(strings(["-copyts", "-i"]));
-    args.push(input(&ask.file));
+    args.extend(from.into_iter().flat_map(go_to));
+    args.push("-copyts".into());
+    args.extend(open_args(&ask.file, ask.origin));
     // Those before the time asked for go into its place, and the last of them wins. A little earlier than
     // that, as ffmpeg rounds the time to the other side.
     let floor = i64::try_from(at.as_micros()).unwrap_or(i64::MAX) - i64::from(TOLERANCE / 2);
@@ -281,8 +379,8 @@ fn picture_args(ask: &PictureAsk, at: Duration, is_hardware: bool) -> Vec<OsStri
 
 /// Every so often a small picture out of all key frames.
 fn key_args(ask: &KeyAsk) -> Vec<OsString> {
-    let mut args: Vec<_> = strings(["-skip_frame", "nokey", "-copyts", "-i"]).collect();
-    args.push(input(&ask.file));
+    let mut args: Vec<_> = strings(["-skip_frame", "nokey", "-copyts"]).collect();
+    args.extend(open_args(&ask.file, ask.origin));
     let CanvasSize { width, height } = ask.size;
     let filter = format!(
         "settb=AVTB,setpts=PTS-{TOLERANCE},fps=1/{}:start_time=0:round=up,\
@@ -294,18 +392,22 @@ fn key_args(ask: &KeyAsk) -> Vec<OsString> {
     args
 }
 
-/// The first key frame that is found for each of these times.
-fn lookup_args(ask: &KeyAsk, times: &[Duration]) -> Vec<OsString> {
+/// The first key frame that is found for each of these times. In a file that is `is_rough` one from before it, as the
+/// next one may be far away or missing.
+fn lookup_args(ask: &KeyAsk, times: &[Duration], is_rough: bool) -> Vec<OsString> {
     let mut args = Vec::new();
     let mut filter = String::new();
     let CanvasSize { width, height } = ask.size;
     for (n, at) in times.iter().enumerate() {
         args.extend(strings(["-skip_frame", "nokey", "-threads", "1"]));
         if *at > ask.file_start {
-            args.extend(seek_args(*at + LOOK_LATER, ask.file_start));
+            let at = match is_rough {
+                true => at.saturating_sub(ROUGHLY),
+                false => *at + LOOK_LATER,
+            };
+            args.extend(go_to(at + ask.origin));
         }
-        args.push("-i".into());
-        args.push(input(&ask.file));
+        args.extend(open_args(&ask.file, ask.origin));
         filter += &format!(
             "[{n}:V:0]trim=end_frame=1,setpts={n}/TB,\
              scale={width}:{height}:out_color_matrix=bt709:out_range=tv,format=nv12[v{n}];"
@@ -339,23 +441,27 @@ pub(super) fn on_time(file: &Path) -> &'static str {
     }
 }
 
-/// If `goes_on`, there is silence after the end of each. Otherwise the first of them that ends ends all.
-pub(super) fn sound_args(ask: &SoundAsk, goes_on: bool) -> Vec<OsString> {
+/// Reads from `warm_up` before the time on. If `goes_on`, there is silence after the end of each. Otherwise the first of
+/// them that ends ends all.
+pub(super) fn sound_args(ask: &SoundAsk, warm_up: Duration, goes_on: bool) -> Vec<OsString> {
     let (begin, pad) = (
-        ask.at.saturating_sub(WARM_UP),
+        ask.at.saturating_sub(warm_up),
         if goes_on { ",apad" } else { "" },
     );
     let mut args: Vec<OsString> = Vec::new();
     let mut filter = String::new();
     let first = frame_at(ask.at);
     for (n, sound) in ask.sounds.iter().enumerate() {
-        args.extend(seek_args(begin, sound.file_start));
+        if begin > sound.file_start {
+            args.extend(go_to(begin + sound.origin));
+        }
         args.push("-vn".into());
-        args.push("-i".into());
-        args.push(input(&sound.file));
-        // What is before the first sample is dropped, and what is missing there is silent.
+        args.extend(open_args(&sound.file, sound.origin));
+        // What is before the first sample is dropped, and what is missing there is silent. The rate changes before
+        // that: a single `aresample` drops the wrong number of samples if it changes the rate as well, and 44.1 kHz
+        // came too early after every seek.
         filter += &format!(
-            "[{n}:a:{}]{}aresample=48000:async=1:first_pts={first},\
+            "[{n}:a:{}]{}aresample=48000,aresample=async=1:first_pts={first},\
              aformat=sample_fmts=flt:channel_layouts=stereo{pad}[a{n}];",
             sound.stream,
             on_time(&sound.file),
@@ -375,43 +481,72 @@ pub(super) fn sound_args(ask: &SoundAsk, goes_on: bool) -> Vec<OsString> {
     args
 }
 
-/// Has the header of the file on stderr, and the size and time base of a decoded picture on stdout.
+/// Has the header of the file and the time of its first picture on stderr, and the size and time base of that on stdout.
+/// Without a video there is nothing to write, which ffmpeg calls an error, and it must not take the sounds instead: it
+/// would decode them to their end.
 fn probe_args(file: &Path) -> Vec<OsString> {
-    let mut args: Vec<OsString> = strings(["-nostdin", "-loglevel", "info", "-i"]).collect();
-    args.push(input(file));
-    args.extend(strings(["-map", "0:V:0?", "-frames:v", "1"]));
+    let args = strings(["-nostdin", "-loglevel", "info", "-copyts"]);
+    let mut args: Vec<_> = args.chain(open_args(file, Duration::ZERO)).collect();
+    args.extend(strings(["-map", "0:V:0?", "-an", "-sn", "-dn"]));
+    args.extend(strings(["-frames:v", "1", "-vf", "showinfo"]));
     args.extend(strings(["-c:v", "rawvideo", "-f", "framecrc", "pipe:1"]));
+    args
+}
+
+/// Lists the packets of the video between two timestamps, without decoding them.
+fn packet_args(file: &Path, from: Duration, to: Duration) -> Vec<OsString> {
+    let mut args: Vec<OsString> = go_to(from).chain(["-copyts".into()]).collect();
+    args.extend(open_args(file, Duration::ZERO));
+    args.extend(strings(["-map", "0:V:0", "-c", "copy", "-to"]));
+    args.push(seconds(to).into());
+    args.extend(strings(["-f", "framecrc", "pipe:1"]));
     args
 }
 
 /// Lists every packet of a file without decoding it.
 fn scan_args(file: &Path) -> Vec<OsString> {
-    let mut args: Vec<OsString> = strings(["-nostdin", "-i"]).collect();
-    args.push(input(file));
+    let mut args: Vec<OsString> = strings(["-nostdin"]).collect();
+    args.extend(open_args(file, Duration::ZERO));
     args.extend(strings(["-map", "0:V?", "-map", "0:a?", "-c", "copy"]));
     args.extend(strings(["-copyts", "-f", "framecrc", "pipe:1"]));
     args
 }
 
 /// What ffmpeg prints about a file it can open.
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Default, PartialEq)]
 struct Said {
     has_video: bool,
-    sounds: usize,
+    start: Duration,
     end: Option<Duration>,
+    /// There is no list of its key frames.
+    is_rough: bool,
+    about: About,
+}
+
+/// What the lines are about that follow one with "Metadata:".
+#[derive(Clone, Copy, PartialEq)]
+enum Of {
+    File,
+    /// The last sound.
+    Sound,
+    Other,
 }
 
 impl Said {
     fn of(text: &str) -> Option<Self> {
         let mut lines = text.lines().map(str::trim);
         let first = lines.find(|line| line.starts_with("Input #0,"))?;
+        // Behind it is the name of the file, which may say anything.
+        let format = first.split_once(", from '").map_or(first, |(it, _)| it);
         // Matroska files say when they end, others how long they are.
-        let says_end = first.contains("matroska");
+        let says_end = format.contains("matroska");
         let mut said = Self {
-            has_video: false,
-            sounds: 0,
-            end: None,
+            is_rough: format.contains("mpeg"),
+            ..Self::default()
         };
+        let mut of = Of::File;
+        // Some formats have the title of a song at its sound.
+        let mut song = About::default();
         for line in lines {
             if line.starts_with("Output #0") || line.starts_with("Stream mapping") {
                 break;
@@ -422,14 +557,110 @@ impl Said {
                 let start = parts.find_map(|part| part.strip_prefix("start: "));
                 let start = start.and_then(|start| start.parse::<f64>().ok());
                 let start = Duration::try_from_secs_f64(start.unwrap_or(0.0));
-                let start = start.unwrap_or_default();
+                said.start = start.unwrap_or_default();
+                let start = said.start;
                 said.end = length.map(|length| if says_end { length } else { start + length });
+                of = Of::Other;
             } else if let Some(line) = line.strip_prefix("Stream #0:") {
-                said.sounds += usize::from(line.contains(": Audio: "));
-                said.has_video |= line.contains(": Video: ") && !line.contains("(attached pic)");
+                of = Of::Other;
+                if let Some((place, _)) = line.split_once(": Audio: ") {
+                    said.about.sounds.push(AboutSound {
+                        title: None,
+                        language: language(place),
+                        is_default: line.contains("(default)"),
+                    });
+                    of = Of::Sound;
+                } else if line.contains(": Video: ") && !line.contains("(attached pic)") {
+                    let is_hdr = line.contains("smpte2084") || line.contains("arib-std-b67");
+                    said.about.is_hdr |= !said.has_video && is_hdr;
+                    said.has_video = true;
+                }
+            } else if ["Chapter", "Program ", "Stream group"]
+                .iter()
+                .any(|start| line.starts_with(start))
+            {
+                of = Of::Other;
+            } else if let Some((name, value)) = line.split_once(": ") {
+                let (about, sound) = match of {
+                    Of::File => (&mut said.about, None),
+                    Of::Sound if said.about.sounds.len() == 1 => {
+                        (&mut song, said.about.sounds.last_mut())
+                    }
+                    Of::Sound => {
+                        if let Some(sound) = said.about.sounds.last_mut()
+                            && name.trim().eq_ignore_ascii_case("title")
+                        {
+                            sound.title = words(value);
+                        }
+                        continue;
+                    }
+                    Of::Other => continue,
+                };
+                let place = match name.trim().to_ascii_lowercase().as_str() {
+                    "title" => &mut about.title,
+                    "artist" => &mut about.artist,
+                    "album" => &mut about.album,
+                    _ => continue,
+                };
+                *place = words(value);
+                if let Some(sound) = sound {
+                    sound.title.clone_from(&song.title);
+                }
             }
         }
+        if !said.has_video {
+            let About {
+                title,
+                artist,
+                album,
+                ..
+            } = song;
+            let about = &mut said.about;
+            about.title = about.title.take().or(title);
+            about.artist = about.artist.take().or(artist);
+            about.album = about.album.take().or(album);
+        }
         Some(said)
+    }
+}
+
+/// What somebody has written into a file, unless it is nothing or far too much.
+fn words(text: &str) -> Option<String> {
+    const MOST: usize = 200;
+    let text = text.trim();
+    (!text.is_empty()).then(|| text.chars().take(MOST).collect())
+}
+
+/// The language of a stream such as `1[0x2](eng)`.
+fn language(place: &str) -> Option<String> {
+    let (_, name) = place.split_once('(')?;
+    let name = name.split(')').next()?;
+    (name != "und").then(|| words(name)).flatten()
+}
+
+/// The codec that this ffmpeg cannot read, as different versions say it.
+pub(super) fn missing_decoder(text: &str) -> Option<String> {
+    let after = |start| text.split_once(start).map(|(_, rest)| rest);
+    let new = after("no decoder found for: ").and_then(|rest| rest.lines().next());
+    let old = after("Decoder (codec ").and_then(|rest| Some(rest.split_once(") not found")?.0));
+    words(new.or(old)?)
+}
+
+/// The time of the first picture, from what the filter `showinfo` prints.
+fn first_time(text: &str) -> Option<Duration> {
+    let line = text
+        .lines()
+        .find(|line| line.contains("showinfo") && line.contains("] n:   0 "))?;
+    let time = line.split_once("pts_time:")?.1.split_whitespace().next()?;
+    Duration::try_from_secs_f64(time.parse().ok()?).ok()
+}
+
+/// The first timestamp of a file, by what its header says and by the time of its first picture.
+fn start_of(header: Duration, picture: Option<Duration>) -> Duration {
+    match picture {
+        Some(picture) if picture.abs_diff(header) < TOGETHER => picture,
+        None if header < LATE_START => Duration::ZERO,
+        _ => header,
     }
 }
 
@@ -488,6 +719,7 @@ fn first_picture(text: &str) -> Option<PictureInfo> {
     // Uncompressed pictures count time in pictures. If ffmpeg does not know how many there are, this is
     // the time base of the file, such as 1/1000.
     let rate = numbers(text, "#tb 0: ", '/').and_then(|(num, den)| FrameRate::new(den, num));
+    let (width, height) = with_square_pixels(width, height, numbers(text, "#sar 0: ", '/'));
     (width > 0 && height > 0).then_some(PictureInfo {
         width,
         height,
@@ -495,31 +727,65 @@ fn first_picture(text: &str) -> Option<PictureInfo> {
     })
 }
 
-/// The end of the last packet in a list of `stream, dts, pts, duration, size, checksum`.
-fn last_packet(text: &str) -> Option<Duration> {
-    let mut bases: HashMap<u32, (u32, u32)> = HashMap::new();
-    let mut end = None;
-    for line in text.lines() {
+/// The size at which pictures are shown whose pixels are not square, without losing any of them.
+fn with_square_pixels(width: u32, height: u32, shape: Option<(u32, u32)>) -> (u32, u32) {
+    /// A shape that is further from a square is a mistake.
+    const MOST: f64 = 4.0;
+    let Some((across, down)) = shape.filter(|(across, down)| *across > 0 && *down > 0) else {
+        return (width, height);
+    };
+    let ratio = f64::from(across) / f64::from(down);
+    let longer = |side: u32, by: f64| (f64::from(side) * by).round() as u32;
+    if !(1.0 / MOST..=MOST).contains(&ratio) {
+        (width, height)
+    } else if ratio >= 1.0 {
+        (longer(width, ratio), height)
+    } else {
+        (width, longer(height, 1.0 / ratio))
+    }
+}
+
+/// The packets in a list of `stream, dts, pts, duration, size, checksum`: each with its stream, those three times in
+/// seconds, and whether it is a key frame.
+fn packets(text: &str) -> impl Iterator<Item = (u32, [f64; 3], bool)> {
+    let mut bases: HashMap<u32, f64> = HashMap::new();
+    text.lines().filter_map(move |line| {
         if let Some(base) = line.strip_prefix("#tb ") {
             let (stream, base) = base.split_once(": ")?;
             let (num, den) = base.split_once('/')?;
-            bases.insert(stream.parse().ok()?, (num.parse().ok()?, den.parse().ok()?));
-        } else if !line.starts_with('#') {
-            let mut parts = line.split(',').map(str::trim);
-            let mut next = || parts.next()?.parse::<i64>().ok();
-            let (Some(stream), _, Some(pts), Some(length)) = (next(), next(), next(), next())
-            else {
-                continue;
-            };
-            let base = u32::try_from(stream).ok();
-            let Some((num, den)) = base.and_then(|stream| bases.get(&stream)) else {
-                continue;
-            };
-            let time = (pts + length) as f64 * f64::from(*num) / f64::from((*den).max(1));
-            end = end.max(Duration::try_from_secs_f64(time).ok());
+            let (num, den): (u32, u32) = (num.parse().ok()?, den.parse().ok()?);
+            let base = f64::from(num) / f64::from(den.max(1));
+            bases.insert(stream.parse().ok()?, base);
+            return None;
         }
-    }
-    end
+        if line.starts_with('#') {
+            return None;
+        }
+        let mut parts = line.split(',').map(str::trim);
+        let stream = parts.next()?.parse().ok()?;
+        let base = *bases.get(&stream)?;
+        let mut time = || Some(parts.next()?.parse::<i64>().ok()? as f64 * base);
+        let times = [time()?, time()?, time()?];
+        // Flags are only there if they are something else than that of a key frame alone.
+        let flags = parts.find_map(|part| part.strip_prefix("F=0x"));
+        let flags = flags.map_or(Some(1), |flags| u32::from_str_radix(flags, 16).ok());
+        Some((stream, times, flags.is_some_and(|flags| flags & 1 == 1)))
+    })
+}
+
+/// The end of the last packet in such a list.
+fn last_packet(text: &str) -> Option<Duration> {
+    let ends = packets(text)
+        .filter_map(|(_, [_, pts, length], _)| Duration::try_from_secs_f64(pts + length).ok());
+    ends.max()
+}
+
+/// When the last key frame is stored that is shown at this time or before.
+fn last_key(text: &str, at: Duration) -> Option<Duration> {
+    let keys = packets(text)
+        .filter(|(_, [_, pts, _], is_key)| *is_key && *pts <= at.as_secs_f64() + 0.001);
+    let (_, [dts, ..], _) = keys.last()?;
+    Duration::try_from_secs_f64(dts).ok()
 }
 
 /// Lets go of a stream from another thread, whichever process it has at the moment.
@@ -584,23 +850,13 @@ impl Running {
         what: String,
         input: Input,
     ) -> Result<Self, RecorderError> {
-        command
-            .stdin(match input {
-                Input::Text(_) | Input::Pipe => Stdio::piped(),
-                Input::Nothing => Stdio::null(),
-            })
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        let started = deck_process::spawn(command);
-        let (mut child, tree) = started.map_err(RecorderError::io(format!("{what}: ffmpeg")))?;
-        let mut pipe = child.stdin.take();
-        #[cfg(target_os = "linux")]
-        if let Some(pipe) = &pipe {
-            // As for the other direction below.
-            let _ = rustix::pipe::fcntl_setpipe_size(pipe, 1 << 20);
-        }
+        command.stdin(match input {
+            Input::Text(_) | Input::Pipe => Stdio::piped(),
+            Input::Nothing => Stdio::null(),
+        });
+        let mut running = Self::start_as_it_is(command, what)?;
         if let Input::Text(input) = input
-            && let Some(mut pipe) = pipe.take()
+            && let Some(mut pipe) = running.pipe.take()
         {
             // It may be more than the pipe holds, and ffmpeg may stop reading because of an error that it is
             // about to report.
@@ -609,6 +865,23 @@ impl Running {
             if let Err(error) = thread.spawn(write) {
                 log::warn!("nobody writes to ffmpeg: {error}");
             }
+        }
+        Ok(running)
+    }
+
+    /// The same with the standard input that the command has.
+    pub(super) fn start_as_it_is(
+        command: &mut Command,
+        what: String,
+    ) -> Result<Self, RecorderError> {
+        command.stdout(Stdio::piped()).stderr(Stdio::piped());
+        let started = deck_process::spawn(command);
+        let (mut child, tree) = started.map_err(RecorderError::io(format!("{what}: ffmpeg")))?;
+        let pipe = child.stdin.take();
+        #[cfg(target_os = "linux")]
+        if let Some(pipe) = &pipe {
+            // As for the other direction below.
+            let _ = rustix::pipe::fcntl_setpipe_size(pipe, 1 << 20);
         }
         let out = child.stdout.take();
         #[cfg(target_os = "linux")]
@@ -827,7 +1100,7 @@ struct FfmpegPictures {
     running: Running,
     frames: Frames,
     /// What to ask again without the graphics card, until there was a picture.
-    retry: Option<(FfmpegMedia, PictureAsk)>,
+    retry: Option<(FfmpegMedia, PictureAsk, Option<Duration>)>,
     stop: StopSwitch,
     /// The number of the first picture, counted from the start of the take.
     first: u64,
@@ -856,12 +1129,12 @@ impl PictureStream for FfmpegPictures {
             }
             let failure = self.running.failure();
             let is_first = self.next == self.black;
-            if let Some((media, ask)) = self.retry.take()
+            if let Some((media, ask, from)) = self.retry.take()
                 && is_first
             {
                 log::info!("decoding without the graphics card: {failure:?}");
                 media.hardware_fails.store(true, Ordering::Relaxed);
-                let args = picture_args(&ask, at, false);
+                let args = picture_args(&ask, at, from, false);
                 self.running = media.start(&ask.file, args)?;
                 self.stop.watch(&self.running.tree);
                 continue;
@@ -909,6 +1182,7 @@ impl FfmpegKeys {
     fn count(&mut self) -> Result<(), RecorderError> {
         let end = self.media.know(&self.ask.file, &self.stop)?.end;
         self.count = end.map(|end| {
+            let end = end.saturating_sub(self.ask.origin);
             let every = self.ask.every.as_nanos().max(1);
             usize::try_from(end.as_nanos().div_ceil(every)).unwrap_or(usize::MAX)
         });
@@ -922,7 +1196,7 @@ impl FfmpegKeys {
             Some(count) => {
                 let times = self.next..count.min(self.next + BATCH);
                 let times: Vec<_> = times.map(|index| self.time_of(index)).collect();
-                lookup_args(&self.ask, &times)
+                lookup_args(&self.ask, &times, self.media.is_rough(&self.ask.file))
             }
         };
         let running = self.media.start(&self.ask.file, args)?;

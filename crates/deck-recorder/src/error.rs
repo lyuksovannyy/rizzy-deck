@@ -33,6 +33,9 @@ pub enum RecorderError {
         /// Its last words.
         message: String,
     },
+    /// The ffmpeg on this computer was built without what reads this codec.
+    #[error("this ffmpeg has no decoder for {0}")]
+    NoDecoder(String),
     /// No encoder of the wanted kind works here.
     #[error("no working {codec} encoder: {reason}")]
     NoEncoder {

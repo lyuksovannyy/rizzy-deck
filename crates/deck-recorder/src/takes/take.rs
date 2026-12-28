@@ -17,6 +17,9 @@ use std::time::Duration;
 /// the sounds in the file of the track `x` are "x/0" and so on.
 pub const PROGRAM: &str = "program";
 
+/// The id of the [`Tile`] of a single file. Its sounds are "file/0" and so on, whether or not it has a video.
+pub const FILE: &str = "file";
+
 /// The id of the [`Sound`] with everybody's voice.
 pub const ALL_VOICES: &str = "all voices";
 
@@ -32,6 +35,8 @@ pub enum TakeKind {
     Split,
     /// Single sources and a file with everybody's voice, which is off.
     Call,
+    /// A single file that is no recording: a video with its sounds, or only sounds. One sound is on.
+    File,
 }
 
 /// A file, or one of the sounds in it, that is a part of a video or sound.
@@ -46,6 +51,9 @@ pub struct Part {
     pub from: Duration,
     /// The time of the take at which the file begins, which is also its first timestamp.
     pub file_start: Duration,
+    /// The timestamp in the file that is the start of the take. It is zero in a recording, where all files count
+    /// from the same moment. Files of others may begin anywhere, such as at a time of the day.
+    pub origin: Duration,
     /// The size and rate of its pictures, once known. `None` for a sound.
     pub picture: Option<PictureInfo>,
 }
@@ -236,6 +244,7 @@ fn program(files: &mut Files<'_>, manifest: &Manifest) -> Option<(Tile, Vec<Soun
             // If the one before is gone, there is nothing to wait for.
             from: if parts.is_empty() { file_start } else { from },
             file_start,
+            origin: Duration::ZERO,
             picture,
         });
     }
@@ -335,6 +344,7 @@ impl Take {
                         false => Duration::from_millis(track.start_offset_ms),
                     },
                     file_start,
+                    origin: Duration::ZERO,
                     picture: picture.map(|(width, height)| PictureInfo {
                         width,
                         height,
@@ -401,6 +411,7 @@ impl Take {
                     stream: 0,
                     from: Duration::ZERO,
                     file_start: Duration::ZERO,
+                    origin: Duration::ZERO,
                     picture: None,
                 }],
                 in_tile: None,
@@ -426,6 +437,75 @@ impl Take {
         };
         take.limit_sounds();
         Ok(take)
+    }
+
+    /// A single file that is no recording, by what was [found](Media::probe) in it. Nothing is ever written beside it,
+    /// so there is no [`TakeStore`](super::TakeStore) for it. It is measured already.
+    ///
+    /// Several sounds in it are the same in other languages, so only one of them is on: the one the file says, or the
+    /// first.
+    ///
+    /// Fails if there is nothing in it, or if nobody can tell how long it is.
+    pub fn of_file(file: &Path, probe: &Probe) -> Result<Self, RecorderError> {
+        if probe.picture.is_none() && probe.sounds == 0 {
+            return Err(RecorderError::NothingToPlay);
+        }
+        let length = probe.end.map(|end| end.saturating_sub(probe.start));
+        let Some(length) = length.filter(|length| !length.is_zero()) else {
+            return Err(RecorderError::Ffmpeg {
+                what: format!("reading {}", file.display()),
+                message: "nothing in it says how long it is".to_owned(),
+            });
+        };
+        let name = file.file_stem().unwrap_or(file.as_os_str());
+        let label = name.to_string_lossy().into_owned();
+        let bytes = file.metadata().map_or(0, |data| data.len());
+        let part = Part {
+            file: file.to_owned(),
+            stream: 0,
+            from: Duration::ZERO,
+            file_start: Duration::ZERO,
+            origin: probe.start,
+            picture: probe.picture,
+        };
+        let tile = Tile {
+            id: FILE.to_owned(),
+            label,
+            kind: TrackKind::StreamVideo,
+            user_id: None,
+            parts: vec![part],
+            bytes,
+            is_on: true,
+        };
+        let has_video = probe.picture.is_some();
+        let on = probe.about.sounds.iter().position(|it| it.is_default);
+        let sounds = (0..probe.sounds).map(|n| {
+            let about = probe.about.sounds.get(n);
+            let title = about.and_then(|about| about.title.as_ref().or(about.language.as_ref()));
+            let is_own = !has_video && n == 0;
+            Sound {
+                label: match title {
+                    Some(title) if probe.sounds > 1 => title.clone(),
+                    None if probe.sounds > 1 => format!("Sound {}", n + 1),
+                    _ => tile.label.clone(),
+                },
+                in_tile: has_video.then(|| tile.id.clone()),
+                bytes: if is_own { bytes } else { 0 },
+                is_on: n == on.unwrap_or(0),
+                ..embedded(&tile, n)
+            }
+        });
+        let sounds = sounds.collect();
+        Ok(Self {
+            folder: file.parent().unwrap_or(file).to_owned(),
+            kind: TakeKind::File,
+            length,
+            tiles: if has_video { vec![tile] } else { Vec::new() },
+            sounds,
+            marks: Vec::new(),
+            missing: Vec::new(),
+            is_complete: probe.damage.is_none(),
+        })
     }
 
     /// Asks the files what the manifest does not say: sizes and rates of the pictures, the sounds in
@@ -670,6 +750,7 @@ mod tests {
     use crate::manifest::ProgramFile;
     use crate::pacing::FrameRate;
     use crate::scene::SourceSpec;
+    use crate::takes::AboutSound;
     use crate::takes::TrackView;
     use crate::takes::fake::{FakeFile, FakeMedia, LENGTH, take};
 
@@ -1015,6 +1096,58 @@ mod tests {
         let manifest = manifest(vec![outside]);
         let error = Take::load(&own, &manifest).unwrap_err();
         assert!(matches!(error, RecorderError::NothingToPlay), "{error}");
+    }
+
+    #[test]
+    fn a_single_file_is_a_take() {
+        let about = |title: Option<&str>, language: Option<&str>, is_default| AboutSound {
+            title: title.map(Into::into),
+            language: language.map(Into::into),
+            is_default,
+        };
+        let file = Path::new("/films/Lake.ts");
+        let mut probe = Probe {
+            picture: FakeFile::video(1920, 1080).picture,
+            sounds: 3,
+            start: Duration::from_secs(100),
+            end: Some(Duration::from_secs(112)),
+            ..Probe::default()
+        };
+        let take = Take::of_file(file, &probe).unwrap();
+        assert_eq!((take.kind, take.length.as_secs()), (TakeKind::File, 12));
+        assert_eq!(take.folder, Path::new("/films"));
+        let part = &take.tiles[0].parts[0];
+        assert_eq!((part.from, part.origin), (Duration::ZERO, probe.start));
+        // Nobody wants to hear all languages at once.
+        let sounds = ["file/0*", "file/1", "file/2"];
+        assert_eq!(
+            listed(&take),
+            (vec!["file*".into()], sounds.map(String::from).into())
+        );
+        assert_eq!(take.sounds[1].label, "Sound 2");
+        assert_eq!(take.sounds[2].parts[0].stream, 2);
+        assert_eq!(take.sounds[2].parts[0].origin, probe.start);
+
+        probe.about.sounds = vec![
+            about(None, Some("eng"), false),
+            about(Some("Commentary"), Some("ger"), true),
+            about(None, None, false),
+        ];
+        let take = Take::of_file(file, &probe).unwrap();
+        assert_eq!(listed(&take).1, ["file/0", "file/1*", "file/2"]);
+        let labels: Vec<_> = take.sounds.iter().map(|sound| &*sound.label).collect();
+        assert_eq!(labels, ["eng", "Commentary", "Sound 3"]);
+
+        // Without a video, and with a single sound, which is called like the file.
+        (probe.picture, probe.sounds) = (None, 1);
+        let take = Take::of_file(file, &probe).unwrap();
+        assert!(take.tiles.is_empty() && take.sounds[0].in_tile.is_none());
+        assert_eq!(take.sounds[0].label, "Lake");
+        probe.end = None;
+        assert!(Take::of_file(file, &probe).is_err());
+        probe.sounds = 0;
+        let nothing = Take::of_file(file, &probe).unwrap_err();
+        assert!(matches!(nothing, RecorderError::NothingToPlay));
     }
 
     /// What the recorder wrote on 26 December, without the marks and most of the sounds.

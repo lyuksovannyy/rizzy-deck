@@ -1,7 +1,8 @@
 //! Reading the files of a recording: what a player asks, whoever answers it.
 //! [`FfmpegMedia`](super::FfmpegMedia) does it with ffmpeg.
 //!
-//! All times are times of the take, which are the timestamps in its files.
+//! All times are times of the take. In a recording these are the timestamps in its files; in a file of somebody else
+//! the take begins at its [`origin`](super::Part::origin).
 
 use crate::error::RecorderError;
 use crate::pacing::FrameRate;
@@ -31,10 +32,40 @@ pub struct Probe {
     pub picture: Option<PictureInfo>,
     /// How many audio streams it has.
     pub sounds: usize,
-    /// Its end as a time of the take, if known. A file that was cut off may not say.
+    /// Its first timestamp: that of its first picture, or of its first sound if it has no video.
+    pub start: Duration,
+    /// The timestamp at its end, if known. A file that was cut off may not say.
     pub end: Option<Duration>,
     /// What went wrong while the end was looked for, so that there may be more after it.
     pub damage: Option<String>,
+    /// What it says about itself.
+    pub about: About,
+}
+
+/// What a file says about itself, for the user.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct About {
+    /// Its title.
+    pub title: Option<String>,
+    /// Who made it.
+    pub artist: Option<String>,
+    /// What it is a part of.
+    pub album: Option<String>,
+    /// Its sounds, in order.
+    pub sounds: Vec<AboutSound>,
+    /// Whether its colors are brighter than a usual screen shows them.
+    pub is_hdr: bool,
+}
+
+/// What a file says about one of its sounds.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct AboutSound {
+    /// Its title, such as "Commentary".
+    pub title: Option<String>,
+    /// The three letters of its language, such as "eng".
+    pub language: Option<String>,
+    /// Whether it is the one to play if the user has not chosen another.
+    pub is_default: bool,
 }
 
 /// Which pictures to read.
@@ -44,6 +75,8 @@ pub struct PictureAsk {
     pub file: PathBuf,
     /// [`Part::file_start`](super::Part::file_start).
     pub file_start: Duration,
+    /// [`Part::origin`](super::Part::origin).
+    pub origin: Duration,
     /// The time of the first picture that is wanted: a multiple of the time between two pictures.
     pub at: Duration,
     /// How many there are per second, whatever the file has.
@@ -62,6 +95,8 @@ pub struct KeyAsk {
     pub file: PathBuf,
     /// [`Part::file_start`](super::Part::file_start).
     pub file_start: Duration,
+    /// [`Part::origin`](super::Part::origin).
+    pub origin: Duration,
     /// The time between two pictures.
     pub every: Duration,
     /// The size to scale to.
@@ -77,6 +112,8 @@ pub struct SoundInput {
     pub stream: usize,
     /// [`Part::file_start`](super::Part::file_start).
     pub file_start: Duration,
+    /// [`Part::origin`](super::Part::origin).
+    pub origin: Duration,
 }
 
 /// Which sounds to read, all from the same time on.

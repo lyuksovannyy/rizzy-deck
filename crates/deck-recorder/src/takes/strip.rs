@@ -49,6 +49,7 @@ impl KeyPictures {
             let ask = KeyAsk {
                 file: part.file.clone(),
                 file_start: part.file_start,
+                origin: part.origin,
                 every,
                 size: within((info.width, info.height), (SMALL, SMALL)),
             };

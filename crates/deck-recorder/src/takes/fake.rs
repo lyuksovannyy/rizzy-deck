@@ -13,6 +13,7 @@
 //! let mut pictures = media.pictures(&PictureAsk {
 //!     file: take.tiles[0].parts[0].file.clone(),
 //!     file_start: Duration::ZERO,
+//!     origin: Duration::ZERO,
 //!     at: Duration::from_secs(2),
 //!     rate: FrameRate::FPS_30,
 //!     size: CanvasSize::new(320, 180),
@@ -33,8 +34,8 @@
 //! ```
 
 use super::media::{
-    Halt, KeyAsk, Media, PictureAsk, PictureInfo, PictureStream, Probe, SoundAsk, SoundInput,
-    SoundStream, Stopper,
+    About, Halt, KeyAsk, Media, PictureAsk, PictureInfo, PictureStream, Probe, SoundAsk,
+    SoundInput, SoundStream, Stopper,
 };
 use super::sound::{SOUND_RATE, SoundMaker, SoundOut, frame_at};
 use super::take::{Part, Sound, Take, TakeKind, Tile};
@@ -76,6 +77,8 @@ pub struct FakeFile {
     pub broken: Option<String>,
     /// What [`Probe::damage`] says.
     pub damage: Option<String>,
+    /// What it says about itself.
+    pub about: About,
 }
 
 impl FakeFile {
@@ -103,6 +106,7 @@ impl FakeFile {
             look: Duration::ZERO,
             broken: None,
             damage: None,
+            about: About::default(),
         }
     }
 }
@@ -244,8 +248,10 @@ impl Media for FakeMedia {
         self.file(file).map(|file| Probe {
             picture: file.picture,
             sounds: file.sounds,
+            start: Duration::ZERO,
             end: Some(file.end),
             damage: file.damage,
+            about: file.about,
         })
     }
 
@@ -720,6 +726,7 @@ pub fn take(videos: &[(u32, u32)], sounds: usize) -> Take {
         stream: 0,
         from: Duration::ZERO,
         file_start: Duration::ZERO,
+        origin: Duration::ZERO,
         picture,
     };
     let tiles = videos.iter().enumerate().map(|(n, (width, height))| {
@@ -771,6 +778,7 @@ mod tests {
         PictureAsk {
             file: file.into(),
             file_start: Duration::ZERO,
+            origin: Duration::ZERO,
             at,
             rate: FrameRate::FPS_60,
             size: CanvasSize::new(64, 36),
@@ -815,6 +823,7 @@ mod tests {
         let keys = KeyAsk {
             file: "/a".into(),
             file_start: SECOND,
+            origin: Duration::ZERO,
             every: SECOND / 2,
             size: CanvasSize::new(64, 36),
         };
@@ -868,6 +877,7 @@ mod tests {
             file: sound.parts[0].file.clone(),
             stream: 0,
             file_start: Duration::ZERO,
+            origin: Duration::ZERO,
         });
         let ask = SoundAsk {
             at: SECOND - SECOND / 48_000,

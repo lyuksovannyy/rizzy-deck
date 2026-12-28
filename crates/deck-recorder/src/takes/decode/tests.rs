@@ -1,5 +1,6 @@
 use super::*;
 use crate::encoder::{AudioCodec, AudioFileFormat, BitDepth, SampleRate};
+use crate::takes::Take;
 use crate::takes::fake::{FakeFile, FakeMedia, picture_number};
 use crate::takes::media::SoundInput;
 
@@ -15,6 +16,7 @@ fn ask(file: impl Into<PathBuf>, at: Duration) -> PictureAsk {
     PictureAsk {
         file: file.into(),
         file_start: Duration::ZERO,
+        origin: Duration::ZERO,
         at,
         rate: FrameRate::FPS_60,
         size: SIZE,
@@ -26,21 +28,35 @@ fn ask(file: impl Into<PathBuf>, at: Duration) -> PictureAsk {
 fn pictures_are_asked_from_the_key_frame_before() {
     let mut ask = ask("/a b/x.mkv", 3 * SECOND + SECOND / 60);
     assert_eq!(
-        text(picture_args(&ask, ask.at, false)),
-        "-threads 4 -noaccurate_seek -seek_timestamp 1 -ss 3.016666 -copyts -i file:/a b/x.mkv \
+        text(picture_args(&ask, ask.at, Some(ask.at), false)),
+        "-threads 4 -noaccurate_seek -seek_timestamp 1 -ss 3.016666 -copyts \
+         -protocol_whitelist file,pipe -i file:/a b/x.mkv \
          -map 0:V:0 -an -sn -vf settb=AVTB,setpts='max(PTS-1000,3016166)',\
          tpad=stop=1:stop_mode=clone,fps=60:start_time=3.016666:round=up,\
          scale=64:48:out_color_matrix=bt709:out_range=tv,format=nv12 -f rawvideo pipe:1"
     );
+    let from = Some(ask.at);
     ask.use_hardware = true;
-    assert!(text(picture_args(&ask, ask.at, true)).starts_with("-hwaccel auto -noaccurate"));
+    assert!(text(picture_args(&ask, ask.at, from, true)).starts_with("-hwaccel auto -noaccurate"));
     // It failed before.
-    assert!(text(picture_args(&ask, ask.at, false)).starts_with("-noaccurate"));
+    assert!(text(picture_args(&ask, ask.at, from, false)).starts_with("-noaccurate"));
     // Nothing is looked for at the start of a file.
     ask.rate = FrameRate::new(30_000, 1001).unwrap();
-    let start = text(picture_args(&ask, Duration::ZERO, false));
-    assert!(start.starts_with("-copyts -i"), "{start}");
+    let start = text(picture_args(&ask, Duration::ZERO, None, false));
+    assert!(start.starts_with("-copyts -protocol"), "{start}");
     assert!(start.contains("fps=30000/1001:start_time=0.000000"));
+    // The time to go to is that in the file, and all others are those of the take.
+    ask.origin = 100 * SECOND;
+    let media = FfmpegMedia::new(Ffmpeg::fake("9.1"));
+    let from = media.before_key(&ask, ask.at);
+    assert_eq!(from, Some(103 * SECOND + SECOND / 60));
+    assert_eq!(media.before_key(&ask, Duration::ZERO), None);
+    let args = text(picture_args(&ask, ask.at, from, false));
+    let wanted = "-ss 103.016666 -copyts -protocol_whitelist file,pipe -itsoffset -100.000000 -i";
+    assert!(
+        args.contains(wanted) && args.contains("start_time=3.016666"),
+        "{args}"
+    );
 }
 
 #[test]
@@ -49,6 +65,7 @@ fn sounds_are_merged_and_begin_on_the_frame() {
         file: file.into(),
         stream,
         file_start,
+        origin: Duration::ZERO,
     };
     let mut ask = SoundAsk {
         at: 5 * SECOND / 2,
@@ -58,20 +75,22 @@ fn sounds_are_merged_and_begin_on_the_frame() {
         ],
     };
     assert_eq!(
-        text(sound_args(&ask, true)),
-        "-noaccurate_seek -seek_timestamp 1 -ss 1.500000 -vn -i file:a.flac -vn -i file:b.mkv \
+        text(sound_args(&ask, WARM_UP, true)),
+        "-noaccurate_seek -seek_timestamp 1 -ss 1.500000 -vn \
+         -protocol_whitelist file,pipe -i file:a.flac -vn \
+         -protocol_whitelist file,pipe -i file:b.mkv \
          -copyts -filter_complex \
-         [0:a:0]aresample=48000:async=1:first_pts=120000,\
+         [0:a:0]aresample=48000,aresample=async=1:first_pts=120000,\
          aformat=sample_fmts=flt:channel_layouts=stereo,apad[a0];\
-         [1:a:2]aresample=48000:async=1:first_pts=120000,\
+         [1:a:2]aresample=48000,aresample=async=1:first_pts=120000,\
          aformat=sample_fmts=flt:channel_layouts=stereo,apad[a1];\
          [a0][a1]amerge=inputs=2[o] -map [o] -f f32le pipe:1"
     );
     ask.sounds.truncate(1);
-    assert!(text(sound_args(&ask, true)).contains("[a0]anull[o]"));
-    assert!(!text(sound_args(&ask, false)).contains("apad"));
+    assert!(text(sound_args(&ask, WARM_UP, true)).contains("[a0]anull[o]"));
+    assert!(!text(sound_args(&ask, WARM_UP, false)).contains("apad"));
     ask.sounds = vec![sound("a.flac", 0, Duration::ZERO); 32];
-    assert!(text(sound_args(&ask, true)).contains("[a30][a31]amerge=inputs=32[o]"));
+    assert!(text(sound_args(&ask, WARM_UP, true)).contains("[a30][a31]amerge=inputs=32[o]"));
 }
 
 #[test]
@@ -79,16 +98,19 @@ fn small_pictures_far_apart_are_looked_up() {
     let ask = KeyAsk {
         file: "x.mkv".into(),
         file_start: Duration::ZERO,
+        origin: Duration::ZERO,
         every: 60 * SECOND,
         size: SIZE,
     };
     let all = text(key_args(&ask));
-    assert!(all.starts_with("-skip_frame nokey -copyts -i file:x.mkv"));
+    assert!(all.starts_with("-skip_frame nokey -copyts -protocol"));
     assert!(all.contains("fps=1/60.000000:start_time=0:round=up"));
-    let some = text(lookup_args(&ask, &[Duration::ZERO, 60 * SECOND]));
-    let second = "-skip_frame nokey -threads 1 -noaccurate_seek -seek_timestamp 1 -ss 60.140000 -i";
+    let some = text(lookup_args(&ask, &[Duration::ZERO, 60 * SECOND], false));
+    let second =
+        "-skip_frame nokey -threads 1 -noaccurate_seek -seek_timestamp 1 -ss 60.140000 -pro";
     assert!(
-        some.starts_with("-skip_frame nokey -threads 1 -i file:x.mkv") && some.contains(second)
+        some.starts_with("-skip_frame nokey -threads 1 -protocol") && some.contains(second),
+        "{some}"
     );
     assert!(some.contains("[v0][v1]concat=n=2:v=1:a=0[o]"));
 }
@@ -111,7 +133,10 @@ Output #0, framecrc, to 'pipe:1':
   Stream #0:0(eng): Video: rawvideo";
     let said = Said::of(split).unwrap();
     let end = Some(Duration::from_millis(15_550));
-    assert_eq!((said.has_video, said.sounds, said.end), (true, 2, end));
+    assert_eq!(
+        (said.has_video, said.about.sounds.len(), said.end),
+        (true, 2, end)
+    );
     let format = |rate, channels| SoundFormat { rate, channels };
     assert_eq!(SoundFormat::all(split), [format(48_000, 2); 2]);
     let others = "Stream #0:0(eng): Audio: pcm_s16le ([1][0][0][0] / 0x0001), 44100 Hz, mono, s16\n\
@@ -123,7 +148,10 @@ Output #0, framecrc, to 'pipe:1':
                Stream #0:0: Audio: aac\n  Stream #0:1: Video: png, 1x1 (attached pic)";
     let said = Said::of(mp4).unwrap();
     let end = Some(Duration::from_millis(3_612_500));
-    assert_eq!((said.has_video, said.sounds, said.end), (false, 1, end));
+    assert_eq!(
+        (said.has_video, said.about.sounds.len(), said.end),
+        (false, 1, end)
+    );
 
     let cut = "Input #0, matroska,webm, from 'x':\n  Duration: N/A, start: 0.000000, bitrate: N/A";
     assert_eq!(Said::of(cut).unwrap().end, None);
@@ -131,6 +159,108 @@ Output #0, framecrc, to 'pipe:1':
         Said::of("x: Invalid data found when processing input"),
         None
     );
+}
+
+#[test]
+fn what_files_say_about_themselves() {
+    let film = "\
+Input #0, mpegts, from 'file:/a/matroska, from 'x.ts':
+  Metadata:
+    title           : The Lake: a film
+    comment         : title : no
+                    : title : neither
+  Duration: 00:00:12.02, start: 101.378667, bitrate: 167 kb/s
+  Chapters:
+    Chapter #0:0: start 0.000000, end 5.000000
+      Metadata:
+        title           : Intro
+  Program 1
+    Metadata:
+      title           : Channel 1
+  Stream #0:0[0x100]: Video: hevc (Main 10), yuv420p10le(tv, bt2020nc/bt2020/smpte2084), 160x120, 25 fps
+    Metadata:
+      title           : Pictures
+  Stream #0:1[0x101](eng): Audio: aac (LC), 48000 Hz, mono, fltp, 71 kb/s, start 101.378667
+  Stream #0:2[0x102](ger): Audio: aac (LC), 48000 Hz, mono, fltp (default)
+    Metadata:
+      title           : Commentary
+      handler_name    : x
+  Stream #0:3(und): Audio: aac
+  Stream #0:4: Subtitle: subrip
+    Metadata:
+      title           : Below
+Stream mapping:";
+    let said = Said::of(film).unwrap();
+    // The name of the file says nothing about its format.
+    assert_eq!(said.end, Some(Duration::from_micros(113_398_667)));
+    assert!(said.is_rough && said.has_video && said.about.is_hdr);
+    assert_eq!(said.about.title.as_deref(), Some("The Lake: a film"));
+    let sound = |title: Option<&str>, language: Option<&str>, is_default| AboutSound {
+        title: title.map(Into::into),
+        language: language.map(Into::into),
+        is_default,
+    };
+    let sounds = [
+        sound(None, Some("eng"), false),
+        sound(Some("Commentary"), Some("ger"), true),
+        sound(None, None, false),
+    ];
+    assert_eq!(said.about.sounds, sounds);
+
+    let song = "Input #0, ogg, from 'x':\n  Duration: 00:00:12.00, start: 0.000000, bitrate: 18 kb/s\n  \
+                Stream #0:0: Audio: vorbis, 48000 Hz, mono, fltp, 80 kb/s\n    Metadata:\n      \
+                TITLE           : Waves\n      ARTIST          : Somebody";
+    let said = Said::of(song).unwrap();
+    let about = (said.about.title.as_deref(), said.about.artist.as_deref());
+    assert_eq!(about, (Some("Waves"), Some("Somebody")));
+    assert!(!said.is_rough);
+
+    for line in [
+        "[vist#0:0/hevc @ 0x55] Decoding requested, but no decoder found for: hevc\nError",
+        "Decoder (codec hevc) not found for input stream #0:0",
+    ] {
+        assert_eq!(missing_decoder(line).as_deref(), Some("hevc"));
+    }
+    assert_eq!(missing_decoder("[hevc @ 0x55] no picture"), None);
+}
+
+#[test]
+fn where_files_of_others_begin() {
+    let shown = "[Parsed_showinfo_0 @ 0x7f] config in time_base: 1/90000, frame_rate: 25/1\n\
+                 [Parsed_showinfo_0 @ 0x7f] n:   0 pts:9126000 pts_time:101.4   duration:   3600\n\
+                 [Parsed_showinfo_0 @ 0x7f] n:   1 pts:9129600 pts_time:101.44  duration:   3600";
+    let first = first_time(shown);
+    assert_eq!(first, Some(Duration::from_millis(101_400)));
+    assert_eq!(
+        first_time("[Parsed_showinfo_0 @ 0x7f] n:   0 pts:NOPTS pts_time:NOPTS "),
+        None
+    );
+    let header = Duration::from_micros(101_378_667);
+    assert_eq!(start_of(header, first), first.unwrap());
+    // It is heard long before it is seen.
+    assert_eq!(start_of(90 * SECOND, first), 90 * SECOND);
+    assert_eq!(start_of(header, None), header);
+    assert_eq!(start_of(Duration::from_millis(23), None), Duration::ZERO);
+
+    let square = |shape| with_square_pixels(720, 576, shape);
+    assert_eq!(square(Some((64, 45))), (1024, 576));
+    assert_eq!(square(Some((3, 4))), (720, 768));
+    for shape in [None, Some((1, 1)), Some((0, 1)), Some((1, 900))] {
+        assert_eq!(square(shape), (720, 576));
+    }
+}
+
+#[test]
+fn the_key_frame_before_a_time() {
+    let list = "#tb 0: 1/90000\n#codec_id 0: h264\n\
+                0, 9478800, 9486000, 3600, 1983, 0xd1, S=1, MPEGTS Stream ID, 1, 0x00e000e0\n\
+                0, 9482400, 9500400, 3600,   83, 0xd2, F=0x0, S=1, MPEGTS Stream ID, 1, 0x00e0\n\
+                0, 9568800, 9576000, 3600, 1982, 0x57, F=0x5\n\
+                0, 9572400, 9579600, 3600, 1982, 0x57, F=0x4";
+    let key = |at| last_key(list, Duration::from_micros(at)).map(|at| at.as_micros());
+    assert_eq!(key(105_398_000), None);
+    assert_eq!(key(105_400_000), Some(105_320_000));
+    assert_eq!(key(106_399_998), Some(106_320_000));
 }
 
 #[test]
@@ -291,6 +421,7 @@ fn key_pictures_are_the_same_whether_looked_up_or_not() {
             .key_pictures(&KeyAsk {
                 file: file.clone(),
                 file_start: Duration::ZERO,
+                origin: Duration::ZERO,
                 every,
                 size: SIZE,
             })
@@ -343,6 +474,7 @@ fn sounds_begin_within_half_a_millisecond() {
         file: file.to_owned(),
         stream: 0,
         file_start: start,
+        origin: Duration::ZERO,
     };
     // At the start, in the middle, before the late one, in it and after everything.
     for frame in [0_u64, 64_801, 90_000, 96_000, 144_000, 150_123, 400_000] {
@@ -394,6 +526,7 @@ fn broken_and_missing_files_say_why() {
             file: broken,
             stream: 0,
             file_start: Duration::ZERO,
+            origin: Duration::ZERO,
         }],
     };
     let mut stream = media.sounds(&no_sound).unwrap();
@@ -463,6 +596,7 @@ fn hears_the_tone(media: &FfmpegMedia, file: &Path) {
                 file: file.to_owned(),
                 stream: 0,
                 file_start: Duration::ZERO,
+                origin: Duration::ZERO,
             }],
         };
         let mut out = vec![9.0; 960 * count];
@@ -488,7 +622,7 @@ fn hears_the_tone(media: &FfmpegMedia, file: &Path) {
     );
     let before = read(SECOND / 2, 60);
     assert!(
-        before[..45].iter().all(|level| *level < 0.02),
+        before[..48].iter().all(|level| *level < 0.02),
         "{name}: {before:?}"
     );
     assert!(before[56] > 0.05, "{name}: {before:?}");
@@ -541,6 +675,226 @@ fn every_sound_in_a_video_can_be_played() {
             let mut pictures = media.pictures(&ask).unwrap();
             assert!(pictures.next().unwrap().is_some(), "{codec:?} {extension}");
         }
+    }
+}
+
+/// Files as others make them: with these codecs, a key frame every so often, and first timestamps that are not zero.
+const OTHERS: &[(&str, &str, u32)] = &[
+    ("a.mp4", "-c:v libx264 -c:a aac", 60),
+    ("a.mov", "-c:v libx264 -c:a aac -movflags +faststart", 60),
+    ("a.mkv", "-c:v libx264 -c:a libopus", 60),
+    ("a.webm", "-c:v libvpx-vp9 -b:v 1M -c:a libopus", 60),
+    ("a.avi", "-c:v mpeg4 -q:v 2 -c:a libmp3lame", 60),
+    ("a.flv", "-c:v flv -q:v 2 -c:a libmp3lame -ar 44100", 60),
+    ("a.wmv", "-c:v wmv2 -q:v 2 -c:a wmav2", 60),
+    ("a.ts", "-c:v libx264 -c:a aac -output_ts_offset 100", 60),
+    (
+        "rare.ts",
+        "-c:v libx264 -c:a aac -output_ts_offset 100",
+        600,
+    ),
+    ("a.mpg", "-c:v mpeg2video -q:v 2 -c:a mp2", 30),
+    ("rare.mpg", "-c:v mpeg2video -q:v 2 -c:a mp2", 600),
+    (
+        "late.mkv",
+        "-c:v libx264 -c:a libopus -output_ts_offset 7",
+        60,
+    ),
+];
+
+/// Ten seconds of numbered pictures, with a tone from the fifth second on.
+fn of_others(media: &FfmpegMedia, file: &Path, args: &str, key_every: u32) {
+    let made = FakeMedia::default();
+    made.add("/x", FakeFile::video(64, 48));
+    let mut pictures = made.pictures(&ask("/x", Duration::ZERO)).unwrap();
+    let mut command = media.ffmpeg.command();
+    command.args("-f rawvideo -pix_fmt nv12 -s 64x48 -r 60 -i pipe:0 -f lavfi -i".split(' '));
+    command.arg("sine=440:sample_rate=48000:duration=10,volume=0:enable='lt(t,5)'");
+    command.args(["-pix_fmt", "yuv420p", "-g", &key_every.to_string()]);
+    command.args(["-sc_threshold", "1000000000"]);
+    command.args(args.split(' ')).arg(file);
+    let mut child = command.stdin(Stdio::piped()).spawn().unwrap();
+    let mut pipe = child.stdin.take().unwrap();
+    while let Some(picture) = pictures.next().unwrap() {
+        pipe.write_all(picture.data()).unwrap();
+    }
+    drop(pipe);
+    assert!(child.wait().unwrap().success(), "{}", file.display());
+}
+
+#[test]
+#[ignore = "needs ffmpeg; private: only files it makes itself"]
+fn files_of_others_play_from_their_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let media = media();
+    for (name, args, key_every) in OTHERS {
+        let file = dir.path().join(name);
+        of_others(&media, &file, args, *key_every);
+        let probe = media.probe(&file, &Halt::default()).unwrap();
+        let take = Take::of_file(&file, &probe).unwrap();
+        let length = take.length.as_secs_f64();
+        assert!((9.9..10.3).contains(&length), "{name} lasts {length}");
+        let picture = &take.tiles[0].parts[0];
+        assert_eq!(take.picture_rate(), Some(FrameRate::FPS_60), "{name}");
+        let look = |number: usize, most| {
+            let ask = PictureAsk {
+                origin: picture.origin,
+                ..ask(&file, FrameRate::FPS_60.time_of(number as u64))
+            };
+            read(&media, &ask, most)
+        };
+        // Some formats hold the first one for longer, until the sound begins, and all others stay that late.
+        let all = look(0, 590);
+        for (n, found) in all.iter().enumerate() {
+            let is_near = found.is_some_and(|found| usize::from(found).abs_diff(n) <= 6);
+            assert!(is_near, "{name}: {found:?} at {n}");
+        }
+        for number in (1..587).step_by(37) {
+            assert_eq!(look(number, 3), all[number..number + 3], "{name}: {number}");
+        }
+        let sound = &take.sounds[0].parts[0];
+        let loudest = |at: Duration| {
+            let ask = SoundAsk {
+                at,
+                sounds: vec![SoundInput {
+                    file: file.clone(),
+                    stream: 0,
+                    file_start: sound.file_start,
+                    origin: sound.origin,
+                }],
+            };
+            let mut out = vec![0.0; 960 * 10];
+            media.sounds(&ask).unwrap().read(&mut out).unwrap();
+            out.iter().fold(0.0, |most: f32, now| most.max(now.abs()))
+        };
+        for (at, is_heard) in [(0, false), (4800, false), (5100, true), (9000, true)] {
+            let level = loudest(Duration::from_millis(at));
+            assert_eq!(level > 0.05, is_heard, "{name} at {at} ms: {level}");
+        }
+        // Small ones for dragging: near their times, and never after them.
+        let keys = |every| {
+            let stream = media.key_pictures(&KeyAsk {
+                file: file.clone(),
+                file_start: Duration::ZERO,
+                origin: picture.origin,
+                every,
+                size: SIZE,
+            });
+            let mut stream = stream.unwrap();
+            let mut found = Vec::new();
+            while let Some(picture) = stream.next().unwrap() {
+                found.push(picture_number(&picture).unwrap());
+            }
+            found
+        };
+        let close = keys(2 * SECOND);
+        let far = keys(5 * SECOND);
+        if *key_every <= 60 {
+            for (n, number) in close.iter().enumerate() {
+                assert!(number.abs_diff(n as u16 * 120) <= 120, "{name}: {close:?}");
+            }
+            assert!(
+                far.len() >= 2 && far[1].abs_diff(300) <= 180,
+                "{name}: {far:?}"
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "needs ffmpeg; private: only files it makes itself"]
+fn odd_files_say_what_they_are() {
+    let dir = tempfile::tempdir().unwrap();
+    let media = media();
+    let make = |name: &str, args: &str| {
+        let file = dir.path().join(name);
+        let mut command = media.ffmpeg.command();
+        command.current_dir(dir.path());
+        let output = command.args(args.split(' ')).arg(&file).output().unwrap();
+        let said = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{name}: {said}");
+        file
+    };
+    let probe = |file: &Path| media.probe(file, &Halt::default());
+    let size = |file: &Path| {
+        let picture = probe(file).unwrap().picture.unwrap();
+        (picture.width, picture.height)
+    };
+    let video = "-f lavfi -i testsrc=size=160x120:rate=24000/1001:duration=2 -pix_fmt yuv420p";
+    let plain = make("plain.mp4", &format!("{video} -c:v libx264"));
+    let film = probe(&plain).unwrap().picture.unwrap();
+    assert_eq!(film.fps, FrameRate::new(24_000, 1001));
+    let wide = make("wide.mp4", &format!("{video} -vf setsar=4/3 -c:v libx264"));
+    assert_eq!(size(&wide), (213, 120));
+    for (from, wanted) in [("plain.mp4", (120, 160)), ("wide.mp4", (120, 213))] {
+        let args = format!("-display_rotation 90 -i {from} -c copy");
+        assert_eq!(size(&make(&format!("turned-{from}"), &args)), wanted);
+    }
+    // What is asked for in that shape comes in it.
+    let ask = PictureAsk {
+        size: CanvasSize::new(120, 214),
+        ..ask(dir.path().join("turned-wide.mp4"), SECOND)
+    };
+    assert_eq!(
+        media
+            .pictures(&ask)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .height(),
+        214
+    );
+
+    let bright = "setparams=color_primaries=bt2020:color_trc=smpte2084:colorspace=bt2020nc";
+    let tags = "-color_primaries bt2020 -color_trc smpte2084 -colorspace bt2020nc";
+    let hdr = make("hdr.mkv", &format!("{video} -vf {bright} -c:v ffv1 {tags}"));
+    assert!(probe(&hdr).unwrap().about.is_hdr);
+    assert!(!probe(&plain).unwrap().about.is_hdr);
+
+    let tone = "-f lavfi -i sine=duration=60";
+    let video = video.replace(" -pix_fmt yuv420p", "");
+    let two = "-metadata:s:a:0 language=eng -metadata:s:a:1 language=ger -disposition:a:1 default";
+    let two = format!("{video} {tone} -map 0 -map 1 -map 1 -c:v libx264 -disposition:a:0 0 {two}");
+    for name in ["two.mkv", "two.mp4"] {
+        let sounds = probe(&make(name, &two)).unwrap().about.sounds;
+        let sounds: Vec<_> = sounds
+            .iter()
+            .map(|sound| (sound.language.as_deref().unwrap(), sound.is_default))
+            .collect();
+        assert_eq!(sounds, [("eng", false), ("ger", true)], "{name}");
+    }
+
+    // A cover is no video, and the sound is not decoded to know what is in it.
+    make(
+        "cover.png",
+        "-f lavfi -i color=red:size=300x300 -frames:v 1",
+    );
+    let cover = "-i cover.png -map 0 -map 1 -c:v copy -disposition:v attached_pic";
+    let tags = "-metadata title=Waves -metadata artist=Somebody";
+    let song = make("song.mp3", &format!("{tone} {cover} {tags}"));
+    let found = probe(&song).unwrap();
+    assert_eq!((found.picture, found.sounds), (None, 1));
+    assert_eq!(found.about.title.as_deref(), Some("Waves"));
+    assert_eq!(found.about.artist.as_deref(), Some("Somebody"));
+    // Quiet at first and then not, and without a note on its length: by its first bytes it would be longer.
+    let quiet = "volume=0:enable='lt(t,30)'";
+    let args = format!("{tone} -af {quiet} -q:a 2 -write_xing 0 -id3v2_version 0");
+    for (name, args) in [("vbr.mp3", &*args), ("a.aac", tone)] {
+        let end = probe(&make(name, args)).unwrap().end.unwrap();
+        assert!(
+            end.abs_diff(60 * SECOND) < SECOND / 5,
+            "{name} ends at {end:?}"
+        );
+    }
+
+    // A list of addresses in the place of a film opens none of them.
+    let list =
+        "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:2,\nhttp://127.0.0.1:9/a.ts\n#EXT-X-ENDLIST\n";
+    for name in ["list.ts", "list.m3u8"] {
+        let file = dir.path().join(name);
+        std::fs::write(&file, list).unwrap();
+        assert!(probe(&file).is_err(), "{name}");
     }
 }
 
