@@ -76,3 +76,14 @@ pub fn with_barcode(name: &str) -> Still {
         ..Still::of_screen(frame.unwrap(), None)
     }
 }
+
+/// The picture as a PNG file, as it is copied.
+pub fn png(still: &Still) -> Vec<u8> {
+    let frame = &still.frame;
+    // Black and white, so the order of the colors makes no difference.
+    let pixels: Vec<u8> = frame.rows(0).flatten().copied().collect();
+    let image = image::RgbaImage::from_raw(frame.width(), frame.height(), pixels).unwrap();
+    let mut png = std::io::Cursor::new(Vec::new());
+    image.write_to(&mut png, image::ImageFormat::Png).unwrap();
+    png.into_inner()
+}

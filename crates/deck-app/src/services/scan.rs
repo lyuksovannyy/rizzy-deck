@@ -12,6 +12,7 @@ use super::diagnostics::Diagnostics;
 use super::state::{ServiceError, ServiceId, Slot, lock};
 use super::{Factory, Lifecycle, STOP_LIMIT, Services};
 use crate::shell::Wanted;
+use deck_clipboard::EntryId;
 use deck_clipboard::content::{Content, KDE_SECRET};
 use deck_core::bus::Bus;
 use deck_core::flume::{self, Receiver, Sender};
@@ -19,11 +20,13 @@ use deck_core::settings::{Section, SettingDescriptor, SettingKind, SettingsStore
 use deck_vision::Cancel;
 use deck_vision::codes::{self, Code, CodeError};
 use deck_vision::language::Tag;
-use deck_vision::ocr::{EngineStatus, Languages, OcrError, TextReader, TextResult};
+use deck_vision::ocr::{DownloadError, EngineStatus, Languages, OcrError, TextReader, TextResult};
 use deck_vision::picture::Picture;
 use gpui_kit::App;
 use serde::{Deserialize, Serialize};
+use std::fmt;
 use std::panic::AssertUnwindSafe;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 /// The name of the thread that reads. The message of a panic there may quote what was read, so it is not
@@ -95,11 +98,39 @@ impl Section for ScanSettings {
     }
 }
 
-/// Something on the screen to read.
+/// Where the picture is that is to be read.
+#[derive(Clone, PartialEq, Eq, Default)]
+pub enum ScanSource {
+    /// On the screen, where the user selects a part.
+    #[default]
+    Screen,
+    /// On the clipboard: a picture, or one file with a picture.
+    Clipboard,
+    /// In the clipboard history: an entry of the same kind.
+    Entry(EntryId),
+    /// In a file. The user chooses one if there is no path.
+    File(Option<PathBuf>),
+}
+
+// The name of a file is nobody's business in a log.
+impl fmt::Debug for ScanSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Screen => "Screen",
+            Self::Clipboard => "Clipboard",
+            Self::Entry(_) => "Entry(..)",
+            Self::File(_) => "File(..)",
+        })
+    }
+}
+
+/// Something to read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScanJob {
     /// A text or a code.
     pub wanted: Wanted,
+    /// In which picture.
+    pub source: ScanSource,
     /// The languages of the text, in place of those in the settings.
     pub languages: Option<Vec<Tag>>,
     /// What to do with the text at once, without showing it.
@@ -107,10 +138,16 @@ pub struct ScanJob {
 }
 
 impl ScanJob {
-    /// As the settings say.
+    /// Something on the screen, as the settings say.
     pub fn new(wanted: Wanted) -> Self {
+        Self::of(wanted, ScanSource::Screen)
+    }
+
+    /// Something in this picture, as the settings say.
+    pub fn of(wanted: Wanted, source: ScanSource) -> Self {
         Self {
             wanted,
+            source,
             languages: None,
             delivery: None,
         }
@@ -188,11 +225,53 @@ struct Reader {
     last: Mutex<Cancel>,
 }
 
+/// The data of a language that is on its way, or did not arrive.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Download {
+    /// Which one.
+    pub language: Tag,
+    /// How large it is, in bytes.
+    pub size: u64,
+    /// How much is there.
+    pub done: u64,
+    /// Why it did not arrive.
+    pub error: Option<DownloadError>,
+}
+
+impl Download {
+    /// How much is there, from 0 to 100.
+    pub fn percent(&self) -> u64 {
+        (self.done.min(self.size) * 100)
+            .checked_div(self.size)
+            .unwrap_or(0)
+    }
+
+    /// Whether it goes on.
+    pub fn is_running(&self) -> bool {
+        self.error.is_none()
+    }
+}
+
+/// Those that go on, with what ends them, and those that failed.
+#[derive(Default)]
+struct Downloads {
+    list: Mutex<Vec<(Download, Cancel)>>,
+    changes: Bus<()>,
+}
+
+impl Downloads {
+    fn change(&self, change: impl FnOnce(&mut Vec<(Download, Cancel)>)) {
+        change(&mut lock(&self.list));
+        self.changes.publish(());
+    }
+}
+
 /// The service that reads. Clones share it; any thread may use it.
 #[derive(Clone)]
 pub struct Scan {
     slot: Slot<Arc<Reader>>,
     settings: SettingsStore,
+    downloads: Arc<Downloads>,
 }
 
 impl Scan {
@@ -200,6 +279,7 @@ impl Scan {
         Self {
             slot: Slot::new(ServiceId::Scan, states.clone()),
             settings: settings.clone(),
+            downloads: Arc::default(),
         }
     }
 
@@ -242,6 +322,9 @@ impl Scan {
             this.slot.stop();
             lock(&running.jobs).take();
             lock(&running.last).cancel();
+            for (_, cancel) in lock(&this.downloads.list).iter() {
+                cancel.cancel();
+            }
             // It ends its program then, which would go on by itself otherwise.
             let _ = worker.join();
         });
@@ -280,6 +363,97 @@ impl Scan {
     /// What the engine can read. It starts a program, so not on the main thread.
     pub fn status(&self) -> Result<Result<EngineStatus, OcrError>, ServiceError> {
         Ok(self.slot.get()?.text.status())
+    }
+
+    /// How large the data for a language is that can be downloaded, in bytes. `None` if it cannot.
+    pub fn download_size(&self, language: &Tag) -> Option<u64> {
+        self.slot.get().ok()?.text.download_size(language)
+    }
+
+    /// Gets the data for a language from the internet, on a thread of its own. Only after the user has said
+    /// yes to that. [`Self::downloads`] tells how it goes.
+    pub fn download(&self, language: &Tag) -> Result<(), ServiceError> {
+        let text = self.slot.get()?.text.clone();
+        let is_running = |(download, _): &(Download, Cancel)| {
+            download.language == *language && download.is_running()
+        };
+        if lock(&self.downloads.list).iter().any(is_running) {
+            return Ok(());
+        }
+        let cancel = Cancel::new();
+        let download = Download {
+            language: language.clone(),
+            size: text.download_size(language).unwrap_or(0),
+            done: 0,
+            error: None,
+        };
+        self.downloads.change(|list| {
+            list.retain(|(other, _)| other.language != *language);
+            list.push((download, cancel.clone()));
+        });
+        let (downloads, language) = (self.downloads.clone(), language.clone());
+        let work = move || {
+            let on_the_way = |done: u64| {
+                let mut list = lock(&downloads.list);
+                let found = list.iter_mut().find(|(it, _)| it.language == language);
+                let is_news = found.is_some_and(|(download, _)| {
+                    let before = download.percent();
+                    download.done = done;
+                    download.percent() != before
+                });
+                drop(list);
+                if is_news {
+                    downloads.changes.publish(());
+                }
+            };
+            let done = text.download(&language, &mut { on_the_way }, &cancel);
+            if let Err(error) = &done {
+                log::warn!("the data to read {} is not there: {error}", language.name());
+            }
+            downloads.change(|list| match done {
+                Ok(()) | Err(DownloadError::Cancelled) => {
+                    list.retain(|(other, _)| other.language != language);
+                }
+                Err(error) => {
+                    let found = list.iter_mut().find(|(it, _)| it.language == language);
+                    if let Some((download, _)) = found {
+                        download.error = Some(error);
+                    }
+                }
+            });
+        };
+        let thread = std::thread::Builder::new().name("language download".to_owned());
+        thread.spawn(work).map(drop).map_err(|error| {
+            self.downloads.change(|list| {
+                list.pop();
+            });
+            ServiceError::unavailable(ServiceId::Scan, error)
+        })
+    }
+
+    /// Ends a download, or forgets that it failed.
+    pub fn cancel_download(&self, language: &Tag) {
+        self.downloads.change(|list| {
+            list.retain(|(download, cancel)| {
+                let is_it = download.language == *language;
+                if is_it {
+                    cancel.cancel();
+                }
+                // One that goes on is removed when it has ended.
+                !is_it || download.is_running()
+            });
+        });
+    }
+
+    /// The downloads that go on, and those that failed.
+    pub fn downloads(&self) -> Vec<Download> {
+        let list = lock(&self.downloads.list);
+        list.iter().map(|(download, _)| download.clone()).collect()
+    }
+
+    /// Tells each time that [`Self::downloads`] has changed.
+    pub fn download_changes(&self) -> Receiver<()> {
+        self.downloads.changes.subscribe()
     }
 
     /// Reads the text in a picture. What was being read before is given up.
@@ -426,6 +600,15 @@ mod tests {
         assert_eq!(scan.languages(), [Tag::new("uk")]);
         scan.set_languages(&[Tag::new("de"), Tag::new("uk")]);
         assert_eq!(store.get::<ScanSettings>().languages, ["de", "uk"]);
+    }
+
+    #[test]
+    fn a_file_is_not_named_in_a_log() {
+        let job = ScanJob::of(
+            Wanted::Text,
+            ScanSource::File(Some("/home/you/x.png".into())),
+        );
+        assert!(!format!("{job:?}").contains("x.png"));
     }
 
     #[test]

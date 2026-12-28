@@ -4,7 +4,9 @@
 use super::Mode;
 use super::spoiler::Veil;
 use crate::builtin_keys::{self, BuiltinKey};
+use crate::scan::source::is_picture;
 use crate::services::{Delivery, Form, PAUSES};
+use crate::shell::Wanted;
 use deck_clipboard::{Entry, EntryId, Kind, Notation, Transform};
 use deck_core::shortcut::Shortcut;
 use gpui_kit::SharedString;
@@ -32,6 +34,8 @@ pub enum Act {
     Merge,
     /// Removes them.
     Remove,
+    /// Reads the text or the code in a picture.
+    Scan(Wanted),
     /// Moves the text of the preview by a page, up or down.
     ScrollPreview(isize),
     /// Shows entries of one kind, or of all.
@@ -243,6 +247,13 @@ impl Situation<'_> {
                     Item::new(Act::EditText(entry.id), "Edit Text").keys(&builtin_keys::EDIT_TEXT),
                 );
             }
+            if is_picture(entry) {
+                let scan = |wanted, title| Item::new(Act::Scan(wanted), title);
+                items.push(
+                    scan(Wanted::Text, "Copy Text from Picture").keys(&builtin_keys::READ_PICTURE),
+                );
+                items.push(scan(Wanted::Code, "Scan QR Code").keys(&builtin_keys::SCAN_PICTURE));
+            }
             let title = match entry.note.is_empty() {
                 true => "Add Note",
                 false => "Edit Note",
@@ -388,6 +399,7 @@ pub(crate) mod tests {
     pub(crate) fn every_item() -> Vec<Item> {
         let link = "https://example.com/?mail=maria@example.com";
         let all = entries(vec![Content::text(link), Content::text("a")]);
+        let pictures = entries(vec![picture()]);
         let one = || Situation {
             are_pinned: true,
             scrolls: true,
@@ -410,6 +422,7 @@ pub(crate) mod tests {
                 ..one()
             },
             situation(&all),
+            situation(&pictures),
             situation(&[]),
         ];
         let items = situations.iter().map(|it| it.items(Level::Main));
@@ -448,11 +461,15 @@ pub(crate) mod tests {
         let image = situation(&entries[..1]).items(Level::Main);
         assert_eq!(titles(&image)[..2], ["Copy and Paste", "Copy"]);
         let titles_of_image = titles(&image);
+        for own in ["Copy Text from Picture", "Scan QR Code"] {
+            assert!(titles_of_image.contains(&own), "{own}");
+        }
         for missing in ["Edit Text", "Paste as…", "Open in Browser"] {
             assert!(!titles_of_image.contains(&missing), "{missing}");
         }
         let texts = situation(&entries[1..]).items(Level::Main);
         assert!(titles(&texts).contains(&"Merge into One Entry"));
+        assert!(!titles(&situation(&entries[1..2]).items(Level::Main)).contains(&"Scan QR Code"));
         let mixed = situation(&entries).items(Level::Main);
         assert_eq!(titles(&mixed)[0], "Pin");
         let nothing = situation(&[]).items(Level::Main);

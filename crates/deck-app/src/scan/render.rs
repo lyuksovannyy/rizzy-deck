@@ -82,7 +82,7 @@ impl ScanView {
             },
         };
         let view = cx.weak_entity();
-        let again = (self.session.wanted == Wanted::Text && !self.is_reading()).then(|| {
+        let again = (self.session.wanted == Wanted::Text && self.can_read_again()).then(|| {
             picker_button(
                 "scan-languages",
                 Button::new("read-again")
@@ -664,7 +664,12 @@ impl ScanView {
             return line(words.into(), Role::Alert, tokens.warning);
         }
         let mut words = String::new();
-        if self.session.wanted == Wanted::Text && !self.shown.is_empty() && self.editor.is_none() {
+        if self.is_removed && self.session.wanted == Wanted::Code {
+            words = "The picture is no longer in the clipboard history.".to_owned();
+        } else if self.session.wanted == Wanted::Text
+            && !self.shown.is_empty()
+            && self.editor.is_none()
+        {
             words = line_count(&self.shown);
             if !self.doubtful.is_empty() {
                 words.push_str(". Underlined words may be wrong.");

@@ -1,6 +1,7 @@
-//! Reading a text or a code on the screen: from the command to the result.
+//! Reading a text or a code on the screen or in another picture: from the command to the result.
 //!
-//! [`begin`] asks for a part of the screen ([`shell::pick`]) and shows what is in it, in a small window over
+//! [`begin`] asks for a part of the screen ([`shell::pick`]), or gets a picture that was copied or is in a
+//! file, and shows what is in it, in a small window over
 //! the application the user is in ([`ScanView`]). A text can go to the clipboard at once instead, if the
 //! user wants that. Before the screen is looked at, it makes sure that a language can be read, and leads to
 //! the page Scan otherwise.
@@ -10,6 +11,7 @@
 mod actions;
 mod facts;
 mod render;
+pub(crate) mod source;
 mod view;
 
 pub use view::{ScanEvent, ScanView, Session};
@@ -17,8 +19,8 @@ pub use view::{ScanEvent, ScanView, Session};
 use crate::pages;
 use crate::services::input::{LOOK, LOOKS};
 use crate::services::{
-    Delivery, Level, Notice, ScanError, ScanJob, ScanSettings, Services, deliver_read, line_count,
-    names_of, sentence,
+    Delivery, Level, Notice, ScanError, ScanJob, ScanSettings, ScanSource, Services, deliver_read,
+    line_count, names_of, sentence,
 };
 use crate::shell::{self, Wanted};
 use deck_input::WindowKey;
@@ -26,6 +28,7 @@ use deck_vision::language::Tag;
 use deck_vision::ocr::{LanguageState, TextResult};
 use deck_vision::picture::Picture;
 use gpui_kit::{App, AppContext as _, AsyncApp};
+use source::Found;
 
 /// Notices about scans take the place of each other.
 const TAG: &str = "scan";
@@ -38,7 +41,7 @@ pub(crate) fn bind_keys(cx: &mut App) {
     view::bind_keys(cx);
 }
 
-/// Reads something on the screen. Returns at once.
+/// Reads something on the screen or in a picture. Returns at once.
 pub fn begin(job: ScanJob, cx: &mut App) {
     cx.spawn(async move |cx| run(job, cx).await).detach();
 }
@@ -47,6 +50,7 @@ async fn run(job: ScanJob, cx: &mut AsyncApp) {
     let services = cx.update(|cx| Services::global(cx).clone());
     let ScanJob {
         wanted,
+        source,
         languages,
         delivery,
     } = job;
@@ -58,7 +62,9 @@ async fn run(job: ScanJob, cx: &mut AsyncApp) {
         return services.notify.error(failed, error);
     }
     // Nobody should install a language for nothing.
-    if let Err(error) = services.media.can_take_still() {
+    if source == ScanSource::Screen
+        && let Err(error) = services.media.can_take_still()
+    {
         return services.notify.error(failed, error);
     }
     let languages = languages.unwrap_or_else(|| services.scan.languages());
@@ -82,19 +88,36 @@ async fn run(job: ScanJob, cx: &mut AsyncApp) {
         Some(Delivery::Paste | Delivery::CopyAndPaste) => window_in_front(&services, cx).await,
         _ => None,
     };
-    let picture = match cx.update(|cx| shell::pick(wanted, cx)).await {
-        Ok(Some(picture)) => picture,
-        // Somebody has changed their mind.
-        Ok(None) => return,
-        Err(error) => return services.notify.error(failed, error),
+    let entry = match source {
+        ScanSource::Entry(id) => Some(id),
+        _ => None,
     };
-    match at_once {
-        Some(delivery) => {
+    let found = match source {
+        ScanSource::Screen => {
+            let picked = cx.update(|cx| shell::pick(wanted, cx)).await;
+            let found = |picture: Option<Picture>| picture.map_or(Found::Nothing, Found::Picture);
+            picked.map(found).map_err(|error| error.to_string())
+        }
+        source => source::find(source, &services, cx).await,
+    };
+    let picture = match found {
+        Ok(Found::Picture(picture)) => Some(picture),
+        // The window with the result finds it.
+        Ok(Found::OnClipboard) => None,
+        // Somebody has changed their mind.
+        Ok(Found::Nothing) => return,
+        Err(error) => return tell(&services, Level::Error, failed, error),
+    };
+    match (at_once, picture) {
+        (Some(delivery), Some(picture)) => {
             read_and_deliver(&services, picture, languages, delivery, before, cx).await;
         }
-        None => {
-            let session = Session::new(wanted, picture, languages, delivery);
-            cx.update(|cx| shell::show_scan(session, cx));
+        (_, picture) => {
+            let session = match picture {
+                Some(picture) => Session::new(wanted, picture, languages, delivery),
+                None => Session::of_clipboard(wanted, languages, delivery),
+            };
+            cx.update(|cx| shell::show_scan(session.of_entry(entry), cx));
         }
     }
 }

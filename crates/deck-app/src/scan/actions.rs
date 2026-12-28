@@ -30,6 +30,8 @@ pub(super) enum Act {
     ShowCode,
     /// Goes back to the text.
     ShowText,
+    /// Removes the picture from the clipboard history, which it was read from.
+    RemoveEntry,
 }
 
 /// A part of a code to copy.
@@ -102,8 +104,8 @@ pub(super) struct TextSituation {
     pub has_text: bool,
     /// Whether the lines of the picture are kept now; `None` if joining them changes nothing.
     pub keeps_lines: Option<bool>,
-    /// Whether it is still being read.
-    pub is_reading: bool,
+    /// Whether there is a picture that can be read again.
+    pub can_read: bool,
     /// Whether there is a code in the picture, too.
     pub has_code: bool,
 }
@@ -132,7 +134,7 @@ pub(super) fn for_text(now: TextSituation) -> Vec<Item> {
         items.push(SAVE);
     }
     let mut more = Vec::new();
-    if !now.is_reading {
+    if now.can_read {
         let again = "Read Again in\u{2026}";
         more.push(item(Act::ReadAgain, again, Some(&builtin_keys::READ_AGAIN)));
     }
@@ -154,6 +156,8 @@ pub(super) struct CodeSituation {
     pub is_raw: bool,
     /// Whether the picture was read for a text.
     pub has_text: bool,
+    /// Whether the picture is in the clipboard history.
+    pub has_entry: bool,
 }
 
 /// What can be done with a code. The first is what Enter does.
@@ -254,6 +258,11 @@ pub(super) fn for_code(code: &Code, now: CodeSituation) -> Vec<Item> {
     if now.has_text {
         looks.push(item(Act::ShowText, "Back to the Text", None));
     }
+    // Whoever sees the picture there can sign in with it.
+    if now.has_entry && matches!(code.payload, Payload::OneTimePassword(_)) {
+        let title = "Remove This Picture from the History";
+        looks.push(item(Act::RemoveEntry, title, None));
+    }
     if let Some(first) = looks.first_mut() {
         first.starts_group = true;
     }
@@ -285,6 +294,7 @@ mod tests {
         is_revealed: false,
         is_raw: false,
         has_text: false,
+        has_entry: false,
     };
 
     #[test]
@@ -311,7 +321,7 @@ mod tests {
             delivery: Delivery::Paste,
             has_text: true,
             keeps_lines: Some(true),
-            is_reading: false,
+            can_read: true,
             has_code: true,
         };
         let lists = (texts.iter().map(|text| for_code(&code(text), NOW))).chain([for_text(text)]);
@@ -374,16 +384,31 @@ mod tests {
     }
 
     #[test]
+    fn a_setup_key_can_be_removed_from_the_history() {
+        let now = CodeSituation {
+            has_entry: true,
+            ..NOW
+        };
+        let has_it = |text: &str, now| {
+            let items = for_code(&code(text), now);
+            items.iter().any(|item| item.act == Act::RemoveEntry)
+        };
+        let setup = "otpauth://totp/A:b?secret=ABCD";
+        assert!(has_it(setup, now) && has_it("otpauth-migration://offline?data=x", now));
+        assert!(!has_it(setup, NOW) && !has_it("plain", now));
+    }
+
+    #[test]
     fn without_a_text_it_can_only_be_read_again() {
         let mut now = TextSituation {
             delivery: Delivery::Copy,
             has_text: false,
             keeps_lines: None,
-            is_reading: false,
+            can_read: true,
             has_code: false,
         };
         assert_eq!(titles(&for_text(now)), ["Read Again in\u{2026}"]);
-        now.is_reading = true;
+        now.can_read = false;
         assert!(for_text(now).is_empty());
     }
 }

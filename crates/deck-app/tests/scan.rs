@@ -6,18 +6,23 @@ mod menu;
 #[path = "support/screens.rs"]
 mod screens;
 
-use deck_clipboard::content::Content;
+use deck_clipboard::content::{Content, PNG};
 use deck_core::command::Invocation;
 use deck_vision::language::Tag;
-use deck_vision::ocr::OcrError;
+use deck_vision::ocr::{DownloadError, OcrError};
 use gpui_kit::base::Root;
 use gpui_kit::test::{TestEventExt as _, TestQueryExt as _, TestWindowExt as _};
 use gpui_kit::{
-    AnyWindowHandle, App, AppContext as _, Entity, Modifiers, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, TestAppContext, VisualTestContext, Window, point, px, size,
+    AnyWindowHandle, App, AppContext as _, ClipboardEntry, ClipboardItem, Entity, ExternalPaths,
+    FileDropEvent, Image, ImageFormat, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, PlatformInput, TestAppContext, VisualTestContext, Window, point, px, size,
 };
 use menu::Menus;
-use rizzy_deck::pages::scan::{SCAN_CODE, SCAN_TEXT, ScanPage};
+use rizzy_deck::clipboard::HistoryView;
+use rizzy_deck::pages::scan::{
+    SCAN_CODE, SCAN_COPIED_CODE, SCAN_COPIED_TEXT, SCAN_FILE_CODE, SCAN_FILE_TEXT, SCAN_TEXT,
+    ScanPage,
+};
 use rizzy_deck::pages::settings::SettingsPage;
 use rizzy_deck::scan::ScanView;
 use rizzy_deck::services::headless::{Headless, settle};
@@ -177,6 +182,19 @@ impl<'a> Stage<'a> {
     /// What is said where there is nothing to show.
     fn nothing(&mut self, window: AnyWindowHandle) -> String {
         self.label(window, "empty-state").unwrap()
+    }
+
+    /// Another application copies a picture with these codes in it.
+    fn copy_picture(&self, texts: &[&str]) {
+        let png = screens::png(&screens::with_codes(texts));
+        self.app.clipboard.copy(Content::new().with(PNG, png));
+    }
+
+    /// A file with these codes in it.
+    fn picture_file(&self, name: &str, texts: &[&str]) -> std::path::PathBuf {
+        let file = self.folder.path().join(name);
+        std::fs::write(&file, screens::png(&screens::with_codes(texts))).unwrap();
+        file
     }
 
     fn stills(&self) -> usize {
@@ -473,7 +491,10 @@ fn a_text_is_pasted_only_where_the_user_was(cx: &mut TestAppContext) {
     let paste = json!({"delivery": "copy_and_paste"});
     stage.run(SCAN_TEXT, paste.clone());
     stage.arrives(READ);
-    stage.until("the paste", |_| !typed.take().is_empty());
+    // The whole of it: the keys that are let go of come a moment after the first event.
+    stage.until("the paste", |_| !typed.events().is_empty());
+    std::thread::sleep(Duration::from_millis(400));
+    typed.take();
 
     // The user goes on in another window while it reads.
     stage.app.reader.hold(true);
@@ -489,7 +510,8 @@ fn a_text_is_pasted_only_where_the_user_was(cx: &mut TestAppContext) {
     stage.app.reader.hold(false);
     stage.arrives("Another text");
     std::thread::sleep(Duration::from_millis(300));
-    assert!(typed.take().is_empty(), "it was typed into another window");
+    let late = typed.take();
+    assert!(late.is_empty(), "typed into another window: {late:?}");
 }
 
 #[gpui_kit::test]
@@ -1062,4 +1084,355 @@ fn the_feature_says_how_it_is_doing(cx: &mut TestAppContext) {
     for id in [SCAN_TEXT, SCAN_CODE, "scan.open"] {
         assert!(commands.iter().any(|command| command.id.as_str() == id));
     }
+}
+
+/// The popup with the clipboard history.
+fn history_popup(cx: &mut TestAppContext) -> Option<(Entity<HistoryView>, AnyWindowHandle)> {
+    cx.windows().into_iter().find_map(|window| {
+        let root = window.downcast::<Root>()?;
+        let view = root.read_with(cx, |root, _| root.view().clone()).ok()?;
+        Some((view.downcast::<HistoryView>().ok()?, window))
+    })
+}
+
+#[gpui_kit::test]
+fn a_picture_in_the_clipboard_history_is_read(cx: &mut TestAppContext) {
+    let mut stage = Stage::new(cx);
+    let setup = "otpauth://totp/Example:me?secret=JBSWY3DPEHPK3PXP&issuer=Example";
+    stage.copy_picture(&[setup]);
+    let engine = stage.app.services.clipboard.engine().unwrap();
+    stage.until("the entry", |_| engine.snapshot().len() == 1);
+    let open = |stage: &mut Stage| {
+        stage.app.services.request(Request::ToggleClipboard);
+        stage.until("the history", |cx| {
+            history_popup(cx).is_some_and(|(view, _)| {
+                view.read_with(cx, |view, _| view.list().entry().is_some())
+            })
+        });
+        let (_, window) = history_popup(stage.cx).unwrap();
+        stage.act(window, |window, _| window.activate_window());
+        window
+    };
+    let window = open(&mut stage);
+    stage.press(window, rizzy_deck::mod_key!("shift-t"));
+    let (view, window) = stage.read();
+    assert!(history_popup(stage.cx).is_none(), "one window at a time");
+    let text = view.read_with(stage.cx, |view, _| view.text().to_owned());
+    assert_eq!(text, READ);
+    stage.press(window, "escape");
+    stage.until("closing", |cx| result(cx).is_none());
+
+    let window = open(&mut stage);
+    stage.press(window, rizzy_deck::mod_key!("shift-s"));
+    let (_, window) = stage.read();
+    assert_eq!(
+        stage.label(window, "Setup key").as_deref(),
+        Some("Setup key: hidden")
+    );
+    assert_eq!(stage.stills(), 0, "the screen is not looked at");
+    // Whoever sees the picture there can sign in with it.
+    let menus = Menus(window);
+    let remove = "Remove This Picture from the History";
+    menus.take(stage.cx, "scan-details", remove);
+    assert!(engine.snapshot().is_empty());
+    let message = stage.label(window, "scan-message").unwrap();
+    assert!(message.contains("no longer"), "{message}");
+    menus.right_click(stage.cx, "scan-details");
+    assert!(!menus.items(stage.cx).contains(&remove.to_owned()));
+    menus.press(stage.cx, "escape");
+    stage.press(window, "enter");
+    assert!(stage.arrives("JBSWY3DPEHPK3PXP"));
+    assert!(engine.snapshot().is_empty());
+}
+
+#[gpui_kit::test]
+fn a_copied_picture_is_read(cx: &mut TestAppContext) {
+    let mut stage = Stage::new(cx);
+    for command in [SCAN_COPIED_TEXT, SCAN_COPIED_CODE] {
+        stage.app.clipboard.copy(Content::text("no picture"));
+        stage.run(command, json!(null));
+        stage.until("the notice", |cx| {
+            let shown = cx.shown_system_notifications();
+            shown
+                .iter()
+                .any(|notice| notice.body == "The clipboard has no picture.")
+        });
+        assert!(result(stage.cx).is_none());
+
+        stage.copy_picture(&["https://example.org"]);
+        stage.run(command, json!(null));
+        let (_, window) = stage.read();
+        if command == SCAN_COPIED_CODE {
+            assert_eq!(
+                stage.label(window, "scan-host").as_deref(),
+                Some("example.org")
+            );
+        } else {
+            assert_eq!(stage.label(window, "scan-text").as_deref(), Some(READ));
+        }
+        stage.press(window, "escape");
+        stage.until("closing", |cx| result(cx).is_none());
+    }
+    // At once, as from the screen.
+    stage.run(SCAN_COPIED_TEXT, json!({"delivery": "copy"}));
+    stage.arrives(READ);
+    assert_eq!(stage.stills(), 0);
+
+    // No language, no window.
+    stage.set(|scan| scan.languages.clear());
+    stage.run(SCAN_COPIED_TEXT, json!(null));
+    stage.until("the page", |cx| !cx.windows().is_empty());
+    assert!(result(stage.cx).is_none());
+}
+
+#[gpui_kit::test]
+fn where_only_a_window_sees_the_clipboard_the_result_looks_there(cx: &mut TestAppContext) {
+    let mut stage = Stage::with(cx, |_, backends| Backends {
+        clipboard_history: None,
+        ..backends
+    });
+    let png = screens::png(&screens::with_codes(&["https://example.org"]));
+    let image = Image::from_bytes(ImageFormat::Png, png);
+    stage.cx.write_to_clipboard(ClipboardItem {
+        entries: vec![ClipboardEntry::Image(image)],
+    });
+    stage.run(SCAN_COPIED_CODE, json!(null));
+    let (_, window) = stage.read();
+    assert_eq!(
+        stage.label(window, "scan-host").as_deref(),
+        Some("example.org")
+    );
+
+    stage
+        .cx
+        .write_to_clipboard(ClipboardItem::new_string("a text".into()));
+    stage.run(SCAN_COPIED_TEXT, json!(null));
+    let (_, window) = stage.read();
+    let said = stage.nothing(window);
+    assert!(said.contains("The clipboard has no picture"), "{said}");
+    assert!(
+        stage.label(window, "read-again").is_none(),
+        "there is nothing to read"
+    );
+}
+
+#[gpui_kit::test]
+fn an_image_file_is_chosen_or_named(cx: &mut TestAppContext) {
+    let mut stage = Stage::new(cx);
+    let file = stage.picture_file("a picture.png", &["https://example.org"]);
+    stage.run(SCAN_FILE_CODE, json!({"path": file}));
+    let (_, window) = stage.read();
+    assert_eq!(
+        stage.label(window, "scan-host").as_deref(),
+        Some("example.org")
+    );
+    stage.press(window, "escape");
+    stage.until("closing", |cx| result(cx).is_none());
+
+    stage.run(SCAN_FILE_TEXT, json!(null));
+    stage.until("the dialog", |cx| cx.did_prompt_for_paths());
+    assert!(result(stage.cx).is_none());
+    stage
+        .cx
+        .simulate_path_prompt_response(|_| Some(vec![file.clone()]));
+    let (view, window) = stage.read();
+    let text = view.read_with(stage.cx, |view, _| view.text().to_owned());
+    assert_eq!(text, READ);
+    stage.press(window, "escape");
+    stage.until("closing", |cx| result(cx).is_none());
+
+    // Somebody changes their mind.
+    stage.run(SCAN_FILE_CODE, json!(null));
+    stage.until("the dialog", |cx| cx.did_prompt_for_paths());
+    stage.cx.simulate_path_prompt_response(|_| None);
+    stage.cx.run_until_parked();
+    assert!(result(stage.cx).is_none());
+
+    let drawing = stage.folder.path().join("private name.svg");
+    std::fs::write(&drawing, "<svg/>").unwrap();
+    stage.run(SCAN_FILE_CODE, json!({"path": drawing}));
+    stage.told("The code was not read");
+    let shown = stage.cx.shown_system_notifications();
+    let body = &shown.last().unwrap().body;
+    assert!(body.contains("SVG") && !body.contains("private"), "{body}");
+    assert_eq!(stage.stills(), 0);
+}
+
+#[gpui_kit::test]
+fn a_picture_is_dropped_on_the_page(cx: &mut TestAppContext) {
+    let mut stage = Stage::new(cx);
+    let file = stage.picture_file("shelf.png", &["https://example.org"]);
+    let (page, window) = stage.app.open_page::<ScanPage>(stage.cx);
+    stage.act(window, |window, _| window.activate_window());
+    let drop = |stage: &mut Stage, files: Vec<std::path::PathBuf>| {
+        let position = point(px(300.0), px(300.0));
+        let paths = ExternalPaths(files.into_iter().collect());
+        for event in [
+            FileDropEvent::Entered { position, paths },
+            FileDropEvent::Pending { position },
+            FileDropEvent::Submit { position },
+        ] {
+            stage.act(window, |window, cx| {
+                window.dispatch_event(PlatformInput::FileDrop(event), cx);
+            });
+        }
+    };
+    drop(&mut stage, vec![file.clone(), file.clone()]);
+    let problem = stage.label(window, "scan-picture-problem");
+    assert_eq!(problem.as_deref(), Some("Drop one picture at a time."));
+    drop(&mut stage, vec![file.clone()]);
+    assert_eq!(stage.label(window, "scan-picture-problem"), None);
+    let picture = stage.label(window, "scan-picture");
+    assert_eq!(picture.as_deref(), Some("Picture: shelf.png"));
+
+    let menus = Menus(window);
+    let all = [
+        "Copy Text",
+        "Scan Code",
+        "Choose Another Picture\u{2026}",
+        "Clear",
+    ];
+    menus.check(stage.cx, "scan-picture", &all);
+    menus.check_keys(stage.cx, &all);
+    stage.act(window, |window, cx| window.click("picture-code", cx));
+    let (_, shown) = stage.read();
+    assert_eq!(
+        stage.label(shown, "scan-host").as_deref(),
+        Some("example.org")
+    );
+    stage.press(shown, "escape");
+    stage.until("closing", |cx| result(cx).is_none());
+    menus.take(stage.cx, "scan-picture", "Clear");
+    assert_eq!(stage.label(window, "scan-picture"), None);
+
+    // Chosen in the dialog, and copied.
+    stage.act(window, |window, cx| window.click("choose-picture", cx));
+    assert!(stage.cx.did_prompt_for_paths());
+    stage
+        .cx
+        .simulate_path_prompt_response(|_| Some(vec![file.clone()]));
+    stage.cx.run_until_parked();
+    assert!(stage.label(window, "scan-picture").is_some());
+    menus.take(stage.cx, "scan-picture", "Clear");
+    stage.act(window, |window, cx| window.click("copied-picture", cx));
+    let chosen = page.read_with(stage.cx, |page, cx| {
+        page.picture().read(cx).chosen().cloned()
+    });
+    assert_eq!(chosen, Some(rizzy_deck::services::ScanSource::Clipboard));
+}
+
+#[gpui_kit::test]
+fn the_data_of_a_language_is_downloaded_after_a_question(cx: &mut TestAppContext) {
+    let mut stage = Stage::new(cx);
+    stage.app.reader.offer(&["uk", "fr"]);
+    stage.app.reader.hold_downloads(true);
+    stage.set(|scan| scan.languages = vec!["en".into(), "uk".into(), "ja".into()]);
+    let (page, window) = stage.app.open_page::<ScanPage>(stage.cx);
+    stage.act(window, |window, _| window.activate_window());
+    let list = page.read_with(stage.cx, |page, _| page.languages().clone());
+    stage.until("the look at the engine", |cx| {
+        list.read_with(cx, |list, _| list.is_checked())
+    });
+    let scan = stage.app.services.scan.clone();
+    let row = |stage: &mut Stage| {
+        stage.act(window, |window, _| {
+            window
+                .find(("language", 1usize))
+                .label()
+                .unwrap()
+                .to_owned()
+        })
+    };
+    let menus = Menus(window);
+    let actions = |stage: &mut Stage, index: usize| {
+        menus.right_click(stage.cx, ("language-row", index));
+        let items = menus.items(stage.cx);
+        menus.press(stage.cx, "escape");
+        items
+    };
+    let has = |items: &[String], title: &str| items.iter().any(|item| item == title);
+    let download = "Download\u{2026}";
+    assert!(!has(&actions(&mut stage, 0), download), "it is there");
+    assert!(has(&actions(&mut stage, 1), download));
+    assert!(!has(&actions(&mut stage, 2), download), "nobody has it");
+
+    // Nothing starts before the answer.
+    let question = "Download Ukrainian (3.8 MB) from GitHub?";
+    menus.take(stage.cx, ("language-row", 1usize), download);
+    assert_eq!(stage.label(window, "scan-offer").as_deref(), Some(question));
+    assert_eq!(scan.downloads(), []);
+    stage.act(window, |window, cx| window.click("refuse-download", cx));
+    assert_eq!(stage.label(window, "scan-offer"), None);
+    assert_eq!(scan.downloads(), []);
+
+    // On its way, and cancelled.
+    let start = |stage: &mut Stage| {
+        stage.act(window, |window, cx| {
+            window.click(("get-language", 1usize), cx)
+        });
+        assert_eq!(stage.label(window, "scan-offer").as_deref(), Some(question));
+        stage.act(window, |window, cx| window.click("accept-download", cx));
+        let scan = stage.app.services.scan.clone();
+        stage.until("the first half", |_| {
+            scan.downloads()
+                .first()
+                .is_some_and(|it| it.percent() == 50)
+        });
+    };
+    start(&mut stage);
+    assert_eq!(row(&mut stage), "Ukrainian: Downloading 50%");
+    assert!(has(&actions(&mut stage, 1), "Cancel Download"));
+    stage.act(window, |window, cx| {
+        window.click(("get-language", 1usize), cx)
+    });
+    stage.until("the end", |_| scan.downloads().is_empty());
+    assert_eq!(row(&mut stage), "Ukrainian: Not installed");
+
+    // It fails, and says why until it is tried again.
+    stage
+        .app
+        .reader
+        .fail_downloads(Some(DownloadError::Damaged));
+    stage.app.reader.hold_downloads(false);
+    stage.act(window, |window, cx| window.click("download-missing", cx));
+    stage.act(window, |window, cx| window.click("accept-download", cx));
+    stage.until("the failure", |_| {
+        scan.downloads().first().is_some_and(|it| !it.is_running())
+    });
+    let failed = stage.act(window, |window, _| {
+        let failed = window.find(("scan-download-failed", 0usize));
+        failed.label().unwrap().to_owned()
+    });
+    assert!(
+        failed.starts_with("Ukrainian was not downloaded."),
+        "{failed}"
+    );
+    assert_eq!(row(&mut stage), "Ukrainian: Not downloaded");
+
+    stage.app.reader.fail_downloads(None);
+    stage.act(window, |window, cx| {
+        window.click(("get-language", 1usize), cx)
+    });
+    stage.act(window, |window, cx| window.click("accept-download", cx));
+    let mut is_ready = false;
+    stage.until("the language", |cx| {
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            is_ready = window.find(("language", 1usize)).label() == Some("Ukrainian: Ready");
+        })
+        .unwrap();
+        is_ready
+    });
+    assert_eq!(scan.downloads(), []);
+
+    // Without Tesseract itself, its data is of no use.
+    stage.app.reader.uninstall();
+    stage.act(window, |window, cx| window.click("check-languages", cx));
+    stage.until("the look at the engine", |cx| {
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.try_find("download-missing").is_none()
+        })
+        .unwrap()
+    });
 }

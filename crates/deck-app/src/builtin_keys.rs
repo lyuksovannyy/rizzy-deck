@@ -431,6 +431,9 @@ builtin_keys! {
     SHOW_HIDDEN: Clipboard, "Mod+R", "Show or hide sensitive text";
     OPEN_LINK: Clipboard, "Mod+O", "Open in browser";
     EDIT_TEXT: Clipboard, "Mod+E", "Edit text";
+    READ_PICTURE: Clipboard, "Mod+Shift+T", "Copy the text of a picture";
+    // Not with Q, with which macOS ends the session.
+    SCAN_PICTURE: Clipboard, "Mod+Shift+S", "Scan the QR code of a picture";
     EDIT_NOTE: Clipboard, "Mod+T", "Add or edit a note";
     PIN_ENTRY: Clipboard, "Mod+P", "Pin";
     MOVE_PIN_UP: Clipboard, "Alt+Up", "Move";
