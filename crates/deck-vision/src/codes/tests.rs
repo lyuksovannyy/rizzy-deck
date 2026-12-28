@@ -17,8 +17,12 @@ fn picture(grey: &GrayImage) -> Picture {
 
 /// Reads on this thread, so that tests at the same time do not take the places of each other.
 fn read_all(grey: &GrayImage) -> Vec<Code> {
+    read_with(grey, Effort::Whole)
+}
+
+fn read_with(grey: &GrayImage, effort: Effort) -> Vec<Code> {
     let mut codes = Vec::new();
-    read(&picture(grey).grey(), &Cancel::new(), |found| {
+    read(&picture(grey).grey(), effort, &Cancel::new(), |found| {
         codes.extend(found);
     });
     tidy(codes)
@@ -225,10 +229,33 @@ fn a_barcode_on_one_line_only_is_not_believed() {
 }
 
 #[test]
+fn a_glance_finds_what_is_held_into_the_camera() {
+    let glance = |grey: &GrayImage| {
+        let found = read_with(grey, Effort::Glance).into_iter();
+        found
+            .map(|code| (code.text, code.corners[0]))
+            .collect::<Vec<_>>()
+    };
+    // Dark, uneven, and as large as cameras have it.
+    let code = scaled(&qr("https://example.org", 10), 1.0);
+    let mut scene = GrayImage::from_fn(1920, 1080, |x, y| Luma([60 + (x / 40 + y / 40) as u8]));
+    image::imageops::replace(&mut scene, &code, 900, 300);
+    let found = glance(&scene);
+    assert_eq!(found[0].0, "https://example.org");
+    let (x, y) = found[0].1;
+    assert!((900.0..1000.0 + code.width() as f32).contains(&x), "{x}");
+    assert!((300.0..400.0 + code.height() as f32).contains(&y), "{y}");
+    let mut dark = scene.clone();
+    image::imageops::invert(&mut dark);
+    assert_eq!(glance(&dark).len(), 1);
+    assert!(glance(&scaled(&fixture("ean13"), 3.0)).len() == 1);
+}
+
+#[test]
 fn the_call_ends_when_it_is_told_to() {
     let image = picture(&qr("x", 4));
     let cancel = Cancel::new();
-    let codes = decode_within(&image, &cancel, LONG).unwrap();
+    let codes = decode_within(&image, &cancel, LONG, Effort::Whole).unwrap();
     assert_eq!(codes[0].text, "x");
     cancel.cancel();
     assert_eq!(decode(&image, &cancel), Err(CodeError::Cancelled));

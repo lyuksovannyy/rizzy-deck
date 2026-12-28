@@ -151,6 +151,26 @@ impl fmt::Debug for CaptureStream {
 }
 
 impl CaptureStream {
+    /// A stream of frames that somebody else makes, for a stand-in of a camera. It ends with their sender.
+    pub fn fed(
+        frames: flume::Receiver<VideoFrame>,
+        options: &CaptureOptions,
+    ) -> Result<Self, CaptureError> {
+        spawn(Backend::Generator, options, move |sink, stop| {
+            sink.ready();
+            loop {
+                let next = flume::Selector::new()
+                    .recv(&frames, Result::ok)
+                    .recv(&stop.rx, |_| None)
+                    .wait();
+                match next {
+                    Some(frame) => sink.deliver(frame),
+                    None => return Ok(()),
+                }
+            }
+        })
+    }
+
     /// The frames. Clones of the receiver compete for frames, so a stream has one consumer, which
     /// passes them on ([`VideoFrame`] clones are cheap).
     pub fn frames(&self) -> &VideoRx {
@@ -661,6 +681,27 @@ mod tests {
         assert_eq!((info.frames, info.skipped), (10, 10 - WAITING as u64));
         assert_eq!(info.stage, Stage::Streaming);
         assert!(stream.is_running());
+    }
+
+    #[test]
+    fn a_stand_in_passes_on_what_it_gets() {
+        let (sender, frames) = flume::unbounded();
+        let stream = CaptureStream::fed(frames.clone(), &options()).unwrap();
+        let frame = |value| {
+            let format = PixelFormat::Bgra8;
+            VideoFrame::packed(1, 1, format, pixel(value).to_vec(), Duration::ZERO).unwrap()
+        };
+        for value in [1, 2] {
+            sender.send(frame(value)).unwrap();
+            let got = stream.next_frame(Duration::from_secs(5)).unwrap();
+            assert_eq!(got.data()[0], value);
+        }
+        drop(stream);
+        // It can be opened again, and ends with whoever sends.
+        let stream = CaptureStream::fed(frames, &options()).unwrap();
+        drop(sender);
+        let ended = stream.next_frame(Duration::from_secs(5)).unwrap_err();
+        assert!(matches!(ended, CaptureError::Ended(_)), "{ended}");
     }
 
     #[test]

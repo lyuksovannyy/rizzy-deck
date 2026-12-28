@@ -38,6 +38,11 @@ pub const THREAD: &str = "code reader";
 
 /// How long a picture may take.
 const BUDGET: Duration = Duration::from_secs(5);
+/// How long one of a camera may take: the next one is there already.
+const GLANCE: Duration = Duration::from_secs(2);
+/// The longest side of the picture of a camera that is looked at. Whoever holds a code in front of it makes
+/// it large.
+const GLANCE_SIDE: u32 = 1280;
 /// How many pictures are read at a time, with those that were given up.
 const MOST_THREADS: usize = 2;
 /// How often a cancellation is looked for.
@@ -174,13 +179,29 @@ impl fmt::Debug for Code {
 ///
 /// Takes milliseconds for a small picture with a code, and up to five seconds without one.
 pub fn decode(picture: &Picture, cancel: &Cancel) -> Result<Vec<Code>, CodeError> {
-    decode_within(picture, cancel, BUDGET)
+    decode_within(picture, cancel, BUDGET, Effort::Whole)
+}
+
+/// The same for one of many pictures that a camera takes: a short look at one size that ends with the first
+/// kind of code that is found.
+pub fn glance(picture: &Picture, cancel: &Cancel) -> Result<Vec<Code>, CodeError> {
+    decode_within(picture, cancel, GLANCE, Effort::Glance)
+}
+
+/// How much is done to find a code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Effort {
+    /// Every size, and all kinds of codes.
+    Whole,
+    /// One size, until something is found.
+    Glance,
 }
 
 fn decode_within(
     picture: &Picture,
     cancel: &Cancel,
     budget: Duration,
+    effort: Effort,
 ) -> Result<Vec<Code>, CodeError> {
     static THREADS: AtomicUsize = AtomicUsize::new(0);
     if cancel.is_cancelled() {
@@ -194,7 +215,7 @@ fn decode_within(
         .name(THREAD.into())
         .spawn(move || {
             let _permit = permit;
-            read(&picture.grey(), &is_over, |codes| {
+            read(&picture.grey(), effort, &is_over, |codes| {
                 let _ = found.send(codes);
             });
         })
@@ -281,8 +302,13 @@ fn bounds(corners: &[Corner]) -> Option<(Corner, Corner)> {
 }
 
 /// Reads the picture at several sizes, and gives what each step finds to `found`.
-fn read(grey: &GrayImage, stop: &Cancel, mut found: impl FnMut(Vec<Code>)) {
-    for scale in scales(grey.width().max(grey.height())) {
+fn read(grey: &GrayImage, effort: Effort, stop: &Cancel, mut found: impl FnMut(Vec<Code>)) {
+    let side = grey.width().max(grey.height());
+    let scales = match effort {
+        Effort::Whole => scales(side),
+        Effort::Glance => vec![(f64::from(GLANCE_SIDE) / f64::from(side)).min(1.0)],
+    };
+    for scale in scales {
         let (width, height) = grey.dimensions();
         let size = |side: u32| ((f64::from(side) * scale).round() as u32).max(1);
         let sized = match scale == 1.0 {
@@ -316,6 +342,9 @@ fn read(grey: &GrayImage, stop: &Cancel, mut found: impl FnMut(Vec<Code>)) {
                 let codes: Vec<Code> = codes.collect();
                 is_found |= !codes.is_empty();
                 found(codes);
+                if is_found && effort == Effort::Glance {
+                    return;
+                }
             }
             if is_found {
                 return;

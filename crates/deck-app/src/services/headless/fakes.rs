@@ -8,7 +8,7 @@ use deck_capture::{
     ScreenPlace, Size, SourceListing, SourceSpec, Stage, Still, StillRequest, StreamEnder,
 };
 use deck_core::bus::Bus;
-use deck_core::flume::Receiver;
+use deck_core::flume::{self, Receiver, Sender};
 use deck_core::fs::{FsError, SetAside, load_json, save_json};
 use deck_core::media::{PixelFormat, SourceInfo, VideoFrame};
 use deck_core::paths::Paths;
@@ -86,6 +86,8 @@ struct Screens {
     still: Result<Still, CaptureError>,
     /// Whether whoever wants one has to wait.
     holds_still: bool,
+    /// Those that show other pictures than the test pattern.
+    fed: Vec<(SourceSpec, Receiver<VideoFrame>)>,
     /// What was asked for with each.
     stills: Vec<StillRequest>,
 }
@@ -156,6 +158,7 @@ impl FakeScreens {
                 requests: 0,
                 still: test_screen(),
                 holds_still: false,
+                fed: Vec::new(),
                 stills: Vec::new(),
             })),
             choices,
@@ -272,6 +275,16 @@ impl FakeScreens {
         lock(&self.state).refused = error;
     }
 
+    /// Lets a source show what is sent here from its next opening on, in place of the test pattern. It ends
+    /// when the sender is gone.
+    pub fn feed(&self, spec: &SourceSpec) -> Sender<VideoFrame> {
+        let (sender, frames) = flume::unbounded();
+        let mut state = lock(&self.state);
+        state.fed.retain(|(own, _)| own != spec);
+        state.fed.push((spec.clone(), frames));
+        sender
+    }
+
     /// What was opened so far, in order.
     pub fn opened(&self) -> Vec<SourceSpec> {
         lock(&self.state).opened.clone()
@@ -339,13 +352,15 @@ impl CaptureBackend for FakeScreens {
         if let SourceSpec::Picker { key, .. } = spec {
             self.pick(key)?;
         }
-        let size = {
+        let (size, fed) = {
             let mut state = lock(&self.state);
             let listed = state.sources.iter().find(|source| source.spec == *spec);
             let size = listed.map(|source| source.size.unwrap_or(Size::new(320, 180)));
             state.opened.push(spec.clone());
             state.rates.push(options.frame_rate.fps());
-            size
+            let mut fed = state.fed.iter();
+            let fed = fed.find(|(own, _)| own == spec);
+            (size, fed.map(|(_, frames)| frames.clone()))
         };
         let shown = match (spec, size) {
             (_, Some(size)) => SourceSpec::TestPattern { size },
@@ -361,7 +376,10 @@ impl CaptureBackend for FakeScreens {
             ) => spec.clone(),
             (other, None) => return Err(CaptureError::NotFound(format!("{other:?}"))),
         };
-        let stream = self.real.open(&shown, options)?;
+        let stream = match fed {
+            Some(frames) => CaptureStream::fed(frames, options)?,
+            None => self.real.open(&shown, options)?,
+        };
         let ender = (spec.clone(), stream.ender());
         lock(&self.state).enders.push(ender);
         Ok(stream)
