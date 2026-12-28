@@ -577,7 +577,10 @@ impl Apps {
         // The view of the routes says those.
         problems.retain(|problem| !is_of_route(problem, &config));
         if self.config != config || self.down != down || self.problems != problems {
-            self.config = config;
+            let old = std::mem::replace(&mut self.config, config);
+            if old != self.config {
+                self.follow_edited(&old.rules, cx);
+            }
             self.down = down;
             self.problems = problems;
             self.streams = self.collect();

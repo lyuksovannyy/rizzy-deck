@@ -120,8 +120,13 @@ impl Apps {
             default_rules().filter(|rule| known.is_on(rule)).count(),
             default_rules().count(),
         );
-        let subtitle = match count {
+        let able = self.known.capabilities.as_ref();
+        let subtitle: String = match count {
             _ if !is_on => "Off: only your own rules sort applications into channels".into(),
+            // They are on for when that changes, and it is not said that they do something until then.
+            _ if able.is_some_and(|able| !able.move_playback) => {
+                format!("On, but they do nothing. {}", tile::CANNOT_MOVE)
+            }
             count if count == of => {
                 "Games, browsers, music and calls go to their channels by themselves".into()
             }
@@ -130,6 +135,7 @@ impl Apps {
         let label = "Default rules";
         let row = ListRow::new("default-rules", label)
             .icon("layers")
+            .label(format!("{label}. {subtitle}"))
             .subtitle(subtitle)
             .role(Role::ListItem)
             .trailing(

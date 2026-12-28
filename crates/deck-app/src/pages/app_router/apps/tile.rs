@@ -26,9 +26,12 @@ pub(super) struct RuleState {
     pub in_use: bool,
     /// Why it does nothing, although it is on.
     pub trouble: Option<Trouble>,
+    /// Another rule that decides for everything that it is about and that plays now. It is no trouble: something
+    /// else may play later.
+    pub waits_for: Option<RuleOwner>,
 }
 
-const CANNOT_MOVE: &str = "This system cannot move what applications play.";
+pub(super) const CANNOT_MOVE: &str = "This system cannot move what applications play.";
 
 /// Why a rule never does anything.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -94,8 +97,8 @@ pub(super) fn states(known: &Known, config: &RoutingConfig) -> States {
         };
         if let Some(why) = impossible {
             return RuleState {
-                in_use: false,
                 trouble: Some(Trouble::Impossible(why)),
+                ..RuleState::default()
             };
         }
         let deciding: Vec<_> = (about.iter())
@@ -105,7 +108,7 @@ pub(super) fn states(known: &Known, config: &RoutingConfig) -> States {
             RouteMode::Move => deciding.contains(&Some(Reason::Rule(RuleOwner::User(index)))),
             RouteMode::Copy => !about.is_empty() && known.has_device(&rule.target, rule.direction),
         };
-        // The two rules alone tell it, or what plays now shows it.
+        // The two rules alone tell that it never does anything. What plays now does not.
         let earlier = || {
             let mut earlier = rules[..index].iter();
             let found = earlier.position(|first| {
@@ -123,13 +126,14 @@ pub(super) fn states(known: &Known, config: &RoutingConfig) -> States {
             let is_told = !rule.is_for_all() && others.all(|other| other.is_some());
             is_told.then_some(first)
         };
-        let behind = match in_use || rule.mode == RouteMode::Copy {
-            true => None,
-            false => earlier().or_else(shown),
+        let (behind, waits_for) = match in_use || rule.mode == RouteMode::Copy {
+            true => (None, None),
+            false => (earlier(), shown()),
         };
         RuleState {
             in_use,
             trouble: behind.map(Trouble::Behind),
+            waits_for: waits_for.filter(|_| behind.is_none()),
         }
     };
     let default = |default: &'static DefaultRule| {
@@ -160,9 +164,18 @@ pub(super) fn states(known: &Known, config: &RoutingConfig) -> States {
         let trouble = match able.move_playback {
             false => Some(Trouble::Impossible(CANNOT_MOVE)),
             true if in_use => None,
-            true => earlier().or_else(shown).map(Trouble::Behind),
+            true => earlier().map(Trouble::Behind),
         };
-        (id, RuleState { in_use, trouble })
+        let waits_for = match in_use || trouble.is_some() {
+            true => None,
+            false => shown(),
+        };
+        let state = RuleState {
+            in_use,
+            trouble,
+            waits_for,
+        };
+        (id, state)
     };
     States {
         own: rules.iter().enumerate().map(state).collect(),
@@ -224,7 +237,13 @@ fn state_text(
         }
         Some(Trouble::Impossible(why)) => return (*why).to_owned(),
         None if !rule.enabled => "off",
-        None if !state.in_use => return whose.to_owned(),
+        None if !state.in_use => {
+            let first = state.waits_for.and_then(|first| title_in(config, first));
+            return match first {
+                Some(first) => format!("{whose}, now {first} comes first"),
+                None => whose.to_owned(),
+            };
+        }
         None => match rule.direction {
             Direction::Playback => "plays",
             Direction::Recording => "records",
@@ -516,7 +535,7 @@ mod tests {
 
         let state = |in_use| RuleState {
             in_use,
-            trouble: None,
+            ..RuleState::default()
         };
         let config = RoutingConfig {
             rules: vec![rule("*"), records.clone()],
@@ -535,9 +554,17 @@ mod tests {
             default_rule("game.steam").map(default_kind_text),
             Some("and its games")
         );
+        let waits = RuleState {
+            waits_for: Some(every),
+            ..RuleState::default()
+        };
+        assert_eq!(
+            state_text(discord, &waits),
+            "Your rule, now Every application comes first"
+        );
         let behind = RuleState {
-            in_use: false,
             trouble: Some(Trouble::Behind(every)),
+            ..RuleState::default()
         };
         assert_eq!(
             state_text(discord, &behind),

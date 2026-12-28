@@ -32,8 +32,13 @@ use std::path::Path;
 use std::sync::Arc;
 
 fn start(folder: &Path) -> (Headless, FakeSound) {
+    start_with(folder, |_| {})
+}
+
+fn start_with(folder: &Path, change: impl FnOnce(&FakeSound)) -> (Headless, FakeSound) {
     let mut app = Headless::prepare(folder).unwrap();
     let sound = FakeSound::with_links();
+    change(&sound);
     let system = sound.clone();
     let backends = Backends {
         routing: Some(Arc::new(move || Ok(Arc::new(system.clone())))),
@@ -71,7 +76,11 @@ fn act<R>(
 
 impl Stage {
     fn open(cx: &mut TestAppContext, folder: &Path) -> Self {
-        let (app, sound) = start(folder);
+        Self::open_with(cx, folder, |_| {})
+    }
+
+    fn open_with(cx: &mut TestAppContext, folder: &Path, change: impl FnOnce(&FakeSound)) -> Self {
+        let (app, sound) = start_with(folder, change);
         app.install(cx);
         let (page, window) = app.open_page::<AppRouterPage>(cx);
         Self {
@@ -710,6 +719,112 @@ fn a_rule_is_made_where_it_belongs(cx: &mut TestAppContext) {
     let copy = new.copying();
     assert_eq!(apps.rules().len(), 5);
     assert_eq!(apps.rules()[2], copy);
+}
+
+/// What the editor changes is changed elsewhere on the page all the while.
+#[gpui_kit::test]
+fn an_edited_rule_is_the_same_whatever_else_happens(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let rule = |name: &str, device: &str| RoutingRule::playback(name, channel(device));
+    let (firefox, zoom) = (rule("Firefox", "browser"), rule("Zoom", "browser"));
+    let apps = Apps::open(cx, folder.path(), vec![zoom.clone(), firefox.clone()]);
+    apps.stage.sound.play("Firefox");
+    let playing = apps.wait_for(cx, "Firefox", |app| app.pinned && app.device.is_some());
+    let view = (apps.stage.page).read_with(cx, |page, _| page.apps().clone());
+    apps.click(cx, "device-browser");
+
+    // The other one goes and comes back. The one that is edited is no tile meanwhile.
+    apps.click(cx, ("rule", 1_usize));
+    apps.menus.take(cx, ("rule", 0_usize), "Remove");
+    assert!(!apps.stage.shows(cx, "rule"));
+    assert_eq!(apps.label(cx, ("rule", 0_usize)), None);
+    apps.click(cx, "undo-removal");
+    assert_eq!(apps.rules(), [zoom.clone(), firefox.clone()]);
+    let label = apps.label(cx, ("rule", 0_usize));
+    assert!(label.is_some_and(|label| label.starts_with("Zoom")));
+    assert_eq!(apps.label(cx, ("rule", 1_usize)), None);
+    assert!(apps.has_focus(cx, ("rule", 0_usize)));
+    // A pin puts a rule before both.
+    apps.stage.sound.play("Celeste");
+    let celeste = apps.wait_for(cx, "Celeste", |app| app.device.is_some());
+    view.update(cx, |view, cx| view.set_pinned(&celeste, true, cx));
+    assert_eq!(apps.patterns(), ["Celeste", "Zoom", "Firefox"]);
+    assert!(apps.label(cx, ("rule", 1_usize)).is_some());
+    assert_eq!(apps.label(cx, ("rule", 2_usize)), None);
+
+    // The application is sent somewhere else, which changes the rule. The editor changes something else.
+    view.update(cx, |view, cx| view.send_to(&playing, channel("music"), cx));
+    assert_eq!(apps.rules()[2].target, channel("music"));
+    assert!(apps.stage.shows(cx, "rule-editor"));
+    apps.click(cx, "rule-copy");
+    apps.click(cx, "rule-save");
+    let changed = rule("Firefox", "music").copying();
+    assert_eq!(apps.rules()[1..], [zoom.clone(), changed.clone()]);
+    assert!(apps.has_focus(cx, ("rule", 2_usize)));
+
+    // A rule that goes takes an editor along in which nothing was changed.
+    let set = |rules: Vec<RoutingRule>| {
+        let settings = &apps.stage.services().settings;
+        settings
+            .update(|config: &mut RoutingConfig| config.rules = rules)
+            .unwrap();
+    };
+    apps.click(cx, ("rule", 2_usize));
+    set(vec![zoom.clone()]);
+    cx.run_until_parked();
+    assert!(!apps.stage.shows(cx, "rule-editor"));
+    // What was typed is kept, and saved as another rule.
+    apps.click(cx, ("rule", 0_usize));
+    apps.stage.press(cx, "end");
+    apps.stage.act(cx, |window, cx| window.input("*", cx));
+    set(Vec::new());
+    cx.run_until_parked();
+    apps.stage.act(cx, |_, _| {});
+    assert_eq!(apps.label(cx, "rule-editor").as_deref(), Some("New rule"));
+    apps.click(cx, "rule-save");
+    assert_eq!(apps.rules(), [rule("Zoom*", "browser")]);
+}
+
+/// A rule that works is not called useless because of what plays at the moment.
+#[gpui_kit::test]
+fn a_rule_that_waits_for_another_is_not_in_trouble(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let rules = vec![
+        RoutingRule::playback("PEAK", channel("game")),
+        RoutingRule::playback("Steam", channel("game")).with_children(),
+    ];
+    let apps = Apps::open(cx, folder.path(), rules);
+    let sound = &apps.stage.sound;
+    let steam = sound.start_program("steam", None);
+    let game = sound.start_program("PEAK", Some(steam));
+    sound.play_from(game, "PEAK");
+    let peak = apps.wait_for(cx, "PEAK", |app| app.reason.is_some());
+    assert_eq!(peak.reason, Some(Reason::Rule(RuleOwner::User(0))));
+    apps.click(cx, "device-game");
+    let says = apps.label(cx, ("rule", 1_usize)).unwrap();
+    assert!(says.ends_with("Your rule, now PEAK comes first"), "{says}");
+    // The same for a default.
+    apps.set_defaults(cx, Some(true));
+    let says = apps.label(cx, "rule-game.steam").unwrap();
+    assert!(!says.contains("Your rule comes first: PEAK"), "{says}");
+}
+
+/// Nothing is said to be sorted where the system cannot move anything.
+#[gpui_kit::test]
+fn default_rules_claim_nothing_where_they_can_do_nothing(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let stage = Stage::open_with(cx, folder.path(), FakeSound::forbid_moves);
+    let turn_on = |config: &mut RoutingConfig| config.default_rules.enabled = Some(true);
+    stage.services().settings.update(turn_on).unwrap();
+    stage.go_to(cx, "apps");
+    cx.simulate_window_resize(stage.window, size(px(1080.0), px(1600.0)));
+    stage.wait_for(cx, "default-rules");
+    let label = stage.act(cx, |window, _| {
+        window.find("default-rules").label().map(str::to_owned)
+    });
+    let label = label.unwrap();
+    assert!(label.contains("they do nothing"), "{label}");
+    assert!(!label.contains("by themselves"), "{label}");
 }
 
 #[gpui_kit::test]

@@ -642,6 +642,8 @@ struct Sound {
     has_links: bool,
     /// Muted microphones can let sound through, as with PipeWire.
     has_passes: bool,
+    /// Applications can be sent to another device.
+    can_move: bool,
     /// Those that do.
     passing: BTreeSet<NodeId>,
     /// See [`FakeSound::changes`].
@@ -776,6 +778,7 @@ impl FakeSound {
                 programs: Vec::new(),
                 has_links,
                 has_passes: true,
+                can_move: true,
                 passing: BTreeSet::new(),
                 changes: Vec::new(),
                 paused: Vec::new(),
@@ -805,6 +808,11 @@ impl FakeSound {
             }
         });
         lock(&self.state).has_links = true;
+    }
+
+    /// What applications play stays where it is, as on macOS before 14.6. Before the services start.
+    pub fn forbid_moves(&self) {
+        lock(&self.state).can_move = false;
     }
 
     /// A muted device is silent, as with a virtual cable on Windows or macOS. Before the services start.
@@ -1073,17 +1081,21 @@ impl RoutingBackend for FakeSound {
     }
 
     fn capabilities(&self) -> Capabilities {
+        let (can_move, has_passes) = {
+            let state = lock(&self.state);
+            (state.can_move, state.has_passes)
+        };
         Capabilities {
             virtual_sinks: true,
             virtual_sources: true,
-            move_playback: true,
+            move_playback: can_move,
             move_recording: true,
             stream_volume: true,
             device_volume: true,
             set_defaults: true,
             live_events: true,
             port_links: self.has_links(),
-            sounds_through_mute: lock(&self.state).has_passes,
+            sounds_through_mute: has_passes,
             max_device_level: 1.5,
             ..Capabilities::none()
         }

@@ -86,14 +86,29 @@ impl RuleEditor {
         is_same.then_some(id)
     }
 
-    /// Another rule is gone from this place.
-    pub fn removed(&mut self, at: usize) {
-        match &mut self.of {
-            Some(RuleOwner::User(index)) if *index > at => *index -= 1,
-            // It is made anew when it is saved.
-            Some(RuleOwner::User(index)) if *index == at => self.of = None,
-            _ => {}
+    /// The rule was changed elsewhere, and is this now. What the user has changed here goes before that, and the
+    /// name stays as it is in the field.
+    fn rebase(&mut self, rule: RoutingRule) {
+        let (first, draft) = (&self.first, &mut self.draft);
+        if draft.target == first.target {
+            draft.target = rule.target.clone();
         }
+        if draft.enabled == first.enabled {
+            draft.enabled = rule.enabled;
+        }
+        if draft.direction == first.direction {
+            draft.direction = rule.direction;
+        }
+        if draft.mode == first.mode {
+            draft.mode = rule.mode;
+        }
+        if (draft.field, draft.with_children) == (first.field, first.with_children) {
+            (draft.field, draft.with_children) = (rule.field, rule.with_children);
+        }
+        if self.home == first.target {
+            self.home = rule.target.clone();
+        }
+        self.first = rule;
     }
 
     /// Whether something was typed or chosen that is not saved.
@@ -154,7 +169,60 @@ impl RuleEditor {
     }
 }
 
+/// Where the rule that stood at a place in `old` stands in `new`, also if something else than its name was changed.
+/// `None` if it is gone.
+fn follow(old: &[RoutingRule], new: &[RoutingRule], at: usize) -> Option<usize> {
+    let rule = old.get(at)?;
+    // Nearly always one rule was added, removed, moved or changed, and what is before and behind it is the same.
+    let before = old.iter().zip(new).take_while(|(a, b)| a == b).count();
+    if at < before {
+        return Some(at);
+    }
+    let pairs = old.iter().rev().zip(new.iter().rev());
+    let behind = pairs.take_while(|(a, b)| a == b).count();
+    let from_end = old.len() - at;
+    if from_end <= behind {
+        return new.len().checked_sub(from_end);
+    }
+    if let Some(at) = new.iter().position(|known| known == rule) {
+        return Some(at);
+    }
+    let name = |rule: &RoutingRule| program_name(&rule.pattern).to_lowercase();
+    let about = |rule: &RoutingRule| (rule.direction, rule.field, rule.with_children, name(rule));
+    let mut changed = (new.iter().enumerate()).filter(|(_, known)| !old.contains(known));
+    let is_at = |index: usize| old.len() == new.len() && index == at;
+    changed
+        .clone()
+        .find(|(_, known)| about(known) == about(rule))
+        .or_else(|| changed.find(|(index, _)| is_at(*index)))
+        .map(|(index, _)| index)
+}
+
 impl Apps {
+    /// Keeps the editor at its rule after the rules were changed somewhere else on the page, by a command or in the
+    /// settings. `old` are the rules before that.
+    pub(super) fn follow_edited(&mut self, old: &[RoutingRule], cx: &mut Context<Self>) {
+        let Some(editor) = &mut self.editor else {
+            return;
+        };
+        let owner = match editor.of {
+            None => return,
+            Some(RuleOwner::User(at)) => follow(old, &self.config.rules, at).map(RuleOwner::User),
+            of => of,
+        };
+        editor.of = owner;
+        match owner.and_then(|owner| rule_in(&self.config, owner)) {
+            Some(rule) => {
+                editor.rebase(rule);
+                let home = editor.home.clone();
+                self.section(&home, cx).open = true;
+            }
+            // What was typed is kept, and makes a new rule when it is saved.
+            None if editor.is_changed() => {}
+            None => self.editor = None,
+        }
+    }
+
     /// Opens the editor for a new rule, below the device that the keyboard is at, or the first one.
     pub fn add(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.down.is_some() || !self.is_known {
@@ -723,4 +791,39 @@ fn running(graph: &Graph, direction: Direction) -> Vec<Choice> {
             ..Choice::default()
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::prelude::v1::test;
+
+    #[test]
+    fn an_edited_rule_is_found_again() {
+        let rule = |name: &str| RoutingRule::playback(name, DeviceRef::Stream);
+        let list = |names: &str| {
+            names
+                .chars()
+                .map(|c| rule(&c.to_string()))
+                .collect::<Vec<_>>()
+        };
+        let place = |old: &str, new: &str, at| follow(&list(old), &list(new), at);
+        // Another one was removed, brought back, put first or added.
+        assert_eq!(place("ab", "b", 1), Some(0));
+        assert_eq!(place("b", "ab", 0), Some(1));
+        assert_eq!(place("abc", "cab", 1), Some(2));
+        assert_eq!(place("abc", "cab", 2), Some(0));
+        assert_eq!(place("abc", "abcd", 1), Some(1));
+        assert_eq!(place("aab", "ab", 2), Some(1));
+        // It is gone.
+        assert_eq!(place("ab", "a", 1), None);
+        assert_eq!(place("ab", "bc", 0), None);
+        assert_eq!(place("a", "", 0), None);
+        // It was changed where it stands, or by the pin, which puts it first.
+        assert_eq!(place("abc", "axc", 1), Some(1));
+        let old = [rule("a"), rule("Peak")];
+        let pinned = RoutingRule::playback("PEAK.exe", DeviceRef::Microphone);
+        assert_eq!(follow(&old, &[pinned, rule("a")], 1), Some(0));
+        assert_eq!(follow(&old, &[rule("x"), rule("a")], 1), None);
+    }
 }

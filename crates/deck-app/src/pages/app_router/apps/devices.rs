@@ -499,9 +499,6 @@ impl Apps {
             }
         });
         let Some(gone) = gone else { return };
-        if let Some(editor) = &mut self.editor {
-            editor.removed(at);
-        }
         self.removed = Some(Removed::new(gone, cx, |this, cx| {
             this.removed = None;
             cx.notify();
