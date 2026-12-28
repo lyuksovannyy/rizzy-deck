@@ -24,7 +24,7 @@ use menu::Menus;
 use rizzy_deck::pages::radial::overlay::OverlayView;
 use rizzy_deck::pages::radial::{Panel, RadialPage as Editor};
 use rizzy_deck::services::headless::{Headless, settle};
-use rizzy_deck::services::radial::{OpenMenu, RadialNews};
+use rizzy_deck::services::radial::{OpenMenu, RadialNews, start_picked};
 use rizzy_deck::services::{Request, ServiceError, ServiceId};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -43,12 +43,15 @@ fn soon(what: &str, done: impl Fn() -> bool) {
 
 fn invoked(app: &Headless) -> Vec<Invocation> {
     let requests = app.requests.try_iter();
-    requests
-        .filter_map(|request| match request {
-            Request::Invoke(invocation) => Some(invocation),
-            _ => None,
-        })
-        .collect()
+    requests.filter_map(picked).collect()
+}
+
+/// What was picked from a menu, if that is what is asked for.
+fn picked(request: Request) -> Option<Invocation> {
+    match request {
+        Request::Picked(invocation, _) => Some(invocation),
+        _ => None,
+    }
 }
 
 /// Two pages: "one" above and "two" below on the first, "three" above on the second.
@@ -155,7 +158,7 @@ fn holding_the_shortcut_opens_turns_and_picks() {
     std::thread::sleep(HOLD);
     app.keys.release(&binding);
     assert_eq!(next(&news), RadialNews::Closed(CloseReason::Picked));
-    assert!(!hand.is_captured());
+    soon("letting go", || !hand.is_captured());
     assert_eq!(invoked(&app), [Invocation::new("test.three")]);
 }
 
@@ -183,10 +186,124 @@ fn a_slow_capture_changes_nothing() {
     std::thread::sleep(HOLD);
     app.keys.release(&binding);
     soon("the end of the second", || hand.counts() == (2, 2));
-    // It runs once the mouse is free.
-    let picked = app.requests.recv_timeout(PATIENCE);
-    let one = Invocation::new("test.one");
-    assert!(matches!(picked, Ok(Request::Invoke(run)) if run == one));
+    let request = app.requests.recv_timeout(PATIENCE).unwrap();
+    assert_eq!(picked(request), Some(Invocation::new("test.one")));
+}
+
+/// Giving the mouse back takes the kernel a second on a busy computer. The action does not wait for it,
+/// however it is picked, and the ring goes at once as well.
+#[test]
+fn a_picked_action_does_not_wait_for_the_mouse() {
+    const SLOW: Duration = Duration::from_millis(1500);
+    const AT_ONCE: Duration = Duration::from_millis(500);
+    let press = |hand: &FakePointer| {
+        hand.send(PointerEvent::Button {
+            button: deck_core::keys::MouseButton::Left,
+            pressed: true,
+        });
+    };
+    for (activation, clicks, slot) in [
+        (Activation::Hold, false, Some("test.one")),
+        (Activation::Hold, true, Some("test.one")),
+        (Activation::Tap, true, Some("test.one")),
+        (Activation::Hold, false, None),
+        (Activation::Tap, true, None),
+    ] {
+        let folder = tempfile::tempdir().unwrap();
+        let (app, id, binding) = start(folder.path(), activation);
+        let store = app.services.radial.store().unwrap();
+        let center = Invocation::new("test.two");
+        store
+            .edit(|library| {
+                let menu = library.menus.iter_mut().find(|menu| menu.id == id);
+                menu.unwrap().center = Some(center.clone());
+                Ok(())
+            })
+            .unwrap();
+        let hand = app.radial.pointer().unwrap();
+        let news = app.services.radial.news();
+        app.keys.press(&binding);
+        opened(&news);
+        if slot.is_some() {
+            hand.send(PointerEvent::Moved(Point::new(0.0, -90.0)));
+            assert_eq!(next(&news), RadialNews::Highlight(Some(0)));
+        }
+        std::thread::sleep(HOLD);
+        hand.end_delay(SLOW);
+        let start = Instant::now();
+        match clicks {
+            true => press(&hand),
+            false => app.keys.release(&binding),
+        }
+        let request = app.requests.recv_timeout(PATIENCE).unwrap();
+        let took = start.elapsed();
+        assert!(
+            took < AT_ONCE,
+            "{activation:?}, {clicks}, {slot:?}: {took:?}"
+        );
+        let expected = slot.map_or(center, Invocation::new);
+        assert_eq!(picked(request), Some(expected));
+        assert_eq!(next(&news), RadialNews::Closed(CloseReason::Picked));
+        let took = start.elapsed();
+        assert!(took < AT_ONCE, "the ring went after {took:?}");
+        // And the mouse comes back all the same.
+        soon("letting go", || !hand.is_captured());
+    }
+}
+
+/// Only a macro that presses keys waits for the modifiers of the shortcut, and only as long as they are
+/// held.
+#[test]
+fn a_macro_with_keys_waits_for_the_modifiers_and_nothing_else_does() {
+    use deck_macros::Action;
+
+    let folder = tempfile::tempdir().unwrap();
+    let app = Headless::start(folder.path()).unwrap();
+    let services = &app.services;
+    let (ran, runs) = deck_core::flume::unbounded();
+    let handler = Arc::new(move |_: &Invocation| {
+        ran.send(()).unwrap();
+        Ok(())
+    });
+    let command = Command::new("test.mark", "Mark");
+    services.commands.register(command, handler);
+    let mark = Invocation::new("test.mark");
+    let save = |name: &str, press: Vec<Action>| {
+        let mut makro = deck_macros::Macro::new(name);
+        makro.press = press;
+        let id = makro.id.to_string();
+        services.macros.save(makro).unwrap();
+        id
+    };
+    let quiet = save("Quiet", vec![Action::InvokeCommand(mark.clone())]);
+    let scroll = Action::Scroll { dx: 0.0, dy: 1.0 };
+    let keys = Action::IfFocused {
+        apps: vec!["nobody".to_owned()],
+        then: vec![scroll],
+        otherwise: Vec::new(),
+    };
+    let typing = save("Typing", vec![Action::InvokeCommand(mark.clone()), keys]);
+    let by_id = |id: &str| Invocation::with_args("macros.run", json!({ "id": id }));
+
+    *app.held.lock().unwrap() = Some(deck_core::keys::Modifiers::CTRL);
+    let at_once = Duration::from_millis(500);
+    for invocation in [mark, by_id(&quiet)] {
+        start_picked(services, invocation, Instant::now());
+        assert_eq!(runs.recv_timeout(at_once), Ok(()));
+    }
+    let own = Invocation::new(format!("macros.run.{typing}"));
+    soon("the command of the macro", || {
+        services.commands.get(own.command.as_str()).is_some()
+    });
+    for invocation in [own, by_id(&typing)] {
+        *app.held.lock().unwrap() = Some(deck_core::keys::Modifiers::CTRL);
+        let start = Instant::now();
+        start_picked(services, invocation, start);
+        assert!(start.elapsed() < at_once, "the main thread waited");
+        assert!(runs.recv_timeout(Duration::from_millis(200)).is_err());
+        *app.held.lock().unwrap() = Some(deck_core::keys::Modifiers::NONE);
+        assert_eq!(runs.recv_timeout(at_once), Ok(()));
+    }
 }
 
 /// The main thread hangs while somebody turns the pointer in circles.
@@ -247,7 +364,9 @@ fn commands_open_turn_and_close() {
             Err(_) => false,
         }
     });
-    assert!(!app.radial.pointer().unwrap().is_captured());
+    soon("letting go", || {
+        !app.radial.pointer().unwrap().is_captured()
+    });
 
     let error = run("radial.open", json!({ "menu": "other" })).unwrap_err();
     assert!(error.to_string().contains("\"other\""), "{error}");

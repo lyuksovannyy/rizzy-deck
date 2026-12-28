@@ -106,7 +106,10 @@ impl Guard {
     /// Gives a device back, if it is grabbed.
     pub fn ungrab(&self, id: u32) {
         let mut state = self.state.lock();
-        for grabbed in state.grabbed.extract_if(.., |it| it.id == id) {
+        let grabbed: Vec<_> = (state.grabbed).extract_if(.., |it| it.id == id).collect();
+        // The kernel takes its time, and the other mice do not have to wait for this one.
+        drop(state);
+        for grabbed in grabbed {
             let_go(&*grabbed.handle);
         }
     }

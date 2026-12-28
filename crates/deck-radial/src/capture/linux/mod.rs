@@ -42,6 +42,13 @@
 //! for a button of the desktop. If that thread is gone, the button counts as doubtful: nothing is
 //! written for it, and the mouse is not taken as long as it is down.
 //!
+//! # Giving them back
+//!
+//! The end of a grab, and the closing of a file, wait in the kernel until every processor has passed a
+//! quiet moment (`synchronize_rcu`): 10 to 30 ms, and more on a busy computer. Ending a grab does so twice.
+//! Many keyboards and receivers have a mouse of their own, so all of them are let go of at the same time,
+//! and nothing that the user waits for is behind it.
+//!
 //! # What is grabbed
 //!
 //! Devices with a left button and relative motion. The others stay with the desktop, so the
@@ -103,6 +110,7 @@ mod mouse;
 mod router;
 #[cfg(test)]
 mod tests;
+mod together;
 mod worker;
 
 /// How the names of the virtual mice of [`CaptureMode::Passthrough`] start.

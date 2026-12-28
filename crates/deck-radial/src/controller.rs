@@ -9,9 +9,12 @@ use std::time::Instant;
 
 /// Runs one menu at a time and owns the pointer capture.
 ///
-/// The pointer is free again before any method returns an [`Effect::Close`], so a command that is
-/// invoked can move the mouse, and there is no way to end a menu with the pointer still captured.
-/// Dropping the controller frees it too.
+/// Giving the pointer back can take the system most of a second, and whoever has picked something must
+/// not wait for that. So the effects of a menu that ends are returned first, and
+/// [`let_go`](Self::let_go) frees the pointer behind them. What the deck simulates passes a capture on
+/// every system, so an action can move the mouse all the same. Opening the next menu and dropping the
+/// controller free it too, and no capture outlasts its
+/// [`max_hold`](crate::capture::CaptureOptions::max_hold).
 ///
 /// It has no thread. The app
 ///
@@ -21,7 +24,8 @@ use std::time::Instant;
 ///    pointer. The window sees touchpads, tablets and, with
 ///    [`OverlayOnly`](CaptureLevel::OverlayOnly), everything;
 /// 4. calls [`tick`](Self::tick) at [`deadline`](Self::deadline),
-/// 5. draws the effects and invokes the commands.
+/// 5. draws the effects and invokes the commands,
+/// 6. calls [`let_go`](Self::let_go) after each of these.
 ///
 /// ```
 /// use deck_core::prelude::Invocation;
@@ -44,6 +48,7 @@ use std::time::Instant;
 /// }
 /// let effects = radial.release(&id, start + Duration::from_millis(200));
 /// assert_eq!(effects[0], Effect::Invoke(Invocation::new("replay.save")));
+/// radial.let_go();
 /// assert!(!hand.is_captured());
 /// # Ok::<(), deck_radial::EditError>(())
 /// ```
@@ -52,6 +57,8 @@ pub struct RadialController {
     options: SessionOptions,
     session: Option<RadialSession>,
     report: Option<CaptureReport>,
+    /// Whether a capture has begun that was not ended yet.
+    is_captured: bool,
 }
 
 impl RadialController {
@@ -63,6 +70,7 @@ impl RadialController {
             options,
             session: None,
             report: None,
+            is_captured: false,
         }
     }
 
@@ -74,6 +82,7 @@ impl RadialController {
     /// Replaces the capture, after a change of the settings. Closes an open menu.
     pub fn set_capture(&mut self, capture: Box<dyn PointerCapture>) -> Vec<Effect> {
         let effects = self.close();
+        self.let_go();
         self.capture = capture;
         effects
     }
@@ -112,11 +121,13 @@ impl RadialController {
             return self.handle(SessionEvent::ShortcutPressed, at);
         }
         let mut effects = self.close();
+        self.let_go();
         let page = menu.start_index();
         let mut session = RadialSession::new(menu.clone(), page, self.options);
         let opened = session.handle(SessionEvent::Opened { origin }, at);
         self.session = Some(session);
-        // Grabbed after the session exists, so that whatever happens ends in `finish`.
+        // Before it begins, so that whatever happens ends it.
+        self.is_captured = true;
         self.report = match self.capture.begin() {
             Ok(report) => Some(report),
             Err(error) => {
@@ -196,13 +207,22 @@ impl RadialController {
         (self.session.as_ref()).is_some_and(|session| session.menu_id() == menu)
     }
 
-    /// Frees the pointer if the session is over.
+    /// Gives the pointer back if no menu is open any more, and waits until that is done. Whether there
+    /// was something to give back.
+    pub fn let_go(&mut self) -> bool {
+        if self.session.is_some() || !std::mem::take(&mut self.is_captured) {
+            return false;
+        }
+        self.capture.end();
+        true
+    }
+
+    /// Forgets the session if it is over.
     fn finish(&mut self, effects: Vec<Effect>) -> Vec<Effect> {
         if (self.session)
             .take_if(|session| session.is_over())
             .is_some()
         {
-            self.capture.end();
             self.report = None;
         }
         effects
@@ -279,13 +299,17 @@ mod tests {
         let effects = radial.release(&menu.id, after(200));
         assert_eq!(effects[0], Effect::Invoke(Invocation::new("test.x")));
         assert_eq!(closed(&effects), Some(CloseReason::Picked));
+        // The action comes first.
+        assert!(hand.is_captured());
+        assert!(radial.let_go());
         assert!(!hand.is_captured());
+        assert!(!radial.let_go());
         assert!(radial.session().is_none() && radial.report().is_none());
         assert_eq!(radial.deadline(), None);
         assert_eq!(radial.release(&menu.id, after(300)), []);
     }
 
-    /// Whatever ends a menu frees the pointer before the effects are returned.
+    /// Whatever ends a menu, the pointer is free behind its effects.
     #[test]
     fn every_end_frees_the_pointer() {
         type End = fn(&mut RadialController, &RadialMenu) -> Vec<Effect>;
@@ -321,6 +345,7 @@ mod tests {
             assert!(hand.is_captured());
             let effects = end(&mut radial, &menu);
             assert!(closed(&effects).is_some(), "end {index}");
+            radial.let_go();
             assert!(!hand.is_captured(), "end {index}");
             let (begun, ended) = hand.counts();
             assert_eq!(begun, ended, "end {index}");
@@ -342,7 +367,9 @@ mod tests {
         // Letting go of the first shortcut is of no interest any more.
         assert_eq!(radial.release(&first.id, after(300)), []);
         assert!(hand.is_captured());
+        assert!(!radial.let_go(), "a menu is open");
         assert!(closed(&radial.release(&second.id, after(400))).is_some());
+        assert!(radial.let_go());
         assert!(!hand.is_captured());
         assert_eq!(hand.counts(), (2, 2));
     }
