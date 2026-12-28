@@ -204,19 +204,19 @@ impl DefaultRule {
             return RoutingRule::playback(role, target).with_field(MatchField::Role);
         }
         let names = self.names();
-        let is_title = has(&names.names, &self.title) || names.has_program(&self.title);
         if self.with_children {
             // Those are found by more than one name; see `kinship`.
             let is_known = LAUNCHERS.iter().any(|known| known.name == self.title);
+            let is_title = has(&names.names, &self.title) || names.has_program(&self.title);
             let other = names.programs.first().or(names.apps.first());
             let name = other.filter(|_| !is_title && !is_known);
             return RoutingRule::playback(name.unwrap_or(&self.title), target).with_children();
         }
-        if is_title {
+        if has(&names.names, &self.title) {
             return RoutingRule::playback(&self.title, target);
         }
         match (names.programs.first(), names.names.first()) {
-            // Others may have the name, or it would be in the list.
+            // Others may have the name, also if the program is called like that, or it would be in the list.
             (Some(program), None) => {
                 RoutingRule::playback(program, target).with_field(MatchField::Binary)
             }

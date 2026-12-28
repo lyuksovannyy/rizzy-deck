@@ -306,8 +306,18 @@ impl RoutingRule {
             || (self.field == MatchField::App
                 && matches!(later.field, MatchField::Name | MatchField::Binary));
         let is_same = self.pattern.trim().to_lowercase() == later.pattern.trim().to_lowercase();
+        // Without a star the later one is about a single name, which this one may fit as well.
+        let name = later.pattern.trim();
+        let is_name = !name.contains(['*', '?'])
+            // As above.
+            && (self.direction == Direction::Playback || !self.is_for_all());
+        let fits = |text: &str| matches_pattern(&self.pattern, text);
+        let is_app = !matches!(later.field, MatchField::Role | MatchField::Media);
+        // That name may be the one of a file, and be written with or without its end.
+        let short = strip_exe(name).filter(|_| is_app);
+        let takes_name = is_name && (fits(name) || short.is_some_and(fits));
         let takes_games = self.with_children || later.kind() != RuleKind::Launcher;
-        covers && is_same && takes_games
+        covers && (is_same || takes_name) && takes_games
     }
 
     /// Where to put this rule into a list, so that no rule of a wider kind hides it: before the first
@@ -555,10 +565,15 @@ mod tests {
         assert!(rule("Spotify").hides(&rule(" spotify ")));
         assert!(rule("*").hides(&rule("Spotify")));
         assert!(!rule("Spotify").hides(&rule("*")));
+        assert!(rule("Spot*").hides(&rule("Spotify")));
+        assert!(rule("PEAK").hides(&rule("peak.exe")));
+        assert!(!rule("Spotify").hides(&rule("Spot*")));
         assert!(
-            !rule("Spot*").hides(&rule("Spotify")),
+            !rule("*fox").hides(&rule("*fire*")),
             "not told by these alone"
         );
+        let title = |pattern: &str| rule(pattern).with_field(MatchField::Media);
+        assert!(!title("setup").hides(&title("setup.exe")));
         let by_name = rule("Spotify").with_field(MatchField::Name);
         assert!(rule("Spotify").hides(&by_name));
         assert!(!by_name.hides(&rule("Spotify")));

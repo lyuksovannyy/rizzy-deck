@@ -139,6 +139,12 @@ fn a_rule_of_the_users_can_take_the_place_of_a_default() {
             assert!(own.matches(&*node), "{}", rule.id);
         }
         assert!(rule.matches(&*node), "{}", rule.id);
+        // Another program that calls itself like that is not taken by the one if not by the other.
+        if rule.kind() == RuleKind::App {
+            node.app.binary = "something.else".into();
+            node.app.name = rule.title.clone();
+            assert_eq!(own.matches(&*node), rule.matches(&*node), "{}", rule.id);
+        }
         node.class = NodeClass::RecordingStream;
         assert!(!rule.matches(&*node), "{}", rule.id);
     }
