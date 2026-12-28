@@ -375,6 +375,13 @@ builtin_keys! {
     MOVE_CURRENCY_UP: Settings, "Alt+Up", "Move";
     MOVE_CURRENCY_DOWN: Settings, "Alt+Down", "Move";
     REMOVE_CURRENCY: Settings, "Delete", "Remove";
+    EDIT_PROVIDER: Settings, "Enter", "Edit";
+    TOGGLE_PROVIDER: Settings, "Space", "Turn on or off";
+    DUPLICATE_PROVIDER: Settings, "Mod+D", "Duplicate";
+    MOVE_PROVIDER_UP: Settings, "Alt+Up", "Move";
+    MOVE_PROVIDER_DOWN: Settings, "Alt+Down", "Move";
+    REMOVE_PROVIDER: Settings, "Delete", "Remove";
+    UNDO_PROVIDER: Settings, "Mod+Z", "Undo";
 
     PALETTE_ACTIONS: Palette, "Mod+K", "Show actions";
     SECOND_ACTION: Palette, "Mod+Enter", "The second action";

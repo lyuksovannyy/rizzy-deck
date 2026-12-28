@@ -57,6 +57,7 @@ mod routing;
 mod saving;
 mod scan;
 mod shortcuts;
+pub(crate) mod songs;
 mod soundboard;
 mod state;
 mod system;
@@ -789,6 +790,7 @@ fn register_sections(settings: &SettingsStore, defaults: &SettingsStore) {
         store.register::<deck_ai::AiSettings>();
         store.register::<EmojiSettings>();
         store.register::<ScanSettings>();
+        songs::register(store);
     }
     // The palette adds its own to the real store, with the choices of this system.
     deck_palette::settings::register(defaults, &deck_palette::engines::builtin(), &[]);

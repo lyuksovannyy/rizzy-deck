@@ -10,6 +10,7 @@ mod currencies;
 mod entries;
 mod layout;
 mod linked;
+mod music_providers;
 mod rates;
 mod typing;
 
@@ -43,7 +44,7 @@ const HIGHLIGHT: Duration = Duration::from_secs(2);
 const STACKED_BELOW: f32 = 560.0;
 
 /// The sections in the order of the page: the application, then the features as in the sidebar.
-const SECTIONS: [&str; 19] = [
+const SECTIONS: [&str; 20] = [
     "general",
     "appearance",
     "palette",
@@ -56,6 +57,7 @@ const SECTIONS: [&str; 19] = [
     "audio",
     "routing",
     "soundboard",
+    "songs",
     "radial",
     "clipboard",
     "keyboard_layout",
@@ -112,6 +114,7 @@ impl Page for SettingsPage {
     fn install(cx: &mut App) {
         cx.default_global::<Target>();
         currencies::bind_keys(cx);
+        music_providers::bind_keys(cx);
         cx.bind_keys([builtin_keys::SEARCH_SETTINGS.bind(Search, Some("Settings"), cx)]);
         // Beats the search inside a text field.
         cx.bind_keys([builtin_keys::SEARCH_SETTINGS.bind(Search, Some("Settings > Input"), cx)]);
@@ -134,7 +137,14 @@ impl Page for SettingsPage {
             |this: &mut Self, _, cx| {
                 // A feature may have registered a section in the meantime.
                 let settings = &Services::global(cx).settings;
-                this.descriptors = layout::with_shortcut(settings.all_descriptors());
+                let new = layout::with_shortcut(settings.all_descriptors());
+                // A control keeps the choices it was made with.
+                let find = |list: &[SettingDescriptor], id: &str| {
+                    list.iter().find(|setting| setting.id == id).cloned()
+                };
+                this.controls
+                    .retain(|id, _| find(&new, id) == find(&this.descriptors, id));
+                this.descriptors = new;
                 for control in this.controls.values() {
                     control.update(cx, |_, cx| cx.notify());
                 }
