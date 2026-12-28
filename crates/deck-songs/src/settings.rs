@@ -227,6 +227,26 @@ impl SongSettings {
         }
     }
 
+    /// Puts the built-in providers back to how they are at first: their names and addresses, their
+    /// order and which of them are on. The user's own ones stay as they are and go to the end, and the
+    /// default stays the default.
+    pub fn reset_built_in(&mut self) {
+        let is_own = |listed: &Listed| listed.origin == Origin::Own;
+        let own = self.listed().into_iter().filter(is_own);
+        let own: Vec<_> = own.map(|listed| listed.provider.id).collect();
+        self.providers = self.tidy();
+        self.providers.retain(|provider| own.contains(&provider.id));
+        self.switched.retain(|id, _| own.contains(id));
+        self.provider_order = own;
+    }
+
+    /// Whether [`Self::reset_built_in`] would change something in the list.
+    pub fn is_built_in_changed(&self) -> bool {
+        let mut reset = self.clone();
+        reset.reset_built_in();
+        reset.listed() != self.listed()
+    }
+
     /// Removes one of the user's own providers. `None` for a built-in one, which can only be
     /// switched off.
     pub fn remove(&mut self, id: &str) -> Option<RemovedProvider> {
@@ -369,18 +389,19 @@ pub fn register(store: &SettingsStore, sources: &[(String, String)]) {
             log::warn!("music provider {id:?} is left out: {problem}");
         }
     }
-    store.register_with::<SongSettings>(descriptors(&settings, sources));
+    store.register_with::<SongSettings>(described(&settings, sources));
 }
 
 impl Section for SongSettings {
     const NAME: &'static str = "songs";
 
     fn descriptors() -> Vec<SettingDescriptor> {
-        descriptors(&Self::default(), &[])
+        described(&Self::default(), &[])
     }
 }
 
-fn descriptors(settings: &SongSettings, sources: &[(String, String)]) -> Vec<SettingDescriptor> {
+/// The descriptors that [`register`] registers, for whoever offers only a part of them.
+pub fn described(settings: &SongSettings, sources: &[(String, String)]) -> Vec<SettingDescriptor> {
     let new =
         |key: &str, title: &str, kind| SettingDescriptor::new(SongSettings::NAME, key, title, kind);
     let heard = (WHAT_I_HEAR.to_owned(), "What I hear".to_owned());
@@ -623,6 +644,35 @@ mod tests {
         settings.put(mine("Mine")).unwrap();
         settings.reset("own-mine");
         assert_eq!(settings.providers.len(), 1);
+    }
+
+    #[test]
+    fn the_built_in_providers_are_reset_together_and_own_ones_stay() {
+        let mut settings = SongSettings::default();
+        assert!(!settings.is_built_in_changed());
+        let first = settings.put(mine("First")).unwrap();
+        let second = settings.put(mine("Second")).unwrap();
+        // Own ones at the end are no change.
+        assert!(!settings.is_built_in_changed());
+        settings.move_to(&second, 0);
+        assert!(settings.is_built_in_changed());
+        settings.switch(&first, false);
+        settings.switch("tidal", true);
+        settings.switch("spotify", false);
+        assert!(settings.make_default("deezer"));
+        let mut changed = find(&settings, "youtube").provider;
+        changed.name = "Videos".into();
+        settings.put(changed).unwrap();
+
+        settings.reset_built_in();
+        assert!(!settings.is_built_in_changed());
+        let mut expected = built_in_ids();
+        expected.extend([second, first.clone()]);
+        assert_eq!(ids(&settings), expected);
+        assert_eq!(find(&settings, "youtube").origin, Origin::BuiltIn);
+        assert!(find(&settings, "spotify").is_on && !find(&settings, "tidal").is_on);
+        assert!(!find(&settings, &first).is_on);
+        assert_eq!(settings.default_provider, "deezer");
     }
 
     #[test]
