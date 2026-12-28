@@ -15,8 +15,9 @@ use gpui_kit::{
     AnyWindowHandle, App, AppContext as _, Entity, MouseButton, TestAppContext, Window, point, px,
     size,
 };
+use rizzy_deck::pages::media::MediaPage;
 use rizzy_deck::pages::mixer::MixerPage;
-use rizzy_deck::pages::recorder::{RecorderPage, Tab, View};
+use rizzy_deck::pages::recorder::{RecorderPage, Tab};
 use rizzy_deck::services::headless::{Answer, Headless, settle};
 use rizzy_deck::services::{
     CameraSettings, CaptureSettings, Media, MediaError, Notice, Request, Sharing,
@@ -250,11 +251,11 @@ fn nobody_is_asked(test: &Test, id: &SourceId, cx: &mut TestAppContext) {
     test.mode(cx, RecorderMode::Standard);
     test.rest(cx, SHORT);
     check("the preview");
-    for view in [View::Recordings, View::Studio] {
-        test.page.update(cx, |page, cx| page.show(view, cx));
-        test.rest(cx, SHORT);
-    }
-    check("the views");
+    test.app.open_page::<MediaPage>(cx);
+    test.rest(cx, SHORT);
+    test.app.open_page::<RecorderPage>(cx);
+    test.rest(cx, SHORT);
+    check("the recordings");
     test.app.open_page::<MixerPage>(cx);
     test.rest(cx, SHORT);
     test.app.open_page::<RecorderPage>(cx);

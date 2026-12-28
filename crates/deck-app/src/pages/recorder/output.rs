@@ -10,6 +10,7 @@ use super::widgets::{
     ROW_WITH_DETAIL, Titled as _, Tone, check_box, choice, commands, control_size, copy_button,
     field, hint, icon_button, line, note, section_line,
 };
+use crate::pages::hand_over;
 use crate::services::{
     CameraScene, Media, MediaSource, Request, ServiceId, Services, Use, person, sources_of,
 };
@@ -61,8 +62,6 @@ pub struct OutputPanel {
     files_list: FocusHandle,
     /// The other ways to a virtual camera are unfolded.
     shows_ways: bool,
-    /// Somebody looks for ffmpeg right now.
-    pub is_checking: bool,
     /// What the desktop is asking for in its own dialog.
     picking: Option<PickTarget>,
 }
@@ -157,7 +156,6 @@ impl OutputPanel {
             choose_button: cx.focus_handle(),
             files_list: cx.focus_handle(),
             shows_ways: false,
-            is_checking: false,
             picking: None,
         }
     }
@@ -175,61 +173,6 @@ impl RecorderPage {
             self.change_settings(|settings| settings.replay_seconds = seconds, cx);
         }
         cx.notify();
-    }
-
-    /// Looks for ffmpeg again, after the user has installed it.
-    pub(super) fn check_ffmpeg(&mut self, cx: &mut Context<Self>) {
-        self.output.is_checking = true;
-        let recorder = self.services.recorder.clone();
-        let done = cx.background_spawn(async move { recorder.check_ffmpeg() });
-        cx.spawn(async move |this, cx| {
-            done.await;
-            // Fails when the page is gone.
-            let _ = this.update(cx, |this, cx| {
-                this.output.is_checking = false;
-                this.follow_problems(cx);
-                if this.lacks_ffmpeg() {
-                    this.services.notify.error(
-                        "ffmpeg still does not work",
-                        "If it was installed a moment ago, restart Rizzy Deck.",
-                    );
-                } else {
-                    this.forget_ffmpeg();
-                    this.look_for_encoders(cx);
-                    this.look_for_sounds(cx);
-                }
-            });
-        })
-        .detach();
-        cx.notify();
-    }
-
-    pub(super) fn choose_ffmpeg(&mut self, cx: &mut Context<Self>) {
-        let answer = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: false,
-            prompt: Some("Use this ffmpeg".into()),
-        });
-        cx.spawn(async move |this, cx| {
-            let result = answer.await;
-            // Fails when the window was closed in the meantime.
-            let _ = this.update(cx, |this, cx| match result {
-                Ok(Ok(Some(paths))) => {
-                    if let Some(path) = paths.first() {
-                        let path = path.to_string_lossy().into_owned();
-                        this.change_settings(|settings| settings.ffmpeg_path = path, cx);
-                        this.check_ffmpeg(cx);
-                    }
-                }
-                Ok(Err(error)) => {
-                    let notify = &this.services.notify;
-                    notify.error("The file dialog could not be opened", error);
-                }
-                Ok(Ok(None)) | Err(_) => {}
-            });
-        })
-        .detach();
     }
 
     /// Forgets what the ffmpeg can do that was used until now.
@@ -1131,7 +1074,7 @@ impl RecorderPage {
             let opened = opener.open_path(&folder);
             opened.map_err(|error| error.to_string())
         };
-        self.hand_over("The folder could not be opened", open, cx);
+        hand_over(&self.services, "The folder could not be opened", open, cx);
     }
 
     pub(super) fn choose_folder(&mut self, cx: &mut Context<Self>) {

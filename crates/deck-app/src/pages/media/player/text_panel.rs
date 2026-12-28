@@ -1,16 +1,17 @@
 //! The list of the texts on a recording, and the fields for the one that is selected.
 
-use super::super::fields::{NumberField, row, show_color, swatch};
-use super::super::text::clock;
-use super::super::widgets::{
-    FocusRows, Lead, PANEL_INSET, Row, Titled as _, hint as advice, reveal, toggle_button,
-};
 use super::RecordingPlayer;
 use super::actions::Entry;
 use super::effects::Tab;
 use super::keys::{Press, hint};
 use super::texts::{LARGEST, TextAct, name_of, time_of};
 use crate::builtin_keys as all;
+use crate::pages::recorder::fields::{NumberField, row, show_color, swatch};
+use crate::pages::recorder::text::clock;
+use crate::pages::recorder::widgets::{
+    FocusRows, Lead, PANEL_INSET, Row, Titled as _, hint as advice, icon_button, reveal,
+    toggle_button,
+};
 use crate::theme::{self, ActiveTokens as _, text, u};
 use crate::ui::{EntryMenu as _, EntryMenus as _, FieldMenu as _, Segmented, icon};
 use deck_core::color::Rgb;
@@ -479,9 +480,9 @@ impl RecordingPlayer {
             let player = cx.weak_entity();
             let menu_id = text.id.clone();
             let is_locked = self.is_locked();
-            let delete = super::super::widgets::icon_button(
+            let delete = icon_button(
                 ("delete-text", at),
-                "trash-2",
+                "trash",
                 format!("Delete \u{201c}{}\u{201d}", name_of(text)),
                 cx,
             )

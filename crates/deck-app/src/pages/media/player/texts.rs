@@ -3,9 +3,8 @@
 //! A text belongs to one video, and is drawn on it by the player as it is by whoever saves. What is drawn here is only
 //! what surrounds it while it is edited. How large it is says the player with every picture ([`TextBox`]), so that no
 //! letter is measured on the main thread. Its place is counted in pixels of its video, and moving it is that of the
-//! sources in the scene editor ([`geometry`](super::super::geometry)).
+//! sources in the scene editor ([`geometry`](crate::pages::recorder::geometry)).
 
-use super::super::geometry::{Guides, Handle, Rect, SnapLines, moved, resized};
 use super::super::timeline::{Bar, BarMenu};
 use super::RecordingPlayer;
 use super::actions::{Act, Entry, Offer};
@@ -13,6 +12,7 @@ use super::effects::Tab;
 use super::keys::{Press, key_of};
 use super::stage::{HANDLE, SHAKE};
 use super::text_panel::Fields;
+use crate::pages::recorder::geometry::{Guides, Handle, Rect, SnapLines, moved, resized};
 use crate::theme::{ActiveTokens as _, u};
 use crate::ui::EntryMenu as _;
 use deck_recorder::CanvasSize;

@@ -1,4 +1,4 @@
-//! The Recorder page with made-up recordings in a window that is laid out but not shown. The files are read by a
+//! The page Media with made-up recordings in a window that is laid out but not shown. The files are read by a
 //! stand-in, and the sound goes nowhere.
 #![allow(dead_code, reason = "each user needs a part of it")]
 
@@ -14,8 +14,9 @@ use gpui_kit::{
     Role, TestAppContext, Window, point, px, size,
 };
 pub use playing::{Made, write};
-use rizzy_deck::pages::recorder::player::RecordingPlayer;
-use rizzy_deck::pages::recorder::{RecorderPage, View};
+use rizzy_deck::pages::media::MediaPage;
+use rizzy_deck::pages::media::player::RecordingPlayer;
+use rizzy_deck::pages::recorder::RecorderPage;
 use rizzy_deck::services::headless::{Headless, settle};
 use rizzy_deck::services::{Backends, PlaybackSettings};
 use std::path::PathBuf;
@@ -40,7 +41,7 @@ pub fn split<'a>() -> Made<'a> {
 /// The page with made-up recordings.
 pub struct Test {
     pub app: Headless,
-    pub page: Entity<RecorderPage>,
+    pub page: Entity<MediaPage>,
     pub window: AnyWindowHandle,
     pub folder: TempDir,
 }
@@ -69,7 +70,7 @@ impl Test {
         let backends = change(app.backends());
         app.run(backends).unwrap();
         app.install(cx);
-        let (page, window) = app.open_page::<RecorderPage>(cx);
+        let (page, window) = app.open_page::<MediaPage>(cx);
         cx.simulate_window_resize(window, size(px(1080.0), px(900.0)));
         let test = Self {
             app,
@@ -77,7 +78,6 @@ impl Test {
             window,
             folder,
         };
-        test.show(cx, View::Recordings);
         settle(cx, "the list", |cx| {
             test.page
                 .read_with(cx, |page, _| page.recording_titles().is_some())
@@ -89,8 +89,16 @@ impl Test {
         self.folder.path().join("recordings").join(name)
     }
 
-    pub fn show(&self, cx: &mut TestAppContext, view: View) {
-        self.page.update(cx, |page, cx| page.show(view, cx));
+    /// Goes to another page.
+    pub fn leave(&self, cx: &mut TestAppContext) {
+        self.app.open_page::<RecorderPage>(cx);
+        cx.run_until_parked();
+    }
+
+    /// Comes back to the page.
+    pub fn come_back(&self, cx: &mut TestAppContext) {
+        let (page, _) = self.app.open_page::<MediaPage>(cx);
+        assert_eq!(page, self.page, "it was kept");
         cx.run_until_parked();
     }
 
@@ -290,9 +298,9 @@ impl Test {
 
     /// Reads the folders again, until there are so many recordings.
     pub fn look_again(&self, cx: &mut TestAppContext, count: usize) {
-        self.show(cx, View::Recordings);
+        self.page.update(cx, MediaPage::scan_recordings);
         settle(cx, "the list", |cx| {
-            let titles = |page: &RecorderPage| page.recording_titles().map(|all| all.len());
+            let titles = |page: &MediaPage| page.recording_titles().map(|all| all.len());
             self.page.read_with(cx, |page, _| titles(page)) == Some(count)
         });
         self.act(cx, |_, _| {});

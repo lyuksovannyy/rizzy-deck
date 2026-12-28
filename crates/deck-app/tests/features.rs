@@ -18,6 +18,7 @@ use gpui_kit::{
 };
 use rizzy_deck::pages::ai::AiPage;
 use rizzy_deck::pages::app_router::AppRouterPage;
+use rizzy_deck::pages::clipboard::ClipboardPage;
 use rizzy_deck::pages::extensions::ExtensionsPage;
 use rizzy_deck::pages::macros::MacrosPage;
 use rizzy_deck::pages::recorder::RecorderPage;
@@ -621,6 +622,7 @@ fn the_views_of_a_page_are_always_at_the_same_place(cx: &mut TestAppContext) {
         |id: &'static str| move |window: &mut Window, _: &mut App| window.find(id).bounds().origin;
     let id = "app-router-view";
     let router = on_page::<AppRouterPage, _>(&mut app, id, cx, at(id));
-    let recorder = on_page::<RecorderPage, _>(&mut app, "recorder-view", cx, at("recorder-view"));
-    assert_eq!(router, recorder);
+    let id = "clipboard-views";
+    let clipboard = on_page::<ClipboardPage, _>(&mut app, id, cx, at(id));
+    assert_eq!(router, clipboard);
 }

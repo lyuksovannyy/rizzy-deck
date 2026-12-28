@@ -1,4 +1,4 @@
-//! Watches made-up recordings on the Recorder page: with keys, clicks and drags on a window that is laid out
+//! Watches made-up recordings on the page Media: with keys, clicks and drags on a window that is laid out
 //! but not shown. The files are read by a stand-in, and the sound goes nowhere.
 
 #[path = "support/player.rs"]
@@ -11,9 +11,9 @@ use gpui_kit::test::{ElementSnapshot, TestEventExt as _, TestQueryExt as _, Test
 use gpui_kit::{
     App, AppContext as _, MouseButton, Role, ScrollDelta, TestAppContext, point, px, size,
 };
-use rizzy_deck::pages::recorder::player::RecordingPlayer;
-use rizzy_deck::pages::recorder::player::keys::Press;
-use rizzy_deck::pages::recorder::{RecorderPage, View};
+use rizzy_deck::pages::media::MediaPage;
+use rizzy_deck::pages::media::player::RecordingPlayer;
+use rizzy_deck::pages::media::player::keys::Press;
 use rizzy_deck::services::headless::settle;
 use rizzy_deck::services::{
     Backends, Diagnostic, PlaybackSettings, PlaybackSystem, ServiceId, SilentOutput,
@@ -544,7 +544,7 @@ fn only_the_player_is_drawn_for_new_pictures(cx: &mut TestAppContext) {
         });
     };
     play(cx, 500);
-    let renders = |cx: &TestAppContext| test.page.read_with(cx, RecorderPage::section_renders);
+    let renders = |cx: &TestAppContext| test.page.read_with(cx, MediaPage::list_renders);
     let before = renders(cx);
     assert!(before > 0);
     play(cx, 1500);
@@ -557,13 +557,13 @@ fn away_from_the_list_nothing_plays_and_no_file_is_open(cx: &mut TestAppContext)
     test.wait(cx);
     test.give_keys(cx);
     test.press(cx, &["right", "space"]);
-    test.show(cx, View::Studio);
+    test.leave(cx);
     test.act(cx, |_, _| {});
     settle(cx, "closed files", |_| test.app.media.open_streams() == 0);
     assert!(!test.ask(cx, RecordingPlayer::is_playing));
     let at = test.position(cx);
     assert!(at >= Duration::from_secs(5));
-    test.show(cx, View::Recordings);
+    test.come_back(cx);
     test.wait(cx);
     assert_eq!(test.position(cx), at);
     assert!(!test.ask(cx, RecordingPlayer::is_playing));
@@ -622,7 +622,7 @@ fn a_preview_jumps_on_by_a_tenth_every_second(cx: &mut TestAppContext) {
         assert_eq!(test.preview(cx, "one"), Some(Ok(wanted)), "second {step}");
     }
     // Away from the list it stands still and lets go of its pictures.
-    test.show(cx, View::Studio);
+    test.leave(cx);
     second(cx);
     assert_eq!(test.preview(cx, "one"), None);
     let made = |test: &Test| {
@@ -633,7 +633,7 @@ fn a_preview_jumps_on_by_a_tenth_every_second(cx: &mut TestAppContext) {
             .count()
     };
     let before = made(&test);
-    test.show(cx, View::Recordings);
+    test.come_back(cx);
     ready(cx);
     assert!(matches!(test.preview(cx, "one"), Some(Ok(_))));
     assert_eq!(made(&test), before, "they were kept in the cache");
@@ -737,9 +737,9 @@ fn a_broken_video_does_not_stop_the_others(cx: &mut TestAppContext) {
     };
     test.app.media.add(one.join("Left.mkv"), broken);
     // It was opened before that was known.
-    test.show(cx, View::Studio);
+    test.leave(cx);
     test.act(cx, |_, _| {});
-    test.show(cx, View::Recordings);
+    test.come_back(cx);
     settle(cx, "the problem", |cx| {
         let mut found = false;
         test.act(cx, |window, _| {
@@ -891,7 +891,7 @@ fn the_menu_of_a_row_that_opens_below_itself(cx: &mut TestAppContext) {
     let second = test.row(cx, 1);
     test.right_click(cx, second);
     let is_open = |cx: &TestAppContext| {
-        let player = |page: &RecorderPage, _: &App| page.recording_player().is_some();
+        let player = |page: &MediaPage, _: &App| page.recording_player().is_some();
         test.page.read_with(cx, player)
     };
     assert!(!is_open(cx), "nothing moves from under the menu");

@@ -24,10 +24,11 @@ use rizzy_deck::pages::Page;
 use rizzy_deck::pages::ai::AiPage;
 use rizzy_deck::pages::emoji::{EmojiPage, open_settings};
 use rizzy_deck::pages::macros::MacrosPage;
+use rizzy_deck::pages::media::MediaPage;
+use rizzy_deck::pages::media::player::RecordingPlayer;
 use rizzy_deck::pages::mixer::MixerPage;
 use rizzy_deck::pages::radial::RadialPage;
-use rizzy_deck::pages::recorder::player::RecordingPlayer;
-use rizzy_deck::pages::recorder::{RecorderPage, Tab as RecorderTab, View};
+use rizzy_deck::pages::recorder::{RecorderPage, Tab as RecorderTab};
 use rizzy_deck::pages::shortcuts::ShortcutsPage;
 use rizzy_deck::pages::soundboard::SoundboardPage;
 use rizzy_deck::palette::PaletteView;
@@ -105,14 +106,13 @@ impl<'a> Stage<'a> {
             marks: &[4],
             ..Default::default()
         };
-        let (mut stage, page) = Self::with::<RecorderPage>(cx, |app| {
+        let (mut stage, page) = Self::with::<MediaPage>(cx, |app| {
             app.media.set_others(FakeFile::video(1920, 1080));
             let settings: deck_recorder::RecorderSettings = app.services.settings.get();
             playing::write(&settings.output_folder().join("one"), 1_000_000, &made);
         });
         let window = stage.window;
         (stage.cx).simulate_window_resize(window, size(px(1080.0), px(900.0)));
-        page.update(stage.cx, |page, cx| page.show(View::Recordings, cx));
         settle(stage.cx, "the first pictures", |cx| {
             in_window(cx, window, |_, _| {});
             let player = page.read_with(cx, |page, _| page.recording_player().cloned());
@@ -1300,8 +1300,8 @@ fn the_recorder_knows_its_keys_with_their_modifiers(cx: &mut TestAppContext) {
     assert!(stage.shows("scene-name"));
 }
 
-const F2: &str = "In this app F2 was for Rename (Mixer, AI, Soundboard, Recorder). Remove this \
-                  shortcut or choose other keys to get it back.";
+const F2: &str = "In this app F2 was for Rename (Mixer, AI, Soundboard, Recorder, Media). Remove \
+                  this shortcut or choose other keys to get it back.";
 
 #[gpui_kit::test]
 fn the_list_of_shortcuts_says_what_is_replaced(cx: &mut TestAppContext) {
@@ -1383,7 +1383,7 @@ fn a_macro_says_what_it_replaces_and_the_keys_leave_the_list(cx: &mut TestAppCon
     });
     let warning = warning.expect("the editor warns");
     assert!(
-        warning.contains("Duplicate (Macros, Recorder) and Show details (command palette)"),
+        warning.contains("Duplicate (Macros, Recorder, Media) and Show details (command palette)"),
         "{warning}"
     );
 

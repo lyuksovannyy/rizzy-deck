@@ -1,67 +1,56 @@
-//! Scenes, sources and recordings.
+//! Scenes, their sources, and recording them. What was recorded is on the page [Media](super::media).
 //!
 //! [`RecorderPage`] holds what the recorder service last said and passes on what the user does. It
 //! is split by what is on the screen: the canvas ([`stage`]), the list of sources, the inspector,
-//! the sound, the output and the recordings. Recording itself needs none of it: the commands and
+//! the sound and the output. Recording itself needs none of it: the commands and
 //! their shortcuts belong to the service.
 
 mod add;
 mod audio;
-mod avatars;
-mod fields;
-mod geometry;
+pub(super) mod avatars;
+pub(super) mod controls;
+pub(super) mod ffmpeg;
+pub(super) mod fields;
+pub(super) mod frame;
+pub(super) mod geometry;
 pub(crate) mod heard_twice;
 mod inspector;
-#[path = "../media/library.rs"]
-mod library;
 mod meters;
-#[path = "../media/moving.rs"]
-mod moving;
 mod output;
-mod picture;
-#[path = "../media/player/mod.rs"]
-pub mod player;
-#[path = "../media/recordings.rs"]
-mod recordings;
+pub(super) mod picture;
 mod sharing;
 mod sound;
 mod sources;
 mod split;
 mod stage;
-mod studio;
-mod text;
+pub(super) mod studio;
+pub(super) mod text;
 mod thumbs;
-#[path = "../media/timeline.rs"]
-pub mod timeline;
 mod undo;
-#[path = "../media/versions.rs"]
-mod versions;
-mod widgets;
+pub(super) mod widgets;
 
 pub(crate) use text::avatar_hash;
 
 use self::add::Adder;
 use self::audio::AudioPanel;
 use self::avatars::Avatars;
+use self::controls::Shortcuts;
+use self::ffmpeg::{FfmpegFound, FfmpegNote};
+use self::frame::{RenderSection, Section};
 use self::inspector::Inspector;
 use self::output::OutputPanel;
-use self::recordings::Recordings;
 use self::split::Split;
 use self::stage::{Message, Stage, StageEvent};
-use self::studio::Section;
 use self::undo::Gone;
 use self::widgets::{FocusRows, Titled as _};
 use super::Page;
 use crate::services::{
-    CameraScene, Diagnostic, ExportState, Media, MediaSource, Request, ServiceError, ServiceId,
-    Services, Use,
+    CameraScene, Diagnostic, Media, MediaSource, Request, ServiceError, ServiceId, Services, Use,
 };
 use crate::theme::{ActiveTokens as _, text as size, u};
-use crate::ui::{EmptyState, PageScaffold, Removed, Unavailable, Unsaved};
+use crate::ui::{EmptyState, PageScaffold, Removed, Unavailable};
 use crate::{bridge, builtin_keys};
 use deck_core::APP_NAME;
-use deck_core::command::CommandId;
-use deck_core::platform::Platform;
 use deck_recorder::{
     ItemId, Phase, RecorderEvent, RecorderHandle, RecorderSettings, RecorderState, RecordingSetup,
     Scene, SceneCollection, SceneId, SceneItem, SourceSpec, SourceStatus, StartOptions,
@@ -95,15 +84,6 @@ actions!(
     ]
 );
 
-/// What the page is about right now.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum View {
-    /// The scenes and everything they are recorded with.
-    Studio,
-    /// What was recorded.
-    Recordings,
-}
-
 /// What the column at the left has.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
@@ -128,7 +108,6 @@ pub struct RecorderPage {
     setup: RecordingSetup,
     settings: RecorderSettings,
     state: RecorderState,
-    view: View,
     tab: Tab,
     stage: Entity<Stage>,
     selected: Option<ItemId>,
@@ -141,7 +120,7 @@ pub struct RecorderPage {
     /// What is wrong with the recorder, the screens and the virtual camera.
     problems: Vec<Diagnostic>,
     /// The global shortcuts of the recorder's commands, as the user reads them.
-    shortcuts: HashMap<&'static str, String>,
+    shortcuts: Shortcuts,
     undo: Option<Removed<Gone>>,
     renaming: Option<SceneId>,
     scene_name: Entity<InputState>,
@@ -152,7 +131,8 @@ pub struct RecorderPage {
     inspector: Inspector,
     audio: AudioPanel,
     output: OutputPanel,
-    recordings: Recordings,
+    /// Says that ffmpeg is missing, while it is.
+    ffmpeg: Entity<FfmpegNote>,
     split: Split,
     is_shown: bool,
     focus: FocusHandle,
@@ -184,7 +164,7 @@ pub struct RecorderPage {
     /// The window is so low that everything is in one column that scrolls.
     is_one_scroll: bool,
     /// The parts that are not drawn again for every picture of the preview.
-    sections: [Entity<Section>; 5],
+    sections: [Entity<Section<Self>>; 4],
     /// Follows the recorder's events. Replaced when it starts again.
     _events: Option<Task<()>>,
     /// Runs while the page is on the screen.
@@ -203,9 +183,6 @@ impl Page for RecorderPage {
             builtin_keys::SET_MARK.bind(SetMark, Some("Recorder"), cx),
             builtin_keys::DUPLICATE_SOURCE.bind(DuplicateItem, Some("Recorder"), cx),
             builtin_keys::UNDO_REMOVAL.bind(UndoRemoval, Some("Recorder"), cx),
-            // Deeper in the window, so these go before the ones above.
-            builtin_keys::UNDO_EDIT.bind(player::UndoEdit, Some(player::EDITOR), cx),
-            builtin_keys::DUPLICATE_TEXT.bind(player::DuplicateText, Some(player::EDITOR), cx),
         ]);
     }
 
@@ -311,27 +288,21 @@ impl Page for RecorderPage {
         )
         .detach();
         bridge::deliver(
-            services.exports.events(),
+            services.shortcuts.subscribe(),
             cx,
-            |this: &mut Self, exports, cx| {
-                for export in exports {
-                    if matches!(export.state, ExportState::Saved(_) | ExportState::Cancelled) {
-                        // The service has told the user.
-                        this.services.exports.dismiss(export.id);
-                    }
-                    if export.state.is_over() {
-                        this.scan_recordings(cx);
-                    }
-                }
+            |this: &mut Self, _, cx| {
+                this.shortcuts = Shortcuts::read(&this.services);
                 cx.notify();
             },
         )
         .detach();
-        bridge::deliver(
-            services.shortcuts.subscribe(),
-            cx,
-            |this: &mut Self, _, cx| this.follow_shortcuts(cx),
-        )
+        let ffmpeg = cx.new(|_| FfmpegNote::new(services.clone()));
+        cx.subscribe(&ffmpeg, |this, _, _: &FfmpegFound, cx| {
+            this.follow_problems(cx);
+            this.forget_ffmpeg();
+            this.look_for_encoders(cx);
+            this.look_for_sounds(cx);
+        })
         .detach();
         let (avatars, arrivals) = Avatars::new(!cfg!(any(test, feature = "test-support")));
         bridge::deliver(arrivals, cx, |this: &mut Self, loaded, cx| {
@@ -348,7 +319,6 @@ impl Page for RecorderPage {
             scenes: SceneCollection::default(),
             setup: RecordingSetup::default(),
             state: RecorderState::default(),
-            view: View::Studio,
             tab: Tab::Sources,
             stage,
             selected: None,
@@ -356,7 +326,7 @@ impl Page for RecorderPage {
             statuses: HashMap::new(),
             unshaped: HashSet::new(),
             problems: Vec::new(),
-            shortcuts: HashMap::new(),
+            shortcuts: Shortcuts::read(&services),
             undo: None,
             renaming: None,
             scene_name,
@@ -367,7 +337,7 @@ impl Page for RecorderPage {
             inspector: Inspector::new(window, cx),
             audio: AudioPanel::default(),
             output: OutputPanel::new(window, cx),
-            recordings: Recordings::default(),
+            ffmpeg,
             split: Split::new(window, cx),
             is_shown: false,
             focus: cx.focus_handle(),
@@ -395,9 +365,8 @@ impl Page for RecorderPage {
                 Self::render_side,
                 Self::render_inspector_section,
                 Self::render_split_section,
-                Self::render_recording_list,
             ]
-            .map(|render: studio::RenderSection| {
+            .map(|render: RenderSection<Self>| {
                 let page = cx.entity();
                 cx.new(|cx| Section::new(&page, render, cx))
             }),
@@ -410,11 +379,10 @@ impl Page for RecorderPage {
             this.tab = Tab::Choose;
         }
         this.follow_problems(cx);
-        this.follow_shortcuts(cx);
         this
     }
 
-    fn shown(&mut self, visible: bool, window: &mut Window, cx: &mut Context<Self>) {
+    fn shown(&mut self, visible: bool, _: &mut Window, cx: &mut Context<Self>) {
         self.is_shown = visible;
         if visible {
             self.media().refresh();
@@ -435,7 +403,6 @@ impl Page for RecorderPage {
             self.let_go();
         }
         self.follow_view(cx);
-        self.follow_player(window, cx);
         if !visible {
             self.media().take_back_all();
         }
@@ -443,11 +410,6 @@ impl Page for RecorderPage {
 
     fn initial_focus(&self) -> Option<FocusHandle> {
         Some(self.focus.clone())
-    }
-
-    fn unsaved(&self, cx: &mut Context<Self>) -> Option<Unsaved> {
-        let player = self.recordings.player.clone()?;
-        player.update(cx, |player, cx| player.unsaved(cx))
     }
 }
 
@@ -495,10 +457,10 @@ impl RecorderPage {
                 self.scenes_changed(cx);
             }
             RecorderEvent::SourceFailed { .. } | RecorderEvent::SourceEnded { .. } => self.poll(cx),
-            RecorderEvent::Finished { .. } | RecorderEvent::ReplaySaved { .. } => {
-                self.scan_recordings(cx);
-            }
-            RecorderEvent::Started { .. }
+            // The recordings are on the page Media.
+            RecorderEvent::Finished { .. }
+            | RecorderEvent::ReplaySaved { .. }
+            | RecorderEvent::Started { .. }
             | RecorderEvent::FormatDeferred { .. }
             | RecorderEvent::Marked { .. }
             | RecorderEvent::EncoderReplaced { .. }
@@ -511,7 +473,6 @@ impl RecorderPage {
     }
 
     fn follow_problems(&mut self, cx: &mut Context<Self>) {
-        let lacked_ffmpeg = self.lacks_ffmpeg();
         let all = self.services.diagnostics.list().into_iter();
         self.problems = all
             .filter(|problem| {
@@ -521,32 +482,12 @@ impl RecorderPage {
                 )
             })
             .collect();
-        if lacked_ffmpeg && !self.lacks_ffmpeg() {
-            self.retry_playing(cx);
-        }
-        cx.notify();
-    }
-
-    fn follow_shortcuts(&mut self, cx: &mut Context<Self>) {
-        let commands = [
-            "recorder.toggle",
-            "recorder.pause",
-            "recorder.mark",
-            "recorder.save_replay",
-            "vcam.toggle",
-        ];
-        let known = commands.into_iter().filter_map(|command| {
-            let shortcut = self.services.shortcuts.of(&CommandId::new(command))?;
-            Some((command, shortcut.display_for(Platform::current())))
-        });
-        self.shortcuts = known.collect();
         cx.notify();
     }
 
     /// Whether recordings are impossible for want of ffmpeg.
     fn lacks_ffmpeg(&self) -> bool {
-        let mut problems = self.problems.iter();
-        problems.any(|problem| problem.service == ServiceId::Recorder && problem.key == "ffmpeg")
+        self.problems.iter().any(ffmpeg::is_about_ffmpeg)
     }
 
     /// Gives this the keyboard with the next picture.
@@ -557,8 +498,7 @@ impl RecorderPage {
 
     /// Who gets the keyboard when what had it is gone.
     fn fallback_focus(&self) -> FocusHandle {
-        let is_open = self.view == View::Studio;
-        if is_open && self.tab == Tab::Output && self.output.is_choosing() {
+        if self.tab == Tab::Output && self.output.is_choosing() {
             self.output.files_focus()
         } else {
             self.focus.clone()
@@ -567,16 +507,12 @@ impl RecorderPage {
 
     fn follow_settings(&mut self, cx: &mut Context<Self>) {
         let settings: RecorderSettings = self.services.settings.get();
-        let moved = settings.output_dir != self.settings.output_dir;
         let codec = settings.codec != self.settings.codec;
         if settings.ffmpeg_path != self.settings.ffmpeg_path {
             // Asked again when the page is shown: the recorder may not know of the new one yet.
             self.forget_ffmpeg();
         }
         self.settings = settings;
-        if moved {
-            self.scan_recordings(cx);
-        }
         if codec {
             self.look_for_encoders(cx);
         }
@@ -619,30 +555,19 @@ impl RecorderPage {
         self.follow_meters(cx);
         self.follow_split(cx);
         self.sync_stage(cx);
-        self.follow_previews(cx);
-        if self.is_shown && self.view == View::Recordings {
-            self.scan_recordings(cx);
-        }
-        if self.is_shown && self.view == View::Studio {
+        if self.is_shown {
             // Also for the names of the files in split mode.
             self.look_for_sounds(cx);
         }
-        if self.is_shown && self.view == View::Studio && self.tab == Tab::Output {
+        if self.is_shown && self.tab == Tab::Output {
             self.look_for_encoders(cx);
             self.look_for_cameras(cx);
         }
         cx.notify();
     }
 
-    /// Shows the scenes or the recordings.
-    pub fn show(&mut self, view: View, cx: &mut Context<Self>) {
-        self.view = view;
-        self.follow_view(cx);
-    }
-
     /// Opens a panel beside the canvas.
     pub fn open_tab(&mut self, tab: Tab, cx: &mut Context<Self>) {
-        self.view = View::Studio;
         self.tab = tab;
         self.adding = false;
         self.audio.adding = false;
@@ -729,7 +654,7 @@ impl RecorderPage {
     }
 
     fn sync_stage(&mut self, cx: &mut Context<Self>) {
-        let wanted = self.is_shown && self.view == View::Studio && !self.is_split();
+        let wanted = self.is_shown && !self.is_split();
         let recorder = self.recorder.as_ref().ok().filter(|_| wanted).cloned();
         let message = self.stage_message();
         let unchosen = if message.is_some() {
@@ -1141,16 +1066,18 @@ impl Render for RecorderPage {
             .text_size(u(size::BODY))
             .text_color(color)
             .on_action(cx.listener(|this, _: &ToggleRecording, _, cx| this.toggle_recording(cx)))
-            .on_action(cx.listener(|this, _: &TogglePause, _, _| this.toggle_pause()))
-            .on_action(cx.listener(|this, _: &UndoRemoval, _, cx| this.undo(cx)))
-            .on_action(cx.listener(|this, _: &SetMark, _, _| this.mark()))
-            .on_action(cx.listener(|this, _: &DuplicateItem, _, cx| {
-                // Among the recordings nobody sees what would be copied.
-                if this.view == View::Studio {
-                    this.duplicate_item(cx);
+            .on_action(cx.listener(|this, _: &TogglePause, _, _| {
+                if let Ok(recorder) = &this.recorder {
+                    controls::toggle_pause(recorder);
                 }
-            }));
-        self.follow_player(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &UndoRemoval, _, cx| this.undo(cx)))
+            .on_action(cx.listener(|this, _: &SetMark, _, _| {
+                if let Ok(recorder) = &this.recorder {
+                    controls::mark(recorder);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &DuplicateItem, _, cx| this.duplicate_item(cx)));
         if self.focus.contains_focused(window, cx) {
             self.last_focus = window.focused(cx);
         }
@@ -1162,10 +1089,9 @@ impl Render for RecorderPage {
                 window.defer(cx, move |window, cx| focus.focus(window, cx));
             }
         }
-        let content = match (&self.recorder, self.view) {
-            (_, View::Recordings) => self.render_recordings(window, cx),
-            (Ok(_), View::Studio) => self.render_studio(window, cx),
-            (Err(error), View::Studio) => self.render_unavailable(error),
+        let content = match &self.recorder {
+            Ok(_) => self.render_studio(window, cx),
+            Err(error) => self.render_unavailable(error),
         };
         let mut scaffold = PageScaffold::new(Self::TITLE);
         if self.recorder.is_ok() {
@@ -1173,10 +1099,9 @@ impl Render for RecorderPage {
                 scaffold = scaffold.action(control);
             }
         }
-        // Beside the column they are above the main area alone, so that the column never moves; and in the
-        // studio of a small window they are a part of what scrolls.
-        let has_banners = !studio::is_stacked(window)
-            || (self.view == View::Studio && studio::scrolls_whole(window));
+        // Beside the column they are above the main area alone, so that the column never moves; and in a small
+        // window they are a part of what scrolls.
+        let has_banners = !studio::is_stacked(window) || studio::scrolls_whole(window);
         let content = match has_banners {
             true => content,
             false => self.below_banners(content, cx),
@@ -1188,7 +1113,6 @@ impl Render for RecorderPage {
             .children(self.render_undo(cx));
         page.child(
             scaffold
-                .views(self.render_views(cx))
                 .toolbar(self.render_toolbar(window, cx))
                 .content(content),
         )

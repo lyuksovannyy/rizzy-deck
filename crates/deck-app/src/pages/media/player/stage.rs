@@ -1,13 +1,13 @@
 //! The videos on the stage, and moving them by hand in the custom layout.
 
-use super::super::picture::filled;
-use super::super::widgets::Titled as _;
 use super::actions::Entry;
 use super::effects::Target;
 use super::keys::{self, Press};
 use super::transport::TRANSPORT;
 use super::{FullScreen, RecordingPlayer, Status};
 use crate::builtin_keys as all;
+use crate::pages::recorder::picture::filled;
+use crate::pages::recorder::widgets::Titled as _;
 use crate::theme::{ActiveTokens as _, radius, text, to_px, u};
 use crate::ui::{Keycaps, SteadyTooltip as _, icon};
 use deck_recorder::CanvasSize;

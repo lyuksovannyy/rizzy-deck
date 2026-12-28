@@ -40,6 +40,8 @@ pub enum Where {
     MacroActions,
     /// On the page Recorder.
     Recorder,
+    /// On the page Media.
+    Media,
     /// In the list of recordings.
     Recordings,
     /// In the player of a recording.
@@ -86,13 +88,14 @@ impl Where {
             Self::Soundboard => "Soundboard",
             Self::AppRouter => "App Router",
             Self::Macros | Self::MacroList | Self::MacroActions => "Macros",
-            Self::Recorder
+            Self::Recorder => "Recorder",
+            Self::Media
             | Self::Recordings
             | Self::Player
             | Self::Arranging
             | Self::Editing
             | Self::OnText
-            | Self::TimelineEdge => "Recorder",
+            | Self::TimelineEdge => "Media",
             Self::Radial => "Radial Menus",
             Self::Ai => "AI",
             Self::Extensions => "Extensions",
@@ -108,7 +111,7 @@ impl Where {
     }
 
     /// The place with this key context, where a tooltip names keys that a command of the user may
-    /// have as well. The recorder is not one: its tooltips name the keys of the command themselves.
+    /// have as well. The recorder and the page Media are none: their tooltips name the keys of the command themselves.
     pub(crate) fn of_context(context: &str) -> Option<Self> {
         match context {
             "Ai" => Some(Self::Ai),
@@ -280,6 +283,11 @@ builtin_keys! {
     MOVE_SOURCE_DOWN: Recorder, "Alt+Down", "Move";
     // For what is not shared, in the list of sources and in the cards of split mode.
     SHARE_AGAIN: Recorder, "A", "Ask to share again";
+
+    // The same as on the page Recorder.
+    TOGGLE_RECORDING_IN_MEDIA: Media, "Mod+R", "Record", "recorder.toggle";
+    TOGGLE_PAUSE_IN_MEDIA: Media, "Mod+P", "Pause", "recorder.pause";
+    SET_MARK_IN_MEDIA: Media, "Mod+B", "Set a mark", "recorder.mark";
 
     PLAY_CHOSEN: Recordings, "Space", "Play or pause";
     GO_TO_PLAYER: Recordings, "Enter", "Go to the player";
@@ -647,8 +655,8 @@ mod tests {
         let detail = describe(keys::parse("F2").unwrap(), None, ALL).unwrap();
         assert_eq!(
             detail.detail,
-            "In this app F2 was for Rename (Mixer, AI, Soundboard, Recorder). Remove this shortcut \
-             or choose other keys to get it back."
+            "In this app F2 was for Rename (Mixer, AI, Soundboard, Recorder, Media). Remove this \
+             shortcut or choose other keys to get it back."
         );
         assert_eq!(
             text("Mod+N", None).as_deref(),

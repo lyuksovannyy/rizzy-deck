@@ -39,11 +39,11 @@ use self::saving::SaveAct;
 use self::stage::Arranging;
 use self::texts::TextAct;
 use super::library::Session;
-use super::picture::to_picture;
-use super::text::count;
 use super::timeline::Edge;
-use super::widgets::{PANEL_INSET, Tone, line, slim_note};
 use crate::bridge;
+use crate::pages::recorder::picture::to_picture;
+use crate::pages::recorder::text::{count, sentence};
+use crate::pages::recorder::widgets::{PANEL_INSET, Tone, line, slim_note};
 use crate::services::{Diagnostic, Loaded, PlaybackError, PlaybackSettings, ServiceId, Services};
 use crate::theme::{ActiveTokens as _, radius, u};
 use deck_core::flume;
@@ -137,7 +137,7 @@ impl Trouble {
             error => new(
                 "video-off",
                 "This recording cannot be played",
-                super::text::sentence(&error.to_string()),
+                sentence(&error.to_string()),
             ),
         }
     }
@@ -597,7 +597,7 @@ impl RecordingPlayer {
             }) => {
                 let unreadable = unreadable.into_iter();
                 self.unreadable = unreadable
-                    .map(|(id, error)| (id, super::text::sentence(&error.to_string())))
+                    .map(|(id, error)| (id, sentence(&error.to_string())))
                     .collect();
                 let take = Arc::new(take);
                 if self.watched.is_none() {
@@ -1304,7 +1304,7 @@ impl RecordingPlayer {
         known.or_else(|| {
             let mut problems = self.state.problems.iter();
             let found = problems.find(|problem| problem.with == *with)?;
-            Some(super::text::sentence(&found.message))
+            Some(sentence(&found.message))
         })
     }
 

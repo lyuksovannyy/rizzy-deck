@@ -1,15 +1,15 @@
 //! The list of everything that has [effects](super::effects), and the controls for the one that is chosen.
 
-use super::super::fields::{LINE, NumberField, group};
-use super::super::studio::main_width;
-use super::super::text::track_kind;
-use super::super::widgets::{
-    FocusRows, Lead, PANEL_INSET, Row, Titled as _, hint as advice, icon_button, reveal,
-};
 use super::RecordingPlayer;
 use super::actions::Entry;
 use super::effects::{By, Control, Target};
 use crate::builtin_keys as all;
+use crate::pages::recorder::fields::{LINE, NumberField, group};
+use crate::pages::recorder::studio::main_width;
+use crate::pages::recorder::text::track_kind;
+use crate::pages::recorder::widgets::{
+    FocusRows, Lead, PANEL_INSET, Row, Titled as _, hint as advice, icon_button, reveal,
+};
 use crate::theme::{ActiveTokens as _, text, u};
 use crate::ui::{
     DISABLED, EntryMenu as _, EntryMenus as _, FieldMenu as _, ROW_INSET, Switch, wheel,

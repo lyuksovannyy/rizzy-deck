@@ -5,14 +5,14 @@
 //! edited. So those files are played here, and never a version. The edit is kept beside the recording as its draft
 //! with every change; it becomes something of its own when it is [saved](super::saving).
 
-use super::super::text::{clock, sentence};
 use super::super::timeline::{Edge, Sound, Timeline, TimelineEvent, Times};
-use super::super::widgets::{Titled as _, icon_button};
 use super::effects::{Effects, Tab};
 use super::keys::{Press, hint};
 use super::texts::Texts;
 use super::transport::precise;
 use super::{PlayerRequest, RecordingPlayer, Status};
+use crate::pages::recorder::text::{clock, sentence};
+use crate::pages::recorder::widgets::{Titled as _, icon_button};
 use crate::theme::{ActiveTokens as _, text, u};
 use crate::ui::{DISABLED, History, Left, Unsaved, wheel};
 use deck_recorder::takes::{Edit, Halt, Part, Seek};

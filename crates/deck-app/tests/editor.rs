@@ -12,9 +12,8 @@ use gpui_kit::test::{TestEventExt as _, TestQueryExt as _, TestWindowExt as _};
 use gpui_kit::{
     Entity, Modifiers, MouseButton, Pixels, Point, Role, TestAppContext, point, px, size,
 };
-use rizzy_deck::pages::recorder::View;
-use rizzy_deck::pages::recorder::player::RecordingPlayer;
-use rizzy_deck::pages::recorder::timeline::Timeline;
+use rizzy_deck::pages::media::player::RecordingPlayer;
+use rizzy_deck::pages::media::timeline::Timeline;
 use rizzy_deck::services::headless::settle;
 use std::time::{Duration, Instant};
 use support::{Made, Test, split, write};
@@ -774,13 +773,13 @@ fn unsaved_changes_are_asked_about(cx: &mut TestAppContext) {
     test.save(cx);
     assert_eq!(test.edits("one").draft, Edit::default());
 
-    // Another page and the studio are no way out: everything is as it was afterwards.
+    // Another page is no way out: everything is as it was afterwards.
     test.choose(cx, 0);
     test.edit(cx);
     test.set(cx, 2, 6);
-    test.show(cx, View::Studio);
+    test.leave(cx);
     test.act(cx, |_, _| {});
-    test.show(cx, View::Recordings);
+    test.come_back(cx);
     test.wait(cx);
     assert!(is_editing(&test, cx) && !test.has_label(cx, QUESTION));
     assert_eq!(test.trim(cx), (2000, Some(6000)));

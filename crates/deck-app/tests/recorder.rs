@@ -26,8 +26,9 @@ use gpui_kit::{
 };
 use menu::Menus;
 use rizzy_deck::mod_key;
+use rizzy_deck::pages::media::MediaPage;
 use rizzy_deck::pages::mixer::MixerPage;
-use rizzy_deck::pages::recorder::{RecorderPage, Tab, View};
+use rizzy_deck::pages::recorder::{RecorderPage, Tab};
 use rizzy_deck::services::headless::{FakeSound, Headless, settle};
 use rizzy_deck::services::{AudioSettings, Backends, CameraScene, PluginState, ServiceId};
 use std::sync::Arc;
@@ -214,9 +215,11 @@ impl Test {
         });
     }
 
-    fn show(&self, cx: &mut TestAppContext, view: View) {
-        self.page.update(cx, |page, cx| page.show(view, cx));
+    /// Goes to what was recorded, which is another page.
+    fn media(&self, cx: &mut TestAppContext) -> Entity<MediaPage> {
+        let (page, _) = self.app.open_page::<MediaPage>(cx);
         cx.run_until_parked();
+        page
     }
 
     /// Where a point of the full HD canvas is in the window.
@@ -596,8 +599,8 @@ fn sharing_that_was_stopped_stays_stopped(cx: &mut TestAppContext) {
         test.has(cx, "stage-message")
     });
     test.recorder().stop();
-    test.show(cx, View::Recordings);
-    test.show(cx, View::Studio);
+    test.media(cx);
+    test.app.open_page::<RecorderPage>(cx);
     std::thread::sleep(Duration::from_millis(300));
     cx.run_until_parked();
     assert_eq!(test.app.screens.opened().len(), 1);
@@ -1271,8 +1274,8 @@ fn recordings_are_listed_opened_and_deleted(cx: &mut TestAppContext) {
         },
         |backends| backends,
     );
-    test.show(cx, View::Recordings);
-    let titles = |cx: &TestAppContext| test.page.read_with(cx, |page, _| page.recording_titles());
+    let page = test.media(cx);
+    let titles = |cx: &TestAppContext| page.read_with(cx, |page, _| page.recording_titles());
     settle(cx, "the list", |cx| titles(cx).is_some());
     assert_eq!(titles(cx).unwrap(), ["Evening", "Old call"]);
 
@@ -1316,8 +1319,8 @@ fn recordings_are_listed_opened_and_deleted(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn an_empty_list_offers_to_record(cx: &mut TestAppContext) {
     let test = open(cx);
-    test.show(cx, View::Recordings);
-    settle(cx, "an empty list", |cx| test.has(cx, "go-to-studio"));
+    test.media(cx);
+    settle(cx, "an empty list", |cx| test.has(cx, "open-recorder"));
 }
 
 #[gpui_kit::test]
@@ -1336,8 +1339,8 @@ fn without_a_recorder_the_page_says_why(cx: &mut TestAppContext) {
     assert!(test.has(cx, "recorder-settings"));
     test.press(cx, &[mod_key!("r")]);
     // What was recorded before is still there.
-    test.show(cx, View::Recordings);
-    settle(cx, "the list", |cx| test.has(cx, "go-to-studio"));
+    test.media(cx);
+    settle(cx, "the list", |cx| test.has(cx, "open-recorder"));
 }
 
 #[gpui_kit::test]
@@ -1858,8 +1861,7 @@ fn a_recording_is_made_with_every_mode(cx: &mut TestAppContext) {
     test.click(cx, "pause");
     test.click(cx, "save-replay");
     test.click(cx, "record");
-    test.show(cx, View::Recordings);
-    let page = test.page.clone();
+    let page = test.media(cx);
     settle(cx, "both files", |cx| {
         page.read_with(cx, |page, _| {
             page.recording_titles()
@@ -2020,11 +2022,14 @@ fn every_list_is_in_the_same_column(cx: &mut TestAppContext) {
     assert_eq!(column(&test, cx), first, "adding");
     test.mode(cx, RecorderMode::Split);
     assert_eq!(column(&test, cx), first, "split");
-    test.show(cx, View::Recordings);
-    settle(cx, "the list", |cx| test.has(cx, "go-to-studio"));
-    assert_eq!(column(&test, cx), first, "recordings");
+    test.media(cx);
+    settle(cx, "the list", |cx| test.has(cx, "open-recorder"));
+    // The header of that page has one row, as there is nothing to say about the next recording.
+    let other = column(&test, cx);
+    assert_eq!(other.left(), first.left());
+    assert_eq!(other.size.width, first.size.width);
     // A note about the running recording is beside it, too, and one line high.
-    test.show(cx, View::Studio);
+    test.app.open_page::<RecorderPage>(cx);
     test.mode(cx, RecorderMode::Standard);
     let mut slow = split_state();
     slow.mode = RecorderMode::Standard;
@@ -2711,7 +2716,7 @@ fn no_page_speaks_of_discord(_: &mut TestAppContext) {
     check(&test, cx, "the end of the output");
     test.mode(cx, RecorderMode::Split);
     check(&test, cx, "split");
-    test.show(cx, View::Recordings);
+    test.media(cx);
     settle(cx, "the list", |cx| test.has(cx, "recording-details"));
     check(&test, cx, "recordings");
     for page in rizzy_deck::pages::all() {
@@ -2744,7 +2749,7 @@ fn a_split_recording_is_one_entry_with_all_its_files(_: &mut TestAppContext) {
         },
         |backends| backends,
     );
-    test.show(cx, View::Recordings);
+    test.media(cx);
     settle(cx, "the list", |cx| test.has(cx, "recording-details"));
     let words = written.words(&test, cx);
     assert!(
@@ -2867,7 +2872,7 @@ fn a_split_recording_is_made(cx: &mut TestAppContext) {
     ] {
         assert!(folder.join(file).is_file(), "{file}");
     }
-    test.show(cx, View::Recordings);
+    test.media(cx);
     settle(cx, "the list", |cx| test.has(cx, "recording-details"));
 }
 

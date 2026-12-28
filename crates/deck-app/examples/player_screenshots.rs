@@ -20,17 +20,17 @@ use deck_recorder::takes::{
     Halt, KeyAsk, LayoutMode, Media, PictureAsk, PictureStream, Probe, SoundAsk, SoundStream,
     Stopper,
 };
-use deck_recorder::{RecorderError, RecorderSettings};
+use deck_recorder::{Phase, RecorderError, RecorderSettings, RecorderState};
 use gpui_kit::base::Root;
 use gpui_kit::test::{TestEventExt as _, TestQueryExt as _, TestWindowExt as _};
 use gpui_kit::{
-    AnyWindowHandle, App, AppContext as _, Context, Entity, HeadlessAppContext, Modifiers,
-    MouseButton, Pixels, Role, Size, Window, point, px, size,
+    AnyWindowHandle, App, AppContext as _, Entity, HeadlessAppContext, Modifiers, MouseButton,
+    Pixels, Role, Size, Window, point, px, size,
 };
 use rizzy_deck::assets::Assets;
-use rizzy_deck::pages::recorder::player::RecordingPlayer;
-use rizzy_deck::pages::recorder::player::keys::Press;
-use rizzy_deck::pages::recorder::{RecorderPage, View};
+use rizzy_deck::pages::media::MediaPage;
+use rizzy_deck::pages::media::player::RecordingPlayer;
+use rizzy_deck::pages::media::player::keys::Press;
 use rizzy_deck::services::headless::Headless;
 use rizzy_deck::services::{
     Backends, Diagnostic, PlaybackSettings, PlaybackSystem, ServiceId, SilentOutput,
@@ -240,20 +240,24 @@ fn main() -> Result<()> {
         cx: context(&app),
         out,
         app: &app,
+        state: None,
     };
     shots.look(Theme::Dark, 1.0)?;
     let still = |_: &mut Window, _: &mut App, _: &Entity<RecordingPlayer>| {};
-    shots.take("recorder-recordings", WINDOW, 0, still)?;
-    shots.take(
-        "recorder-recordings-large",
-        LARGE,
-        0,
-        |window, cx, player| {
-            player.update(cx, |player, cx| {
-                player.press(Press::Skip(260), false, window, cx);
-            });
-        },
-    )?;
+    shots.take("media", WINDOW, 0, still)?;
+    shots.state = Some(RecorderState {
+        phase: Phase::Recording,
+        elapsed: Duration::from_secs(754),
+        bytes_written: 184_000_000,
+        ..RecorderState::default()
+    });
+    shots.take("media-recording", WINDOW, 0, still)?;
+    shots.state = None;
+    shots.take("media-large", LARGE, 0, |window, cx, player| {
+        player.update(cx, |player, cx| {
+            player.press(Press::Skip(260), false, window, cx);
+        });
+    })?;
     for (name, mode) in [
         ("rows", LayoutMode::Rows),
         ("grid", LayoutMode::Grid),
@@ -321,7 +325,7 @@ fn main() -> Result<()> {
     shots.look(Theme::Light, 1.0)?;
     shots.take("player-light", WINDOW, 0, still)?;
     shots.look(Theme::Dark, 2.0)?;
-    shots.take("recorder-narrow-recordings", SMALLEST, usize::MAX, still)?;
+    shots.take("media-narrow", SMALLEST, usize::MAX, still)?;
     shots.take("player-narrow", size(px(820.0), px(1300.0)), 0, still)?;
     shots.look(Theme::Dark, 1.0)?;
     shots.take("player-stacked", size(px(820.0), px(900.0)), 0, still)?;
@@ -352,9 +356,10 @@ fn main() -> Result<()> {
         cx: context(&app),
         out,
         app: &app,
+        state: None,
     };
     shots.look(Theme::Dark, 1.0)?;
-    shots.take("recorder-no-ffmpeg-list", WINDOW, 0, still)?;
+    shots.take("media-no-ffmpeg", WINDOW, 0, still)?;
     println!("{}", shots.out.display());
     Ok(())
 }
@@ -705,6 +710,7 @@ fn real(out: &Path, recordings: &Path) -> Result<()> {
         cx: context(&app),
         out: out.to_owned(),
         app: &app,
+        state: None,
     };
     shots.look(Theme::Dark, 1.0)?;
     shots.take("real-start", LARGE, 0, |_, _, _| {})?;
@@ -735,6 +741,8 @@ struct Shots<'a> {
     cx: HeadlessAppContext,
     out: PathBuf,
     app: &'a Headless,
+    /// What the recorder does meanwhile.
+    state: Option<RecorderState>,
 }
 
 impl Shots<'_> {
@@ -770,8 +778,11 @@ impl Shots<'_> {
         row: usize,
         steps: Vec<Step>,
     ) -> Result<()> {
+        if !is_wanted(name) {
+            return Ok(());
+        }
         let cx = &mut self.cx;
-        let entry = pages::find("recorder").ok_or("no such page")?;
+        let entry = pages::find("media").ok_or("no such page")?;
         let mut main = None;
         let window = cx.open_window(size, |window, cx| {
             let view = cx.new(|cx| MainWindow::new(entry, window, cx));
@@ -782,13 +793,13 @@ impl Shots<'_> {
         let window: AnyWindowHandle = window.into();
         let page = cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
-            let page = main.read(cx).current_view()?.downcast::<RecorderPage>();
+            let page = main.read(cx).current_view()?.downcast::<MediaPage>();
             page.ok()
         })?;
-        let page = page.ok_or("not the page of the recorder")?;
-        page.update(cx, |page: &mut RecorderPage, cx: &mut Context<_>| {
-            page.show(View::Recordings, cx);
-        });
+        let page = page.ok_or("not the page Media")?;
+        if let Some(state) = self.state.clone() {
+            page.update(cx, |page, cx| page.pretend(state, cx));
+        }
         settle(cx, window, 10)?;
         cx.update_window(window, |_, window, cx| {
             if let Some(row) = window.find_all("header").get(row) {
@@ -837,6 +848,11 @@ impl Shots<'_> {
     }
 }
 
+/// Whether this picture is asked for: with `ONLY=media,player-trim` only those are made.
+fn is_wanted(name: &str) -> bool {
+    std::env::var("ONLY").map_or(true, |only| only.split(',').any(|one| one == name))
+}
+
 /// Pictures come from threads, and timers from the clock.
 fn settle(cx: &mut HeadlessAppContext, window: AnyWindowHandle, times: usize) -> Result<()> {
     for _ in 0..times {
@@ -859,7 +875,7 @@ fn settle_closed(cx: &mut HeadlessAppContext) {
 fn ready(
     cx: &mut HeadlessAppContext,
     window: AnyWindowHandle,
-    page: &Entity<RecorderPage>,
+    page: &Entity<MediaPage>,
 ) -> Result<()> {
     let until = Instant::now() + Duration::from_secs(30);
     loop {
