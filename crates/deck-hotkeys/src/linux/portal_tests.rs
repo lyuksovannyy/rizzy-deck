@@ -240,17 +240,13 @@ impl Desktop {
     }
 }
 
-/// The keys that a program asked for. Most layouts have other names for F13 to F18, and a test may run
+/// The keys that a program asked for. Most layouts have other names for F13 to F23, and a test may run
 /// with one of them.
 fn understood(trigger: &str) -> Shortcut {
-    let names = [
-        "Tools", "Launch5", "Launch6", "Launch7", "Launch8", "Launch9",
-    ];
-    let names = names.iter().zip(13..);
-    let trigger = names.fold(trigger.to_owned(), |trigger, (name, number)| {
-        trigger.replace(&format!("XF86{name}"), &format!("F{number}"))
-    });
-    Shortcut::from_portal_accelerator(&trigger).unwrap()
+    let key = trigger.rfind('+').map_or(0, |plus| plus + 1);
+    let (held, name) = trigger.split_at(key);
+    let held = Shortcut::from_portal_accelerator(&format!("{held}F1")).unwrap();
+    Shortcut::new(held.modifiers, Key::from_linux_keysym_name(name).unwrap())
 }
 
 /// The bits of Qt.
@@ -924,6 +920,17 @@ fn tells_a_refusal_from_keys_the_user_removed() {
         app.expect("a", BindingState::Active, Some("Ctrl+F2"));
         bus.edit("a", "");
         app.expect("a", BindingState::Disabled, None);
+        // The desktop's settings list F13 under the name that the key map has for it.
+        app.bind("b", "F13");
+        app.expect("b", BindingState::Failed, None);
+        let status = app.settle();
+        let reason = &status.binding("b").unwrap().reason;
+        let is_renamed = Layout::read(None).is_renamed(Key::F13);
+        assert_eq!(
+            reason.contains("calls F13 \"Tools\""),
+            is_renamed,
+            "{reason}"
+        );
     }
     bus.asked();
     let app = bus.app();
@@ -1410,7 +1417,9 @@ fn says_which_binding_has_a_key_and_what_becomes_of_it() {
 }
 
 const ALL_OF_F13: &str = "F13, Ctrl+F13, Shift+F13, Alt+F13, Ctrl+Shift+F13, Ctrl+Alt+F13, \
-                          Alt+Shift+F13, Ctrl+Alt+Shift+F13";
+                          Alt+Shift+F13, Ctrl+Alt+Shift+F13, Meta+F13, Ctrl+Meta+F13, Shift+Meta+F13, \
+                          Alt+Meta+F13, Ctrl+Shift+Meta+F13, Ctrl+Alt+Meta+F13, \
+                          Alt+Shift+Meta+F13, Ctrl+Alt+Shift+Meta+F13";
 
 #[test]
 #[ignore = "starts a dbus-daemon"]
@@ -1419,7 +1428,7 @@ fn one_entry_of_kde_gets_every_combination() {
     {
         let app = bus.app();
         app.bind_all(&[("a", "F13", true)]);
-        assert_eq!(app.has("a", 8), []);
+        assert_eq!(app.has("a", 16), []);
         let set = [
             format!("keys a: {ALL_OF_F13}"),
             format!("default a: {ALL_OF_F13}"),
@@ -1436,7 +1445,7 @@ fn one_entry_of_kde_gets_every_combination() {
     // A new start changes nothing, and asks nothing.
     let app = bus.app();
     app.bind_all(&[("a", "F13", true)]);
-    assert_eq!(app.has("a", 8), []);
+    assert_eq!(app.has("a", 16), []);
     assert!(bus.calls().is_empty() && bus.asked().is_empty());
     // Off again.
     app.bind_all(&[("a", "F13", false)]);
@@ -1452,7 +1461,7 @@ fn all_combinations_are_known_in_a_foreign_language() {
     bus.desktop.lock().is_foreign = true;
     let app = bus.app();
     app.bind_all(&[("a", "F13", true)]);
-    assert_eq!(app.has("a", 8), []);
+    assert_eq!(app.has("a", 16), []);
     let own = app.hub.own_input();
     assert!(own.could_run(Key::F13) && !own.could_run(Key::A));
 }
@@ -1464,7 +1473,7 @@ fn a_lift_keeps_every_combination() {
     let bus = Bus::start();
     let app = bus.app();
     app.bind_all(&[("a", "F13", true)]);
-    assert_eq!(app.has("a", 8), []);
+    assert_eq!(app.has("a", 16), []);
     bus.calls();
     let is_whole = || {
         let desktop = bus.desktop.lock();
@@ -1505,7 +1514,7 @@ fn a_lift_keeps_every_combination() {
     app.hears("a", HotkeyState::Pressed);
     app.orders.send(Message::Rebind).unwrap();
     app.hears("a", HotkeyState::Released);
-    assert_eq!(app.has("a", 8), []);
+    assert_eq!(app.has("a", 16), []);
     assert!(is_whole() && bus.asked() == ["a"]);
 }
 
@@ -1516,7 +1525,7 @@ fn a_lift_that_fails_brings_every_combination_back() {
     let bus = Bus::start();
     let app = bus.app();
     app.bind_all(&[("a", "F13", true)]);
-    assert_eq!(app.has("a", 8), []);
+    assert_eq!(app.has("a", 16), []);
     let sessions = bus.desktop.lock().sessions;
     bus.desktop.lock().loses_keys = true;
     app.tap(Key::F13);
@@ -1524,7 +1533,7 @@ fn a_lift_that_fails_brings_every_combination_back() {
         let desktop = bus.desktop.lock();
         desktop.sessions > sessions && desktop.away.is_empty() && desktop.open.is_some()
     });
-    assert_eq!(app.has("a", 8), []);
+    assert_eq!(app.has("a", 16), []);
     assert_eq!(bus.desktop.lock().list["a"], ALL_OF_F13);
 }
 
@@ -1539,20 +1548,20 @@ fn what_the_user_removed_in_the_settings_stays_away() {
     {
         let app = bus.app();
         app.bind_all(&[("a", "F13", true)]);
-        assert_eq!(app.has("a", 8), []);
+        assert_eq!(app.has("a", 16), []);
         bus.edit("a", &ALL_OF_F13.replace(" Ctrl+F13,", ""));
-        assert_eq!(app.has("a", 7), gone);
+        assert_eq!(app.has("a", 15), gone);
         bus.calls();
     }
     let app = bus.app();
     app.bind_all(&[("a", "F13", true)]);
-    assert_eq!(app.has("a", 7), gone);
+    assert_eq!(app.has("a", 15), gone);
     assert!(bus.calls().is_empty());
     // Off and on is a new wish.
     app.bind_all(&[("a", "F13", false)]);
     app.has("a", 1);
     app.bind_all(&[("a", "F13", true)]);
-    assert_eq!(app.has("a", 8), []);
+    assert_eq!(app.has("a", 16), []);
     // Other keys altogether: they are left alone.
     bus.edit("a", "Meta+K");
     app.expect("a", BindingState::Active, Some("Meta+K"));
@@ -1571,10 +1580,10 @@ fn a_combination_of_another_program_is_named_and_tried_again() {
     let app = bus.app();
     app.bind_all(&[("a", "F13", true)]);
     let taken = [("Ctrl+F13".to_owned(), "another program has it".to_owned())];
-    assert_eq!(app.has("a", 7), taken);
+    assert_eq!(app.has("a", 15), taken);
     bus.desktop.lock().taken.clear();
     app.orders.send(Message::Rebind).unwrap();
-    assert_eq!(app.has("a", 8), []);
+    assert_eq!(app.has("a", 16), []);
 }
 
 #[test]
@@ -1583,20 +1592,20 @@ fn a_new_shortcut_gets_a_combination_without_a_conflict() {
     let bus = Bus::start();
     let app = bus.app();
     app.bind_all(&[("a", "F13", true)]);
-    assert_eq!(app.has("a", 8), []);
+    assert_eq!(app.has("a", 16), []);
     app.bind_all(&[("a", "F13", true), ("b", "Ctrl+F13", false)]);
     assert_eq!(app.has("b", 1), []);
-    assert_eq!(app.has("a", 7), []);
+    assert_eq!(app.has("a", 15), []);
     assert!(bus.desktop.lock().conflicts.is_empty());
     assert_eq!(bus.asked(), ["a", "b"]);
     // And back.
     app.bind_all(&[("a", "F13", true)]);
-    assert_eq!(app.has("a", 8), []);
+    assert_eq!(app.has("a", 16), []);
     // Between two that are both there.
     app.bind_all(&[("a", "F13", true), ("b", "Ctrl+F13", true)]);
-    assert_eq!((app.has("a", 4), app.has("b", 4)), (vec![], vec![]));
+    assert_eq!((app.has("a", 8), app.has("b", 8)), (vec![], vec![]));
     app.bind_all(&[("a", "F13", true), ("b", "Ctrl+F13", false)]);
-    assert_eq!((app.has("b", 1), app.has("a", 7)), (vec![], vec![]));
+    assert_eq!((app.has("b", 1), app.has("a", 15)), (vec![], vec![]));
     assert!(bus.desktop.lock().conflicts.is_empty());
 }
 
@@ -1614,7 +1623,7 @@ fn the_own_keys_work_when_the_service_does_not_answer() {
     app.hears("a", HotkeyState::Released);
     bus.desktop.lock().slow_changes = Duration::ZERO;
     app.orders.send(Message::Rebind).unwrap();
-    assert_eq!(app.has("a", 8), []);
+    assert_eq!(app.has("a", 16), []);
 }
 
 /// With only a further combination left there, that is the user's choice, and it is not taken away with
@@ -1625,7 +1634,7 @@ fn a_combination_that_the_user_kept_alone_outlives_the_option() {
     let bus = Bus::start();
     let app = bus.app();
     app.bind_all(&[("a", "F13", true)]);
-    assert_eq!(app.has("a", 8), []);
+    assert_eq!(app.has("a", 16), []);
     bus.edit("a", "Ctrl+F13");
     app.expect("a", BindingState::Active, Some("Ctrl+F13"));
     bus.calls();
@@ -1642,7 +1651,7 @@ fn what_the_deck_took_away_comes_back_after_an_interruption() {
     {
         let app = bus.app();
         app.bind_all(&[("a", "F13", true), ("b", "F14", true)]);
-        assert_eq!((app.has("a", 8), app.has("b", 8)), (vec![], vec![]));
+        assert_eq!((app.has("a", 16), app.has("b", 16)), (vec![], vec![]));
         bus.calls();
         bus.desktop.lock().refuses_defaults = true;
         // One that fails does not keep the other from its turn.
@@ -1655,7 +1664,7 @@ fn what_the_deck_took_away_comes_back_after_an_interruption() {
     bus.desktop.lock().refuses_defaults = false;
     let app = bus.app();
     app.bind_all(&[("a", "F13", true), ("b", "F14", false)]);
-    assert_eq!((app.has("a", 8), app.has("b", 1)), (vec![], vec![]));
+    assert_eq!((app.has("a", 16), app.has("b", 1)), (vec![], vec![]));
     assert_eq!(bus.desktop.lock().defaults["b"], "F14");
 }
 
@@ -1665,7 +1674,7 @@ fn a_change_that_failed_is_tried_again_without_a_new_session() {
     let bus = Bus::start();
     let app = bus.app();
     app.bind_all(&[("a", "F13", true)]);
-    assert_eq!(app.has("a", 8), []);
+    assert_eq!(app.has("a", 16), []);
     bus.desktop.lock().refuses_defaults = true;
     app.bind_all(&[("a", "F13", false)]);
     assert_eq!(app.has("a", 1), []);
@@ -1683,8 +1692,9 @@ fn on_gnome_each_combination_is_a_shortcut_of_its_own() {
     bus.connection.release_name("org.kde.kglobalaccel").unwrap();
     let app = bus.app_on(true);
     app.bind_all(&[("a", "Ctrl+F13", true)]);
-    assert_eq!(app.has("a", 4), []);
-    assert_eq!(bus.asked(), ["a+a+shift+a+alt+a+alt+shift"]);
+    assert_eq!(app.has("a", 8), []);
+    let asked = "a+a+shift+a+alt+a+alt+shift+a+meta+a+shift+meta+a+alt+meta+a+alt+shift+meta";
+    assert_eq!(bus.asked(), [asked]);
     let list = |id: &str| bus.desktop.lock().list.get(id).cloned();
     assert_eq!(list("a+alt+shift").as_deref(), Some("Ctrl+Alt+Shift+F13"));
     // They are one shortcut: it is held until any of them says that the key is up.
@@ -1697,7 +1707,7 @@ fn on_gnome_each_combination_is_a_shortcut_of_its_own() {
     assert!(app.is_quiet());
     // The user did not allow one of them.
     bus.edit("a+alt", "");
-    let missing = app.has("a", 3);
+    let missing = app.has("a", 7);
     assert_eq!(missing[0].0, "Ctrl+Alt+F13");
     // The deck's own press of a combination is dropped.
     let pressed = u64::from(app.clock.load(Ordering::SeqCst));

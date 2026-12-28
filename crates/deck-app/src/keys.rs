@@ -55,11 +55,22 @@ pub fn shortcut_of(keystroke: &Keystroke) -> Option<Shortcut> {
             modifiers.set(Modifiers::SHIFT, true);
             *key
         }
-        None => keystroke.key.parse::<Key>().ok()?,
+        None => key_named(&keystroke.key)?,
     };
     key.as_modifier()
         .is_none()
         .then(|| Shortcut::new(modifiers, key))
+}
+
+/// The key that GPUI calls so. Under Linux it goes by what the key map makes of a key, so F13 is
+/// "xf86tools" there.
+fn key_named(name: &str) -> Option<Key> {
+    match name {
+        // The keys of a browser, not Backspace.
+        "back" => Some(Key::BrowserBack),
+        "forward" => Some(Key::BrowserForward),
+        _ => (name.parse().ok()).or_else(|| Key::from_linux_keysym_name(name)),
+    }
 }
 
 /// Parses a shortcut of this application, where `Mod` is Cmd on macOS and Ctrl elsewhere:
@@ -135,6 +146,38 @@ mod tests {
             let expected = expected.parse::<Shortcut>().unwrap().to_string();
             assert_eq!(shortcut(keystroke), Some(expected), "{keystroke}");
         }
+    }
+
+    /// The names are those of `keystroke_from_xkb` in GPUI, for the usual key map.
+    #[test]
+    fn reads_the_extra_function_keys_as_linux_names_them() {
+        for (keystroke, expected) in [
+            ("xf86tools", "F13"),
+            ("xf86launch5", "F14"),
+            ("xf86launch6", "F15"),
+            ("xf86launch7", "F16"),
+            ("xf86launch8", "F17"),
+            ("xf86launch9", "F18"),
+            ("f19", "F19"),
+            ("xf86audiomicmute", "F20"),
+            ("xf86touchpadtoggle", "F21"),
+            ("xf86touchpadon", "F22"),
+            ("xf86touchpadoff", "F23"),
+            ("f24", "F24"),
+            ("ctrl-shift-xf86tools", "Ctrl+Shift+F13"),
+            // Windows, macOS and changed key maps.
+            ("f13", "F13"),
+            ("f23", "F23"),
+            ("xf86audioplay", "MediaPlayPause"),
+            ("back", "BrowserBack"),
+        ] {
+            assert_eq!(
+                shortcut(keystroke).as_deref(),
+                Some(expected),
+                "{keystroke}"
+            );
+        }
+        assert_eq!(shortcut("xf86launch0"), None);
     }
 
     #[test]

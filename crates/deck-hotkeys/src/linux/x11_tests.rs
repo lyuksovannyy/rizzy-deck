@@ -457,7 +457,7 @@ fn a_shortcut_that_lost_its_own_keys_does_not_work_whatever_else_it_lost() {
     let (2, BackendState::Active(Some(effective))) = &reports[1] else {
         panic!("it still works: {:?}", reports[1]);
     };
-    assert_eq!((effective.keys.len(), effective.missing.len()), (5, 3));
+    assert_eq!((effective.keys.len(), effective.missing.len()), (13, 3));
     assert_eq!(effective.keys[0], "F14".parse().unwrap());
     assert_eq!(missing.keys().collect::<Vec<_>>(), [&2]);
 }

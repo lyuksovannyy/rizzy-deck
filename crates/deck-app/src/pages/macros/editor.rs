@@ -11,9 +11,9 @@ use crate::builtin_keys::{self, BuiltinKey, Where};
 use crate::services::{BindingHealth, BindingId, Services, Shortcuts, Trial, sentence};
 use crate::theme::{ActiveTokens as _, radius, text, u};
 use crate::ui::{
-    ActionTooltip as _, DISABLED, EntryMenu as _, EntryMenus as _, History, Keycaps, MoreModifiers,
-    ROW_INSET, SectionHeader, Segmented, ShortcutField, ShortcutFieldEvent, SteadyTooltip as _,
-    Switch, does, icon,
+    ActionTooltip as _, DISABLED, DragLabel, EntryMenu as _, EntryMenus as _, History, Keycaps,
+    MoreModifiers, ROW_INSET, SectionHeader, Segmented, ShortcutField, ShortcutFieldEvent,
+    SteadyTooltip as _, Switch, does, icon,
 };
 use crate::ui::{ListChanged, ListField, ListKind};
 use deck_core::shortcut::Shortcut;
@@ -114,25 +114,6 @@ struct Trace {
 
 /// An action on its way to another place.
 struct Dragged(ActionPath);
-
-/// What is at the pointer meanwhile.
-pub(super) struct DragLabel(pub SharedString);
-
-impl Render for DragLabel {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let tokens = cx.tokens();
-        div()
-            .px(u(ROW_INSET))
-            .py(u(4.0))
-            .rounded(px(radius::CONTROL))
-            .bg(tokens.panel)
-            .border_1()
-            .border_color(tokens.outline)
-            .text_size(u(text::BODY))
-            .text_color(tokens.text)
-            .child(self.0.clone())
-    }
-}
 
 /// Edits a macro.
 pub struct MacroEditor {
@@ -1660,7 +1641,7 @@ impl MacroEditor {
             }))
             .on_drag(Dragged(path.clone()), move |_, _, _, cx| {
                 cx.stop_propagation();
-                cx.new(|_| DragLabel(summary.clone()))
+                cx.new(|_| DragLabel::new(summary.clone()))
             })
             .entry_menu_of(
                 cx.weak_entity(),

@@ -377,6 +377,8 @@ builtin_keys! {
     SEARCH_SETTINGS: Settings, "Mod+F", "Search";
     MOVE_CURRENCY_UP: Settings, "Alt+Up", "Move";
     MOVE_CURRENCY_DOWN: Settings, "Alt+Down", "Move";
+    MOVE_CURRENCY_TO_TOP: Settings, "Alt+Home", "Move";
+    MOVE_CURRENCY_TO_BOTTOM: Settings, "Alt+End", "Move";
     REMOVE_CURRENCY: Settings, "Delete", "Remove";
     EDIT_PROVIDER: Settings, "Enter", "Edit";
     TOGGLE_PROVIDER: Settings, "Space", "Turn on or off";

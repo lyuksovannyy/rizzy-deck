@@ -68,9 +68,10 @@ Arch does not start on Debian 13 or Ubuntu 24.04. The script says so, and instal
 - **Currency conversion** in the palette: an amount and a currency, such as `10,3 USD`, `10 btc` or `10 canadian
   dollar`, show what that is in the currencies of your list, which is US dollar, euro and bitcoin at first. The
   start of a code or a name is enough, and Tab completes it. Each result has its rate and how old that is; copying
-  it as a plain number, as shown, with the code or only the rate, and changing the list, are its actions. Where
-  `1.000` could be one or a thousand, the number format in the settings of the calculator decides. It works once
-  you allow it to download [rates](#data-of-others).
+  it as a plain number, as shown, with the code or only the rate, and changing the list, are its actions. The
+  results have the order of the list in the settings: drag a currency there, or use its menu, Alt+Up, Alt+Down,
+  Alt+Home and Alt+End. Where `1.000` could be one or a thousand, the number format in the settings of the
+  calculator decides. It works once you allow it to download [rates](#data-of-others).
 - **Emoji picker**: Super+. opens every emoji and several thousand Unicode symbols over any app, sorted by
   category; Tab goes to the next one. The search knows the names, keywords and shortcodes of Unicode, GitHub,
   Slack and Discord, and writes what it does not find in other letters: 🇭​🇪​🇱​🇱​🇴, 𝓱𝓮𝓵𝓵𝓸, 1️⃣2️⃣3️⃣.
@@ -84,8 +85,8 @@ Arch does not start on Debian 13 or Ubuntu 24.04. The script says so, and instal
   sliders of colors and of extensions do not do this.
 - **Global shortcuts** for every command, sound, voice and macro. On Linux they come from the
   desktop's shortcut portal on Wayland, which takes keys only, and from the X11 server, which also takes mouse
-  buttons. One on F13 can also work while a game holds Ctrl, Shift or Alt; see
-  [A shortcut while Ctrl, Shift or Alt is held](#a-shortcut-while-ctrl-shift-or-alt-is-held).
+  buttons. One on F13 can also work while a game holds Ctrl, Shift, Alt or Super; see
+  [A shortcut while Ctrl, Shift, Alt or Super is held](#a-shortcut-while-ctrl-shift-alt-or-super-is-held).
 - **Macros**: keys, text, mouse, delays, loops, conditions on the focused window, programs, microphone rules
   and any command of the deck. They can be recorded, except on Wayland. The keys a macro presses do not run
   your shortcuts and are not recorded. The app in front gets them, also when they are one of your shortcuts,
@@ -178,7 +179,7 @@ Arch does not start on Debian 13 or Ubuntu 24.04. The script says so, and instal
 
 ![A text that was read on the screen, with a word that may be wrong](docs/screenshots/scan-text.png)
 
-[docs/ROADMAP.md](docs/ROADMAP.md) lists what is planned, Discord sources among it.
+[docs/ROADMAP.md](docs/ROADMAP.md) lists what is planned, Discord sources and rules for browser tabs among it.
 
 ## Status
 
@@ -196,7 +197,7 @@ Arch does not start on Debian 13 or Ubuntu 24.04. The script says so, and instal
 | Emoji picker: the window, finding, copying | Partly: the window works in a nested KDE session (Wayland) [6]; keys and copying are tested without a display | Not run | Not run |
 | Emoji picker: pasting into the app you were in | Partly: the paste itself works on KDE (Wayland), run once into Kate with an emoji and a styled text; picking in the window with Enter is tested with a pretended keyboard only; needs access to `/dev/uinput`, else it copies | Not run | Not run, needs Accessibility |
 | Keyboard shortcuts | Works on KDE (Wayland) [1] | Not run | Not run |
-| Shortcuts that also work with Ctrl, Shift or Alt held | Not run; tested with a pretended desktop and a stand-in for KDE's shortcut service | Not run | Not run |
+| Shortcuts that also work with Ctrl, Shift, Alt or Super held | Not run; tested with a pretended desktop and a stand-in for KDE's shortcut service | Not run | Not run |
 | Mouse buttons as shortcuts | No on Wayland; partly in an X11 session, only tried under Xwayland [7] | Not run | Not run, needs Input Monitoring |
 | Macros: recording them | No on Wayland; partly in an X11 session, only tried under Xwayland [7] | Not run | Not run, needs Input Monitoring |
 | Macros: simulated input | Works, needs access to `/dev/uinput` | Not run | Not run, needs Accessibility |
@@ -257,7 +258,12 @@ Arch does not start on Debian 13 or Ubuntu 24.04. The script says so, and instal
 7. On Wayland only the desktop sees the keyboard and mouse. Its portal reports when the keys of a registered
    shortcut go down and up, so holding a shortcut works, but it has no mouse buttons and no single modifier keys,
    it always keeps the keys from the app in front, and it tells of no other key. A new shortcut is recorded only
-   while the window of Rizzy Deck has the keyboard.
+   while the window of Rizzy Deck has the keyboard, and not if the desktop has given its keys to something: then
+   that runs instead. Most Linux key maps call F13 to F18 and F20 to F23 something else, so look for these names
+   in the desktop's settings: Tools, Launch 5 to 9, Microphone Mute, Touchpad Toggle, On and Off. KDE opens System
+   Settings with F13 from the start, and mutes the microphone and switches the touchpad with F20 to F23. Take the
+   key away there first, under Keyboard, Shortcuts; the field says so when another window takes the keyboard. The
+   desktop does not tell F20 from a microphone key, so that key is recorded as F20.
 8. The microphone key of the desktop, its applet and the command of Rizzy Deck all switch the same mute, and
    so may a button on the microphone. Rizzy Deck Microphone shows as muted, and lets everything but the voices
    through. Windows and macOS have no such device: there the mute of Rizzy Deck mutes your real microphone, and
@@ -297,17 +303,21 @@ has to be tried first.
 The **Diagnostics** page of the app shows what works on the computer it runs on, what is missing, and the
 command that adds it.
 
-### A shortcut while Ctrl, Shift or Alt is held
+### A shortcut while Ctrl, Shift, Alt or Super is held
 
 A desktop runs a shortcut on F13 only if nothing else is held, so it does nothing while a game has you hold Ctrl.
-"Also with Ctrl, Shift or Alt held" lets it work with every mix of the three. It is below the shortcut of a
-macro, a sound and a radial menu; on the Shortcuts page, the arrow beside the shortcut of a command opens it. The
-game goes on to get Ctrl, Shift and Alt as before. Only F13 is kept from it. Nothing of this was tried on a real
-desktop yet.
+"Also with Ctrl, Shift, Alt or Super held" lets it work with every mix of the four; the last one is Win on
+Windows and Command on macOS. It is below the shortcut of a macro, a sound and a radial menu; on the Shortcuts
+page, the arrow beside the shortcut of a command opens it. The game goes on to get Ctrl, Shift and Alt as before,
+and Super as far as the desktop passes it on. Only F13 is kept from it. Nothing of this was tried on a real desktop
+yet.
 
 - It is offered for F1 to F24, media and launch keys, alone or with modifiers of their own. Mouse buttons work
-  with more held anyway. The Super key stays with the desktop, and so do Alt+F4 and, on Linux, Ctrl+Alt with F1 to
-  F12.
+  with more held anyway.
+- Some mixes are left out, and the option names them: Alt+F4; on Linux, Ctrl+Alt with F1 to F12; on Linux and
+  Windows, Shift+Super with F23 and Ctrl+Super with F24, which the Copilot key and the touchpad key of many laptops
+  send, and on Linux Ctrl+Super with F21, which the usual key map makes of the latter; on macOS, Command+F5 and
+  Option+Command+F5.
 - It is on from the start for a newly recorded lone F13 to F24, except on GNOME and Hyprland. It is off for every
   shortcut that you already have.
 - A shortcut with exactly these keys goes first: with F13 for one macro and Ctrl+F13 for another, each runs its
@@ -316,14 +326,15 @@ desktop yet.
 | System | How it works |
 |---|---|
 | KDE (Wayland) | All combinations are keys of the one entry in KDE's shortcut settings, which lists them. Nothing is asked. One that you remove there stays away until you switch the option off and on |
-| GNOME (Wayland) | Each combination is a shortcut of its own, which GNOME lists and asks about: 8 for F13. If you press or let go of a modifier while you hold the key, GNOME may not report that you let go of the key; press it again to end the hold. If the shortcut does something once, that next press may do nothing |
+| GNOME (Wayland) | Each combination is a shortcut of its own, which GNOME lists and asks about: 16 for F13. If the option was on before Super was a part of it, GNOME asks about the 8 new ones. If you press or let go of a modifier while you hold the key, GNOME may not report that you let go of the key; press it again to end the hold. If the shortcut does something once, that next press may do nothing |
 | Hyprland | Only its own configuration can do it. The switch is replaced by a line to copy |
 | Sway and other wlroots desktops | Not offered: they have no shortcuts of ours |
 | X11, Windows, macOS | Each combination is registered. On X11 the app in front gets no other key while you hold a shortcut, as without the option |
 
 If another program has one of the combinations, the others work, and the shortcut says which one does not.
 
-What a macro presses combines with what you hold: if it presses M while you hold Ctrl, the app gets Ctrl+M.
+What a macro presses combines with what you hold: if it presses M while you hold Ctrl, the app gets Ctrl+M. With
+Super held, the desktop may take it instead: Super+L locks the screen on many.
 
 ### Keys that are also a shortcut
 
@@ -684,6 +695,22 @@ Which language a text is in comes from the frequencies of words and letters in t
 [Tatoeba](https://tatoeba.org) (CC BY 2.0 FR), and the names and languages of keyboard layouts from
 [xkeyboard-config](https://www.freedesktop.org/wiki/Software/XKeyboardConfig/). Their licenses are in
 [crates/deck-layout/data](crates/deck-layout/data), and the packages install them, too.
+
+## Credits and notices
+
+Song recognition has no page in the program yet, and the program is still built without the part that asks
+Shazam. The code for it is in [crates/deck-songs](crates/deck-songs).
+
+- It uses the service of Shazam. Rizzy Deck is not affiliated with or endorsed by Shazam or Apple. Shazam is a
+  trademark of Apple Inc.
+- The code is this project's own. The description of the method that it was written from was made from:
+  - "An Industrial-Strength Audio Search Algorithm" by Avery Li-Chun Wang (2003)
+  - [shazam-for-real](https://github.com/AlekseyMartynov/shazam-for-real) by AlekseyMartynov (ISC license)
+  - [shazamio-core](https://github.com/shazamio/shazamio-core) and
+    [ShazamIO](https://github.com/shazamio/ShazamIO) (MIT license)
+
+The full notice, with what was taken from each, is
+[crates/deck-songs/data/NOTICE.txt](crates/deck-songs/data/NOTICE.txt).
 
 ## License
 

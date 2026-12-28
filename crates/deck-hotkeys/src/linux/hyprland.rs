@@ -166,8 +166,8 @@ mod tests {
             panic!("they are known");
         };
         // The answer does not say whether the bind ignores the modifiers.
-        assert!(known.len() == 9 && known[0] == f13 && known[8] == letter);
-        assert_eq!(known[1..8], f13.with_more_modifiers());
+        assert!(known.len() == 17 && known[0] == f13 && known[16] == letter);
+        assert_eq!(known[1..16], f13.with_more_modifiers());
         assert_eq!(keys("app:macros:b"), Keys::Unknown, "it starts a program");
         assert_eq!(keys("app:macros:c"), Keys::Unknown);
     }

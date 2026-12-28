@@ -12,6 +12,7 @@
 //! | [`song`] | What is known about a recognized song |
 //! | [`providers`] | The sites a song can be opened on: the built-in ones, the user's, and the addresses they make |
 //! | [`history`] | The recognized songs, in memory and on the disk |
+//! | [`notice`] | Who is credited for the recognition, in short and in full |
 //! | [`settings`] | The `[songs]` section of the settings, and every change of the list of providers |
 //!
 //! What somebody listens to is private. No log line, error or `Debug` output of this crate has a
@@ -25,6 +26,7 @@ pub mod fake;
 pub mod fingerprint;
 pub mod history;
 pub mod limits;
+pub mod notice;
 pub mod providers;
 pub mod sample;
 pub mod service;
@@ -37,6 +39,7 @@ pub mod song;
 pub use fingerprint::Signature;
 pub use history::{EntryId, History, HistoryEntry, HistoryError, Opened, RemovedEntry};
 pub use limits::Limits;
+pub use notice::{NOTICE, NOTICE_FILE, NOTICE_SUMMARY};
 pub use providers::{Listed, MusicProvider, Origin, ProviderError};
 pub use sample::Sample;
 pub use service::{Answer, CancelToken, Ids, RecognitionService, ServiceError};

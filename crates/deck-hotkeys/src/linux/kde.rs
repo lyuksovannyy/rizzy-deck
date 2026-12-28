@@ -972,6 +972,20 @@ mod tests {
         assert_eq!(left, (list(&[F13 | CTRL]), list(&[F13, F13 | SHIFT])));
     }
 
+    /// The entry is from a version of the app that did not count Meta among the modifiers.
+    #[test]
+    fn an_entry_without_meta_gets_what_is_new() {
+        const META: i32 = 0x1000_0000;
+        const OLD: [i32; 3] = [F13, F13 | CTRL, F13 | SHIFT];
+        const NEW: [i32; 4] = [F13, F13 | CTRL, F13 | SHIFT, F13 | META];
+        let extras = &NEW[1..];
+        assert_eq!(settle(extras, &OLD, &OLD, &[]), (list(&NEW), list(&NEW)));
+        // What the user had removed there stays away.
+        let (raw, default) = settle(extras, &[F13, F13 | SHIFT], &OLD, &[]);
+        assert_eq!(raw, list(&[F13, F13 | SHIFT, F13 | META]));
+        assert_eq!(default, list(&NEW));
+    }
+
     #[test]
     fn what_an_interruption_left_is_not_the_users_doing() {
         const ALL: [i32; 3] = [F13, F13 | CTRL, F13 | SHIFT];

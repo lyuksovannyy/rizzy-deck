@@ -1,6 +1,6 @@
 use super::{Switch, icon};
 use crate::pages::shortcuts::Advice;
-use crate::services::{BindingId, Combinations, Services};
+use crate::services::{BindingId, Combinations, Services, shortcut_names};
 use crate::theme::{ActiveTokens as _, u};
 use deck_core::platform::Platform;
 use deck_core::shortcut::Shortcut;
@@ -13,8 +13,9 @@ type ChangeHandler = Box<dyn Fn(&bool, &mut Window, &mut App)>;
 /// The modifiers in a sentence.
 pub(crate) const fn modifiers(platform: Platform) -> &'static str {
     match platform {
-        Platform::MacOs => "Control, Shift or Option",
-        Platform::Linux | Platform::Windows => "Ctrl, Shift or Alt",
+        Platform::MacOs => "Control, Shift, Option or Command",
+        Platform::Linux => "Ctrl, Shift, Alt or Super",
+        Platform::Windows => "Ctrl, Shift, Alt or Win",
     }
 }
 
@@ -40,8 +41,8 @@ enum Content {
     ByHand(String),
 }
 
-/// The option of a shortcut to work also while Ctrl, Shift or Alt are held, for below its field. What
-/// it shows depends on the keys and on the system.
+/// The option of a shortcut to work also while Ctrl, Shift, Alt or Meta are held, for below its field.
+/// What it shows depends on the keys and on the system.
 #[derive(IntoElement)]
 pub struct MoreModifiers {
     content: Content,
@@ -142,6 +143,11 @@ fn about(
     if is_on && let Some(others) = found.others() {
         add(others);
     }
+    let (left_out, is_one) = shortcut_names(shortcut.more_modifiers_left_out().into_iter());
+    if !left_out.is_empty() {
+        let which = if is_one { "that" } else { "those" };
+        add(format!("Not as {left_out}: the system keeps {which}."));
+    }
     if how == How::Listed {
         let count = 1 + shortcut.with_more_modifiers().len();
         add(format!(
@@ -190,8 +196,10 @@ impl RenderOnce for MoreModifiers {
                 quiet(text.clone()).child(text).into_any_element()
             }
             Content::ByHand(line) => {
-                let text = "Hyprland decides in its own configuration whether it also works with Ctrl, \
-                            Shift or Alt held. This line does it:";
+                let text = format!(
+                    "Hyprland decides in its own configuration whether it also works with {more} held. \
+                     This line does it:"
+                );
                 let advice = format!("{text}\n    {line}");
                 div()
                     .id("more-modifiers-by-hand")
@@ -271,7 +279,7 @@ mod tests {
         let (text, _) = say(false, How::Quiet, Some(None), &fine);
         assert!(text.starts_with("Does not start while you hold"), "{text}");
         let (text, _) = say(true, How::Listed, Some(None), &fine);
-        assert!(text.contains("on its own: 8 for F13."), "{text}");
+        assert!(text.contains("on its own: 16 for F13."), "{text}");
         assert!(text.ends_with("Press F13 again to end it."), "{text}");
         // What runs once, too: the press after it is taken for a part of the one before.
         let (text, _) = say(true, How::Listed, None, &fine);
@@ -290,6 +298,36 @@ mod tests {
         assert!(text.contains("Pass the keys on"), "{text}");
         let (text, _) = say(true, How::Quiet, Some(Some(true)), &grabbed);
         assert!(!text.contains("no other keys"), "{text}");
+    }
+
+    #[test]
+    fn the_modifiers_have_the_names_of_the_system() {
+        for platform in [Platform::Linux, Platform::Windows, Platform::MacOs] {
+            let text = modifiers(platform);
+            let meta = match platform {
+                Platform::Linux => "Super",
+                Platform::Windows => "Win",
+                Platform::MacOs => "Command",
+            };
+            assert!(text.ends_with(&format!(" or {meta}")), "{text}");
+        }
+        let (text, _) = say(true, How::Listed, None, &Combinations::default());
+        let more = modifiers(Platform::current());
+        assert!(text.contains(&format!("let go of {more} while")), "{text}");
+    }
+
+    #[test]
+    fn it_says_which_keys_the_system_keeps() {
+        let of = |keys: &str| {
+            let fine = Combinations::default();
+            about(keys.parse().unwrap(), false, How::Quiet, None, &fine).0
+        };
+        assert!(!of("F13").contains("keeps"));
+        let closes: Shortcut = "Alt+F4".parse().unwrap();
+        let closes = closes.display_for(Platform::current());
+        let text = of("F4");
+        assert!(text.contains(&format!("Not as {closes}")), "{text}");
+        assert!(text.contains(": the system keeps th"), "{text}");
     }
 
     #[test]
