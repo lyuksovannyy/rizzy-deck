@@ -15,17 +15,20 @@ use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 /// How often to look whether the child exited, and the most a timeout is late.
 const POLL: Duration = Duration::from_millis(50);
 /// How long a child may take to stop by itself.
 const STOP_GRACE: Duration = Duration::from_millis(500);
+/// How long to try again while a program is being written, as during its update.
+const BUSY: Duration = Duration::from_secs(1);
 /// How long to wait for output after the child exited. A background service it started may keep the
 /// pipe open forever.
 const DRAIN: Duration = Duration::from_millis(300);
 /// The same if the service keeps writing. The child's own output was in the pipe when it exited, and
-/// reading that takes no time, so whatever comes this late is not part of the answer.
+/// reading that takes no time once the reader runs, so whatever comes this late is not part of the answer.
 const DRAIN_MAX: Duration = Duration::from_secs(1);
 /// How long a child may linger after its final message.
 const LINGER: Duration = Duration::from_secs(3);
@@ -86,7 +89,7 @@ pub(crate) fn run(
     if let Some(dir) = &program.dir {
         command.current_dir(dir);
     }
-    let (mut child, tree) = deck_process::spawn(&mut command).map_err(local)?;
+    let (mut child, tree) = spawn(&mut command).map_err(local)?;
     let tree = Arc::new(tree);
     let mut running = Running {
         tree: tree.clone(),
@@ -125,14 +128,19 @@ pub(crate) fn run(
         })?;
     }
     let (sender, chunks) = flume::bounded::<Vec<u8>>(64);
-    if let Some(mut pipe) = running.child.stdout.take() {
+    let is_reading = Arc::new(AtomicBool::new(false));
+    if let Some(pipe) = running.child.stdout.take() {
+        let mut pipe = Noted {
+            pipe,
+            is_reading: is_reading.clone(),
+        };
         spawn_thread("ai-stdout", move || {
             read_chunks(&mut pipe, |chunk| sender.send(chunk.to_vec()).is_ok());
         })?;
     }
 
     let mut last_output = Instant::now();
-    let mut exited: Option<Instant> = None;
+    let mut drain: Option<Drain> = None;
     let mut finished: Option<Instant> = None;
     let mut output_open = true;
     loop {
@@ -144,6 +152,9 @@ pub(crate) fn run(
             match chunks.recv_timeout(POLL) {
                 Ok(chunk) => {
                     last_output = Instant::now();
+                    if let Some(drain) = &mut drain {
+                        drain.has_read(last_output);
+                    }
                     if on_output(&chunk) && finished.is_none() {
                         finished = Some(last_output);
                     }
@@ -151,17 +162,18 @@ pub(crate) fn run(
                 Err(flume::RecvTimeoutError::Timeout) => {}
                 Err(flume::RecvTimeoutError::Disconnected) => output_open = false,
             }
-        } else if exited.is_none() {
+        } else if drain.is_none() {
             std::thread::sleep(Duration::from_millis(5));
         }
         let now = Instant::now();
-        if exited.is_none() && tree.has_exited(running.child) {
-            exited = Some(now);
+        if drain.is_none() && tree.has_exited(running.child) {
+            drain = Some(Drain::default());
         }
-        if let Some(exited) = exited {
+        if let Some(drain) = &mut drain {
             // No other limit is needed here, and the total one would turn an answer that is
             // complete into an error.
-            if !output_open || now - exited.max(last_output) > DRAIN || now - exited > DRAIN_MAX {
+            let is_waiting = is_reading.load(Ordering::Acquire) && chunks.is_empty();
+            if !output_open || drain.is_over(now, is_waiting) {
                 break;
             }
             continue;
@@ -202,6 +214,68 @@ pub(crate) fn run(
         code: status.code(),
         stderr: error_summary(&stderr),
     })
+}
+
+/// Starts it, and waits a little if somebody still has its file open for writing. That may also be a process that
+/// was started while the file was written, for the moment until it comes to its own program.
+fn spawn(command: &mut Command) -> std::io::Result<(Child, deck_process::Tree)> {
+    let until = Instant::now() + BUSY;
+    loop {
+        match deck_process::spawn(command) {
+            Err(error)
+                if error.kind() == std::io::ErrorKind::ExecutableFileBusy
+                    && Instant::now() < until =>
+            {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            result => return result,
+        }
+    }
+}
+
+/// How long the output of a child that exited is still waited for.
+///
+/// The time counts only from when the thread that reads it is seen at work: on a busy computer that may not have
+/// come to run yet, and all of the output is still in the pipe.
+#[derive(Default)]
+struct Drain {
+    /// When the reader was first seen at work after the exit.
+    since: Option<Instant>,
+    last: Option<Instant>,
+}
+
+impl Drain {
+    fn has_read(&mut self, now: Instant) {
+        self.since.get_or_insert(now);
+        self.last = Some(now);
+    }
+
+    /// `is_waiting` says that the reader waits for more, and everything it read was taken.
+    fn is_over(&mut self, now: Instant, is_waiting: bool) -> bool {
+        if is_waiting {
+            self.since.get_or_insert(now);
+        }
+        let Some(since) = self.since else {
+            return false;
+        };
+        let last = self.last.unwrap_or(since);
+        (is_waiting && now.duration_since(last) > DRAIN) || now.duration_since(since) > DRAIN_MAX
+    }
+}
+
+/// A pipe that tells whether someone waits for what comes out of it.
+struct Noted<P> {
+    pipe: P,
+    is_reading: Arc<AtomicBool>,
+}
+
+impl<P: Read> Read for Noted<P> {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        self.is_reading.store(true, Ordering::Release);
+        let result = self.pipe.read(buffer);
+        self.is_reading.store(false, Ordering::Release);
+        result
+    }
 }
 
 /// Stops the child if `run` returns early.
@@ -341,6 +415,33 @@ mod tests {
             collect(program, limits(0, 0)).1,
             Err(AiError::Local(_))
         ));
+    }
+
+    #[test]
+    fn output_is_waited_for_until_its_reader_had_a_chance() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        // The computer is busy, and the reader has not run yet.
+        let mut drain = Drain::default();
+        assert!(!drain.is_over(at(0), false));
+        assert!(!drain.is_over(at(5000), false));
+        drain.has_read(at(5010));
+        assert!(!drain.is_over(at(5020), true));
+        assert!(!drain.is_over(at(5300), true));
+        assert!(drain.is_over(at(5320), true));
+        // Nothing comes, as a service only has the pipe open.
+        let mut drain = Drain::default();
+        assert!(!drain.is_over(at(0), true));
+        assert!(!drain.is_over(at(290), true));
+        assert!(drain.is_over(at(310), true));
+        // A service goes on writing.
+        let mut drain = Drain::default();
+        for ms in (0..=1000).step_by(50) {
+            drain.has_read(at(ms));
+            assert!(!drain.is_over(at(ms), true), "{ms}");
+        }
+        drain.has_read(at(1050));
+        assert!(drain.is_over(at(1050), true));
     }
 
     #[test]

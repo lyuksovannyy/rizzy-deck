@@ -300,4 +300,26 @@ mod tests {
         version();
         assert_eq!(calls(), 3);
     }
+
+    /// Linux does not run a file that anyone has open for writing. That can be another process, which was started
+    /// while the file was written and has not come to its own program yet.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_program_that_is_being_written_is_waited_for() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let tool = dir.path().join("tool");
+        std::fs::write(&tool, "#!/bin/sh\necho tool 1.2.3\n").unwrap();
+        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let writer = std::fs::OpenOptions::new().append(true).open(&tool);
+        let writer = writer.unwrap();
+        let closing = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            drop(writer);
+        });
+        let detector = Detector::with_dirs([dir.path().to_owned()]);
+        let version = detector.detect_program("tool").unwrap().version;
+        assert_eq!(version.as_deref(), Some("1.2.3"));
+        closing.join().unwrap();
+    }
 }
