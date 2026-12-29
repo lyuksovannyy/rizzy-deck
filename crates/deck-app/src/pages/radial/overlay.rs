@@ -24,7 +24,7 @@ use crate::theme::Tokens;
 use deck_core::keys::MouseButton as DeckButton;
 use deck_radial::cursor::{Aim, Feel, Frame as Shapes, Shape};
 use deck_radial::geometry::keep_on_screen;
-use deck_radial::{Cursor, RadialMenu, Rect, SessionEvent};
+use deck_radial::{Cursor, RadialMenu, Rect, Screen, SessionEvent};
 use gpui_kit::*;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -67,7 +67,8 @@ pub(super) fn install(cx: &mut App) {
 
 fn follow(news: RadialNews, cx: &mut App) {
     match news {
-        RadialNews::Opened(menu) => {
+        RadialNews::Opened(mut menu) => {
+            menu.placement = on_a_screen(menu.placement, overlay::active_screen(cx));
             overlay::opens(Kind::Ring, cx);
             overlay::covers(Kind::Ring, cx);
             open(*menu, cx);
@@ -157,6 +158,17 @@ struct Frame {
     /// Whether that is where the pointer was when the menu opened.
     is_at_pointer: bool,
     is_click_through: bool,
+}
+
+/// Where nobody knew the pointer in time, the ring goes to the middle of the screen that the user is at.
+fn on_a_screen(placement: Placement, active: Option<Screen>) -> Placement {
+    match (&placement.center, &placement.screen) {
+        (None, None) => Placement {
+            screen: active,
+            ..placement
+        },
+        _ => placement,
+    }
 }
 
 /// The middle of the ring on the screen, seen from its corner, so that all of the ring is on it.
@@ -601,9 +613,9 @@ impl RenderOnce for Animated {
 
 #[cfg(test)]
 mod tests {
-    use super::{LINES, PAGE, center_on, is_at_pointer, notches};
+    use super::{LINES, PAGE, center_on, is_at_pointer, notches, on_a_screen};
     use crate::services::radial::Placement;
-    use deck_radial::Rect;
+    use deck_radial::{Rect, Screen};
     use gpui_kit::{ScrollDelta, point, px};
 
     #[test]
@@ -621,6 +633,25 @@ mod tests {
         assert_eq!(middle(at(2800.0, 300.0)), point(px(640.0), px(300.0)));
         assert_eq!(middle(at(2161.0, 719.0)), point(px(200.0), px(520.0)));
         assert_eq!(middle(Placement::default()), point(px(640.0), px(360.0)));
+    }
+
+    #[test]
+    fn without_a_pointer_the_ring_is_where_the_user_is() {
+        let screen = |name: &str| Screen {
+            name: name.into(),
+            bounds: Rect::new(0.0, 0.0, 800.0, 600.0),
+        };
+        let nowhere = Placement::default();
+        let active = || Some(screen("DP-2"));
+        let placed = on_a_screen(nowhere.clone(), active());
+        assert_eq!((placed.center, placed.screen), (None, active()));
+        assert_eq!(on_a_screen(nowhere.clone(), None), nowhere);
+        // What is known about the pointer is newer.
+        let known = Placement {
+            screen: Some(screen("DP-1")),
+            ..nowhere
+        };
+        assert_eq!(on_a_screen(known.clone(), active()), known);
     }
 
     #[test]

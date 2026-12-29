@@ -1,4 +1,4 @@
-// Reports the focused window of KWin to rizzy-deck. SERVICE, PATH and INTERFACE are filled in.
+// Reports the focused window of KWin to rizzy-deck, and the screen the user is at. SERVICE, PATH and INTERFACE are filled in.
 (function () {
     // Plasma 6 has the first name of each pair, Plasma 5 the second.
     var activated = workspace.windowActivated || workspace.clientActivated;
@@ -7,6 +7,10 @@
         "decorationPolicyChanged"];
     var current = null;
     var filled = "";
+    // What was told of the screen that KWin opens the next window on, and whether a move of the pointer is heard.
+    var told = "";
+    var hears = false;
+    var rest = null;
 
     function near(a, b) {
         return Math.abs(a - b) < 1;
@@ -72,6 +76,47 @@
         report();
     }
 
+    function tellScreen() {
+        try {
+            var screen = workspace.activeScreen;
+            // Plasma 5 has a number.
+            if (!screen || !screen.geometry) return;
+            var g = screen.geometry;
+            var now = [g.x, g.y, g.width, g.height, screen.name].join(",");
+            if (now === told) return;
+            told = now;
+            callDBus(SERVICE, PATH, INTERFACE, "Screen", now);
+        } catch (e) {}
+    }
+
+    function hear(wanted) {
+        if (wanted === hears) return;
+        hears = wanted;
+        if (wanted) workspace.cursorPosChanged.connect(moved);
+        else workspace.cursorPosChanged.disconnect(moved);
+    }
+
+    // A mouse may move thousands of times in a second, in the middle of a game. So this looks a moment after a
+    // move and hears nothing until then. With one screen there is nothing to hear.
+    function moved() {
+        hear(false);
+        rest.start();
+    }
+
+    function screensChanged() {
+        tellScreen();
+        hear(rest !== null && !rest.active && workspace.screens.length > 1);
+    }
+
+    if (typeof QTimer !== "undefined" && workspace.screens) {
+        rest = new QTimer();
+        rest.interval = 100;
+        rest.singleShot = true;
+        rest.timeout.connect(screensChanged);
+        workspace.screensChanged.connect(screensChanged);
+        screensChanged();
+    }
     activated.connect(activate);
+    activated.connect(tellScreen);
     activate(workspace.activeWindow === undefined ? workspace.activeClient : workspace.activeWindow);
 })();

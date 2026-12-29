@@ -95,7 +95,9 @@ pub use simulate::{
 };
 #[cfg(any(test, feature = "testing"))]
 pub use simulate::{Recorder, SimulatedEvent};
-pub use window::{FocusedWindow, WindowEvents, WindowKey, WindowWatcher, open as open_watcher};
+pub use window::{
+    ActiveScreen, FocusedWindow, WindowEvents, WindowKey, WindowWatcher, open as open_watcher,
+};
 
 /// Copies text from a process that has no focused window, which Wayland refuses to an ordinary
 /// client. Uses the data control protocol; the text stays until something else is copied or this

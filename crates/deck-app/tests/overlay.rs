@@ -3,6 +3,7 @@
 use deck_core::command::{Command, Invocation};
 use deck_core::keys::Key;
 use deck_core::shortcut::Trigger;
+use deck_input::ActiveScreen;
 use deck_radial::{Activation, MenuId, RadialItem, RadialMenu};
 use deck_songs::service::QUESTION_VERSION;
 use deck_songs::{SongSettings, fake};
@@ -14,7 +15,7 @@ use rizzy_deck::emoji::EmojiPicker;
 use rizzy_deck::pages::radial::overlay::OverlayView;
 use rizzy_deck::palette::PaletteView;
 use rizzy_deck::services::headless::{Headless, settle};
-use rizzy_deck::services::{RECOGNIZE, Request};
+use rizzy_deck::services::{Backends, RECOGNIZE, Request};
 use rizzy_deck::shell::{AreaPicker, MainWindow};
 use rizzy_deck::songs::SongView;
 use std::sync::Arc;
@@ -273,4 +274,24 @@ fn everything_closes_when_the_screen_locks(cx: &mut TestAppContext) {
     drop(stage.app);
     assert!(!lock.lock(), "nobody listens after the end");
     drop(folder);
+}
+
+#[test]
+fn the_active_screen_is_known_where_the_desktop_tells() {
+    let folder = tempfile::tempdir().unwrap();
+    let mut app = Headless::prepare(folder.path()).unwrap();
+    let desktop = app.desktop.clone();
+    assert_eq!(app.services.input.active_screen(), None, "not started");
+    let backends = Backends {
+        windows: Some(desktop.opener()),
+        ..app.backends()
+    };
+    app.run(backends).unwrap();
+    assert_eq!(app.services.input.active_screen(), None, "not told");
+    let screen = ActiveScreen {
+        name: "DP-2".into(),
+        area: (0.0, 0.0, 800.0, 600.0),
+    };
+    desktop.be_at(Some(screen.clone()));
+    assert_eq!(app.services.input.active_screen(), Some(screen));
 }

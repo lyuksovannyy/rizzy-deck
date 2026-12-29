@@ -10,7 +10,7 @@ use super::{
     song_window,
 };
 use crate::services::{OwnWindow, Services};
-use deck_radial::CloseReason;
+use deck_radial::{CloseReason, Rect, Screen};
 use gpui_kit::{App, Global};
 use stack::{Escape, Kind, Stack};
 
@@ -121,6 +121,17 @@ pub(crate) fn ring_closed(reason: CloseReason, cx: &mut App) {
         overlays(cx).stack.ring_cancelled(now);
     }
     closed(Kind::Ring, cx);
+}
+
+/// The screen that the user is at, if the desktop tells: nobody has to be asked, so nothing waits for it. Only KDE
+/// Plasma tells so far.
+pub(crate) fn active_screen(cx: &App) -> Option<Screen> {
+    let screen = Services::global(cx).input.active_screen()?;
+    let (x, y, width, height) = screen.area;
+    Some(Screen {
+        name: screen.name,
+        bounds: Rect::new(x, y, width, height),
+    })
 }
 
 fn uncovers(kind: Kind, cx: &mut App) {

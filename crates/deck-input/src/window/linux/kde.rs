@@ -4,7 +4,7 @@
 use super::with_process;
 use crate::display::Point;
 use crate::error::{InputError, Result};
-use crate::window::{FocusedWindow, Publisher, WindowEvents, WindowWatcher, events};
+use crate::window::{ActiveScreen, FocusedWindow, Publisher, WindowEvents, WindowWatcher, events};
 use parking_lot::{Condvar, Mutex};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -74,6 +74,8 @@ struct Shared {
 struct State {
     /// `None` until the first report.
     window: Option<Option<FocusedWindow>>,
+    /// `None` until the script has told it.
+    screen: Option<ActiveScreen>,
     listeners: Vec<Publisher>,
     /// KWin will not report any more.
     has_ended: bool,
@@ -94,6 +96,7 @@ impl Shared {
     fn end(&self) {
         let mut state = self.state.lock();
         state.window = Some(None);
+        state.screen = None;
         state.has_ended = true;
         state.listeners.clear();
         self.reported.notify_all();
@@ -109,6 +112,7 @@ impl Shared {
     ) -> bool {
         // Until the script reports, nobody knows which window has the keyboard.
         self.report(None);
+        self.state.lock().screen = None;
         if owner.is_empty() {
             return true;
         }
@@ -162,6 +166,26 @@ impl Receiver {
         });
         self.0.report(window);
     }
+
+    /// "0,0,2560,1440,DP-1"
+    fn screen(&self, screen: String) {
+        let screen = parse_screen(&screen);
+        if screen.is_none() {
+            log::debug!("KWin told of a screen in an unknown way");
+        }
+        self.0.state.lock().screen = screen;
+    }
+}
+
+fn parse_screen(text: &str) -> Option<ActiveScreen> {
+    let mut parts = text.splitn(5, ',');
+    let mut number = || -> Option<f64> {
+        let number: f64 = parts.next()?.parse().ok()?;
+        number.is_finite().then_some(number)
+    };
+    let area = (number()?, number()?, number()?, number()?);
+    let name = parts.next()?.to_owned();
+    Some(ActiveScreen { name, area })
 }
 
 /// The D-Bus object that a script of [`ask`] calls.
@@ -482,6 +506,17 @@ impl WindowWatcher for KdeWatcher {
         Ok(self.0.shared.state.lock().window.clone().flatten())
     }
 
+    fn active_screen(&self) -> Result<ActiveScreen> {
+        self.0.shared.check()?;
+        let screen = self.0.shared.state.lock().screen.clone();
+        screen.ok_or_else(|| {
+            InputError::unsupported(
+                "finding the active screen on KDE Plasma",
+                "this version of KWin has not told it; Plasma 6 does",
+            )
+        })
+    }
+
     fn watch(&self) -> Result<WindowEvents> {
         // The stream keeps the script alive, even after the watcher is dropped.
         let inner = self.0.clone();
@@ -552,6 +587,59 @@ mod tests {
         assert_eq!(focused("").0, None);
         let told = ["1", "0", ""].map(|told| report("{1}", told).fullscreen);
         assert_eq!(told, [Some(true), Some(false), None]);
+    }
+
+    #[test]
+    fn the_active_screen_is_kept_until_kwin_goes() {
+        let shared = Arc::new(Shared::default());
+        let receiver = Receiver(shared.clone());
+        let known = || shared.state.lock().screen.clone();
+        assert_eq!(known(), None);
+        receiver.screen("-1280,0,1280,720.5,DP-4, left".into());
+        let screen = ActiveScreen {
+            name: "DP-4, left".into(),
+            area: (-1280.0, 0.0, 1280.0, 720.5),
+        };
+        assert_eq!(known(), Some(screen));
+        receiver.screen("undefined,0,1,1,DP-1".into());
+        assert_eq!(known(), None);
+        receiver.screen("0,0,800,600,DP-1".into());
+        assert!(known().is_some());
+        assert!(shared.owner_changed("", &[], || Ok(())));
+        assert_eq!(known(), None, "another KWin has to tell it anew");
+    }
+
+    /// `DECK_TEST_KWIN="--output-count 2" tests/nested.sh cargo test -p deck-input --lib -- --ignored active_screen`
+    #[test]
+    #[ignore = "needs the KWin of tests/nested.sh with two outputs, and changes its active screen"]
+    fn the_active_screen_follows_the_user() {
+        if std::env::var_os("DECK_NESTED").is_none() {
+            panic!("not in the session of the user: run it through tests/nested.sh");
+        }
+        let watcher = KdeWatcher::open().unwrap();
+        // Told before the first window is, so there is nothing to wait for.
+        let first = watcher.active_screen().unwrap();
+        let mut seen = vec![first.clone()];
+        for _ in 0..2 {
+            let before = watcher.active_screen().unwrap();
+            // In KWin itself. No input is made.
+            let _: u32 =
+                ask("(workspace.slotSwitchToNextScreen(), workspace.cursorPosChanged(), 1)")
+                    .unwrap();
+            let started = std::time::Instant::now();
+            while watcher.active_screen().unwrap() == before {
+                assert!(
+                    started.elapsed() < Duration::from_secs(5),
+                    "still {before:?}"
+                );
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            println!("known after {:?}", started.elapsed());
+            seen.push(watcher.active_screen().unwrap());
+        }
+        println!("{seen:?}");
+        assert_ne!(seen[0], seen[1]);
+        assert_eq!(seen[0], seen[2]);
     }
 
     #[test]
