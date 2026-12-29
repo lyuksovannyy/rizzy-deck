@@ -35,8 +35,8 @@ mod session {
     use gpui_kit::*;
     use rizzy_deck::assets::Assets;
     use rizzy_deck::pages::radial::overlay::OverlayView;
-    use rizzy_deck::services::ExperimentalSettings;
     use rizzy_deck::services::headless::Headless;
+    use rizzy_deck::services::{ExperimentalSettings, Request};
     use rizzy_deck::shell::overlay::host::HostView;
     use std::io::BufRead as _;
     use std::path::{Path, PathBuf};
@@ -415,11 +415,46 @@ mod session {
             "the window below lost the keyboard {} times",
             below.lost.load(Ordering::SeqCst)
         );
+        next_in_line(app, kwin, cx).await;
         let before = cpu();
         pause(5000, cx).await;
         println!("processor time in 5 idle seconds: {} ms", cpu() - before);
         if has_surface {
             screens(app, menu, cx).await;
+        }
+    }
+
+    /// Who gets the keyboard when the window that has it closes. KWin must not take the surface for the next in line.
+    async fn next_in_line(app: &Arc<Headless>, kwin: &Kwin, cx: &mut AsyncApp) {
+        for request in [
+            Request::ShowPalette,
+            Request::ToggleClipboard,
+            Request::ToggleEmoji(Default::default()),
+        ] {
+            let what = format!("{request:?}");
+            app.services.request(request);
+            pause(700, cx).await;
+            let during = kwin.active();
+            app.services.request(Request::HideAll);
+            pause(500, cx).await;
+            println!(
+                "{what}: {during:?} has the keyboard, and then {:?}",
+                kwin.active()
+            );
+        }
+        for _ in 0..3 {
+            let second = Program::start();
+            pause(1200, cx).await;
+            let number = "workspace.stackingOrder.filter(w => name(w) == 'below').length";
+            let is_second = "workspace.activeWindow.pid";
+            let (there, pid) = (kwin.ask(number), kwin.ask(is_second));
+            let had_it = pid == second.child.id().to_string();
+            drop(second);
+            pause(500, cx).await;
+            println!(
+                "{there} programs, the new one has the keyboard: {had_it}; it ends, and then {:?} has it",
+                kwin.active()
+            );
         }
     }
 
