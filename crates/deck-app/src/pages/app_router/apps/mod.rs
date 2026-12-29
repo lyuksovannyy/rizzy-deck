@@ -1,6 +1,7 @@
 //! Which application plays where: what plays now and why it is there, and the devices that applications
 //! see, each with the rules that lead to it.
 
+mod cables;
 mod defaults;
 mod devices;
 mod rule_editor;
@@ -261,6 +262,8 @@ pub struct Apps {
     editor: Option<RuleEditor>,
     /// How many rules are beside each other.
     columns: usize,
+    /// The cable that the user is about to mark.
+    draft: cables::Draft,
     /// A rule that was removed a moment ago, and its place.
     removed: Option<Removed<(usize, RoutingRule)>>,
     scroll: ScrollHandle,
@@ -520,6 +523,7 @@ impl Apps {
             sections: HashMap::new(),
             editor: None,
             columns: 1,
+            draft: cables::Draft::default(),
             removed: None,
             scroll: ScrollHandle::new(),
             wanted: None,
@@ -1209,7 +1213,7 @@ mod tests {
     use core::prelude::v1::test;
     use deck_routing::{AppInfo, NodeClass, NodeState};
 
-    fn node(id: u64, name: &str, description: &str, class: NodeClass) -> Node {
+    pub(super) fn node(id: u64, name: &str, description: &str, class: NodeClass) -> Node {
         Node {
             id: NodeId(id),
             serial: id + 100,
@@ -1232,6 +1236,8 @@ mod tests {
             link_group: None,
             owner: None,
             priority: 0,
+            format: None,
+            driver_version: None,
         }
     }
 

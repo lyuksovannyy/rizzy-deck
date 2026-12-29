@@ -5,7 +5,7 @@ mod menu;
 #[path = "support/sound.rs"]
 mod sound;
 
-use deck_audio::{ChannelConfig, ChannelId, MixId};
+use deck_audio::{ChannelConfig, ChannelId, Endpoint, MixId, StreamState};
 use deck_core::command::{CommandError, Invocation};
 use deck_core::serde_json::{Value, json};
 use deck_dsp::{EffectConfig, EffectKind};
@@ -2837,6 +2837,66 @@ fn a_takeover_that_cannot_be_is_reported() {
     assert_eq!(obstacle(&app), None);
 }
 
+/// The delay stands beside each mix. A mark comes with repeated dropouts, and the details tell what to try.
+#[gpui_kit::test]
+fn a_device_that_breaks_up_is_marked_and_explained(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let mixer = open(folder.path(), cx);
+    let monitor = {
+        let page = mixer.page.read_with(cx, |page, _| page.channels().clone());
+        page.read_with(cx, |channels, cx| {
+            channels.masters()[0].read(cx).status().clone()
+        })
+    };
+    let stats = || {
+        let mixer = mixer.services().audio.mixer().unwrap();
+        mixer.stream_status(Endpoint::Mix(MixId::Monitor))
+    };
+    settle(cx, "the output", |_| {
+        matches!(stats().state, StreamState::Running { .. })
+    });
+    // Nobody looks at the page any more, so that only this test says how the device is doing.
+    let channels = mixer.page.read_with(cx, |page, _| page.channels().clone());
+    channels.update(cx, |channels, cx| channels.set_live(false, cx));
+    let mut status = stats();
+    let start = Instant::now();
+    let mut show = |cx: &mut TestAppContext, underruns: u64, second: u64| {
+        status.underruns = underruns;
+        let at = start + Duration::from_secs(second);
+        monitor.update(cx, |view, cx| view.show(&status, &[], at, cx));
+        act(cx, mixer.window, |_, _| {});
+        monitor.read_with(cx, |view, _| view.is_marked())
+    };
+    let before = stats().underruns;
+    assert!(!show(cx, before, 1000));
+    assert!(!show(cx, before + 2, 1001), "that may happen");
+    assert!(show(cx, before + 5, 1002));
+
+    let menus = Menus(mixer.window);
+    menus.take(cx, "master-monitor", "Device details");
+    let shown = |cx: &mut TestAppContext| {
+        let mut is_there = false;
+        act(cx, mixer.window, |window, _| {
+            is_there = window.try_find("device-details-content").is_some();
+        });
+        is_there
+    };
+    assert!(shown(cx));
+    let details = monitor.read_with(cx, |view, _| view.details()).unwrap();
+    assert!(
+        details.iter().any(|line| line.contains("5 times")),
+        "{details:?}"
+    );
+    assert!(
+        details
+            .iter()
+            .any(|line| line.starts_with("Format: 48000 Hz"))
+    );
+    press(cx, mixer.window, &["escape"]);
+    assert!(!shown(cx));
+    assert!(!show(cx, before + 5, 1070), "a minute without any");
+}
+
 #[gpui_kit::test]
 fn a_right_click_opens_what_can_be_done_with_a_channel(cx: &mut TestAppContext) {
     let folder = tempfile::tempdir().unwrap();
@@ -2870,13 +2930,18 @@ fn a_right_click_opens_what_can_be_done_with_a_channel(cx: &mut TestAppContext) 
     settle(cx, "the end of the channel", |_| place(&mixer).is_none());
 
     // The mixes. Only that of the monitor has more than its buttons.
-    let of_monitor = ["Effects", "Mute", "Solo silences the stream, too"];
+    let of_monitor = [
+        "Effects",
+        "Mute",
+        "Device details",
+        "Solo silences the stream, too",
+    ];
     menus.check(cx, "master-monitor", &of_monitor);
     for (id, mix) in [
         ("master-stream", MixId::Stream),
         ("master-microphone", MixId::Microphone),
     ] {
-        menus.check(cx, id, &of_monitor[..2]);
+        menus.check(cx, id, &of_monitor[..3]);
         let muted = || mixer.services().audio.config().unwrap().mix(mix).muted;
         for expected in [true, false] {
             menus.take(cx, id, "Mute");
@@ -2885,9 +2950,9 @@ fn a_right_click_opens_what_can_be_done_with_a_channel(cx: &mut TestAppContext) 
     }
     let scope = || mixer.services().audio.config().unwrap().solo_scope;
     let first = scope();
-    menus.take(cx, "master-monitor", of_monitor[2]);
+    menus.take(cx, "master-monitor", of_monitor[3]);
     assert_ne!(scope(), first);
-    menus.take(cx, "master-monitor", of_monitor[2]);
+    menus.take(cx, "master-monitor", of_monitor[3]);
     assert_eq!(scope(), first);
     menus.take(cx, "master-stream", "Effects");
     assert!(mixer.effects(cx).is_some());

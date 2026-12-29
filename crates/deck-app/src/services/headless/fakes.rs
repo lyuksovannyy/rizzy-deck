@@ -12,7 +12,7 @@ use deck_capture::{
 use deck_core::bus::Bus;
 use deck_core::flume::{self, Receiver, Sender};
 use deck_core::fs::{FsError, SetAside, load_json, save_json};
-use deck_core::media::{PixelFormat, SourceInfo, SourceKind, VideoFrame};
+use deck_core::media::{AudioFormat, PixelFormat, SourceInfo, SourceKind, VideoFrame};
 use deck_core::paths::Paths;
 use deck_macros::{ActionError, Exit, RunningProgram};
 use deck_media::trash::{Trash, TrashError, Trashed};
@@ -680,6 +680,8 @@ struct Sound {
     has_passes: bool,
     /// Applications can be sent to another device.
     can_move: bool,
+    /// Whether devices can be created.
+    can_create: bool,
     /// Those that do.
     passing: BTreeSet<NodeId>,
     /// See [`FakeSound::changes`].
@@ -815,6 +817,7 @@ impl FakeSound {
                 has_links,
                 has_passes: true,
                 can_move: true,
+                can_create: true,
                 passing: BTreeSet::new(),
                 changes: Vec::new(),
                 paused: Vec::new(),
@@ -844,6 +847,23 @@ impl FakeSound {
             }
         });
         lock(&self.state).has_links = true;
+    }
+
+    /// The system creates no devices, so that virtual cables are needed, as on Windows. Before the services
+    /// start.
+    pub fn forbid_devices(&self) {
+        lock(&self.state).can_create = false;
+    }
+
+    /// Lets a device run in a format, as Windows tells it with the device.
+    pub fn set_format(&self, device: NodeId, format: AudioFormat) {
+        // Fails only without the device.
+        let _ = self.edit(device, |node| node.format = Some(format));
+    }
+
+    /// Adds an output that no program of the deck has made.
+    pub fn plug_in_output(&self, name: &str, label: &str) -> NodeId {
+        self.add(name, label, NodeClass::Sink)
     }
 
     /// What applications play stays where it is, as on macOS before 14.6. Before the services start.
@@ -1055,6 +1075,8 @@ impl FakeSound {
             link_group: None,
             owner: None,
             priority: 0,
+            format: None,
+            driver_version: None,
         };
         let has_links = self.has_links();
         self.change(|graph| {
@@ -1117,13 +1139,13 @@ impl RoutingBackend for FakeSound {
     }
 
     fn capabilities(&self) -> Capabilities {
-        let (can_move, has_passes) = {
+        let (can_move, can_create, has_passes) = {
             let state = lock(&self.state);
-            (state.can_move, state.has_passes)
+            (state.can_move, state.can_create, state.has_passes)
         };
         Capabilities {
-            virtual_sinks: true,
-            virtual_sources: true,
+            virtual_sinks: can_create,
+            virtual_sources: can_create,
             move_playback: can_move,
             move_recording: true,
             stream_volume: true,
@@ -1154,6 +1176,13 @@ impl RoutingBackend for FakeSound {
     }
 
     fn create_device(&self, spec: &DeviceSpec) -> Result<VirtualDevice, RoutingError> {
+        if !lock(&self.state).can_create {
+            return Err(deck_core::platform::PlatformError::unsupported(
+                "this device",
+                "install a cable",
+            )
+            .into());
+        }
         self.note(format!("create {}", spec.name));
         let class = match spec.direction {
             Direction::Playback => NodeClass::Sink,

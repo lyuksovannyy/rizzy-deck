@@ -3,6 +3,7 @@
 mod catalog;
 mod catalog_view;
 pub mod channels;
+pub mod device_status;
 mod discord;
 pub(super) mod down;
 pub mod effects;

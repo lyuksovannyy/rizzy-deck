@@ -24,9 +24,11 @@ impl Owner {
             "ai.providers" | "ai.default_provider" | "ai.default_model" | "ai.system_prompt" => {
                 Self::AiProviders
             }
-            "routing.channels" | "routing.rules" | "routing.default_rules" | "routing.routes" => {
-                Self::AppRouter
-            }
+            "routing.channels"
+            | "routing.marked_cables"
+            | "routing.rules"
+            | "routing.default_rules"
+            | "routing.routes" => Self::AppRouter,
             "scan.languages" => Self::Scan,
             _ => return None,
         })
@@ -90,6 +92,7 @@ pub(super) fn summary(setting: &str, cx: &App) -> SharedString {
         "ai.default_model" => or(ai().default_model, "Provider's default"),
         "ai.system_prompt" => or(ai().system_prompt, "None"),
         "routing.channels" => count(routing().channels.len(), "channel"),
+        "routing.marked_cables" => count(routing().marked_cables.len(), "cable"),
         "routing.routes" => count(routing().routes.len(), "route"),
         "routing.rules" => count(routing().rules.len(), "rule"),
         "routing.default_rules" => {

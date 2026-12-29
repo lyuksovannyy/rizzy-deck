@@ -1,5 +1,6 @@
 //! The strip of a mix: how loud it is, and where it goes.
 
+use super::device_status::DeviceStatus;
 use super::level::{Fader, Scale, decibels, marks, parse_level};
 use super::meter::MeterView;
 use super::strip::{mix_icon, mix_name, mute_icon};
@@ -49,6 +50,7 @@ pub struct Master {
     mix: MixId,
     state: MasterState,
     meter: Entity<MeterView>,
+    status: Entity<DeviceStatus>,
     narrow: bool,
     /// The level that is being typed.
     typing: Option<Typing>,
@@ -74,6 +76,7 @@ impl Master {
             mix,
             state,
             meter: cx.new(|_| MeterView::new(axis_of(narrow))),
+            status: cx.new(|_| DeviceStatus::new(Endpoint::Mix(mix), true)),
             narrow,
             typing: None,
             focus: cx.focus_handle(),
@@ -89,6 +92,11 @@ impl Master {
     /// The meter, to be fed.
     pub fn meter(&self) -> &Entity<MeterView> {
         &self.meter
+    }
+
+    /// How its device is doing, to be asked for.
+    pub fn status(&self) -> &Entity<DeviceStatus> {
+        &self.status
     }
 
     /// Shows another state.
@@ -245,7 +253,8 @@ impl Master {
             .item(does(this, PopupMenuItem::new("Effects"), |_, _, cx| {
                 cx.emit(OpenEffects);
             }))
-            .item(does(this, mute, |this, _, cx| this.toggle_mute(cx)));
+            .item(does(this, mute, |this, _, cx| this.toggle_mute(cx)))
+            .item(DeviceStatus::menu_item(&master.status, cx));
         if master.mix != MixId::Monitor {
             return menu;
         }
@@ -374,11 +383,15 @@ impl Master {
             .child(
                 div()
                     .px(u(4.0))
-                    .child(div().h(u(24.0)).flex().items_center().child(icon(
-                        mix_icon(self.mix),
-                        16.0,
-                        tokens.text_secondary,
-                    )))
+                    .child(
+                        div()
+                            .h(u(24.0))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(icon(mix_icon(self.mix), 16.0, tokens.text_secondary))
+                            .child(self.status.clone()),
+                    )
                     .child(self.title(cx)),
             )
             // As high as the head of a strip, so that all faders stand on one line.
@@ -429,6 +442,7 @@ impl Master {
                     .gap(u(8.0))
                     .child(self.title(cx).w(u(80.0)).flex_none())
                     .child(div().flex_1().min_w_0().child(self.output(cx)))
+                    .child(self.status.clone())
                     .child(self.effects_button(cx))
                     .children(self.menu_button(cx)),
             )

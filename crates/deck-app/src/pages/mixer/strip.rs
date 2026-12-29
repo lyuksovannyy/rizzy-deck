@@ -1,5 +1,6 @@
 //! The strip of one channel: its level, its two faders, and everything that belongs to it.
 
+use super::device_status::DeviceStatus;
 use super::level::{Fader, Scale, THICKNESS, decibels, parse_level};
 use super::meter::MeterView;
 use super::strip_parts::{
@@ -208,6 +209,7 @@ pub struct Strip {
     meter: Entity<MeterView>,
     /// What others get of the soundboard, which has a sound of its own for them.
     others_meter: Option<Entity<MeterView>>,
+    status: Entity<DeviceStatus>,
     focus: FocusHandle,
     narrow: bool,
     /// A level that is being typed.
@@ -273,6 +275,7 @@ impl Strip {
             services: Services::global(cx).clone(),
             others_meter: (state.is_soundboard())
                 .then(|| cx.new(|_| MeterView::new(axis_of(narrow)))),
+            status: cx.new(|_| DeviceStatus::new(Endpoint::Channel(state.config.id), false)),
             state,
             meter: cx.new(|_| MeterView::new(axis_of(narrow))),
             focus: cx.focus_handle().tab_stop(true),
@@ -301,6 +304,11 @@ impl Strip {
     /// The meter, to be fed.
     pub fn meter(&self) -> &Entity<MeterView> {
         &self.meter
+    }
+
+    /// How its device is doing, to be asked for.
+    pub fn status(&self) -> &Entity<DeviceStatus> {
+        &self.status
     }
 
     /// The one for what others get, if that is another sound.
@@ -712,6 +720,13 @@ impl Strip {
                     },
                 )
             });
+        let menu = menu.when(
+            matches!(config.source, SourceConfig::Device { .. }),
+            |menu| {
+                let item = DeviceStatus::menu_item(&this.read(cx).status, cx);
+                menu.item(item.icon(icon("info", 14.0, quiet)))
+            },
+        );
         let menu = look_items(this, None, menu, window, cx)
             .separator()
             .item(does(this, effects, |_, _, cx| {
@@ -896,6 +911,7 @@ impl Strip {
                 div()
                     .flex()
                     .items_center()
+                    .child(self.status.clone())
                     .child(self.voice_button(cx))
                     .child(self.menu_button(cx)),
                 self.title(cx),
@@ -1026,6 +1042,7 @@ impl Strip {
                                     .child(self.source_line(cx).flex_1()),
                             }),
                     )
+                    .child(self.status.clone())
                     .child(self.link_button(cx))
                     .child(self.microphone_button(cx))
                     .child(self.solo_button(cx))

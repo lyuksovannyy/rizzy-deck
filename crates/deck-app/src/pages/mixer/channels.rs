@@ -1,5 +1,6 @@
 //! The mixes, and beside them all channels, which scroll while the mixes stay.
 
+use super::device_status::cable_ends;
 use super::discord;
 use super::master::{self, Master, MasterState, OpenEffects, stream_of};
 use super::meter::MeterView;
@@ -25,7 +26,7 @@ use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// The height that the mixes and the channels have together, in design pixels, below which the mixes
 /// scroll with the channels where they lie above them. In a higher one a whole channel fits below them, and
@@ -34,6 +35,8 @@ const LOW_BELOW: f32 = 400.0;
 /// The space between the mixes and the channels, in design pixels, with a line on either side of it. Both
 /// may have a "Microphone", and these are next to each other.
 const GAP: f32 = 4.0;
+/// How often the devices are asked how they are doing.
+const LOOK_AGAIN: Duration = Duration::from_secs(1);
 
 /// The user wants to see the effects of a channel or a mix.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -93,6 +96,8 @@ pub struct Channels {
     live: bool,
     /// Reads the levels meanwhile.
     levels: Option<Task<()>>,
+    /// Asks how the devices are doing while somebody looks.
+    watch: Option<Task<()>>,
     /// How often it was drawn, for tests and measurements.
     pub renders: usize,
 }
@@ -130,6 +135,7 @@ impl Channels {
             scroll: ScrollHandle::new(),
             live: false,
             levels: None,
+            watch: None,
             renders: 0,
         };
         this.refresh(cx);
@@ -202,6 +208,16 @@ impl Channels {
             router.update(cx, |router, cx| router.set_live(live, cx));
         }
         if !live {
+            self.watch = None;
+        } else if self.watch.is_none() {
+            self.watch = Some(cx.spawn(async move |this, cx| {
+                // Until the page is gone.
+                while this.update(cx, |this, cx| this.look_at_devices(cx)).is_ok() {
+                    cx.background_executor().timer(LOOK_AGAIN).await;
+                }
+            }));
+        }
+        if !live {
             self.levels = None;
         } else if self.levels.is_none() {
             let levels = self.services.audio.subscribe_meters();
@@ -240,6 +256,21 @@ impl Channels {
         }
     }
 
+    /// Asks how the devices are doing. Only what looks different is drawn again.
+    fn look_at_devices(&self, cx: &mut Context<Self>) {
+        let mixer = self.services.audio.mixer().ok();
+        let cables = cable_ends(&self.services);
+        let strips = self.strips.iter().map(|strip| strip.read(cx).status());
+        let masters = self.masters.iter().map(|master| master.read(cx).status());
+        let all: Vec<_> = strips.chain(masters).cloned().collect();
+        let now = Instant::now();
+        for status in all {
+            status.update(cx, |status, cx| {
+                status.look(mixer.as_ref(), &cables, now, cx);
+            });
+        }
+    }
+
     /// Reads the mixer again.
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
         let config = self.services.audio.config().unwrap_or_default();
@@ -253,6 +284,9 @@ impl Channels {
                 solo_scope: config.solo_scope,
             };
             view.update(cx, |view, cx| view.set_state(state, cx));
+        }
+        if self.live {
+            self.look_at_devices(cx);
         }
     }
 

@@ -7,8 +7,9 @@ mod menu;
 mod sound;
 
 use deck_core::command::Invocation;
+use deck_core::media::AudioFormat;
 use deck_routing::{
-    AppRef, AudioRoute, DeckSound, DeviceRef, RouteDestination, RouteDevice, RouteSource,
+    AppRef, AudioRoute, CablePair, DeckSound, DeviceRef, RouteDestination, RouteDevice, RouteSource,
 };
 use deck_routing::{
     DefaultRules, Direction, MatchField, RouteMode, RoutingConfig, RoutingRule, RuleOwner,
@@ -1332,4 +1333,69 @@ fn what_an_older_version_saved_works_on(cx: &mut TestAppContext) {
         assert_eq!(row.label(), Some("Celeste to Discord"));
         assert_eq!(row.focused(), Some(true));
     });
+}
+
+/// Windows: devices come from cables only. One that the program does not know is marked by its two ends.
+#[gpui_kit::test]
+fn a_pair_is_marked_as_a_cable_and_used(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let stage = Stage::open_with(cx, folder.path(), |sound| {
+        sound.forbid_devices();
+        let play = sound.plug_in_output("play", "Play");
+        sound.set_format(play, AudioFormat::new(44_100, 2));
+        sound.plug_in_microphone("record", "Record");
+    });
+    let alone = |config: &mut RoutingConfig| {
+        config.default_rules.enabled = Some(false);
+        config.channels.clear();
+    };
+    stage.services().settings.update(alone).unwrap();
+    stage.go_to(cx, "apps");
+    cx.simulate_window_resize(stage.window, size(px(1080.0), px(2400.0)));
+    stage.wait_for(cx, "missing-cables");
+    let menus = Menus(stage.window);
+    let click = |cx: &mut TestAppContext, id: &'static str| {
+        stage.act(cx, |window, cx| window.click(id, cx));
+    };
+    // Nothing is marked before both ends are chosen.
+    click(cx, "mark-cable");
+    click(cx, "cable-output");
+    menus.choose(cx, "Play");
+    click(cx, "mark-cable");
+    assert_eq!(stage.config().marked_cables, []);
+    click(cx, "cable-input");
+    menus.choose(cx, "Record");
+    click(cx, "mark-cable");
+    let pair = CablePair {
+        output: "Play".into(),
+        input: "Record".into(),
+    };
+    assert_eq!(stage.config().marked_cables, [pair]);
+    let microphone = |direction| {
+        let node = (stage.services().routing).resolve(&DeviceRef::Microphone, direction);
+        node.map(|node| node.name)
+    };
+    settle(cx, "the microphone", |_| {
+        microphone(Direction::Playback).as_deref() == Some("play")
+            && microphone(Direction::Recording).as_deref() == Some("record")
+    });
+
+    // One is there and two are needed.
+    assert!(stage.shows(cx, "missing-cables"));
+    let entry = ("marked-cable-entry", 0_usize);
+    menus.check(cx, entry, &["Remove mark"]);
+    menus.take(cx, entry, "Remove mark");
+    assert_eq!(stage.config().marked_cables, []);
+    settle(cx, "the end of the microphone", |_| {
+        microphone(Direction::Playback).is_none()
+    });
+}
+
+/// Where the system creates the devices, nobody needs to know of cables.
+#[gpui_kit::test]
+fn cables_are_not_shown_where_they_are_not_needed(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let apps = Apps::open(cx, folder.path(), Vec::new());
+    assert!(!apps.stage.shows(cx, "missing-cables"));
+    assert!(!apps.stage.shows(cx, "mark-cable"));
 }

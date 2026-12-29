@@ -6,7 +6,7 @@ use crate::pages::mixer::widgets::{note, problem_row, text_button};
 use crate::theme::radius;
 use crate::ui::{ICON_GAP, ROW_INSET, RevealOnTab as _, confirm, icon};
 use deck_audio::{ChannelId, MixId};
-use deck_routing::{DEFAULT_NAMESPACE, VirtualCable, detect_cables};
+use deck_routing::{DEFAULT_NAMESPACE, VirtualCable};
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::switch::Switch;
 use gpui_kit::prelude::FluentBuilder as _;
@@ -746,6 +746,9 @@ impl Apps {
         let subtitle = match node {
             // The problem stands below, where it has room.
             _ if problem.is_some() => String::new(),
+            Some(node) if !can_create && self.is_converted(node) => {
+                format!("Uses {}, which converts the sound: see below", node.label())
+            }
             Some(node) if !can_create => format!("Uses {}", node.label()),
             Some(_) => purpose.to_owned(),
             None if wanted && !can_create => "No device chosen".to_owned(),
@@ -909,7 +912,7 @@ impl Apps {
     ) -> PopupMenu {
         let view = this.read(cx);
         let (graph, current) = (&view.known.graph, view.installed(device));
-        let cables = detect_cables(graph);
+        let cables = view.config.cables(graph);
         let choose = |name: SharedString, choice: Option<String>| {
             let device = device.clone();
             let source = choice
@@ -1227,6 +1230,7 @@ impl Apps {
         if !enabled {
             return (rows, places);
         }
+        rows.extend(self.render_cables(cx));
         if let Some(capabilities) = &self.known.capabilities {
             rows.extend(capabilities.notes.iter().map(|text| {
                 note(text.clone(), cx)
