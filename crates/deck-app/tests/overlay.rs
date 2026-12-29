@@ -241,3 +241,36 @@ fn a_card_that_opens_ends_the_ring(cx: &mut TestAppContext) {
     stage.escape_in("clipboard");
     stage.until(&[]);
 }
+
+#[gpui_kit::test]
+fn everything_closes_when_the_screen_locks(cx: &mut TestAppContext) {
+    let mut stage = Test::new(cx);
+    let gate = stage.app.songs.hold();
+    let lock = stage.app.lock.clone();
+    settle(stage.cx, "listening to the lock screen", |_| lock.lock());
+    stage.until(&[]);
+
+    stage.ask(Request::ShowWindow);
+    stage.recognize();
+    stage.until(&["main", "song"]);
+    stage.ask(Request::ToggleClipboard);
+    stage.until(&["clipboard", "main", "song"]);
+    stage.open_ring();
+    stage.until(&["clipboard", "main", "ring", "song"]);
+    assert!(lock.lock());
+    // The usual windows stay as they are.
+    stage.until(&["main"]);
+    let mouse = stage.app.radial.pointer().unwrap();
+    settle(stage.cx, "giving back the mouse", |_| !mouse.is_captured());
+
+    stage.ask(Request::ShowPalette);
+    stage.until(&["main", "palette"]);
+    assert!(lock.lock());
+    stage.until(&["main"]);
+    drop(gate);
+
+    let folder = stage._folder;
+    drop(stage.app);
+    assert!(!lock.lock(), "nobody listens after the end");
+    drop(folder);
+}

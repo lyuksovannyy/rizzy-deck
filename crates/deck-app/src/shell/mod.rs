@@ -289,6 +289,7 @@ pub(crate) fn spawn_unseen(work: impl AsyncFnOnce(&mut AsyncApp) + 'static, cx: 
 fn needs_deck(request: &Request) -> bool {
     match request {
         Request::HidePalette
+        | Request::ScreenLocked
         | Request::HideAll
         | Request::GiveBack(_)
         | Request::UnseenIsDone
@@ -350,6 +351,7 @@ fn handle(request: Request, cx: &mut App) {
             end_if_unused(cx);
         }
         Request::ShowWindow => main_window::show(cx),
+        Request::ScreenLocked => overlay::close_all(cx),
         Request::HideAll => {
             overlay::close_all(cx);
             viewer_window::hide(cx);

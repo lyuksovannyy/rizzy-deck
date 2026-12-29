@@ -61,6 +61,7 @@ mod routes;
 mod routing;
 mod saving;
 mod scan;
+mod screen_lock;
 mod shortcuts;
 pub(crate) mod songs;
 mod soundboard;
@@ -180,6 +181,8 @@ pub type Factory<T> = Arc<dyn Fn() -> Result<T, ServiceError> + Send + Sync>;
 /// they send one of these instead of touching GPUI.
 #[derive(Debug)]
 pub enum Request {
+    /// The screen was locked: close what is above the other windows.
+    ScreenLocked,
     /// Open the palette, or close it.
     TogglePalette,
     /// Open the palette.
@@ -616,8 +619,12 @@ impl Services {
             songs,
             ai,
             extensions,
+            lock,
             shortcuts,
         } = backends;
+        if let Some(open) = lock {
+            screen_lock::follow(self, open);
+        }
         let has_discord = self.media.discord().is_offered();
         let (discord, plugin) = (
             discord.filter(|_| has_discord),
