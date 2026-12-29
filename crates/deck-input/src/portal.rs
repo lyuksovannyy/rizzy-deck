@@ -312,6 +312,7 @@ mod tests {
     ) -> (Bus, flume::Receiver<()>) {
         let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
         let (closed, is_closed) = flume::bounded(1);
+        let (listens, is_listening) = flume::bounded(1);
         std::thread::spawn(move || {
             let server = Builder::async_io_unix_stream(theirs)
                 .server(zbus::Guid::generate())
@@ -319,7 +320,9 @@ mod tests {
                 .p2p()
                 .build()
                 .unwrap();
-            for message in MessageIterator::from(&server) {
+            let messages = MessageIterator::from(&server);
+            let _ = listens.send(());
+            for message in messages {
                 match message {
                     Ok(message) if message.message_type() == Type::MethodCall => {
                         answer(&server, &message);
@@ -331,6 +334,10 @@ mod tests {
             let _ = closed.send(());
         });
         let client = Builder::async_io_unix_stream(ours).p2p().build().unwrap();
+        // A call that comes before this is lost, and nothing would ever answer it.
+        is_listening
+            .recv_timeout(Duration::from_secs(20))
+            .expect("the portal of the test did not start");
         // What a bus would do.
         client.inner().set_unique_name(":1.1").unwrap();
         (Bus(client), is_closed)
