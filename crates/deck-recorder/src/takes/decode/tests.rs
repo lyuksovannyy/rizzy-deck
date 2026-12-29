@@ -31,7 +31,7 @@ fn pictures_are_asked_from_the_key_frame_before() {
         text(picture_args(&ask, ask.at, Some(ask.at), false)),
         "-threads 4 -noaccurate_seek -seek_timestamp 1 -ss 3.016666 -copyts \
          -protocol_whitelist file,pipe \
-         -format_whitelist mov,matroska,avi,flv,asf,ogg,mpegts,mpeg,mpegvideo,mp3,aac,flac,wav,w64,aiff -i file:/a b/x.mkv \
+         -format_whitelist mov,matroska,avi,flv,asf,ogg,mpegts,mpeg,mpegvideo,mp3,aac,flac,wav,w64,aiff,gif -i file:/a b/x.mkv \
          -map 0:V:0 -an -sn -vf settb=AVTB,setpts='max(PTS-1000,3016166)',\
          tpad=stop=1:stop_mode=clone,fps=60:start_time=3.016666:round=up,\
          scale=64:48:out_color_matrix=bt709:out_range=tv,format=nv12 -f rawvideo pipe:1"
@@ -53,7 +53,7 @@ fn pictures_are_asked_from_the_key_frame_before() {
     assert_eq!(from, Some(103 * SECOND + SECOND / 60));
     assert_eq!(media.before_key(&ask, Duration::ZERO), None);
     let args = text(picture_args(&ask, ask.at, from, false));
-    let wanted = "aiff -itsoffset -100.000000 -i";
+    let wanted = "gif -itsoffset -100.000000 -i";
     assert!(
         args.contains("-ss 103.016666 -copyts -protocol")
             && args.contains(wanted)
@@ -69,7 +69,7 @@ fn a_name_is_no_pattern() {
         let file = dir.path().join(name);
         std::fs::write(&file, contents).unwrap();
         let args = text(open_args(&file, Duration::ZERO).collect());
-        args.split_once("aiff ")
+        args.split_once("gif ")
             .unwrap()
             .1
             .split_once("-i ")
@@ -103,9 +103,9 @@ fn sounds_are_merged_and_begin_on_the_frame() {
         text(sound_args(&ask, WARM_UP, true)),
         "-noaccurate_seek -seek_timestamp 1 -ss 1.500000 -vn \
          -protocol_whitelist file,pipe \
-         -format_whitelist mov,matroska,avi,flv,asf,ogg,mpegts,mpeg,mpegvideo,mp3,aac,flac,wav,w64,aiff -i file:a.flac -vn \
+         -format_whitelist mov,matroska,avi,flv,asf,ogg,mpegts,mpeg,mpegvideo,mp3,aac,flac,wav,w64,aiff,gif -i file:a.flac -vn \
          -protocol_whitelist file,pipe \
-         -format_whitelist mov,matroska,avi,flv,asf,ogg,mpegts,mpeg,mpegvideo,mp3,aac,flac,wav,w64,aiff -i file:b.mkv \
+         -format_whitelist mov,matroska,avi,flv,asf,ogg,mpegts,mpeg,mpegvideo,mp3,aac,flac,wav,w64,aiff,gif -i file:b.mkv \
          -copyts -filter_complex \
          [0:a:0]aresample=48000,aresample=async=1:first_pts=120000,\
          aformat=sample_fmts=flt:channel_layouts=stereo,apad[a0];\

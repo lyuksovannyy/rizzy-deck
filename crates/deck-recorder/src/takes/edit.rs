@@ -71,6 +71,9 @@ pub struct TrackEdit {
     /// Whether left and right of a video change places, before it is turned.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub is_flipped: bool,
+    /// How large it becomes, in percent of its size, as [`Self::percent`] has it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub size: Option<u16>,
     /// How a video looks.
     pub look: Look,
     /// How a sound sounds.
@@ -291,6 +294,17 @@ impl TrackEdit {
     /// Whether a video is neither turned nor flipped.
     pub fn is_upright(&self) -> bool {
         self.turn.is_multiple_of(4) && !self.is_flipped
+    }
+
+    /// How large it becomes, in percent, from 1 to 100. Only [`save_file`](super::save_file) asks for it: whoever draws a
+    /// video is told a size.
+    pub fn percent(&self) -> u32 {
+        u32::from(self.size.unwrap_or(100)).clamp(1, 100)
+    }
+
+    /// Makes it as large as this many percent of its size.
+    pub fn set_percent(&mut self, percent: u16) {
+        self.size = (percent < 100).then_some(percent.max(1));
     }
 
     /// Whether a video lies on its side, so that its width is its height.

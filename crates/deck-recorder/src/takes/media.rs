@@ -63,6 +63,10 @@ pub struct About {
     pub has_chapters: bool,
     /// Whether it has no list of its key frames, so that nobody can go to an exact place in it.
     pub is_rough: bool,
+    /// Whether it is a GIF: pictures without a sound, each with a time of its own.
+    pub is_gif: bool,
+    /// Whether something of it is transparent, which is white in a film.
+    pub is_see_through: bool,
 }
 
 /// What a file says about one of its sounds.

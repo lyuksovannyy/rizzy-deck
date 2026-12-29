@@ -386,7 +386,7 @@ pub fn write_file(
 
 /// Makes an empty file beside this one, to be filled and then renamed or deleted. Only one that is made here may be
 /// written over, and deleted: the folder may be one of the user.
-fn reserve(to: &Path, extension: &str) -> Result<PathBuf, RecorderError> {
+pub(super) fn reserve(to: &Path, extension: &str) -> Result<PathBuf, RecorderError> {
     let mut names = (1_u32..).map(|n| match n {
         1 => to.with_extension(format!("part.{extension}")),
         n => to.with_extension(format!("part{n}.{extension}")),
@@ -406,7 +406,7 @@ fn reserve(to: &Path, extension: &str) -> Result<PathBuf, RecorderError> {
 }
 
 /// Waits until a file is on the disk, before another one is given up for it.
-fn sync(file: &Path) -> Result<(), RecorderError> {
+pub(super) fn sync(file: &Path) -> Result<(), RecorderError> {
     // Windows wants to be able to write.
     let open = File::options().append(true).open(file);
     let synced = open.and_then(|file| file.sync_all());

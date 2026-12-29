@@ -74,6 +74,7 @@ mod edit;
 mod export;
 pub mod fake;
 mod feeds;
+mod gif;
 mod look;
 mod media;
 mod mosaic;
@@ -98,6 +99,7 @@ pub use edit::{
     TextLayer, TrackEdit, gain,
 };
 pub use export::{SaveEnd, SaveJob, SaveNews, SaveProgress, SaveTo, Saved, save};
+pub use gif::gif_size;
 pub use look::apply_look;
 pub use media::{
     About, AboutSound, Halt, KeyAsk, Media, PictureAsk, PictureInfo, PictureStream, Probe,

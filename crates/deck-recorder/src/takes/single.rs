@@ -1,9 +1,10 @@
-//! Saving a single file of somebody else with changes to it: a film or a song.
+//! Saving a single file of somebody else with changes to it: a film, a song or a GIF.
 //!
 //! It becomes one file again, with all sounds that are not left out. What the file says about itself is kept, and the
 //! cover of a song where the new format can have one. Subtitles and chapters are not.
 
-use super::edit::Edit;
+use super::edit::{Edit, EditedVideo};
+use super::gif;
 use super::media::{About, Halt, Media, Probe};
 use super::take::{FILE, Take, sound_id};
 use super::write::{
@@ -24,6 +25,8 @@ pub enum ClipFormat {
     Mp4,
     /// A film with sounds in any format.
     Mkv,
+    /// Pictures that move, without a sound.
+    Gif,
     /// Only sound.
     #[serde(untagged)]
     Sound(AudioFileFormat),
@@ -32,6 +35,8 @@ pub enum ClipFormat {
 impl ClipFormat {
     /// Those for a film.
     pub const FILMS: [Self; 2] = [Self::Mp4, Self::Mkv];
+    /// Those for a GIF.
+    pub const GIFS: [Self; 2] = [Self::Gif, Self::Mp4];
     /// Those for a file with only sound.
     pub const SOUNDS: [Self; 5] = [
         Self::Sound(AudioFileFormat::Mp3),
@@ -65,6 +70,7 @@ impl ClipFormat {
         match ending.as_str() {
             "mp4" | "m4v" => Some(Self::Mp4),
             "mkv" => Some(Self::Mkv),
+            "gif" => Some(Self::Gif),
             _ => None,
         }
     }
@@ -74,7 +80,7 @@ impl ClipFormat {
         let ending = file.extension().unwrap_or_default().to_string_lossy();
         let ending = ending.to_ascii_lowercase();
         match self {
-            Self::Mp4 | Self::Mkv => Self::by_name(file) == Some(self),
+            Self::Mp4 | Self::Mkv | Self::Gif => Self::by_name(file) == Some(self),
             Self::Sound(AudioFileFormat::M4a) => matches!(&*ending, "m4a" | "m4b" | "m4r"),
             Self::Sound(AudioFileFormat::Ogg) => matches!(&*ending, "ogg" | "oga"),
             Self::Sound(format) => ending == format.extension(),
@@ -86,6 +92,7 @@ impl ClipFormat {
         match self {
             Self::Mp4 => "MP4",
             Self::Mkv => "MKV",
+            Self::Gif => "GIF",
             Self::Sound(AudioFileFormat::M4a) => "M4A",
             Self::Sound(AudioFileFormat::Ogg) => "Ogg",
             Self::Sound(format) => format.name(),
@@ -97,6 +104,7 @@ impl ClipFormat {
         match self {
             Self::Mp4 => "mp4",
             Self::Mkv => "mkv",
+            Self::Gif => "gif",
             Self::Sound(format) => format.extension(),
         }
     }
@@ -146,6 +154,11 @@ impl FileSave {
         if self.format == ClipFormat::Mp4 {
             settings.sound.codec = AudioCodec::Aac;
         }
+        let track = self.edit.track(FILE);
+        if let Some(picture) = probe.picture.filter(|_| track.size.is_some()) {
+            let video = EditedVideo { id: FILE, picture };
+            settings.video.size = Some(gif::resized(video.canvas(&self.edit), &track));
+        }
         if !has_pictures {
             settings.sound.bitrate = bitrate(&self.file, take.length, &settings);
         }
@@ -153,7 +166,7 @@ impl FileSave {
             // A film for Apple's programs is an MP4 but for its name.
             ClipFormat::Mp4 => self.format.is_of(&self.file) || has_ending(&self.file, "mov"),
             ClipFormat::Mkv => self.format.is_of(&self.file) || has_ending(&self.file, "webm"),
-            ClipFormat::Sound(_) => self.format.is_of(&self.file),
+            ClipFormat::Gif | ClipFormat::Sound(_) => self.format.is_of(&self.file),
         };
         Ok(WriteAsk {
             file: self.file.clone(),
@@ -230,6 +243,17 @@ pub fn save_file(
     progress: &mut dyn FnMut(f32),
 ) -> Result<Written, RecorderError> {
     let probe = media.probe(&job.file, halt)?;
+    if job.format == ClipFormat::Gif {
+        let written = gif::save(job, probe.end, to, halt, progress);
+        return match written {
+            // Whatever failed because it was ended.
+            Err(_) if halt.is_set() => Err(RecorderError::Closed),
+            written => written.map(|written| Written {
+                damage: written.damage.or(probe.damage),
+                ..written
+            }),
+        };
+    }
     let mut ask = job.ask(&probe)?;
     let mut write = |ask: &WriteAsk| write_file(media, writer, ask, to, halt, progress);
     let mut written = write(&ask);

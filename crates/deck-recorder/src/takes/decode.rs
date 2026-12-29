@@ -18,6 +18,7 @@
 //! - Files of others may begin at any time ([`Part::origin`](super::Part::origin)). `-itsoffset` takes that away from
 //!   all their timestamps right after they are read, but not from the time to go to.
 
+use super::gif;
 use super::media::{
     About, AboutSound, Halt, KeyAsk, Media, PictureAsk, PictureInfo, PictureStream, Probe,
     SoundAsk, SoundStream, Stopper,
@@ -85,7 +86,7 @@ const MAY_OPEN: [&str; 4] = [
     "-protocol_whitelist",
     "file,pipe",
     "-format_whitelist",
-    "mov,matroska,avi,flv,asf,ogg,mpegts,mpeg,mpegvideo,mp3,aac,flac,wav,w64,aiff",
+    "mov,matroska,avi,flv,asf,ogg,mpegts,mpeg,mpegvideo,mp3,aac,flac,wav,w64,aiff,gif",
 ];
 /// How an error calls what was being done. It is logged, and nobody else has to know what somebody watches.
 pub(super) const READING: &str = "reading the file";
@@ -248,6 +249,22 @@ impl FfmpegMedia {
             }
             .or(said.end),
         };
+        if said.about.is_gif {
+            let gif = gif::look(file, end)?;
+            let mut about = said.about;
+            about.is_see_through = gif.is_see_through;
+            return Ok(Probe {
+                picture: picture.map(|picture| PictureInfo {
+                    fps: gif.rate,
+                    ..picture
+                }),
+                sounds: 0,
+                start: Duration::ZERO,
+                end: Some(gif.end),
+                damage: damage.or(gif.damage),
+                about,
+            });
+        }
         let probe = Probe {
             picture,
             sounds: said.about.sounds.len(),
@@ -368,6 +385,7 @@ fn format_of(file: &Path) -> Option<&'static str> {
         [b'F', b'L', b'V', ..] => "flv",
         [0x30, 0x26, 0xb2, 0x75, ..] => "asf",
         [0, 0, 1, 0xba, ..] => "mpeg",
+        [b'G', b'I', b'F', b'8', ..] => "gif",
         [0x47, ..] => "mpegts",
         [b'I', b'D', b'3', ..] => "mp3",
         _ => return None,
@@ -580,6 +598,7 @@ impl Said {
         let mut said = Self {
             about: About {
                 is_rough: format.contains("mpeg"),
+                is_gif: format == "Input #0, gif",
                 ..About::default()
             },
             ..Self::default()

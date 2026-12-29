@@ -14,6 +14,7 @@ use super::edit::{Edit, EditedVideo, KeptPart, Look, TextLayer, TrackEdit};
 use super::look::Looks;
 use crate::builtin::{draw_text, solid, text_margin};
 use crate::compositor::{BufferPool, Compositor, Purpose, bgra_to_nv12};
+use crate::pacing::FrameRate;
 use crate::scene::{
     CanvasSize, FitMode, Flip, ItemId, ItemSize, Position, Rotation, Scene, SceneId, SceneItem,
     SourceSpec,
@@ -208,6 +209,26 @@ impl VideoDrawer {
         made
     }
 
+    /// Only the texts that are on a video at this time, over nothing: premultiplied BGRA of the size of `canvas`, which is
+    /// the video after cropping and turning. `None` if there is none.
+    pub(super) fn draw_texts(
+        &mut self,
+        edit: &Edit,
+        video: &str,
+        canvas: CanvasSize,
+        at: Duration,
+    ) -> Option<VideoFrame> {
+        let mut items = Vec::new();
+        self.add_texts(edit, video, canvas, at, &mut items);
+        if items.is_empty() {
+            return None;
+        }
+        let scene = edited(canvas, FrameRate::FPS_30, items);
+        let texts = &mut self.texts;
+        let get = |source: &SourceSpec| texts.get(source);
+        Some(self.compositor.render_over_nothing(&scene, canvas, at, get))
+    }
+
     /// What the picture of this time is drawn from.
     fn drawn(&mut self, ask: &DrawAsk<'_>) -> Drawn {
         let at = ask.video.picture_time(ask.at);
@@ -259,18 +280,22 @@ impl VideoDrawer {
         }];
         // The time counts in pictures here as it does in the file. The player looks in between, too.
         let at = video.picture_time(ask.at);
+        self.add_texts(edit, video.id, canvas, at, &mut items);
+        edited(canvas, video.rate(), items)
+    }
+
+    fn add_texts(
+        &mut self,
+        edit: &Edit,
+        video: &str,
+        canvas: CanvasSize,
+        at: Duration,
+        items: &mut Vec<SceneItem>,
+    ) {
         self.texts.begin();
         self.boxes.clear();
-        for text in edit.texts_of(video.id).filter(|text| text.is_on(at)) {
-            self.add_text(text, canvas, &mut items);
-        }
-        Scene {
-            id: SceneId::new("edited"),
-            name: String::new(),
-            canvas,
-            fps: video.rate(),
-            background: Rgb::new(0, 0, 0),
-            items,
+        for text in edit.texts_of(video).filter(|text| text.is_on(at)) {
+            self.add_text(text, canvas, items);
         }
     }
 
@@ -321,6 +346,17 @@ impl VideoDrawer {
             });
         }
         items.push(letters);
+    }
+}
+
+fn edited(canvas: CanvasSize, fps: FrameRate, items: Vec<SceneItem>) -> Scene {
+    Scene {
+        id: SceneId::new("edited"),
+        name: String::new(),
+        canvas,
+        fps,
+        background: Rgb::new(0, 0, 0),
+        items,
     }
 }
 
