@@ -1,5 +1,5 @@
 # Builds what users download: Linux (archive and AppImage), macOS (Apple silicon and Intel) and Windows
-# (zip and installer). It runs no tests; those are in macos.yml and windows.yml.
+# (zip and installer). Before that it runs the tests of tests.yml; if one fails, nothing is built.
 #
 # It runs when somebody starts it, under Actions > Build > Run workflow, and for a pushed tag such as
 # v0.1.0. For a tag, the files are also attached to a draft release, which a person looks at and publishes.
@@ -22,6 +22,10 @@ on:
         default: true
       windows:
         description: Windows x64, zip and installer
+        type: boolean
+        default: true
+      tests:
+        description: Test the chosen systems first, and build only if everything passes
         type: boolean
         default: true
   push:
@@ -60,6 +64,7 @@ jobs:
       appimage: ${{ steps.plan.outputs.appimage }}
       macos: ${{ steps.plan.outputs.macos }}
       windows: ${{ steps.plan.outputs.windows }}
+      tests: ${{ steps.plan.outputs.tests }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -67,12 +72,13 @@ jobs:
       - name: Version, commit and targets
         id: plan
         env:
-          # Without a form, as for a tag, everything is built.
+          # Without a form, as for a tag, everything is tested and built.
           HAS_FORM: ${{ github.event_name == 'workflow_dispatch' }}
           LINUX: ${{ inputs.linux }}
           APPIMAGE: ${{ inputs.appimage }}
           MACOS: ${{ inputs.macos }}
           WINDOWS: ${{ inputs.windows }}
+          TESTS: ${{ inputs.tests }}
         run: |
           version="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)"
           [[ -n "$version" ]] || { echo "::error::Cargo.toml has no version"; exit 1; }
@@ -81,7 +87,7 @@ jobs:
             exit 1
           fi
           if [[ "$HAS_FORM" != true ]]; then
-            LINUX=true APPIMAGE=true MACOS=true WINDOWS=true
+            LINUX=true APPIMAGE=true MACOS=true WINDOWS=true TESTS=true
           fi
           if [[ "$LINUX $APPIMAGE $MACOS $WINDOWS" != *true* ]]; then
             echo "::error::No target was chosen"
@@ -93,13 +99,30 @@ jobs:
             echo "appimage=$APPIMAGE"
             echo "macos=$MACOS"
             echo "windows=$WINDOWS"
+            echo "tests=$TESTS"
           } | tee -a "$GITHUB_OUTPUT"
 
+  tests:
+    name: Tests
+    needs: plan
+    if: needs.plan.outputs.tests == 'true'
+    uses: ./.github/workflows/tests.yml
+    permissions:
+      contents: read
+    with:
+      linux: ${{ needs.plan.outputs.linux == 'true' || needs.plan.outputs.appimage == 'true' }}
+      macos: ${{ needs.plan.outputs.macos == 'true' }}
+      windows: ${{ needs.plan.outputs.windows == 'true' }}
+
+  # The builds need the tests to have passed, or to have been left out in the form. A job that needs a skipped
+  # one is skipped as well, unless its condition has a function such as cancelled().
   linux:
     name: Linux x86_64
-    needs: plan
+    needs: [plan, tests]
     # The AppImage is made from this one's program.
-    if: needs.plan.outputs.linux == 'true' || needs.plan.outputs.appimage == 'true'
+    if: >-
+      !cancelled() && (needs.tests.result == 'success' || needs.tests.result == 'skipped') &&
+      (needs.plan.outputs.linux == 'true' || needs.plan.outputs.appimage == 'true')
     # The program needs the glibc of the system it is built on (2.35 here) or a newer one. That is why it is
     # built in a container: GitHub's own machine with Ubuntu 22.04 ends on 2027-04-17
     # (actions/runner-images#14254).
@@ -158,7 +181,7 @@ jobs:
   appimage:
     name: Linux AppImage
     needs: [plan, linux]
-    if: needs.plan.outputs.appimage == 'true'
+    if: ${{ !cancelled() && needs.linux.result == 'success' && needs.plan.outputs.appimage == 'true' }}
     # Libraries of this system are packed, so it has to be as old as the one of the build.
     runs-on: ubuntu-24.04
     container: *ubuntu-22_04
@@ -194,8 +217,10 @@ jobs:
 
   macos:
     name: macOS ${{ matrix.arch }}
-    needs: plan
-    if: needs.plan.outputs.macos == 'true'
+    needs: [plan, tests]
+    if: >-
+      !cancelled() && (needs.tests.result == 'success' || needs.tests.result == 'skipped') &&
+      needs.plan.outputs.macos == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -248,8 +273,10 @@ jobs:
 
   windows:
     name: Windows x64
-    needs: plan
-    if: needs.plan.outputs.windows == 'true'
+    needs: [plan, tests]
+    if: >-
+      !cancelled() && (needs.tests.result == 'success' || needs.tests.result == 'skipped') &&
+      needs.plan.outputs.windows == 'true'
     # Has Visual Studio 2022, LLVM and Inno Setup 6, which build.ps1 looks for.
     runs-on: windows-2022
     timeout-minutes: 150
@@ -302,7 +329,7 @@ jobs:
 
   result:
     name: Result
-    needs: [plan, linux, appimage, macos, windows]
+    needs: [plan, tests, linux, appimage, macos, windows]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -334,19 +361,21 @@ jobs:
             echo
             cat ../packaging/unsigned.md
           } >>"$GITHUB_STEP_SUMMARY"
-      - name: Fail if a target failed
+      - name: Fail if the tests or a target failed
         env:
           NEEDS: ${{ toJSON(needs) }}
         run: |
           jq -r 'to_entries[] | "\(.key): \(.value.result)"' <<<"$NEEDS" | tee results.txt
-          { echo; echo "## Targets"; echo; sed 's/^/- /' results.txt; } >>"$GITHUB_STEP_SUMMARY"
-          # A target that was not chosen is skipped.
+          { echo; echo "## Jobs"; echo; sed 's/^/- /' results.txt; } >>"$GITHUB_STEP_SUMMARY"
+          # What was not chosen is skipped. So are the builds after a failed test, which fails this by itself.
           ! grep -Ev ': (success|skipped)$' results.txt
 
   # Not tried yet: it needs a pushed tag.
   release:
     name: Draft release
-    needs: [plan, result]
+    # All of them have to succeed: without a function such as always() in the condition, one that failed or was
+    # skipped skips this.
+    needs: [plan, tests, linux, appimage, macos, windows, result]
     if: github.event_name == 'push' && github.ref_type == 'tag'
     runs-on: ubuntu-24.04
     timeout-minutes: 15

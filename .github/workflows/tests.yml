@@ -1,0 +1,161 @@
+# Tests everything on Linux, macOS and Windows. build.yml calls it before it builds what users download, so
+# that no release is made of code that fails here.
+#
+# It also runs alone when somebody starts it, under Actions > Tests > Run workflow. It never runs for a push.
+#
+# Tests that need a device, a display, the network or input are marked #[ignore] and stay not run here.
+name: Tests
+
+on:
+  workflow_dispatch:
+    inputs:
+      linux:
+        description: Linux
+        type: boolean
+        default: true
+      macos:
+        description: macOS, Apple silicon
+        type: boolean
+        default: true
+      windows:
+        description: Windows
+        type: boolean
+        default: true
+  workflow_call:
+    inputs:
+      linux:
+        type: boolean
+        default: true
+      macos:
+        type: boolean
+        default: true
+      windows:
+        type: boolean
+        default: true
+
+concurrency:
+  # The name is that of the calling workflow, so a run of Tests does not stop the tests of a build.
+  group: tests-${{ github.workflow }}-${{ github.ref }}
+  # A release is not stopped halfway.
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  # Nothing may touch the input devices of the machine.
+  RIZZY_DECK_NO_INPUT_DEVICES: "1"
+  # The many test programs would fill the disk with it. Panics name their line without it, too.
+  CARGO_PROFILE_DEV_DEBUG: "0"
+
+defaults:
+  run:
+    # Named, it also stops when the first part of a pipe fails.
+    shell: bash
+
+jobs:
+  # What is the same on every system.
+  checks:
+    name: Format, licenses, scripts
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Toolchain of rust-toolchain.toml
+        id: toolchain
+        run: rustup toolchain install --no-self-update
+      # Each runs even if one before it failed, so that one run shows everything.
+      - name: Format
+        if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
+        run: cargo fmt --all --check
+      - name: Licenses of all dependencies, for every system
+        if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
+        run: scripts/make-notices.py --check
+      - name: Tests of the notices
+        if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
+        run: scripts/test-notices.py
+      - name: No paths of a particular machine
+        if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
+        run: scripts/check-paths.sh
+      - name: Tests of the setup and install scripts
+        if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
+        run: scripts/test-setup.sh
+
+  linux:
+    name: Linux
+    if: inputs.linux
+    # Its PipeWire is new enough for the build, unlike the one of the older system that build.yml builds on.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: System packages
+        run: scripts/linux-build-deps.sh "$RUNNER_TEMP/pipewire"
+      - name: Toolchain of rust-toolchain.toml
+        run: rustup toolchain install --no-self-update
+      # The key has Cargo.lock, the system, the job and the version of Rust.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: tests-ubuntu-24.04
+          cache-on-failure: true
+          # No other run can read what the run of a tag stores.
+          save-if: ${{ github.ref_type != 'tag' }}
+      - &clippy
+        name: Clippy
+        id: clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - &tests
+        name: Tests
+        # Also after warnings of clippy, so that one run shows everything.
+        if: ${{ !cancelled() && steps.clippy.outcome != 'skipped' }}
+        run: cargo test --workspace --locked --no-fail-fast
+
+  macos:
+    name: macOS arm64
+    if: inputs.macos
+    runs-on: macos-15
+    timeout-minutes: 90
+    env:
+      # As in packaging/macos/Info.plist.
+      MACOSX_DEPLOYMENT_TARGET: "14.2"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Toolchain of rust-toolchain.toml
+        run: rustup toolchain install --no-self-update
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: tests-macos-15
+          env-vars: CARGO CC CFLAGS CXX CMAKE RUST MACOSX_DEPLOYMENT_TARGET
+          cache-on-failure: true
+          save-if: ${{ github.ref_type != 'tag' }}
+      - *clippy
+      - *tests
+
+  windows:
+    name: Windows x64
+    if: inputs.windows
+    runs-on: windows-2022
+    timeout-minutes: 120
+    env:
+      # For bindgen, which QuickJS needs.
+      LIBCLANG_PATH: C:\Program Files\LLVM\bin
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Toolchain of rust-toolchain.toml
+        run: rustup toolchain install --no-self-update
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: tests-windows-2022
+          cache-on-failure: true
+          save-if: ${{ github.ref_type != 'tag' }}
+      - *clippy
+      - *tests
