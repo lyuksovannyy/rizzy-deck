@@ -10,7 +10,7 @@ mod frame;
 pub(crate) mod rounded;
 mod tokens;
 
-pub use frame::{Frame, install_kit};
+pub use frame::{Frame, floating, install_kit};
 pub use tokens::{Tokens, over};
 
 use crate::bridge;

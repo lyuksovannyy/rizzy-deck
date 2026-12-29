@@ -191,7 +191,9 @@ One pass on Windows 10 and one on Windows 11, as unit tests cannot tell:
     one application, which Windows can copy from 10 2004 on; a microphone. With nothing playing it says so and sends
     nothing. The window stays above the others when another one is clicked, also above a game in a borderless window,
     does not take the keyboard back, and grows from the bar into the result without flicker. The list of sources opens
-    below the bar. "Recognize Song Without a Window" tells the result in a notification while a game is in front.
+    below the bar. The window is dragged by anything but its buttons, also to a screen with another scale, opens there
+    again, also after a restart, and stays on the screen when the bar grows at an edge. A double click on its top puts
+    it back to the middle. "Recognize Song Without a Window" tells the result in a notification while a game is in front.
     Opening the song in each music provider.
 19. Videos, sounds and HEIC photos in the viewer: a photo and a video of a phone are upright; a video pauses when its
     window is minimized, and a sound goes on; no console window flashes; without FFmpeg the viewer shows the command

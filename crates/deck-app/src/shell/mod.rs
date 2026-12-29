@@ -21,6 +21,7 @@ mod viewer_window;
 pub use area_window::{AreaPicker, PickError, Wanted, pick};
 pub use camera_window::show_camera;
 pub use main_window::{MainWindow, page_width};
+pub use palette_window::PretendLayers;
 pub use scan_window::show_scan;
 pub use song_window::{show_songs, shows_songs};
 
