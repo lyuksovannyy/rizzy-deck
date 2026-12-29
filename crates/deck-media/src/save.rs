@@ -76,7 +76,9 @@ pub fn write_beside(
         .prefix(".rizzy-deck-")
         .suffix(".tmp")
         .tempfile_in(folder_of(target));
-    let mut file = file.map_err(read_only)?;
+    // Its words would name the folder, which is nobody's business in a log.
+    let without_path = |error: io::Error| read_only(error.kind().into());
+    let mut file = file.map_err(without_path)?;
     write(file.as_file_mut())?;
     file.as_file().sync_all()?;
     let file = file.into_temp_path();
@@ -282,7 +284,11 @@ pub fn save_elsewhere(
         };
         return replacing.with(new).map(Some);
     }
-    permit_as(&new, like)?;
+    match permit_as(&new, like) {
+        // Without the original the picture can still be saved, for the user alone.
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        done => done?,
+    }
     // Another one may have come just now.
     (new.persist_noclobber(target)).map_err(|error| read_only(error.error))?;
     sync_folder(folder_of(target));
@@ -745,9 +751,14 @@ mod tests {
                 .is_none()
         );
         assert_eq!(read(), "three");
+        // The original need not be there any more.
+        std::fs::remove_file(at("a.png")).unwrap();
+        std::fs::remove_file(at("b.png")).unwrap();
+        assert!(save(&desk.moves, "four", false).unwrap().is_none());
+        assert_eq!(read(), "four");
         assert_eq!(
             at("").read_dir().unwrap().count(),
-            2,
+            1,
             "nothing is left over"
         );
     }

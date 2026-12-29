@@ -6,12 +6,14 @@ use super::super::{LONG_NOTE, ViewerView};
 use super::EditAct;
 use crate::builtin_keys::{self as all, BuiltinKey};
 use crate::services::viewer::Item;
-use crate::services::{NotSaved, SaveJob, SaveTo, Saved, Services, ViewerSettings, sentence};
+use crate::services::{
+    Level, NotSaved, Notice, SaveJob, SaveTo, Saved, Services, ViewerSettings, sentence,
+};
 use crate::shell;
 use crate::theme::{ActiveTokens as _, text, u};
 use crate::ui::{Segmented, confirm};
 use deck_media::edit::{Part, PictureEdit, render};
-use deck_media::save::SaveError;
+use deck_media::save::{SaveError, is_same_file};
 use deck_media::write::{
     Format, Keep, Location, Loss, Notes, Original, Output, QUALITIES, QUALITY, encode, losses,
 };
@@ -100,10 +102,13 @@ pub(super) fn advice_for_version(original: &Original) -> Vec<String> {
     };
     let mut advice = advice(original, output);
     advice.extend(other_format(original, format));
+    if original.notes.pages > 1 {
+        advice.push(pages(original.notes.pages));
+    }
     advice
 }
 
-/// "HEIC can't be written. It is saved as JPEG."
+/// "HEIC can't be written. Versions are JPEG."
 fn other_format(original: &Original, format: Format) -> Option<String> {
     let notes = &original.notes;
     (notes.format.is_none()).then(|| {
@@ -166,7 +171,7 @@ impl ViewerView {
     /// The name of the file that saving in place replaces.
     fn replaced_name(&self) -> String {
         let Some(editing) = &self.editing else {
-            return String::new();
+            return "the file".to_owned();
         };
         let doc = self.known().and_then(|known| known.doc.as_ref());
         let version = editing.base.and_then(|number| doc?.version(number));
@@ -248,8 +253,9 @@ impl ViewerView {
                 let notify = &Services::global(cx).notify;
                 match &*done {
                     Ok(saved) => {
-                        let name = names::shown(&saved.file);
-                        notify.success("The picture is saved", name);
+                        let (title, name) = ("The picture is saved", names::shown(&saved.file));
+                        // The log has no names of files.
+                        notify.show(Notice::private(Level::Success, "a picture", title, name));
                     }
                     Err(error) => {
                         notify.error("The picture is not saved", sentence(&error.to_string()));
@@ -288,7 +294,11 @@ impl ViewerView {
             }
         };
         let name = names::shown(&saved.file);
-        let item = Item::from(Source::File(saved.file.clone()));
+        // Links have another path.
+        let current = self.file().filter(|_| saved.is_in_place);
+        let current = current.filter(|current| is_same_file(current, &saved.file));
+        let file = current.map_or_else(|| self.as_listed(&saved.file), Path::to_owned);
+        let item = Item::from(Source::File(file));
         if let Some(problem) = &saved.problem {
             log::warn!("a saved picture is not noted: {problem}");
         }
@@ -325,11 +335,12 @@ impl ViewerView {
             self.replaced(job, item, cx);
         } else if let Some(number) = saved.number {
             self.add_file(&item, self.position().unwrap_or(0));
+            let result = self.as_listed(&saved.file);
             if let Some(editing) = self.editing_of(job) {
                 editing.base = Some(number);
                 editing.saved = job.edit;
                 editing.next = number + 1;
-                editing.result = Some(saved.file.clone());
+                editing.result = Some(result);
                 if editing.is_changed() {
                     // Something was changed while it was saved, which goes on from the version now.
                     self.keep_soon(cx);

@@ -400,12 +400,15 @@ impl Edits {
             SaveTo::Elsewhere { file, output } => {
                 // The file itself, or one of its versions, however it was chosen.
                 let real = real_path(file).map_err(SaveError::Io)?;
+                // One that is gone cannot be replaced, only written anew.
+                let is_there = real.exists();
                 let version = match real == *original {
                     true => Some(None),
                     false => (store.owner_of(&real).ok().flatten())
                         .filter(|(doc, _)| doc.path.0 == *original)
                         .map(|(_, number)| Some(number)),
                 };
+                let version = version.filter(|_| is_there);
                 let over = version.map(|version| Over::of(store, original, version));
                 (file.clone(), *output, over.transpose()?)
             }

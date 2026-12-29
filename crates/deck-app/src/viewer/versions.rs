@@ -1,8 +1,8 @@
 //! The list of versions of the file that is shown, beside it. What is chosen in it is shown, so everything that can be
 //! done to an entry is done to the file on the stage.
 
-use super::ViewerView;
 use super::menu::{Act, Offer};
+use super::{Files, ViewerView};
 use crate::pages::recorder::text::{bytes, moment};
 use crate::pages::recorder::widgets::{Lead, Row, reveal};
 use crate::services::KnownVersion;
@@ -14,6 +14,7 @@ use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu};
 use gpui_kit::*;
+use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 /// What the list needs to be drawn.
@@ -59,20 +60,23 @@ impl ViewerView {
         if self.version_shown() == Some(at) {
             return;
         }
-        let (Some(version), Some(shown)) = (self.versions.get(at), self.file()) else {
+        let Some(version) = self.versions.get(at) else {
             return;
         };
-        // The folder may have been opened over a link. The list has the paths without one.
-        let beside = version
-            .file
-            .file_name()
-            .map(|name| shown.with_file_name(name));
-        let is_listed = |file: &std::path::PathBuf| match &self.files {
-            super::Files::Folder(Some(files)) => files.contains(file),
+        let file = self.as_listed(&version.file);
+        self.show_beside(Source::File(file).into(), cx);
+    }
+
+    /// The path of a file beside the current one as the list of files has it. The folder may have been opened over a
+    /// link, and what is known about files has the paths without one.
+    pub(super) fn as_listed(&self, file: &Path) -> PathBuf {
+        let beside = self.file().zip(file.file_name());
+        let beside = beside.map(|(shown, name)| shown.with_file_name(name));
+        let is_listed = |file: &PathBuf| match &self.files {
+            Files::Folder(Some(files)) => files.contains(file),
             _ => false,
         };
-        let file = beside.filter(is_listed).unwrap_or(version.file.clone());
-        self.show_beside(Source::File(file).into(), cx);
+        (beside.filter(is_listed)).unwrap_or_else(|| file.to_owned())
     }
 
     /// What can be done to the entry that is shown.

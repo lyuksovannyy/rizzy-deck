@@ -722,7 +722,9 @@ fn the_menu_has_what_can_be_done(cx: &mut TestAppContext) {
     let viewer = stage.open(&[animation]);
     let menus = Menus(viewer.1);
     let mut moving = STILL.to_vec();
-    moving.splice(10..10, ["Pause", "Loop"]);
+    moving.splice(11..11, ["Pause", "Loop"]);
+    // Not yet.
+    moving.retain(|title| *title != "Edit");
     moving.push("Open Rizzy Deck");
     menus.right_click(stage.cx, "stage");
     assert_eq!(menus.items(stage.cx), moving);

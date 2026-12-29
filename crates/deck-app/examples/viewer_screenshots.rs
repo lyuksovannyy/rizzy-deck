@@ -318,7 +318,9 @@ fn main() -> Outcome {
         press(&mut cx, window, "]")?;
         press(&mut cx, window, rizzy_deck::mod_key!("s"))?;
         // Something large is written.
-        draw(&mut cx, window)?;
+        for _ in 0..4 {
+            draw(&mut cx, window)?;
+        }
     }
     press(&mut cx, window, rizzy_deck::mod_key!("shift-s"))?;
     save(&mut cx, window, &out, "viewer-save-as")?;

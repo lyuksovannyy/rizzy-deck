@@ -902,7 +902,7 @@ impl ViewerView {
             Act::Back if self.is_cropping() => {
                 self.perform_edit(EditAct::Cancel, window, cx);
             }
-            Act::Back if self.has_list && !is_editing => {
+            Act::Back if self.has_list && self.has_versions() && !is_editing => {
                 self.perform(Act::Versions, window, cx);
             }
             Act::Back if self.is_full => window.toggle_fullscreen(),

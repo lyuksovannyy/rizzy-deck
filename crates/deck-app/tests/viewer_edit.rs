@@ -702,3 +702,112 @@ fn a_straightened_picture_gets_its_corners_back(cx: &mut TestAppContext) {
     stage.act(viewer.1, |window, cx| window.click("reset-straighten", cx));
     assert_eq!(stage.edited(&viewer).geometry.crop, Some(square));
 }
+
+/// What a camera writes that knows where it is, and nothing else.
+fn somewhere() -> Vec<u8> {
+    let mut block = b"II*\0\x08\0\0\0".to_vec();
+    // One entry, which leads to the place.
+    block.extend([1, 0, 0x25, 0x88, 4, 0, 1, 0, 0, 0, 26, 0, 0, 0, 0, 0, 0, 0]);
+    // North.
+    block.extend([1, 0, 1, 0, 2, 0, 2, 0, 0, 0, b'N', 0, 0, 0, 0, 0, 0, 0]);
+    block
+}
+
+#[gpui_kit::test]
+fn what_becomes_of_the_place_is_always_said(cx: &mut TestAppContext) {
+    use image::ImageEncoder as _;
+    let mut stage = Stage::new(cx);
+    let mut data = Vec::new();
+    let mut encoder = image::codecs::jpeg::JpegEncoder::new(&mut data);
+    encoder.set_exif_metadata(somewhere()).unwrap();
+    let pixels = image::RgbImage::new(64, 48);
+    encoder
+        .write_image(&pixels, 64, 48, image::ExtendedColorType::Rgb8)
+        .unwrap();
+    let file = stage.file("a.jpeg", &data);
+    let viewer = stage.editor(&file);
+    let advice = stage.says(&viewer, "edit-advice").unwrap();
+    assert_eq!(advice, "This photo says where it was taken. That is kept.");
+    stage.press(&viewer, "]");
+    stage.press(&viewer, mod_key!("s"));
+    // The ending stays as it was.
+    stage.until_said(&viewer, "Saved “a v2.jpeg”");
+    let has_place = |name: &str, stage: &Stage<'_>| {
+        let original = deck_media::write::Original::open(&stage.path(name)).unwrap();
+        original.notes.has_location()
+    };
+    assert!(has_place("a v2.jpeg", &stage));
+    stage.press(&viewer, mod_key!("shift-s"));
+    let advice = stage.says(&viewer, "save-advice").unwrap();
+    assert_eq!(
+        advice,
+        "This photo says where it was taken. That is removed."
+    );
+    stage.click(&viewer, "ok");
+    stage.until("the dialog", |cx| cx.did_prompt_for_new_path());
+    let copy = stage.path("copy.jpg");
+    stage.cx.simulate_new_path_selection(|_| Some(copy.clone()));
+    stage.until_said(&viewer, "Saved “copy.jpg”");
+    assert!(!has_place("copy.jpg", &stage));
+}
+
+#[gpui_kit::test]
+fn a_picture_whose_file_is_gone_can_still_be_saved(cx: &mut TestAppContext) {
+    let mut stage = Stage::new(cx);
+    let files = stage.pictures(&[("a.png", 400), ("b.png", 100)]);
+    let viewer = stage.editor(&files[0]);
+    stage.press(&viewer, "]");
+    std::fs::remove_file(&files[0]).unwrap();
+    stage.press(&viewer, mod_key!("s"));
+    stage.until_said(&viewer, "Not saved.");
+    assert_eq!(stage.edited(&viewer), turned());
+    stage.press(&viewer, mod_key!("shift-s"));
+    stage.click(&viewer, "ok");
+    stage.until("the dialog", |cx| cx.did_prompt_for_new_path());
+    // Where it was.
+    stage
+        .cx
+        .simulate_new_path_selection(|_| Some(files[0].clone()));
+    stage.until_said(&viewer, "Saved “a.png”");
+    assert_eq!(stage.size_of("a.png"), (300, 400));
+}
+
+#[cfg(unix)]
+#[gpui_kit::test]
+fn a_folder_behind_a_link_has_versions_as_well(cx: &mut TestAppContext) {
+    let mut stage = Stage::new(cx);
+    stage.pictures(&[("a.png", 400), ("b.png", 100)]);
+    let link = stage.folder.path().join("link");
+    std::os::unix::fs::symlink(stage.folder.path().join("pictures"), &link).unwrap();
+    let viewer = stage.editor(&link.join("a.png"));
+    stage.press(&viewer, "]");
+    let menus = Menus(viewer.1);
+    menus.take(stage.cx, "stage", "Replace “a.png”");
+    stage.until_said(&viewer, "Replaced “a.png”");
+    stage.read(&viewer);
+    assert_eq!(stage.at(&viewer), ("a.png".into(), 1, 2));
+    assert_eq!(stage.size(&viewer), Some((300, 400)));
+}
+
+#[gpui_kit::test]
+fn a_format_that_is_not_written_becomes_another_one(cx: &mut TestAppContext) {
+    let mut stage = Stage::new(cx);
+    let photo = stage.file("a.heic", b"\0\0\0\x18ftypheic\0\0\0\0mif1heic");
+    let viewer = stage.editor(&photo);
+    let advice = stage.says(&viewer, "edit-advice").unwrap();
+    assert!(
+        advice.contains("HEIC can't be written. Versions are"),
+        "{advice}"
+    );
+    stage.press(&viewer, "]");
+    let menus = Menus(viewer.1);
+    // It cannot be replaced, and choosing that does nothing.
+    menus.right_click(stage.cx, "stage");
+    menus.choose(stage.cx, "Replace “a.heic”");
+    menus.press(stage.cx, "escape");
+    stage.press(&viewer, mod_key!("s"));
+    stage.until_said(&viewer, "HEIC can't be written. Saved as");
+    let names = stage.names();
+    assert_eq!(names.len(), 2, "{names:?}");
+    assert!(names[0].starts_with("a v2.") && names[1] == "a.heic");
+}

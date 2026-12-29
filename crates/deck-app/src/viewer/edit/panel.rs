@@ -9,7 +9,7 @@ use super::{EditAct, Editing};
 use crate::pages::recorder::fields::{LINE, NumberField};
 use crate::pages::recorder::widgets::{FocusRows, PANEL_INSET, Titled as _, icon_button};
 use crate::theme::{ActiveTokens as _, text, to_px, u};
-use crate::ui::{does, icon, keyed_item, wheel, wheel_slider};
+use crate::ui::{DISABLED, does, icon, keyed_item, wheel, wheel_slider};
 use deck_media::edit::{MOST_SIDE, MOST_STRAIGHTEN, PictureEdit};
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -366,25 +366,14 @@ impl ViewerView {
         Some(panel)
     }
 
-    fn render_turns(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_turns(&self, cx: &mut Context<Self>) -> [Button; 3] {
         let flip = Act::Editor(EditAct::Flip);
-        row("turns")
-            .child(self.act_button(
-                "edit-turn-left",
-                "rotate-ccw",
-                "Turn left",
-                Act::Turn(-1),
-                cx,
-            ))
-            .child(self.act_button(
-                "edit-turn-right",
-                "rotate-cw",
-                "Turn right",
-                Act::Turn(1),
-                cx,
-            ))
-            .child(self.act_button("flip", "flip-horizontal-2", "Flip", flip, cx))
-            .into_any_element()
+        let all = [
+            ("edit-turn-left", "rotate-ccw", "Turn left", Act::Turn(-1)),
+            ("edit-turn-right", "rotate-cw", "Turn right", Act::Turn(1)),
+            ("flip", "flip-horizontal-2", "Flip", flip),
+        ];
+        all.map(|(id, sign, title, act)| self.act_button(id, sign, title, act, cx))
     }
 
     fn render_slider(
@@ -494,7 +483,9 @@ impl ViewerView {
             row("shapes").children(shapes).into_any_element(),
             row("crop-numbers").children(numbers).into_any_element(),
             self.render_slider(Control::Straighten, fields, cx),
-            self.render_turns(cx),
+            row("turns")
+                .children(self.render_turns(cx))
+                .into_any_element(),
             done.into_any_element(),
         ]
     }
@@ -521,14 +512,14 @@ impl ViewerView {
                 this.focus.focus(window, cx);
                 this.perform(crop, window, cx);
             }));
-        let first = row("cut")
-            .child(crop)
-            .child(self.render_turns(cx).into_any_element());
+        let first = row("cut").child(crop).children(self.render_turns(cx));
         let mut parts = vec![first.into_any_element(), heading("Light and color", cx)];
         for control in Control::LOOK {
             parts.push(self.render_slider(control, fields, cx));
         }
-        parts.push(self.render_compare(editing.is_comparing, cx));
+        if !editing.edit.look.is_none() {
+            parts.push(self.render_compare(editing.is_comparing, cx));
+        }
         parts.push(heading("Size", cx));
         parts.extend(self.render_size(editing, fields, window, cx));
         let advice = advice_for_version(&editing.source);
@@ -697,8 +688,15 @@ impl ViewerView {
         };
         let (can_undo, can_redo) = self.can_step();
         let (undo, redo) = (Act::Editor(EditAct::Undo), Act::Editor(EditAct::Redo));
-        let undo = self.act_button("undo", "undo-2", "Undo", undo, cx);
-        let redo = self.act_button("redo", "redo-2", "Redo", redo, cx);
+        let step = |id, sign, title, act, can: bool, cx: &mut Context<Self>| {
+            // The color of the icon is set, so the Kit does not dim it.
+            let color = cx.tokens().text_secondary;
+            let color = color.opacity(if can { 1.0 } else { DISABLED });
+            let button = self.act_button(id, sign, title, act, cx);
+            button.icon(icon(sign, 14.0, color)).disabled(!can)
+        };
+        let undo = step("undo", "undo-2", "Undo", undo, can_undo, cx);
+        let redo = step("redo", "redo-2", "Redo", redo, can_redo, cx);
         let offers = self.save_offers();
         let Some(main) = offers.into_iter().find(|it| it.act == SaveAct::Version) else {
             return Vec::new();
@@ -743,8 +741,8 @@ impl ViewerView {
                 })
             });
         vec![
-            undo.disabled(!can_undo).into_any_element(),
-            redo.disabled(!can_redo).into_any_element(),
+            undo.into_any_element(),
+            redo.into_any_element(),
             save.into_any_element(),
             more.into_any_element(),
         ]

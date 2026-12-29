@@ -376,7 +376,12 @@ pub fn losses(original: &Original, output: Output) -> (Vec<Loss>, Location) {
         (true, Some(_), Keep::All) => Location::Kept,
         _ => Location::Removed,
     };
-    let is_exif_gone = exif.is_none() && notes.exif.as_ref().is_some_and(Exif::says_something);
+    // What becomes of the place is said for itself.
+    let mut others = notes.exif.clone();
+    if let (Some(others), Keep::WithoutLocation) = (&mut others, output.keep) {
+        others.remove_location();
+    }
+    let is_exif_gone = exif.is_none() && others.as_ref().is_some_and(Exif::says_something);
     let has_maker_note = notes.exif.as_ref().is_some_and(Exif::had_maker_note);
     let all = [
         (Loss::Unknown, notes.is_foreign),

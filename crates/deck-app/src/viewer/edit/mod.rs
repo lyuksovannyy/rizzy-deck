@@ -651,6 +651,7 @@ impl ViewerView {
         let before = *edit;
         change(edit, size);
         if *edit != before {
+            editing.is_comparing = false;
             if !is_held {
                 history.record(before, kind, Instant::now());
             }
