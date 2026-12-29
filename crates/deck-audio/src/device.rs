@@ -6,7 +6,7 @@ use deck_core::media::AudioFormat;
 use serde::{Deserialize, Serialize};
 use std::any::Any;
 use std::fmt;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -252,6 +252,8 @@ pub struct StreamHealth {
     xruns: AtomicU64,
     fault: AtomicU8,
     thread: AtomicI64,
+    /// What the system said when the thread of the callbacks could not raise itself.
+    low_priority: AtomicI32,
     /// Whether it is normal that no audio comes for a while.
     pausing: AtomicBool,
     /// Whether the system has yet to say that the stream exists.
@@ -322,6 +324,20 @@ impl StreamHealth {
 
     pub(crate) fn xruns(&self) -> u64 {
         self.xruns.load(Ordering::Relaxed)
+    }
+
+    /// The thread of the callbacks could not raise itself; the code is not zero. Real-time safe.
+    #[cfg(any(target_os = "windows", test))]
+    pub(crate) fn report_low_priority(&self, code: i32) {
+        self.low_priority.store(code, Ordering::Relaxed);
+    }
+
+    /// The code of [`Self::report_low_priority`], once.
+    pub(crate) fn take_low_priority(&self) -> Option<i32> {
+        match self.low_priority.load(Ordering::Relaxed) {
+            0 => None,
+            _ => Some(self.low_priority.swap(0, Ordering::Relaxed)),
+        }
     }
 
     /// The thread the callbacks run on, or zero before the first one or where that is not known.

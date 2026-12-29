@@ -4,14 +4,17 @@
 //!   thread id. It asks for round-robin real-time scheduling, then for a better nice value, and
 //!   last for rtkit, on which most desktops rely because they grant neither directly. Checked here
 //!   on a machine where all three are refused; the granting paths have not been seen to work yet.
-//! - **Windows**: the mix thread joins the "Pro Audio" multimedia class. WASAPI callback threads are
-//!   raised by cpal. Not run on this OS yet.
-//! - **macOS**: the mix thread gets the time-constraint policy Core Audio's own threads have. Not
-//!   run on this OS yet.
+//! - **Windows**: the mix thread and the threads that record what the computer plays join the "Pro Audio"
+//!   multimedia class when they start. cpal leaves its WASAPI threads at normal priority, unless its
+//!   feature `realtime` is on, which brings a crate for what is one call. So each of them joins in its first
+//!   callback, through [`CallbackThread`]. Not run on this OS yet.
+//! - **macOS**: the mix thread gets a time-constraint policy, as the threads of Core Audio have. Device
+//!   callbacks run on those, which the system has raised already. Not run on this OS yet.
 //!
 //! A refusal is logged once and audio goes on, with a higher risk of dropouts under load. When rtkit
 //! cannot be reached, it is asked again later.
 
+use crate::device::StreamHealth;
 use std::time::Duration;
 
 /// The id [`promote`] takes, or zero where threads can only raise themselves. Real-time safe.
@@ -43,6 +46,37 @@ pub(crate) fn promote_current(period: Duration) {
     }
 }
 
+/// Raises the thread that the callbacks of one stream run on, with the first of them. Only for Windows;
+/// see the module documentation.
+#[derive(Debug, Default)]
+pub(crate) struct CallbackThread {
+    #[cfg(any(target_os = "windows", test))]
+    is_done: bool,
+}
+
+impl CallbackThread {
+    /// To be called in every callback. Real-time safe: only the first call asks the system, and a refusal
+    /// is left with `health` for the device thread, which logs it.
+    pub fn raise(&mut self, health: &StreamHealth) {
+        #[cfg(target_os = "windows")]
+        self.raise_with(health, || {
+            windows_impl::join().map_err(|error| error.code().0)
+        });
+        #[cfg(not(target_os = "windows"))]
+        let _ = health;
+    }
+
+    #[cfg(any(target_os = "windows", test))]
+    fn raise_with(&mut self, health: &StreamHealth, join: impl FnOnce() -> Result<(), i32>) {
+        if std::mem::replace(&mut self.is_done, true) {
+            return;
+        }
+        if let Err(code) = join() {
+            health.report_low_priority(code);
+        }
+    }
+}
+
 /// Whether anything is left to do for a thread.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Promotion {
@@ -62,9 +96,18 @@ pub(crate) struct Promoter {
     /// The user was told that nobody can be asked.
     #[cfg(target_os = "linux")]
     told: bool,
+    /// The user was told that a thread could not raise itself.
+    told_of_callbacks: bool,
 }
 
 impl Promoter {
+    /// Logs, once, that the thread of a stream could not raise itself, with the code of the system.
+    pub fn note_refusal(&mut self, code: i32) {
+        if !std::mem::replace(&mut self.told_of_callbacks, true) {
+            log::warn!("audio callbacks run without raised priority: the system said {code:#010x}");
+        }
+    }
+
     /// Raises the thread with this [`thread_id`]. May block; not for audio threads.
     #[cfg(target_os = "linux")]
     pub fn promote(&mut self, thread: i64) -> Promotion {
@@ -196,6 +239,31 @@ mod linux {
     }
 }
 
+#[cfg(test)]
+mod callback_tests {
+    use super::*;
+
+    #[test]
+    fn a_callback_thread_is_raised_once() {
+        let health = StreamHealth::default();
+        let mut thread = CallbackThread::default();
+        let mut asked = 0;
+        for _ in 0..3 {
+            thread.raise_with(&health, || {
+                asked += 1;
+                Ok(())
+            });
+        }
+        assert_eq!((asked, health.take_low_priority()), (1, None));
+
+        let mut refused = CallbackThread::default();
+        refused.raise_with(&health, || Err(-5));
+        refused.raise_with(&health, || Err(-6));
+        assert_eq!(health.take_low_priority(), Some(-5));
+        assert_eq!(health.take_low_priority(), None, "told once");
+    }
+}
+
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::linux::{Refusal, is_final};
@@ -228,13 +296,16 @@ mod windows_impl {
     use windows::Win32::System::Threading::AvSetMmThreadCharacteristicsW;
     use windows::core::w;
 
-    pub fn promote_current(_period: Duration) -> Result<(), String> {
+    /// Puts the current thread into the class. It allocates nothing.
+    pub fn join() -> windows::core::Result<()> {
         let mut task = 0;
         // SAFETY: the string is static and zero-terminated, and `task` outlives the call. The handle
         // may be dropped: the thread stays in the class until it ends.
-        unsafe { AvSetMmThreadCharacteristicsW(w!("Pro Audio"), &mut task) }
-            .map(|_| ())
-            .map_err(|error| error.to_string())
+        unsafe { AvSetMmThreadCharacteristicsW(w!("Pro Audio"), &mut task) }.map(|_| ())
+    }
+
+    pub fn promote_current(_period: Duration) -> Result<(), String> {
+        join().map_err(|error| error.to_string())
     }
 }
 

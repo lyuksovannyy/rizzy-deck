@@ -258,6 +258,9 @@ impl Supervisor {
                     Promotion::Later => Some(now + PROMOTE_AGAIN),
                 };
             }
+            if let Some(code) = running.health.take_low_priority() {
+                self.promoter.note_refusal(code);
+            }
             if running.opening.is_none() && now.duration_since(running.since) > STABLE {
                 slot.backoff = RETRY;
                 slot.reported = None;

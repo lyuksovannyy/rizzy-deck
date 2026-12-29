@@ -21,6 +21,7 @@ use crate::device::{
 use crate::error::AudioError;
 #[cfg(target_os = "windows")]
 use crate::loopback::{Source, windows as loopback};
+use crate::priority::CallbackThread;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{
     BufferSize, ErrorKind, FromSample, SampleFormat, SizedSample, StreamConfig,
@@ -519,10 +520,12 @@ where
     f32: FromSample<T>,
 {
     let on_error = error_callback(sink.health());
+    let mut thread = CallbackThread::default();
     device
         .build_input_stream(
             config,
             move |samples: &[T], info: &cpal::InputCallbackInfo| {
+                thread.raise(sink.health());
                 let time = info.timestamp();
                 let latency = time.callback.duration_since(time.capture);
                 sink.write(samples, MediaClock::now(), latency, f32::from_sample_);
@@ -551,10 +554,12 @@ fn float_output(
     mut feed: PlaybackFeed,
 ) -> Result<cpal::Stream, AudioError> {
     let on_error = error_callback(feed.health());
+    let mut thread = CallbackThread::default();
     device
         .build_output_stream(
             config,
             move |samples: &mut [f32], info: &cpal::OutputCallbackInfo| {
+                thread.raise(feed.health());
                 let time = info.timestamp();
                 let latency = time.playback.duration_since(time.callback);
                 feed.fill(samples, MediaClock::now(), latency);
@@ -574,11 +579,13 @@ where
     T: SizedSample + FromSample<f32>,
 {
     let on_error = error_callback(feed.health());
+    let mut thread = CallbackThread::default();
     let mut floats = vec![0.0f32; CONVERT_FRAMES * usize::from(config.channels)];
     device
         .build_output_stream(
             config,
             move |samples: &mut [T], info: &cpal::OutputCallbackInfo| {
+                thread.raise(feed.health());
                 let time = info.timestamp();
                 let latency = time.playback.duration_since(time.callback);
                 let now = MediaClock::now();
