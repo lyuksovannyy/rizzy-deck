@@ -265,7 +265,7 @@ impl<'a> Stage<'a> {
 
     /// Presses Tab until this has the keyboard.
     pub fn tab_to(&mut self, viewer: &Viewer, id: &'static str) {
-        for _ in 0..30 {
+        for _ in 0..60 {
             if self.is_focused(viewer, id) {
                 return;
             }

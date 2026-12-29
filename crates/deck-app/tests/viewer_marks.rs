@@ -12,7 +12,7 @@ use deck_clipboard::content::{Content, PNG};
 use deck_core::color::Rgb;
 use deck_media::edit::{Part, PictureEdit, Shape, render};
 use deck_media::levels::Area;
-use gpui_kit::test::TestWindowExt as _;
+use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
 use gpui_kit::{Pixels, Point, TestAppContext, point, px, size};
 use image::{Rgba, RgbaImage};
 use menu::Menus;
@@ -400,4 +400,71 @@ fn a_cover_stays_when_the_editor_is_left(cx: &mut TestAppContext) {
         height: 300,
     };
     assert_eq!(edit.geometry.area((400, 300)), whole);
+}
+
+#[gpui_kit::test]
+fn a_shape_is_filled_only_if_the_user_wants_it(cx: &mut TestAppContext) {
+    let mut stage = Stage::new(cx);
+    let source = with_secret();
+    let file = stage.file("a.png", &encoded(&source));
+    let viewer = stage.editor(&file);
+    stage.press(&viewer, "l");
+    stage.draw(&viewer, (20.0, 280.0), (60.0, 280.0));
+    let has = |stage: &mut Stage<'_>, label: &str| {
+        stage.act(viewer.1, |window, _| {
+            !window.find_all_by_label(label).is_empty()
+        })
+    };
+    let opacity = "Opacity of the fill in percent";
+    assert!(!has(&mut stage, "Fill"), "a line has no inside");
+    stage.press(&viewer, "r");
+    stage.draw(&viewer, (20.0, 20.0), (120.0, 80.0));
+    let fill = |stage: &mut Stage<'_>| stage.edited(&viewer).marks.last().unwrap().fill;
+    assert_eq!(fill(&mut stage), None);
+    assert!(has(&mut stage, "Fill") && !has(&mut stage, opacity));
+    // The first color after "No fill", which is all there at first.
+    stage.tab_to(&viewer, "mark-fill");
+    stage.press(&viewer, "right");
+    let full = fill(&mut stage).unwrap();
+    assert_eq!(full.opacity, 1.0);
+    stage.type_into(&viewer, opacity, "50");
+    let half = fill(&mut stage).unwrap();
+    assert_eq!((half.color, half.opacity), (full.color, 0.5));
+    // Another color is as opaque, and the line has its own.
+    stage.tab_to(&viewer, "mark-fill");
+    stage.press(&viewer, "right");
+    let other = fill(&mut stage).unwrap();
+    assert!(other.color != full.color && other.opacity == 0.5);
+    stage.press(&viewer, "escape");
+
+    // The next one is like it, but nothing else is filled.
+    stage.press(&viewer, "o");
+    stage.draw(&viewer, (300.0, 20.0), (380.0, 80.0));
+    assert_eq!(fill(&mut stage), Some(other));
+    stage.press(&viewer, "a");
+    stage.draw(&viewer, (300.0, 200.0), (380.0, 260.0));
+    assert_eq!(fill(&mut stage), None);
+    // It is taken hold of by what is in it.
+    stage.click_pixel(&viewer, (340.0, 50.0));
+    assert_eq!(stage.says(&viewer, "chosen").unwrap(), "Ellipse");
+    let edit = stage.edited(&viewer);
+    let new = render(&source, (400, 300), &edit, Part::Result);
+    let [r, g, b, _] = new.get_pixel(340, 50).0;
+    let mixed = |own: u8, below: u8| u32::from(own).midpoint(below.into()) as u8;
+    let wanted = [
+        mixed(other.color.r, 30),
+        mixed(other.color.g, 60),
+        mixed(other.color.b, 90),
+    ];
+    let is_near = [r, g, b]
+        .iter()
+        .zip(wanted)
+        .all(|(a, b)| a.abs_diff(b) <= 2);
+    assert!(is_near, "{:?} {wanted:?}", [r, g, b]);
+    // And back to nothing.
+    stage.tab_to(&viewer, "mark-fill");
+    stage.press(&viewer, "home");
+    let marks = stage.edited(&viewer).marks;
+    assert_eq!(marks[2].fill, None);
+    assert_eq!(marks[1].fill, Some(other));
 }

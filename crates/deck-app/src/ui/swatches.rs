@@ -10,6 +10,15 @@ use std::rc::Rc;
 
 type ChangeHandler = Rc<dyn Fn(usize, &mut Window, &mut App)>;
 
+/// What the choice before the colors is.
+#[derive(Debug, Clone, Copy)]
+enum First {
+    /// The accent, whatever that is.
+    Accent,
+    /// Nothing.
+    None,
+}
+
 /// A choice between colors.
 ///
 /// One stop for Tab; the arrow keys change the choice. Any other color can be picked with a
@@ -18,7 +27,7 @@ type ChangeHandler = Rc<dyn Fn(usize, &mut Window, &mut App)>;
 pub struct Swatches {
     id: ElementId,
     label: SharedString,
-    follow: Option<SharedString>,
+    first: Option<(SharedString, First)>,
     colors: Vec<(SharedString, Hsla)>,
     selected: Option<usize>,
     custom: Option<AnyElement>,
@@ -37,7 +46,7 @@ impl Swatches {
         Self {
             id: id.into(),
             label: label.into(),
-            follow: None,
+            first: None,
             custom: None,
             colors,
             selected,
@@ -49,7 +58,13 @@ impl Swatches {
     /// Adds a first choice that is no color of its own: a hollow ring of the accent, which it
     /// follows. The colors count from 1 then.
     pub fn follow(mut self, title: impl Into<SharedString>) -> Self {
-        self.follow = Some(title.into());
+        self.first = Some((title.into(), First::Accent));
+        self
+    }
+
+    /// Adds a first choice that is no color at all: an empty ring that is struck through. The colors count from 1 then.
+    pub fn none(mut self, title: impl Into<SharedString>) -> Self {
+        self.first = Some((title.into(), First::None));
         self
     }
 
@@ -82,7 +97,7 @@ impl RenderOnce for Swatches {
         let (accent, hovered) = (tokens.accent, tokens.outline);
         let hidden = accent.opacity(0.0);
         let (selected, on_change) = (self.selected, self.on_change);
-        let first = usize::from(self.follow.is_some());
+        let first = usize::from(self.first.is_some());
         let count = first + self.colors.len();
         let on_key = on_change.clone();
         let swatch = |index: usize, title: SharedString, circle: Div| {
@@ -108,11 +123,20 @@ impl RenderOnce for Swatches {
                     this.on_click(move |_, window, cx| handler(index, window, cx))
                 })
         };
-        let follow = self.follow.map(|title| {
+        let (empty, struck) = (tokens.outline, tokens.text_secondary);
+        let follow = self.first.map(|(title, first)| {
+            let circle = match first {
+                First::Accent => div().border_2().border_color(accent),
+                First::None => (div().border_1().border_color(empty))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(icon("slash", 12.0, struck)),
+            };
             div()
                 .flex()
                 .items_center()
-                .child(swatch(0, title, div().border_2().border_color(accent)))
+                .child(swatch(0, title, circle))
                 .child(swatch_separator(cx))
         });
         let colors: Vec<_> = (self.colors.into_iter().enumerate())

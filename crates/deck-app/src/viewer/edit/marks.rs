@@ -15,7 +15,7 @@ use crate::ui::{
 };
 use deck_core::accent::Accent;
 use deck_core::color::Rgb;
-use deck_media::edit::{LEAST_LETTERS, Shape, Words};
+use deck_media::edit::{Fill, LEAST_LETTERS, Shape, Words};
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -46,6 +46,9 @@ pub(super) struct MarkFields {
     width: NumberField,
     letters: NumberField,
     picker: Entity<ColorPickerState>,
+    inside: Entity<ColorPickerState>,
+    /// How much of the fill there is, in percent.
+    opacity: NumberField,
     /// Has the keyboard for all entries of the list.
     list: FocusHandle,
     /// Where the menu of the chosen one opens.
@@ -69,6 +72,27 @@ impl MarkFields {
             }
         })
         .detach();
+        let inside = cx.new(|cx| ColorPickerState::new(window, cx));
+        cx.subscribe(&inside, |view, _, event, cx| {
+            if let ColorPickerEvent::Change(Some(color)) = event {
+                view.paint_inside(theme::to_rgb(*color), "fill", cx);
+            }
+        })
+        .detach();
+        let opacity = NumberField::new(
+            ("Opacity of the fill in percent", ""),
+            (0.0, 100.0),
+            0,
+            |view: &mut ViewerView, value, cx| {
+                let fill = view.editing.as_ref().and_then(Editing::fill);
+                if let Some(fill) = fill {
+                    let opacity = value as f32 / 100.0;
+                    view.fill_mark(Some(Fill { opacity, ..fill }), "opacity", cx);
+                }
+            },
+            window,
+            cx,
+        );
         let width = NumberField::new(
             ("Width of the lines in pixels", ""),
             (1.0, 1000.0),
@@ -100,6 +124,8 @@ impl MarkFields {
             width,
             letters,
             picker,
+            inside,
+            opacity,
             list: cx.focus_handle().tab_stop(true).tab_index(0),
             menu: cx.focus_handle(),
         }
@@ -125,6 +151,11 @@ impl MarkFields {
         self.letters
             .sync(letters.round().into(), is_new, window, cx);
         show_color(&self.picker, editing.color(), window, cx);
+        if let Some(fill) = editing.fill() {
+            show_color(&self.inside, fill.color, window, cx);
+            let percent = (f64::from(fill.opacity) * 100.0).round();
+            self.opacity.sync(percent, is_new, window, cx);
+        }
     }
 
     pub fn is_typed_in(&self, window: &Window, cx: &App) -> bool {
@@ -132,6 +163,7 @@ impl MarkFields {
             self.words.focus_handle(cx),
             self.width.state.focus_handle(cx),
             self.letters.state.focus_handle(cx),
+            self.opacity.state.focus_handle(cx),
         ];
         fields.iter().any(|field| field.is_focused(window))
     }
@@ -153,6 +185,24 @@ impl Editing {
             Some(Chosen::Cover(at)) => self.edit.covers[at].color,
             None if self.marking.tool == Tool::Cover => self.marking.cover,
             None => self.marking.color,
+        }
+    }
+
+    /// What is within the shape that is chosen, or within the one that is drawn next.
+    fn fill(&self) -> Option<Fill> {
+        match self.chosen_mark() {
+            Some(mark) => mark.fill,
+            None => self.marking.fill,
+        }
+    }
+
+    /// Whether what is chosen, or drawn next, has something within it.
+    fn has_inside(&self) -> bool {
+        match self.chosen() {
+            Some(_) => self
+                .chosen_mark()
+                .is_some_and(|mark| mark.shape.has_inside()),
+            None => matches!(self.marking.tool, Tool::Rectangle | Tool::Ellipse),
         }
     }
 }
@@ -285,6 +335,11 @@ impl ViewerView {
             let words = div().w_full().keeps_field_menu().child(words);
             parts.push(words.into_any_element());
         }
+        let has_inside = editing.has_inside();
+        if has_inside {
+            // Without words nobody could tell which of the two is which.
+            parts.push(heading("Line", cx));
+        }
         parts.push(self.render_colors(editing, fields, window, cx));
         if is_text {
             let is_bold = words.map_or(editing.marking.is_bold, |words| words.bold);
@@ -311,6 +366,19 @@ impl ViewerView {
                     .child(fields.width.render(false, window, cx))
                     .into_any_element(),
             );
+        }
+        if has_inside {
+            parts.push(heading("Fill", cx));
+            parts.push(self.render_fill(editing, fields, window, cx));
+            if editing.fill().is_some() {
+                parts.push(
+                    row("fill-opacity")
+                        .child("Opacity")
+                        .child(fields.opacity.render(false, window, cx))
+                        .child("%")
+                        .into_any_element(),
+                );
+            }
         }
         parts
     }
@@ -345,6 +413,35 @@ impl ViewerView {
                 let _ = view.update(cx, |view, cx| {
                     view.end_step();
                     view.paint_mark(all[at].1, "", cx);
+                });
+            })
+            .into_any_element()
+    }
+
+    /// Gives the fill another color, and one that was not there all of it.
+    fn paint_inside(&mut self, color: Rgb, kind: &str, cx: &mut Context<Self>) {
+        let now = self.editing.as_ref().and_then(Editing::fill);
+        self.fill_mark(Some(filled(now, color)), kind, cx);
+    }
+
+    fn render_fill(
+        &self,
+        editing: &Editing,
+        fields: &MarkFields,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let fill = editing.fill();
+        let view = cx.weak_entity();
+        fill_choice(fill, &fields.inside, window, cx)
+            .on_change(move |at, _, cx| {
+                // Fails when the viewer is gone.
+                let _ = view.update(cx, |view, cx| {
+                    view.end_step();
+                    match at.checked_sub(1) {
+                        Some(at) => view.paint_inside(colors()[at].1, "", cx),
+                        None => view.fill_mark(None, "", cx),
+                    }
                 });
             })
             .into_any_element()
@@ -441,6 +538,46 @@ impl ViewerView {
             .children(rows);
         vec![heading("On the picture", cx), list.into_any_element()]
     }
+}
+
+/// A fill in another color, as opaque as it was. Where there was none, or nothing of it could be seen, there is all of it.
+pub fn filled(now: Option<Fill>, color: Rgb) -> Fill {
+    let opacity = now.map(|now| now.opacity).filter(|opacity| *opacity > 0.0);
+    Fill {
+        color,
+        opacity: opacity.unwrap_or(1.0),
+    }
+}
+
+/// The choice of what is within a shape: nothing, which is the first one, one of the [`colors`], or any other.
+pub fn fill_choice(
+    fill: Option<Fill>,
+    picker: &Entity<ColorPickerState>,
+    window: &Window,
+    cx: &App,
+) -> Swatches {
+    let all = colors();
+    let known = |fill: Fill| all.iter().position(|(_, own)| *own == fill.color);
+    let selected = match fill {
+        None => Some(0),
+        Some(fill) => known(fill).map(|at| at + 1),
+    };
+    let titled = all.map(|(title, own)| (title.into(), theme::color(own)));
+    let featured = titled.iter().map(|(_, own)| *own).collect();
+    let is_custom = selected.is_none();
+    let color = fill.filter(|_| is_custom);
+    let custom = color_button(
+        picker,
+        color.map(|fill| theme::color(fill.color)),
+        is_custom,
+        featured,
+        "Another color for the fill".into(),
+        window,
+        cx,
+    );
+    Swatches::new("mark-fill", "Fill", titled.into(), selected)
+        .none("No fill")
+        .custom(custom)
 }
 
 /// Fills a menu with what can be done with what is chosen.
