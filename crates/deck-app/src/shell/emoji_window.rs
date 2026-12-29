@@ -1,6 +1,7 @@
 //! The window around the emoji picker: the same kind of window as the one of the palette, and it goes
 //! the same way, with Escape or when it loses the focus.
 
+use super::overlay::stack::Kind;
 use super::palette_window::{self, Popup};
 use super::{Shell, Slot};
 use crate::emoji::{EmojiPicker, EmojiStart, PickerEvent, Place};
@@ -11,12 +12,14 @@ use gpui_kit::*;
 const SIZE: (f32, f32) = (750.0, 480.0);
 
 pub(super) const POPUP: Popup = Popup {
+    kind: Kind::Emoji,
     name: "the emoji picker",
     title: "Rizzy Deck emoji picker",
     size: SIZE,
     slot: |shell| &mut shell.emoji,
     build,
-    stays: None,
+    grows: None,
+    moves: None,
 };
 
 /// Opens the picker, or leads the open one to where `start` says.

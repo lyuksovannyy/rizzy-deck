@@ -110,6 +110,15 @@ impl FocusedWindow {
     }
 }
 
+/// The screen that the user is at: the one on which the desktop would open the next window.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ActiveScreen {
+    /// The name of the output, such as "DP-1".
+    pub name: String,
+    /// What it shows of the desktop: left, top, width and height, in the desktop's logical pixels.
+    pub area: (f64, f64, f64, f64),
+}
+
 /// Knows which window is focused.
 pub trait WindowWatcher: Send + Sync {
     /// The name of the backend, for logs and the settings page.
@@ -126,6 +135,15 @@ pub trait WindowWatcher: Send + Sync {
     /// window can count as full screen where there is no panel.
     fn guesses_fullscreen(&self) -> bool {
         false
+    }
+
+    /// The screen that the user is at. Cheap: it is known before anybody asks. A desktop that does not tell returns
+    /// [`InputError::Unsupported`](crate::InputError::Unsupported).
+    fn active_screen(&self) -> Result<ActiveScreen> {
+        Err(crate::InputError::unsupported(
+            format!("finding the active screen with {}", self.backend()),
+            "this desktop only tells which window is focused",
+        ))
     }
 
     /// The windows that are open now, for a list to choose a program from. On macOS these are the

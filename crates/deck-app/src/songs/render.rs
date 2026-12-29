@@ -2,6 +2,7 @@
 
 use super::actions::{self, Act, Item};
 use super::morph::{bar_opacity, card_opacity, mix, mix_color};
+use super::moving::layer_area;
 use super::view::{BARS, SongPlace, SongView, permission};
 use super::{BAR, CARD, FAILED_TITLE, NOT_FOUND, NOT_FOUND_TITLE, about, why};
 use crate::assets::Mark;
@@ -19,7 +20,7 @@ use deck_songs::{RecognizeError, Song, Stage, WHAT_I_HEAR};
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::menu::{PopupMenu, ShowContextMenu};
+use gpui_kit::component::menu::{PopupMenu, PopupMenuItem, ShowContextMenu};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::prelude::FluentBuilder as _;
@@ -44,9 +45,19 @@ const STEPS: usize = 10;
 
 /// The actions as a menu.
 fn menu(view: &Entity<SongView>, menu: PopupMenu, cx: &App) -> PopupMenu {
-    actions::menu(view.read(cx).items(cx), menu, cx, |entry, act| {
+    let items = view.read(cx).items(cx);
+    let has_items = !items.is_empty();
+    let menu = actions::menu(items, menu, cx, |entry, act| {
         does(view, entry, move |view, _, cx| view.perform(&act, cx))
-    })
+    });
+    if !view.read(cx).can_be_put() {
+        return menu;
+    }
+    let menu = if has_items { menu.separator() } else { menu };
+    let reset = PopupMenuItem::new("Reset Position");
+    menu.item(does(view, reset, |view, window, cx| {
+        view.reset_place(window, cx)
+    }))
 }
 
 fn line(cx: &App) -> Div {
@@ -54,7 +65,7 @@ fn line(cx: &App) -> Div {
 }
 
 impl SongView {
-    fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn render_header(&self, cx: &mut Context<Self>) -> AnyElement {
         let close = self.close_button("Close", cx);
         let tokens = cx.tokens();
         let is_question = self.state == SongState::Question;
@@ -62,7 +73,12 @@ impl SongView {
             true => QUESTION_TITLE,
             false => "Recognize Song",
         };
+        let is_moved = self.place == SongPlace::Window;
         div()
+            .when(is_moved, |this| {
+                this.cursor(self.grip_cursor())
+                    .on_mouse_down(MouseButton::Left, cx.listener(Self::pressed_header))
+            })
             .h(u(HEADER_HEIGHT))
             .flex_none()
             .flex()
@@ -85,6 +101,24 @@ impl SongView {
             )
             .when(!is_question, |this| this.child(self.source.clone()))
             .child(close)
+            .map(|this| self.with_menu(this.id("song-header"), None, cx))
+    }
+
+    /// Opens the menu on a right click. Only the entry with `current` opens it from the keyboard.
+    fn with_menu(
+        &self,
+        entry: Stateful<Div>,
+        current: Option<&FocusHandle>,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        entry
+            .entry_menu_of(
+                cx.weak_entity(),
+                current,
+                |view, window, cx| view.focus(window, cx),
+                |view, popup, _, cx| menu(view, popup, cx),
+            )
+            .into_any_element()
     }
 
     /// Ends what is going on, and closes the window or this part of the page.
@@ -198,7 +232,7 @@ impl SongView {
 
     /// The bar of the window: what is being done, what is listened to, and below that how loud it is. The disk
     /// in it is drawn by [`Self::render_disk`]. One that is on its way out has nothing to press.
-    fn render_bar(&self, cx: &mut Context<Self>) -> Div {
+    fn render_bar(&self, share: f32, cx: &mut Context<Self>) -> AnyElement {
         let is_live = matches!(self.state, SongState::Running(_));
         let words = self.doing(self.stage, cx);
         let close = is_live.then(|| self.close_button("Stop listening", cx));
@@ -213,7 +247,12 @@ impl SongView {
                 .into_any_element(),
             false => title.child(words).into_any_element(),
         };
-        div()
+        let bar = div()
+            .opacity(bar_opacity(share))
+            .when(is_live, |this| {
+                this.cursor(self.grip_cursor())
+                    .on_mouse_down(MouseButton::Left, cx.listener(Self::pressed_header))
+            })
             .absolute()
             .top_0()
             .left_0()
@@ -241,7 +280,11 @@ impl SongView {
                             .child(close)
                     })),
             )
-            .child(self.render_levels(cx))
+            .child(self.render_levels(cx));
+        match is_live {
+            true => self.with_menu(bar.id("song-bar"), Some(&self.current), cx),
+            false => bar.into_any_element(),
+        }
     }
 
     /// The disk that turns while it listens, on its way to the cover or there and back. In the card at rest,
@@ -642,9 +685,13 @@ impl SongView {
                     0 => "song-primary",
                     _ => "song-second",
                 };
-                Some(key_button(id, &title, key.keys, color, place, cx).on_click(
-                    cx.listener(move |this, _: &ClickEvent, _, cx| this.perform(&act, cx)),
-                ))
+                Some(
+                    key_button(id, &title, key.keys, color, place, cx)
+                        .on_mouse_down(MouseButton::Left, cx.listener(Self::control_pressed))
+                        .on_click(
+                            cx.listener(move |this, _: &ClickEvent, _, cx| this.perform(&act, cx)),
+                        ),
+                )
             })
             .collect();
         footer
@@ -655,11 +702,11 @@ impl SongView {
             .when(is_song, |this| {
                 let keys = self.actions_key().keys;
                 this.child(
-                    key_button("song-actions", "Actions", keys, quiet, place, cx).on_click(
-                        cx.listener(|this, _: &ClickEvent, window, cx| {
+                    key_button("song-actions", "Actions", keys, quiet, place, cx)
+                        .on_mouse_down(MouseButton::Left, cx.listener(Self::control_pressed))
+                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                             this.current.dispatch_action(&ShowContextMenu, window, cx);
-                        }),
-                    ),
+                        })),
                 )
             })
             // The window has it in its header.
@@ -697,8 +744,16 @@ impl SongView {
         root: Stateful<Div>,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
+    ) -> AnyElement {
         let share = self.share(window, cx);
+        let bounds = match self.is_on_layer() {
+            true => match self.bounds_on_layer(share, window, cx) {
+                Some(bounds) => Some(bounds),
+                // It does not show itself in one place to go to another.
+                None => return root.into_any_element(),
+            },
+            false => None,
+        };
         let begins_at = self.begins_at.clone();
         let origin = canvas(
             move |bounds, _, _| begins_at.set(bounds.origin),
@@ -706,7 +761,7 @@ impl SongView {
         );
         let is_running = matches!(self.state, SongState::Running(_));
         let has_bar = is_running || share < 1.0;
-        let bar = has_bar.then(|| self.render_bar(cx).opacity(bar_opacity(share)));
+        let bar = has_bar.then(|| self.render_bar(share, cx));
         let has_card = !is_running && self.state != SongState::Idle;
         let card = has_card.then(|| {
             let header = self.render_header(cx);
@@ -725,18 +780,43 @@ impl SongView {
                 .opacity(card_opacity(share))
                 .child(header)
                 .child(line(cx))
-                .child(div().flex_1().min_h_0().child(body))
+                .child(match self.song() {
+                    // It has a menu of its own.
+                    Some(_) => div().flex_1().min_h_0().child(body).into_any_element(),
+                    None => {
+                        let body = div().flex_1().min_h_0().child(body);
+                        self.with_menu(body.id("song-body"), Some(&self.current), cx)
+                    }
+                })
                 .child(line(cx))
                 .child(footer)
         });
         let disk = has_bar.then(|| self.render_disk(share, window, cx));
-        root.h_full()
+        let content = root
+            .h_full()
             .relative()
             .overflow_hidden()
+            .on_mouse_down(MouseButton::Left, cx.listener(Self::pressed))
+            .when(self.placement.is_dragged(), |this| {
+                this.cursor(self.grip_cursor())
+            })
             .child(origin.absolute().inset_0().size_full())
             .children(bar)
             .children(card)
             .children(disk)
+            .children(self.follow_pointer(cx));
+        let Some(bounds) = bounds else {
+            return content.test_support().into_any_element();
+        };
+        // The content of the window begins there.
+        let at = bounds.origin - layer_area(window).origin;
+        let shown = theme::floating(content.test_support(), window, cx)
+            .absolute()
+            .left(at.x)
+            .top(at.y)
+            .w(bounds.size.width)
+            .h(bounds.size.height);
+        div().relative().size_full().child(shown).into_any_element()
     }
 
     fn fill_page(&mut self, root: Stateful<Div>, cx: &mut Context<Self>) -> Stateful<Div> {
@@ -781,7 +861,7 @@ impl Render for SongView {
             .text_color(cx.tokens().text);
         match self.place {
             SongPlace::Window => self.fill_window(root, window, cx),
-            SongPlace::Page => self.fill_page(root, cx),
+            SongPlace::Page => self.fill_page(root, cx).into_any_element(),
         }
     }
 }

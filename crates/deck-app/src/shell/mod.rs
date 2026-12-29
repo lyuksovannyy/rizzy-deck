@@ -12,6 +12,7 @@ mod main_window;
 #[cfg(any(target_os = "macos", test))]
 mod menu;
 mod notices;
+pub mod overlay;
 mod palette_window;
 mod scan_window;
 pub(crate) mod screen_window;
@@ -21,6 +22,7 @@ mod viewer_window;
 pub use area_window::{AreaPicker, PickError, Wanted, pick};
 pub use camera_window::show_camera;
 pub use main_window::{MainWindow, page_width};
+pub use palette_window::PretendLayers;
 pub use scan_window::show_scan;
 pub use song_window::{show_songs, shows_songs};
 
@@ -85,8 +87,6 @@ struct Shell {
     area: Option<area_window::Picking>,
     /// How many there were.
     selections: u64,
-    /// For each popup that is open or on its way, by its name: nothing that is typed is read.
-    unread: Vec<(&'static str, OwnWindow)>,
     /// The page the main window shows, or shows next.
     page: &'static str,
     /// The part of that page that was asked for, until it is shown.
@@ -139,7 +139,6 @@ pub fn install(requests: Receiver<Request>, cx: &mut App) {
         session: None,
         area: None,
         selections: 0,
-        unread: Vec::new(),
         page: pages::all()[0].id,
         part: None,
         direct: false,
@@ -155,6 +154,7 @@ pub fn install(requests: Receiver<Request>, cx: &mut App) {
         lingers: false,
         is_ending: false,
     });
+    overlay::install(cx);
     song_window::follow(cx);
     bridge::deliver_to_app(requests, cx, |requests, cx| {
         for request in requests {
@@ -162,6 +162,11 @@ pub fn install(requests: Receiver<Request>, cx: &mut App) {
         }
     })
     .detach();
+}
+
+/// Opens the overlay that is always there, where the desktop has such.
+pub fn show_overlay(cx: &mut App) {
+    overlay::start(cx);
 }
 
 /// Shows the tray icon, in the accent color.
@@ -289,6 +294,7 @@ pub(crate) fn spawn_unseen(work: impl AsyncFnOnce(&mut AsyncApp) + 'static, cx: 
 fn needs_deck(request: &Request) -> bool {
     match request {
         Request::HidePalette
+        | Request::ScreenLocked
         | Request::HideAll
         | Request::GiveBack(_)
         | Request::UnseenIsDone
@@ -350,14 +356,9 @@ fn handle(request: Request, cx: &mut App) {
             end_if_unused(cx);
         }
         Request::ShowWindow => main_window::show(cx),
+        Request::ScreenLocked => overlay::close_all(cx),
         Request::HideAll => {
-            area_window::hide(cx);
-            palette_window::hide(cx);
-            clipboard_window::hide(cx);
-            emoji_window::hide(cx);
-            scan_window::hide(cx);
-            camera_window::hide(cx);
-            song_window::hide(cx);
+            overlay::close_all(cx);
             viewer_window::hide(cx);
             main_window::hide(cx);
         }
@@ -552,17 +553,9 @@ fn end(cx: &mut App, how: fn(&mut App)) {
     cx.global_mut::<Shell>().is_ending = true;
     // GPUI's Wayland client panics when quitting itself has to close a window that holds a Native
     // Shell or composition surface (gpui-fast-linux 0.1.24), so they go first.
-    area_window::hide(cx);
-    palette_window::hide(cx);
-    clipboard_window::hide(cx);
-    emoji_window::hide(cx);
-    scan_window::hide(cx);
-    camera_window::hide(cx);
-    song_window::hide(cx);
+    overlay::stop(cx);
     viewer_window::hide(cx);
     main_window::hide(cx);
-    // Fails when it does not run, and then no menu is open.
-    let _ = Services::global(cx).radial.cancel();
     cx.spawn(async move |cx| {
         cx.background_executor().timer(QUIT_DELAY).await;
         cx.update(how);

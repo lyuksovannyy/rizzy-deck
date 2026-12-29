@@ -179,7 +179,9 @@ Arch does not start on Debian 13 or Ubuntu 24.04. The script says so, and instal
   title, artist, album, year and cover, and open the song in Spotify, SoundCloud, YouTube Music, YouTube, Apple
   Music or Deezer. More sites can be switched on, and your own added, in the settings. The page Songs keeps what was
   recognized. The window is a small bar while it listens and grows into the result; it stays above the other
-  windows until you close it. Shazam does not offer this to other programs, so the app asks you before the first time; see
+  windows until you close it. Drag it anywhere, or move it with Alt and the arrow keys: it opens there again on that
+  screen (not on GNOME, which does not tell where windows are), and a double click on its top puts it back to the
+  middle. Shazam does not offer this to other programs, so the app asks you before the first time; see
   [Recognizing songs](#recognizing-songs).
 - **Mixer**: channels from devices, applications and the soundboard, with separate volumes for what you hear
   and what others hear. What you hear, what the stream gets and what calls get stand at the left of the
@@ -307,6 +309,7 @@ for songs.
 | Macros: pressing a key that is also a shortcut | Not run; tested with a pretended desktop | Not run | Not run, needs Accessibility |
 | Macros: conditions on the focused window | Works on KDE and Hyprland [2] | Not run | Not run, needs Accessibility |
 | Radial menus | Partly: tested over a pretended mouse; keeping a real mouse from a game was not verified [3] | Not run | Not run, needs Accessibility |
+| Closing the windows above the others when the screen locks | Partly: the signals of KDE, GNOME and logind are heard on a private bus, no real lock screen was tried. `swaylock` and `hyprlock` tell nobody, unless they are started by `loginctl lock-session` | Not run | Not run |
 | Clipboard history: recording and copying | Works on KDE (Wayland); X11 only under Xwayland [4] | Not run | Not run |
 | Clipboard history: actions on right click, hidden passwords and sensitive text | Partly: tested with a pretended clipboard and looked at in pictures without a window; not tried with a real password manager | Not run | Not run |
 | Clipboard history: pasting into the app in front | Works on KDE (Wayland), run once into Kate through the command, with Copy, Paste and Copy and paste; needs access to `/dev/uinput` | Not run | Not run, needs Accessibility |
@@ -362,7 +365,8 @@ for songs.
 3. Taking the mouse needs the `input` group; without it the menu's window takes the clicks, but a game that has
    locked the pointer still sees its motion. The menu opens at the pointer on KDE, Hyprland and X11, and in the
    middle of the screen on other Wayland desktops. Escape does not close a menu on Wayland, because only the
-   desktop sees the keyboard; a right click does.
+   desktop sees the keyboard, unless a window of
+   Rizzy Deck has it; a right click does.
 4. On Wayland it needs a compositor with `ext-data-control-v1` or `wlr-data-control-unstable-v1`, such as KDE
    Plasma, Sway or Hyprland; only the first one, on KDE, was tried. GNOME has neither, and the page says so. On
    KDE another clipboard manager usually has Super+V, which KDE calls Meta+V: the Clipboard page says how to free it.
@@ -556,6 +560,33 @@ managers, password prompts, games of Steam and virtual machines, and can take th
   The next press in that window types only what is missing.
 - On Windows, the keys of programs that run as administrator are not seen, and tools that press keys of their own,
   such as AutoHotkey or the remapping of PowerToys, make it forget what was typed.
+
+### Windows above the others
+
+The palette, the clipboard history, the emoji picker, a scan result, the camera scanner, the window in which a song is
+recognized and a radial menu open above the other windows. They know of each other:
+
+- The palette is above everything. When anything else opens, it closes.
+- Otherwise the newest is on top, and a click on an older one brings it to the front.
+- The clipboard history, the emoji picker, a scan result and the camera scanner replace each other. The song window
+  stays beside them.
+- Escape closes the topmost one only, one with each press.
+- All of them close when the screen locks. The main window and the viewer stay.
+
+On Wayland with layers, which GNOME does not have, an empty overlay is always there over every screen. Where the desktop
+also says on which screen the pointer is (KDE Plasma and Hyprland; only the first was tried), radial menus appear in it:
+in a nested KDE session after about 0.01 s in place of 0.1 s. It lets every click through, never has the keyboard and is
+not drawn while it is empty. A menu has a window of its own, as everywhere else, while another of these windows is open,
+and where it needs the clicks because the mouse cannot be taken.
+
+The overlay may cost a game in full screen some performance, as the desktop has to look after one more surface in
+each of the game's pictures. Nobody has measured that yet. If a game suffers, switch the overlay off in `settings.toml`,
+as the settings screen does not have it, and start Rizzy Deck again:
+
+```toml
+[experimental]
+overlay_surface = false
+```
 
 ### Recognizing songs
 

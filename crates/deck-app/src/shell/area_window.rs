@@ -14,13 +14,11 @@
 //! The picture is fitted into the window, and what is selected is found through the place where it was
 //! drawn. So neither the scale of the screen matters, nor whether the picture is of several screens.
 
-use super::{
-    APP_ID, Shell, Slot, camera_window, clipboard_window, emoji_window, give_back, palette_window,
-    scan_window, screen_window,
-};
+use super::overlay::{self, stack::Kind};
+use super::{APP_ID, Shell, Slot, screen_window};
 use crate::builtin_keys::{BuiltinKey, CANCEL_AREA, WHOLE_SCREEN, Where};
 use crate::services::input::HAND_OVER;
-use crate::services::{MediaError, OwnWindow, Services};
+use crate::services::{MediaError, Services};
 use crate::theme::{ActiveTokens as _, Tokens, radius, text, u};
 use crate::ui::Keycaps;
 use deck_capture::{FADED, ScreenPlace, StillRequest};
@@ -81,8 +79,6 @@ pub enum PickError {
 pub(super) struct Picking {
     id: u64,
     window: Option<WindowHandle<AreaPicker>>,
-    /// While the window is there: nothing that is typed is read.
-    unread: Option<OwnWindow>,
 }
 
 /// Lets the user select a part of the screen, and returns it. `None` if they changed their mind, which
@@ -93,20 +89,12 @@ pub(super) struct Picking {
 /// Dropping the task does not close the window, but then nobody hears of the selection.
 pub fn pick(wanted: Wanted, cx: &mut App) -> Task<Result<Option<Picture>, PickError>> {
     hide(cx);
-    palette_window::hide(cx);
-    clipboard_window::hide(cx);
-    emoji_window::hide(cx);
-    scan_window::hide(cx);
-    camera_window::hide(cx);
+    overlay::opens(Kind::Area, cx);
     let services = Services::global(cx).clone();
     let shell = cx.global_mut::<Shell>();
     shell.selections += 1;
     let id = shell.selections;
-    shell.area = Some(Picking {
-        id,
-        window: None,
-        unread: None,
-    });
+    shell.area = Some(Picking { id, window: None });
     // One that the user has open is a part of what they see.
     let hide_own_windows = matches!(shell.main, Slot::Closed);
     // Plasma on X11 does not. Where KWin refuses, the wait is before the next way to a picture.
@@ -151,10 +139,9 @@ fn is_wanted(id: u64, cx: &App) -> bool {
 }
 
 fn closed(id: u64, cx: &mut App) {
-    if is_wanted(id, cx)
-        && let Some(unread) = (cx.global_mut::<Shell>().area.take()).and_then(|it| it.unread)
-    {
-        give_back(unread, cx);
+    if is_wanted(id, cx) {
+        cx.global_mut::<Shell>().area = None;
+        overlay::closed(Kind::Area, cx);
     }
 }
 
@@ -266,7 +253,6 @@ async fn ask(
     cx: &mut AsyncApp,
 ) -> Result<Option<Area>, PickError> {
     let (sender, selected) = flume::bounded(1);
-    let unread = cx.update(|cx| Services::global(cx).typing.popup());
     let screen = prepared.screen.clone();
     let shown = Shown {
         id,
@@ -275,9 +261,10 @@ async fn ask(
         tiles: Arc::new(prepared.tiles),
         answer: sender,
     };
-    cx.update(|cx| match &mut cx.global_mut::<Shell>().area {
-        Some(picking) if picking.id == id => picking.unread = Some(unread),
-        _ => {}
+    cx.update(|cx| {
+        if is_wanted(id, cx) {
+            overlay::covers(Kind::Area, cx);
+        }
     });
     for frame in cx.update(|cx| frames(screen.as_ref(), cx)) {
         let kind = frame.kind.clone();
@@ -561,14 +548,9 @@ impl AreaPicker {
 }
 
 /// Says whether what is typed from now on is typed here.
-fn keyboard_changed(id: u64, has_keyboard: bool, cx: &App) {
-    let picking = cx.global::<Shell>().area.as_ref();
-    let picking = picking.filter(|picking| picking.id == id);
-    if let Some(unread) = picking.and_then(|picking| picking.unread.as_ref()) {
-        match has_keyboard {
-            true => unread.has_keyboard(),
-            false => unread.lost_keyboard(),
-        }
+fn keyboard_changed(id: u64, has_keyboard: bool, cx: &mut App) {
+    if is_wanted(id, cx) {
+        overlay::keyboard_changed(Kind::Area, has_keyboard, cx);
     }
 }
 

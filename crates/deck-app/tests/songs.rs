@@ -13,8 +13,8 @@ use deck_songs::{Answer, History, ServiceError, Song, SongSettings, SoundError, 
 use gpui_kit::base::Root;
 use gpui_kit::test::{TestEventExt as _, TestWindowExt as _};
 use gpui_kit::{
-    AnyWindowHandle, App, AppContext as _, Bounds, ElementId, Entity, MouseButton, Pixels,
-    TestAppContext, VisualTestContext, Window, px, size,
+    AnyWindowHandle, App, AppContext as _, Bounds, ElementId, Entity, MouseButton, Pixels, Point,
+    TestAppContext, VisualTestContext, Window, point, px, size,
 };
 use menu::Menus;
 use rizzy_deck::mod_key;
@@ -26,7 +26,7 @@ use rizzy_deck::services::{
     Backends, Condition, OnConflict, RECOGNIZE, RECOGNIZE_QUIETLY, Request, STOP_LISTENING,
     ServiceId, SongState,
 };
-use rizzy_deck::shell::MainWindow;
+use rizzy_deck::shell::{MainWindow, PretendLayers};
 use rizzy_deck::songs::SongView;
 use serde_json::json;
 use std::time::Duration;
@@ -55,7 +55,11 @@ impl<'a> Test<'a> {
     }
 
     fn unasked(cx: &'a mut TestAppContext) -> Self {
-        let folder = tempfile::tempdir().unwrap();
+        Self::start_in(tempfile::tempdir().unwrap(), cx)
+    }
+
+    /// With what a run before has left there.
+    fn start_in(folder: tempfile::TempDir, cx: &'a mut TestAppContext) -> Self {
         let app = Headless::start(folder.path()).unwrap();
         app.songs.know(fake::song());
         app.install(cx);
@@ -1633,4 +1637,209 @@ fn escape_ends_the_listening_from_anywhere_on_the_page(cx: &mut TestAppContext) 
         drop(gate);
     }
     assert_eq!(stage.app.services.songs.history().len(), 3);
+}
+
+// Moving the window. It is drawn in a layer as large as the screen, as on Wayland.
+
+/// Where the user has put the window, by screen, as it is written to the file.
+fn kept(stage: &Test) -> deck_core::toml::Table {
+    stage.app.services.settings.save().unwrap();
+    let paths = deck_core::paths::Paths::with_root(stage.folder.path());
+    let file = std::fs::read_to_string(paths.settings_file()).unwrap();
+    let file: deck_core::toml::Table = file.parse().unwrap();
+    let screens = file.get("song_window").and_then(|it| it.get("screens"));
+    let screens = screens.and_then(|screens| screens.as_table().cloned());
+    screens.unwrap_or_default()
+}
+
+impl Test<'_> {
+    /// The window while it listens, over the whole screen.
+    fn bar_on_layer(&mut self) -> AnyWindowHandle {
+        self.cx.update(|cx| cx.set_global(PretendLayers));
+        self.run(RECOGNIZE);
+        self.window_with("the bar", |state| matches!(state, SongState::Running(_)))
+    }
+
+    /// Where the bar or the card is.
+    fn place(&mut self, window: AnyWindowHandle) -> Bounds<Pixels> {
+        self.bounds(window, "songs")
+    }
+
+    /// Drags what is there by this much.
+    fn drag(&mut self, window: AnyWindowHandle, id: &'static str, by: (f32, f32)) {
+        let from = self.bounds(window, id).center();
+        let to = from + point(px(by.0), px(by.1));
+        self.act(window, |window, cx| window.drag(from, to, cx));
+    }
+
+    fn screen(&mut self, window: AnyWindowHandle) -> Bounds<Pixels> {
+        let size = self.act(window, |window, _| window.viewport_size());
+        Bounds::new(Point::default(), size)
+    }
+
+    /// Lets Shazam answer.
+    fn answered(&mut self, window: AnyWindowHandle) {
+        self.app.songs.take_time(false);
+        let view = shown(self.cx).unwrap().0;
+        self.until("the answer", |cx| {
+            view.read_with(cx, |view, _| !matches!(view.state(), SongState::Running(_)))
+        });
+        self.pass(ANIMATION);
+        self.act(window, |_, _| {});
+    }
+}
+
+#[gpui_kit::test]
+fn the_window_is_dragged_and_the_card_grows_where_the_bar_is(cx: &mut TestAppContext) {
+    let mut stage = Test::new(cx);
+    stage.app.songs.take_time(true);
+    let window = stage.bar_on_layer();
+    let screen = stage.screen(window);
+    let first = stage.place(window);
+    assert_eq!(first.size, size(px(BAR.0), px(BAR.1)));
+    assert_eq!(first.center(), screen.center());
+
+    // By a text and by the bars that show how loud it is.
+    stage.drag(window, "song-status", (-150.0, 90.0));
+    let moved = stage.place(window);
+    assert_eq!(moved.origin, first.origin + point(px(-150.0), px(90.0)));
+    stage.drag(window, "song-levels", (50.0, 10.0));
+    let bar = stage.place(window);
+    assert_eq!(bar.origin, first.origin + point(px(-100.0), px(100.0)));
+
+    // Not by a button, which still works.
+    stage.drag(window, "song-source", (80.0, 80.0));
+    stage.drag(window, "song-close", (80.0, 80.0));
+    assert_eq!(stage.place(window), bar);
+    assert!(matches!(stage.state(), SongState::Running(_)));
+
+    stage.answered(window);
+    let card = stage.place(window);
+    assert_eq!(card.size, size(px(CARD.0), px(CARD.1)));
+    assert_eq!(card.center(), bar.center());
+
+    // The card as well, by its header and by its cover, and it is a bar there again.
+    stage.drag(window, "song-heading", (60.0, -40.0));
+    stage.drag(window, "song-found", (10.0, 0.0));
+    let card = stage.place(window);
+    assert_eq!(card.center(), bar.center() + point(px(70.0), px(-40.0)));
+    for id in ["song-open-spotify", "song-actions", "song-primary"] {
+        stage.drag(window, id, (0.0, 200.0));
+        assert_eq!(stage.place(window), card, "{id}");
+    }
+    stage.app.songs.take_time(true);
+    stage.app.songs.advance(Duration::from_secs(60));
+    stage.press(window, mod_key!("r"));
+    stage.pass(ANIMATION);
+    let bar = stage.place(window);
+    assert_eq!(bar.size, size(px(BAR.0), px(BAR.1)));
+    assert_eq!(bar.center(), card.center());
+}
+
+#[gpui_kit::test]
+fn at_an_edge_the_window_stays_on_the_screen(cx: &mut TestAppContext) {
+    let mut stage = Test::new(cx);
+    stage.app.songs.take_time(true);
+    let window = stage.bar_on_layer();
+    let screen = stage.screen(window);
+    stage.drag(window, "song-status", (4000.0, 4000.0));
+    let bar = stage.place(window);
+    assert_eq!(bar.bottom_right(), screen.bottom_right());
+    stage
+        .app
+        .songs
+        .answer([Ok(Answer::NoMatch { listen_more: None })]);
+    stage.answered(window);
+    assert_eq!(stage.state(), SongState::NotFound);
+    let card = stage.place(window);
+    assert_eq!(card.bottom_right(), bar.bottom_right(), "it grows upwards");
+    // By the words that say why there is no song.
+    stage.drag(window, "song-nothing", (-4000.0, -4000.0));
+    assert_eq!(stage.place(window).origin, screen.origin);
+    // The screen becomes smaller.
+    stage.drag(window, "song-nothing", (4000.0, 4000.0));
+    let small = size(px(700.0), px(500.0));
+    stage.cx.simulate_window_resize(window, small);
+    let card = stage.place(window);
+    assert_eq!(card.bottom_right(), point(small.width, small.height));
+}
+
+#[gpui_kit::test]
+fn the_window_opens_where_it_was_and_is_put_back(cx: &mut TestAppContext) {
+    let mut stage = Test::new(cx);
+    stage.app.songs.take_time(true);
+    let window = stage.bar_on_layer();
+    let first = stage.place(window);
+    assert!(kept(&stage).is_empty());
+    stage.drag(window, "song-status", (120.0, -80.0));
+    let moved = stage.place(window);
+    assert_eq!(kept(&stage).len(), 1);
+    stage.press(window, "escape");
+    stage.gone();
+    let window = stage.bar_on_layer();
+    assert_eq!(stage.place(window), moved);
+
+    // Two clicks on the bar. One is not enough.
+    stage.click(window, "song-status");
+    assert_eq!(stage.place(window), moved);
+    stage.act(window, |window, cx| window.double_click("song-status", cx));
+    assert_eq!(stage.place(window), first);
+    assert!(kept(&stage).is_empty());
+
+    // The keys, which also stop at the edge and come back from there at once.
+    stage.press(window, "alt-left");
+    stage.press(window, "alt-up");
+    let step = point(px(-24.0), px(-24.0));
+    assert_eq!(stage.place(window).origin, first.origin + step);
+    for _ in 0..80 {
+        stage.press(window, "alt-left");
+    }
+    assert_eq!(stage.place(window).left(), px(0.0));
+    stage.press(window, "alt-right");
+    assert_eq!(stage.place(window).left(), px(24.0));
+
+    // The menu, with the bar and with the song.
+    let menus = Menus(window);
+    menus.right_click(stage.cx, "song-status");
+    assert_eq!(menus.items(stage.cx), ["Reset Position"]);
+    menus.choose(stage.cx, "Reset Position");
+    assert_eq!(stage.place(window), first);
+    stage.press(window, "alt-down");
+    stage.answered(window);
+    assert_ne!(stage.place(window).center(), first.center());
+    menus.right_click(stage.cx, "song-found");
+    let items = menus.items(stage.cx);
+    assert_eq!(items.last().map(String::as_str), Some("Reset Position"));
+    menus.choose(stage.cx, "Reset Position");
+    assert_eq!(stage.place(window).center(), first.center());
+}
+
+/// Opens the window in a run after one that left this for a screen.
+fn after_a_restart(screen: &str, cx: &mut TestAppContext) -> (Point<Pixels>, Bounds<Pixels>) {
+    let folder = tempfile::tempdir().unwrap();
+    let paths = deck_core::paths::Paths::with_root(folder.path());
+    std::fs::create_dir_all(&paths.config_dir).unwrap();
+    let file = format!("[song_window.screens.\"{screen}\"]\nx = 0.25\ny = 0.75\n");
+    std::fs::write(paths.settings_file(), file).unwrap();
+    let mut stage = Test::start_in(folder, cx);
+    stage.set(|songs| songs.answer(QUESTION_VERSION, true));
+    stage.app.songs.take_time(true);
+    let window = stage.bar_on_layer();
+    assert_eq!(kept(&stage).len(), 1, "it is not forgotten");
+    (stage.place(window).center(), stage.screen(window))
+}
+
+#[gpui_kit::test]
+fn the_place_is_there_after_a_restart(cx: &mut TestAppContext) {
+    let screen = cx.update(|cx| cx.primary_display().unwrap().uuid().unwrap());
+    let (at, screen) = after_a_restart(&screen.to_string(), cx);
+    let expected = point(screen.size.width * 0.25, screen.size.height * 0.75);
+    let off = at - expected;
+    assert!(off.x.abs() <= px(1.0) && off.y.abs() <= px(1.0), "{off:?}");
+}
+
+#[gpui_kit::test]
+fn a_screen_that_is_gone_says_nothing_about_another(cx: &mut TestAppContext) {
+    let (at, screen) = after_a_restart("a screen that is gone", cx);
+    assert_eq!(at, screen.center());
 }

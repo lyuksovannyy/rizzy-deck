@@ -12,6 +12,7 @@ pub mod console;
 pub mod elevated;
 pub mod foreground;
 pub mod icon;
+pub mod lock;
 pub mod native_window;
 pub mod permissions;
 pub mod signals;

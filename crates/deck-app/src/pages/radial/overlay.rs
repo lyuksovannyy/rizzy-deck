@@ -10,20 +10,24 @@
 //!
 //! | System | How |
 //! |---|---|
+//! | Wayland with layers, while nothing else of ours is above the other windows | the surface that is always there: see `shell/overlay/host.rs`. The ring is on the screen some milliseconds after the shortcut in place of about 80. Not where the window has to take the mouse, nor where the desktop does not name the screen |
 //! | Wayland with layers (KDE Plasma, Hyprland, Sway, COSMIC) | a layer above everything, full screen windows included, without the keyboard and with an empty input region |
 //! | Wayland without (GNOME) | a normal window, which the desktop places and may focus |
 //! | X11, Windows, macOS | a popup that is not activated. Clicks do not pass through it. Not run on these yet |
 
 use super::ring::{self, Face, Look, Motion};
 use crate::bridge;
+use crate::services::Services;
 use crate::services::radial::{Aimed, OpenMenu, Placement, RadialNews};
-use crate::services::{OwnWindow, Services};
+#[cfg(target_os = "linux")]
+use crate::shell::overlay::host::{self, HostView};
+use crate::shell::overlay::{self, stack::Kind};
 use crate::shell::{APP_ID, screen_window};
 use crate::theme::Tokens;
 use deck_core::keys::MouseButton as DeckButton;
 use deck_radial::cursor::{Aim, Feel, Frame as Shapes, Shape};
 use deck_radial::geometry::keep_on_screen;
-use deck_radial::{Cursor, RadialMenu, Rect, SessionEvent};
+use deck_radial::{Cursor, RadialMenu, Rect, Screen, SessionEvent};
 use gpui_kit::*;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -37,9 +41,9 @@ const PAGE: f32 = 60.0;
 /// A ring this close to the pointer, in pixels, is at the pointer.
 const SAME_PLACE: f64 = 4.0;
 
-/// The open overlay, and what keeps the clicks on it from counting as clicks in the app below.
+/// The open overlay.
 #[derive(Default)]
-struct Overlay(Slot, Option<OwnWindow>);
+struct Overlay(Slot);
 
 #[derive(Default)]
 enum Slot {
@@ -47,7 +51,42 @@ enum Slot {
     Closed,
     /// The window is on its way, and what happened to the menu since.
     Opening(u64, Vec<RadialNews>),
-    Open(WindowHandle<OverlayView>),
+    Open(Place),
+}
+
+/// Where the ring is.
+#[derive(Clone)]
+enum Place {
+    /// In a window of its own.
+    Window(WindowHandle<OverlayView>),
+    /// In the surface that is always there. Only that keeps the ring, so that it ends with the surface.
+    #[cfg(target_os = "linux")]
+    Host(WindowHandle<HostView>, WeakEntity<OverlayView>),
+}
+
+impl Place {
+    fn follow(self, news: &RadialNews, cx: &mut App) {
+        match self {
+            // Fails when the desktop closed the window first.
+            Self::Window(window) => {
+                let _ = window.update(cx, |view, _, cx| view.follow(news, cx));
+            }
+            #[cfg(target_os = "linux")]
+            Self::Host(_, view) => {
+                let _ = view.update(cx, |view, cx| view.follow(news, cx));
+            }
+        }
+    }
+
+    fn close(self, cx: &mut App) {
+        match self {
+            Self::Window(window) => {
+                let _ = window.update(cx, |_, window, _| window.remove_window());
+            }
+            #[cfg(target_os = "linux")]
+            Self::Host(window, _) => host::clear(window, cx),
+        }
+    }
 }
 
 impl Global for Overlay {}
@@ -66,44 +105,43 @@ pub(super) fn install(cx: &mut App) {
 
 fn follow(news: RadialNews, cx: &mut App) {
     match news {
-        RadialNews::Opened(menu) => {
-            let unread = Services::global(cx).typing.overlay();
-            // The one of a menu that was open until now goes after it.
-            let _last = cx.global_mut::<Overlay>().1.replace(unread);
+        RadialNews::Opened(mut menu) => {
+            menu.placement = on_a_screen(menu.placement, overlay::active_screen(cx));
+            overlay::opens(Kind::Ring, cx);
+            overlay::covers(Kind::Ring, cx);
             open(*menu, cx);
         }
-        RadialNews::Closed(_) => {
-            if let Some(unread) = cx.global_mut::<Overlay>().1.take() {
-                crate::shell::give_back(unread, cx);
-            }
+        RadialNews::Closed(reason) => {
+            overlay::ring_closed(reason, cx);
             close(cx);
         }
         change => match &mut cx.global_mut::<Overlay>().0 {
             Slot::Closed => {}
             Slot::Opening(_, missed) => missed.push(change),
-            Slot::Open(window) => {
-                // Fails when the desktop closed the window first.
-                let _ = window
-                    .clone()
-                    .update(cx, |view, _, cx| view.follow(&change, cx));
-            }
+            Slot::Open(place) => place.clone().follow(&change, cx),
         },
     }
 }
 
 fn close(cx: &mut App) {
-    if let Slot::Open(window) = std::mem::take(&mut cx.global_mut::<Overlay>().0) {
-        let _ = window.update(cx, |_, window, _| window.remove_window());
+    if let Slot::Open(place) = std::mem::take(&mut cx.global_mut::<Overlay>().0) {
+        place.close(cx);
     }
 }
 
 fn open(menu: OpenMenu, cx: &mut App) {
     close(cx);
+    let asked = Instant::now();
     let session = menu.session;
+    #[cfg(target_os = "linux")]
+    if let Some(place) = open_in_host(&menu, asked, cx) {
+        cx.global_mut::<Overlay>().0 = Slot::Open(place);
+        return;
+    }
     cx.global_mut::<Overlay>().0 = Slot::Opening(session, Vec::new());
     cx.spawn(async move |cx| {
         for frame in cx.update(|cx| frames(&menu, cx)) {
-            let opened = cx.update(|cx| open_window(&menu, &frame, cx)).await;
+            let opened = cx.update(|cx| open_window(&menu, &frame, asked, cx)).await;
             let window = match opened {
                 Ok(window) => window,
                 Err(error) => {
@@ -116,13 +154,8 @@ fn open(menu: OpenMenu, cx: &mut App) {
                 match slot {
                     Slot::Opening(current, missed) if *current == session => {
                         let missed = std::mem::take(missed);
-                        *slot = Slot::Open(window);
-                        // The desktop may close it, for example with its screen. The mouse must
-                        // not stay with a menu that nobody sees. After a menu it says nothing new.
-                        let _ = window.update(cx, |_, _, cx| {
-                            cx.on_release(|view, cx| view.report(SessionEvent::FocusLost, cx))
-                                .detach();
-                        });
+                        *slot = Slot::Open(Place::Window(window));
+                        let _ = window.update(cx, |_, _, cx| end_with_the_view(cx));
                         for news in missed {
                             follow(news, cx);
                         }
@@ -149,6 +182,56 @@ fn open(menu: OpenMenu, cx: &mut App) {
     .detach();
 }
 
+/// The desktop may close the window, for example with its screen. The mouse must not stay with a menu that nobody
+/// sees. After a menu it says nothing new.
+fn end_with_the_view(cx: &mut Context<OverlayView>) {
+    cx.on_release(|view, cx| view.report(SessionEvent::FocusLost, cx))
+        .detach();
+}
+
+/// Draws the ring in the surface that is always there. `None` if that is not over the screen of the ring, if something
+/// else of ours is open, which would be above it, or if the ring needs the clicks. The desktop is only known to pass
+/// them on at once to a window that is new.
+#[cfg(target_os = "linux")]
+fn open_in_host(menu: &OpenMenu, asked: Instant, cx: &mut App) -> Option<Place> {
+    let screen = menu.placement.screen.as_ref()?;
+    if menu.needs_pointer || !overlay::is_alone(Kind::Ring, cx) {
+        return None;
+    }
+    let display = host::display_named(&screen.name, cx)?;
+    let reach = ring::reach(&menu.menu.appearance);
+    let view = OverlayView::of(menu, Some(center_on(&menu.placement, screen.bounds, reach)));
+    let placed = SessionEvent::Placed {
+        at_pointer: is_at_pointer(&menu.placement, screen.bounds, reach),
+    };
+    let mut drawn = None;
+    let window = host::put(display, cx, |window, cx| {
+        view.report(placed, cx);
+        log_first_frame(asked, window);
+        let view = cx.new(|cx| {
+            end_with_the_view(cx);
+            view
+        });
+        drawn = Some(view.downgrade());
+        view.into()
+    })?;
+    Some(Place::Host(window, drawn?))
+}
+
+fn log_first_frame(asked: Instant, window: &Window) {
+    let ms = move || asked.elapsed().as_secs_f64() * 1e3;
+    window.on_next_frame(move |window, _| {
+        let (size, first) = (window.viewport_size(), ms());
+        // By then the first one has gone to the desktop.
+        window.on_next_frame(move |_, _| {
+            log::debug!(
+                "the overlay was drawn after {first:.1} ms, the frame behind it after {:.1} ms, {size:?} large",
+                ms()
+            );
+        });
+    });
+}
+
 /// A window to try.
 struct Frame {
     kind: WindowKind,
@@ -159,6 +242,17 @@ struct Frame {
     /// Whether that is where the pointer was when the menu opened.
     is_at_pointer: bool,
     is_click_through: bool,
+}
+
+/// Where nobody knew the pointer in time, the ring goes to the middle of the screen that the user is at.
+fn on_a_screen(placement: Placement, active: Option<Screen>) -> Placement {
+    match (&placement.center, &placement.screen) {
+        (None, None) => Placement {
+            screen: active,
+            ..placement
+        },
+        _ => placement,
+    }
 }
 
 /// The middle of the ring on the screen, seen from its corner, so that all of the ring is on it.
@@ -310,6 +404,7 @@ fn popup_frame(menu: &OpenMenu, reach: f64, cx: &App) -> Frame {
 fn open_window(
     menu: &OpenMenu,
     frame: &Frame,
+    asked: Instant,
     cx: &mut App,
 ) -> Task<Result<WindowHandle<OverlayView>>> {
     let options = WindowOptions {
@@ -338,12 +433,8 @@ fn open_window(
         at_pointer: frame.is_at_pointer,
     };
     view.report(placed, cx);
-    let asked = Instant::now();
     cx.open_window(options, move |window, cx| {
-        window.on_next_frame(move |window, _| {
-            let (size, delay) = (window.viewport_size(), asked.elapsed());
-            log::debug!("the overlay was drawn after {delay:?}, {size:?} large");
-        });
+        log_first_frame(asked, window);
         window.set_window_title("Rizzy Deck radial menu");
         if is_click_through {
             window.set_input_region(Some(&[]));
@@ -603,9 +694,9 @@ impl RenderOnce for Animated {
 
 #[cfg(test)]
 mod tests {
-    use super::{LINES, PAGE, center_on, is_at_pointer, notches};
+    use super::{LINES, PAGE, center_on, is_at_pointer, notches, on_a_screen};
     use crate::services::radial::Placement;
-    use deck_radial::Rect;
+    use deck_radial::{Rect, Screen};
     use gpui_kit::{ScrollDelta, point, px};
 
     #[test]
@@ -623,6 +714,25 @@ mod tests {
         assert_eq!(middle(at(2800.0, 300.0)), point(px(640.0), px(300.0)));
         assert_eq!(middle(at(2161.0, 719.0)), point(px(200.0), px(520.0)));
         assert_eq!(middle(Placement::default()), point(px(640.0), px(360.0)));
+    }
+
+    #[test]
+    fn without_a_pointer_the_ring_is_where_the_user_is() {
+        let screen = |name: &str| Screen {
+            name: name.into(),
+            bounds: Rect::new(0.0, 0.0, 800.0, 600.0),
+        };
+        let nowhere = Placement::default();
+        let active = || Some(screen("DP-2"));
+        let placed = on_a_screen(nowhere.clone(), active());
+        assert_eq!((placed.center, placed.screen), (None, active()));
+        assert_eq!(on_a_screen(nowhere.clone(), None), nowhere);
+        // What is known about the pointer is newer.
+        let known = Placement {
+            screen: Some(screen("DP-1")),
+            ..nowhere
+        };
+        assert_eq!(on_a_screen(known.clone(), active()), known);
     }
 
     #[test]

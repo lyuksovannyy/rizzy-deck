@@ -2,13 +2,14 @@
 
 use super::actions::{self, Act, Item, items};
 use super::morph::{Morph, Spin, size_at};
+use super::place::Placement;
 use super::source::{SourceButton, SourceChosen};
 use crate::bridge;
 use crate::builtin_keys::{self, BuiltinKey};
 use crate::pages::settings;
 use crate::services::{Began, Cover, CoverSize, Request, Services, SongNews, SongState, songs};
 use crate::system::permissions;
-use crate::theme;
+use crate::theme::{self, Frame};
 use deck_macos::Permission;
 use deck_songs::{Access, Song, SongSettings, Stage};
 use gpui_kit::component::menu::ShowContextMenu;
@@ -78,7 +79,13 @@ pub struct SongView {
     pub(super) cover_at: Rc<Cell<Option<Bounds<Pixels>>>>,
     pub(super) begins_at: Rc<Cell<Point<Pixels>>>,
     /// The size that the window has or was asked to have.
-    size: Size<Pixels>,
+    pub(super) size: Size<Pixels>,
+    /// Where the window is. Only in the window.
+    pub(super) placement: Placement,
+    /// What draws nothing around a window that is a layer, and puts the blur behind what is in it.
+    pub(super) frame: Option<Entity<Frame>>,
+    /// The button of the mouse went down on something that uses it.
+    pub(super) is_control_pressed: bool,
 }
 
 impl EventEmitter<SongEvent> for SongView {}
@@ -155,6 +162,9 @@ impl SongView {
             cover_at: Rc::default(),
             begins_at: Rc::default(),
             size: window.viewport_size(),
+            placement: Placement::new(),
+            frame: None,
+            is_control_pressed: false,
         }
     }
 
@@ -218,6 +228,13 @@ impl SongView {
             true => end,
             false => self.morph.share(now),
         };
+        if !cx.reduce_motion() && (share != end || matches!(self.state, SongState::Running(_))) {
+            window.request_animation_frame();
+        }
+        if self.is_on_layer() {
+            // The window always has the size of the screen.
+            return share;
+        }
         // The shadow is a part of the window where the application draws it.
         let around = window_paddings(window);
         let around = size(around.left + around.right, around.top + around.bottom);
@@ -225,10 +242,12 @@ impl SongView {
         if wanted != self.size {
             self.size = wanted;
             // Not while it is being drawn.
-            window.defer(cx, move |window, _| window.resize(wanted));
-        }
-        if !cx.reduce_motion() && (share != end || matches!(self.state, SongState::Running(_))) {
-            window.request_animation_frame();
+            let this = cx.weak_entity();
+            window.defer(cx, move |window, cx| {
+                window.resize(wanted);
+                // Fails when the window is closing.
+                let _ = this.update(cx, |this, _| this.put_on_desktop(wanted - around, window));
+            });
         }
         if share == end {
             // Whatever size the desktop gave it.
@@ -412,9 +431,14 @@ impl SongView {
         // that was meant for something else is no yes.
         let is_ours = self.focus.is_focused(window);
         if builtin_keys::CLOSE_SONG.pressed(key) {
-            self.stop(cx);
+            // One that is held down was for a window above this one, which is gone.
+            if !event.is_held {
+                self.stop(cx);
+            }
         } else if self.actions_key().pressed(key) && self.song().is_some() {
             self.current.dispatch_action(&ShowContextMenu, window, cx);
+        } else if self.move_with(key, window, cx) {
+            // It is done.
         } else {
             let items = self.items(cx);
             let item = (items.iter()).find(|item| item.key.is_some_and(|it| it.pressed(key)));

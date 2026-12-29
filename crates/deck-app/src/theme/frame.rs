@@ -21,9 +21,9 @@ use gpui_kit::base::{Root, RootPlugin};
 use gpui_kit::component::{ActiveTheme as _, window_corner_radii, window_paddings};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, Bounds, BoxShadow, ContentMask, Context, Corners, Decorations, Empty,
-    IntoElement, ParentElement as _, Pixels, Render, Styled as _, Window, black, canvas, div,
-    point, px, size,
+    AnyElement, App, Bounds, BoxShadow, ContentMask, Context, Corners, Decorations, Div, Empty,
+    Entity, IntoElement, ParentElement as _, Pixels, Render, Stateful, Styled as _, Window, black,
+    canvas, div, point, px, size, transparent_black,
 };
 #[cfg(target_os = "linux")]
 use gpui_kit::{Global, Subscription};
@@ -75,6 +75,10 @@ impl RootPlugin for Content {
 /// The frame of one window.
 pub struct Frame {
     is_layer: bool,
+    /// Whether the window is only the ground for something that floats in it, see [`Frame::set_floating`].
+    is_ground: bool,
+    /// Where that is, in the window.
+    floating: Option<Bounds<Pixels>>,
     #[cfg(target_os = "linux")]
     blur: Option<Blur>,
     #[cfg(target_os = "linux")]
@@ -86,6 +90,8 @@ impl Frame {
     fn new(_: &mut Window, cx: &mut Context<Self>) -> Self {
         Self {
             is_layer: false,
+            is_ground: false,
+            floating: None,
             #[cfg(target_os = "linux")]
             blur: None,
             // The blur borrows GPUI's connection to the compositor.
@@ -102,6 +108,24 @@ impl Frame {
         if let Some(frame) = root.plugin::<Self>() {
             frame.update(cx, |frame, _| frame.is_layer = true);
         }
+    }
+
+    /// Says that this window is a layer over the screen and has nothing to be seen of itself. Its view draws
+    /// something that looks like a window with [`floating`], and tells where with [`Self::set_floating`].
+    pub fn set_ground(root: &Root, cx: &mut App) -> Option<Entity<Self>> {
+        let frame = root.plugin::<Self>()?;
+        frame.update(cx, |frame, _| {
+            (frame.is_layer, frame.is_ground) = (true, true);
+        });
+        Some(frame)
+    }
+
+    /// Moves the blur to where this is, with the frame that is being drawn.
+    #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
+    pub fn set_floating(&mut self, bounds: Bounds<Pixels>, window: &Window, cx: &App) {
+        self.floating = Some(bounds);
+        #[cfg(target_os = "linux")]
+        self.update_blur(window, cx);
     }
 
     /// Makes the blur fit the window as it is now.
@@ -124,15 +148,20 @@ impl Frame {
         };
         let margins = window_paddings(window);
         let size = window.viewport_size();
+        let shown = match (self.is_ground, self.floating) {
+            (false, _) => Bounds::from_corners(
+                point(margins.left, margins.top),
+                point(size.width - margins.right, size.height - margins.bottom),
+            ),
+            (true, Some(floating)) => floating,
+            (true, None) => return,
+        };
         // GPUI rounds the frame it tells the compositor in the same way.
         let whole = |length: Pixels| f32::from(length) as i32;
         let radii = window_corner_radii(window, cx);
         blur.set_shape(Shape {
-            origin: (whole(margins.left), whole(margins.top)),
-            size: (
-                whole(size.width - margins.left - margins.right),
-                whole(size.height - margins.top - margins.bottom),
-            ),
+            origin: (whole(shown.origin.x), whole(shown.origin.y)),
+            size: (whole(shown.size.width), whole(shown.size.height)),
             radii: [
                 radii.top_left,
                 radii.top_right,
@@ -186,6 +215,12 @@ impl RootPlugin for Frame {
         self.update_blur(window, cx);
     }
 
+    fn style(&self, surface: &mut Stateful<Div>, _: &mut Window, _: &mut App) {
+        if self.is_ground {
+            surface.style().background = Some(transparent_black().into());
+        }
+    }
+
     fn decorate(
         &self,
         surface: AnyElement,
@@ -193,6 +228,14 @@ impl RootPlugin for Frame {
         window: &mut Window,
         cx: &mut App,
     ) -> impl IntoElement {
+        if self.is_ground {
+            // Only on Linux does the content undo it.
+            let is_hidden = is_drawn(window);
+            let hidden = div()
+                .size_full()
+                .when(is_hidden, |this| this.opacity(HIDDEN));
+            return hidden.child(surface).into_any_element();
+        }
         let Decorations::Client { tiling } = window.window_decorations() else {
             return surface;
         };
@@ -241,6 +284,42 @@ impl RootPlugin for Frame {
         false
     }
 }
+
+/// What looks like a window inside of a window that is only the [ground](Frame::set_ground): the background, the
+/// line and the shadow around `content`, which fills it.
+pub fn floating(content: impl IntoElement, window: &Window, cx: &App) -> Div {
+    let radii = Corners::all(cx.theme().window_radius);
+    let strength = if window.is_window_active() { 1.0 } else { 0.7 };
+    let shadow = canvas(
+        |_, _, _| (),
+        move |bounds, (), window, _| {
+            let outer = bounds.dilate(px(SHADOW));
+            paint_shadow(bounds, radii, outer, strength, window);
+        },
+    );
+    div()
+        .relative()
+        .child(shadow.absolute().inset_0().size_full())
+        .child(
+            div()
+                .size_full()
+                .overflow_hidden()
+                .rounded(cx.theme().window_radius)
+                .bg(cx.theme().tokens.background)
+                .child(content),
+        )
+        .child(
+            div()
+                .absolute()
+                .inset_0()
+                .rounded(cx.theme().window_radius)
+                .border_1()
+                .border_color(cx.theme().window_border),
+        )
+}
+
+/// How far the shadow of [`floating`] goes.
+const SHADOW: f32 = 20.0;
 
 /// The Kit's shadow of a window.
 fn shadows(strength: f32) -> [BoxShadow; 2] {

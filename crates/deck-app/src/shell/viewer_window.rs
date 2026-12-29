@@ -1,7 +1,7 @@
 //! The windows of the viewer. Unlike the others there can be several: each request opens one, unless there is one
 //! for the same file, which comes to the front.
 
-use super::{APP_ID, Shell, Slot, palette_window};
+use super::{APP_ID, Shell, Slot, overlay, palette_window};
 use crate::app::BEGUN;
 use crate::services::Services;
 use crate::services::viewer::{Item, ViewJob, measure};
@@ -141,6 +141,7 @@ pub(super) fn show_together(job: ViewJob, now: Instant, cx: &mut App) {
 /// Opens a window with these things, or brings the one to the front that has them.
 pub(super) fn show(job: ViewJob, cx: &mut App) {
     let asked = Instant::now();
+    overlay::window_opens(cx);
     foreground::claim();
     let ViewJob {
         items,

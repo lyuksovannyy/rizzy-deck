@@ -7,7 +7,10 @@ use deck_clipboard::content::Content;
 use deck_core::bus::Bus;
 use deck_core::flume;
 use deck_core::keys::Key;
-use deck_input::{FocusedWindow, Recorder, SimulatedEvent, WindowEvents, WindowWatcher};
+use deck_core::platform::PlatformError;
+use deck_input::{
+    ActiveScreen, FocusedWindow, InputError, Recorder, SimulatedEvent, WindowEvents, WindowWatcher,
+};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -20,6 +23,7 @@ pub struct FakeDesktop {
     focused: Arc<Mutex<Option<FocusedWindow>>>,
     changes: Bus<Option<FocusedWindow>>,
     guesses: Arc<AtomicBool>,
+    screen: Arc<Mutex<Option<ActiveScreen>>>,
 }
 
 impl FakeDesktop {
@@ -33,6 +37,11 @@ impl FakeDesktop {
     pub fn focus(&self, window: Option<FocusedWindow>) {
         lock(&self.focused).clone_from(&window);
         self.changes.publish(window);
+    }
+
+    /// Moves the user to a screen, or to nobody knows where.
+    pub fn be_at(&self, screen: Option<ActiveScreen>) {
+        *lock(&self.screen) = screen;
     }
 
     /// Whether [`FocusedWindow::fullscreen`] is only a guess on this desktop.
@@ -75,6 +84,15 @@ impl WindowWatcher for FakeDesktop {
             }
         });
         Ok(WindowEvents::from_receiver(receiver))
+    }
+
+    fn active_screen(&self) -> deck_input::Result<ActiveScreen> {
+        lock(&self.screen).clone().ok_or_else(|| {
+            InputError::Unsupported(PlatformError::unsupported(
+                "finding the active screen",
+                "the test has said nothing about it",
+            ))
+        })
     }
 
     fn guesses_fullscreen(&self) -> bool {

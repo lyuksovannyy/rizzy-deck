@@ -1,6 +1,7 @@
 //! The window that looks for a code in front of a camera: the same kind of window as the one of the palette,
 //! and it goes the same way, with Escape or when it loses the focus. The camera is off as soon as it is gone.
 
+use super::overlay::stack::Kind;
 use super::palette_window::{self, Popup};
 use super::scan_window;
 use crate::scan::{CameraEvent, CameraView};
@@ -11,12 +12,14 @@ use gpui_kit::*;
 const SIZE: (f32, f32) = (640.0, 450.0);
 
 pub(super) const POPUP: Popup = Popup {
+    kind: Kind::Camera,
     name: "the camera window",
     title: "Rizzy Deck code scanner",
     size: SIZE,
     slot: |shell| &mut shell.camera,
     build,
-    stays: None,
+    grows: None,
+    moves: None,
 };
 
 /// Opens the window, and the camera with it.
