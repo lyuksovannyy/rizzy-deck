@@ -218,6 +218,7 @@ fn start_rest(cx: &mut App) {
     services.start_rest(Backends::system(&services));
     pages::shortcuts::greet(cx);
     shell::show_tray(cx);
+    shell::show_overlay(cx);
     follow_autostart(cx);
 }
 

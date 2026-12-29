@@ -1,6 +1,7 @@
 //! The window around the clipboard history: the same kind of window as the one of the palette, and it
 //! goes the same way, with Escape or when it loses the focus.
 
+use super::overlay::stack::Kind;
 use super::palette_window::{self, Popup};
 use crate::clipboard::{HistoryEvent, HistoryView, Mode};
 use gpui_kit::base::Root;
@@ -10,12 +11,13 @@ use gpui_kit::*;
 const SIZE: (f32, f32) = (860.0, 540.0);
 
 pub(super) const POPUP: Popup = Popup {
+    kind: Kind::Clipboard,
     name: "the clipboard history",
     title: "Rizzy Deck clipboard history",
     size: SIZE,
     slot: |shell| &mut shell.clipboard,
     build,
-    stays: None,
+    grows: None,
     moves: None,
 };
 

@@ -10,7 +10,9 @@ use deck_core::flume::{self, Receiver, Selector, Sender};
 use deck_core::injected::OwnInput;
 use deck_core::keys::Modifiers;
 use deck_core::settings::{Section, SettingDescriptor, SettingKind, SettingsStore};
-use deck_input::{DisplaySelector, FocusedWindow, InputError, InputSimulator, WindowWatcher};
+use deck_input::{
+    ActiveScreen, DisplaySelector, FocusedWindow, InputError, InputSimulator, WindowWatcher,
+};
 use deck_macos::{Access, Permission};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
@@ -483,6 +485,11 @@ impl Input {
     pub fn focused_window(&self) -> Result<Option<FocusedWindow>, ServiceError> {
         self.watcher_status()?;
         Ok(lock(&self.focused).clone())
+    }
+
+    /// The screen that the user is at, if the desktop tells. Cheap.
+    pub fn active_screen(&self) -> Option<ActiveScreen> {
+        self.watcher.get().ok()?.active_screen().ok()
     }
 
     /// Whose window has the focus. Cheap.

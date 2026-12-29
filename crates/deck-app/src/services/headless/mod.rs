@@ -95,6 +95,7 @@ use super::{
     Backends, ExperimentalSettings, GlobalKeys, PlaybackSystem, PluginKit, ReaderMaker, Request,
     Services,
 };
+use crate::system::lock::FakeLock;
 use deck_clipboard::backend::fake::Fake as FakeClipboard;
 use deck_core::bus::Bus;
 use deck_core::flume::{self, Receiver, Sender};
@@ -151,6 +152,8 @@ pub struct Headless {
     pub requests: Receiver<Request>,
     /// The global shortcuts.
     pub keys: FakeKeys,
+    /// The lock screen.
+    pub lock: FakeLock,
     /// What was typed, clicked and moved.
     pub typed: deck_input::Recorder,
     /// Addresses, files and programs that were opened, also by macros.
@@ -241,6 +244,7 @@ impl Headless {
             services,
             requests,
             keys: FakeKeys::default(),
+            lock: FakeLock::default(),
             typed: deck_input::Recorder::new(),
             opened,
             copied: Copied::default(),
@@ -343,6 +347,7 @@ impl Headless {
                 ))
             })),
             extensions: Some(vec![deck_ext::color_tools::BUILT_IN]),
+            lock: Some(self.lock.opener()),
             shortcuts: Some(Arc::new(move || Ok(Arc::new(keys.clone())))),
             ..Backends::none()
         }

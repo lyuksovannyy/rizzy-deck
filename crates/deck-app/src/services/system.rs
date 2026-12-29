@@ -11,6 +11,7 @@ use super::{
     SongBackend,
 };
 use crate::shell::APP_ID;
+use crate::system::lock::OpenLock;
 use deck_capture::CaptureError;
 use deck_clipboard::backend::Backend as ClipboardBackend;
 use deck_core::paths::{HOME_ENV, Paths};
@@ -81,6 +82,8 @@ pub struct Backends {
     pub ai: Option<Factory<deck_ai::Registry>>,
     /// Extensions, with the ones that are part of the application.
     pub extensions: Option<Vec<BuiltIn>>,
+    /// Who tells when the screen is locked.
+    pub lock: Option<OpenLock>,
     /// Global shortcuts.
     pub shortcuts: Option<Factory<Arc<dyn GlobalKeys>>>,
 }
@@ -113,6 +116,7 @@ impl Backends {
             songs: None,
             ai: None,
             extensions: None,
+            lock: None,
             shortcuts: None,
         }
     }
@@ -236,6 +240,7 @@ impl Backends {
                 Ok(deck_ai::Registry::new(&ai_paths, ai_settings.get()))
             })),
             extensions: Some(vec![deck_ext::color_tools::BUILT_IN]),
+            lock: Some(Arc::new(crate::system::lock::open)),
             shortcuts: Some(Arc::new(shortcuts)),
         }
     }

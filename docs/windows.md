@@ -211,6 +211,9 @@ One pass on Windows 10 and one on Windows 11, as unit tests cannot tell:
 21. The voice changer on other channels: with a game on a channel that has a cable, its switch on the page Voice
     Changer, the button on its strip and Shift+V change its sound, and give it back without a click. On the
     soundboard it changes what you hear and what a call hears.
+22. Win+L with the palette open, with the clipboard history open, with a song that is being recognized and with a
+    radial menu open: all of them are gone after unlocking, and the mouse is free. The main window is as it was. With
+    the clipboard history open, Escape over a radial menu closes only the menu.
 
 ## Fixing what you just typed
 

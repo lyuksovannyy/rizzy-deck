@@ -2,6 +2,7 @@
 
 use crate::services::radial::RadialSystem;
 use crate::services::state::lock;
+use deck_core::flume::Receiver;
 use deck_radial::capture::fake::{FakeCapture, FakePointer};
 use deck_radial::{CaptureOptions, Located};
 use std::sync::{Arc, Mutex};
@@ -15,6 +16,7 @@ struct FakeRadialState {
     pointer: Option<FakePointer>,
     options: Vec<CaptureOptions>,
     at: Option<Located>,
+    held: Option<Receiver<()>>,
 }
 
 impl FakeRadial {
@@ -35,6 +37,11 @@ impl FakeRadial {
         lock(&self.0).at = at;
     }
 
+    /// The desktop does not answer until the other end is dropped.
+    pub fn hold_pointer(&self, until: Option<Receiver<()>>) {
+        lock(&self.0).held = until;
+    }
+
     pub(super) fn system(&self) -> RadialSystem {
         let (capture, locator) = (self.clone(), self.clone());
         RadialSystem {
@@ -47,7 +54,13 @@ impl FakeRadial {
             }),
             locator: Arc::new(move || {
                 let state = locator.clone();
-                Box::new(move || lock(&state.0).at.clone())
+                Box::new(move || {
+                    let held = lock(&state.0).held.clone();
+                    if let Some(held) = held {
+                        let _ = held.recv();
+                    }
+                    lock(&state.0).at.clone()
+                })
             }),
         }
     }

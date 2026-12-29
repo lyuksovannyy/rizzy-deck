@@ -8,15 +8,13 @@
 //!   application active. Not run on these systems yet.
 //!
 //! All of them close when they lose the focus, but for the one in which a song is recognized
-//! ([`Popup::stays`]). What keeps that one above the others is in [`super::song_window`].
+//! ([`Kind::stays`]). What closes for what is in [`overlay`]. What keeps that one above the others is in [`super::song_window`].
 //!
 //! Closing a window gives the focus back to the previous one on every system, so nothing has to be
 //! remembered for that.
 
-use super::{
-    APP_ID, Shell, Slot, area_window, camera_window, clipboard_window, emoji_window, scan_window,
-    song_window,
-};
+use super::overlay::{self, stack::Kind};
+use super::{APP_ID, Shell, Slot};
 use crate::palette::{self, After, PaletteEvent, PaletteView, SubView};
 use crate::services::input::{HAND_OVER, LOOK, LOOKS};
 use crate::services::{Services, TextToFix};
@@ -38,9 +36,11 @@ const FRONT: Duration = Duration::from_millis(80);
 const FRONT_TRIES: usize = 4;
 
 /// A window that opens above the others, on the screen the user is at, and closes when it loses the
-/// focus unless it [stays](Self::stays).
+/// focus unless it [stays](Kind::stays).
 #[derive(Clone, Copy)]
 pub(super) struct Popup {
+    /// Which one it is.
+    pub kind: Kind,
     /// What it is called in the log: "the palette".
     pub name: &'static str,
     /// The title of the window, for the desktop.
@@ -51,9 +51,8 @@ pub(super) struct Popup {
     pub slot: fn(&mut Shell) -> &mut Slot,
     /// Makes the view, with the keyboard where it belongs.
     pub build: fn(&mut Window, &mut App) -> Entity<Root>,
-    /// For a window that stays open and above the others when it loses the focus: the size, in design
-    /// pixels, that it can grow to.
-    pub stays: Option<(f32, f32)>,
+    /// The size that it can grow to, in design pixels.
+    pub grows: Option<(f32, f32)>,
     /// For a window that the user can move. Where windows are layers, which nothing can move, it gets one as
     /// large as the screen, and this tells its view to draw itself somewhere in it.
     pub moves: Option<fn(&Root, &Window, &mut App)>,
@@ -70,24 +69,14 @@ impl Popup {
     }
 }
 
-/// All of them. Only one is open at a time, as two would take the focus from each other. One that stays may be
-/// open besides.
-const POPUPS: [Popup; 6] = [
-    PALETTE,
-    clipboard_window::POPUP,
-    emoji_window::POPUP,
-    scan_window::POPUP,
-    camera_window::POPUP,
-    song_window::POPUP,
-];
-
 const PALETTE: Popup = Popup {
+    kind: Kind::Palette,
     name: "the palette",
     title: "Rizzy Deck palette",
     size: SIZE,
     slot: |shell| &mut shell.palette,
     build,
-    stays: None,
+    grows: None,
     moves: None,
 };
 
@@ -98,13 +87,7 @@ pub(super) fn show(cx: &mut App) {
 
 /// Opens a popup, or brings it to the front if it is open.
 pub(super) fn show_popup(popup: Popup, cx: &mut App) {
-    // It covers the screen and has the keyboard to itself.
-    area_window::hide(cx);
-    for other in POPUPS {
-        if other.name != popup.name && other.stays.is_none() {
-            hide_popup(other, cx);
-        }
-    }
+    overlay::opens(popup.kind, cx);
     foreground::claim();
     match popup.slot(cx) {
         Slot::Closed => {}
@@ -117,8 +100,7 @@ pub(super) fn show_popup(popup: Popup, cx: &mut App) {
         }
     }
     *popup.slot(cx) = Slot::Opening;
-    let unread = Services::global(cx).typing.popup();
-    (cx.global_mut::<Shell>().unread).push((popup.name, unread));
+    overlay::covers(popup.kind, cx);
     cx.spawn(async move |cx| {
         let kinds = cx.update(|cx| window_kinds(cx));
         for kind in kinds {
@@ -134,7 +116,7 @@ pub(super) fn show_popup(popup: Popup, cx: &mut App) {
                         if matches!(slot, Slot::Opening) {
                             *slot = Slot::Open(window);
                             bring_to_front(popup, window, cx);
-                            if popup.stays.is_some() {
+                            if popup.kind.stays() {
                                 // Fails when the window is closing already.
                                 let _ = window.update(cx, |_, window, cx| {
                                     native_window::keep_above(window, cx);
@@ -153,7 +135,7 @@ pub(super) fn show_popup(popup: Popup, cx: &mut App) {
         }
         cx.update(|cx| {
             *popup.slot(cx) = Slot::Closed;
-            give_back(popup, cx);
+            overlay::closed(popup.kind, cx);
         });
     })
     .detach();
@@ -191,7 +173,7 @@ fn bring_to_front(popup: Popup, window: WindowHandle<Root>, cx: &mut App) {
                      administrator may be in front",
                     popup.name
                 );
-                if popup.stays.is_none() {
+                if !popup.kind.stays() {
                     hide_popup(popup, cx);
                 }
             }
@@ -267,40 +249,7 @@ pub(super) fn hide_popup(popup: Popup, cx: &mut App) {
     if let Slot::Open(window) = slot {
         close(window, cx);
     }
-    give_back(popup, cx);
-}
-
-/// Says whether what is typed from now on is typed in the popup.
-fn keyboard_changed(popup: Popup, has_keyboard: bool, cx: &mut App) {
-    let find = |cx: &App| {
-        let unread = &cx.global::<Shell>().unread;
-        unread.iter().position(|(name, _)| *name == popup.name)
-    };
-    if find(cx).is_none() && has_keyboard && popup.stays.is_some() {
-        // It is back in a window that had given it back.
-        let unread = Services::global(cx).typing.popup();
-        (cx.global_mut::<Shell>().unread).push((popup.name, unread));
-    }
-    let Some(at) = find(cx) else {
-        return;
-    };
-    let window = &cx.global::<Shell>().unread[at].1;
-    match has_keyboard {
-        true => window.has_keyboard(),
-        false => window.lost_keyboard(),
-    }
-    if !has_keyboard && popup.stays.is_some() {
-        // It is open, but what is typed is for another window until it has the keyboard again.
-        give_back(popup, cx);
-    }
-}
-
-fn give_back(popup: Popup, cx: &mut App) {
-    let unread = &mut cx.global_mut::<Shell>().unread;
-    if let Some(at) = unread.iter().position(|(name, _)| *name == popup.name) {
-        let (_, window) = unread.remove(at);
-        super::give_back(window, cx);
-    }
+    overlay::closed(popup.kind, cx);
 }
 
 /// Does what was left to do for when the palette is gone.
@@ -391,7 +340,7 @@ fn outer_size(content: (f32, f32), cx: &App) -> Size<Pixels> {
 
 fn open(popup: Popup, kind: WindowKind, cx: &mut App) -> Task<Result<WindowHandle<Root>>> {
     let mut bounds = WindowBounds::centered(None, outer_size(popup.size, cx), cx).get_bounds();
-    if let Some(largest) = popup.stays {
+    if let Some(largest) = popup.grows {
         // Where the system does not place it, it grows downwards. Then it is in the middle.
         let largest = WindowBounds::centered(None, outer_size(largest, cx), cx);
         bounds.origin.y = largest.get_bounds().origin.y;
@@ -431,12 +380,12 @@ fn open(popup: Popup, kind: WindowKind, cx: &mut App) -> Task<Result<WindowHandl
                 theme::Frame::set_layer(root, cx);
             }
             if window.is_window_active() {
-                keyboard_changed(popup, true, cx);
+                overlay::keyboard_changed(popup.kind, true, cx);
             }
             // The first change is the window getting the focus.
             cx.observe_window_activation(window, move |_, window, cx| {
-                keyboard_changed(popup, window.is_window_active(), cx);
-                if !window.is_window_active() && popup.stays.is_none() {
+                overlay::keyboard_changed(popup.kind, window.is_window_active(), cx);
+                if !window.is_window_active() && !popup.kind.stays() {
                     log::debug!("{} lost the focus", popup.name);
                     cx.defer(move |cx| hide_popup(popup, cx));
                 }

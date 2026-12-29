@@ -23,6 +23,7 @@
 //! It is moved with the mouse or with Alt and the arrow keys, and opens where it was the last time on that screen.
 //! How that is done on each system is in `songs::place`.
 
+use super::overlay::stack::Kind;
 use super::palette_window::{self, Popup};
 use super::{Shell, Slot};
 use crate::bridge;
@@ -32,12 +33,13 @@ use gpui_kit::base::Root;
 use gpui_kit::*;
 
 pub(super) const POPUP: Popup = Popup {
+    kind: Kind::Songs,
     name: "the song window",
     title: "Rizzy Deck song recognition",
     size: songs::CARD,
     slot: |shell| &mut shell.songs,
     build,
-    stays: Some(songs::CARD),
+    grows: Some(songs::CARD),
     moves: Some(put_on_layer),
 };
 
