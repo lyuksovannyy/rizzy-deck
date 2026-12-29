@@ -55,6 +55,7 @@ impl RecordingPlayer {
     pub(super) fn tracks_view(&self) -> Option<AnyElement> {
         let take = self.take.as_ref()?;
         let count = take.tiles.len() + take.sounds.len();
+        // The other languages of a film are saved as well.
         let has_others = take.tiles.iter().any(|tile| !tile.is_on)
             || take.sounds.iter().any(|sound| !sound.is_on);
         let heading = if has_others { HEADING } else { 0.0 };
@@ -167,7 +168,9 @@ impl RecordingPlayer {
             1 => format!("Open the file of {name}"),
             n => format!("Open the folder with the {n} files of {name}"),
         };
-        let open = opening(parts).map(|offer| {
+        // The viewer has a button for its file.
+        let open = opening(parts).filter(|_| self.session().is_some());
+        let open = open.map(|offer| {
             icon_button(("file", index), "external-link", title, cx)
                 .on_click(cx.listener(move |this, _, _, cx| this.act(&offer.act, cx)))
         });
@@ -255,9 +258,10 @@ impl RecordingPlayer {
         let has_failed = self.has_failed();
         let is_on = is_on || has_failed;
         let what = (kind, &*tile.label, is_on);
+        let can_hide = !has_failed && self.session().is_some();
         self.render_row(
             (index, Entry::Video(at)),
-            (!has_failed).then(|| switch.into_any_element()),
+            can_hide.then(|| switch.into_any_element()),
             what,
             middle,
             &tile.parts,

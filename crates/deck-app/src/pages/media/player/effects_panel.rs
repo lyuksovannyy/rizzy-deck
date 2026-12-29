@@ -326,6 +326,8 @@ impl RecordingPlayer {
             } else if *control == Control::Crop {
                 fields.sync_crop(self.edit.track(&id).crop, is_new, window, cx);
                 self.render_crop(target, &id, fields, window, cx)
+            } else if *control == Control::Turn {
+                self.render_turn(&id, cx)
             } else {
                 self.render_choice(*control, &id, value > 0.0, cx)
             };
@@ -365,9 +367,10 @@ impl RecordingPlayer {
                     this.act(&offer.act, cx);
                 }
             }));
-        let include = (target != Target::Whole).then(|| {
+        let has_choice = self.session().is_some() || self.can_leave_out(target);
+        let include = (target != Target::Whole && has_choice).then(|| {
             let is_kept = self.is_kept(target);
-            let cannot = self.is_locked() || self.goes_with_video(target);
+            let cannot = !self.can_leave_out(target);
             div()
                 .flex_none()
                 .flex()
@@ -520,6 +523,34 @@ impl RecordingPlayer {
         Self::render_name(control, cx)
             .child(switch)
             .child(about)
+            .into_any_element()
+    }
+
+    fn render_turn(&self, id: &str, cx: &mut Context<Self>) -> AnyElement {
+        type Turning = fn(&mut RecordingPlayer, &str, &mut Context<RecordingPlayer>);
+        let ways: [(&str, &str, &str, Turning); 3] = [
+            ("turn-left", "rotate-ccw", "Turn left", |this, id, cx| {
+                this.turn_video(id, -1, cx);
+            }),
+            ("turn-right", "rotate-cw", "Turn right", |this, id, cx| {
+                this.turn_video(id, 1, cx);
+            }),
+            ("flip", "flip-horizontal-2", "Flip", |this, id, cx| {
+                this.flip_video(id, cx);
+            }),
+        ];
+        let is_locked = self.is_locked();
+        let buttons = ways.map(|(name, sign, title, act)| {
+            let id = id.to_owned();
+            icon_button(name, sign, title, cx)
+                .disabled(is_locked)
+                .on_click(cx.listener(move |this, _, _, cx| act(this, &id, cx)))
+        });
+        let reset = self.render_reset(Control::Turn, id, cx);
+        Self::render_name(Control::Turn, cx)
+            .children(buttons)
+            .child(div().flex_1())
+            .child(reset)
             .into_any_element()
     }
 

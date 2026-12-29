@@ -43,6 +43,10 @@ pub enum Act {
     Copy,
     CopyPath,
     ShowInFolder,
+    /// Saves the picture of a video that is shown now.
+    SaveFrame,
+    /// Puts a sound onto the soundboard.
+    AddToSoundboard,
     /// Asks for another name for the file.
     Rename,
     /// Moves the file into the trash.
@@ -102,7 +106,7 @@ impl Offer {
         }
     }
 
-    fn on(self, is_on: bool) -> Self {
+    pub(super) fn on(self, is_on: bool) -> Self {
         Self { is_on, ..self }
     }
 
@@ -117,6 +121,9 @@ impl Offer {
 impl ViewerView {
     /// What can be done now, in groups.
     pub(super) fn offers(&self, cx: &App) -> Vec<Vec<Offer>> {
+        if self.clip_editing.is_some() {
+            return self.offers_of_clip_editor(cx);
+        }
         if self.is_editing() {
             return self.offers_of_editor();
         }
@@ -133,6 +140,12 @@ impl ViewerView {
         }
         if has_picture || has_video {
             about.push(Offer::new("Copy", Act::Copy));
+        }
+        if has_video {
+            about.push(Offer::new("Save This Picture\u{2026}", Act::SaveFrame));
+        }
+        if self.can_be_on_board() {
+            about.push(Offer::new("Add to Soundboard", Act::AddToSoundboard));
         }
         if self.file().is_some() {
             about.push(Offer::new("Copy Path", Act::CopyPath));
@@ -298,6 +311,14 @@ impl ViewerView {
             self.save_group(),
             vec![stop],
         ]
+    }
+
+    /// Whether it is a sound that the soundboard can take, by a name that it can be told.
+    fn can_be_on_board(&self) -> bool {
+        let clip = self.clip.as_ref();
+        let is_sound = clip.is_some_and(|clip| clip.kind == deck_media::kind::Kind::Sound);
+        let name = self.file().and_then(std::path::Path::to_str);
+        is_sound && matches!(self.state, State::Clip) && name.is_some()
     }
 
     /// Whether the scanner knows the format. What is in memory comes from the clipboard history, which it reads.

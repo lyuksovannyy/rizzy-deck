@@ -11,11 +11,13 @@
 //! - [`Playback::preview`] makes the small moving pictures of the list, a few at a time.
 //! - [`Playback::save`] writes an edited recording, as one of the [`Exports`].
 
+pub(super) mod clips;
 mod output;
 mod previews;
 mod reading;
 mod views;
 
+pub use clips::{ClipEnd, ClipJob, ClipTo, SavingClip};
 pub use output::{EngineOutput, SilentOutput};
 pub use previews::PreviewTask;
 
@@ -27,8 +29,8 @@ use deck_core::settings::{Section, SettingDescriptor, SettingsStore};
 use deck_recorder::takes::{
     About, Arrangement, Edit, EditsFile, FfmpegMedia, FfmpegWriter, FileSettings, FileWriter, Halt,
     LayoutMode, Media, OnPictures, Part, Player, SOUND_RATE, SaveEnd, SaveJob, SaveNews,
-    SaveProgress, SaveTo, SoundAsk, SoundInput, SoundMaker, Still, StillError, Take, TakeStore,
-    TakeView, VERSIONS_FOLDER, save,
+    SaveProgress, SaveTo, SoundAsk, SoundInput, SoundMaker, Still, StillError, Take, TakeKind,
+    TakeStore, TakeView, VERSIONS_FOLDER, save,
 };
 use deck_recorder::{EncoderCatalog, Ffmpeg, Manifest, RecorderError, RecorderSettings};
 use deck_soundboard::Waveform;
@@ -138,11 +140,6 @@ pub enum StillFailed {
     /// ffmpeg is missing or cannot read it.
     #[error(transparent)]
     Still(#[from] StillError),
-}
-
-/// The folder that a file is in, by which it is closed before that is deleted or replaced.
-fn folder_of(file: &Path) -> &Path {
-    file.parent().unwrap_or(file)
 }
 
 /// A recording, or a single file, that can be played.
@@ -287,7 +284,7 @@ impl Playback {
         let _reads = self
             .0
             .reading
-            .begin(folder_of(file), halt)
+            .begin(file, halt)
             .ok_or(RecorderError::Closed)?;
         let media = self.media()?;
         let probe = media.probe(file, halt)?;
@@ -304,9 +301,7 @@ impl Playback {
     pub fn still(&self, file: &Path, most: u64, halt: &Halt) -> Result<Still, StillFailed> {
         let closed = || StillError::from(RecorderError::Closed);
         // Dropped last, when the file is closed.
-        let _reads = (self.0.reading)
-            .begin(folder_of(file), halt)
-            .ok_or_else(closed)?;
+        let _reads = (self.0.reading).begin(file, halt).ok_or_else(closed)?;
         let system = self.system()?;
         Ok((system.still)(file, most, halt)?)
     }
@@ -443,7 +438,8 @@ impl Playback {
         Ok((system.media)()?)
     }
 
-    /// Closes all files of a recording and its versions that are read here, by players as well, which end for good.
+    /// Closes all files of a recording and its versions that are read here, by players as well, which end for good. The
+    /// same for a single file.
     /// Not for the main thread. False if one is still open after ten seconds.
     pub fn close_files(&self, folder: &Path) -> bool {
         let is_closed = (self.0.reading).close(folder, Instant::now() + CLOSE_LIMIT);
@@ -523,7 +519,16 @@ impl Playback {
         on_pictures: OnPictures,
     ) -> Result<Player, PlaybackError> {
         let system = self.system()?;
-        let folder = take.folder.clone();
+        // One that plays a single file has nothing to do with the others beside it.
+        let part = match take.kind {
+            TakeKind::File => {
+                let parts = take.tiles.first().map(|tile| &tile.parts);
+                let parts = parts.or(take.sounds.first().map(|sound| &sound.parts));
+                parts.and_then(|parts| parts.first())
+            }
+            _ => None,
+        };
+        let folder = part.map_or(&take.folder, |part| &part.file).clone();
         let player = Player::open(media, take, system.sound, on_pictures)?;
         if !self
             .0

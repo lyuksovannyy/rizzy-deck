@@ -1232,6 +1232,8 @@ fn a_song_says_what_it_is(cx: &mut TestAppContext) {
         menus.items(stage.cx),
         [
             "Open File…",
+            "Edit",
+            "Add to Soundboard",
             "Copy Path",
             "Show in Folder",
             "Pause",
@@ -1293,7 +1295,9 @@ fn a_film_has_a_menu_and_a_choice_of_sounds(cx: &mut TestAppContext) {
         menus.items(stage.cx),
         [
             "Open File…",
+            "Edit",
             "Copy",
+            "Save This Picture…",
             "Copy Path",
             "Show in Folder",
             "Pause",

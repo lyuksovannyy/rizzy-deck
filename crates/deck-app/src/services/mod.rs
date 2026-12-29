@@ -119,8 +119,9 @@ pub(crate) use money::{CURRENCIES, DOWNLOAD_RATES};
 pub use notify::{Level, Notice, Notifier};
 pub use overview::{Condition, ServiceReport};
 pub use playback::{
-    EngineOutput, Loaded, MediaMaker, Playback, PlaybackError, PlaybackSettings, PlaybackSystem,
-    PreviewTask, SilentOutput, StillFailed, StillMaker, WriterMaker,
+    ClipEnd, ClipJob, ClipTo, EngineOutput, Loaded, MediaMaker, Playback, PlaybackError,
+    PlaybackSettings, PlaybackSystem, PreviewTask, SavingClip, SilentOutput, StillFailed,
+    StillMaker, WriterMaker,
 };
 pub use radial::Radial;
 pub use rates::{FetchNow, RateCredit, RatesReport, SourceReport, rate_credits};

@@ -241,7 +241,11 @@ impl ViewerView {
         let is_target = self.is_target && cx.has_active_drag();
         let state = self.render_state(cx);
         let note = self.render_note(cx);
-        let bar = self.render_bar(window, cx);
+        // While a video or a sound is edited, its controls have a place of their own.
+        let bar = match self.clip_editing.is_some() {
+            true => None,
+            false => Some(self.render_bar(window, cx)),
+        };
         let drawing = self.drawing(cx);
         let tokens = cx.tokens();
         let ground = Hsla {
@@ -305,7 +309,7 @@ impl ViewerView {
                     .items_center()
                     .gap(u(8.0))
                     .children(note)
-                    .child(bar),
+                    .children(bar),
             )
             .when(is_target, |this| this.child(drop_target(cx)))
             .entry_menu_of(

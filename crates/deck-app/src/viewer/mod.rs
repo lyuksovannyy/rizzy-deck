@@ -39,6 +39,7 @@ pub(crate) use stage::drop_target;
 
 use crate::pages::Page as _;
 use crate::pages::media::{MediaPage, TAKE_PART, press_for_file};
+use crate::pages::soundboard::{ADD_PART, SoundboardPage};
 use crate::scan;
 use crate::services::viewer::{
     Item, MOST_HELD, Ready, Shown, Stamp, ViewError, ViewJob, fits, png_of, prepare, stamp, turned,
@@ -61,6 +62,7 @@ use deck_media::{PictureError, Source, Turn, names};
 use deck_palette::open::OpenError;
 use deck_recorder::RecorderSettings;
 use deck_recorder::takes::Halt;
+use edit::clip::ClipEditing;
 use edit::{DrawnOn, Editing};
 use files::{UNDO_NOTE, WayBack};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -179,6 +181,10 @@ pub struct ViewerView {
     is_moving: bool,
     /// What is changed about the picture, while that is done.
     editing: Option<Editing>,
+    /// The same about a video or a sound.
+    clip_editing: Option<ClipEditing>,
+    /// The player was asked to save this way, which needs the window.
+    wants_save: Option<SaveAct>,
     /// The file that is read to be edited, once it is known which, and the work.
     beginning: Option<(Option<PathBuf>, Task<()>)>,
     /// The picture is to be edited as soon as it is shown.
@@ -255,6 +261,8 @@ impl ViewerView {
             ways: Vec::new(),
             is_moving: false,
             editing: None,
+            clip_editing: None,
+            wants_save: None,
             beginning: None,
             edits_next: None,
             drawn_on: None,
@@ -526,6 +534,8 @@ impl ViewerView {
         self.keep_drawing();
         // What was changed is kept when this is dropped.
         self.editing = None;
+        self.clip_editing = None;
+        self.wants_save = None;
         self.beginning = None;
         self.edits_next = None;
         self.playing = None;
@@ -812,7 +822,7 @@ impl ViewerView {
 
     /// Does it, whoever asked for it.
     pub fn perform(&mut self, act: Act, window: &mut Window, cx: &mut Context<Self>) {
-        let is_editing = self.editing.is_some();
+        let is_editing = self.is_editing();
         if is_editing && self.is_for_viewing(act) {
             return;
         }
@@ -843,7 +853,7 @@ impl ViewerView {
                 self.pan_step((0, way), cx);
             }
             Act::Open => self.choose(cx),
-            Act::Copy if is_editing => self.copy_edited(cx),
+            Act::Copy if self.editing.is_some() => self.copy_edited(cx),
             Act::Copy => self.copy(cx),
             Act::CopyPath => {
                 if let Some(file) = self.file() {
@@ -852,6 +862,8 @@ impl ViewerView {
                 }
             }
             Act::ShowInFolder => self.show_in_folder(cx),
+            Act::SaveFrame => self.save_frame(window, cx),
+            Act::AddToSoundboard => self.add_to_soundboard(cx),
             Act::Rename => self.ask_new_name(window, cx),
             Act::Delete => self.delete(window, cx),
             Act::Undo => self.take_back(window, cx),
@@ -937,6 +949,7 @@ impl ViewerView {
             Act::Back | Act::Close => {
                 // What is changed is written down now, and not when the window is gone.
                 self.editing = None;
+                self.clip_editing = None;
                 cx.emit(ViewerEvent::Close);
             }
         }
@@ -1026,6 +1039,18 @@ impl ViewerView {
                 page: MediaPage::ID.to_owned(),
                 part: format!("{TAKE_PART}{name}"),
             });
+        }
+    }
+
+    /// Puts the sound onto the board that is open on the page Soundboard, which gets a copy of it.
+    fn add_to_soundboard(&mut self, cx: &mut Context<Self>) {
+        match self.file().map(Path::to_str) {
+            Some(Some(name)) => Services::global(cx).request(Request::OpenAt {
+                page: SoundboardPage::ID.to_owned(),
+                part: format!("{ADD_PART}{name}"),
+            }),
+            Some(None) => self.say("Not added. Rename the file first", cx),
+            None => {}
         }
     }
 
@@ -1198,6 +1223,9 @@ impl ViewerView {
                 return;
             }
         }
+        if self.clip_editing.is_some() {
+            return self.on_key_of_clip(event, window, cx);
+        }
         let now = match (&self.clip, &self.playing) {
             _ if self.editing.is_some() => When::Editing,
             (Some(_), _) => When::Clip,
@@ -1245,6 +1273,32 @@ impl ViewerView {
         }
     }
 
+    /// While a video or a sound is edited, the keys of the player come first.
+    fn on_key_of_clip(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(player) = self.clip.as_ref().map(|clip| clip.player.clone()) else {
+            return;
+        };
+        let modifiers = event.keystroke.modifiers;
+        let is_plain = !(modifiers.secondary(cx) || modifiers.control || modifiers.alt);
+        let is_typed = player.read(cx).is_typed_in(window, cx);
+        let is_done = player.update(cx, |player, cx| player.take_key(event, window, cx));
+        if is_done || is_typed && is_plain {
+            return;
+        }
+        let Some(act) = keys::pressed(&event.keystroke, When::EditingClip) else {
+            return;
+        };
+        cx.stop_propagation();
+        if !event.is_held || matches!(act, Act::Turn(_)) {
+            self.perform(act, window, cx);
+        }
+    }
+
     fn render_title(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let editor = self.render_edit_buttons(cx);
         let edited = self.render_edit_name(cx);
@@ -1262,7 +1316,7 @@ impl ViewerView {
             .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, window, cx| {
                 menu::fill(&view, menu, window, cx)
             });
-        let is_editing = self.editing.is_some();
+        let is_editing = self.is_editing();
         let edit = self.edit_offer().filter(|_| !is_editing).map(|offer| {
             let act = offer.act;
             let about = offer.why_not.clone();
@@ -1345,8 +1399,15 @@ impl Render for ViewerView {
             self.titled = Some(title);
         }
         let color = cx.tokens().text;
+        if let Some(act) = self.wants_save.take() {
+            // Drawing goes first, and then the question may open.
+            cx.defer_in(window, move |this, window, cx| {
+                this.perform(Act::Editor(EditAct::Save(act)), window, cx);
+            });
+        }
         let stage = self.render_stage(window, cx).into_any_element();
-        let is_editing = self.editing.is_some();
+        let below = self.render_clip_editor(cx);
+        let is_editing = self.is_editing();
         let panel = match self.render_edit_panel(window, cx) {
             Some(panel) => Some(panel),
             None if self.has_list && self.has_versions() => Some(self.render_versions(window, cx)),
@@ -1393,6 +1454,7 @@ impl Render for ViewerView {
                 this.child(self.render_title(cx))
             })
             .child(stage)
+            .children(below)
     }
 }
 

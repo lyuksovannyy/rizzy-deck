@@ -10,7 +10,7 @@ use super::effects_panel::EffectFields;
 use super::tracks::decibels;
 use crate::ui::percent;
 use deck_recorder::Crop;
-use deck_recorder::takes::{Edit, MAX_DB, PROGRAM, SILENT_DB, Sound};
+use deck_recorder::takes::{Edit, MAX_DB, PROGRAM, SILENT_DB, Sound, TrackEdit};
 use gpui_kit::*;
 
 /// What something is changed about, by its place in the take.
@@ -45,6 +45,7 @@ pub enum Control {
     Saturation,
     Blur,
     Crop,
+    Turn,
     Volume,
     ReduceNoise,
     EvenVolume,
@@ -52,12 +53,13 @@ pub enum Control {
 
 impl Control {
     const WHOLE: [Self; 2] = [Self::FadeIn, Self::FadeOut];
-    const VIDEO: [Self; 5] = [
+    const VIDEO: [Self; 6] = [
         Self::Brightness,
         Self::Contrast,
         Self::Saturation,
         Self::Blur,
         Self::Crop,
+        Self::Turn,
     ];
     const SOUND: [Self; 3] = [Self::Volume, Self::ReduceNoise, Self::EvenVolume];
 
@@ -79,6 +81,7 @@ impl Control {
             Self::Saturation => "Saturation",
             Self::Blur => "Blur",
             Self::Crop => "Crop",
+            Self::Turn => "Turn",
             Self::Volume => "Volume",
             Self::ReduceNoise => "Reduce noise",
             Self::EvenVolume => "Even out volume",
@@ -92,7 +95,7 @@ impl Control {
             Self::Brightness | Self::Contrast | Self::Saturation => Some((-100.0, 100.0, 1.0)),
             Self::Blur => Some((0.0, 100.0, 1.0)),
             Self::Volume => Some((SILENT_DB, MAX_DB, 0.5)),
-            Self::Crop | Self::ReduceNoise | Self::EvenVolume => None,
+            Self::Crop | Self::Turn | Self::ReduceNoise | Self::EvenVolume => None,
         }
     }
 
@@ -117,12 +120,13 @@ impl Control {
             Self::Blur => track.look.blur * 100.0,
             Self::Volume => track.sound.volume_db,
             Self::Crop => is_on(!track.crop.is_none()),
+            Self::Turn => is_on(!track.is_upright()),
             Self::ReduceNoise => is_on(track.sound.reduce_noise),
             Self::EvenVolume => is_on(track.sound.even_volume),
         }
     }
 
-    /// Sets it, counted likewise. A crop can only be taken back like this, with 0.
+    /// Sets it, counted likewise. A crop and a turn can only be taken back like this, with 0.
     pub fn set(self, edit: &mut Edit, id: &str, value: f32) {
         let millis = || (value.max(0.0) * 1000.0).round() as u32;
         let part = (value / 100.0).clamp(-1.0, 1.0);
@@ -137,7 +141,10 @@ impl Control {
             Self::Volume => edit.change_track(id, |track| {
                 track.sound.volume_db = value.clamp(SILENT_DB, MAX_DB);
             }),
-            Self::Crop if is_on => {}
+            Self::Crop | Self::Turn if is_on => {}
+            Self::Turn => edit.change_track(id, |track| {
+                (track.turn, track.is_flipped) = (0, false);
+            }),
             Self::Crop => edit.change_track(id, |track| track.crop = Crop::default()),
             Self::ReduceNoise => {
                 edit.change_track(id, |track| track.sound.reduce_noise = is_on);
@@ -266,8 +273,13 @@ impl RecordingPlayer {
             Target::Video(at) => take.tiles.get(at).map(|tile| &tile.label),
             Target::Sound(at) => take.sounds.get(at).map(|sound| &sound.label),
         });
-        name.cloned()
-            .unwrap_or_else(|| "Whole recording".to_owned())
+        name.cloned().unwrap_or_else(|| {
+            let whole = match self.session() {
+                Some(_) => "Whole recording",
+                None => "Whole file",
+            };
+            whole.to_owned()
+        })
     }
 
     /// The tab that is open; `None` unless something is edited.
@@ -366,6 +378,20 @@ impl RecordingPlayer {
         self.change_edit(edit, &format!("crop {side} {id}"), cx);
     }
 
+    /// Turns a video as it is seen by so many quarters, clockwise.
+    pub(super) fn turn_video(&mut self, id: &str, quarters: i32, cx: &mut Context<Self>) {
+        let mut edit = self.edit.clone();
+        edit.change_track(id, |track| track.turn_by(quarters));
+        self.change_edit(edit, "", cx);
+    }
+
+    /// Lets left and right of it change places.
+    pub(super) fn flip_video(&mut self, id: &str, cx: &mut Context<Self>) {
+        let mut edit = self.edit.clone();
+        edit.change_track(id, TrackEdit::flip);
+        self.change_edit(edit, "", cx);
+    }
+
     /// Whether anything but its presence is changed about it.
     pub(super) fn has_effects(&self, target: Target) -> bool {
         let id = self.target_id(target);
@@ -421,6 +447,13 @@ impl RecordingPlayer {
         video.is_some_and(|video| !self.edit.is_kept(&video, None))
     }
 
+    /// Whether it can be left out of what is saved, or taken in again. A film is none without its video, and a song none
+    /// without its sound.
+    pub(super) fn can_leave_out(&self, target: Target) -> bool {
+        let is_needed = self.session().is_none() && self.video_of(target).is_none();
+        !is_needed && !self.is_locked() && !self.goes_with_video(target)
+    }
+
     /// Whether anything is saved. A sound without its video is none.
     pub(super) fn keeps_something(&self) -> bool {
         let take = self.original.as_ref().or(self.take.as_ref());
@@ -471,7 +504,7 @@ impl RecordingPlayer {
         groups.push(open.into_iter().chain(reset).collect());
         if target == Target::Whole {
             groups.push(self.reset_all_offer().into_iter().collect());
-        } else if !self.is_locked() && !self.goes_with_video(target) {
+        } else if self.can_leave_out(target) {
             let title = match self.is_kept(target) {
                 true => "Leave out when saving",
                 false => "Include when saving",
@@ -489,11 +522,20 @@ impl RecordingPlayer {
         };
         let is_kept = self.is_kept(target);
         match target {
+            Target::Whole if self.session().is_none() => {
+                notes.push(match self.is_only_sound() {
+                    true => "It comes up from silence, and goes again at the end.",
+                    false => "It comes up from black and silence, and goes again at the end.",
+                });
+            }
             Target::Whole => notes.push(
                 "Every video comes up from black and every sound from silence, and they go again at the end.",
             ),
             _ if self.goes_with_video(target) => {
                 notes.push("Its video is left out, and this sound with it.");
+            }
+            _ if !is_kept && self.session().is_none() => {
+                notes.push("It is not in what is saved.");
             }
             _ if !is_kept => notes.push(
                 "It is not in what is saved. Overwriting the original deletes it there, too.",

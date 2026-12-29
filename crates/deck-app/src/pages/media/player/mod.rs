@@ -36,6 +36,7 @@ pub(super) use self::editing::length_of;
 pub(crate) use self::file::press_for_file;
 pub use self::file::{Around, SoundOfFile};
 pub(super) use self::saving::progress_words;
+pub(crate) use self::transport::precise;
 
 use self::editing::Editing;
 use self::file::FileInPlayer;
@@ -81,7 +82,7 @@ const PATIENCE: Duration = Duration::from_millis(300);
 enum Playing {
     Recording(Box<Session>),
     /// A single file that is no recording.
-    File(FileInPlayer),
+    File(Box<FileInPlayer>),
 }
 
 /// What the player leaves to the page.
@@ -92,6 +93,8 @@ pub enum PlayerRequest {
     Changed,
     /// The single file cannot be played, and why.
     Failed(Arc<PlaybackError>),
+    /// Save the changed file, beside itself or somewhere else.
+    SaveFile { elsewhere: bool },
 }
 
 /// Undoes the last change to the recording. The page has something else for these keys.
@@ -669,6 +672,7 @@ impl RecordingPlayer {
                 self.status = Status::Ready;
                 self.open_player(cx);
                 self.fill_timeline(cx);
+                self.edit_loaded(cx);
             }
             Err(error) => {
                 match &self.playing {
@@ -1142,16 +1146,26 @@ impl RecordingPlayer {
     }
 
     fn on_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.take_key(event, window, cx);
+    }
+
+    /// Does what a key does here, and keeps it from everybody else then. False if it does nothing.
+    pub fn take_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         if self.is_in_fields(window, cx) {
             let modifiers = event.keystroke.modifiers;
             if crate::builtin_keys::STEP_BACK.pressed(&event.keystroke) {
                 self.focus.focus(window, cx);
                 cx.stop_propagation();
-                return;
+                return true;
             }
             // What is typed is for the field.
             if !(modifiers.secondary(cx) || modifiers.control || modifiers.alt) {
-                return;
+                return false;
             }
         }
         let now = match (&self.arranging, &self.editing) {
@@ -1161,7 +1175,7 @@ impl RecordingPlayer {
             (None, None) => When::Watching,
         };
         let Some(press) = keys::pressed(&event.keystroke, now) else {
-            return;
+            return false;
         };
         // On a button Space and Enter press that button, and nothing else. An edge of the timeline is no button.
         let on_edge = (self.editing.as_ref())
@@ -1170,11 +1184,13 @@ impl RecordingPlayer {
         let on_list = self.is_on_texts(window) || self.is_on_effects(window);
         let has_keys = self.focus.is_focused(window) || on_edge || on_list;
         if is_button && !has_keys {
-            return;
+            return false;
         }
-        if self.press(press, event.is_held, window, cx) {
+        let is_done = self.press(press, event.is_held, window, cx);
+        if is_done {
             cx.stop_propagation();
         }
+        is_done
     }
 
     /// Whether a text is selected and keys are about it. While something else has the keyboard on the page with the
@@ -1197,7 +1213,18 @@ impl RecordingPlayer {
     ) -> bool {
         // While a key is held, small pictures are enough.
         let how = if is_held { Seek::Drag } else { Seek::Exact };
+        let is_file = self.session().is_none();
         match press {
+            // The viewer does these, or nobody.
+            Press::Video(_) | Press::All | Press::FullScreen | Press::Edit if is_file => {
+                return false;
+            }
+            Press::SaveVersion | Press::SaveAs if is_file => {
+                if !is_held {
+                    let elsewhere = press == Press::SaveAs;
+                    cx.emit(PlayerRequest::SaveFile { elsewhere });
+                }
+            }
             // Nothing would show that it is on, and the next recording would be silent.
             Press::Mute if !self.has_controls() => return false,
             // These go back and forth, so they do it once. The key is still ours.
@@ -1290,7 +1317,7 @@ impl RecordingPlayer {
             self.leave_full_screen(window);
         } else if self.solo.is_some() {
             self.show_alone(None, cx);
-        } else if self.is_editing() {
+        } else if self.is_editing() && self.session().is_some() {
             self.leave_editing(window, cx);
         } else {
             return false;

@@ -134,6 +134,9 @@ fn with_ending(file: PathBuf, format: Format) -> PathBuf {
 impl ViewerView {
     /// The ways to save, the main one first.
     pub(in super::super) fn save_offers(&self) -> Vec<SaveOffer> {
+        if self.clip_editing.is_some() {
+            return self.clip_save_offers();
+        }
         let Some(editing) = &self.editing else {
             return Vec::new();
         };
@@ -308,6 +311,42 @@ impl ViewerView {
                 return self.not_saved(job, error, window, cx);
             }
         };
+        let own = (job.source.notes.format.is_none() && job.original.is_some())
+            .then(|| job.source.notes.format_name.to_owned());
+        let (item, words, has_way) = self.take_saved(saved, own);
+        if let Some(editing) = self.editing_of(job).filter(|it| it.original.is_none()) {
+            editing.copied = Some(job.edit.clone());
+        }
+        if saved.is_in_place {
+            self.replaced(job, item, cx);
+        } else if let Some(number) = saved.number {
+            self.add_file(&item, self.position().unwrap_or(0));
+            let result = self.as_listed(&saved.file);
+            if let Some(editing) = self.editing_of(job) {
+                editing.base = Some(number);
+                editing.saved = job.edit.clone();
+                editing.next = number + 1;
+                editing.result = Some(result);
+                if editing.is_changed() {
+                    // Something was changed while it was saved, which goes on from the version now.
+                    self.keep_soon(cx);
+                }
+            }
+            self.look_up(cx);
+        }
+        match has_way {
+            true => self.say_with_undo(words, cx),
+            false => self.say_for(words, LONG_NOTE, cx),
+        }
+    }
+
+    /// Remembers the way back after a file was saved. Returns that file, what is said about it, and whether there is a
+    /// way back. `own` is the name of the format of the original, if that cannot be written.
+    pub(super) fn take_saved(
+        &mut self,
+        saved: &Saved,
+        own: Option<String>,
+    ) -> (Item, String, bool) {
         let name = names::shown(&saved.file);
         // Links have another path.
         let current = self.file().filter(|_| saved.is_in_place);
@@ -335,41 +374,19 @@ impl ViewerView {
                 format!("Replaced \u{201c}{name}\u{201d}. The old file is in the trash.")
             }
             (Some(_), _) => format!("Replaced \u{201c}{name}\u{201d}."),
-            (None, Some(_)) if job.source.notes.format.is_none() => {
-                let own = job.source.notes.format_name;
-                let format = saved.format.name();
-                format!("{own} can't be written. Saved as {format}: \u{201c}{name}\u{201d}.")
-            }
-            (None, _) => format!("Saved \u{201c}{name}\u{201d}"),
+            (None, number) => match own.filter(|_| number.is_some()) {
+                Some(own) => {
+                    let format = saved.format;
+                    format!("{own} can't be written. Saved as {format}: \u{201c}{name}\u{201d}.")
+                }
+                None => format!("Saved \u{201c}{name}\u{201d}"),
+            },
         };
         let words = match &saved.problem {
             Some(_) => format!("{words} Its changes can't be edited later."),
             None => words,
         };
-        if let Some(editing) = self.editing_of(job).filter(|it| it.original.is_none()) {
-            editing.copied = Some(job.edit.clone());
-        }
-        if saved.is_in_place {
-            self.replaced(job, item, cx);
-        } else if let Some(number) = saved.number {
-            self.add_file(&item, self.position().unwrap_or(0));
-            let result = self.as_listed(&saved.file);
-            if let Some(editing) = self.editing_of(job) {
-                editing.base = Some(number);
-                editing.saved = job.edit.clone();
-                editing.next = number + 1;
-                editing.result = Some(result);
-                if editing.is_changed() {
-                    // Something was changed while it was saved, which goes on from the version now.
-                    self.keep_soon(cx);
-                }
-            }
-            self.look_up(cx);
-        }
-        match has_way {
-            true => self.say_with_undo(words, cx),
-            false => self.say_for(words, LONG_NOTE, cx),
-        }
+        (item, words, has_way)
     }
 
     /// The edits are in the file now, so there is nothing more to edit about it. It is shown as it is.

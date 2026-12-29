@@ -129,6 +129,12 @@ Arch does not start on Debian 13 or Ubuntu 24.04. The script says so, and instal
   the saved file, neither in its pixels nor in the small preview that photos have inside; the original still has it.
   "Edit Picture" in the clipboard history (Ctrl+E) does all this with a picture you copied, and Copy puts the new one
   on the clipboard. If you covered something, it offers to remove the original from the history.
+- **Editing videos and sounds**: "Edit" in the viewer, or `E`, on a video or a sound. `I` and `O` set where it starts
+  and ends, `T` puts a text on a video, and `C` shows the numbers for cropping, turning, colors, volume, fades and less
+  noise. Saving is the same as for pictures: a version beside the original, "Save as…" for MP4, MKV or another sound
+  format, or "Replace". A video stays one file with all its sounds, and an MP3, M4A or FLAC keeps its tags and its
+  cover. Saving goes on when you close the window. "Save This Picture…" in the menu saves what a video shows now, and
+  "Add to Soundboard" adds a sound to the open board. Needs `ffmpeg`.
 - **Open with**: once it is installed, file managers list Rizzy Deck for the pictures, videos and sounds that the
   viewer shows. Nothing makes it the default by itself. "Default for pictures, videos and sounds" in the settings
   does that when you ask for it, for all of them or for one kind; on Windows the button opens the page of the system
@@ -303,6 +309,7 @@ for songs.
 | Viewer: deleting to the trash, bringing back and renaming | Partly: tested without a display in made-up folders, also with a second drive and its own trash that a test makes up; nobody has done it in a real window or looked for the files in a file manager yet | Not run | Not run |
 | Viewer: editing pictures, versions and replacing a file | Partly: tested without a display in made-up folders, with a trash of the test; nobody has edited a photo in a real window yet | Not run | Not run |
 | Viewer: marks and covers, and editing pictures of the clipboard history | Partly: tested without a display, with a clipboard of the test | Not run | Not run |
+| Viewer: editing videos and sounds | Partly: made-up films and songs are trimmed and changed by the real ffmpeg 9.1 and read again, and the window is tested without a display; nobody has edited one in a real window yet; needs ffmpeg | Not run, needs ffmpeg | Not run, needs ffmpeg |
 | Viewer: recent files, and dropping a file on the main window | Partly: tested without a display, with made-up files and drops; not tried with a real file manager | Not run | Not run |
 | Fix Keyboard Layout: the selected text, and a text in the palette [9] | Partly: works on KDE (Wayland) in a nested session, with Kate, Firefox and GTK windows (Wayland and Xwayland), where the command was started from code and not with a shortcut; needs access to `/dev/uinput`, without which the palette copies the text. Not run on GNOME, Sway, Hyprland and X.Org | Not run | Not run, needs Accessibility |
 | Fix Keyboard Layout: what you just typed, off by default [10] | Partly: deleting and typing again works on KDE (Wayland) in a nested session, with Kate, Firefox and GTK windows (Wayland and Xwayland), where a pretended keyboard stood in for the real one. Reading a real keyboard, and stopping before the unlock password, were never run. KDE only; needs the group `input` and access to `/dev/uinput` | Not run | Not run, needs Accessibility, maybe Input Monitoring |

@@ -2,15 +2,15 @@
 //!
 //! Everything here blocks. The names of files are never logged.
 
-use super::Lifecycle;
 use super::diagnostics::{Diagnostic, Diagnostics};
 use super::state::{ServiceId, lock};
+use super::{Lifecycle, PlaybackError};
 use deck_core::paths::Paths;
 use deck_core::serde_json::Value;
 use deck_media::edit::{Part, PictureEdit, render};
 use deck_media::save::{
-    NewFile, Replaced, Replacing, SaveError, note_replaced, save_elsewhere, save_version,
-    unnote_replaced, write_beside,
+    NewFile, Replaced, Replacing, SaveError, note_replaced, save_elsewhere, save_elsewhere_or_keep,
+    save_version, unnote_replaced, write_beside,
 };
 use deck_media::store::real_path;
 use deck_media::trash::{NoTrash, Trash, TrashError, Trashed};
@@ -136,13 +136,13 @@ pub struct SaveJob {
     pub may_lose: bool,
 }
 
-/// A picture that was saved.
+/// A file that was saved.
 #[derive(Debug, Clone)]
 pub struct Saved {
     /// Where it is.
     pub file: PathBuf,
-    /// In which format.
-    pub format: Format,
+    /// The name of its format.
+    pub format: &'static str,
     /// Its number, if it is a new version.
     pub number: Option<u32>,
     /// What it replaced.
@@ -151,6 +151,25 @@ pub struct Saved {
     pub is_in_place: bool,
     /// Why the application does not know about it next time.
     pub problem: Option<String>,
+    /// What could not be read of the original, and so is missing.
+    pub damage: Option<String>,
+    /// It has no cover, although the original has one and the format could.
+    pub has_lost_cover: bool,
+}
+
+impl Saved {
+    fn new(file: PathBuf, format: &'static str) -> Self {
+        Self {
+            file,
+            format,
+            number: None,
+            replaced: None,
+            is_in_place: false,
+            problem: None,
+            damage: None,
+            has_lost_cover: false,
+        }
+    }
 }
 
 /// The way back after a file was replaced.
@@ -162,7 +181,7 @@ pub struct Undo {
     pub before: Option<EditDoc>,
 }
 
-/// Why a picture was not saved.
+/// Why a file was not saved.
 #[derive(Debug, thiserror::Error)]
 pub enum NotSaved {
     /// The file could not be written or put in its place.
@@ -180,6 +199,12 @@ pub enum NotSaved {
     /// The version that is to be replaced is not known any more.
     #[error("the version is not there any more")]
     Gone,
+    /// Something of the file cannot be read. To replace it would lose more than is lost already.
+    #[error("the file is damaged, and only a copy of what is left can be saved")]
+    Damaged,
+    /// The film or the song could not be written.
+    #[error("{0}")]
+    Clip(#[from] PlaybackError),
 }
 
 impl Edits {
@@ -348,14 +373,14 @@ impl Edits {
         original: &Path,
         content: &ContentId,
         base: Option<u32>,
-        edit: PictureEdit,
+        edit: impl Into<FileEdit>,
     ) -> Result<(), StoreError> {
         let mut last = lock(&self.0.drafts);
         if last.get(original).is_some_and(|last| *last > turn) {
             return Ok(());
         }
         last.insert(original.to_owned(), turn);
-        let edit = FileEdit::Picture(edit);
+        let edit = edit.into();
         (self.0.store).update(original, |doc| doc.set_draft(content, base, &edit))?;
         Ok(())
     }
@@ -372,70 +397,114 @@ impl Edits {
             keep: Keep::All,
         };
         let edit = FileEdit::Picture(job.edit.clone());
-        let store = &self.0.store;
         // If it is not kept, saving says so later.
-        let own = job.edit.clone();
-        let _ = self.keep_draft(job.turn, original, &source.content, job.base, own);
-        let (file, output, over) = match &job.to {
+        let _ = self.keep_draft(job.turn, original, &source.content, job.base, edit.clone());
+        let (output, place) = match &job.to {
             SaveTo::Version => {
                 let output = usual(source.format());
                 let new = self.make(job, original, output)?;
                 let ending = ending(original, output.format);
-                let saved = save_version(store, original, &source.content, new, &ending, &edit)?;
-                return Ok(Saved {
-                    file: saved.file,
-                    format: output.format,
-                    number: Some(saved.number),
-                    replaced: None,
-                    is_in_place: false,
-                    problem: saved.doc.err().map(|error| error.to_string()),
-                });
+                return self.put_version(
+                    new,
+                    (original, &source.content),
+                    (&ending, output.format.name()),
+                    &edit,
+                );
             }
             SaveTo::InPlace => {
-                let over = Over::of(store, original, job.base)?;
-                let file = over.file(original);
-                let format = match over.0 {
-                    None => source.notes.format,
-                    Some(_) => Format::by_name(&file),
+                let place = self.place_over(original, job.base)?;
+                let format = match place.over.as_ref().map(|over| &over.0) {
+                    Some(Some(_)) => Format::by_name(&place.file),
+                    _ => source.notes.format,
                 };
-                (file, usual(format.unwrap_or(source.format())), Some(over))
+                (usual(format.unwrap_or(source.format())), place)
             }
-            SaveTo::Elsewhere { file, output } => {
-                // The file itself, or one of its versions, however it was chosen.
-                let real = real_path(file).map_err(SaveError::Io)?;
-                // One that is gone cannot be replaced, only written anew.
-                let is_there = real.exists();
-                let version = match real == *original {
-                    true => Some(None),
-                    false => (store.owner_of(&real).ok().flatten())
-                        .filter(|(doc, _)| doc.path.0 == *original)
-                        .map(|(_, number)| Some(number)),
-                };
-                let version = version.filter(|_| is_there);
-                let over = version.map(|version| Over::of(store, original, version));
-                (file.clone(), *output, over.transpose()?)
-            }
+            SaveTo::Elsewhere { file, output } => (*output, self.place_at(original, file)?),
         };
-        if recording_of(&file).is_some() {
-            return Err(NotSaved::OfRecording);
-        }
-        let is_original = over.as_ref().is_some_and(|over| over.0.is_none());
-        if is_original && source.notes.pages > 1 {
+        if place.is_original() && source.notes.pages > 1 {
             return Err(NotSaved::Pages(source.notes.pages));
         }
-        let new = self.make(job, &file, output)?;
+        let new = self.make(job, &place.file, output)?;
+        let about = (original.as_path(), &source.content);
+        let may = (job.may_replace_changed, job.may_lose);
+        self.put(new, place, about, &edit, may, output.format.name())
+            .map_err(|(error, _)| error)
+    }
+
+    /// Gives a finished file the next number beside the original, which has this content. `format` is the ending and the
+    /// name of what it is.
+    pub(super) fn put_version(
+        &self,
+        new: NewFile,
+        (original, content): (&Path, &ContentId),
+        (ending, format): (&str, &'static str),
+        edit: &FileEdit,
+    ) -> Result<Saved, NotSaved> {
+        let saved = save_version(&self.0.store, original, content, new, ending, edit)?;
+        Ok(Saved {
+            number: Some(saved.number),
+            problem: saved.doc.err().map(|error| error.to_string()),
+            ..Saved::new(saved.file, format)
+        })
+    }
+
+    /// The place of the original, or of this version of it.
+    pub(super) fn place_over(
+        &self,
+        original: &Path,
+        version: Option<u32>,
+    ) -> Result<Place, NotSaved> {
+        let over = Over::of(&self.0.store, original, version)?;
+        Place {
+            file: over.file(original),
+            over: Some(over),
+        }
+        .checked()
+    }
+
+    /// The place that the user has chosen, which may be that of the original or of one of its versions.
+    pub(super) fn place_at(&self, original: &Path, file: &Path) -> Result<Place, NotSaved> {
+        let store = &self.0.store;
+        // The file itself, or one of its versions, however it was chosen.
+        let real = real_path(file).map_err(SaveError::Io)?;
+        // One that is gone cannot be replaced, only written anew.
+        let is_there = real.exists();
+        let version = match real == *original {
+            true => Some(None),
+            false => (store.owner_of(&real).ok().flatten())
+                .filter(|(doc, _)| doc.path.0 == *original)
+                .map(|(_, number)| Some(number)),
+        };
+        let version = version.filter(|_| is_there);
+        let over = version.map(|version| Over::of(store, original, version));
+        Place {
+            file: file.to_owned(),
+            over: over.transpose()?,
+        }
+        .checked()
+    }
+
+    /// Puts a finished file there. If that is refused before anything has changed, it comes back. `may` says whether the
+    /// user has agreed that a file that another program has changed is replaced, and that the old one is gone for good.
+    pub(super) fn put(
+        &self,
+        new: NewFile,
+        place: Place,
+        (original, content): (&Path, &ContentId),
+        edit: &FileEdit,
+        (may_replace_changed, may_lose): (bool, bool),
+        format: &'static str,
+    ) -> Result<Saved, (NotSaved, Option<NewFile>)> {
+        let Place { file, over } = place;
         let trash = self.trash();
         let mut saved = Saved {
-            file: file.clone(),
-            format: output.format,
-            number: None,
-            replaced: None,
             is_in_place: over.is_some(),
-            problem: None,
+            ..Saved::new(file.clone(), format)
         };
+        let refused = |(error, new): (SaveError, _)| (NotSaved::from(error), new);
         let Some(over) = over else {
-            let replaced = save_elsewhere(new, &file, Some(original), &*trash, job.may_lose)?;
-            saved.replaced = replaced.map(|replaced| Undo {
+            let replaced = save_elsewhere_or_keep(new, &file, Some(original), &*trash, may_lose);
+            saved.replaced = replaced.map_err(refused)?.map(|replaced| Undo {
                 replaced,
                 before: None,
             });
@@ -443,17 +512,17 @@ impl Edits {
         };
         let expected = match &over.0 {
             Some(version) => &version.content,
-            None => &source.content,
+            None => content,
         };
         let replacing = Replacing {
             target: &file,
-            expected: (!job.may_replace_changed).then_some(expected),
+            expected: (!may_replace_changed).then_some(expected),
             trash: &*trash,
-            may_lose: job.may_lose,
+            may_lose,
         };
-        let replaced = replacing.with(new)?;
+        let replaced = replacing.with_or_keep(new).map_err(refused)?;
         let number = over.0.map(|version| version.number);
-        let noted = note_replaced(store, original, number, &replaced.content, &edit);
+        let noted = note_replaced(&self.0.store, original, number, &replaced.content, edit);
         let before = match noted {
             Ok(before) => Some(before),
             Err(error) => {
@@ -475,15 +544,11 @@ impl Edits {
         let new = self.make(job, file, *output)?;
         let replaced = save_elsewhere(new, file, None, &*self.trash(), job.may_lose)?;
         Ok(Saved {
-            file: file.clone(),
-            format: output.format,
-            number: None,
             replaced: replaced.map(|replaced| Undo {
                 replaced,
                 before: None,
             }),
-            is_in_place: false,
-            problem: None,
+            ..Saved::new(file.clone(), output.format.name())
         })
     }
 
@@ -508,6 +573,26 @@ impl Edits {
             log::warn!("what was changed about a file did not come back with it: {error}");
         }
         Ok(())
+    }
+}
+
+/// Where a changed file goes.
+pub(super) struct Place {
+    pub file: PathBuf,
+    /// What is replaced there of what is edited.
+    over: Option<Over>,
+}
+
+impl Place {
+    fn checked(self) -> Result<Self, NotSaved> {
+        match recording_of(&self.file) {
+            Some(_) => Err(NotSaved::OfRecording),
+            None => Ok(self),
+        }
+    }
+
+    pub fn is_original(&self) -> bool {
+        self.over.as_ref().is_some_and(|over| over.0.is_none())
     }
 }
 

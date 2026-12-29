@@ -126,7 +126,7 @@ impl ViewerView {
         let Some(file) = item.source.file().map(Path::to_owned) else {
             return;
         };
-        if self.is_moving || self.is_gone() || self.editing.is_some() {
+        if self.is_moving || self.is_gone() || self.is_editing() {
             return;
         }
         if let Some(why) = self.why_not_touch() {
@@ -278,7 +278,7 @@ impl ViewerView {
             return;
         }
         // While something is edited only what is not about it is taken back.
-        let is_editing = self.editing.is_some();
+        let is_editing = self.is_editing();
         if is_editing && !self.ways.last().is_some_and(WayBack::is_beside) {
             return;
         }
@@ -330,7 +330,7 @@ impl ViewerView {
                     let words = match done {
                         Ok(()) => {
                             view.held.retain(|held| held.source != item.source);
-                            if !is_beside && view.editing.is_none() {
+                            if !is_beside && !view.is_editing() {
                                 view.show_beside(item, cx);
                             }
                             let words = format!("The old \u{201c}{name}\u{201d} is back");
@@ -448,7 +448,7 @@ impl ViewerView {
         let Some(file) = self.file().map(Path::to_owned) else {
             return;
         };
-        if self.is_gone() || self.editing.is_some() {
+        if self.is_gone() || self.is_editing() {
             return;
         }
         if let Some(why) = self.why_not_touch() {

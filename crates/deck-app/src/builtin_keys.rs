@@ -62,6 +62,8 @@ pub enum Where {
     Viewer,
     /// There, while the picture is edited. The keys of the viewer work as well.
     PictureEditor,
+    /// There, while a video or a sound is edited. The other keys for that are those of the player on the page Media.
+    ClipEditor,
     /// On the page Radial Menus.
     Radial,
     /// On the edge of the panel there, which makes it wider.
@@ -112,7 +114,7 @@ impl Where {
             | Self::Editing
             | Self::OnText
             | Self::TimelineEdge => "Media",
-            Self::Viewer | Self::PictureEditor => "viewer",
+            Self::Viewer | Self::PictureEditor | Self::ClipEditor => "viewer",
             Self::Radial | Self::PanelEdge => "Radial Menus",
             Self::Ai => "AI",
             Self::Extensions => "Extensions",
@@ -439,6 +441,7 @@ builtin_keys! {
     LEAVE_VIEWER: Viewer, "Escape", "One step back";
     EDIT_PICTURE: Viewer, "E", "Edit";
     CROP_PICTURE: PictureEditor, "C", "Crop";
+    CROP_CLIP: ClipEditor, "C", "Crop";
     APPLY_CROP: PictureEditor, "Enter", "Apply the crop";
     SELECT_MARK: PictureEditor, "V", "Select";
     DRAW_ARROW: PictureEditor, "A", "Arrow";

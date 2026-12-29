@@ -646,21 +646,27 @@ impl ViewerView {
 
     /// The way back, and what is edited.
     pub(in super::super) fn render_edit_name(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let editing = self.editing.as_ref()?;
         let tokens = cx.tokens();
-        let name = self.edited_name();
-        let name = match editing.base {
-            Some(number) => format!("{name}, from v{number}"),
-            None => name,
+        let (name, size, has_file) = match (&self.editing, self.clip_title(cx)) {
+            (Some(editing), _) => {
+                let name = self.edited_name();
+                let name = match editing.base {
+                    Some(number) => format!("{name}, from v{number}"),
+                    None => name,
+                };
+                (name, editing.size_words(), editing.original.is_some())
+            }
+            (None, Some((name, length))) => (name, length, true),
+            (None, None) => return None,
         };
         let back = Button::new("stop-editing")
             .ghost()
             .small()
             .icon(icon("chevron-left", 14.0, tokens.text_secondary))
             .title("Back")
-            .tooltip(match editing.original {
-                Some(_) => "Back to the file. What is not saved is kept",
-                None => "Back to the picture. Your changes are kept until you close the window",
+            .tooltip(match has_file {
+                true => "Back to the file. What is not saved is kept",
+                false => "Back to the picture. Your changes are kept until you close the window",
             })
             .on_click(cx.listener(|this, _, window, cx| {
                 this.focus.focus(window, cx);
@@ -674,11 +680,11 @@ impl ViewerView {
         let size = div()
             .id("edited-size")
             .role(Role::Status)
-            .aria_label(editing.size_words())
+            .aria_label(size.clone())
             .test_support()
             .flex_none()
             .text_color(tokens.text_secondary)
-            .child(editing.size_words());
+            .child(size);
         let name = div()
             .min_w_0()
             .truncate()
@@ -700,10 +706,14 @@ impl ViewerView {
 
     /// The buttons for one step back or forth, and for saving.
     pub(in super::super) fn render_edit_buttons(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let Some(editing) = &self.editing else {
+        if !self.is_editing() {
             return Vec::new();
+        }
+        let clip = self.clip.as_ref().filter(|_| self.clip_editing.is_some());
+        let (can_undo, can_redo) = match clip {
+            Some(clip) => clip.player.read(cx).can_undo(),
+            None => self.can_step(),
         };
-        let (can_undo, can_redo) = self.can_step();
         let (undo, redo) = (Act::Editor(EditAct::Undo), Act::Editor(EditAct::Redo));
         let step = |id, sign, title, act, can: bool, cx: &mut Context<Self>| {
             // The color of the icon is set, so the Kit does not dim it.
@@ -724,9 +734,24 @@ impl ViewerView {
             // A picture of the clipboard history goes back to the clipboard.
             None => ("copy-edited", Act::Copy, "Copy".to_owned(), None),
         };
-        let title = match editing.is_saving {
-            true => "Saving\u{2026}".to_owned(),
-            false => title,
+        let is_saving = self.editing.as_ref().is_some_and(|it| it.is_saving);
+        let goes_on = self.clip_saving_words();
+        let stop = goes_on.is_some().then(|| {
+            let stop = Act::Editor(EditAct::StopSaving);
+            Button::new("stop-saving")
+                .ghost()
+                .small()
+                .title("Cancel")
+                .tooltip("Stops saving. Your changes stay")
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.focus.focus(window, cx);
+                    this.perform(stop, window, cx);
+                }))
+        });
+        let title = match (goes_on, is_saving) {
+            (Some(words), _) => words,
+            (None, true) => "Saving\u{2026}".to_owned(),
+            (None, false) => title,
         };
         let is_off = why_not.is_some();
         let about = why_not.unwrap_or_else(|| match act {
@@ -763,12 +788,12 @@ impl ViewerView {
                     }))
                 })
             });
-        vec![
-            undo.into_any_element(),
-            redo.into_any_element(),
-            save.into_any_element(),
-            more.into_any_element(),
-        ]
+        let stop = stop.map(IntoElement::into_any_element);
+        [undo.into_any_element(), redo.into_any_element()]
+            .into_iter()
+            .chain(stop)
+            .chain([save.into_any_element(), more.into_any_element()])
+            .collect()
     }
 }
 

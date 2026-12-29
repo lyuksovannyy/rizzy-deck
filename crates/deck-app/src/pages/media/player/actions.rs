@@ -129,7 +129,9 @@ impl RecordingPlayer {
             Entry::Text(at) => return self.text_offers(at),
             Entry::Whole => return self.effect_offers(Target::Whole),
         };
-        groups.extend(opening(parts).map(|offer| vec![offer]));
+        if self.session().is_some() {
+            groups.extend(opening(parts).map(|offer| vec![offer]));
+        }
         groups
     }
 
@@ -162,7 +164,9 @@ impl RecordingPlayer {
                 ..Offer::new("Show only this video", Act::ShowOnly(at))
             });
         }
-        offers.push(self.video_switch(at, tile));
+        if self.session().is_some() {
+            offers.push(self.video_switch(at, tile));
+        }
         let sounds = self.take.iter().flat_map(|take| take.sounds.iter());
         // Those of a composed video beside its mix are off at first, and would only double it.
         let mut with_it = sounds.enumerate().filter(|(_, sound)| {

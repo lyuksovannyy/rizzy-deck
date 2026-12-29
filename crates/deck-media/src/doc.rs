@@ -91,6 +91,20 @@ impl ContentId {
 pub enum FileEdit {
     /// About a picture.
     Picture(PictureEdit),
+    /// About a film, a song or a picture that moves.
+    Timed(deck_recorder::takes::Edit),
+}
+
+impl From<PictureEdit> for FileEdit {
+    fn from(edit: PictureEdit) -> Self {
+        Self::Picture(edit)
+    }
+}
+
+impl From<deck_recorder::takes::Edit> for FileEdit {
+    fn from(edit: deck_recorder::takes::Edit) -> Self {
+        Self::Timed(edit)
+    }
 }
 
 impl FileEdit {
@@ -98,6 +112,7 @@ impl FileEdit {
     pub fn is_empty(&self) -> bool {
         match self {
             Self::Picture(edit) => edit.is_empty(),
+            Self::Timed(edit) => edit.is_empty(),
         }
     }
 
@@ -106,7 +121,7 @@ impl FileEdit {
     const fn schema(&self) -> u32 {
         match self {
             Self::Picture(edit) if edit.covers.is_empty() && edit.marks.is_empty() => 1,
-            Self::Picture(_) => 2,
+            Self::Picture(_) | Self::Timed(_) => 2,
         }
     }
 }
@@ -307,5 +322,27 @@ mod tests {
         assert!(doc.versions[0].edit.is_none());
         assert_eq!(doc.draft, Some(brighter(0.1)));
         assert_eq!(doc.content, id("other", 7));
+    }
+
+    #[test]
+    fn an_edit_of_a_film_is_read_as_it_was_written() {
+        let edit = deck_recorder::takes::Edit {
+            start_ms: 1500,
+            end_ms: Some(4000),
+            ..Default::default()
+        };
+        let content = ContentId {
+            bytes: 9,
+            modified: None,
+            sha256: Some("one".to_owned()),
+        };
+        let mut doc = EditDoc::new(Path::new("/a.mkv"), content.clone());
+        doc.set_draft(&content, None, &edit.clone().into());
+        // A program that knows only pictures leaves it alone.
+        assert_eq!(doc.draft.as_ref().map(FileEdit::schema), Some(2));
+        let text = serde_json::to_string(&doc).unwrap();
+        let read: EditDoc = serde_json::from_str(&text).unwrap();
+        assert_eq!(read, doc);
+        assert_eq!(read.draft, Some(FileEdit::Timed(edit)));
     }
 }

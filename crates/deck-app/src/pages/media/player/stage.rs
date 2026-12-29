@@ -467,7 +467,7 @@ impl RecordingPlayer {
         let count = places.len();
         let mut parts: Vec<AnyElement> = Vec::with_capacity(count + 1);
         let mut above = Vec::new();
-        if self.session().is_none() {
+        if self.session().is_none() && !self.is_editing() {
             let films =
                 (places.iter()).map(|place| self.render_film(videos[place.input], place.rect));
             return ground.children(films).into_any_element();
@@ -530,6 +530,7 @@ impl RecordingPlayer {
         let is_left_out = self.is_editing() && !self.is_kept(Target::Video(tile));
         let focus = self.tile_focus(tile, can_choose, cx);
         let player = cx.weak_entity();
+        let is_file = self.session().is_none();
         div()
             .id(group.clone())
             .track_focus(&focus)
@@ -590,7 +591,7 @@ impl RecordingPlayer {
                     )
                     .steady_tooltip(move |window, cx| Tooltip::new(why.clone()).build(window, cx))
             })
-            .child(
+            .children(self.session().map(|_| {
                 div()
                     .absolute()
                     .left(u(4.0))
@@ -602,8 +603,8 @@ impl RecordingPlayer {
                         this.invisible()
                             .group_hover(group.clone(), |style| style.visible())
                     })
-                    .child(caption(name.clone())),
-            )
+                    .child(caption(name.clone()))
+            }))
             .when(can_choose, |this| {
                 this.cursor_pointer()
                     .child(
@@ -636,10 +637,15 @@ impl RecordingPlayer {
                     window.prevent_default();
                 }),
             )
-            .context_menu(move |menu, _, cx| {
-                Self::entry_menu(&player, Entry::Video(tile), menu, cx)
+            .map(|this| match is_file {
+                // The menu is that of the viewer.
+                true => this.into_any_element(),
+                false => this
+                    .context_menu(move |menu, _, cx| {
+                        Self::entry_menu(&player, Entry::Video(tile), menu, cx)
+                    })
+                    .into_any_element(),
             })
-            .into_any_element()
     }
 
     /// The keyboard of a video. It is a stop for Tab only where a click does something.

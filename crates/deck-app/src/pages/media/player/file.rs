@@ -4,16 +4,20 @@
 //! it, the list of its videos and the layout. Nothing is written beside the file. The viewer draws what is around it,
 //! has the keys, and says what is wrong when it cannot be played.
 
+use super::effects::{Tab, Target};
 use super::keys::{Press, pressed};
 use super::{Loading, PATIENCE, Playing, RecordingPlayer, Status, When};
 use crate::pages::recorder::widgets::toggle_button;
 use crate::services::Services;
+use crate::services::viewer::PictureOfVideo;
 use crate::theme::u;
-use crate::ui::does;
+use crate::ui::{History, does};
 use crate::viewer::loop_hint;
 use deck_core::flume;
 use deck_media::Turn;
-use deck_recorder::takes::{About, Halt, Media, PictureAsk, ProblemWith, StageRect, TrackView};
+use deck_recorder::takes::{
+    About, Edit, EditedVideo, FILE, Halt, PictureAsk, ProblemWith, StageRect, TrackView,
+};
 use deck_recorder::{CanvasSize, FrameRate};
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::Sizable as _;
@@ -24,7 +28,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// What the viewer puts before and after the controls of the player, in their row. It is told whether there is a video,
 /// as it cannot ask the player meanwhile.
@@ -43,6 +47,8 @@ pub(super) struct FileInPlayer {
     /// Whether it begins anew at its end.
     is_looping: bool,
     around: Around,
+    /// The changes to begin with once it is read, and what was changed before them.
+    edits_soon: Option<(Edit, Option<Edit>)>,
 }
 
 impl FileInPlayer {
@@ -139,14 +145,15 @@ impl RecordingPlayer {
         around: Around,
         cx: &mut Context<Self>,
     ) -> Self {
-        let playing = Playing::File(FileInPlayer {
+        let playing = Playing::File(Box::new(FileInPlayer {
             file,
             about: About::default(),
             turn,
             shared_turn: Arc::new(AtomicU8::new(quarters(turn))),
             is_looping,
             around,
-        });
+            edits_soon: None,
+        }));
         let mut this = Self::open_it(services, playing, focus, cx);
         this.plays_soon = true;
         this
@@ -226,6 +233,10 @@ impl RecordingPlayer {
             album: None,
             sounds: Vec::new(),
             is_hdr: false,
+            has_cover: false,
+            has_subtitles: false,
+            has_chapters: false,
+            is_rough: false,
         };
         self.file().map_or(NOTHING, |playing| &playing.about)
     }
@@ -322,8 +333,9 @@ impl RecordingPlayer {
     pub(super) fn begin_anew(&mut self, was_playing: bool) {
         /// The last frame of a sound may lie a little before the end.
         const NEARLY: Duration = Duration::from_millis(1);
-        let has_ended =
-            was_playing && !self.state.is_playing && self.state.position + NEARLY >= self.length();
+        let has_ended = was_playing
+            && !self.state.is_playing
+            && self.state.position + NEARLY >= self.kept().end;
         if has_ended
             && self.is_looping()
             && let Some(player) = self.player()
@@ -331,6 +343,100 @@ impl RecordingPlayer {
             player.play();
             self.state.is_playing = true;
         }
+    }
+
+    // Editing
+
+    /// Begins to change the file, with these changes. `before` is what one step back brings, if that is something else.
+    pub fn edit_file(&mut self, edit: Edit, before: Option<Edit>, cx: &mut Context<Self>) {
+        if let Playing::File(playing) = &mut self.playing {
+            playing.edits_soon = Some((edit, before));
+        }
+        if self.status == Status::Ready {
+            self.edit_loaded(cx);
+        }
+    }
+
+    /// Does that once the file is read.
+    pub(super) fn edit_loaded(&mut self, cx: &mut Context<Self>) {
+        let Playing::File(playing) = &mut self.playing else {
+            return;
+        };
+        let Some((edit, before)) = playing.edits_soon.take() else {
+            return;
+        };
+        let mut history = History::default();
+        if let Some(before) = before {
+            history.record(before, "", Instant::now());
+        }
+        self.edit = edit;
+        self.set_up_editing(history, cx);
+        self.fill_timeline(cx);
+        self.tell_edit();
+        self.changed(cx);
+    }
+
+    /// Plays all of it again, as it is in the file.
+    pub fn stop_editing_file(&mut self, cx: &mut Context<Self>) {
+        self.editing = None;
+        self.edit = Edit::default();
+        self.is_locked = false;
+        self.tell_edit();
+        self.changed(cx);
+    }
+
+    /// Whether nothing can be changed now, as the file is being replaced.
+    pub fn lock(&mut self, is_locked: bool, cx: &mut Context<Self>) {
+        self.is_locked = is_locked;
+        self.follow_lock(cx);
+        cx.notify();
+    }
+
+    /// Whether there is something to undo, and to do again.
+    pub fn can_undo(&self) -> (bool, bool) {
+        let history = self.editing.as_ref().map(|editing| &editing.history);
+        let can = |can: fn(&History<Edit>) -> bool| !self.is_locked && history.is_some_and(can);
+        (can(History::can_undo), can(History::can_redo))
+    }
+
+    /// Turns the video by so many quarters in what is saved.
+    pub fn turn_file(&mut self, quarters: i32, cx: &mut Context<Self>) {
+        self.turn_video(FILE, quarters, cx);
+    }
+
+    /// Lets left and right change places in what is saved.
+    pub fn flip_file(&mut self, cx: &mut Context<Self>) {
+        self.flip_video(FILE, cx);
+    }
+
+    /// Shows the controls for the crop.
+    pub fn show_crop(&mut self, cx: &mut Context<Self>) {
+        self.choose_target(Target::Video(0), cx);
+        self.open_tab(Tab::Effects, cx);
+    }
+
+    /// Opens the file again if it was closed for somebody who wanted to replace it.
+    pub fn open_again(&mut self, cx: &mut Context<Self>) {
+        let is_closed = self.player().is_none_or(|it| it.ended().is_disconnected());
+        if is_closed {
+            self.reopen(self.position, cx);
+        }
+    }
+
+    /// Whether something is typed, so that keys without Ctrl are for that.
+    pub fn is_typed_in(&self, window: &Window, cx: &App) -> bool {
+        self.is_in_fields(window, cx)
+    }
+
+    /// How long it is with the changes.
+    pub fn new_length(&self) -> Duration {
+        let kept = self.kept();
+        kept.end - kept.start
+    }
+
+    /// What is changed, in lists and with controls.
+    pub fn panel_view(&self) -> Option<AnyElement> {
+        self.tracks_view()
     }
 
     /// Stands still while nobody can see it. True if it played.
@@ -374,13 +480,13 @@ impl RecordingPlayer {
     }
 
     /// What reads the picture that is shown now in full size, and how it is turned.
-    pub fn whole_picture(&self) -> Option<(Arc<dyn Media>, PictureAsk, Turn)> {
+    pub fn whole_picture(&self) -> Option<PictureOfVideo> {
         let (take, media) = (self.take.as_ref()?, self.media.as_ref()?);
         let part = take.tiles.first()?.parts.first()?;
         let picture = part.picture?;
         let rate = take.picture_rate().unwrap_or(FrameRate::FPS_30);
         // Its last picture ends where the file does.
-        let last = rate.index_at(take.length).saturating_sub(1);
+        let last = rate.index_at(self.kept().end).saturating_sub(1);
         let index = rate.index_at(self.position).min(last);
         // The format that comes out of ffmpeg has one color for two pixels.
         let even = |side: u32| side.next_multiple_of(2);
@@ -390,10 +496,18 @@ impl RecordingPlayer {
             origin: part.origin,
             at: rate.time_of(index),
             rate,
-            size: CanvasSize::new(even(picture.width), even(picture.height)),
+            size: match self.is_editing() {
+                true => EditedVideo { id: FILE, picture }.whole(),
+                false => CanvasSize::new(even(picture.width), even(picture.height)),
+            },
             use_hardware: false,
         };
-        Some((media.clone(), ask, self.file()?.turn))
+        Some(PictureOfVideo {
+            media: media.clone(),
+            ask,
+            turn: self.file()?.turn,
+            edit: (self.is_editing()).then(|| (self.edit.clone(), picture, take.length)),
+        })
     }
 
     // Drawing
