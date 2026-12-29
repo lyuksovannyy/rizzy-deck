@@ -18,6 +18,7 @@ use deck_ext::BuiltIn;
 use deck_hotkeys::{BackendKind, DesktopEntry, HotkeyConfig, HotkeyManager};
 use deck_input::layouts::LayoutBackend;
 use deck_input::{InputSimulator, SimulatorOptions, TextOptions, WindowWatcher};
+use deck_media::trash::Trash;
 use deck_recorder::{Ffmpeg, RecorderError, RecorderSettings};
 use deck_routing::{RouterOptions, RoutingBackend};
 use deck_vision::ocr::{Readers, TextReader};
@@ -49,6 +50,8 @@ pub struct Backends {
     pub recorder: bool,
     /// What plays recordings.
     pub playback: Option<PlaybackSystem>,
+    /// The trash, for files that are deleted or replaced in the viewer.
+    pub trash: Option<Arc<dyn Trash>>,
     /// The virtual camera, which stays off until it is turned on.
     pub camera: Option<Arc<dyn CameraBackend>>,
     /// Simulated keys and mouse.
@@ -95,6 +98,7 @@ impl Backends {
             plugin: None,
             recorder: false,
             playback: None,
+            trash: None,
             camera: None,
             input: None,
             windows: None,
@@ -118,6 +122,7 @@ impl Backends {
         let paths = services.paths.clone();
         Self {
             playback: Some(PlaybackSystem::system(services)),
+            trash: Some(deck_media::trash::system(deck_core::paths::data_home())),
             text_reader: Some(Arc::new(move || {
                 let Paths {
                     data_dir,
@@ -140,6 +145,7 @@ impl Backends {
     pub fn system(services: &Services) -> Self {
         let Self {
             playback,
+            trash,
             text_reader,
             clipboard_history,
             ..
@@ -205,6 +211,7 @@ impl Backends {
             plugin: PluginKit::for_system(),
             recorder: true,
             playback,
+            trash,
             camera: Some(Arc::new(SystemCamera)),
             input: Some(Arc::new(input)),
             windows: Some(Arc::new(windows)),

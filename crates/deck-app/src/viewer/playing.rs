@@ -252,19 +252,14 @@ impl ViewerView {
     }
 }
 
-/// Buttons to the other files, for the menu and the row alike.
-pub(super) const NEXT: [(&str, &str, &str, Act); 2] = [
-    (
-        "previous",
-        "chevron-left",
-        "Previous",
-        Act::Go(Goal::Previous),
-    ),
-    ("next", "chevron-right", "Next", Act::Go(Goal::Next)),
+/// Buttons to the other files.
+pub(super) const NEXT: [(&str, &str, Act); 2] = [
+    ("previous", "chevron-left", Act::Go(Goal::Previous)),
+    ("next", "chevron-right", Act::Go(Goal::Next)),
 ];
 
 /// Buttons that turn what is shown.
-pub(super) const TURN: [(&str, &str, &str, Act); 2] = [
-    ("turn-left", "rotate-ccw", "Turn left", Act::Turn(-1)),
-    ("turn-right", "rotate-cw", "Turn right", Act::Turn(1)),
+pub(super) const TURN: [(&str, &str, Act); 2] = [
+    ("turn-left", "rotate-ccw", Act::Turn(-1)),
+    ("turn-right", "rotate-cw", Act::Turn(1)),
 ];
