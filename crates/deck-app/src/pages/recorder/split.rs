@@ -11,7 +11,9 @@ use super::output::free_name;
 use super::sharing::Offer;
 use super::sources::ask_tip;
 use super::studio::{BAR, is_stacked, keyed_item, main_width};
-use super::text::{bytes, clock, count, frames_lost, kind_icon, measured, sentence, source_icon};
+use super::text::{
+    bytes, clock, count, frames_lost, kind_icon, measured, sentence, skipped, source_icon,
+};
 use super::thumbs::Thumb;
 use super::undo::Gone;
 use super::widgets::{
@@ -565,7 +567,17 @@ impl RecorderPage {
                     let source = Box::new(split.sources.remove(at));
                     let is_off = split.off.contains(id);
                     split.off.retain(|other| other != id);
-                    gone = Some(Gone::Apart { at, source, is_off });
+                    let mut skips = false;
+                    if let IsoMedia::Video { source, .. } = &source.media {
+                        skips = setup.skips_unchanged(source);
+                        setup.set_skips_unchanged(source, false);
+                    }
+                    gone = Some(Gone::Apart {
+                        at,
+                        source,
+                        is_off,
+                        skips,
+                    });
                 }
             },
             cx,
@@ -961,6 +973,10 @@ impl RecorderPage {
                 self.render_cards(group, width, &picks, shown, cx),
             ));
         }
+        let is_skipping = |pick: &Pick| pick.is_on() && self.skips_unchanged(&pick.source);
+        if self.split_picks().iter().any(is_skipping) {
+            lines.push(Line::Other(hint(super::skipping::ABOUT, cx)));
+        }
         if lines.is_empty() {
             lines.push(Line::Other(match is_filtered {
                 true => self.nothing_fits(cx),
@@ -1187,6 +1203,7 @@ impl RecorderPage {
         current: Option<&FocusHandle>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let skip = self.skip_button(&pick.source, &pick.source.name, cx);
         let tokens = cx.tokens();
         let is_on = pick.is_on();
         let is_recorded = self.is_recorded(&pick.id);
@@ -1214,7 +1231,10 @@ impl RecorderPage {
             };
             let app = Some(pick.about.clone());
             let app = app.filter(|app| !app.is_empty() && pick.group() != Group::Screens);
-            let facts: Vec<String> = [app, size, own_rate].into_iter().flatten().collect();
+            let skips = self.skips_unchanged(&pick.source) && is_on;
+            let skips = skips.then(|| "skips unchanged frames".to_owned());
+            let facts = [app, size, own_rate, skips];
+            let facts: Vec<String> = facts.into_iter().flatten().collect();
             facts.join(", ")
         };
         let why = if pick.is_matched {
@@ -1284,6 +1304,17 @@ impl RecorderPage {
                         })),
                 )
         });
+        // Only for what is recorded: the others need no decision.
+        let skip = skip.filter(|_| is_on).map(|button| {
+            div()
+                .absolute()
+                .bottom(u(4.0))
+                .right(u(4.0))
+                .rounded(px(radius::SMALL))
+                .bg(tokens.panel)
+                // The menu of the card has it for the keyboard.
+                .child(button.tab_stop(false))
+        });
         let card = div()
             .w(u(width))
             .overflow_hidden()
@@ -1321,7 +1352,8 @@ impl RecorderPage {
                             .when(is_fixed, |this| this.opacity(DISABLED))
                             .child(check_box(is_on, cx)),
                     )
-                    .children(remove),
+                    .children(remove)
+                    .children(skip),
             )
             .child(
                 div()
@@ -1774,15 +1806,15 @@ impl RecorderPage {
                 this.split.chosen.focus(window, cx);
                 cx.notify();
             },
-            move |page, menu, _, _| {
+            move |page, menu, _, cx| {
                 let menu = match &of {
                     Chosen::Pick(pick) => {
                         let id = pick.id.clone();
                         let rename = keyed_item("Rename", builtin_keys::RENAME_FILE.keys);
-                        menu.item(does(page, rename, move |page, window, cx| {
+                        let menu = menu.item(does(page, rename, move |page, window, cx| {
                             page.name_pick(&id, window, cx);
-                        }))
-                        .separator()
+                        }));
+                        RecorderPage::skip_item(menu, page, &pick.source, cx).separator()
                     }
                     Chosen::Rule(..) => menu,
                 };
@@ -1845,6 +1877,9 @@ impl RecorderPage {
             let color = if is_slow { tokens.danger } else { quiet };
             if let Some(rate) = measured(&frames, is_slow) {
                 facts.push((rate, color));
+            }
+            if let Some(skipped) = skipped(&frames) {
+                facts.push((skipped, quiet));
             }
             if frames.lost() > 0 {
                 facts.push((frames_lost(frames.lost()), tokens.danger));
@@ -2003,7 +2038,8 @@ fn card_menu(menu: PopupMenu, page: &Entity<RecorderPage>, pick: &Pick, cx: &App
     let this = page.read(cx);
     let offer = this.offer_for(pick).filter(|offer| !offer.is_waiting);
     let can_go = this.can_go(pick);
-    if offer.is_none() && !can_go {
+    let can_skip = pick.is_on() && !pick.kind.is_audio() && pick.kind != SourceKind::Camera;
+    if offer.is_none() && !can_go && !can_skip {
         return menu;
     }
     let menu = match (offer, &pick.source.media) {
@@ -2025,6 +2061,10 @@ fn card_menu(menu: PopupMenu, page: &Entity<RecorderPage>, pick: &Pick, cx: &App
     let menu = menu.item(does(page, tick, move |page, _, cx| {
         page.toggle_pick(&ticked, cx);
     }));
+    let menu = match can_skip {
+        true => RecorderPage::skip_item(menu, page, &pick.source, cx),
+        false => menu,
+    };
     if !can_go {
         return menu;
     }

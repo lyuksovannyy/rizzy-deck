@@ -19,6 +19,7 @@ mod meters;
 mod output;
 pub(super) mod picture;
 mod sharing;
+mod skipping;
 mod sound;
 mod sources;
 mod split;

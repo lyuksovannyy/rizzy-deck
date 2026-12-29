@@ -72,6 +72,12 @@ pub fn measured(frames: &FrameReport, is_whole: bool) -> Option<String> {
     })
 }
 
+/// "97% unchanged", of the frames that were left out for that. `None` if there are none.
+pub fn skipped(frames: &FrameReport) -> Option<String> {
+    let percent = (frames.unchanged * 100).checked_div(frames.composed)?;
+    (frames.unchanged > 0).then(|| format!("{percent}% unchanged"))
+}
+
 /// "24 Dec, 21:14" in the local time zone, with the year if it is not this one.
 pub fn moment(unix_ms: u64, now: SystemTime) -> String {
     let now = now.duration_since(UNIX_EPOCH).unwrap_or_default();

@@ -82,6 +82,10 @@
 //! - **Growing sources.** A file of a single source has the size of its first picture. If the source
 //!   gets larger for good, it goes on in another file with the new size, `camera 2.mkv`, which is
 //!   listed in the manifest with its own time.
+//! - **Still sources.** A frame that repeats the one before can be left out of the file of a single
+//!   source ([`RecordingSetup::skip_unchanged`], an experiment). `still.rs` says which are written all
+//!   the same, and `examples/still_screen.rs` measures what it saves. [`ManifestTrack::skips_unchanged`]
+//!   says that a file is like that. What is encoded again from it, by a trim or an effect, has an even rate.
 //! - **Size and frame rate** of the program are fixed while it is recorded. The replay buffer starts
 //!   again when the scene gets others; a recording keeps its own
 //!   ([`RecorderEvent::FormatDeferred`]).

@@ -486,6 +486,9 @@ impl RecorderPage {
             // A file of its own goes on with the new choice.
             self.edit_setup(
                 |setup| {
+                    let skips = setup.skips_unchanged(&old);
+                    setup.set_skips_unchanged(&old, false);
+                    setup.set_skips_unchanged(&new, skips);
                     for source in &mut setup.sources {
                         if let IsoMedia::Video { source, .. } = &mut source.media
                             && *source == old

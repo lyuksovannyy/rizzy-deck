@@ -220,6 +220,12 @@ Arch does not start on Debian 13 or Ubuntu 24.04. The script says so, and instal
   you tick gets a file of its own, all on one timeline. The last seconds can be kept as an instant replay.
   Videos are MKV or MP4, in H.264, HEVC or AV1, with sound in AAC, Opus or FLAC. Files with only sound are FLAC,
   WAV, MP3, M4A or Opus (`.ogg` or `.opus`). The bitrate, the bit depth and the sample rate can be chosen.
+  "Skip unchanged frames" is an experiment for a screen or window on which little happens. Each has its own
+  switch, on its card in split mode or in its row under "Separate files", and in the menu of a right click. A
+  frame that is the same as the one before is then left out of its file, to the last pixel: a clock that ticks,
+  a cursor that blinks or a pointer that moves is a change. The file has an uneven frame rate, which some players
+  and editors handle badly. There is no such switch for cameras, whose noise is new in every frame, and
+  the video of a scene always has all frames.
   On Wayland the desktop asks which screen or window it may show, once for each, and only after you press a
   button for it. A source you close that question for, or stop sharing, is marked "Not shared" and stays empty,
   also after a restart, until you press "Ask again". Quitting while the question is open counts as closing it.
@@ -349,6 +355,7 @@ for songs.
 | Capturing cameras | Partly: only a loopback device was tried | Not run | Not run |
 | Recording, separate files, instant replay | Works, needs ffmpeg | Not run, needs ffmpeg | Not run, needs ffmpeg |
 | Split recording: each screen, window, camera and sound in a file of its own, without a scene | Partly: tested with made-up sources and ffmpeg, no real screen yet | Not run, needs ffmpeg | Not run, needs ffmpeg |
+| Skipping unchanged frames (experimental) | Partly: tested with made-up screens, with NVENC and the software encoders, no real screen yet; needs ffmpeg | Not run, needs ffmpeg | Not run, needs ffmpeg |
 | Playing recordings, their layouts and moving previews | Partly: the player ran in a nested KDE session (Wayland) with a private sound output and a copy of a real recording; the page is tested without a display, with ffmpeg reading that copy, too; reading every sound format the recorder writes is tested with short files, without the page. Not yet used in a real window or heard through a real device; needs ffmpeg | Not run, needs ffmpeg | Not run, needs ffmpeg |
 | Trimming recordings, versions, saving in place and elsewhere | Partly: saving is tested with ffmpeg and short made-up files, the page without a display and with stand-ins for the files. Nobody has seen it in a real window or saved a long recording with it yet; needs ffmpeg | Not run, needs ffmpeg | Not run, needs ffmpeg |
 | Texts on recordings | Partly: a saved file is compared with the picture in the player, with ffmpeg and short made-up files; adding, moving and typing is tested without a display. Nobody has seen it in a real window or saved a long recording with it yet; needs ffmpeg | Not run, needs ffmpeg | Not run, needs ffmpeg |

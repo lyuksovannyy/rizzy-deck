@@ -26,6 +26,8 @@ pub enum Gone {
         at: usize,
         source: Box<IsoSource>,
         is_off: bool,
+        /// Whether unchanged frames of it were left out.
+        skips: bool,
     },
 }
 
@@ -114,9 +116,17 @@ impl RecorderPage {
                 let focus = self.scenes_focus.clone();
                 self.focus_on(&focus, cx);
             }
-            Gone::Apart { at, source, is_off } => {
+            Gone::Apart {
+                at,
+                source,
+                is_off,
+                skips,
+            } => {
                 self.edit_setup(
                     |setup| {
+                        if let IsoMedia::Video { source, .. } = &source.media {
+                            setup.set_skips_unchanged(source, skips);
+                        }
                         let split = &mut setup.split;
                         split.off.extend(source.id().filter(|_| is_off).cloned());
                         split.sources.insert(at.min(split.sources.len()), *source);

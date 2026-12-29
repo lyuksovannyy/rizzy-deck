@@ -31,6 +31,7 @@ use rizzy_deck::pages::mixer::MixerPage;
 use rizzy_deck::pages::recorder::{RecorderPage, Tab};
 use rizzy_deck::services::headless::{FakeSound, Headless, settle};
 use rizzy_deck::services::{AudioSettings, Backends, CameraScene, PluginState, ServiceId};
+use std::slice;
 use std::sync::Arc;
 use std::time::Duration;
 use support::{discord, recording, start, start_with_calls, with_discord, with_plugin};
@@ -2473,7 +2474,11 @@ fn split_state() -> RecorderState {
         ..fine
     };
     let mut left = track("Left", video("a"), TrackHealth::Recording);
-    left.frames = Some(fine);
+    left.frames = Some(FrameReport {
+        composed: 2520,
+        unchanged: 2470,
+        ..fine
+    });
     let mut right = track("Right", video("b"), TrackHealth::Recording);
     right.frames = Some(slow);
     let mut window = track("Window", video("c"), TrackHealth::Interrupted);
@@ -2508,7 +2513,10 @@ fn every_file_says_how_it_is_doing(cx: &mut TestAppContext) {
         });
         label
     };
-    assert_eq!(file(cx, 0), "Left: Recording, 0:42, 59.9 fps, 12.4 MB");
+    assert_eq!(
+        file(cx, 0),
+        "Left: Recording, 0:42, 59.9 fps, 98% unchanged, 12.4 MB"
+    );
     assert_eq!(
         file(cx, 1),
         "Right: Recording, 0:42, 41.2 of 60 fps, 87 frames lost, 12.4 MB. The encoder is too slow."
@@ -3170,7 +3178,8 @@ fn a_right_click_opens_what_can_be_done_with_what_split_mode_records(cx: &mut Te
         SharedString::from(format!("chosen-{}", ids[1])),
         SharedString::from(format!("split-{}", ids[1])),
     );
-    let of_row = ["Rename", "Do not record"];
+    let skip = "Skip unchanged frames (experimental)";
+    let of_row = ["Rename", skip, "Do not record"];
     menus.check(cx, row.clone(), &of_row);
     menus.check_keys(cx, &of_row);
     menus.take(cx, row.clone(), "Rename");
@@ -3187,11 +3196,69 @@ fn a_right_click_opens_what_can_be_done_with_what_split_mode_records(cx: &mut Te
     menus.check_keys(cx, &of_card);
     menus.take(cx, card.clone(), of_card[0]);
     assert_eq!(status(cx), "Records 2 videos");
+    // It can be chosen for what is recorded, and comes back with the source.
+    menus.check(cx, card.clone(), &[of_card[0], skip, of_card[1]]);
+    menus.take(cx, card.clone(), skip);
+    let skipping = || test.recorder().setup().skip_unchanged.len();
+    assert_eq!(skipping(), 1);
     menus.take(cx, card.clone(), "Remove");
     assert!(!test.has(cx, &card));
-    assert_eq!(chosen().len(), 1);
+    assert_eq!((chosen().len(), skipping()), (1, 0));
     test.click(cx, "undo-removal");
     assert!(test.has(cx, &card));
+    assert_eq!(skipping(), 1);
+}
+
+#[gpui_kit::test]
+fn unchanged_frames_are_skipped_for_one_source_at_a_time(cx: &mut TestAppContext) {
+    let test = open(cx);
+    let menus = Menus(test.window);
+    let skipping = || test.recorder().setup().skip_unchanged;
+    let skip = "Skip unchanged frames (experimental)";
+    let screen = SourceSpec::Display {
+        id: "display:test".into(),
+    };
+    test.mode(cx, RecorderMode::Split);
+    settle(cx, "the screens", |cx| test.has(cx, "split-display:test"));
+    for id in [
+        "split-display:test",
+        "split-camera:test",
+        "split-window:test",
+    ] {
+        test.click(cx, id);
+    }
+    assert!(skipping().is_empty(), "nobody has it without asking for it");
+    test.click_in(cx, "split-display:test", "skip-unchanged");
+    assert_eq!(skipping(), slice::from_ref(&screen));
+    // The card kept its tick.
+    assert_eq!(test.recorder().setup().split.sources.len(), 3);
+    menus.take(cx, "chosen-window:test", skip);
+    assert_eq!(skipping().len(), 2);
+    menus.take(cx, "split-window:test", skip);
+    assert_eq!(skipping(), slice::from_ref(&screen));
+    // The noise of a camera is new in every frame.
+    menus.right_click(cx, "chosen-camera:test");
+    let items = menus.items(cx);
+    assert!(
+        !items.is_empty() && !items.iter().any(|item| item == skip),
+        "{items:?}"
+    );
+    test.press(cx, &["escape"]);
+
+    // Files beside a scene have the same switch.
+    test.mode(cx, RecorderMode::Standard);
+    test.tab(cx, Tab::Output);
+    test.click(cx, "record-sources");
+    test.click(cx, "choose-files");
+    let row = "Record Test Screen into its own file";
+    test.click_label(cx, row);
+    assert_eq!(test.recorder().setup().sources.len(), 1);
+    let label = "Skip unchanged frames of Test Screen, experimental";
+    test.click_label(cx, label);
+    assert!(skipping().is_empty());
+    test.click_label(cx, label);
+    assert_eq!(skipping(), [screen]);
+    assert_eq!(test.recorder().setup().sources.len(), 1);
 }
 
 #[gpui_kit::test]

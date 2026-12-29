@@ -15,7 +15,7 @@ use crate::services::{
     CameraScene, Media, MediaSource, Request, ServiceId, Services, Use, person, sources_of,
 };
 use crate::theme::{ActiveTokens as _, radius, text, u};
-use crate::ui::{ROW_INSET, SectionHeader, icon};
+use crate::ui::{EntryMenu as _, ROW_INSET, SectionHeader, does, icon, keyed_item};
 use deck_capture::PickTarget;
 use deck_core::media::SourceKind;
 use deck_palette::open::Opener;
@@ -473,6 +473,10 @@ impl RecorderPage {
                     .map(|candidate| self.render_candidate(candidate, cx)),
             );
         }
+        let is_skipping = |source: &IsoSource| self.skips_unchanged(source);
+        if self.setup.sources.iter().any(is_skipping) {
+            rows.push(hint(super::skipping::ABOUT, cx));
+        }
         let list = div()
             .id("files-list")
             .role(Role::Group)
@@ -748,6 +752,9 @@ impl RecorderPage {
             None if is_missing => "Not here now",
             None => "",
         };
+        let skip = self
+            .skip_button(&source, &title, cx)
+            .filter(|_| is_on || is_covered);
         let ask = offer.map(|offer| {
             let media = source.media.clone();
             let button = Button::new("ask-again")
@@ -766,34 +773,69 @@ impl RecorderPage {
                 }));
             button.into_any_element()
         });
-        check_row(id, name, title, is_on || is_covered, about, ask, cx)
+        let has_choice = skip.is_some();
+        let action = (has_choice || ask.is_some()).then(|| {
+            let both = div().flex_none().flex().items_center().gap(u(4.0));
+            both.children(skip).children(ask).into_any_element()
+        });
+        let ticked = source.clone();
+        let row = check_row(id, name, title, is_on || is_covered, about, action, cx)
             .when(is_covered, |this| {
                 this.aria_disabled(true).opacity(crate::ui::DISABLED)
             })
             .on_click(cx.listener(move |this, _, _, cx| {
-                if is_covered {
-                    return;
+                if !is_covered {
+                    this.toggle_file(&source, cx);
                 }
-                let source = source.clone();
-                let spec = match &source.media {
-                    IsoMedia::Video { source, .. } if is_on => Some(source.clone()),
-                    _ => None,
-                };
-                this.edit_setup(
-                    |setup| {
-                        setup.sources.retain(|other| !same_media(other, &source));
-                        if !is_on {
-                            setup.sources.push(source);
-                        }
-                    },
-                    cx,
-                );
-                // The choice may have been kept only for this file.
-                if let Some(spec) = spec {
-                    this.forget_choice(&spec);
+            }));
+        if !has_choice {
+            // There would be nothing in a menu but the tick.
+            return row.into_any_element();
+        }
+        row.entry_menu_of(
+            cx.weak_entity(),
+            None,
+            |_, _, _| {},
+            move |page, menu, _, cx| {
+                let of = ticked.clone();
+                let tick = keyed_item("Record into its own file", "Space")
+                    .checked(true)
+                    .disabled(is_covered);
+                let menu = menu.item(does(page, tick, move |page, _, cx| {
+                    page.toggle_file(&of, cx);
+                }));
+                Self::skip_item(menu, page, &ticked, cx)
+            },
+        )
+        .into_any_element()
+    }
+
+    /// Gives a source a file of its own, or takes it away.
+    fn toggle_file(&mut self, source: &IsoSource, cx: &mut Context<Self>) {
+        let mut chosen = self.setup.sources.iter();
+        let is_on = chosen.any(|other| same_media(other, source));
+        // The choice in the dialog of the desktop may have been kept only for this file.
+        let gone = match &source.media {
+            IsoMedia::Video { source, .. } if is_on => Some(source.clone()),
+            _ => None,
+        };
+        self.edit_setup(
+            |setup| {
+                setup.sources.retain(|other| !same_media(other, source));
+                if !is_on {
+                    setup.sources.push(source.clone());
+                } else if source.id().is_some_and(Media::is_picker)
+                    && let Some(gone) = &gone
+                {
+                    // This one never comes back.
+                    setup.set_skips_unchanged(gone, false);
                 }
-            }))
-            .into_any_element()
+            },
+            cx,
+        );
+        if let Some(gone) = gone {
+            self.forget_choice(&gone);
+        }
     }
 
     /// What a replay of the length that is set takes.
@@ -1450,7 +1492,7 @@ fn check_row(
     about: &'static str,
     action: Option<AnyElement>,
     cx: &App,
-) -> impl StatefulInteractiveElement + Styled + IntoElement + use<> {
+) -> impl StatefulInteractiveElement + ParentElement + Styled + IntoElement + use<> {
     let tokens = cx.tokens();
     div()
         .id(SharedString::from(id))
