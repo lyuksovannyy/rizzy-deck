@@ -545,6 +545,76 @@ fn what_stands_still_is_held_to_the_end() {
     assert_eq!(pictures(&media, &to, &[0, 1000, 1990]), [59; 3]);
 }
 
+/// As the recorder writes a source whose unchanged frames are left out: something new now and then, a frame at
+/// least every two seconds, and a still end.
+#[test]
+#[ignore = "needs ffmpeg; private: only files it makes itself"]
+fn an_uneven_file_is_encoded_with_an_even_rate() {
+    let dir = tempfile::tempdir().unwrap();
+    let (media, writer) = real();
+    let (from, to) = (dir.path().join("x.mkv"), dir.path().join("y.mkv"));
+    // The numbers of the pictures are those of their frames.
+    let there = [0, 60, 61, 90, 120, 240, 241, 242, 330, 360, 480, 599];
+    let select: Vec<_> = there.iter().map(|n| format!("eq(n,{n})")).collect();
+    film(
+        &media,
+        &from,
+        &format!("select='{}'", select.join("+")),
+        "-c:a aac",
+    );
+    let probe = media.probe(&from, &Halt::default()).unwrap();
+    assert_eq!(probe.picture.unwrap().fps, Some(FrameRate::FPS_60));
+    assert!(probe.end.unwrap().abs_diff(10 * SECOND) < 30 * MS);
+    let on = |ms: u64| *there.iter().rfind(|n| **n * 1000 / 60 <= ms).unwrap() as u16;
+    let times = [0, 500, 1010, 1100, 1700, 3990, 4030, 5600, 9000, 9970];
+    assert_eq!(pictures(&media, &from, &times), times.map(on));
+
+    // It begins and ends where nothing happens.
+    for (range, drawn) in [(2500..9500, false), (700..7300, false), (2500..9500, true)] {
+        let mut ask = ask(&from, video(), range.clone());
+        if drawn {
+            // Then the pictures go through this program.
+            let mut edit = Edit::clone(&ask.edit);
+            edit.fade_in_ms = 1;
+            ask.edit = edit.into();
+        }
+        write_whole(&media, &writer, &ask, &to, &mut |_| {});
+        let length = range.end - range.start;
+        let mut list = media.ffmpeg().command();
+        list.arg("-i").arg(&to);
+        list.args("-map 0:v:0 -c copy -copyts -f framecrc -".split(' '));
+        let list = String::from_utf8(list.output().unwrap().stdout).unwrap();
+        let shown = list.lines().filter(|line| !line.starts_with('#'));
+        let mut shown: Vec<i64> = shown
+            .map(|line| line.split(',').nth(2).unwrap().trim().parse().unwrap())
+            .collect();
+        shown.sort_unstable();
+        // In milliseconds, so one of 60 a second comes after 16 or 17.
+        assert_eq!(shown[0], 0);
+        let steps = shown.windows(2).map(|pair| pair[1] - pair[0]);
+        assert!(
+            steps.clone().all(|step| (15..=18).contains(&step)),
+            "{shown:?}"
+        );
+        let count = shown.len() as u64;
+        assert!(
+            count.abs_diff(length * 60 / 1000) <= 1,
+            "{count} for {length} ms"
+        );
+        let end = media.probe(&to, &Halt::default()).unwrap().end.unwrap();
+        assert!(end.abs_diff(length as u32 * MS) <= 30 * MS, "{end:?}");
+        // The first frame is black where it fades in.
+        let times = [40, 600, 1530, 2000, 3500, length - 40];
+        let wanted = times.map(|ms| on(range.start + ms));
+        assert_eq!(pictures(&media, &to, &times), wanted, "{range:?} {drawn}");
+        let first = 1000 - range.start % 1000;
+        for (n, click) in clicks(&media, &to, 3 * SECOND).iter().enumerate() {
+            let wanted = (first + 1000 * n as u64) as f64;
+            assert!((click - wanted).abs() < 2.0, "{click} instead of {wanted}");
+        }
+    }
+}
+
 #[test]
 #[ignore = "needs ffmpeg; private: only files it makes itself"]
 fn a_file_that_came_later_moves_without_loss() {
