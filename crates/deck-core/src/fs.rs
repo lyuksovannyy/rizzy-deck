@@ -177,6 +177,11 @@ fn replace(path: &Path, contents: &[u8]) -> io::Result<()> {
 /// Where the system cannot do that in one step, the file has both names for a moment. On a drive that can do neither,
 /// this fails.
 pub fn place_new(file: &Path, target: &Path) -> io::Result<()> {
+    // Windows and macOS rename a file to its own name without an error.
+    if file == target {
+        std::fs::symlink_metadata(file)?;
+        return Err(io::ErrorKind::AlreadyExists.into());
+    }
     // Not a temporary file, whatever the type says: nothing here may delete it.
     let mut file_now = tempfile::TempPath::try_from_path(file)?;
     file_now.disable_cleanup(true);
@@ -192,7 +197,7 @@ pub fn place_new(file: &Path, target: &Path) -> io::Result<()> {
         && !std::fs::symlink_metadata(target)?.is_symlink()
         && !std::fs::symlink_metadata(file)?.is_symlink()
         && std::fs::canonicalize(file)? == std::fs::canonicalize(target)?;
-    match is_itself && file != target {
+    match is_itself {
         true => std::fs::rename(file, target),
         false => Err(taken),
     }
