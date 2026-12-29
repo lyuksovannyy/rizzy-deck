@@ -2148,6 +2148,7 @@ name = "deck-media"
 version = "0.1.0"
 dependencies = [
  "deck-core",
+ "deck-recorder",
  "image",
  "jiff 1.1.1",
  "log",
@@ -2226,6 +2227,7 @@ dependencies = [
  "dirs 6.0.0",
  "flume",
  "fs4",
+ "gif",
  "image",
  "jiff 1.1.1",
  "log",
