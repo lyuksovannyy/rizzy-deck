@@ -479,7 +479,9 @@ impl Supervisor {
             let Some(running) = &mut slot.running else {
                 continue;
             };
-            let total = running.stats.underruns.load(Ordering::Relaxed) + running.health.xruns();
+            let xruns = running.health.xruns();
+            (running.stats.device_xruns).store(xruns, Ordering::Relaxed);
+            let total = running.stats.underruns.load(Ordering::Relaxed) + xruns;
             let count = total - running.seen_xruns;
             if count > 0 {
                 running.seen_xruns = total;

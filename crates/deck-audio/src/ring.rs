@@ -95,6 +95,8 @@ pub(crate) struct RingStats {
     /// Times the reader wanted audio and there was none, except when a stream had not started. For a
     /// fed ring the end of a sound looks the same.
     pub underruns: AtomicU64,
+    /// Losses that the device itself reported, as of the last look of the device thread.
+    pub device_xruns: AtomicU64,
     /// Frames thrown away because the reader was too slow.
     pub dropped: AtomicU64,
     /// Clock difference the drift control found, in parts per million.

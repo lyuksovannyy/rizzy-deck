@@ -16,7 +16,9 @@
 //!
 //! A cable whose ends run in different formats, or not in that of the mixer, converts what passes it. So
 //! the graph has the format of each device ([`Node::format`]), and the version of the driver of VB-CABLE
-//! ([`Node::driver_version`]), for [`VirtualCable::advice`](crate::VirtualCable::advice).
+//! ([`Node::driver_version`]), for
+//! [`VirtualCable::format_advice`](crate::VirtualCable::format_advice) and
+//! [`VirtualCable::driver_advice`](crate::VirtualCable::driver_advice).
 //!
 //! # Moving applications
 //!

@@ -246,13 +246,22 @@ impl VirtualCable {
         self.sink == Some(node) || self.source == Some(node)
     }
 
-    /// What makes it sound worse than it could, each with what helps: ends in other formats than
-    /// `mixer`, and an old driver. Nothing where the system does not tell.
-    pub fn advice(&self, graph: &Graph, mixer: AudioFormat) -> Vec<String> {
-        let ends = [self.sink, self.source].map(|end| graph.node(end?));
-        let format = format_advice(ends, self.product, mixer);
-        let driver = ends.into_iter().flatten().find_map(driver_advice);
-        format.into_iter().chain(driver).collect()
+    fn ends<'a>(&self, graph: &'a Graph) -> [Option<&'a Node>; 2] {
+        [self.sink, self.source].map(|end| graph.node(end?))
+    }
+
+    /// Says when an end runs in another format than the other one or `mixer`, so that the sound is
+    /// converted, and what to change. `None` where the system does not tell the formats.
+    pub fn format_advice(&self, graph: &Graph, mixer: AudioFormat) -> Option<String> {
+        format_advice(self.ends(graph), self.product, mixer)
+    }
+
+    /// Suggests another driver for an old one. `None` where its version is not known.
+    pub fn driver_advice(&self, graph: &Graph) -> Option<String> {
+        self.ends(graph)
+            .into_iter()
+            .flatten()
+            .find_map(driver_advice)
     }
 }
 
@@ -330,8 +339,8 @@ fn format_advice(
     let (rate, channels) = (mixer.sample_rate, mixer.channels);
     let panel = match product {
         Some(VirtualProduct::VbCable) => format!(
-            " Then set Internal SR to {rate} Hz in the control panel of the cable, which came with \
-             its driver."
+            " Then set Internal SR to {rate} Hz in the control panel of the cable, which \
+             has to run as administrator to keep that."
         ),
         _ => String::new(),
     };
@@ -614,18 +623,18 @@ mod tests {
                 node.format = format.map(|(rate, channels)| AudioFormat::new(rate, channels));
             }
             let cable = detect_cables(&graph).remove(0);
-            cable.advice(&graph, AudioFormat::STEREO_48K)
+            cable.format_advice(&graph, AudioFormat::STEREO_48K)
         };
         let good = Some((48_000, 2));
-        assert!(advice([None, None]).is_empty(), "nothing is known");
-        assert!(advice([good, good]).is_empty());
-        assert!(advice([good, None]).is_empty());
-        assert!(advice([Some((48_000, 8)); 2]).is_empty());
-        let differ = advice([Some((44_100, 2)), good]).remove(0);
+        assert_eq!(advice([None, None]), None, "nothing is known");
+        assert_eq!(advice([good, good]), None);
+        assert_eq!(advice([good, None]), None);
+        assert_eq!(advice([Some((48_000, 8)); 2]), None);
+        let differ = advice([Some((44_100, 2)), good]).unwrap();
         assert!(differ.contains("CABLE Input (VB-Audio Virtual Cable) runs at 44100 Hz"));
         assert!(differ.contains("Internal SR to 48000 Hz"), "{differ}");
-        assert_eq!(advice([Some((44_100, 2)); 2]).len(), 1, "not as the mixer");
-        let mono = advice([good, Some((48_000, 1))]).remove(0);
+        assert!(advice([Some((44_100, 2)); 2]).is_some(), "not as the mixer");
+        let mono = advice([good, Some((48_000, 1))]).unwrap();
         assert!(mono.contains("with 1 channel,"), "{mono}");
     }
 

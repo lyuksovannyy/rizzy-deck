@@ -153,7 +153,7 @@ pub struct StreamStatus {
     /// How much faster than the computer's clock the device feeds the mixer, or the mixer feeds the
     /// device, in parts per million, as the drift compensation found.
     pub drift_ppm: i32,
-    /// Times audio ran out since the stream was opened.
+    /// Times audio ran out since the stream was opened, or the device reported that some was lost.
     pub underruns: u64,
     /// Frames thrown away since the stream was opened, because too many had piled up.
     pub dropped_frames: u64,
@@ -818,7 +818,8 @@ impl MixerHandle {
         if let Some(stats) = &runtime.stats {
             status.latency = stats.latency();
             status.drift_ppm = stats.drift_ppm.load(Ordering::Relaxed);
-            status.underruns = stats.underruns.load(Ordering::Relaxed);
+            status.underruns = stats.underruns.load(Ordering::Relaxed)
+                + stats.device_xruns.load(Ordering::Relaxed);
             status.dropped_frames = stats.dropped.load(Ordering::Relaxed);
         }
         status
