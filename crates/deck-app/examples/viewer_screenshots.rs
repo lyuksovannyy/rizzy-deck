@@ -323,6 +323,8 @@ fn main() -> Outcome {
         }
     }
     press(&mut cx, window, rizzy_deck::mod_key!("shift-s"))?;
+    // The question fades in by this clock.
+    cx.advance_clock(Duration::from_secs(1));
     save(&mut cx, window, &out, "viewer-save-as")?;
     let window = open(&mut cx, &photo)?;
     cx.update_window(window, |_, window, cx| window.click("show-versions", cx))?;
