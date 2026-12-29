@@ -552,6 +552,9 @@ fn a_gif_is_trimmed_turned_and_made_smaller(cx: &mut TestAppContext) {
             assert!(window.try_find(not).is_none(), "{not}");
         }
     });
+    // The number has the keyboard, until Escape.
+    stage.press(&viewer, "escape");
+    assert!(stage.clip(&viewer).is_empty());
     stage.go_to(&viewer, 1);
     stage.press(&viewer, "i");
     stage.press(&viewer, "]");

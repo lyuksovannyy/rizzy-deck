@@ -663,7 +663,7 @@ impl RecordingPlayer {
                 self.unreadable = unreadable
                     .map(|(id, error)| (id, sentence(&error.to_string())))
                     .collect();
-                let take = Arc::new(take);
+                let take = Arc::new(self.with_languages(take));
                 if self.watched.is_none() {
                     self.original = Some(take.clone());
                 }

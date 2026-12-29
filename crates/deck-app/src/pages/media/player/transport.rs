@@ -100,7 +100,20 @@ impl RecordingPlayer {
                 steps.push(button(sign, sign, title_of(press), press, cx));
             }
         }
-        let mute = button("mute", volume_sign, volume_title, Press::Mute, cx);
+        let volume_name = format!("Volume, {}", percent(f64::from(self.settings.volume)));
+        // A GIF has none.
+        let volume = (!self.is_gif()).then(|| {
+            let slider = crate::ui::wheel_slider(
+                &self.volume,
+                0.01,
+                Slider::new(&self.volume).accessibility_label(volume_name),
+                cx,
+            );
+            [
+                button("mute", volume_sign, volume_title, Press::Mute, cx).into_any_element(),
+                (div().w(u(VOLUME)).flex_none().px(u(4.0)).child(slider)).into_any_element(),
+            ]
+        });
         let is_file = self.session().is_none();
         let around = self.around(window, cx);
         let [before, after] = around.unwrap_or_default();
@@ -113,7 +126,6 @@ impl RecordingPlayer {
                 cx,
             )
         });
-        let volume_name = format!("Volume, {}", percent(f64::from(self.settings.volume)));
         let row = div()
             .w_full()
             .flex()
@@ -144,15 +156,7 @@ impl RecordingPlayer {
                     .gap(u(4.0))
                     .children(self.render_layouts(cx))
                     .children(self.render_file_choices(cx))
-                    .child(mute)
-                    .child(div().w(u(VOLUME)).flex_none().px(u(4.0)).child(
-                        crate::ui::wheel_slider(
-                            &self.volume,
-                            0.01,
-                            Slider::new(&self.volume).accessibility_label(volume_name),
-                            cx,
-                        ),
-                    ))
+                    .children(volume.into_iter().flatten())
                     .children(full)
                     .when(!after.is_empty(), |this| {
                         // The knob of the volume reaches over its end.

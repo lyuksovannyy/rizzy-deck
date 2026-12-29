@@ -7,16 +7,18 @@
 use super::effects::{Tab, Target};
 use super::keys::{Press, pressed};
 use super::{Loading, PATIENCE, Playing, RecordingPlayer, Status, When};
+use crate::pages::recorder::studio::main_width;
 use crate::pages::recorder::widgets::toggle_button;
 use crate::services::Services;
 use crate::services::viewer::PictureOfVideo;
-use crate::theme::u;
+use crate::theme::{design_width, u};
 use crate::ui::{History, does};
 use crate::viewer::loop_hint;
 use deck_core::flume;
 use deck_media::Turn;
 use deck_recorder::takes::{
-    About, Edit, EditedVideo, FILE, Halt, PictureAsk, ProblemWith, StageRect, TrackView, gif_size,
+    About, Edit, EditedVideo, FILE, Halt, PictureAsk, ProblemWith, StageRect, Take, TrackView,
+    gif_size,
 };
 use deck_recorder::{CanvasSize, FrameRate};
 use gpui_kit::base::TestSupportExt as _;
@@ -288,6 +290,26 @@ impl RecordingPlayer {
         remarks
     }
 
+    /// The take with "German" in place of "ger" where that is all that a sound of a file is called.
+    pub(super) fn with_languages(&self, mut take: Take) -> Take {
+        for (sound, about) in take.sounds.iter_mut().zip(&self.about().sounds) {
+            if let (None, Some(code)) = (&about.title, &about.language)
+                && sound.label == *code
+            {
+                sound.label = language(code).to_owned();
+            }
+        }
+        take
+    }
+
+    /// The width that there is for it, in design pixels. The viewer has no list of pages beside it.
+    pub(super) fn width(&self, window: &Window) -> f32 {
+        match self.file() {
+            Some(_) => design_width(window),
+            None => main_width(window),
+        }
+    }
+
     /// Its sounds, if there is something to choose.
     pub fn sounds_of_file(&self) -> Vec<SoundOfFile> {
         let sounds = self.take.iter().flat_map(|take| &take.sounds);
@@ -426,6 +448,9 @@ impl RecordingPlayer {
     /// Shows the controls for the crop.
     pub fn show_crop(&mut self, cx: &mut Context<Self>) {
         self.choose_target(Target::Video(0), cx);
+        if let Some(effects) = self.effects_mut() {
+            effects.wants_crop = true;
+        }
         self.open_tab(Tab::Effects, cx);
     }
 

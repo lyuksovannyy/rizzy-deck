@@ -210,6 +210,8 @@ pub(super) struct Effects {
     /// The slider that the pointer holds, and for what. All of a drag is one step back.
     held: Option<(Control, String)>,
     pub fields: Option<EffectFields>,
+    /// The first number of the crop gets the keyboard as soon as it is there.
+    pub wants_crop: bool,
     pub list: FocusHandle,
 }
 
@@ -220,6 +222,7 @@ impl Effects {
             has_moved: false,
             held: None,
             fields: None,
+            wants_crop: false,
             list: cx.focus_handle().tab_index(0).tab_stop(true),
         }
     }

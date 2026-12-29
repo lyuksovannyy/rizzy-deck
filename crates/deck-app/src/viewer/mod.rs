@@ -441,8 +441,11 @@ impl ViewerView {
                 let plays = |held: &Held| {
                     matches!(this.state, State::Clip) && matches!(held.ready, Ok(Ready::Clip(_)))
                 };
+                // A GIF that is edited goes on as well. Saving looks whether the file did.
+                let current = this.current.as_ref().map(|it| it.source.clone());
+                let edited = current.filter(|_| this.clip_editing.is_some());
                 let has_changed = |held: &Held| {
-                    if plays(held) {
+                    if plays(held) || edited.as_ref() == Some(&held.source) {
                         return false;
                     }
                     let mut stamps = stamps.iter();

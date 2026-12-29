@@ -219,6 +219,8 @@ pub struct FileLoss {
     pub subtitles: bool,
     /// Its chapters.
     pub chapters: bool,
+    /// The colors that only a brighter screen shows, as every new picture has the usual ones.
+    pub hdr: bool,
 }
 
 impl FileLoss {
@@ -228,6 +230,7 @@ impl FileLoss {
             cover: about.has_cover && !format.has_cover(),
             subtitles: about.has_subtitles,
             chapters: about.has_chapters,
+            hdr: about.is_hdr,
         }
     }
 }

@@ -5,7 +5,6 @@ use super::actions::Entry;
 use super::effects::{By, Control, Target};
 use crate::builtin_keys as all;
 use crate::pages::recorder::fields::{LINE, NumberField, group};
-use crate::pages::recorder::studio::main_width;
 use crate::pages::recorder::text::track_kind;
 use crate::pages::recorder::widgets::{
     FocusRows, Lead, PANEL_INSET, Row, Titled as _, hint as advice, icon_button, reveal,
@@ -177,7 +176,7 @@ impl RecordingPlayer {
             effects.fields = Some(fields);
         }
         let shown = shown.into_iter();
-        if main_width(window) < NARROW {
+        if self.width(window) < NARROW {
             let list = self.render_targets(&scroll, window, cx);
             let both = div().flex().flex_col().gap(u(8.0)).child(list);
             return Self::scrolled("effects-panel", &scroll, both.children(shown))
@@ -228,7 +227,7 @@ impl RecordingPlayer {
         };
         let chosen = self.effect_target();
         let has_keys = focus.is_focused(window) && window.last_input_was_keyboard();
-        let width = main_width(window);
+        let width = self.width(window);
         let is_tight = (NARROW..TIGHT).contains(&width);
         let targets = self.targets().into_iter().enumerate();
         let rows = targets.map(|(index, target)| {
@@ -236,6 +235,7 @@ impl RecordingPlayer {
             let take = self.take.as_ref();
             let sign = match target {
                 Target::Whole => "clapperboard",
+                Target::Video(_) if self.session().is_none() => "film",
                 Target::Video(at) => take.map_or("video", |take| track_kind(take.tiles[at].kind).0),
                 Target::Sound(at) => {
                     take.map_or("volume-2", |take| track_kind(take.sounds[at].kind).0)
@@ -325,7 +325,18 @@ impl RecordingPlayer {
                 self.render_slider(*control, &id, value, &slider, cx)
             } else if *control == Control::Crop {
                 fields.sync_crop(self.edit.track(&id).crop, is_new, window, cx);
-                self.render_crop(target, &id, fields, window, cx)
+                let row = self.render_crop(target, &id, fields, window, cx);
+                let is_wanted = self
+                    .effects_mut()
+                    .is_some_and(|effects| std::mem::take(&mut effects.wants_crop));
+                if is_wanted {
+                    let first = fields.crop[0].state.focus_handle(cx);
+                    cx.defer_in(window, move |_, window, cx| first.focus(window, cx));
+                }
+                match is_wanted {
+                    true => reveal(div().w_full().child(row), &fields.scroll).into_any_element(),
+                    false => row,
+                }
             } else if *control == Control::Turn {
                 self.render_turn(&id, cx)
             } else {

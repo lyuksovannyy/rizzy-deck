@@ -34,6 +34,7 @@ use std::time::Duration;
 type Outcome<T = ()> = Result<T, Box<dyn Error>>;
 
 const WINDOW: Size<Pixels> = size(px(960.0), px(640.0));
+const LARGE: Size<Pixels> = size(px(960.0), px(760.0));
 const NARROW: Size<Pixels> = size(px(480.0), px(540.0));
 const SMALLEST: Size<Pixels> = size(px(360.0), px(260.0));
 
@@ -248,6 +249,25 @@ fn main() -> Outcome {
     };
     headless.media.add(&song, of_song);
 
+    let moves = folder.path().join("Waves.gif");
+    let mut waves = Vec::new();
+    let mut encoder = image::codecs::gif::GifEncoder::new(&mut waves);
+    for _ in 0..2 {
+        encoder.encode_frame(image::Frame::new(landscape(48, 27)))?;
+    }
+    drop(encoder);
+    std::fs::write(&moves, waves)?;
+    let of_moves = FakeFile {
+        end: Duration::from_secs(20),
+        about: About {
+            is_gif: true,
+            is_see_through: true,
+            ..About::default()
+        },
+        ..FakeFile::video(480, 270)
+    };
+    headless.media.add(&moves, of_moves);
+
     let mut cx = HeadlessAppContext::with_platform(
         gpui_kit::platform::current_platform(true).text_system(),
         Arc::new(Assets),
@@ -289,6 +309,20 @@ fn main() -> Outcome {
     press(&mut cx, window, "space")?;
     right_click(&mut cx, window)?;
     save(&mut cx, window, &out, "viewer-film-menu")?;
+    let window = open_in(&mut cx, &film, LARGE)?;
+    press(&mut cx, window, "space")?;
+    press(&mut cx, window, "e")?;
+    for _ in 0..3 {
+        press(&mut cx, window, "shift-right")?;
+    }
+    press(&mut cx, window, "i")?;
+    press(&mut cx, window, "c")?;
+    save(&mut cx, window, &out, "viewer-edit-film")?;
+    let window = open_in(&mut cx, &moves, LARGE)?;
+    press(&mut cx, window, "e")?;
+    press(&mut cx, window, "c")?;
+    press(&mut cx, window, "space")?;
+    save(&mut cx, window, &out, "viewer-edit-gif")?;
     let window = open(&mut cx, &song)?;
     save(&mut cx, window, &out, "viewer-song")?;
     let window = open(&mut cx, &photo_of_phone)?;

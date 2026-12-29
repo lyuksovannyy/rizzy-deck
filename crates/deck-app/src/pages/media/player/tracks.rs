@@ -3,7 +3,6 @@
 use super::actions::{Entry, Offer, opening, own};
 use super::effects::{Control, Tab, Target};
 use super::{RecordingPlayer, Standing};
-use crate::pages::recorder::studio::main_width;
 use crate::pages::recorder::text::{bytes, sentence, track_kind};
 use crate::pages::recorder::widgets::{PANEL_INSET, icon_button};
 use crate::theme::{ActiveTokens as _, text, u};
@@ -103,7 +102,7 @@ impl RecordingPlayer {
         let Some(take) = self.take.clone() else {
             return div().into_any_element();
         };
-        let is_narrow = main_width(window) < NARROW;
+        let is_narrow = self.width(window) < NARROW;
         let mut index = 0;
         let mut groups: [Vec<AnyElement>; 2] = Default::default();
         for (at, tile) in take.tiles.iter().enumerate() {

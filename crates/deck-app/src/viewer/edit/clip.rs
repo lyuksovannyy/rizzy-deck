@@ -84,6 +84,7 @@ fn lost_words(about: &About, format: ClipFormat) -> Vec<String> {
         cover,
         subtitles,
         chapters,
+        hdr,
     } = FileLoss::of(about, format);
     let mut words = Vec::new();
     let lost = match (subtitles, chapters) {
@@ -93,6 +94,9 @@ fn lost_words(about: &About, format: ClipFormat) -> Vec<String> {
         (false, false) => None,
     };
     words.extend(lost.map(|lost| format!("The new file has no {lost}.")));
+    if hdr {
+        words.push("It is not HDR any more, and its colors may look pale.".to_owned());
+    }
     if cover {
         words.push(format!(
             "The cover picture is not kept in {}.",
@@ -1083,6 +1087,8 @@ mod tests {
         (about.has_subtitles, about.has_chapters) = (true, true);
         let words = lost_words(&about, ClipFormat::Mkv);
         assert_eq!(words, ["The new file has no subtitles or chapters."]);
+        about.is_hdr = true;
+        assert!(lost_words(&about, ClipFormat::Mkv)[1].contains("HDR"));
         let song = About {
             has_cover: true,
             ..About::default()

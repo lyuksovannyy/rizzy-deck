@@ -271,6 +271,10 @@ Arch does not start on Debian 13 or Ubuntu 24.04. The script says so, and instal
 
 ![A photo with an arrow, a rectangle, a text and a covered part, and the list of them beside it](docs/screenshots/viewer-marks.png)
 
+![A video that is trimmed, with everything that can be changed below it](docs/screenshots/viewer-edit-film.png)
+
+![A GIF that is edited, with a hint that an MP4 is smaller](docs/screenshots/viewer-edit-gif.png)
+
 ![The versions of a photo](docs/screenshots/viewer-versions.png)
 
 ![A video in the viewer, with its controls and a choice of its sounds](docs/screenshots/viewer-film.png)
