@@ -34,6 +34,7 @@
 //! ```
 
 use super::decode::READING;
+use super::film::{Film, FilmPiece, FilmShape};
 use super::media::{
     About, Halt, KeyAsk, Media, PictureAsk, PictureInfo, PictureStream, Probe, SoundAsk,
     SoundInput, SoundStream, Stopper,
@@ -477,9 +478,23 @@ pub fn picture_number(picture: &VideoFrame) -> Option<u16> {
     bits.checked_sub(1)
 }
 
+/// A film that a [`FakeWriter`] was given.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FakeFilm {
+    /// What it should be.
+    pub shape: FilmShape,
+    /// Its pictures by their times: as [`picture_number`] reads all of each.
+    pub pictures: Vec<(Duration, Option<u16>)>,
+    /// The last of its pictures.
+    pub last: Option<VideoFrame>,
+    /// All of its sound, left and right in turn.
+    pub sound: Vec<f32>,
+}
+
 #[derive(Default)]
 struct Orders {
     asked: Vec<(WriteAsk, PathBuf)>,
+    films: Vec<(FakeFilm, PathBuf)>,
     fails_at: Option<usize>,
     stops_at: Option<(usize, Halt)>,
     is_wrong: bool,
@@ -547,27 +562,24 @@ impl FakeWriter {
     pub fn asked(&self) -> Vec<(WriteAsk, PathBuf)> {
         self.written.lock().asked.clone()
     }
-}
 
-impl FileWriter for FakeWriter {
-    fn write(
+    /// Every film it was given, with where the file went.
+    pub fn films(&self) -> Vec<(FakeFilm, PathBuf)> {
+        self.written.lock().films.clone()
+    }
+
+    /// Does with the `n`th file what the test wants.
+    fn go_through(
         &self,
-        ask: &WriteAsk,
-        to: &Path,
+        n: usize,
         halt: &Halt,
         progress: &mut dyn FnMut(f32),
-    ) -> Result<Written, RecorderError> {
-        let (is_failing, has_gap, stops, is_wrong, takes) = {
-            let mut written = self.written.lock();
-            written.asked.push((ask.clone(), to.to_owned()));
-            let n = written.asked.len();
+    ) -> Result<(), RecorderError> {
+        let (is_failing, stops, takes) = {
+            let written = self.written.lock();
             let stops = written.stops_at.clone().filter(|(at, _)| *at == n);
-            let is_failing = written.fails_at == Some(n);
-            let has_gap = written.has_gap_at == Some(n);
-            (is_failing, has_gap, stops, written.is_wrong, written.takes)
+            (written.fails_at == Some(n), stops, written.takes)
         };
-        let failed = RecorderError::io(format!("saving {}", to.display()));
-        std::fs::write(to, format!("half of {}", ask.file.display())).map_err(failed)?;
         progress(0.5);
         if let Some((_, halt)) = stops {
             halt.set();
@@ -579,12 +591,33 @@ impl FileWriter for FakeWriter {
         if halt.is_set() {
             return Err(RecorderError::Closed);
         }
-        if is_failing {
-            return Err(RecorderError::Ffmpeg {
-                what: format!("saving {}", ask.file.display()),
+        match is_failing {
+            true => Err(RecorderError::Ffmpeg {
+                what: "saving".to_owned(),
                 message: "no space left".to_owned(),
-            });
+            }),
+            false => Ok(()),
         }
+    }
+}
+
+impl FileWriter for FakeWriter {
+    fn write(
+        &self,
+        ask: &WriteAsk,
+        to: &Path,
+        halt: &Halt,
+        progress: &mut dyn FnMut(f32),
+    ) -> Result<Written, RecorderError> {
+        let (n, has_gap, is_wrong) = {
+            let mut written = self.written.lock();
+            written.asked.push((ask.clone(), to.to_owned()));
+            let n = written.asked.len();
+            (n, written.has_gap_at == Some(n), written.is_wrong)
+        };
+        let failed = RecorderError::io(format!("saving {}", to.display()));
+        std::fs::write(to, format!("half of {}", ask.file.display())).map_err(failed)?;
+        self.go_through(n, halt, progress)?;
         let Range { start, end } = ask.range();
         let (start, end) = (start.as_millis(), end.as_millis());
         let text = format!("{start} to {end} of {}", ask.file.display());
@@ -614,6 +647,65 @@ impl FileWriter for FakeWriter {
         progress(1.0);
         Ok(Written {
             damage: has_gap.then(|| "File ended prematurely".to_owned()),
+            ..Written::default()
+        })
+    }
+
+    fn write_film(
+        &self,
+        film: &Film<'_>,
+        to: &Path,
+        halt: &Halt,
+        progress: &mut dyn FnMut(f32),
+    ) -> Result<Written, RecorderError> {
+        let shape = film.shape().clone();
+        let size = shape.pictures.map(|(size, _)| size);
+        let mut made = FakeFilm {
+            shape,
+            pictures: Vec::new(),
+            last: None,
+            sound: Vec::new(),
+        };
+        let mut take = |at: Duration, piece: FilmPiece<'_>| {
+            match (piece, size) {
+                (FilmPiece::Sound(stereo), _) => made.sound.extend_from_slice(stereo),
+                (FilmPiece::Picture(data), Some(CanvasSize { width, height })) => {
+                    let format = PixelFormat::Nv12;
+                    let picture = VideoFrame::packed(width, height, format, data.clone(), at);
+                    let picture = picture.map_err(std::io::Error::other)?;
+                    made.pictures.push((at, picture_number(&picture)));
+                    made.last = Some(picture);
+                }
+                (FilmPiece::Picture(_), None) => {
+                    return Err(std::io::Error::other("it has no pictures"));
+                }
+            }
+            Ok(())
+        };
+        let damage = film.run(&mut take, &|| halt.is_set())?;
+        let (n, is_wrong) = {
+            let mut written = self.written.lock();
+            written.films.push((made.clone(), to.to_owned()));
+            (written.films.len(), written.is_wrong)
+        };
+        let failed = RecorderError::io(format!("saving {}", to.display()));
+        std::fs::write(to, "a film").map_err(failed)?;
+        self.go_through(n, halt, progress)?;
+        let FilmShape { length, rate, .. } = made.shape;
+        let file = FakeFile {
+            picture: size.map(|size| PictureInfo {
+                width: size.width,
+                height: size.height,
+                fps: Some(rate),
+            }),
+            sounds: usize::from(made.shape.has_sound),
+            end: if is_wrong { length / 4 } else { length },
+            ..FakeFile::sound()
+        };
+        self.media.add(to, file);
+        progress(1.0);
+        Ok(Written {
+            damage,
             ..Written::default()
         })
     }

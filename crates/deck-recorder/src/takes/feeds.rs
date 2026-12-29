@@ -4,13 +4,14 @@
 //! seen and heard a moment ago is kept, so that going back a few pictures, or playing on after a pause,
 //! needs no file to be opened again.
 
+use super::decode::READING;
 use super::media::{Halt, Media, PictureAsk, PictureStream, SoundAsk, SoundInput, SoundStream};
 use super::sound::{SOUND_RATE, frame_at, run_in_from, time_of};
 use super::strip::within;
 use super::take::{Part, Sound, Tile};
 use crate::error::RecorderError;
 use crate::pacing::FrameRate;
-use deck_core::flume::{self, Receiver, Sender, TryRecvError};
+use deck_core::flume::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use deck_core::media::VideoFrame;
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -27,6 +28,8 @@ const PICTURES_AHEAD: usize = 12;
 pub(super) const PICTURES_BEHIND: usize = 30;
 /// The next file of a video is opened this long before it is its turn.
 const OPEN_EARLY: Duration = Duration::from_secs(2);
+/// How often somebody who waits looks whether it is over.
+const LOOK: Duration = Duration::from_millis(50);
 /// Frames that are read at once: 10 ms.
 const BLOCK: usize = SOUND_RATE as usize / 100;
 /// Blocks that wait in the queue, and as many again in the player.
@@ -127,6 +130,23 @@ impl PictureFeed {
                 self.behind.pop_front();
             }
             self.behind.push_back(picture);
+        }
+    }
+
+    /// The next picture, for whoever takes them one after the other and not in time. Blocks until it is there; `None` if
+    /// there is no more. Not together with [`Self::advance`].
+    pub fn wait_for_next(
+        &mut self,
+        is_over: &dyn Fn() -> bool,
+    ) -> Result<Option<VideoFrame>, RecorderError> {
+        loop {
+            match self.items.recv_timeout(LOOK) {
+                Ok(Ok(picture)) => return Ok(Some(picture)),
+                Ok(Err(error)) => self.problem = Some(error.to_string()),
+                Err(RecvTimeoutError::Timeout) if is_over() => return Err(RecorderError::Closed),
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => return Ok(None),
+            }
         }
     }
 
@@ -363,19 +383,48 @@ impl SoundFeed {
     pub fn pull(&mut self) {
         let enough = (BLOCKS_AHEAD * BLOCK) as u64;
         while self.available() < enough {
-            match self.items.try_recv() {
-                Ok(SoundItem::Block(block)) => {
-                    let frames = block.len() / (2 * self.sounds.len()).max(1);
-                    self.blocks.push_back((self.end, block));
-                    self.end += frames as u64;
-                }
-                Ok(SoundItem::Broken(place, problem)) => {
-                    self.broken.push(self.sounds[place]);
-                    self.problems.push((self.sounds[place], problem));
-                }
-                Err(_) => break,
+            let Ok(item) = self.items.try_recv() else {
+                break;
+            };
+            self.take(item);
+        }
+    }
+
+    fn take(&mut self, item: SoundItem) {
+        match item {
+            SoundItem::Block(block) => {
+                let frames = block.len() / (2 * self.sounds.len()).max(1);
+                self.blocks.push_back((self.end, block));
+                self.end += frames as u64;
+            }
+            SoundItem::Broken(place, problem) => {
+                self.broken.push(self.sounds[place]);
+                self.problems.push((self.sounds[place], problem));
             }
         }
+    }
+
+    /// Blocks until so many frames are there from the cursor on.
+    pub fn wait_for(
+        &mut self,
+        frames: u64,
+        is_over: &dyn Fn() -> bool,
+    ) -> Result<(), RecorderError> {
+        while self.available() < frames {
+            match self.items.recv_timeout(LOOK) {
+                Ok(item) => self.take(item),
+                Err(RecvTimeoutError::Timeout) if is_over() => return Err(RecorderError::Closed),
+                Err(RecvTimeoutError::Timeout) => {}
+                // Sounds have no end, so whoever reads them has gone.
+                Err(RecvTimeoutError::Disconnected) => {
+                    return Err(RecorderError::Ffmpeg {
+                        what: READING.to_owned(),
+                        message: "the sounds could not be read to the end".to_owned(),
+                    });
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Goes on to this frame, or as far as there is something, past what comes too late to be heard. Otherwise

@@ -6,11 +6,12 @@
 //! - **Watching.** A [`Player`] decodes what a [`PlayView`] asks for and hands over one picture per
 //!   video, not one picture of all: where each is seen is a matter of the page, which asks
 //!   [`arrange`] or [`layout`]. So a video can be moved about without decoding anything again.
-//! - **The layout is only for watching.** It is kept in the [`TakeView`] beside the recording and is
-//!   never part of a saved file.
+//! - **The layout is for watching.** It is kept in the [`TakeView`] beside the recording. Only an export has it.
 //! - **Editing.** An [`Edit`] holds what is changed: the trim, which is the same for all files so that
 //!   they stay in sync, and per video or sound the rest. A [`VideoDrawer`] draws one video with its texts
 //!   and effects, for the player and for saving alike.
+//! - **Exporting.** [`save_film`] makes one file of all: the videos as they are laid out and the sounds mixed, as the
+//!   player has them, at a constant rate. It only reads the recording.
 //! - **Saving.** Every video and sound becomes a file of its own again, and a sound in the file of a video stays
 //!   there. A [`Version`] is a folder with these files and a [`VERSION_FILE`], which is a manifest, so it is
 //!   played like the recording. [`save`] makes one, replaces one or the recording itself, or writes the files
@@ -74,6 +75,7 @@ mod edit;
 mod export;
 pub mod fake;
 mod feeds;
+mod film;
 mod gif;
 mod look;
 mod media;
@@ -99,6 +101,10 @@ pub use edit::{
     SoundEdit, TextLayer, TrackEdit, gain,
 };
 pub use export::{SaveEnd, SaveJob, SaveNews, SaveProgress, SaveTo, Saved, save};
+pub use film::{
+    Film, FilmFormat, FilmPiece, FilmSave, FilmShape, FilmSink, USUAL_RATES, film_rate, film_size,
+    film_tiles, save_film,
+};
 pub use gif::gif_size;
 pub use look::apply_look;
 pub use media::{

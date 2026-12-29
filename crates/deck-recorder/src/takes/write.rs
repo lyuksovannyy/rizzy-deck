@@ -40,6 +40,7 @@ use super::decode::{
     seconds,
 };
 use super::edit::{Edit, EditedVideo};
+use super::film::Film;
 use super::media::{Halt, Media, PictureInfo, Probe};
 use super::sound::SOUND_RATE;
 use crate::encoder::{
@@ -61,6 +62,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 mod feed;
+mod film;
 
 /// How far from its length a file may end: the formats of sound fill up their last block.
 const SLACK: Duration = Duration::from_millis(150);
@@ -335,6 +337,15 @@ pub trait FileWriter: Send + Sync {
         halt: &Halt,
         progress: &mut dyn FnMut(f32),
     ) -> Result<Written, RecorderError>;
+
+    /// Writes a film that is made here into the file `to`, likewise.
+    fn write_film(
+        &self,
+        film: &Film<'_>,
+        to: &Path,
+        halt: &Halt,
+        progress: &mut dyn FnMut(f32),
+    ) -> Result<Written, RecorderError>;
 }
 
 /// Writes one file with the changes to it. The new one appears at `to` when it is complete and was looked into,
@@ -546,7 +557,7 @@ impl FfmpegWriter {
         stop.watch(&running.tree);
         halt.watch(stop.stopper());
         let Some(feed) = feed else {
-            let is_through = self.follow(ask, &mut running, progress);
+            let is_through = self.follow(ask.new_length(), &mut running, progress);
             return finished(ask, running, is_through, halt);
         };
         let sources = feed.start(self.encoders.ffmpeg())?;
@@ -556,7 +567,7 @@ impl FfmpegWriter {
         let is_over = AtomicBool::new(false);
         std::thread::scope(|scope| {
             let made = scope.spawn(|| feed.run(sources, pipe, &is_over, || encoder.kill()));
-            let is_through = self.follow(ask, &mut running, progress);
+            let is_through = self.follow(ask.new_length(), &mut running, progress);
             if !is_through {
                 running.tree.kill();
             }
@@ -585,8 +596,13 @@ impl FfmpegWriter {
     }
 
     /// Tells how far it is until it ends. False if it does not get any further.
-    fn follow(&self, ask: &WriteAsk, running: &mut Running, progress: &mut dyn FnMut(f32)) -> bool {
-        let length = ask.new_length().as_secs_f64().max(0.001);
+    fn follow(
+        &self,
+        length: Duration,
+        running: &mut Running,
+        progress: &mut dyn FnMut(f32),
+    ) -> bool {
+        let length = length.as_secs_f64().max(0.001);
         // It goes on telling the same while an encoder hangs.
         let (mut last, mut since) = (f64::NEG_INFINITY, Instant::now());
         let lines = running.out.take().map(BufReader::new);
@@ -755,6 +771,16 @@ impl FileWriter for FfmpegWriter {
         }
         Err(last)
     }
+
+    fn write_film(
+        &self,
+        film: &Film<'_>,
+        to: &Path,
+        halt: &Halt,
+        progress: &mut dyn FnMut(f32),
+    ) -> Result<Written, RecorderError> {
+        self.make_film(film, to, halt, progress)
+    }
 }
 
 fn extension_of(file: &Path) -> String {
@@ -869,6 +895,8 @@ fn container(to: &Path, codec: Option<VideoCodec>) -> &'static str {
             "-tag:v hvc1 -strict experimental -f mp4 -movflags +faststart"
         }
         ("mp4", _) => "-strict experimental -f mp4 -movflags +faststart",
+        ("mov", Some(VideoCodec::Hevc)) => "-tag:v hvc1 -f mov -movflags +faststart",
+        ("mov", _) => "-f mov -movflags +faststart",
         _ => "-f matroska",
     }
 }

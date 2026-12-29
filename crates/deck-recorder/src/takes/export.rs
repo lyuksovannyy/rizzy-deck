@@ -1,7 +1,8 @@
 //! Saving an edited take: every video and sound that is not left out as a file of its own.
 //!
 //! [`save`] decides which files there will be and where they go, and [`write_file`] makes each of them. A sound
-//! that lies in the file of its video stays there. The videos are never put together into one.
+//! that lies in the file of its video stays there. Whoever wants
+//! the videos together in one takes [`save_film`](super::save_film).
 
 use super::edit::Edit;
 use super::media::{Halt, Media};

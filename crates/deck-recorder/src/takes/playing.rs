@@ -24,7 +24,8 @@ use super::sound::{
     frame_at, run_in_from, time_of,
 };
 use super::strip::KeyPictures;
-use super::take::{MAX_SOUNDS, Take};
+use super::take::{MAX_SOUNDS, Sound, Take};
+use super::view::TrackView;
 use crate::error::RecorderError;
 use crate::pacing::FrameRate;
 use crate::scene::{CanvasSize, Crop};
@@ -284,8 +285,8 @@ impl Voice {
     }
 }
 
-/// What is mixed into the output.
-struct Mixer {
+/// Makes one sound of all: for the output of a player, and for a [film](super::film).
+pub(super) struct Mixer {
     /// By place in [`Take::sounds`].
     sounds: BTreeMap<usize, Voice>,
     all: Ramp,
@@ -383,14 +384,7 @@ impl Worker {
             idle: None,
             sound: None,
             next_sound: None,
-            mixer: Mixer {
-                sounds: BTreeMap::new(),
-                all: Ramp::new(0.0),
-                limiter: Limiter::default(),
-                one: Vec::new(),
-                spare: Vec::new(),
-                out: Vec::new(),
-            },
+            mixer: Mixer::new(0.0),
             clock: None,
             is_held: false,
             waiting: None,
@@ -1142,8 +1136,10 @@ impl Worker {
             if frames == 0 {
                 break;
             }
-            self.mixer
-                .mix(&self.take, &self.edit, &self.view, sound, frames);
+            let view = &self.view;
+            let all = if view.is_muted { 0.0 } else { view.volume };
+            let what = (&*self.take, &*self.edit);
+            self.mixer.mix(what, (&view.tracks, all), sound, frames);
             let taken = out.push(&self.mixer.out);
             sound.skip(taken);
             *pushed += taken as u64;
@@ -1330,10 +1326,53 @@ impl Worker {
     }
 }
 
+/// How loud a sound is for whoever watches. What is left out will not be heard later either.
+fn volume_of(sound: &Sound, edit: &Edit, tracks: &BTreeMap<String, TrackView>) -> f32 {
+    let track = tracks.get(&sound.id).copied().unwrap_or_default();
+    let is_on = track.is_shown.unwrap_or(sound.is_on)
+        && !track.is_muted
+        && edit.is_kept(&sound.id, sound.in_tile.as_deref());
+    if is_on { gain(track.volume_db) } else { 0.0 }
+}
+
 impl Mixer {
+    /// One whose volume begins with this.
+    pub fn new(volume: f32) -> Self {
+        Self {
+            sounds: BTreeMap::new(),
+            all: Ramp::new(volume),
+            limiter: Limiter::default(),
+            one: Vec::new(),
+            spare: Vec::new(),
+            out: Vec::new(),
+        }
+    }
+
+    /// Lets these sounds have their volumes from the first frame on. Otherwise they come up from silence, so that nothing
+    /// clicks when somebody begins to listen.
+    pub fn begin(
+        &mut self,
+        take: &Take,
+        edit: &Edit,
+        tracks: &BTreeMap<String, TrackView>,
+        sounds: &[usize],
+    ) {
+        for index in sounds {
+            let sound = &take.sounds[*index];
+            let mut voice = Voice::new(edit.track(&sound.id).sound);
+            voice.volume = Ramp::new(volume_of(sound, edit, tracks));
+            self.sounds.insert(*index, voice);
+        }
+    }
+
+    /// What was mixed last.
+    pub fn out(&self) -> &[f32] {
+        &self.out
+    }
+
     /// How much further than the others the sound is read that is ahead most. A chain that is about to change counts
     /// with what it will be.
-    fn latency(&mut self, take: &Take, edit: &Edit, sounds: &[usize]) -> u64 {
+    pub fn latency(&mut self, take: &Take, edit: &Edit, sounds: &[usize]) -> u64 {
         let of = |index: &usize| {
             let edited = edit.track(&take.sounds[*index].id).sound;
             let known = self.sounds.get(index).filter(|voice| voice.edit == edited);
@@ -1343,8 +1382,14 @@ impl Mixer {
         sounds.iter().map(of).max().unwrap_or(0)
     }
 
-    /// The next frames, into [`Self::out`].
-    fn mix(&mut self, take: &Take, edit: &Edit, view: &PlayView, feed: &SoundFeed, frames: usize) {
+    /// The next frames, into [`Self::out`]. `all` is the volume of all together.
+    pub fn mix(
+        &mut self,
+        (take, edit): (&Take, &Edit),
+        (tracks, all): (&BTreeMap<String, TrackView>, f32),
+        feed: &SoundFeed,
+        frames: usize,
+    ) {
         self.out.clear();
         self.out.resize(2 * frames, 0.0);
         self.one.resize(2 * frames, 0.0);
@@ -1355,13 +1400,7 @@ impl Mixer {
                 .sounds
                 .entry(*index)
                 .or_insert_with(|| Voice::new(edited));
-            let track = view.tracks.get(&sound.id).copied().unwrap_or_default();
-            // What is left out will not be heard later either.
-            let is_on = track.is_shown.unwrap_or(sound.is_on)
-                && !track.is_muted
-                && edit.is_kept(&sound.id, sound.in_tile.as_deref());
-            let volume = if is_on { gain(track.volume_db) } else { 0.0 };
-            voice.volume.set(volume);
+            voice.volume.set(volume_of(sound, edit, tracks));
             voice.read(edited, feed, place, &mut self.one, &mut self.spare);
             for (out, one) in self.out.chunks_mut(2).zip(self.one.chunks(2)) {
                 let volume = voice.volume.next();
@@ -1370,7 +1409,6 @@ impl Mixer {
                 }
             }
         }
-        let all = if view.is_muted { 0.0 } else { view.volume };
         self.all.set(if all.is_finite() {
             all.clamp(0.0, 1.0)
         } else {
