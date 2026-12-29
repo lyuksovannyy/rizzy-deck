@@ -354,6 +354,12 @@ impl SourceSpec {
         )
     }
 
+    /// Whether two pictures of it in a row are ever the same. Those of a camera are not: its noise is
+    /// different in every one, so looking for equal ones would only cost time.
+    pub const fn can_stand_still(&self) -> bool {
+        !matches!(self, Self::Camera { .. } | Self::DiscordCamera { .. })
+    }
+
     /// Whether both are the same source. A window stays the same when its title changes.
     pub fn is_same(&self, other: &Self) -> bool {
         match (self, other) {

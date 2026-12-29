@@ -96,6 +96,9 @@ pub struct IsoSource {
     /// Whose it is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner: Option<Person>,
+    /// Whether [`RecordingSetup::skip_unchanged`] has it, for whoever records it.
+    #[serde(skip)]
+    pub(crate) skips_unchanged: bool,
 }
 
 impl IsoSource {
@@ -109,6 +112,7 @@ impl IsoSource {
                 fps: None,
             },
             owner: None,
+            skips_unchanged: false,
         }
     }
 
@@ -121,6 +125,7 @@ impl IsoSource {
                 kind,
             },
             owner: None,
+            skips_unchanged: false,
         }
     }
 
@@ -174,6 +179,7 @@ impl IsoSource {
     pub(crate) fn same_file(&self, other: &Self) -> bool {
         let owner = |source: &Self| source.owner.as_ref().map(|owner| owner.user_id.clone());
         self.media == other.media
+            && self.skips_unchanged == other.skips_unchanged
             && self.name == other.name
             && self.label() == other.label()
             && owner(self) == owner(other)
@@ -379,9 +385,42 @@ pub struct RecordingSetup {
     pub mode: RecorderMode,
     /// What split mode records. It is kept while the other mode is on.
     pub split: SplitSetup,
+    /// The sources in whose files a frame that is the same as the one before is left out, in both modes and
+    /// whatever chose them. An experiment. The files have an uneven frame rate then, which not every program
+    /// handles. It counts for what is started afterwards, and never for the scenes. Change it with
+    /// [`Self::set_skips_unchanged`].
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub skip_unchanged: Vec<SourceSpec>,
 }
 
 impl RecordingSetup {
+    /// Whether frames that are the same as the one before are left out of the file of this source.
+    pub fn skips_unchanged(&self, source: &SourceSpec) -> bool {
+        source.can_stand_still()
+            && self
+                .skip_unchanged
+                .iter()
+                .any(|other| other.is_same(source))
+    }
+
+    /// Sets that. Does nothing for a source that never [stands still](SourceSpec::can_stand_still).
+    pub fn set_skips_unchanged(&mut self, source: &SourceSpec, on: bool) {
+        self.skip_unchanged.retain(|other| !other.is_same(source));
+        if on && source.can_stand_still() {
+            self.skip_unchanged.push(source.clone());
+        }
+    }
+
+    /// Tells the sources whether that is so for them.
+    pub(crate) fn mark_skipping(&self, sources: &mut [IsoSource]) {
+        for source in sources {
+            source.skips_unchanged = match &source.media {
+                IsoMedia::Video { source, .. } => self.skips_unchanged(source),
+                IsoMedia::Audio { .. } => false,
+            };
+        }
+    }
+
     /// Loads it, or gives an empty one if there is no file yet.
     pub fn load(path: impl AsRef<Path>) -> Result<Self, RecorderError> {
         /// Of files from before there was a rule.
@@ -536,6 +575,7 @@ mod tests {
                 },
                 off: vec!["display:a".into()],
             },
+            skip_unchanged: vec![SourceSpec::Display { id: "a".into() }],
         };
         setup.save(&path).unwrap();
         assert_eq!(RecordingSetup::load(&path).unwrap(), setup);
@@ -647,6 +687,53 @@ mod tests {
         let old: RecordingSetup = serde_json::from_value(old).unwrap();
         assert_eq!(old.mode, RecorderMode::Standard);
         assert_eq!(old.split, SplitSetup::default());
+    }
+
+    #[test]
+    fn unchanged_frames_are_skipped_for_the_chosen_sources_only() {
+        // A file from before there was that switch, and what is written without it.
+        let old = serde_json::json!({ "audio": [], "sources": [] });
+        let old: RecordingSetup = serde_json::from_value(old).unwrap();
+        assert!(old.skip_unchanged.is_empty());
+        let json = serde_json::to_string(&old).unwrap();
+        assert!(!json.contains("skip"), "{json}");
+
+        let window = |title: &str| SourceSpec::Window {
+            id: "w".into(),
+            title: title.into(),
+        };
+        let screen = SourceSpec::Display { id: "a".into() };
+        let camera = SourceSpec::Camera { id: "c".into() };
+        let mut setup = RecordingSetup::default();
+        setup.split.sources = vec![
+            IsoSource::video("Clock", screen.clone()),
+            IsoSource::video("Window", window("Now")),
+            IsoSource::video("Me", camera.clone()),
+            IsoSource::audio("Microphone", "mic", SourceKind::Microphone),
+        ];
+        setup.set_skips_unchanged(&screen, true);
+        setup.set_skips_unchanged(&screen, true);
+        setup.set_skips_unchanged(&window("Then"), true);
+        setup.set_skips_unchanged(&camera, true);
+        assert_eq!(
+            setup.skip_unchanged.len(),
+            2,
+            "never a camera, and none twice"
+        );
+        let marked = |setup: &RecordingSetup| {
+            let mut sources = setup.sources_in(RecorderMode::Split, &[]);
+            setup.mark_skipping(&mut sources);
+            let marks = sources.iter().map(|source| source.skips_unchanged);
+            (marks.collect::<Vec<_>>(), sources)
+        };
+        let (marks, before) = marked(&setup);
+        assert_eq!(marks, [true, true, false, false]);
+        setup.set_skips_unchanged(&screen, false);
+        let (marks, after) = marked(&setup);
+        assert_eq!(marks, [false, true, false, false]);
+        // A replay buffer begins this one anew, and a recording goes on with it as it is.
+        assert!(!after[0].same_file(&before[0]) && after[0].same_media(&before[0]));
+        assert!(after[1].same_file(&before[1]));
     }
 
     #[test]

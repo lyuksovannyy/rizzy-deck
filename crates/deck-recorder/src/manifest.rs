@@ -251,6 +251,11 @@ pub struct ManifestTrack {
         deserialize_with = "if_known"
     )]
     pub fps: Option<FrameRate>,
+    /// Whether frames that were the same as the one before were left out, so that the times between its
+    /// pictures differ: a picture is on until the next one or the end of the track, and `fps` is the grid
+    /// they are on. Missing, and not written, where that is not so.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub skips_unchanged: bool,
     /// When it was on.
     #[serde(default)]
     pub marks: Vec<Mark>,
@@ -728,6 +733,7 @@ mod tests {
                 width: None,
                 height: None,
                 fps: None,
+                skips_unchanged: false,
                 marks: voice.marks(),
                 source: Some(TrackSource::Audio { id: "x".into() }),
             }],

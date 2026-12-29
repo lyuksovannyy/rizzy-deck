@@ -183,6 +183,25 @@ impl fmt::Display for Encoder {
 
 /// The seconds between two key frames. All files of a session have them at the same times.
 pub(crate) const KEY_INTERVAL: u32 = 2;
+/// The same at most in a file of which unchanged pictures are left out.
+const LONGEST_KEY_INTERVAL: u32 = 10;
+
+/// Which pictures an encoder gets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum Pace {
+    /// One for every frame, whether or not it is new.
+    #[default]
+    Even,
+    /// Those that differ from the one before, and some more; see `still.rs`. None may be kept back until
+    /// others follow, as that can take long.
+    Changes {
+        /// Whether every multiple of [`KEY_INTERVAL`] has to have a key frame, as in a replay buffer.
+        /// Otherwise it has one only if there was at least half as much to decode as there is between two of
+        /// them in other files, or after [`LONGEST_KEY_INTERVAL`]. Then going to any time costs no more, and
+        /// hardly anything is written while nothing happens.
+        has_all_keys: bool,
+    },
+}
 
 impl Encoder {
     /// The name ffmpeg has for it.
@@ -240,12 +259,44 @@ impl Encoder {
         }
     }
 
-    /// Arguments for the video stream of the output.
+    /// Arguments for the video stream of the output, with a picture for every frame.
     pub(crate) fn output_args(
         &self,
         quality: Quality,
         size: (u32, u32),
         rate: FrameRate,
+    ) -> Vec<String> {
+        self.paced_args(quality, size, rate, Pace::Even)
+    }
+
+    /// Without this, encoders wait for pictures that come later: for B-frames, to look ahead, or
+    /// because they work on several at once.
+    const fn prompt_args(&self) -> &'static [&'static str] {
+        match (self.backend, self.codec) {
+            (Backend::Nvenc, _) => &["-bf", "0", "-delay", "0"],
+            (Backend::Vaapi | Backend::Qsv, _) => &["-bf", "0", "-async_depth", "1"],
+            (Backend::Amf | Backend::VideoToolbox, _) => &["-bf", "0"],
+            (Backend::Software, VideoCodec::H264) => &[
+                "-bf",
+                "0",
+                "-x264-params",
+                "rc-lookahead=0:sync-lookahead=0:mbtree=0:sliced-threads=1",
+            ],
+            // The rest of it is among its parameters.
+            (Backend::Software, VideoCodec::Hevc) => &["-bf", "0"],
+            (Backend::Software, VideoCodec::Av1) => {
+                &["-svtav1-params", "pred-struct=1:lookahead=0"]
+            }
+        }
+    }
+
+    /// Arguments for the video stream of the output.
+    pub(crate) fn paced_args(
+        &self,
+        quality: Quality,
+        size: (u32, u32),
+        rate: FrameRate,
+        pace: Pace,
     ) -> Vec<String> {
         use VideoCodec::{Av1, H264, Hevc};
         let pick = |values: [u32; 4]| {
@@ -318,7 +369,15 @@ impl Encoder {
                 Hevc => {
                     add(&["-preset", "superfast", "-crf", &pick([30, 26, 22, 18])]);
                     add(&["-forced-idr", "1"]);
-                    add(&["-x265-params", "log-level=error:open-gop=0"]);
+                    add(&[
+                        "-x265-params",
+                        match pace {
+                            Pace::Even => "log-level=error:open-gop=0",
+                            Pace::Changes { .. } => {
+                                "log-level=error:open-gop=0:rc-lookahead=0:frame-threads=1:cutree=0"
+                            }
+                        },
+                    ]);
                 }
                 Av1 => add(&[
                     "-preset",
@@ -328,16 +387,30 @@ impl Encoder {
                 ]),
             },
         }
+        if pace != Pace::Even {
+            add(self.prompt_args());
+        }
         let interval = (rate.as_f64() * f64::from(KEY_INTERVAL)).ceil().max(1.0);
         add(&["-g", &format!("{interval:.0}")]);
         // On the multiples of the interval, wherever the stream begins and whichever frames are
         // missing. The 2 ms make up for times that were rounded down.
+        let is_past = |interval: u32| {
+            format!("gte(t+0.002,(floor((prev_forced_t+0.002)/{interval})+1)*{interval})")
+        };
+        let is_due = match pace {
+            Pace::Changes {
+                has_all_keys: false,
+            } => format!(
+                "gt({}*gte(n-prev_forced_n,{:.0})+{},0)",
+                is_past(KEY_INTERVAL),
+                (interval / 2.0).ceil(),
+                is_past(LONGEST_KEY_INTERVAL)
+            ),
+            _ => is_past(KEY_INTERVAL),
+        };
         add(&[
             "-force_key_frames",
-            &format!(
-                "expr:if(isnan(prev_forced_t),1,\
-                 gte(t+0.002,(floor((prev_forced_t+0.002)/{KEY_INTERVAL})+1)*{KEY_INTERVAL}))"
-            ),
+            &format!("expr:if(isnan(prev_forced_t),1,{is_due})"),
         ]);
         // Every frame keeps the time it was given.
         add(&["-fps_mode", "vfr"]);
@@ -758,6 +831,8 @@ pub struct EncoderCatalog {
     ffmpeg: Ffmpeg,
     /// One lock per codec, so that two askers do not test the same thing.
     found: Arc<HashMap<VideoCodec, Mutex<Option<Tested>>>>,
+    /// Whether an encoder takes the arguments of [`Pace::Changes`].
+    prompt: Arc<Mutex<HashMap<Encoder, bool>>>,
     listed: Arc<Mutex<Option<Arc<HashSet<String>>>>>,
 }
 
@@ -768,6 +843,7 @@ impl EncoderCatalog {
         Self {
             ffmpeg,
             found: Arc::new(HashMap::from(empty)),
+            prompt: Arc::default(),
             listed: Arc::default(),
         }
     }
@@ -853,7 +929,7 @@ impl EncoderCatalog {
 
     /// Encodes a few frames. The error is what ffmpeg says.
     fn test(&self, encoder: &Encoder) -> Result<(), String> {
-        self.test_encode(encoder, 1).map_err(|error| {
+        self.test_encode(encoder, 1, Pace::Even).map_err(|error| {
             log::info!("{encoder} is not usable: {error}");
             match error {
                 RecorderError::Ffmpeg { message, .. } => message,
@@ -863,7 +939,12 @@ impl EncoderCatalog {
     }
 
     /// Encodes a few frames, as often as this at once.
-    fn test_encode(&self, encoder: &Encoder, times: usize) -> Result<(), RecorderError> {
+    fn test_encode(
+        &self,
+        encoder: &Encoder,
+        times: usize,
+        pace: Pace,
+    ) -> Result<(), RecorderError> {
         let video = RawVideo {
             width: 320,
             height: 240,
@@ -879,12 +960,30 @@ impl EncoderCatalog {
         args.extend(INPUT_ARGS.map(str::to_owned));
         for _ in 0..times {
             args.extend(["-map", "0:v"].map(str::to_owned));
-            args.extend(encoder.output_args(Quality::High, (320, 240), video.rate));
+            args.extend(encoder.paced_args(Quality::High, (320, 240), video.rate, pace));
             args.extend(["-f", "null", "-"].map(str::to_owned));
         }
         let limit = Duration::from_secs(20);
         self.ffmpeg.run("test encode", args, &input, limit)?;
         Ok(())
+    }
+
+    /// Whether an encoder can be used for [`Pace::Changes`]: some of what that needs is not in every
+    /// version of ffmpeg and of the drivers. Tries it for a moment when it is asked for the first time.
+    pub(crate) fn is_prompt(&self, encoder: &Encoder) -> bool {
+        let mut known = self.prompt.lock();
+        if let Some(known) = known.get(encoder) {
+            return *known;
+        }
+        let pace = Pace::Changes {
+            has_all_keys: false,
+        };
+        let result = self.test_encode(encoder, 1, pace);
+        if let Err(error) = &result {
+            log::warn!("{encoder} keeps pictures back: {error}");
+        }
+        known.insert(encoder.clone(), result.is_ok());
+        result.is_ok()
     }
 
     /// How many of `wanted` more encoders like this one can run at the same time, by trying it.
@@ -895,7 +994,7 @@ impl EncoderCatalog {
             return wanted;
         }
         most(wanted, |count| {
-            let result = self.test_encode(encoder, count);
+            let result = self.test_encode(encoder, count, Pace::Even);
             result.is_ok()
         })
     }
@@ -1151,16 +1250,22 @@ mod tests {
         ];
         for backend in ALL {
             for codec in VideoCodec::ALL {
-                for quality in [
+                let qualities = [
                     Quality::Small,
                     Quality::Balanced,
                     Quality::High,
                     Quality::Best,
-                ] {
-                    let args = encoder(backend, codec).output_args(
+                ];
+                let paces = [false, true].map(|has_all_keys| Pace::Changes { has_all_keys });
+                let paces = [Pace::Even].into_iter().chain(paces);
+                for (quality, pace) in
+                    paces.flat_map(|pace| qualities.map(|quality| (quality, pace)))
+                {
+                    let args = encoder(backend, codec).paced_args(
                         quality,
                         (1920, 1080),
                         FrameRate::FPS_60,
+                        pace,
                     );
                     for pair in args.chunks(2) {
                         assert!(
@@ -1193,6 +1298,40 @@ mod tests {
         let vaapi = encoder(Backend::Vaapi, VideoCodec::Hevc);
         assert_eq!(vaapi.device_args()[1], "vaapi=gpu:/dev/dri/renderD128");
         assert!(line(Backend::Vaapi, VideoCodec::Hevc, Quality::Best).contains("-qp 17"));
+    }
+
+    #[test]
+    fn only_leaving_out_frames_changes_the_arguments() {
+        let line = |backend, codec, pace| {
+            encoder(backend, codec)
+                .paced_args(Quality::High, (1920, 1080), FrameRate::FPS_60, pace)
+                .join(" ")
+        };
+        // Exactly as it was before there was a choice.
+        assert_eq!(
+            line(Backend::Software, VideoCodec::H264, Pace::Even),
+            "-c:v libx264 -preset faster -crf 19 -g 120 -force_key_frames \
+             expr:if(isnan(prev_forced_t),1,gte(t+0.002,(floor((prev_forced_t+0.002)/2)+1)*2)) \
+             -fps_mode vfr -colorspace bt709 -color_primaries bt709 -color_trc bt709 -color_range tv"
+        );
+        let replay = Pace::Changes { has_all_keys: true };
+        let file = Pace::Changes {
+            has_all_keys: false,
+        };
+        let keys = |line: &str| line.split_once("-force_key_frames ").unwrap().1.to_owned();
+        for codec in VideoCodec::ALL {
+            let (even, replay) = (
+                line(Backend::Nvenc, codec, Pace::Even),
+                line(Backend::Nvenc, codec, replay),
+            );
+            assert!(!even.contains("-bf") && replay.contains(" -bf 0 -delay 0 "));
+            assert_eq!(keys(&even), keys(&replay), "a replay begins at any of them");
+            let file = keys(&line(Backend::Nvenc, codec, file));
+            assert!(file.contains("gte(n-prev_forced_n,60)"), "{file}");
+            assert!(file.contains("/10)+1)*10)"), "{file}");
+        }
+        let x265 = line(Backend::Software, VideoCodec::Hevc, file);
+        assert!(x265.contains("open-gop=0:rc-lookahead=0"), "{x265}");
     }
 
     #[test]

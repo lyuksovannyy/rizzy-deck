@@ -13,7 +13,7 @@
 //! an hour, and fails to beyond 46 minutes. It only gets to correct rounded times.
 
 use crate::audio::Stereo;
-use crate::encoder::{AudioFileFormat, Encoder, INPUT_ARGS, Quality, SampleRate};
+use crate::encoder::{AudioFileFormat, Encoder, INPUT_ARGS, Pace, Quality, SampleRate};
 use crate::error::RecorderError;
 use crate::ffmpeg::{Ffmpeg, last_words, wait};
 use crate::mkv::{Demuxer, Item, RawVideo, count_frames, feed_block, feed_header};
@@ -60,6 +60,7 @@ pub(crate) struct VideoPart {
     pub raw: RawVideo,
     pub encoder: Encoder,
     pub quality: Quality,
+    pub pace: Pace,
     /// How many videos share the memory for pictures that wait.
     pub share: u64,
 }
@@ -105,6 +106,8 @@ struct Shared {
     queued_video: AtomicU64,
     queued_audio: AtomicU64,
     dropped: AtomicU64,
+    /// Pictures that were left out because they were the same as the one before.
+    unchanged: AtomicU64,
     /// Pictures that were given to it and should be in the output, with fillers.
     accepted: AtomicU64,
     /// Pictures that came out as packets.
@@ -209,11 +212,12 @@ pub(crate) fn arguments(
         raw,
         encoder,
         quality,
+        pace,
         ..
     }) = video
     {
         args.extend(own(&["-map", "0:v"]));
-        args.extend(encoder.output_args(*quality, (raw.width, raw.height), raw.rate));
+        args.extend(encoder.paced_args(*quality, (raw.width, raw.height), raw.rate, *pace));
     }
     for (i, title) in audio.titles.iter().enumerate() {
         args.extend(own(&["-map", &format!("0:a:{i}")]));
@@ -397,7 +401,16 @@ impl Pipeline {
         accepted
     }
 
-    /// Adds a picture that stands for the time before the live ones, however many are waiting.
+    /// Notes a picture that the encoder does not need to get. For its speed that counts as done.
+    pub fn leave_out(&self, at: Duration) {
+        let mut meter = self.shared.meter.lock();
+        meter.offer(at);
+        meter.now.taken += 1;
+        self.shared.unchanged.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Adds a picture that is needed however many are waiting: one that stands for the time before the live
+    /// ones, or the last one of all.
     pub fn push_filler(&self, at: Duration, picture: Bytes) {
         self.shared.accepted.fetch_add(1, Ordering::Relaxed);
         self.send(Input::Video(at, picture, false));
@@ -433,7 +446,13 @@ impl Pipeline {
 
     /// Frames ffmpeg took, nearly all of which are encoded.
     pub fn taken(&self) -> u64 {
-        self.shared.meter.lock().now.taken
+        let taken = self.shared.meter.lock().now.taken;
+        taken.saturating_sub(self.unchanged())
+    }
+
+    /// Frames that were left out as nothing had changed.
+    pub fn unchanged(&self) -> u64 {
+        self.shared.unchanged.load(Ordering::Relaxed)
     }
 
     /// Something to ask, after [`Self::finish`], how many of the pictures it had room for are not in
@@ -764,6 +783,7 @@ mod tests {
                 device: None,
             },
             quality: Quality::Small,
+            pace: Pace::Even,
             share: 1,
         }
     }

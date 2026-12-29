@@ -5,7 +5,7 @@
 //! also starts at the beginning of the session and lines up with everything else.
 
 use crate::audio::Stereo;
-use crate::encoder::{AudioFileFormat, Encoder, Quality};
+use crate::encoder::{AudioFileFormat, Encoder, EncoderCatalog, Pace, Quality};
 use crate::error::RecorderError;
 use crate::events::{Events, RecorderEvent};
 use crate::ffmpeg::Ffmpeg;
@@ -13,6 +13,7 @@ use crate::mkv::RawVideo;
 use crate::pacing::FrameRate;
 use crate::pipeline::{AudioPart, Output, Pipeline, SOUND_DELAY, SoundStart, VideoPart};
 use crate::ring::Ring;
+use crate::still::{Compared, Skipper};
 use crate::timeline::sample_at;
 use bytes::Bytes;
 use flume::Receiver;
@@ -61,6 +62,9 @@ pub(crate) struct TrackVideo {
     pub quality: Quality,
     /// The videos that are recorded together, and share the memory for pictures that wait.
     pub share: u64,
+    /// To leave out pictures that are the same as the one before, with encoders of which this says that
+    /// they can be used for that.
+    pub skipping: Option<EncoderCatalog>,
 }
 
 /// A black picture for an encoder.
@@ -90,6 +94,12 @@ pub(crate) struct Track {
     dropped: Arc<AtomicU64>,
     /// Frames that failed encoders had taken.
     taken: u64,
+    /// Decides what is left out, if the encoder in use is one for that.
+    skipper: Option<Skipper<Bytes>>,
+    /// Pictures that were not given to failed encoders, as nothing had changed.
+    unchanged: u64,
+    /// Whether any of its files may have an uneven frame rate.
+    is_uneven: bool,
     /// Pipelines that failed and are completing what they have.
     closing: Vec<JoinHandle<()>>,
     problem: Option<String>,
@@ -134,6 +144,9 @@ impl Track {
             begins: Vec::new(),
             dropped: Arc::default(),
             taken: 0,
+            skipper: None,
+            unchanged: 0,
+            is_uneven: false,
             closing: Vec::new(),
             problem: None,
             unsorted: false,
@@ -166,20 +179,32 @@ impl Track {
                 (Output::Packets(Box::new(move |item| ring.push(item))), None)
             }
         };
-        let video = match &self.video {
-            Some(video) => Some(VideoPart {
-                raw: video.raw,
-                encoder: video.encoders.front().cloned().ok_or_else(|| {
-                    RecorderError::NoEncoder {
-                        codec: "video".to_owned(),
-                        reason: "every encoder failed".to_owned(),
-                    }
-                })?,
-                quality: video.quality,
-                share: video.share,
-            }),
-            None => None,
-        };
+        let mut skips = false;
+        let video =
+            match &self.video {
+                Some(video) => {
+                    let encoder = video.encoders.front().cloned().ok_or_else(|| {
+                        RecorderError::NoEncoder {
+                            codec: "video".to_owned(),
+                            reason: "every encoder failed".to_owned(),
+                        }
+                    })?;
+                    skips = self.can_skip(video, &encoder);
+                    Some(VideoPart {
+                        raw: video.raw,
+                        encoder,
+                        quality: video.quality,
+                        pace: match skips {
+                            true => Pace::Changes {
+                                has_all_keys: matches!(self.target, Target::Ring(_)),
+                            },
+                            false => Pace::Even,
+                        },
+                        share: video.share,
+                    })
+                }
+                None => None,
+            };
         let from = before.from.or(file.is_some().then_some(Duration::ZERO));
         let sound = SoundStart {
             from: from.map(sample_at),
@@ -197,14 +222,41 @@ impl Track {
         self.begins.extend(file.is_some().then_some(at));
         self.files.extend(file);
         self.pipeline = Some(pipeline);
+        // Nothing is in the new output yet.
+        self.skipper = skips.then(Skipper::default);
+        self.is_uneven |= skips;
         Ok(())
     }
 
-    /// Adds an NV12 picture; one there is no room for is counted as dropped.
-    pub fn push_video(&self, at: Duration, picture: Bytes) {
+    /// Whether unchanged pictures are left out with this encoder. Says so if they should be and cannot.
+    fn can_skip(&self, video: &TrackVideo, encoder: &Encoder) -> bool {
+        let Some(catalog) = &video.skipping else {
+            return false;
+        };
+        let can = catalog.is_prompt(encoder);
+        if !can {
+            self.events.publish(RecorderEvent::Failed {
+                what: format!("skipping unchanged frames of {}", self.name),
+                reason: format!("{encoder} cannot do it here, so all frames are recorded"),
+            });
+        }
+        can
+    }
+
+    /// Adds an NV12 picture; one there is no room for is counted as dropped. One that is the same as the
+    /// one before is left out if this track does that.
+    pub fn push_video(&mut self, at: Duration, picture: Bytes, compared: Compared) {
         match &self.pipeline {
             Some(pipeline) if at >= self.video_from => {
-                pipeline.push_video(at, picture);
+                let Some(skipper) = &mut self.skipper else {
+                    pipeline.push_video(at, picture);
+                    return;
+                };
+                if skipper.wants(at, &picture, compared) {
+                    skipper.note(at, pipeline.push_video(at, picture));
+                } else {
+                    pipeline.leave_out(at);
+                }
             }
             // The padding has this moment already, or no encoder works any more.
             _ => {
@@ -235,6 +287,7 @@ impl Track {
             let dropped = self.dropped.clone();
             dropped.fetch_add(pipeline.dropped(), Ordering::Relaxed);
             self.taken += pipeline.taken();
+            self.unchanged += pipeline.unchanged();
             let losses = pipeline.losses(self.files.last().cloned());
             let has_video = self.video.is_some();
             let finish = move || {
@@ -294,6 +347,16 @@ impl Track {
         self.taken + self.pipeline.as_ref().map_or(0, Pipeline::taken)
     }
 
+    /// Frames that were left out as nothing had changed.
+    pub fn unchanged(&self) -> u64 {
+        self.unchanged + self.pipeline.as_ref().map_or(0, Pipeline::unchanged)
+    }
+
+    /// Whether frames were left out in any of its files, or would have been.
+    pub fn is_uneven(&self) -> bool {
+        self.is_uneven
+    }
+
     /// Why it records nothing more.
     pub fn problem(&self) -> Option<&str> {
         self.problem.as_deref()
@@ -327,6 +390,11 @@ impl Track {
 
     /// Takes the encoder out, to be finished without holding up others.
     pub fn close(&mut self) -> Closing {
+        // The file ends with its last picture, also if that was left out.
+        let last = self.skipper.take().and_then(|mut skipper| skipper.finish());
+        if let Some((pipeline, (at, picture))) = self.pipeline.as_ref().zip(last) {
+            pipeline.push_filler(at, picture);
+        }
         Closing {
             pipeline: self.pipeline.take(),
             earlier: std::mem::take(&mut self.closing),
@@ -432,6 +500,7 @@ mod tests {
                 encoders,
                 quality: Quality::Small,
                 share: 1,
+                skipping: None,
             });
             let (target, codec_args) = match has_video {
                 true => (
@@ -468,7 +537,7 @@ mod tests {
                 let at = start + rate.time_of(n);
                 std::thread::sleep((at - start).saturating_sub(begun.elapsed()));
                 if has_video {
-                    track.push_video(at, white.clone());
+                    track.push_video(at, white.clone(), Compared::default());
                 }
                 track.push_audio(0, sample_at(start) + n * 800, &[[0.5; 2]; 800]);
                 if let Some(pipeline) = &track.pipeline {

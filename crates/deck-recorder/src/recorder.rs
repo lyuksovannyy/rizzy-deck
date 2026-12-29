@@ -921,6 +921,7 @@ impl Control {
             }
         }
         sources.retain(|source| self.has_calls || !source.is_of_call());
+        self.setup.mark_skipping(&mut sources);
         sources
     }
 
@@ -1260,6 +1261,8 @@ impl Control {
         let Some(session) = self.replay.as_ref().map(|running| running.session.clone()) else {
             return self.answer(WHAT, Err(RecorderError::ReplayOff), &reply);
         };
+        // Before anything that takes time.
+        let awaiting = session.await_present();
         let template = self.settings.replay_template.clone();
         let folder = match self.new_folder(&template, "replay", None) {
             Ok(folder) => folder,
@@ -1275,7 +1278,7 @@ impl Control {
         let end = session.out_at(end);
         self.finish("deck-replay-save", Some(folder.clone()), move || {
             let result = session
-                .save_replay(end, length, &folder, &roster)
+                .save_replay(&awaiting, end, length, &folder, &roster)
                 .map(SavedRecording::from);
             match &result {
                 Ok(saved) => {

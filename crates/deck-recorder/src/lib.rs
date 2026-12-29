@@ -160,6 +160,7 @@ mod session;
 mod settings;
 mod setup;
 mod source;
+mod still;
 pub mod takes;
 mod timeline;
 mod track;

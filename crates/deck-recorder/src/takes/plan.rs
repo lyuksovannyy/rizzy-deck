@@ -350,6 +350,7 @@ impl Plan {
             width: new_size.map(|size| size.width).or(old.width),
             height: new_size.map(|size| size.height).or(old.height),
             fps: old.fps,
+            skips_unchanged: old.skips_unchanged && file.ask.way() != Way::Encode,
             marks: kept_marks(&old.marks, &range),
             source,
         }
@@ -442,6 +443,7 @@ mod tests {
             width: None,
             height: None,
             fps: None,
+            skips_unchanged: false,
             marks: Vec::new(),
             source: None,
         }

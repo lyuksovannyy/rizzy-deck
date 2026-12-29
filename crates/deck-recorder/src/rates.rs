@@ -69,6 +69,10 @@ pub struct FrameReport {
     pub dropped: u64,
     /// Frames that repeat the picture before, as the source had no new one.
     pub repeated: u64,
+    /// Frames that were left out of the file as they were the same as the one before
+    /// ([`RecordingSetup::skip_unchanged`](crate::RecordingSetup::skip_unchanged)). They count as recorded:
+    /// what they show is there.
+    pub unchanged: u64,
     /// Why the rate is not met, if it is not.
     pub shortfall: Option<Shortfall>,
 }
@@ -90,6 +94,8 @@ pub(crate) struct Counts {
     pub dropped: u64,
     /// Frames the encoder took.
     pub encoded: u64,
+    /// Frames it did not get, as they were the same as the one before.
+    pub unchanged: u64,
 }
 
 /// Judges the counts of a track over the last seconds.
@@ -137,6 +143,7 @@ impl Judge {
             skipped: now.skipped,
             dropped: now.dropped,
             repeated: now.repeated,
+            unchanged: now.unchanged,
             ..FrameReport::default()
         };
         let seconds = last.0.saturating_sub(first.0).as_secs_f64();
@@ -230,6 +237,7 @@ mod tests {
                     repeated: half(each.repeated),
                     dropped: half(each.dropped),
                     encoded: half(each.encoded),
+                    unchanged: half(each.unchanged),
                 },
             );
         }
@@ -260,6 +268,7 @@ mod tests {
                 dropped,
                 repeated,
                 encoded: composed - dropped,
+                ..Counts::default()
             };
             after(20, each).report(60.0, Some(30.0))
         };

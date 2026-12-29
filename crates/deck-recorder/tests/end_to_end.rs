@@ -1681,3 +1681,205 @@ fn an_ffmpeg_without_flac_records_and_replays_sound() {
         assert_in_sync(&beeps(&beep, 0), &beeps(&slow, 0), 4);
     }
 }
+
+/// A screen that is sent again and again, 60 times a second, as some systems do. On "still" nothing ever
+/// happens. "late" gets brighter once, four seconds after it was opened.
+struct StillScreens;
+
+impl SourceProvider for StillScreens {
+    fn open_video(&self, spec: &SourceSpec) -> Result<VideoStream, SourceError> {
+        let changes = *spec == screen("late");
+        let (tx, rx) = video_channel();
+        std::thread::spawn(move || {
+            let begun = Instant::now();
+            loop {
+                let value = match changes && begun.elapsed() > ms(4000) {
+                    true => 200,
+                    false => 20,
+                };
+                let now = MediaClock::now();
+                let data = vec![value; 640 * 360 * 4];
+                let frame = VideoFrame::packed(640, 360, PixelFormat::Bgra8, data, now).unwrap();
+                if tx.send(frame).is_err() {
+                    return;
+                }
+                sleep(ms(16));
+            }
+        });
+        Ok(VideoStream::new(rx))
+    }
+
+    fn open_audio(&self, id: &SourceId) -> Result<AudioStream, SourceError> {
+        Err(SourceError::NotFound(id.to_string()))
+    }
+}
+
+fn screen(id: &str) -> SourceSpec {
+    SourceSpec::Display { id: id.into() }
+}
+
+/// A flash with its beep, twice, one with and one without all of its frames; and two screens.
+fn skipping(change: impl FnOnce(&mut RecorderSettings)) -> Studio {
+    let other_flash = SourceSpec::TestPattern {
+        pattern: TestPattern::Flash,
+        width: 640,
+        height: 360,
+        fps: FrameRate::FPS_60,
+    };
+    let mut setup = RecordingSetup {
+        mode: RecorderMode::Split,
+        split: SplitSetup {
+            sources: vec![
+                IsoSource::video("All", flash()).with_audio("test:beep"),
+                IsoSource::video("Few", other_flash.clone()).with_audio("test:beep"),
+                IsoSource::video("Still", screen("still")),
+                IsoSource::video("Late", screen("late")),
+            ],
+            fps: FrameRate::FPS_30,
+            ..SplitSetup::default()
+        },
+        ..RecordingSetup::default()
+    };
+    for source in [other_flash, screen("still"), screen("late")] {
+        setup.set_skips_unchanged(&source, true);
+    }
+    studio_with(StillScreens, setup, change)
+}
+
+/// When the key frames of a video are.
+fn key_times(file: &Path) -> Vec<f64> {
+    let args = "-v error -select_streams v:0 -show_entries packet=pts_time,flags -of csv=p=0";
+    let args: Vec<_> = args.split(' ').collect();
+    let text = String::from_utf8(run("ffprobe", &args, file)).unwrap();
+    let keys = text.lines().filter_map(|line| line.split_once(",K"));
+    keys.map(|(time, _)| time.parse().unwrap()).collect()
+}
+
+/// Every codec with the best encoder and with the processor.
+#[test]
+#[ignore = "runs ffmpeg"]
+fn frames_that_change_nothing_are_left_out() {
+    for (codec, encoder) in VideoCodec::ALL.into_iter().flat_map(|codec| {
+        [EncoderPreference::Software, EncoderPreference::Auto].map(|e| (codec, e))
+    }) {
+        let studio = skipping(|settings| {
+            settings.codec = codec;
+            settings.encoder = encoder;
+        });
+        let handle = studio.recorder.handle();
+        let events = handle.subscribe();
+        handle.start(StartOptions::default()).wait().unwrap();
+        sleep(ms(5300));
+        handle.pause().wait().unwrap();
+        sleep(ms(1300));
+        handle.resume().wait().unwrap();
+        sleep(ms(6300));
+        let state = handle.state();
+        println!("{codec} {encoder:?}: {:?}", state.encoder);
+        let saved = handle.stop().wait().unwrap();
+        assert_eq!(failures(&events), []);
+
+        let track = |name: &str| {
+            let tracks = state.tracks.iter();
+            let frames = tracks
+                .filter(|t| t.name == name)
+                .find_map(|t| t.frames)
+                .unwrap();
+            println!("{name}: {frames:?}");
+            frames
+        };
+        assert_eq!(track("All").unchanged, 0);
+        let few = track("Few");
+        assert!(
+            few.unchanged * 2 > few.composed && few.lost() == 0,
+            "{few:?}"
+        );
+        assert!(
+            few.measured.unwrap() > 27.0 && few.shortfall.is_none(),
+            "{few:?}"
+        );
+
+        let manifest = Manifest::load(&saved.folder).unwrap();
+        let file = |name: &str| saved.folder.join(name).join("stream.mkv");
+        for track in &manifest.tracks {
+            assert_eq!(track.fps, Some(FrameRate::FPS_30));
+            assert_eq!(track.skips_unchanged, track.label != "All", "{track:?}");
+        }
+        let all = times(&file("All"), "v:0");
+        let end = all.last().unwrap() + FRAME;
+        assert!((end - manifest.duration_ms as f64 / 1000.0).abs() < 0.05);
+        for (name, most) in [("Few", 60), ("Still", 9), ("Late", 10)] {
+            let times = times(&file(name), "v:0");
+            println!(
+                "{name}: {} of {} frames, {times:.2?}",
+                times.len(),
+                all.len()
+            );
+            println!("  keys {:.2?}", key_times(&file(name)));
+            assert!(times.len() <= most, "{name}: {}", times.len());
+            assert!(
+                times
+                    .windows(2)
+                    .all(|pair| pair[1] - pair[0] < 2.05 && pair[1] > pair[0])
+            );
+            assert!(
+                times
+                    .iter()
+                    .all(|t| (t / FRAME - (t / FRAME).round()).abs() < 0.06)
+            );
+            assert!(
+                (times.last().unwrap() + FRAME - end).abs() < 0.04,
+                "it ends too early"
+            );
+            assert!((duration(&probe(&file(name))) - end).abs() < 0.1);
+            assert!(disorder(&file(name)) < 2.6, "sound far from its pictures");
+            let keys = key_times(&file(name));
+            assert!(keys.len() >= 2 && keys.windows(2).all(|pair| pair[1] - pair[0] < 10.05));
+        }
+        assert_eq!(
+            key_times(&file("Still")).len(),
+            2,
+            "still pictures cost nothing"
+        );
+        assert_in_sync(&flashes(&file("Few")), &beeps(&file("Few"), 0), 6);
+        assert_in_sync(&flashes(&file("Few")), &flashes(&file("All")), 6);
+        assert_eq!(flashes(&file("Late")).len(), 1);
+    }
+}
+
+#[test]
+#[ignore = "runs ffmpeg"]
+fn a_replay_of_a_still_screen_reaches_up_to_now() {
+    let studio = skipping(|settings| settings.replay_seconds = 5);
+    let handle = studio.recorder.handle();
+    handle.start_replay().wait().unwrap();
+    // The second one begins in the middle of a still stretch as well.
+    for wait in [7300, 3700] {
+        sleep(ms(wait));
+        let begun = Instant::now();
+        let saved = handle.save_replay(None).wait().unwrap();
+        let took = begun.elapsed();
+        let manifest = Manifest::load(&saved.folder).unwrap();
+        println!("{} ms, saved after {took:?}", manifest.duration_ms);
+        assert!(took < ms(2500), "{took:?}");
+        let end = manifest.duration_ms as f64 / 1000.0;
+        for name in ["All", "Few", "Still", "Late"] {
+            let file = saved.folder.join(name).join("stream.mkv");
+            let (times, keys) = (times(&file, "v:0"), key_times(&file));
+            println!(
+                "{name}: {} frames, {times:.2?}, keys {keys:.2?}",
+                times.len()
+            );
+            assert!(times[0] < 0.01, "{name} begins at {}", times[0]);
+            assert!(
+                (times.last().unwrap() - end).abs() < 0.12,
+                "{name} ends early"
+            );
+            assert!(keys.windows(2).all(|pair| pair[1] - pair[0] < 2.05));
+        }
+        let few = saved.folder.join("Few/stream.mkv");
+        assert_in_sync(&flashes(&few), &beeps(&few, 0), 3);
+        let folder = studio.dir.path();
+        assert!(saved.folder.starts_with(folder));
+    }
+}

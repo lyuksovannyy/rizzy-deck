@@ -34,6 +34,7 @@ fn split() -> Manifest {
         width: None,
         height: None,
         fps: None,
+        skips_unchanged: false,
         marks: Vec::new(),
         source: None,
     };

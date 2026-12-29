@@ -163,6 +163,8 @@ struct State {
     open: Open,
     /// The latest time of any packet.
     end_ms: u64,
+    /// The latest time of any picture.
+    pictures_end_ms: u64,
 }
 
 /// The last seconds of one track.
@@ -205,6 +207,7 @@ impl Ring {
                 *state = State {
                     tracks: Some(Arc::new(tracks)),
                     end_ms,
+                    pictures_end_ms: state.pictures_end_ms,
                     ..State::default()
                 };
                 return;
@@ -243,6 +246,9 @@ impl Ring {
             range,
         });
         state.end_ms = state.end_ms.max(at_ms);
+        if self.has_video && track == 1 {
+            state.pictures_end_ms = state.pictures_end_ms.max(at_ms);
+        }
     }
 
     fn close_segment(&self, state: &mut State) {
@@ -292,6 +298,11 @@ impl Ring {
     /// The time of the latest packet, in milliseconds of the session.
     pub fn end_ms(&self) -> u64 {
         self.state.lock().end_ms
+    }
+
+    /// The time of the latest picture, in milliseconds of the session.
+    pub fn pictures_end_ms(&self) -> u64 {
+        self.state.lock().pictures_end_ms
     }
 
     /// The time of the first packet, in milliseconds of the session.

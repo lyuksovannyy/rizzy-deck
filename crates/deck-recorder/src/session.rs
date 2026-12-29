@@ -32,6 +32,7 @@ use crate::ring::{Held, Keep, Ring, Storage};
 use crate::scene::CanvasSize;
 use crate::settings::{Container, RecorderSettings};
 use crate::setup::{AudioTrackSpec, IsoMedia, IsoSource, RecorderMode};
+use crate::still::Compared;
 use crate::timeline::{SAMPLE_RATE, Timeline, sample_at};
 use crate::track::{Before, Target, Track, TrackVideo, black};
 use bytes::Bytes;
@@ -41,7 +42,7 @@ use parking_lot::Mutex;
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -172,6 +173,8 @@ struct Entry {
     /// Why it could not be started.
     problem: Mutex<Option<String>>,
     frames: Frames,
+    /// How many replays are being saved that wait for its present, so that no picture is left out.
+    awaited: AtomicUsize,
 }
 
 /// What was counted of the pictures of an entry.
@@ -250,6 +253,7 @@ impl Entry {
             sound: None,
             problem: Mutex::default(),
             frames: Frames::default(),
+            awaited: AtomicUsize::new(0),
         }
     }
 
@@ -263,6 +267,7 @@ impl Entry {
                 repeated: count(&self.frames.repeated),
                 dropped: track.dropped(),
                 encoded: track.taken(),
+                unchanged: track.unchanged(),
             },
             _ => return,
         };
@@ -321,6 +326,11 @@ impl Entry {
     /// Whether it has only sound up to now, but is there for pictures.
     fn awaits_picture(&self) -> bool {
         self.picture.is_some() && self.size.lock().is_none()
+    }
+
+    /// Whether pictures that are the same as the one before are left out, if the encoder can do that.
+    fn skips_unchanged(&self) -> bool {
+        self.iso.as_ref().is_some_and(|iso| iso.skips_unchanged)
     }
 
     fn is_removed(&self) -> bool {
@@ -529,6 +539,7 @@ impl Core {
                     encoders: encoders.into(),
                     quality: settings.quality,
                     share: self.plan.videos().max(1) as u64,
+                    skipping: entry.skips_unchanged().then(|| self.plan.catalog.clone()),
                 })
             }
             None => None,
@@ -771,9 +782,30 @@ impl Core {
         Ok(Some(entry))
     }
 
-    fn push_video(&self, entry: &Entry, at: Duration, picture: Bytes) {
-        if let Some(track) = &*entry.track.lock() {
-            track.push_video(at, picture);
+    fn push_video(&self, entry: &Entry, at: Duration, picture: Bytes, is_same: bool) {
+        if let Some(track) = &mut *entry.track.lock() {
+            let compared = Compared {
+                is_same,
+                is_awaited: entry.awaited.load(Ordering::Relaxed) > 0,
+            };
+            track.push_video(at, picture, compared);
+        }
+    }
+
+    /// Finds out whether the encoder of a source can leave out what has not changed, if it is to. That
+    /// takes a moment the first time, in which nothing should be waiting to be recorded.
+    fn try_skipping(&self, source: &IsoSource) {
+        let settings = &self.plan.settings;
+        let size = CanvasSize::FULL_HD;
+        if source.skips_unchanged
+            && let Ok(encoders) = (self.plan.catalog).pick(
+                settings.codec,
+                settings.encoder,
+                (size.width, size.height),
+            )
+            && let Some(first) = encoders.first()
+        {
+            self.plan.catalog.is_prompt(first);
         }
     }
 
@@ -943,12 +975,9 @@ impl Session {
         room.prove(plan.room());
 
         let sources = plan.sources.clone();
-        let now = MediaClock::now();
-        let start = lock
-            .as_ref()
-            .map_or(now, |lock| lock.format.next_frame(now));
-        let core = Arc::new(Core {
-            timeline: Mutex::new(Timeline::new(start)),
+        let core = Core {
+            // It begins when all is ready, below.
+            timeline: Mutex::new(Timeline::new(Duration::ZERO)),
             entries: Mutex::default(),
             feeds: Mutex::default(),
             mix: Mutex::new(mix),
@@ -960,7 +989,16 @@ impl Session {
             names: Mutex::default(),
             call: Mutex::new(plan.call.clone()),
             plan,
-        });
+        };
+        for source in &sources {
+            core.try_skipping(source);
+        }
+        let now = MediaClock::now();
+        let start = lock
+            .as_ref()
+            .map_or(now, |lock| lock.format.next_frame(now));
+        *core.timeline.lock() = Timeline::new(start);
+        let core = Arc::new(core);
         let session = Self {
             core,
             created_ms: unix_ms(),
@@ -1044,7 +1082,7 @@ impl Session {
                 }
                 last = Some(index);
                 entry.frames.add(frame.repeated);
-                core.push_video(&entry, format.rate.time_of(index), frame.nv12());
+                core.push_video(&entry, format.rate.time_of(index), frame.nv12(), false);
             }
             true
         }));
@@ -1111,6 +1149,7 @@ impl Session {
     /// Records another source from now on. Its file starts with the session all the same.
     fn add_source(&self, source: &IsoSource) -> Result<(), RecorderError> {
         let core = &self.core;
+        core.try_skipping(source);
         let kind = source.kind();
         let folder = match &source.owner {
             Some(owner) => match &core.plan.destination {
@@ -1490,6 +1529,7 @@ impl Session {
                 }
                 continue;
             };
+            let is_uneven = entry.track.lock().as_ref().is_some_and(Track::is_uneven);
             let activity = entry.activity(kind).window(from, length);
             let seen = entry.seen.lock().clone();
             let cut = |at: u64| at.clamp(from, from + length) - from;
@@ -1513,6 +1553,7 @@ impl Session {
                     width: picture.0,
                     height: picture.1,
                     fps: picture.2,
+                    skips_unchanged: is_uneven,
                     marks: activity.marks(),
                     source: entry.source.clone(),
                 });
@@ -1543,6 +1584,7 @@ impl Session {
                     width: program_size.0,
                     height: program_size.1,
                     fps: program_size.2,
+                    skips_unchanged: false,
                     marks: Vec::new(),
                     source: None,
                 });
@@ -1782,9 +1824,21 @@ impl Session {
         self.core.timeline.lock().out_at_or_before(media)
     }
 
-    /// Saves the last `length` up to `end` into `folder`, while the buffer goes on.
+    /// Has all tracks write every picture until the result is dropped, whether or not it is new, so that a
+    /// replay that is saved meanwhile has everything up to now.
+    pub fn await_present(&self) -> Awaiting {
+        let entries = self.core.entries.lock().clone();
+        for entry in &entries {
+            entry.awaited.fetch_add(1, Ordering::Relaxed);
+        }
+        Awaiting(entries)
+    }
+
+    /// Saves the last `length` up to `end` into `folder`, while the buffer goes on. Whoever calls it has
+    /// what [`Self::await_present`] returns.
     pub fn save_replay(
         &self,
+        _: &Awaiting,
         end: Duration,
         length: Duration,
         folder: &Path,
@@ -1801,10 +1855,18 @@ impl Session {
         // What happened up to now is still on its way through the encoders.
         let deadline = Instant::now() + Duration::from_secs(4);
         let missing = 40 + self.core.plan.rate.interval().as_millis() as u64;
+        let has_come = |entry: &Entry, ring: &Ring| {
+            // Its sound is there long before a picture that was held back until now.
+            let there = match entry.skips_unchanged() && entry.size.lock().is_some() {
+                true => ring.pictures_end_ms(),
+                false => ring.end_ms(),
+            };
+            there + missing >= end_ms
+        };
         while Instant::now() < deadline
             && rings
                 .iter()
-                .any(|(entry, ring)| !entry.is_removed() && ring.end_ms() + missing < end_ms)
+                .any(|(entry, ring)| !entry.is_removed() && !has_come(entry, ring))
         {
             thread::sleep(Duration::from_millis(20));
         }
@@ -1904,6 +1966,17 @@ impl Session {
         )?;
         let _ = fs::remove_file(raw);
         Ok(name)
+    }
+}
+
+/// See [`Session::await_present`].
+pub(crate) struct Awaiting(Vec<Arc<Entry>>);
+
+impl Drop for Awaiting {
+    fn drop(&mut self) {
+        for entry in &self.0 {
+            entry.awaited.fetch_sub(1, Ordering::Relaxed);
+        }
     }
 }
 
@@ -2177,7 +2250,12 @@ fn record_pictures(
     rate: FrameRate,
     since: Duration,
 ) -> Arc<Entry> {
-    let mut converter = Converter::default();
+    let entry_skips = entry.skips_unchanged();
+    let new_converter = || Converter {
+        compares: entry_skips,
+        ..Converter::default()
+    };
+    let mut converter = new_converter();
     let mut growth = Growth::default();
     let mut sizes = 1;
     let mut index = rate.nearest(since);
@@ -2230,7 +2308,7 @@ fn record_pictures(
                 Ok(Some(next)) => {
                     entry = next;
                     size = Some(grown);
-                    converter = Converter::default();
+                    converter = new_converter();
                     entry.note(start_ms, rate.time_of(index).as_millis() as u64);
                 }
                 Ok(None) => return entry,
@@ -2270,7 +2348,8 @@ fn record_pictures(
         let picture = frame.as_ref().map(VideoFrame::pts);
         entry.frames.add(last_picture == Some(picture));
         last_picture = Some(picture);
-        core.push_video(&entry, out, converter.convert(frame, size, rate));
+        let (picture, is_same) = converter.next(frame, size, rate);
+        core.push_video(&entry, out, picture, is_same);
     }
     entry
 }
@@ -2282,9 +2361,60 @@ struct Converter {
     pool: BufferPool,
     black: Option<Bytes>,
     last: Option<(VideoFrame, Bytes)>,
+    /// Whether to look for pictures that are the same as the one before.
+    compares: bool,
+    before: Option<Bytes>,
+}
+
+fn is_same_data(a: &Bytes, b: &Bytes) -> bool {
+    // Nothing has to be read if it is the same memory.
+    a.len() == b.len() && (a.as_ptr() == b.as_ptr() || a == b)
+}
+
+/// Whether both have the same bytes, padding included. That finds the usual case, a capture that sends a
+/// picture again; whatever it misses is found once it is converted.
+fn is_same_frame(a: &VideoFrame, b: &VideoFrame) -> bool {
+    let shape = |frame: &VideoFrame| {
+        (
+            frame.width(),
+            frame.height(),
+            frame.format(),
+            frame.stride(),
+        )
+    };
+    shape(a) == shape(b) && is_same_data(a.data(), b.data())
 }
 
 impl Converter {
+    /// The next picture, and whether it is known to be the same as the one before, which is only looked at
+    /// if it `compares`. Comparing stops at the first difference and reads the memory once if there is
+    /// none, which is less work than converting the picture.
+    fn next(
+        &mut self,
+        frame: Option<VideoFrame>,
+        size: CanvasSize,
+        rate: FrameRate,
+    ) -> (Bytes, bool) {
+        if !self.compares {
+            return (self.convert(frame, size, rate), false);
+        }
+        if let Some((last, picture)) = &mut self.last
+            && let Some(frame) = &frame
+            && let Some(before) = &self.before
+            // Black may have been on in between.
+            && before.as_ptr() == picture.as_ptr()
+            && is_same_frame(last, frame)
+        {
+            // The older one can be used for something new.
+            last.clone_from(frame);
+            return (picture.clone(), true);
+        }
+        let picture = self.convert(frame, size, rate);
+        let before = self.before.replace(picture.clone());
+        let is_same = before.is_some_and(|before| is_same_data(&before, &picture));
+        (picture, is_same)
+    }
+
     fn convert(&mut self, frame: Option<VideoFrame>, size: CanvasSize, rate: FrameRate) -> Bytes {
         let Some(frame) = frame else {
             let raw = RawVideo {
@@ -2394,6 +2524,47 @@ mod tests {
     }
 
     #[test]
+    fn the_slightest_change_is_seen_and_the_same_bytes_are_not() {
+        let size = CanvasSize::new(4, 4);
+        let frame = |data: Vec<u8>, ms| {
+            let at = Duration::from_millis(ms);
+            Some(VideoFrame::packed(4, 4, PixelFormat::Bgra8, data, at).unwrap())
+        };
+        let grey = vec![128; 64];
+        let mut changed = grey.clone();
+        changed[60..63].fill(136);
+        let mut converter = Converter {
+            compares: true,
+            ..Converter::default()
+        };
+        let mut look = |frame: Option<VideoFrame>| converter.next(frame, size, FrameRate::FPS_30).1;
+        assert!(!look(None), "nothing was before");
+        assert!(look(None));
+        let first = frame(grey.clone(), 1);
+        assert!(!look(first.clone()));
+        assert!(look(first), "the source sent nothing new");
+        assert!(look(frame(grey.clone(), 2)), "it sent the same again");
+        assert!(!look(frame(changed.clone(), 3)), "one pixel is different");
+        assert!(look(frame(changed, 4)));
+        assert!(!look(frame(grey.clone(), 5)));
+        assert!(!look(None), "the source has ended");
+        assert!(!look(frame(grey.clone(), 6)), "and is back with the same");
+        // Another way to the same picture.
+        let nv12 = converter
+            .next(frame(grey.clone(), 7), size, FrameRate::FPS_30)
+            .0;
+        let nv12 = VideoFrame::packed(4, 4, PixelFormat::Nv12, nv12.to_vec(), Duration::ZERO);
+        assert!(converter.next(nv12.ok(), size, FrameRate::FPS_30).1);
+
+        let mut plain = Converter::default();
+        for ms in 1..4 {
+            let (_, is_same) = plain.next(frame(grey.clone(), ms), size, FrameRate::FPS_30);
+            assert!(!is_same, "nobody asked");
+        }
+        assert!(plain.before.is_none());
+    }
+
+    #[test]
     fn sound_that_is_encoded_again_later_has_no_loss() {
         use BitDepth::{Bits16, Bits24};
         let (flac, wav) = (AudioFileFormat::Flac, AudioFileFormat::Wav);
@@ -2446,7 +2617,7 @@ mod tests {
     #[test]
     #[ignore = "runs ffmpeg"]
     fn every_kind_of_sound_is_written_and_opens() {
-        use crate::encoder::{AudioCodec, BitDepth, Quality};
+        use crate::encoder::{AudioCodec, BitDepth, Pace, Quality};
         use crate::pipeline::{Output, Pipeline, SoundStart, VideoPart};
         let ffmpeg = Ffmpeg::locate(None).unwrap();
         let dir = tempfile::tempdir().unwrap();
@@ -2463,6 +2634,7 @@ mod tests {
                 device: None,
             },
             quality: Quality::Small,
+            pace: Pace::Even,
             share: 1,
         };
         // A second of a tone.
