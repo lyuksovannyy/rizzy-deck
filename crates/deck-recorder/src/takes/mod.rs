@@ -95,8 +95,8 @@ mod write;
 pub use decode::FfmpegMedia;
 pub use draw::{DrawAsk, TextBox, VideoDrawer};
 pub use edit::{
-    Edit, EditedVideo, KeptPart, Look, MAX_DB, MIN_LENGTH, NEW_TEXT, SILENT_DB, SoundEdit,
-    TextLayer, TrackEdit, gain,
+    Edit, EditedVideo, KeptPart, Look, MAX_DB, MIN_LENGTH, MarkLayer, NEW_TEXT, SILENT_DB,
+    SoundEdit, TextLayer, TrackEdit, gain,
 };
 pub use export::{SaveEnd, SaveJob, SaveNews, SaveProgress, SaveTo, Saved, save};
 pub use gif::gif_size;

@@ -1,9 +1,11 @@
 use super::super::write::FileSettings;
 use super::super::{ClipFormat, FfmpegMedia, FfmpegWriter, Media as _, save_file};
 use super::*;
+use crate::drawing::{Fill, Frame, Mark, Shape};
 use crate::encoder::EncoderCatalog;
 use crate::ffmpeg::Ffmpeg;
 use crate::settings::RecorderSettings;
+use crate::takes::{MarkLayer, TextLayer};
 use deck_core::color::Rgb;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -383,4 +385,44 @@ fn a_gif_is_played_and_becomes_a_film() {
     assert_eq!(found[0].dimensions(), (85, 155));
     let probe = media.probe(&to, &halt).unwrap();
     assert_eq!(probe.end, Some(Duration::from_secs(1)));
+}
+
+#[test]
+fn a_mark_comes_and_goes_and_is_turned_with_its_picture() {
+    let blue = RgbaImage::from_pixel(61, 41, BLUE);
+    let desk = Desk::new(&[blue.clone(), blue], &[100, 50]);
+    let frame = Frame {
+        center: (20.0, 10.0),
+        size: (10.0, 6.0),
+        tilt: 0.0,
+    };
+    let color = Rgb::new(RED.0[0], RED.0[1], RED.0[2]);
+    let mark = Mark {
+        shape: Shape::Rectangle(frame),
+        color,
+        width: 1.0,
+        fill: Some(Fill {
+            color,
+            opacity: 1.0,
+        }),
+    };
+    let mut layer = MarkLayer::new(FILE, (61, 41), mark);
+    // The step between two pictures is half a second here.
+    (layer.start_ms, layer.end_ms) = (Some(500), Some(1000));
+    let mut edit = moved_only(|track| {
+        track.crop.left = 10.0 / 61.0;
+        track.turn = 1;
+    });
+    edit.marks = vec![layer];
+    let (found, delays) = desk.save(&edit);
+    assert_eq!(delays, [50, 50, 50]);
+    // 51 by 41 is left, which stands on its side then: 10 rows above the middle of it, and 10 columns before.
+    let red: Vec<_> = (found.iter())
+        .map(|picture| {
+            assert_eq!(picture.dimensions(), (41, 51));
+            assert_eq!(*picture.get_pixel(10, 10), BLUE);
+            *picture.get_pixel(41 - 10, 10) == RED
+        })
+        .collect();
+    assert_eq!(red, [false, true, false]);
 }

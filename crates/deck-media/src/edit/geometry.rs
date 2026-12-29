@@ -4,6 +4,7 @@
 //! by that angle around the middle of the frame, and the crop stays level.
 
 use crate::levels::{Area, Turn};
+use deck_recorder::drawing::Affine;
 use serde::{Deserialize, Serialize};
 
 /// The farthest that a picture is straightened, in degrees.
@@ -28,97 +29,6 @@ pub struct Geometry {
 }
 
 type Pair = (f64, f64);
-
-/// Where the places of one picture are in another one.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Affine {
-    /// What one step to the right becomes.
-    across: Pair,
-    /// What one step down becomes.
-    down: Pair,
-    /// Where the upper left corner goes.
-    start: Pair,
-}
-
-impl Affine {
-    /// Everything stays where it is.
-    pub const NONE: Self = Self {
-        across: (1.0, 0.0),
-        down: (0.0, 1.0),
-        start: (0.0, 0.0),
-    };
-
-    /// Where this place goes.
-    pub fn at(&self, (x, y): (f32, f32)) -> (f32, f32) {
-        let (x, y) = self.apply((x.into(), y.into()));
-        (x as f32, y as f32)
-    }
-
-    /// Where a way of this length and direction leads, wherever it begins.
-    pub fn along(&self, (x, y): (f32, f32)) -> (f32, f32) {
-        let (x, y) = (f64::from(x), f64::from(y));
-        (
-            (self.across.0 * x + self.down.0 * y) as f32,
-            (self.across.1 * x + self.down.1 * y) as f32,
-        )
-    }
-
-    /// How much larger things become, or smaller.
-    pub fn scale(&self) -> f32 {
-        self.size().abs().sqrt() as f32
-    }
-
-    /// The way back.
-    pub fn back(&self) -> Self {
-        let size = self.size();
-        let size = if size == 0.0 { 1.0 } else { size };
-        let (a, b, c, d) = (self.across.0, self.across.1, self.down.0, self.down.1);
-        let back = Self {
-            across: (d / size, -b / size),
-            down: (-c / size, a / size),
-            start: (0.0, 0.0),
-        };
-        let (x, y) = back.apply(self.start);
-        Self {
-            start: (-x, -y),
-            ..back
-        }
-    }
-
-    /// The same with everything this much larger afterwards, and then moved.
-    pub fn then(&self, (x, y): (f32, f32), by: (f32, f32)) -> Self {
-        let (x, y) = (f64::from(x), f64::from(y));
-        let larger = |(across, down): Pair| (across * x, down * y);
-        let start = larger(self.start);
-        Self {
-            across: larger(self.across),
-            down: larger(self.down),
-            start: (start.0 + f64::from(by.0), start.1 + f64::from(by.1)),
-        }
-    }
-
-    fn apply(&self, (x, y): Pair) -> Pair {
-        (
-            self.across.0 * x + self.down.0 * y + self.start.0,
-            self.across.1 * x + self.down.1 * y + self.start.1,
-        )
-    }
-
-    fn size(&self) -> f64 {
-        self.across.0 * self.down.1 - self.across.1 * self.down.0
-    }
-
-    /// The one that takes the three corners there.
-    fn of(place: impl Fn(Pair) -> Pair) -> Self {
-        let start = place((0.0, 0.0));
-        let way = |to: Pair| (to.0 - start.0, to.1 - start.1);
-        Self {
-            across: way(place((1.0, 0.0))),
-            down: way(place((0.0, 1.0))),
-            start,
-        }
-    }
-}
 
 impl Geometry {
     /// The size of the original after the turn.

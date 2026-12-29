@@ -332,7 +332,7 @@ mod tests {
             .update(&file, |doc| doc.draft = bright(0.25))
             .unwrap();
         let place = desk.store.place(&file);
-        let newer = r#"{ "schema": 3, "draft": { "hologram": 1 } }"#;
+        let newer = r#"{ "schema": 4, "draft": { "hologram": 1 } }"#;
         std::fs::write(&place, newer).unwrap();
         let doc = EditDoc::new(&file, ContentId::quick(&file).unwrap());
         assert!(matches!(desk.store.get(&file), Err(StoreError::Newer)));

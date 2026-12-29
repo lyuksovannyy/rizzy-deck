@@ -10,7 +10,9 @@ use super::{EditAct, Editing};
 use crate::pages::recorder::geometry::{Guides, Handle, Rect, SnapLines, moved, resized};
 use crate::theme::ActiveTokens as _;
 use deck_core::color::Rgb;
-use deck_media::edit::{Affine, Cover, Frame, LEAST_LETTERS, Mark, PictureEdit, Shape, Words};
+use deck_media::edit::{
+    Affine, Cover, Fill, Frame, LEAST_LETTERS, Mark, PictureEdit, Shape, Words,
+};
 use deck_media::levels::Area;
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::*;
@@ -143,6 +145,8 @@ pub struct Marking {
     /// The color of the next mark, and of the next cover.
     pub color: Rgb,
     pub cover: Rgb,
+    /// What is within the next rectangle or ellipse: nothing, unless the user chose it.
+    pub fill: Option<Fill>,
     /// How wide the lines of the next one are, and how large its letters.
     pub width: f32,
     pub letters: f32,
@@ -366,6 +370,7 @@ impl Marking {
             chosen: None,
             color: super::marks::colors()[0].1,
             cover: Rgb::BLACK,
+            fill: None,
             width: whole(middle / 200.0, 2.0),
             letters: whole(middle / 20.0, 12.0),
             is_bold: true,
@@ -554,6 +559,7 @@ impl Editing {
             Tool::Select => return None,
         };
         Some(Thing::Mark(Mark {
+            fill: self.marking.fill.filter(|_| shape.has_inside()),
             shape,
             color: self.marking.color,
             width: self.marking.width,
@@ -1130,6 +1136,19 @@ impl ViewerView {
             Some(Chosen::Mark(at)) => edit.marks[at].color = color,
             Some(Chosen::Cover(at)) => edit.covers[at].color = color,
             None => {}
+        });
+        cx.notify();
+    }
+
+    /// Fills the shape that is chosen, or nothing any more, and with it whatever shape is drawn next.
+    pub(super) fn fill_mark(&mut self, fill: Option<Fill>, kind: &str, cx: &mut Context<Self>) {
+        if let Some(editing) = &mut self.editing {
+            editing.marking.fill = fill;
+        }
+        self.change_mark(kind, cx, |mark| {
+            if mark.shape.has_inside() {
+                mark.fill = fill;
+            }
         });
         cx.notify();
     }

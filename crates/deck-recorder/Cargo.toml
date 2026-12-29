@@ -28,6 +28,8 @@ serde_json = "1.0"
 # How much memory there is, for the limit of the replay buffer. The UI links the same version.
 sysinfo = { version = "0.31", default-features = false, features = ["system"] }
 thiserror = "2.0"
+# Draws marks on films and pictures. `resvg`, which draws SVG files, links the same version.
+tiny-skia = { version = "0.12", default-features = false, features = ["simd", "std"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 rustix = { version = "1.1", features = ["pipe", "process"] }

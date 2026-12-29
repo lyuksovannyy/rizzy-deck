@@ -139,6 +139,7 @@ mod builtin;
 pub mod commands;
 mod compositor;
 mod disk;
+pub mod drawing;
 mod early;
 mod encoder;
 mod error;

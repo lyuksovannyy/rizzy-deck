@@ -7,13 +7,15 @@
 //! A text is drawn as large as it is on the video itself. A smaller picture is made from that one, and so its lines
 //! break the same at any size.
 //!
-//! From the bottom to the top there are the picture with its [look](super::look), cropped and turned, then the texts, and the
-//! black of a fade over all of it.
+//! From the bottom to the top there are the picture with its [look](super::look), cropped and turned, then what is
+//! [drawn](crate::drawing) on it, the texts, and the black of a fade over all of it.
 
+use super::edit::MarkLayer;
 use super::edit::{Edit, EditedVideo, KeptPart, Look, TextLayer, TrackEdit};
 use super::look::Looks;
 use crate::builtin::{draw_text, solid, text_margin};
 use crate::compositor::{BufferPool, Compositor, Purpose, bgra_to_nv12};
+use crate::drawing::Affine;
 use crate::pacing::FrameRate;
 use crate::scene::{
     CanvasSize, FitMode, Flip, ItemId, ItemSize, Position, Rotation, Scene, SceneId, SceneItem,
@@ -22,6 +24,7 @@ use crate::scene::{
 use bytes::Bytes;
 use deck_core::color::Rgb;
 use deck_core::media::{PixelFormat, SourceId, VideoFrame};
+use image::RgbaImage;
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt;
@@ -61,6 +64,7 @@ pub struct VideoDrawer {
     compositor: Compositor,
     looks: Looks,
     texts: Texts,
+    marks: Marks,
     last: Option<(VideoFrame, Drawn)>,
     /// The same for [`Self::draw_nv12`], with what came out.
     last_nv12: Option<(VideoFrame, Drawn, Bytes)>,
@@ -75,6 +79,9 @@ impl fmt::Debug for VideoDrawer {
             .finish_non_exhaustive()
     }
 }
+
+/// The ids of the items that are marks begin with this.
+const MARK: &str = "mark ";
 
 /// What a picture was drawn from, apart from its pixels.
 #[derive(PartialEq)]
@@ -126,6 +133,116 @@ impl Texts {
         self.made.insert(source.clone(), kept);
         picture
     }
+}
+
+/// The pictures of what is drawn on the video, which change only while the user draws.
+#[derive(Default)]
+struct Marks {
+    made: HashMap<String, MadeMark>,
+    /// Counts the pictures, so that a new one of the same mark is another source.
+    count: u64,
+}
+
+struct MadeMark {
+    /// What it was made from.
+    layer: MarkLayer,
+    places: Affine,
+    canvas: CanvasSize,
+    number: u64,
+    /// The picture, only as large as the mark is, and where it goes. `None` if nothing of it is on the video.
+    picture: Option<(VideoFrame, (u32, u32))>,
+    /// The parts of the canvas that something of it is on: column, row, width and height.
+    areas: Vec<[u32; 4]>,
+}
+
+/// The side of the squares in which it is looked for where something of a mark is.
+const PATCH: u32 = 32;
+
+impl Marks {
+    /// Whatever calls itself like this in a scene is one of these pictures.
+    const NAME: &str = "mark";
+
+    fn get(&mut self, layer: &MarkLayer, places: Affine, canvas: CanvasSize) -> &MadeMark {
+        let is_same = |made: &MadeMark| {
+            made.layer.mark == layer.mark && made.places == places && made.canvas == canvas
+        };
+        if !self.made.get(&layer.id).is_some_and(is_same) {
+            self.count += 1;
+            let drawn = layer
+                .mark
+                .drawn_alone(&places, (canvas.width, canvas.height));
+            let made = MadeMark {
+                layer: layer.clone(),
+                places,
+                canvas,
+                number: self.count,
+                areas: drawn
+                    .as_ref()
+                    .map_or_else(Vec::new, |(picture, at)| patches(picture, *at)),
+                picture: drawn.and_then(|(picture, at)| Some((premultiplied(picture)?, at))),
+            };
+            self.made.insert(layer.id.clone(), made);
+        }
+        &self.made[&layer.id]
+    }
+
+    /// The picture that a scene means.
+    fn picture(&self, source: &SourceSpec) -> Option<VideoFrame> {
+        let SourceSpec::Window { id, title } = source else {
+            return None;
+        };
+        if id.as_str() != Self::NAME {
+            return None;
+        }
+        let number: u64 = title.parse().ok()?;
+        let made = self.made.values().find(|made| made.number == number)?;
+        made.picture.as_ref().map(|(picture, _)| picture.clone())
+    }
+
+    /// Forgets those that are gone.
+    fn keep(&mut self, edit: &Edit, video: &str) {
+        self.made
+            .retain(|id, _| edit.marks_of(video).any(|mark| mark.id == *id));
+    }
+}
+
+/// The parts of a picture that has its corner here in which something can be seen.
+fn patches(picture: &RgbaImage, (left, top): (u32, u32)) -> Vec<[u32; 4]> {
+    let (width, height) = picture.dimensions();
+    let mut found: Vec<[u32; 4]> = Vec::new();
+    for y in (0..height).step_by(PATCH as usize) {
+        let high = PATCH.min(height - y);
+        for x in (0..width).step_by(PATCH as usize) {
+            let wide = PATCH.min(width - x);
+            let mut rows = y..y + high;
+            let is_seen = rows.any(|row| (x..x + wide).any(|x| picture.get_pixel(x, row).0[3] > 0));
+            if !is_seen {
+                continue;
+            }
+            // Those beside each other are one.
+            match found.last_mut() {
+                Some([from, row, length, _]) if *row == top + y && *from + *length == left + x => {
+                    *length += wide;
+                }
+                _ => found.push([left + x, top + y, wide, high]),
+            }
+        }
+    }
+    found
+}
+
+/// As the compositor takes pictures.
+fn premultiplied(mut picture: RgbaImage) -> Option<VideoFrame> {
+    for pixel in picture.pixels_mut() {
+        let [r, g, b, a] = pixel.0;
+        let less = |value: u8| ((u32::from(value) * u32::from(a) + 127) / 255) as u8;
+        pixel.0 = [less(b), less(g), less(r), a];
+    }
+    let (width, height) = picture.dimensions();
+    let bytes = picture.into_raw();
+    VideoFrame::packed(width, height, PixelFormat::Bgra8, bytes, Duration::ZERO)
+        .inspect_err(|error| log::warn!("a mark is not drawn: {error}"))
+        .ok()
 }
 
 /// What a scene calls the picture of the video. Only a key; it is never opened or saved.
@@ -184,7 +301,7 @@ impl VideoDrawer {
         };
         let below = cropped(&looked, ask.video, ask.edit, own, &self.pool);
         let below = below.map(|below| turned(below, own, &track, &self.pool));
-        let areas = drawn.areas();
+        let areas = drawn.areas(&self.marks);
         let made = match below.filter(|_| drawn.fade >= 1.0) {
             Some(below) if areas.is_empty() => below,
             Some(below) => {
@@ -209,23 +326,26 @@ impl VideoDrawer {
         made
     }
 
-    /// Only the texts that are on a video at this time, over nothing: premultiplied BGRA of the size of `canvas`, which is
-    /// the video after cropping and turning. `None` if there is none.
-    pub(super) fn draw_texts(
+    /// Only what is drawn and written on a video at this time, over nothing: premultiplied BGRA of the size of `canvas`,
+    /// which is the video after cropping and turning. `None` if there is nothing. `places` says where the pixels of a
+    /// video of a size are there.
+    pub(super) fn draw_over_nothing(
         &mut self,
         edit: &Edit,
         video: &str,
         canvas: CanvasSize,
+        places: impl Fn((u32, u32)) -> Affine,
         at: Duration,
     ) -> Option<VideoFrame> {
         let mut items = Vec::new();
+        self.add_marks(edit, video, canvas, places, at, &mut items);
         self.add_texts(edit, video, canvas, at, &mut items);
         if items.is_empty() {
             return None;
         }
         let scene = edited(canvas, FrameRate::FPS_30, items);
-        let texts = &mut self.texts;
-        let get = |source: &SourceSpec| texts.get(source);
+        let (texts, marks) = (&mut self.texts, &self.marks);
+        let get = |source: &SourceSpec| marks.picture(source).or_else(|| texts.get(source));
         Some(self.compositor.render_over_nothing(&scene, canvas, at, get))
     }
 
@@ -246,11 +366,11 @@ impl VideoDrawer {
             let black = black(&scene, 1.0 - drawn.fade);
             scene.to_mut().items.push(black);
         }
-        let (video, texts) = (video_source(), &mut self.texts);
+        let (video, texts, marks) = (video_source(), &mut self.texts, &self.marks);
         self.compositor
             .render(&scene, drawn.size, at, |source| match *source == video {
                 true => Some(looked.clone()),
-                false => texts.get(source),
+                false => marks.picture(source).or_else(|| texts.get(source)),
             })
     }
 
@@ -280,8 +400,38 @@ impl VideoDrawer {
         }];
         // The time counts in pictures here as it does in the file. The player looks in between, too.
         let at = video.picture_time(ask.at);
+        let places = |size| video.places(edit, size);
+        self.add_marks(edit, video.id, canvas, places, at, &mut items);
         self.add_texts(edit, video.id, canvas, at, &mut items);
         edited(canvas, video.rate(), items)
+    }
+
+    fn add_marks(
+        &mut self,
+        edit: &Edit,
+        video: &str,
+        canvas: CanvasSize,
+        places: impl Fn((u32, u32)) -> Affine,
+        at: Duration,
+        items: &mut Vec<SceneItem>,
+    ) {
+        self.marks.keep(edit, video);
+        for layer in edit.marks_of(video).filter(|mark| mark.is_on(at)) {
+            let made = self.marks.get(layer, places(layer.size), canvas);
+            let Some((picture, (x, y))) = &made.picture else {
+                continue;
+            };
+            let source = SourceSpec::Window {
+                id: SourceId::new(Marks::NAME),
+                title: made.number.to_string(),
+            };
+            let (width, height) = (picture.width() as f32, picture.height() as f32);
+            items.push(SceneItem {
+                id: ItemId::new(format!("{MARK}{}", layer.id)),
+                fit: FitMode::Stretch,
+                ..SceneItem::new(source, *x as f32, *y as f32, width, height)
+            });
+        }
     }
 
     fn add_texts(
@@ -465,17 +615,31 @@ fn patch(
 }
 
 impl Drawn {
-    /// The columns and rows of the result that texts are drawn on, with even edges.
-    fn areas(&self) -> Vec<(Range<usize>, Range<usize>)> {
-        let of = |item: &SceneItem| {
-            let Position { x, y } = item.position;
-            let ItemSize { width, height } = item.size;
+    /// The columns and rows of the result that something is drawn on, with even edges.
+    fn areas(&self, marks: &Marks) -> Vec<(Range<usize>, Range<usize>)> {
+        let of = |[x, y, width, height]: [f32; 4]| {
             (
                 even(x, width, self.scene.canvas.width, self.size.width),
                 even(y, height, self.scene.canvas.height, self.size.height),
             )
         };
-        self.scene.items[1..].iter().map(of).collect()
+        let mut all = Vec::new();
+        for item in &self.scene.items[1..] {
+            let mark = item.id.as_str().strip_prefix(MARK);
+            if let Some(made) = mark.and_then(|id| marks.made.get(id)) {
+                // Within a large one there may be much that nothing is drawn on.
+                all.extend(
+                    made.areas
+                        .iter()
+                        .map(|area| of(area.map(|side| side as f32))),
+                );
+                continue;
+            }
+            let Position { x, y } = item.position;
+            let ItemSize { width, height } = item.size;
+            all.push(of([x, y, width, height]));
+        }
+        all
     }
 }
 

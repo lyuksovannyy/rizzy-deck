@@ -120,8 +120,22 @@ pub struct EditsFile {
 }
 
 impl EditsFile {
-    /// The version of the format that is written now.
-    pub const SCHEMA: u32 = 1;
+    /// The newest version of the format that can be read.
+    pub const SCHEMA: u32 = 2;
+
+    /// The version of the format that is needed for what is in it. One without marks can be read by older versions of
+    /// the program; they would lose the marks of another one without a word.
+    fn needed(&self) -> u32 {
+        let saved = self
+            .versions
+            .iter()
+            .filter_map(|version| version.edit.as_ref());
+        let mut edits = saved.chain([&self.draft]);
+        match edits.any(|edit| !edit.marks.is_empty()) {
+            true => Self::SCHEMA,
+            false => 1,
+        }
+    }
 
     /// The version with this number.
     pub fn version(&self, number: u32) -> Option<&Version> {
@@ -154,7 +168,7 @@ const fn is_zero(value: &u32) -> bool {
 impl Default for EditsFile {
     fn default() -> Self {
         Self {
-            schema: Self::SCHEMA,
+            schema: 1,
             next_version: 2,
             draft: Edit::default(),
             base: None,
@@ -306,7 +320,11 @@ impl TakeStore {
     }
 
     fn write_edits(&self, edits: &EditsFile) -> Result<(), RecorderError> {
-        Ok(fs::save_json(self.folder.join(EDITS_FILE), edits)?)
+        let edits = EditsFile {
+            schema: edits.needed(),
+            ..edits.clone()
+        };
+        Ok(fs::save_json(self.folder.join(EDITS_FILE), &edits)?)
     }
 
     /// Whether the files are still those that were there when this was opened.
@@ -952,7 +970,7 @@ mod tests {
     #[test]
     fn a_damaged_file_is_set_aside_and_a_newer_one_left_alone() {
         let dir = tempfile::tempdir().unwrap();
-        let newer = r#"{"schema": 2, "draft": "in a new way"}"#;
+        let newer = r#"{"schema": 3, "draft": "in a new way"}"#;
         std::fs::write(dir.path().join(EDITS_FILE), newer).unwrap();
         std::fs::write(dir.path().join(VIEW_FILE), r#"{"schema": 1, "tracks": 5}"#).unwrap();
         let opened = TakeStore::open(dir.path(), false);

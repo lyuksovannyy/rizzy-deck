@@ -13,7 +13,7 @@
 
 use super::decode::READING;
 use super::draw::VideoDrawer;
-use super::edit::{Edit, TextLayer, TrackEdit};
+use super::edit::{Edit, TrackEdit, places};
 use super::media::{Halt, PictureInfo};
 use super::single::FileSave;
 use super::take::FILE;
@@ -338,21 +338,21 @@ fn whole_pixel([r, g, b, a]: [u8; 4]) -> Rgba<u8> {
     Rgba([own(r), own(g), own(b), 255])
 }
 
-/// Puts texts, premultiplied BGRA of the same size, onto a picture.
-fn put_on(picture: &mut RgbaImage, texts: &VideoFrame) {
-    let (width, stride) = (texts.width() as usize * 4, texts.stride());
+/// Puts texts and marks, premultiplied BGRA of the same size, onto a picture.
+fn put_on(picture: &mut RgbaImage, over: &VideoFrame) {
+    let (width, stride) = (over.width() as usize * 4, over.stride());
     for (y, row) in picture.rows_mut().enumerate() {
-        let texts = &texts.data()[y * stride..][..width];
-        for (pixel, text) in row.zip(texts.as_chunks::<4>().0) {
-            let [b, g, r, a] = *text;
+        let over = &over.data()[y * stride..][..width];
+        for (pixel, new) in row.zip(over.as_chunks::<4>().0) {
+            let [b, g, r, a] = *new;
             if a == 0 {
                 continue;
             }
             // What is there or not has the same colors premultiplied.
             let below = pixel.0;
             let left = 255 - u32::from(a);
-            let mix = |text: u8, below: u8| {
-                (u32::from(text) + (u32::from(below) * left + 127) / 255).min(255) as u8
+            let mix = |new: u8, below: u8| {
+                (u32::from(new) + (u32::from(below) * left + 127) / 255).min(255) as u8
             };
             *pixel = whole_pixel([
                 mix(r, below[0]),
@@ -425,9 +425,12 @@ fn write(
     let hundredths =
         |time: Duration| u32::try_from((time.as_millis() + 5) / 10).unwrap_or(u32::MAX);
     let range = hundredths(range.start)..hundredths(range.end);
-    let texts: Vec<&TextLayer> = job.edit.texts_of(FILE).collect();
     let step = step_of(&seen);
-    let ends = texts.iter().flat_map(|text| [text.start_ms, text.end_ms]);
+    let texts = job.edit.texts_of(FILE);
+    let marks = job.edit.marks_of(FILE);
+    let ends = (texts.flat_map(|text| [Some(text.start_ms), Some(text.end_ms)]))
+        .chain(marks.flat_map(|mark| [mark.start_ms, mark.end_ms]))
+        .flatten();
     let cuts: Vec<u32> = ends.map(|at| cut_of(at, step)).collect();
     let pieces = pieces(&times, &seen, &range, &cuts);
     let Some(last) = pieces.last().map(|piece| piece.picture) else {
@@ -453,7 +456,14 @@ fn write(
             // Before what is kept.
             return Ok(index < last);
         }
-        let canvas = canvas(&track, picture.width(), picture.height());
+        let (width, height) = picture.dimensions();
+        let canvas = canvas(&track, width, height);
+        let (columns, rows) = kept(&track.crop, width, height);
+        let left_over = CanvasSize::new(columns.end - columns.start, rows.end - rows.start);
+        let places = |size| {
+            let whole = CanvasSize::new(width, height);
+            places(size, whole, (columns.start, rows.start, left_over), &track)
+        };
         let mut picture = moved(picture, &track);
         for pixel in picture.pixels_mut().filter(|pixel| pixel.0[3] == 0) {
             *pixel = CLEAR;
@@ -463,8 +473,9 @@ fn write(
             let mut picture = picture.clone();
             // As it is seen in the player, where every picture begins on a step.
             let at = Duration::from_millis(u64::from(piece.at) * 10);
-            if let Some(texts) = drawer.draw_texts(&job.edit, FILE, canvas, at) {
-                put_on(&mut picture, &texts);
+            let over = drawer.draw_over_nothing(&job.edit, FILE, canvas, places, at);
+            if let Some(over) = over {
+                put_on(&mut picture, &over);
             }
             let picture = made_as_large(picture, size);
             let new = match &mut new {

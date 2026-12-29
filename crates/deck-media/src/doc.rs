@@ -118,9 +118,12 @@ impl FileEdit {
 
     /// The oldest form of a document in which this can be. A program that does not know covers would leave them out,
     /// and show what is below.
-    const fn schema(&self) -> u32 {
+    fn schema(&self) -> u32 {
         match self {
+            // One that does not know fills would draw without them, and leave them out.
+            Self::Picture(edit) if edit.marks.iter().any(|mark| mark.fill.is_some()) => 3,
             Self::Picture(edit) if edit.covers.is_empty() && edit.marks.is_empty() => 1,
+            Self::Timed(edit) if !edit.marks.is_empty() => 3,
             Self::Picture(_) | Self::Timed(_) => 2,
         }
     }
@@ -166,7 +169,7 @@ pub struct EditDoc {
 
 impl EditDoc {
     /// The newest form that this program knows.
-    pub const SCHEMA: u32 = 2;
+    pub const SCHEMA: u32 = 3;
     /// The number of the first version.
     pub const FIRST: u32 = 2;
 
@@ -344,5 +347,36 @@ mod tests {
         let read: EditDoc = serde_json::from_str(&text).unwrap();
         assert_eq!(read, doc);
         assert_eq!(read.draft, Some(FileEdit::Timed(edit)));
+    }
+
+    #[test]
+    fn a_fill_is_only_read_by_who_knows_it() {
+        use crate::edit::{Fill, Frame, Mark, Shape};
+        // As it was written before there were fills.
+        let old = r##"{ "shape": { "rectangle": { "center": [5.0, 5.0], "size": [4.0, 4.0] } },
+            "color": "#ff0000", "width": 2.0 }"##;
+        let mut mark: Mark = serde_json::from_str(old).unwrap();
+        let frame = Frame {
+            center: (5.0, 5.0),
+            size: (4.0, 4.0),
+            tilt: 0.0,
+        };
+        assert_eq!((&mark.shape, mark.fill), (&Shape::Rectangle(frame), None));
+        assert!(!serde_json::to_string(&mark).unwrap().contains("fill"));
+        let form = |mark: &Mark| {
+            let edit = PictureEdit {
+                marks: vec![mark.clone()],
+                ..PictureEdit::default()
+            };
+            FileEdit::Picture(edit).schema()
+        };
+        assert_eq!(form(&mark), 2);
+        mark.fill = Some(Fill {
+            color: mark.color,
+            opacity: 0.5,
+        });
+        assert_eq!(form(&mark), 3);
+        let text = serde_json::to_string(&mark).unwrap();
+        assert_eq!(serde_json::from_str::<Mark>(&text).unwrap(), mark);
     }
 }

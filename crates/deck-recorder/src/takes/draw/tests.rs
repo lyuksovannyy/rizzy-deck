@@ -1,4 +1,5 @@
 use super::*;
+use crate::drawing::{Fill, Frame, Mark, Shape};
 use crate::pacing::FrameRate;
 use crate::takes::media::PictureInfo;
 use deck_core::media::PixelFormat;
@@ -417,4 +418,141 @@ fn turning_and_mirroring_are_about_what_is_seen() {
     track.turn_by(1);
     track.flip();
     assert_eq!((track.turn, track.is_flipped), (3, false));
+}
+
+/// A filled red rectangle on a video of this size, from one corner to the other.
+fn patch_of(size: CanvasSize, from: (f32, f32), to: (f32, f32)) -> MarkLayer {
+    let frame = Frame {
+        center: (f32::midpoint(from.0, to.0), f32::midpoint(from.1, to.1)),
+        size: (to.0 - from.0, to.1 - from.1),
+        tilt: 0.0,
+    };
+    let red = Rgb::new(255, 0, 0);
+    let mark = Mark {
+        shape: Shape::Rectangle(frame),
+        color: red,
+        width: 2.0,
+        fill: Some(Fill {
+            color: red,
+            opacity: 1.0,
+        }),
+    };
+    MarkLayer::new("Game", (size.width, size.height), mark)
+}
+
+fn is_red(picture: &VideoFrame, x: u32, y: u32) -> bool {
+    let row = picture.rows(0).nth(y as usize).unwrap();
+    let pixel = &row[x as usize * 4..][..4];
+    pixel[2] > 200 && pixel[1] < 60
+}
+
+#[test]
+fn a_mark_stays_on_what_it_is_about() {
+    let own = CanvasSize::new(640, 360);
+    let mark = patch_of(own, (100.0, 60.0), (140.0, 80.0));
+    let of = |edit: &Edit, size: Option<CanvasSize>| {
+        let canvas = video(own).canvas(edit);
+        let ask = DrawAsk {
+            video: video(own),
+            ..ask(edit, size.unwrap_or(canvas), SECOND)
+        };
+        let shown = VideoDrawer::new().draw(&ask, &gray(own)).unwrap();
+        let bytes = VideoDrawer::new().draw_nv12(&ask, &gray(own));
+        let CanvasSize { width, height } = ask.size;
+        let saved = VideoFrame::packed(width, height, PixelFormat::Nv12, bytes, SECOND).unwrap();
+        let (_, mean) = difference(&shown, &saved);
+        assert!(mean < 1.0, "{mean}");
+        shown
+    };
+    let mut edit = Edit {
+        marks: vec![mark],
+        ..Edit::default()
+    };
+    // The middle of it, and a place beside it.
+    let check = |edit: &Edit, (x, y): (u32, u32), beside: (u32, u32)| {
+        let picture = of(edit, None);
+        assert!(is_red(&picture, x, y), "{:?}", edit.tracks);
+        assert!(!is_red(&picture, beside.0, beside.1), "{:?}", edit.tracks);
+    };
+    check(&edit, (120, 70), (120, 100));
+    // 64 columns and 36 rows are cut off.
+    edit.change_track("Game", |track| {
+        (track.crop.left, track.crop.top) = (0.1, 0.1);
+    });
+    check(&edit, (56, 34), (120, 70));
+    // 576 by 324 is left, which is mirrored and turned as it is seen.
+    edit.change_track("Game", TrackEdit::flip);
+    check(&edit, (576 - 56, 34), (56, 34));
+    edit.change_track("Game", |track| track.turn_by(1));
+    check(&edit, (324 - 34, 576 - 56), (34, 56));
+    edit.change_track("Game", |track| track.turn_by(1));
+    check(&edit, (56, 324 - 34), (576 - 56, 34));
+    edit.change_track("Game", |track| track.turn_by(1));
+    check(&edit, (34, 56), (324 - 34, 576 - 56));
+    // Made smaller, it is as much smaller.
+    let small = of(&edit, Some(CanvasSize::new(162, 288)));
+    assert!(is_red(&small, 17, 28) && !is_red(&small, 40, 28));
+    // Drawn on a video of twice the size, as a later file of the same source may have.
+    let mut edit = Edit::default();
+    let double = CanvasSize::new(1280, 720);
+    edit.marks = vec![patch_of(double, (200.0, 120.0), (280.0, 160.0))];
+    check(&edit, (120, 70), (200, 120));
+}
+
+#[test]
+fn an_encoder_gets_every_pixel_beside_a_mark_as_it_was() {
+    let size = CanvasSize::new(640, 360);
+    let mut layer = patch_of(size, (100.0, 60.0), (500.0, 300.0));
+    // Only its line.
+    layer.mark.fill = None;
+    let edit = Edit {
+        marks: vec![layer],
+        ..Edit::default()
+    };
+    let noise = noise(size);
+    let ask = DrawAsk {
+        video: video(size),
+        ..ask(&edit, size, SECOND)
+    };
+    let out = VideoDrawer::new().draw_nv12(&ask, &noise);
+    let is_same = |x: usize, y: usize| out[y * 640 + x] == noise.data()[y * 640 + x];
+    assert!(
+        (150..450).all(|x| (110..250).all(|y| is_same(x, y))),
+        "its middle"
+    );
+    assert!((0..640).all(|x| (0..50).chain(320..360).all(|y| is_same(x, y))));
+    assert!((60..300).any(|y| !is_same(100, y)));
+}
+
+#[test]
+fn a_mark_comes_and_goes() {
+    let own = CanvasSize::new(640, 360);
+    let mut edit = Edit {
+        marks: vec![patch_of(own, (100.0, 60.0), (140.0, 80.0))],
+        ..Edit::default()
+    };
+    let mut drawer = VideoDrawer::new();
+    let picture = gray(own);
+    let mut is_there = |edit: &Edit, at: Duration| {
+        let ask = DrawAsk {
+            video: video(own),
+            ..ask(edit, own, at)
+        };
+        let shown = drawer.draw(&ask, &picture);
+        shown.map(|shown| is_red(&shown, 120, 70))
+    };
+    assert_eq!(is_there(&edit, Duration::ZERO), Some(true));
+    assert_eq!(is_there(&edit, 9 * SECOND), None, "nothing is new");
+    (edit.marks[0].start_ms, edit.marks[0].end_ms) = (Some(2000), Some(4000));
+    assert_eq!(is_there(&edit, SECOND), Some(false));
+    assert_eq!(is_there(&edit, 2 * SECOND), Some(true));
+    assert_eq!(is_there(&edit, 4 * SECOND), Some(false));
+    let is_drawn_on = |edit: &Edit, from: u32, to: u32| {
+        edit.is_drawn_on("Game", &(from * SECOND..to * SECOND), 9 * SECOND)
+    };
+    assert!(!is_drawn_on(&edit, 0, 2) && is_drawn_on(&edit, 0, 3) && !is_drawn_on(&edit, 4, 9));
+    // Another color is another picture, also at the same place.
+    is_there(&edit, 3 * SECOND);
+    edit.marks[0].mark.fill = None;
+    assert_eq!(is_there(&edit, 3 * SECOND), Some(false));
 }

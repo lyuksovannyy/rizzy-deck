@@ -8,6 +8,7 @@
 
 use super::media::PictureInfo;
 use crate::builtin::letter_size;
+use crate::drawing::{Affine, Mark};
 use crate::pacing::FrameRate;
 use crate::scene::{CanvasSize, Crop, TextAlign, TextSource};
 use deck_core::color::Rgb;
@@ -50,6 +51,9 @@ pub struct Edit {
     /// The texts of all videos, from the bottom to the top.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub texts: Vec<TextLayer>,
+    /// What is drawn on all videos, from the bottom to the top. All of it is below the texts.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub marks: Vec<MarkLayer>,
     /// How long every video comes up from black, and every sound from silence.
     pub fade_in_ms: u32,
     /// The same at the end.
@@ -154,6 +158,28 @@ pub struct TextLayer {
     pub end_ms: u64,
 }
 
+/// Something that is drawn on a video.
+///
+/// Its places are in pixels of the video as it was recorded, before cropping and turning. So it stays on what it is
+/// about, whatever is changed afterwards.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MarkLayer {
+    /// Its id, different for every one of the edit.
+    pub id: String,
+    /// The id of the video it is on, as in [`TextLayer::tile`].
+    pub tile: String,
+    /// The size of the video whose pixels its places count.
+    pub size: (u32, u32),
+    /// What it is, and where.
+    pub mark: Mark,
+    /// When it appears; `None` if it is there from the beginning, wherever that is cut to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_ms: Option<u64>,
+    /// When it goes; `None` if it stays to the end.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_ms: Option<u64>,
+}
+
 impl Edit {
     /// The changes to a video or sound.
     pub fn track(&self, id: &str) -> TrackEdit {
@@ -219,15 +245,25 @@ impl Edit {
         own.filter(|text| !text.text.trim().is_empty())
     }
 
+    /// What is drawn on a video, from the bottom to the top.
+    pub fn marks_of(&self, video: &str) -> impl Iterator<Item = &MarkLayer> {
+        self.marks.iter().filter(move |mark| mark.tile == video)
+    }
+
     /// Whether anything of a video looks different within this time of a take of this length, so that its pictures
     /// cannot be copied.
     pub fn is_drawn_on(&self, video: &str, range: &Range<Duration>, length: Duration) -> bool {
         let track = self.track(video);
-        let has_text = self.texts_of(video).any(|text| {
-            let end = Duration::from_millis(text.end_ms).min(range.end);
-            Duration::from_millis(text.start_ms).max(range.start) < end
-        });
-        has_text || !track.is_seen_as_recorded() || self.fades(length).is_within(range)
+        let is_within = |start: u64, end: Option<u64>| {
+            let end = end.map_or(range.end, |end| Duration::from_millis(end).min(range.end));
+            Duration::from_millis(start).max(range.start) < end
+        };
+        let mut texts = self.texts_of(video);
+        let mut marks = self.marks_of(video);
+        texts.any(|text| is_within(text.start_ms, Some(text.end_ms)))
+            || marks.any(|mark| is_within(mark.start_ms.unwrap_or(0), mark.end_ms))
+            || !track.is_seen_as_recorded()
+            || self.fades(length).is_within(range)
     }
 
     /// Whether anything of a sound is different within this time, likewise.
@@ -423,6 +459,18 @@ impl EditedVideo<'_> {
         }
     }
 
+    /// Where the places of something that is drawn on it are on its [canvas](Self::canvas). They are counted in pixels
+    /// of a video of this size.
+    pub fn places(&self, edit: &Edit, size: (u32, u32)) -> Affine {
+        let (whole, kept) = (self.whole(), self.kept(edit));
+        places(
+            size,
+            whole,
+            (kept.x, kept.y, kept.size),
+            &edit.track(self.id),
+        )
+    }
+
     /// Pictures per second.
     pub fn rate(&self) -> FrameRate {
         self.picture.fps.unwrap_or(FrameRate::FPS_60)
@@ -431,6 +479,65 @@ impl EditedVideo<'_> {
     /// When the picture begins that is on at this time.
     pub fn picture_time(&self, at: Duration) -> Duration {
         self.rate().time_of(self.rate().index_at(at))
+    }
+}
+
+/// Where the pixels of a video of this `size` go when it is made as large as `whole`, and what is left of that after
+/// cropping is flipped and turned.
+pub(super) fn places(
+    size: (u32, u32),
+    whole: CanvasSize,
+    (left, top, kept): (u32, u32, CanvasSize),
+    track: &TrackEdit,
+) -> Affine {
+    let share = |whole: u32, size: u32| f64::from(whole) / f64::from(size.max(1));
+    let (across, down) = (share(whole.width, size.0), share(whole.height, size.1));
+    let (width, height) = (f64::from(kept.width), f64::from(kept.height));
+    Affine::of(|(x, y)| {
+        let (x, y) = (x * across - f64::from(left), y * down - f64::from(top));
+        let x = if track.is_flipped { width - x } else { x };
+        match track.turn % 4 {
+            1 => (height - y, x),
+            2 => (width - x, height - y),
+            3 => (y, width - x),
+            _ => (x, y),
+        }
+    })
+}
+
+impl MarkLayer {
+    /// A new one on a video of this size, from the beginning to the end.
+    pub fn new(video: &str, size: (u32, u32), mark: Mark) -> Self {
+        Self {
+            id: crate::scene::new_id("mark"),
+            tile: video.to_owned(),
+            size,
+            mark,
+            start_ms: None,
+            end_ms: None,
+        }
+    }
+
+    /// The same as another one.
+    #[must_use]
+    pub fn copied(&self) -> Self {
+        Self {
+            id: crate::scene::new_id("mark"),
+            ..self.clone()
+        }
+    }
+
+    /// Whether it is on in the picture that begins at this time.
+    pub fn is_on(&self, picture: Duration) -> bool {
+        let at = millis(picture);
+        self.start_ms.is_none_or(|start| start <= at) && self.end_ms.is_none_or(|end| at < end)
+    }
+
+    /// When it is on in a take of this length.
+    pub fn time(&self, length: Duration) -> Range<Duration> {
+        let start = self.start_ms.map_or(Duration::ZERO, Duration::from_millis);
+        let end = self.end_ms.map_or(length, Duration::from_millis);
+        start.min(length)..end.min(length).max(start.min(length))
     }
 }
 

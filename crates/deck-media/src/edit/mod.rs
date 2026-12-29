@@ -15,18 +15,15 @@ mod marks;
 mod render;
 
 pub use cover::Cover;
-pub use geometry::{Affine, Geometry, MOST_SIDE, MOST_STRAIGHTEN};
+pub use geometry::{Geometry, MOST_SIDE, MOST_STRAIGHTEN};
 pub use look::Look;
-pub use marks::{Frame, LEAST_LETTERS, Mark, Shape, Words};
+pub use marks::{Affine, Fill, Frame, LEAST_LETTERS, Mark, Place, Shape, Words};
 pub use render::{Part, halved, render};
 
 use serde::{Deserialize, Serialize};
 
 /// The most pixels of a picture that is edited. There have to be several copies of it at once.
 pub const MOST_EDITED: u64 = 100_000_000;
-
-/// A place in a picture, in its pixels.
-pub type Place = (f32, f32);
 
 /// Everything that is changed about a picture.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
