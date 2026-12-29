@@ -3,7 +3,7 @@
 use super::failure::is_temporary;
 use super::{DeviceMap, State};
 use crate::config::{DeckDevice, RoutingConfig};
-use crate::device::{VirtualCable, VirtualDevice, detect_cables};
+use crate::device::{VirtualCable, VirtualDevice};
 use crate::error::RoutingError;
 use crate::graph::{Direction, Graph, Node, NodeId};
 use crate::rules::DeviceRef;
@@ -107,7 +107,7 @@ impl Cables {
             .chain([&config.stream_endpoint])
             .filter_map(|name| named(Direction::Playback, name))
             .collect();
-        let mut free = detect_cables(graph);
+        let mut free = config.cables(graph);
         free.retain(|c| c.is_usable() && c.sink.is_some_and(|s| !taken.contains(&s)));
         let sink = named(Direction::Playback, &config.microphone_sink);
         let source = named(Direction::Recording, &config.microphone_source);
@@ -149,7 +149,7 @@ pub(super) fn spare_cables(graph: &Graph, config: &RoutingConfig) -> Vec<Virtual
                 .filter_map(|c| c.sink),
         )
         .collect();
-    let mut spare = detect_cables(graph);
+    let mut spare = config.cables(graph);
     spare.retain(|c| c.is_usable() && c.sink.is_some_and(|sink| !taken.contains(&sink)));
     spare
 }

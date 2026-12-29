@@ -269,12 +269,17 @@ impl Takeover {
 
     /// The microphone to record: the chosen one, or while that is unplugged and may be replaced,
     /// another one.
-    fn inherited(&self, graph: &Graph, ours: &Node, may_replace: bool) -> Option<RealMicrophone> {
+    fn inherited(
+        &self,
+        graph: &Graph,
+        ours: &Node,
+        config: &RoutingConfig,
+    ) -> Option<RealMicrophone> {
         let (name, label) = self.chosen.clone().unzip();
         let node = name.as_ref().and_then(|name| real(graph, ours, name));
         let node = node.or_else(|| {
-            let is_free = may_replace || name.is_none();
-            best(graph, Direction::Recording, &ours.name).filter(|_| is_free)
+            let is_free = config.follow_system_microphone || name.is_none();
+            best(graph, Direction::Recording, &ours.name, config).filter(|_| is_free)
         });
         match node {
             Some(node) => Some(RealMicrophone {
@@ -315,11 +320,24 @@ fn real<'a>(graph: &'a Graph, ours: &Node, name: &str) -> Option<&'a Node> {
     sources.find(|n| n.name == name && is_foreign(n, &ours.name))
 }
 
+/// Tells which devices have no hardware behind them.
+fn virtual_in(graph: &Graph, config: &RoutingConfig) -> impl Fn(&Node) -> bool + use<> {
+    let cables = config.cables(graph);
+    move |node| node.is_virtual || cables.iter().any(|cable| cable.has_end(node.id))
+}
+
 /// The device that a system would probably choose by itself, without `ours`.
-fn best<'a>(graph: &'a Graph, direction: Direction, ours: &str) -> Option<&'a Node> {
+/// The ends of cables that the user has marked are no better than those of known ones.
+pub(super) fn best<'a>(
+    graph: &'a Graph,
+    direction: Direction,
+    ours: &str,
+    config: &RoutingConfig,
+) -> Option<&'a Node> {
+    let is_virtual = virtual_in(graph, config);
     let devices = graph.devices(direction).filter(|n| is_foreign(n, ours));
     // The first of equals.
-    devices.min_by_key(|n| (n.is_virtual, std::cmp::Reverse(n.priority), n.id))
+    devices.min_by_key(|n| (is_virtual(n), std::cmp::Reverse(n.priority), n.id))
 }
 
 /// The nodes that are recorded for the deck's microphone, as far as they are there.
@@ -329,10 +347,9 @@ fn recorded<'a>(
     config: &RoutingConfig,
     state: &State,
 ) -> Vec<&'a Node> {
-    let may_replace = config.follow_system_microphone;
     let inherited = || {
         // Until one is chosen it is the default, whatever that is.
-        let inherited = state.takeover.inherited(graph, ours, may_replace);
+        let inherited = state.takeover.inherited(graph, ours, config);
         let default = graph.default_device(Direction::Recording);
         let default = default.filter(|node| is_foreign(node, &ours.name));
         match &state.takeover.chosen {
@@ -456,7 +473,7 @@ impl Inner {
                 let node = fixed
                     .and_then(|name| real(&graph, ours, name))
                     .or_else(|| real(&graph, ours, user))
-                    .or_else(|| best(&graph, direction, &ours.name))
+                    .or_else(|| best(&graph, direction, &ours.name, config))
                     .cloned();
                 state.takeover.chosen = None;
                 match (node, fixed) {
@@ -571,8 +588,7 @@ impl Inner {
         let direction = Direction::Recording;
         let ours = resolve(graph, config, state, &DeviceRef::Microphone, direction)?;
         let ours = graph.node(ours)?;
-        let may_replace = config.follow_system_microphone;
-        let inherited = state.takeover.inherited(graph, ours, may_replace);
+        let inherited = state.takeover.inherited(graph, ours, config);
         Some(inherited.and_then(|m| Some(real(graph, ours, &m.name)?.id)))
     }
 
@@ -749,8 +765,7 @@ impl Inner {
         let Some(now) = muted(ours) else {
             return true;
         };
-        let may_replace = config.follow_system_microphone;
-        let inherited = state.takeover.inherited(graph, ours, may_replace);
+        let inherited = state.takeover.inherited(graph, ours, config);
         let real = inherited.and_then(|m| real(graph, ours, &m.name));
         let real = real.and_then(|real| Some((real, muted(real)?)));
         let mirrors = self.lets_sounds_through(config, &state.devices);
@@ -902,7 +917,8 @@ impl Inner {
         let ours = devices().find(|n| n.name == saved.set);
         let previous = saved.previous.as_ref();
         let next = previous.and_then(|name| devices().find(|n| n.name == *name));
-        let next = next.or_else(|| best(&graph, Direction::Recording, &saved.set));
+        let config = self.config();
+        let next = next.or_else(|| best(&graph, Direction::Recording, &saved.set, &config));
         if let Some(next) = next
             && ours.is_some_and(is_muted)
             && !is_muted(next)
@@ -943,7 +959,8 @@ impl Inner {
             && !is_first
             && config.follow_system_microphone
         {
-            let is_new = |n: &&&Node| !takeover.known.contains(&n.name) && !n.is_virtual;
+            let is_virtual = virtual_in(graph, config);
+            let is_new = |n: &&&Node| !takeover.known.contains(&n.name) && !is_virtual(n);
             let new = sources.iter().filter(is_new).max_by_key(|n| n.priority);
             if let Some(new) = new.filter(|n| n.priority > current.priority) {
                 log::info!("{} is the microphone from now on", new.label());
@@ -976,7 +993,8 @@ impl Inner {
         match result {
             // Systems that always have a chosen device cannot go back to one that is gone.
             Err(RoutingError::NotFound(_) | RoutingError::Invalid(_)) if node.is_none() => {
-                match best(&graph, direction, &saved.set) {
+                let config = self.config();
+                match best(&graph, direction, &saved.set, &config) {
                     Some(next) => self.backend.set_default(direction, Some(&next.name)),
                     None => Ok(()),
                 }
@@ -1117,13 +1135,12 @@ impl Inner {
             return new(MicrophoneState::Waiting);
         }
         let is_default = graph.defaults.get(direction) == Some(&ours.name);
-        let may_replace = config.follow_system_microphone;
         SystemMicrophone {
             state: match is_default && state.takeover.trial.is_none() {
                 true => MicrophoneState::Active,
                 false => MicrophoneState::Waiting,
             },
-            inherited: state.takeover.inherited(graph, ours, may_replace),
+            inherited: state.takeover.inherited(graph, ours, config),
             direct: self.direct_recorders(graph, ours, state),
         }
     }

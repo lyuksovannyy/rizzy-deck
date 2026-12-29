@@ -69,7 +69,7 @@ fn waits(router: &Router, id: &str) -> bool {
 }
 
 /// The names of what a node is linked to.
-fn after(fake: &Fake, node: &str) -> BTreeSet<String> {
+pub(super) fn after(fake: &Fake, node: &str) -> BTreeSet<String> {
     let graph = fake.live.get();
     let links = graph.links.iter();
     let links = links.filter(|link| graph.nodes[&link.output_node].name == node);

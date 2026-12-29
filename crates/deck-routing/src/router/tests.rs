@@ -1745,6 +1745,7 @@ fn private_sinks_serve_the_channels_and_cables_the_rest() {
     assert_eq!(stream.map(|node| node.id), Some(cable));
 }
 
+mod cables;
 mod microphone;
 // Muting the user and not the sounds.
 mod mute;

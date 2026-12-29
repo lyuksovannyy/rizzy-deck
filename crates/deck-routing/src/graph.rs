@@ -1,6 +1,7 @@
 //! A platform-neutral picture of the audio graph.
 
 use crate::ownership::OwnerTag;
+use deck_core::media::AudioFormat;
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -172,6 +173,10 @@ pub struct Node {
     /// How much the system prefers a device as the default while the user has not chosen one; the
     /// highest wins. 0 where the system does not tell.
     pub priority: i64,
+    /// The format a device runs in, where the system tells it with the device (Windows).
+    pub format: Option<AudioFormat>,
+    /// The version of a cable's driver, where the system tells it (Windows): "3.5.2.0".
+    pub driver_version: Option<String>,
 }
 
 impl Node {
@@ -196,6 +201,8 @@ impl Node {
             target: None,
             owner: None,
             priority: 0,
+            format: None,
+            driver_version: None,
         }
     }
 

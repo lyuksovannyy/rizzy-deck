@@ -43,7 +43,7 @@
 //! | | Linux (PipeWire) | Windows 10 and 11 | macOS |
 //! |---|---|---|---|
 //! | Status | main target, run and tested | written in full, not run on this OS yet | written in full, not run on this OS yet |
-//! | Virtual devices | yes | needs a driver: an installed VB-CABLE, VoiceMeeter or similar is used | mixer channels through process taps (14.6); a microphone or an output for others needs a driver: BlackHole or similar is used; aggregate and multi-output devices can be created |
+//! | Virtual devices | yes | needs a driver: installed cables such as VB-CABLE are used by themselves, and any other pair of an output and an input that the user marks ([`CablePair`]) | mixer channels through process taps (14.6); a microphone or an output for others needs a driver: BlackHole or similar is used; aggregate and multi-output devices can be created |
 //! | Move applications | each stream | each process, through an undocumented interface | each process, into mixer channels (14.6) |
 //! | What an application starts | by its sandbox, parents, environment and folder | by its parents and folder | by its folder, bundle id and parents |
 //! | Links, copies | yes | no | no |
@@ -52,6 +52,10 @@
 //! | Device volume | 0 to 200 % | 0 to 100 % | 0 to 100 %, where the device has one |
 //! | Default devices | yes, restored on exit | yes, through an undocumented interface | yes |
 //! | Changes | as they happen | polled | polled |
+//!
+//! VoiceMeeter is recognized and never chosen by itself: its devices carry sound only while VoiceMeeter
+//! runs, and its own settings decide what is heard where. Whoever has set that up marks its output and
+//! input as a cable.
 //!
 //! The modules of the backends say how each works and why. On any other system [`open_backend`]
 //! returns an `Unsupported` error.
@@ -103,13 +107,13 @@ pub mod macos;
 pub mod windows;
 
 pub use backend::{GraphEvent, MoveOutcome, RoutingBackend, open_backend};
-pub use config::{ChannelConfig, DeckDevice, RoutingConfig};
+pub use config::{ChannelConfig, DeckDevice, MissingCables, RoutingConfig};
 pub use defaults::{
     ActiveDefault, DefaultRule, DefaultRules, default_rule, default_rules, is_browser,
 };
 pub use device::{
-    AggregateSpec, Capabilities, DeviceSpec, VirtualCable, VirtualDevice, VirtualProduct,
-    detect_cables, virtual_product,
+    AggregateSpec, CablePair, Capabilities, DeviceSpec, VirtualCable, VirtualDevice,
+    VirtualProduct, detect_cables, virtual_product,
 };
 pub use error::{Result, RoutingError};
 pub use family::{

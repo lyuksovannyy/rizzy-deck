@@ -4,8 +4,8 @@ use super::{
     APP_MICROPHONE, AppRef, AudioRoute, CarryEffects, CarryInput, CarryJob, DeckSound, MixerEnd,
     RouteDestination, RouteDevice, RouteMaster, RouteSource, devices, own_sound,
 };
-use crate::config::{DeckDevice, RoutingConfig};
-use crate::device::{Capabilities, VirtualCable, detect_cables};
+use crate::config::{DeckDevice, MissingCables, RoutingConfig};
+use crate::device::{Capabilities, VirtualCable};
 use crate::error::RoutingError;
 use crate::graph::{Direction, Graph, Link, Node, NodeClass, NodeId, Port, PortDirection, PortId};
 use crate::rules::{DeviceRef, PlannedRoute, RouteMode, is_routable};
@@ -167,7 +167,7 @@ impl Ways {
                 ways.add(Place::Node(input), Place::Node(output));
             }
         }
-        for cable in detect_cables(graph) {
+        for cable in world.config.cables(graph) {
             if let (Some(sink), Some(source)) = (cable.sink, cable.source) {
                 ways.add(Place::Node(sink), recorded(graph, source));
             }
@@ -920,8 +920,9 @@ impl Planner<'_> {
 
     /// Windows and macOS: this program records the source and plays it to the destination.
     fn by_job(&mut self, route: &AudioRoute, source: &End) -> Result<Need, Stop> {
-        let capabilities = self.world.capabilities;
-        let graph = self.world.graph;
+        let world = self.world;
+        let capabilities = world.capabilities;
+        let graph = world.graph;
         let name_of = |id: NodeId| graph.node(id).map(|n| n.name.clone()).unwrap_or_default();
         let mut need = Need::default();
         let mut inputs = Vec::new();
@@ -937,10 +938,12 @@ impl Planner<'_> {
             RouteDestination::Microphone { name } => {
                 let user = route.destination.microphone().unwrap_or_default();
                 let cable = self.cable(&user, Some(name));
-                let cable = cable.ok_or_else(|| no_cable("a virtual microphone"))?;
+                let cable = cable.ok_or_else(|| no_cable(world, "a virtual microphone"))?;
                 need.destinations = cable.source.into_iter().collect();
                 need.microphone = Some(cable.description.clone());
-                cable.sink.ok_or_else(|| no_cable("a virtual microphone"))?
+                cable
+                    .sink
+                    .ok_or_else(|| no_cable(world, "a virtual microphone"))?
             }
             RouteDestination::App {
                 app,
@@ -957,9 +960,9 @@ impl Planner<'_> {
                 let user = format!("{APP_MICROPHONE}{}", app.key());
                 let cable = self.cable(&user, None);
                 let what = "sending a sound to an application";
-                let cable = cable.ok_or_else(|| no_cable(what))?;
+                let cable = cable.ok_or_else(|| no_cable(world, what))?;
                 let ends = cable.sink.zip(cable.source);
-                let (sink, microphone) = ends.ok_or_else(|| no_cable(what))?;
+                let (sink, microphone) = ends.ok_or_else(|| no_cable(world, what))?;
                 for stream in &listeners {
                     if self.takes(*stream, microphone) {
                         need.moves.push(PlannedRoute {
@@ -1030,7 +1033,7 @@ impl Planner<'_> {
                     }
                     let aside = self.cable(&format!("aside:{}", route.id), None);
                     let aside = aside.and_then(|cable| cable.sink);
-                    let aside = aside.ok_or_else(|| no_cable(what))?;
+                    let aside = aside.ok_or_else(|| no_cable(world, what))?;
                     for stream in &source.nodes {
                         if self.takes(*stream, aside) {
                             need.moves.push(PlannedRoute {
@@ -1084,15 +1087,19 @@ fn both(first: Option<String>, second: Option<String>) -> Option<String> {
 }
 
 /// The error where a driver is missing that makes virtual devices.
-fn no_cable(what: &str) -> RoutingError {
+fn no_cable(world: &World<'_>, what: &str) -> RoutingError {
+    if let Some(missing) = (world.config).missing_cables(world.graph, world.capabilities) {
+        let hint = format!("{missing} {}", MissingCables::CHOICES);
+        return RoutingError::unsupported(what, hint);
+    }
     let hint = if cfg!(target_os = "macos") {
         "macOS needs a driver for this: install BlackHole (brew install blackhole-2ch). Rizzy Deck's \
          own microphone and stream output use one each, so install blackhole-16ch or blackhole-64ch \
          as well, or switch these off in the routing settings"
     } else {
-        "Windows needs a driver for this: install VB-CABLE from https://vb-audio.com/Cable/. Rizzy \
-         Deck's own microphone and stream output use one cable each, so install the A+B pack as \
-         well, or switch these off in the routing settings"
+        "Windows needs a virtual cable for this that nothing else uses. VB-CABLE is one, and its packs \
+         A+B and C+D add two each (https://vb-audio.com/Cable/). You can also mark the output and the \
+         input of another product as a cable under App Router, Apps"
     };
     RoutingError::unsupported(what, hint)
 }

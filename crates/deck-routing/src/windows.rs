@@ -5,11 +5,18 @@
 //!
 //! An audio endpoint on Windows comes from a kernel driver, and drivers must be signed by
 //! Microsoft. A program cannot create one, so [`create_device`](RoutingBackend::create_device) is
-//! `Unsupported` and says what to install. Installed virtual devices (VB-CABLE, VoiceMeeter, Steam
-//! Streaming, Elgato Wave Link and others) are found by [`detect_cables`](crate::detect_cables), and
-//! the [`Router`](crate::Router) uses one as the deck's microphone: the mixer plays into its output
+//! `Unsupported` and says what to install. Installed cables (VB-CABLE with its packs A+B
+//! and C+D, Hi-Fi Cable, Steam Streaming, Virtual Audio Cable) are found by their names, and an output and
+//! an input of any other product when the user marks them as a cable
+//! ([`RoutingConfig::cables`](crate::RoutingConfig::cables)). VoiceMeeter, Elgato Wave Link and others that
+//! need their own application are recognized, but used only when they are marked. The
+//! [`Router`](crate::Router) uses one cable as the deck's microphone: the mixer plays into its output
 //! ("CABLE Input") and applications record from its input ("CABLE Output"). A second cable becomes
-//! the stream output. Channels use the devices chosen in the settings.
+//! the stream output, and routes take what is left. Channels use the devices chosen in the settings.
+//!
+//! A cable whose ends run in different formats, or not in that of the mixer, converts what passes it. So
+//! the graph has the format of each device ([`Node::format`]), and the version of the driver of VB-CABLE
+//! ([`Node::driver_version`]), for [`VirtualCable::advice`](crate::VirtualCable::advice).
 //!
 //! # Moving applications
 //!
@@ -52,11 +59,14 @@
 //! Sessions, devices, volumes and defaults each have their own callback interface, and moved
 //! sessions report nothing. The graph is polled instead, about once a second.
 
+mod driver;
+
 use crate::backend::{GraphEvent, MoveOutcome, RoutingBackend, check_level};
-use crate::device::{Capabilities, DeviceSpec, VirtualDevice, detect_cables, virtual_product};
+use crate::device::{Capabilities, DeviceSpec, VirtualDevice, virtual_product};
 use crate::error::{Result, RoutingError};
 use crate::graph::{Direction, Graph, Node, NodeClass, NodeId, NodeState, PortId, Volume};
 use crate::live::{LiveGraph, Poller};
+use deck_core::media::AudioFormat;
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -68,10 +78,10 @@ use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
 use windows::Win32::Media::Audio::{
     AudioSessionStateActive, AudioSessionStateExpired, DEVICE_STATE_ACTIVE, EDataFlow, ERole,
     IAudioSessionControl2, IAudioSessionManager2, IMMDevice, IMMDeviceEnumerator,
-    ISimpleAudioVolume, MMDeviceEnumerator, eAll, eCapture, eCommunications, eConsole, eMultimedia,
-    eRender,
+    ISimpleAudioVolume, MMDeviceEnumerator, PKEY_AudioEngine_DeviceFormat, WAVEFORMATEX, eAll,
+    eCapture, eCommunications, eConsole, eMultimedia, eRender,
 };
-use windows::Win32::System::Com::StructuredStorage::PropVariantToStringAlloc;
+use windows::Win32::System::Com::StructuredStorage::{PROPVARIANT, PropVariantToStringAlloc};
 use windows::Win32::System::Com::{
     CLSCTX_ALL, CO_MTA_USAGE_COOKIE, CoCreateInstance, CoDecrementMTAUsage, CoIncrementMTAUsage,
     CoTaskMemFree, STGM_READ,
@@ -80,9 +90,12 @@ use windows::Win32::System::Threading::{
     GetProcessTimes, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
     QueryFullProcessImageNameW,
 };
+use windows::Win32::System::Variant::VT_BLOB;
 use windows::Win32::System::WinRT::RoGetActivationFactory;
 use windows_core::{GUID, HSTRING, Interface, PCWSTR, PWSTR};
 
+/// What the devices of VB-CABLE have in their names, but not those of its packs A+B and C+D.
+const VB_CABLE: &str = "vb-audio virtual cable";
 const POLL_INTERVAL: Duration = Duration::from_millis(1000);
 /// How long an application may take to open the new device.
 const MOVE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -211,9 +224,9 @@ impl Wasapi {
 fn no_driver(what: &str) -> RoutingError {
     RoutingError::unsupported(
         what,
-        "Windows needs a driver for this: install VB-CABLE from https://vb-audio.com/Cable/ and \
-         restart. It is then used as the microphone; for more devices, install VB-CABLE A+B from the \
-         same page",
+        "Windows needs a virtual cable for this. VB-CABLE is one, and its packs A+B and C+D add two \
+         each (https://vb-audio.com/Cable/); restart after installing them. You can also mark the \
+         output and the input of another product as a cable under App Router, Apps",
     )
 }
 
@@ -232,17 +245,6 @@ impl RoutingBackend for Wasapi {
 
     fn capabilities(&self) -> Capabilities {
         let mut notes = Vec::new();
-        if !detect_cables(&self.live.get())
-            .iter()
-            .any(|c| c.is_usable())
-        {
-            notes.push(
-                "For a virtual microphone, a stream output or mixer channels, install VB-CABLE \
-                 from https://vb-audio.com/Cable/. Windows cannot create audio devices without a \
-                 driver, and each of them needs a cable of its own."
-                    .to_owned(),
-            );
-        }
         if self.can_move {
             notes.push(
                 "Moving an application moves everything it plays, and Windows remembers it. \
@@ -552,11 +554,16 @@ fn device_node(id: &str, device: &IMMDevice) -> windows_core::Result<Node> {
     node.name = id.to_owned();
     // SAFETY: plain COM calls on live interfaces. The variant frees itself, and `take_string` the
     // string.
-    node.description = unsafe {
+    let format = unsafe {
         let store = device.OpenPropertyStore(STGM_READ)?;
         let name = store.GetValue(&PKEY_Device_FriendlyName)?;
-        take_string(PropVariantToStringAlloc(&name)?)
+        node.description = take_string(PropVariantToStringAlloc(&name)?);
+        store.GetValue(&PKEY_AudioEngine_DeviceFormat)
     };
+    node.format = format.ok().and_then(|format| audio_format(&format));
+    if node.description.to_lowercase().contains(VB_CABLE) {
+        node.driver_version = driver::version();
+    }
     node.is_virtual = virtual_product(&node.description).is_some();
     // SAFETY: as above.
     let volume = unsafe {
@@ -569,6 +576,27 @@ fn device_node(id: &str, device: &IMMDevice) -> windows_core::Result<Node> {
         muted: muted.as_bool(),
     });
     Ok(node)
+}
+
+/// The rate and the channels in a property that holds a `WAVEFORMATEX`. That is the format chosen for the
+/// device in the sound settings. The mix format of its audio engine has the same rate and channels, and
+/// would take an audio client for each device every second.
+fn audio_format(value: &PROPVARIANT) -> Option<AudioFormat> {
+    // SAFETY: the type says which part of the union is set. The bytes belong to `value`, their number is
+    // checked, and the struct in them may be at any address and is valid with any content.
+    let format = unsafe {
+        let value = &value.Anonymous.Anonymous;
+        if value.vt != VT_BLOB {
+            return None;
+        }
+        let blob = value.Anonymous.blob;
+        if blob.pBlobData.is_null() || (blob.cbSize as usize) < size_of::<WAVEFORMATEX>() {
+            return None;
+        }
+        blob.pBlobData.cast::<WAVEFORMATEX>().read_unaligned()
+    };
+    let (rate, channels) = (format.nSamplesPerSec, format.nChannels);
+    (rate > 0 && channels > 0).then(|| AudioFormat::new(rate, channels))
 }
 
 fn session_node(
@@ -887,6 +915,32 @@ mod tests {
         );
         assert_eq!(unpack_device_id(&packed), Some(id));
         assert_eq!(unpack_device_id(""), None);
+    }
+
+    #[test]
+    fn a_format_is_read_from_its_property() {
+        let mut format = WAVEFORMATEX {
+            nChannels: 2,
+            nSamplesPerSec: 44_100,
+            ..Default::default()
+        };
+        let mut value = PROPVARIANT::default();
+        assert_eq!(audio_format(&value), None);
+        let mut set = |size: usize| {
+            // SAFETY: writes plain fields of a union that is empty; `format` outlives its use.
+            unsafe {
+                let value = &mut *value.Anonymous.Anonymous;
+                value.vt = VT_BLOB;
+                value.Anonymous.blob.cbSize = size as u32;
+                value.Anonymous.blob.pBlobData = (&raw mut format).cast();
+            }
+            audio_format(&value)
+        };
+        assert_eq!(set(4), None);
+        let whole = set(size_of::<WAVEFORMATEX>());
+        // The bytes are not COM's to free.
+        std::mem::forget(value);
+        assert_eq!(whole, Some(AudioFormat::new(44_100, 2)));
     }
 
     #[test]

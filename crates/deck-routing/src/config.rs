@@ -1,13 +1,13 @@
 //! The settings of the routing engine.
 
 use crate::defaults::{ActiveDefault, DefaultRules};
-use crate::device::DeviceSpec;
-use crate::graph::Direction;
-use crate::route::{AudioRoute, MixerPath, RouteDestination, RouteMaster};
+use crate::device::{CablePair, Capabilities, DeviceSpec, VirtualCable, find_cables};
+use crate::graph::{Direction, Graph};
+use crate::route::{AudioRoute, MixerPath, RouteDestination, RouteMaster, RouteSource};
 use crate::rules::{ActiveRule, DeviceRef, RoutingRule, RuleOwner};
 use deck_core::settings::{Section, SettingDescriptor, SettingKind};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 /// A mixer channel that applications can play into.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -67,6 +67,10 @@ pub struct RoutingConfig {
     /// The source on the other side of it ("CABLE Output").
     #[serde(skip_serializing_if = "Option::is_none")]
     pub microphone_source: Option<String>,
+    /// Outputs and inputs that the user has marked as the ends of a cable. They are used like the
+    /// cables of known products, which are found by themselves; see [`RoutingConfig::cables`].
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub marked_cables: Vec<CablePair>,
     /// Rules, in order of precedence.
     pub rules: Vec<RoutingRule>,
     /// What the user has decided about the [`default_rules`](crate::default_rules), which come after those.
@@ -150,6 +154,7 @@ impl Default for RoutingConfig {
             stream_endpoint: None,
             microphone_sink: None,
             microphone_source: None,
+            marked_cables: Vec::new(),
             rules: Vec::new(),
             default_rules: DefaultRules::default(),
             auto_capture: false,
@@ -170,6 +175,42 @@ impl Default for RoutingConfig {
             sounds_only: false,
             sounds_while_muted: true,
             recorded: vec![DeviceRef::Default],
+        }
+    }
+}
+
+/// There are fewer virtual cables than are needed; see [`RoutingConfig::missing_cables`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MissingCables {
+    /// How many can be used.
+    pub installed: usize,
+    /// What needs one each: "the virtual microphone", "the channel Game".
+    pub users: Vec<String>,
+}
+
+impl MissingCables {
+    /// Where to get more.
+    pub const CHOICES: &'static str = "To get more: VB-CABLE is one cable, and its packs A+B and C+D add \
+        two each (https://vb-audio.com/Cable/). Another product does as well. If it is not found by itself, \
+        mark its output and its input as a cable under App Router, Apps. Or switch off there what you do \
+        not need";
+}
+
+impl std::fmt::Display for MissingCables {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.installed {
+            0 => f.write_str("No virtual cable is installed")?,
+            1 => f.write_str("1 virtual cable is installed")?,
+            count => write!(f, "{count} virtual cables are installed")?,
+        }
+        match self.users.len() {
+            1 => f.write_str(", and 1 is needed: for ")?,
+            count => write!(f, ", and {count} are needed: for ")?,
+        }
+        match &self.users[..] {
+            [] => Ok(()),
+            [one] => write!(f, "{one}."),
+            [rest @ .., last] => write!(f, "{} and {last}.", rest.join(", ")),
         }
     }
 }
@@ -296,6 +337,69 @@ impl RoutingConfig {
         }
         self.route_specs(&namespace, prefix, &mut specs);
         specs
+    }
+
+    /// The virtual cables that are installed, usable ones first: those of known products and those that
+    /// the user has marked.
+    pub fn cables(&self, graph: &Graph) -> Vec<VirtualCable> {
+        find_cables(graph, &self.marked_cables)
+    }
+
+    /// How many cables this configuration needs, if that is more than there are. `None` where the system
+    /// can create devices.
+    pub fn missing_cables(
+        &self,
+        graph: &Graph,
+        capabilities: &Capabilities,
+    ) -> Option<MissingCables> {
+        if !self.enabled || capabilities.virtual_sinks {
+            return None;
+        }
+        let mut cables = self.cables(graph);
+        cables.retain(VirtualCable::is_usable);
+        // Something else that was chosen, such as a second sound card, needs no cable.
+        let needs = |name: &Option<String>| {
+            let node = (name.as_deref()).and_then(|name| graph.device(Direction::Playback, name));
+            node.is_none_or(|node| cables.iter().any(|cable| cable.sink == Some(node.id)))
+        };
+        let mut users = Vec::new();
+        if self.microphone_device && needs(&self.microphone_sink) {
+            users.push("the virtual microphone".to_owned());
+        }
+        if self.stream_device && needs(&self.stream_endpoint) {
+            users.push("the stream output".to_owned());
+        }
+        let rules = self.active_rules().into_iter().map(|active| active.rule);
+        let rules = rules.filter(|rule| rule.enabled).map(|rule| rule.target);
+        let defaults = self.active_defaults().into_iter().map(|rule| rule.target);
+        let targets: HashSet<DeviceRef> = (rules.chain(defaults))
+            .chain(self.default_sink.clone())
+            .collect();
+        for channel in self.channels.iter().filter(|channel| channel.enabled) {
+            let is_target = targets.contains(&DeviceRef::Channel(channel.id.clone()));
+            if (is_target || channel.device.is_some()) && needs(&channel.device) {
+                users.push(format!("the channel {}", channel.name));
+            }
+        }
+        let mut seen = BTreeSet::new();
+        for route in self.routes.iter().filter(|route| route.enabled) {
+            // Routes into the same microphone share its cable.
+            if let Some(user) = route.cable_user()
+                && seen.insert(user)
+            {
+                users.push(format!("the route into {}", route.destination_label()));
+            }
+            if matches!(route.source, RouteSource::App { .. }) && !route.keep_audible {
+                users.push(format!(
+                    "taking {} off its output",
+                    route.source_label(self)
+                ));
+            }
+        }
+        (users.len() > cables.len()).then_some(MissingCables {
+            installed: cables.len(),
+            users,
+        })
     }
 
     /// Whether the deck's microphone is to be the default input. Another device that was chosen as
@@ -529,6 +633,12 @@ impl Section for RoutingConfig {
             )
             .with_description("What applications record from, such as CABLE Output.")
             .with_keywords(["vb-cable", "blackhole"]),
+            new("marked_cables", "Virtual cables", SettingKind::Entries)
+                .with_description(
+                    "Outputs and inputs that you marked as two ends of one cable, for products that \
+                     are not found by themselves.",
+                )
+                .with_keywords(["vb-cable", "voicemeeter", "blackhole", "loopback"]),
             new("rules", "Routing rules", SettingKind::Entries)
                 .with_description("Which application plays into which channel.")
                 .with_keywords(["application", "spotify", "move"]),
@@ -605,6 +715,25 @@ mod tests {
         assert_eq!(specs[0].0, DeckDevice::Channel("browser".into()));
         config.enabled = false;
         assert!(config.device_specs("t").is_empty());
+    }
+
+    /// Settings from before cables could be marked have none, and are saved without them.
+    #[test]
+    fn old_settings_have_no_marked_cables() {
+        let old: RoutingConfig = deck_core::toml::from_str("stream_device = false").unwrap();
+        assert!(old.marked_cables.is_empty() && !old.stream_device);
+        let text = deck_core::toml::to_string(&old).unwrap();
+        assert!(!text.contains("marked_cables"), "{text}");
+        let new = RoutingConfig {
+            marked_cables: vec![CablePair {
+                output: "Play".into(),
+                input: "Record".into(),
+            }],
+            ..old
+        };
+        let text = deck_core::toml::to_string(&new).unwrap();
+        let read: RoutingConfig = deck_core::toml::from_str(&text).unwrap();
+        assert_eq!(read, new);
     }
 
     #[test]

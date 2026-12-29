@@ -157,7 +157,10 @@ fn print_graph(graph: &Graph) {
         } else {
             "needs its app"
         };
-        println!("installed: {} ({usable})", cable.product.title());
+        println!(
+            "installed: {} ({usable})",
+            cable.product.map_or("a cable", VirtualProduct::title)
+        );
     }
     println!();
 }

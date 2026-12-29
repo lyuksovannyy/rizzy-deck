@@ -1,7 +1,8 @@
 //! Virtual devices: the ones this crate creates and the ones other products install.
 
-use crate::graph::{Direction, Graph, NodeId};
-use serde::Serialize;
+use crate::graph::{Direction, Graph, Node, NodeId};
+use deck_core::media::AudioFormat;
+use serde::{Deserialize, Serialize};
 
 /// A virtual device to create.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -172,7 +173,8 @@ impl VirtualProduct {
     }
 
     /// Whether audio played to its sink comes out of its source without help. The others need
-    /// their own application running, which decides what is heard.
+    /// their own application running, which decides what is heard, so they are not chosen by
+    /// themselves: the user can mark their ends as a [`CablePair`].
     pub fn is_plain_cable(self) -> bool {
         matches!(
             self,
@@ -219,8 +221,10 @@ impl VirtualProduct {
 /// An installed virtual cable: audio played to `sink` is recorded from `source`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct VirtualCable {
-    /// Who made it.
-    pub product: VirtualProduct,
+    /// Who made it, if that is known.
+    pub product: Option<VirtualProduct>,
+    /// Whether the user has said that these are two ends of one cable; see [`CablePair`].
+    pub is_marked: bool,
     /// The side to play to.
     pub sink: Option<NodeId>,
     /// The side that applications pick as their microphone.
@@ -230,10 +234,140 @@ pub struct VirtualCable {
 }
 
 impl VirtualCable {
-    /// Whether it can carry the deck's microphone: both sides exist and nothing else is needed.
+    /// Whether it can carry the deck's microphone: both sides exist and nothing else is needed, or the
+    /// user has said that it can.
     pub fn is_usable(&self) -> bool {
-        self.sink.is_some() && self.source.is_some() && self.product.is_plain_cable()
+        let is_plain = self.product.is_some_and(VirtualProduct::is_plain_cable);
+        self.sink.is_some() && self.source.is_some() && (self.is_marked || is_plain)
     }
+
+    /// Whether this node is one of its ends.
+    pub fn has_end(&self, node: NodeId) -> bool {
+        self.sink == Some(node) || self.source == Some(node)
+    }
+
+    /// What makes it sound worse than it could, each with what helps: ends in other formats than
+    /// `mixer`, and an old driver. Nothing where the system does not tell.
+    pub fn advice(&self, graph: &Graph, mixer: AudioFormat) -> Vec<String> {
+        let ends = [self.sink, self.source].map(|end| graph.node(end?));
+        let format = format_advice(ends, self.product, mixer);
+        let driver = ends.into_iter().flatten().find_map(driver_advice);
+        format.into_iter().chain(driver).collect()
+    }
+}
+
+/// An output and an input that the user has marked as two ends of one cable: what is played to the output
+/// is recorded from the input. For products that are not known, and for those that need their own
+/// application, such as VoiceMeeter.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CablePair {
+    /// The side to play to, by name or description; see [`Graph::device`].
+    pub output: String,
+    /// The side that applications pick as their microphone.
+    pub input: String,
+}
+
+/// The installed cables: those of known products, and the pairs that the user has marked. Usable ones come
+/// first, and of those the known ones, so that marking a pair does not change which cable is the microphone.
+pub(crate) fn find_cables(graph: &Graph, marked: &[CablePair]) -> Vec<VirtualCable> {
+    let mut cables = detect_cables(graph);
+    let mut own: Vec<VirtualCable> = Vec::new();
+    for pair in marked {
+        let end = |direction, name: &str| {
+            let node = graph.device(direction, name)?;
+            node.owner.is_none().then_some(node)
+        };
+        let output = end(Direction::Playback, &pair.output);
+        let input = end(Direction::Recording, &pair.input);
+        let Some((output, input)) = output.zip(input) else {
+            continue;
+        };
+        let has_end = |cable: &VirtualCable| cable.has_end(output.id) || cable.has_end(input.id);
+        let is_same = |cable: &VirtualCable| {
+            cable.sink == Some(output.id) && cable.source == Some(input.id) && cable.is_usable()
+        };
+        // One end belongs to one cable, and the first pair counts.
+        if own.iter().any(has_end) || cables.iter().any(is_same) {
+            continue;
+        }
+        // What the user says goes before what the names look like.
+        cables.retain(|cable| !has_end(cable));
+        own.push(VirtualCable {
+            product: VirtualProduct::detect(&input.description),
+            is_marked: true,
+            sink: Some(output.id),
+            source: Some(input.id),
+            description: input.description.clone(),
+        });
+    }
+    let known = cables.iter().take_while(|cable| cable.is_usable()).count();
+    cables.splice(known..known, own);
+    cables
+}
+
+/// Says that a cable converts what passes it, and what to choose instead.
+fn format_advice(
+    ends: [Option<&Node>; 2],
+    product: Option<VirtualProduct>,
+    mixer: AudioFormat,
+) -> Option<String> {
+    let known: Vec<(&str, AudioFormat)> = (ends.into_iter().flatten())
+        .filter_map(|node| Some((node.label(), node.format?)))
+        .collect();
+    let has_other_rate = known
+        .iter()
+        .any(|(_, f)| f.sample_rate != mixer.sample_rate);
+    let has_other_channels = matches!(&known[..], [(_, a), (_, b)] if a.channels != b.channels);
+    if !has_other_rate && !has_other_channels {
+        return None;
+    }
+    let runs: Vec<_> = (known.iter())
+        .map(|(name, f)| match f.channels {
+            1 => format!("{name} runs at {} Hz with 1 channel", f.sample_rate),
+            n => format!("{name} runs at {} Hz with {n} channels", f.sample_rate),
+        })
+        .collect();
+    let (rate, channels) = (mixer.sample_rate, mixer.channels);
+    let panel = match product {
+        Some(VirtualProduct::VbCable) => format!(
+            " Then set Internal SR to {rate} Hz in the control panel of the cable, which came with \
+             its driver."
+        ),
+        _ => String::new(),
+    };
+    Some(format!(
+        "{}, and the mixer at {rate} Hz with {channels} channels, so the sound is converted on its way. In \
+         Settings > System > Sound open each of the two and choose a format with {channels} channels \
+         and {rate} Hz.{panel}",
+        runs.join(", ")
+    ))
+}
+
+/// Since this version the driver of VB-CABLE passes sound unchanged when all rates are the same.
+const GOOD_DRIVER: [u32; 2] = [3, 5];
+
+/// Suggests the current driver of VB-CABLE instead of an old one. The other cables of VB-Audio count their
+/// versions apart, so nothing is said about them.
+fn driver_advice(node: &Node) -> Option<String> {
+    let description = node.description.to_lowercase();
+    let version = node.driver_version.as_deref()?.trim();
+    if !description.contains("vb-audio virtual cable") || !is_older(version, &GOOD_DRIVER)? {
+        return None;
+    }
+    Some(format!(
+        "The driver of VB-CABLE is version {version}, which is old. Get the pack with the highest number \
+         from https://vb-audio.com/Cable/, 46 or later: the page also offers pack 43 from 2015. Remove \
+         the old driver with its own setup and restart before you install the new one."
+    ))
+}
+
+/// Whether a version such as "3.3.1.7" comes before another one. `None` if it is no version.
+fn is_older(version: &str, than: &[u32]) -> Option<bool> {
+    let parts: Option<Vec<u32>> = version.split('.').map(|part| part.parse().ok()).collect();
+    let mut parts = parts?;
+    // "3.5" is "3.5.0.0".
+    parts.resize(parts.len().max(than.len()), 0);
+    Some(parts[..] < *than)
 }
 
 /// Whether a device of this name belongs to a known virtual audio product.
@@ -241,7 +375,8 @@ pub fn virtual_product(description: &str) -> Option<VirtualProduct> {
     VirtualProduct::detect(description)
 }
 
-/// Finds the virtual cables that other products installed, usable ones first.
+/// Finds the virtual cables of known products by their names, usable ones first.
+/// [`RoutingConfig::cables`](crate::RoutingConfig::cables) has those that the user marked as well.
 pub fn detect_cables(graph: &Graph) -> Vec<VirtualCable> {
     let mut cables: Vec<VirtualCable> = Vec::new();
     let mut keys: Vec<(VirtualProduct, String)> = Vec::new();
@@ -263,7 +398,8 @@ pub fn detect_cables(graph: &Graph) -> Vec<VirtualCable> {
             None => {
                 keys.push(key);
                 cables.push(VirtualCable {
-                    product,
+                    product: Some(product),
+                    is_marked: false,
                     sink: None,
                     source: None,
                     description: node.description.clone(),
@@ -355,7 +491,7 @@ mod tests {
             ("Speakers (Steam Streaming Microphone)", NodeClass::Sink),
             ("Microphone (Steam Streaming Microphone)", NodeClass::Source),
         ]));
-        assert_eq!(cables[0].product, VirtualProduct::SteamStreaming);
+        assert_eq!(cables[0].product, Some(VirtualProduct::SteamStreaming));
         assert_eq!((cables[0].sink, cables[0].source), {
             (Some(NodeId(3)), Some(NodeId(4)))
         });
@@ -385,6 +521,150 @@ mod tests {
         let sides: Vec<_> = cables.iter().map(|c| (c.sink, c.source)).collect();
         let node = |id| Some(NodeId(id));
         assert_eq!(sides, [(node(0), node(1)), (node(3), node(2))]);
+    }
+
+    #[test]
+    fn every_cable_of_vb_audio_is_one() {
+        let packs = [
+            ("CABLE Input", "CABLE Output", "VB-Audio Virtual Cable"),
+            ("CABLE-A Input", "CABLE-A Output", "VB-Audio Cable A"),
+            ("CABLE-B Input", "CABLE-B Output", "VB-Audio Cable B"),
+            ("CABLE-C Input", "CABLE-C Output", "VB-Audio Cable C"),
+            ("CABLE-D Input", "CABLE-D Output", "VB-Audio Cable D"),
+            (
+                "Hi-Fi Cable Input",
+                "Hi-Fi Cable Output",
+                "VB-Audio Hi-Fi Cable",
+            ),
+        ];
+        let mut graph = Graph::default();
+        for (at, (output, input, device)) in packs.iter().enumerate() {
+            let at = at as u64;
+            let output = format!("{output} ({device})");
+            add_node(&mut graph, at, &output, NodeClass::Sink, &[]);
+            let input = format!("{input} ({device})");
+            add_node(&mut graph, 10 + at, &input, NodeClass::Source, &[]);
+        }
+        // The second output that newer drivers have for the same cable.
+        let wide = "CABLE In 16ch (VB-Audio Virtual Cable)";
+        add_node(&mut graph, 20, wide, NodeClass::Sink, &[]);
+        let mut cables = detect_cables(&graph);
+        cables.retain(VirtualCable::is_usable);
+        let sides = cables
+            .iter()
+            .map(|c| (c.sink.unwrap().0, c.source.unwrap().0));
+        let sides: Vec<_> = sides.collect();
+        assert_eq!(sides, [0, 1, 2, 3, 4, 5].map(|at| (at, 10 + at)));
+    }
+
+    fn pair(output: &str, input: &str) -> CablePair {
+        CablePair {
+            output: output.into(),
+            input: input.into(),
+        }
+    }
+
+    #[test]
+    fn the_user_marks_what_is_not_known() {
+        let graph = graph(&[
+            (
+                "Voicemeeter Input (VB-Audio Voicemeeter VAIO)",
+                NodeClass::Sink,
+            ),
+            (
+                "Voicemeeter Output (VB-Audio Voicemeeter VAIO)",
+                NodeClass::Source,
+            ),
+            ("CABLE Input (VB-Audio Virtual Cable)", NodeClass::Sink),
+            ("CABLE Output (VB-Audio Virtual Cable)", NodeClass::Source),
+            ("Play (Something)", NodeClass::Sink),
+            ("Record (Something)", NodeClass::Source),
+        ]);
+        let usable = |marked: &[CablePair]| -> Vec<_> {
+            let cables = find_cables(&graph, marked).into_iter();
+            let cables = cables.filter(VirtualCable::is_usable);
+            cables
+                .map(|c| (c.sink.unwrap().0, c.source.unwrap().0, c.is_marked))
+                .collect()
+        };
+        assert_eq!(usable(&[]), [(2, 3, false)]);
+        let voicemeeter = pair("Voicemeeter Input", "Voicemeeter Output");
+        let other = pair("Play", "Record (Something)");
+        assert_eq!(
+            usable(&[other.clone(), voicemeeter]),
+            [(2, 3, false), (4, 5, true), (0, 1, true)]
+        );
+        // Marking a known one changes nothing, and one that is gone is left out.
+        let known = pair("CABLE Input", "CABLE Output");
+        assert_eq!(usable(&[known, pair("gone", "Record")]), [(2, 3, false)]);
+        // An end belongs to one cable: to the first that is marked, and rather than to a known one.
+        let crossed = pair("CABLE Input", "Record");
+        assert_eq!(usable(&[crossed, other]), [(2, 5, true)]);
+    }
+
+    #[test]
+    fn ends_in_other_formats_are_told() {
+        let mut graph = graph(&[
+            ("CABLE Input (VB-Audio Virtual Cable)", NodeClass::Sink),
+            ("CABLE Output (VB-Audio Virtual Cable)", NodeClass::Source),
+        ]);
+        let mut advice = |formats: [Option<(u32, u16)>; 2]| {
+            for (id, format) in formats.into_iter().enumerate() {
+                let node = graph.nodes.get_mut(&NodeId(id as u64)).unwrap();
+                node.format = format.map(|(rate, channels)| AudioFormat::new(rate, channels));
+            }
+            let cable = detect_cables(&graph).remove(0);
+            cable.advice(&graph, AudioFormat::STEREO_48K)
+        };
+        let good = Some((48_000, 2));
+        assert!(advice([None, None]).is_empty(), "nothing is known");
+        assert!(advice([good, good]).is_empty());
+        assert!(advice([good, None]).is_empty());
+        assert!(advice([Some((48_000, 8)); 2]).is_empty());
+        let differ = advice([Some((44_100, 2)), good]).remove(0);
+        assert!(differ.contains("CABLE Input (VB-Audio Virtual Cable) runs at 44100 Hz"));
+        assert!(differ.contains("Internal SR to 48000 Hz"), "{differ}");
+        assert_eq!(advice([Some((44_100, 2)); 2]).len(), 1, "not as the mixer");
+        let mono = advice([good, Some((48_000, 1))]).remove(0);
+        assert!(mono.contains("with 1 channel,"), "{mono}");
+    }
+
+    #[test]
+    fn versions_are_compared_by_their_numbers() {
+        for (version, older) in [
+            ("3.3.1.7", Some(true)),
+            ("3.4.9.9", Some(true)),
+            ("3.5", Some(false)),
+            ("3.5.2.0", Some(false)),
+            ("3.10.0.0", Some(false)),
+            ("2", Some(true)),
+            ("10.0.19041.1", Some(false)),
+            ("", None),
+            ("3.x", None),
+        ] {
+            assert_eq!(is_older(version, &GOOD_DRIVER), older, "{version}");
+        }
+        assert_eq!(is_older("3", &[3, 0]), Some(false));
+    }
+
+    #[test]
+    fn an_old_driver_is_told_for_the_cable_it_belongs_to() {
+        let advice = |name: &str, version: Option<&str>| {
+            let mut node = Node::new(NodeId(1), NodeClass::Sink);
+            node.description = name.into();
+            node.driver_version = version.map(str::to_owned);
+            driver_advice(&node)
+        };
+        let cable = "CABLE Input (VB-Audio Virtual Cable)";
+        let old = advice(cable, Some("3.3.1.7")).unwrap();
+        assert!(old.contains("3.3.1.7") && old.contains("46"), "{old}");
+        for version in [Some("3.5.2.0"), Some("unknown"), None] {
+            assert_eq!(advice(cable, version), None);
+        }
+        assert_eq!(
+            advice("CABLE-A Input (VB-Audio Cable A)", Some("1.0")),
+            None
+        );
     }
 
     #[test]

@@ -476,6 +476,14 @@ impl AudioRoute {
         }
     }
 
+    /// Names who needs a cable for its destination, where devices cannot be created.
+    pub(crate) fn cable_user(&self) -> Option<String> {
+        match &self.destination {
+            RouteDestination::App { app, .. } => Some(format!("{APP_MICROPHONE}{}", app.key())),
+            destination => destination.microphone(),
+        }
+    }
+
     /// What to call it: its name, or what it connects.
     pub fn title(&self, config: &RoutingConfig) -> String {
         match self.name.trim() {
