@@ -1,0 +1,50 @@
+--- gpui-fast-0.1.24/src/platform.rs
++++ gpui-fast-0.1.24/src/platform.rs
+@@ -1418,6 +1418,8 @@
+     fn set_exclusive_zone(&self, _zone: Pixels) {}
+     #[cfg(all(any(target_os = "linux", target_os = "freebsd"), feature = "wayland"))]
+     fn set_exclusive_edge(&self, _edge: layer_shell::Anchor) {}
++    #[cfg(all(any(target_os = "linux", target_os = "freebsd"), feature = "wayland"))]
++    fn set_keyboard_interactivity(&self, _interactivity: layer_shell::KeyboardInteractivity) {}
+     fn set_input_region(&self, _region: Option<&[Bounds<Pixels>]>) {}
+     fn window_decorations(&self) -> Decorations {
+         Decorations::Server
+--- gpui-fast-0.1.24/src/window.rs
++++ gpui-fast-0.1.24/src/window.rs
+@@ -3227,6 +3227,16 @@
+         self.platform_window.set_exclusive_edge(edge);
+     }
+ 
++    /// Set whether a layer-shell surface can have the keyboard. (Wayland layer-shell windows only)
++    #[cfg(all(any(target_os = "linux", target_os = "freebsd"), feature = "wayland"))]
++    pub fn set_keyboard_interactivity(
++        &self,
++        interactivity: crate::layer_shell::KeyboardInteractivity,
++    ) {
++        self.platform_window
++            .set_keyboard_interactivity(interactivity);
++    }
++
+     /// Start an interactive window resize operation if this window is resizable.
+     pub fn start_window_resize(&self, edge: ResizeEdge) {
+         if self.is_resizable {
+--- gpui-fast-linux-0.1.24/src/linux/wayland/window.rs
++++ gpui-fast-linux-0.1.24/src/linux/wayland/window.rs
+@@ -2253,6 +2253,17 @@
+         }
+     }
+ 
++    fn set_keyboard_interactivity(&self, interactivity: super::layer_shell::KeyboardInteractivity) {
++        let state = self.borrow();
++        if let Some(layer_surface) = state.surface_state.layer_surface() {
++            layer_surface.set_keyboard_interactivity(
++                super::layer_shell::wayland_keyboard_interactivity(interactivity),
++            );
++            // Applied with the commit, not only with the next frame.
++            state.surface.commit();
++        }
++    }
++
+     fn set_input_region(&self, region: Option<&[Bounds<Pixels>]>) {
+         let state = self.borrow();
+         match region {
