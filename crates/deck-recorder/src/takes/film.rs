@@ -19,6 +19,7 @@
 
 use super::draw::{DrawAsk, VideoDrawer};
 use super::edit::{Edit, picture_within};
+use super::export::{SaveEnd, SaveProgress, Saved, place_file};
 use super::feeds::{PictureFeed, PictureSetup, SoundFeed, Wake};
 use super::media::{Halt, Media};
 use super::mosaic::{Arrangement, LayoutMode, Placed, StageRect, StageSize};
@@ -27,11 +28,12 @@ use super::sound::{SoundChain, frame_at, time_of};
 use super::store::TakeStore;
 use super::take::Take;
 use super::view::{TakeView, arrange_edited};
-use super::write::{FileSettings, FileWriter, Written, reserve, sync};
+use super::write::{FileSettings, FileWriter, reserve, sync};
 use crate::compositor::{BufferPool, Compositor, Purpose, bgra_to_nv12};
 use crate::disk;
 use crate::encoder::{AudioCodec, AudioFileFormat, VideoCodec};
 use crate::error::RecorderError;
+use crate::naming::sanitize;
 use crate::pacing::FrameRate;
 use crate::scene::{CanvasSize, FitMode, ItemId, Scene, SceneId, SceneItem, SourceSpec};
 use bytes::Bytes;
@@ -43,7 +45,7 @@ use std::io;
 use std::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// How much of a new file may be missing at its end, or be there too much: sounds fill up their last block.
 const SLACK: Duration = Duration::from_millis(150);
@@ -148,6 +150,37 @@ impl FilmFormat {
             Self::Mp4 | Self::Mov => AudioCodec::Aac,
             Self::Mkv | Self::Sound(_) => wanted,
         }
+    }
+}
+
+/// What can be encoded on this computer.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct FilmSupport {
+    /// For pictures.
+    pub codecs: Vec<VideoCodec>,
+    /// Files with only sound.
+    pub sounds: Vec<AudioFileFormat>,
+}
+
+impl FilmSupport {
+    /// The formats that can really be written: with pictures, or for a take without any.
+    pub fn formats(&self, has_pictures: bool) -> Vec<FilmFormat> {
+        if has_pictures {
+            let films = FilmFormat::FILMS.into_iter();
+            return films.filter(|it| !self.codecs_of(*it).is_empty()).collect();
+        }
+        let is_known = |format: &FilmFormat| match format {
+            FilmFormat::Sound(format) => self.sounds.contains(format),
+            _ => false,
+        };
+        let sounds = FilmFormat::SOUNDS.into_iter();
+        sounds.filter(is_known).collect()
+    }
+
+    /// How the pictures of this format can be encoded.
+    pub fn codecs_of(&self, format: FilmFormat) -> Vec<VideoCodec> {
+        let codecs = format.codecs().iter().copied();
+        codecs.filter(|codec| self.codecs.contains(codec)).collect()
     }
 }
 
@@ -692,24 +725,23 @@ impl<'a> Mix<'a> {
     }
 }
 
-/// Exports a take to `to`, which should have the ending of the format. The new file appears there when it is complete
-/// and was looked into, also over one that is there; until then, and after an error or if `halt` ended it with
-/// [`RecorderError::Closed`], nothing has changed. Blocks.
+/// Exports a take into this folder, with this name and the ending of the format. " (2)" is added if there is such a file
+/// already. The new one appears when it is complete and was looked into; until then, and after an error or if `halt`
+/// ended it, nothing is there. Blocks.
 ///
-/// It is refused within the folder of the recording: nothing of that may be written over.
+/// It is refused within the folder of the recording, of which nothing is ever changed.
 pub fn save_film(
     media: &Arc<dyn Media>,
     writer: &dyn FileWriter,
     job: &FilmSave,
-    to: &Path,
+    (folder, name): (&Path, &str),
     halt: &Halt,
-    progress: &mut dyn FnMut(f32),
-) -> Result<Written, RecorderError> {
-    let result = export(media, writer, job, to, halt, progress);
-    match result {
+    progress: &mut dyn FnMut(SaveProgress),
+) -> Result<SaveEnd, RecorderError> {
+    match export(media, writer, job, (folder, name), halt, progress) {
         // Whatever failed because it was ended.
-        Err(_) if halt.is_set() => Err(RecorderError::Closed),
-        result => result,
+        Err(_) if halt.is_set() => Ok(SaveEnd::Cancelled),
+        result => result.map(SaveEnd::Saved),
     }
 }
 
@@ -717,11 +749,10 @@ fn export(
     media: &Arc<dyn Media>,
     writer: &dyn FileWriter,
     job: &FilmSave,
-    to: &Path,
+    (folder, name): (&Path, &str),
     halt: &Halt,
-    progress: &mut dyn FnMut(f32),
-) -> Result<Written, RecorderError> {
-    let folder = to.parent().unwrap_or(Path::new("."));
+    progress: &mut dyn FnMut(SaveProgress),
+) -> Result<Saved, RecorderError> {
     let failed = RecorderError::io(format!("cannot save in {}", folder.display()));
     let real = folder.canonicalize().map_err(failed)?;
     let own = [job.store.folder(), &job.take.folder].map(Path::canonicalize);
@@ -759,18 +790,27 @@ fn export(
     disk::require(folder, bytes)?;
     job.take = Arc::new(take);
     let film = Film::new(media, &job)?;
-    let part = reserve(to, job.format.ending())?;
+    let (name, ending) = (sanitize(name), job.format.ending());
+    let part = reserve(&folder.join(format!("{name}.{ending}")), ending)?;
+    let begun = Instant::now();
+    progress(SaveProgress::default());
+    let mut progress = |done: f32| progress(SaveProgress::since(begun, done.into()));
     let result = (|| {
-        let written = writer.write_film(&film, &part, halt, progress)?;
+        let written = writer.write_film(&film, &part, halt, &mut progress)?;
         check(&**media, &film, &part, halt)?;
         if halt.is_set() {
             return Err(RecorderError::Closed);
         }
         sync(&part)?;
-        let failed = RecorderError::io(format!("cannot write {}", to.display()));
-        fs::rename(&part, to).map_err(failed)?;
+        let file = place_file(&part, folder, &name, &format!(".{ending}"))?;
         progress(1.0);
-        Ok(written)
+        // Where the damage is nobody says here, as there may be several files in it.
+        let damage = written.damage.map(|what| (job.take.folder.clone(), what));
+        Ok(Saved {
+            version: None,
+            files: vec![file],
+            damage,
+        })
     })();
     if result.is_err() {
         // Not there if it could not even be made.

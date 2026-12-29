@@ -70,6 +70,19 @@ pub struct SaveProgress {
     pub left: Option<Duration>,
 }
 
+impl SaveProgress {
+    /// For something that has `done` so much of it since it was `begun`.
+    pub(super) fn since(begun: Instant, done: f64) -> Self {
+        let spent = begun.elapsed();
+        let left = (spent >= LOOK_AHEAD && done > 0.02)
+            .then(|| spent.mul_f64((1.0 - done).max(0.0) / done));
+        Self {
+            done: done.min(1.0) as f32,
+            left,
+        }
+    }
+}
+
 /// What a save tells on its way.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum SaveNews {
@@ -232,13 +245,7 @@ impl Saver<'_> {
             }
             let mut progress = |part: f32| {
                 let done = (before + weights[n] * f64::from(part)) / total.max(f64::MIN_POSITIVE);
-                let spent = begun.elapsed();
-                let left = (spent >= LOOK_AHEAD && done > 0.02)
-                    .then(|| spent.mul_f64((1.0 - done).max(0.0) / done));
-                news(SaveNews::Progress(SaveProgress {
-                    done: done.min(1.0) as f32,
-                    left,
-                }));
+                news(SaveNews::Progress(SaveProgress::since(begun, done)));
             };
             let written = write_file(
                 self.media,
@@ -442,7 +449,7 @@ fn free(folder: &Path, name: &str, extension: &str) -> PathBuf {
 
 /// Moves a file into a folder of the user, under a name that nobody has. Renaming takes the place of whatever is
 /// there, so the name is taken before, with an empty file.
-fn place_file(
+pub(super) fn place_file(
     file: &Path,
     folder: &Path,
     name: &str,

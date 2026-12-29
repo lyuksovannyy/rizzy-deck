@@ -52,21 +52,19 @@ impl Desk {
         }
     }
 
-    fn save(&self, to: &str) -> Result<Written, RecorderError> {
+    fn save(&self, name: &str) -> Result<SaveEnd, RecorderError> {
+        self.save_in(self.folder.path(), name)
+    }
+
+    fn save_in(&self, folder: &Path, name: &str) -> Result<SaveEnd, RecorderError> {
         let media: Arc<dyn Media> = Arc::new(self.media.clone());
-        let to = self.folder.path().join(to);
-        save_film(
-            &media,
-            &self.writer,
-            &self.job,
-            &to,
-            &Halt::default(),
-            &mut |_| {},
-        )
+        let to = (folder, name);
+        let halt = Halt::default();
+        save_film(&media, &self.writer, &self.job, to, &halt, &mut |_| {})
     }
 
     fn film(&self) -> FakeFilm {
-        self.save("a.mp4").unwrap();
+        self.save("a").unwrap();
         self.writer.films().pop().unwrap().0
     }
 
@@ -168,23 +166,17 @@ fn it_is_what_is_shown_and_heard() {
     assert!((one.sound[2 * 24_000] - loud / 2.0).abs() < 1e-3);
     // What is left out by the edit is not there either.
     desk.edit(|edit| edit.change_track(&screens[1], |track| track.is_left_out = true));
-    assert!(matches!(
-        desk.save("b.mp4"),
-        Err(RecorderError::NothingToSave)
-    ));
+    assert!(matches!(desk.save("b"), Err(RecorderError::NothingToSave)));
     // But the sound alone is.
     desk.job.format = FilmFormat::Sound(AudioFileFormat::Flac);
-    desk.save("b.flac").unwrap();
+    desk.save("b").unwrap();
     let (film, _) = desk.writer.films().pop().unwrap();
     assert!(film.shape.pictures.is_none() && film.pictures.is_empty());
     assert_eq!(film.sound.len(), 2 * 48_000);
     desk.job
         .view
         .change_track(&sounds[1], |track| track.is_muted = true);
-    assert!(matches!(
-        desk.save("c.flac"),
-        Err(RecorderError::NothingToSave)
-    ));
+    assert!(matches!(desk.save("c"), Err(RecorderError::NothingToSave)));
 }
 
 #[test]
@@ -218,26 +210,26 @@ fn changes_and_marks_are_in_it() {
 #[test]
 fn the_recording_is_left_alone() {
     let desk = Desk::new(take(&[(64, 48)], 0));
-    let inside = desk.save("recording/a.mp4");
+    let recording = desk.folder.path().join("recording");
+    let inside = desk.save_in(&recording, "a");
     assert!(matches!(inside, Err(RecorderError::InsideRecording)));
-    // What fails leaves nothing, and what was there.
+    // What fails leaves nothing.
     let to = desk.folder.path().join("a.mp4");
     std::fs::write(&to, "mine").unwrap();
     desk.writer.fail_at(1);
-    assert!(desk.save("a.mp4").is_err());
-    assert_eq!(std::fs::read_to_string(&to).unwrap(), "mine");
+    assert!(desk.save("a").is_err());
     desk.writer.repair();
     desk.writer.write_wrong();
-    assert!(matches!(
-        desk.save("a.mp4"),
-        Err(RecorderError::BadFile { .. })
-    ));
+    assert!(matches!(desk.save("a"), Err(RecorderError::BadFile { .. })));
     let there = std::fs::read_dir(desk.folder.path()).unwrap();
     assert_eq!(there.count(), 2, "the recording and what was there");
     desk.writer.repair();
-    desk.save("a.mp4").unwrap();
-    assert_eq!(std::fs::read_to_string(&to).unwrap(), "a film");
-    let recording = desk.folder.path().join("recording");
+    // Nor is anything written over.
+    let SaveEnd::Saved(saved) = desk.save("a").unwrap() else {
+        panic!("it was not stopped");
+    };
+    assert_eq!(saved.files, [desk.folder.path().join("a (2).mp4")]);
+    assert_eq!(std::fs::read_to_string(&to).unwrap(), "mine");
     assert_eq!(std::fs::read_dir(recording).unwrap().count(), 0);
 }
 
@@ -266,6 +258,21 @@ fn a_rate_that_every_program_knows() {
     let mut slow = take(&[(64, 48)], 0);
     slow.tiles[0].parts[0].picture.as_mut().unwrap().fps = new(7, 1);
     assert_eq!(film_rate(&slow, &[0]), FrameRate::FPS_30);
+}
+
+#[test]
+fn only_what_can_be_written_is_offered() {
+    let some = FilmSupport {
+        codecs: vec![VideoCodec::Av1],
+        sounds: vec![AudioFileFormat::Wav, AudioFileFormat::Mp3],
+    };
+    // Nothing that a MOV can hold.
+    assert_eq!(some.formats(true), [FilmFormat::Mp4, FilmFormat::Mkv]);
+    let sounds = [AudioFileFormat::Mp3, AudioFileFormat::Wav].map(FilmFormat::Sound);
+    assert_eq!(some.formats(false), sounds);
+    assert_eq!(some.codecs_of(FilmFormat::Mp4), [VideoCodec::Av1]);
+    assert!(some.codecs_of(FilmFormat::Mov).is_empty());
+    assert!(FilmSupport::default().formats(true).is_empty());
 }
 
 #[test]
@@ -414,10 +421,14 @@ fn uneven_files_become_an_even_one() {
                 rate,
                 settings: settings(),
             };
-            let to = folder.path().join(format!("out.{}", format.ending()));
-            let written =
-                save_film(&shown, &writer, &job, &to, &Halt::default(), &mut |_| {}).unwrap();
-            assert_eq!(written, Written::default());
+            let place = (folder.path(), "out");
+            let halt = Halt::default();
+            let end = save_film(&shown, &writer, &job, place, &halt, &mut |_| {}).unwrap();
+            let SaveEnd::Saved(Saved { files, damage, .. }) = end else {
+                panic!("it was not stopped");
+            };
+            assert_eq!(damage, None);
+            let to = files[0].clone();
             let length = 10.0 - trim as f64 / 1000.0;
             let count = (length * rate.as_f64()).round() as usize;
             let what = format!("{} at {rate} from {trim}", format.name());

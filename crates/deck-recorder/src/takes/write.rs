@@ -40,7 +40,7 @@ use super::decode::{
     seconds,
 };
 use super::edit::{Edit, EditedVideo};
-use super::film::Film;
+use super::film::{Film, FilmSupport};
 use super::media::{Halt, Media, PictureInfo, Probe};
 use super::sound::SOUND_RATE;
 use crate::encoder::{
@@ -337,6 +337,9 @@ pub trait FileWriter: Send + Sync {
         halt: &Halt,
         progress: &mut dyn FnMut(f32),
     ) -> Result<Written, RecorderError>;
+
+    /// What a film can be written with. Blocks for up to a few seconds the first time, as every encoder is tried.
+    fn support(&self) -> Result<FilmSupport, RecorderError>;
 
     /// Writes a film that is made here into the file `to`, likewise.
     fn write_film(
@@ -770,6 +773,21 @@ impl FileWriter for FfmpegWriter {
             }
         }
         Err(last)
+    }
+
+    fn support(&self) -> Result<FilmSupport, RecorderError> {
+        let audio = self.encoders.audio()?;
+        let works = |codec: &VideoCodec| {
+            let found = self.encoders.working(*codec);
+            found.is_ok_and(|found| !found.is_empty())
+        };
+        Ok(FilmSupport {
+            codecs: VideoCodec::ALL.into_iter().filter(works).collect(),
+            sounds: AudioFileFormat::ALL
+                .into_iter()
+                .filter(|format| audio.format_lacks(*format).is_none())
+                .collect(),
+        })
     }
 
     fn write_film(

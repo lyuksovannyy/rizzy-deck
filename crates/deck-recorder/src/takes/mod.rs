@@ -102,8 +102,8 @@ pub use edit::{
 };
 pub use export::{SaveEnd, SaveJob, SaveNews, SaveProgress, SaveTo, Saved, save};
 pub use film::{
-    Film, FilmFormat, FilmPiece, FilmSave, FilmShape, FilmSink, USUAL_RATES, film_rate, film_size,
-    film_tiles, save_film,
+    Film, FilmFormat, FilmPiece, FilmSave, FilmShape, FilmSink, FilmSupport, USUAL_RATES,
+    film_rate, film_size, film_tiles, save_film,
 };
 pub use gif::gif_size;
 pub use look::apply_look;

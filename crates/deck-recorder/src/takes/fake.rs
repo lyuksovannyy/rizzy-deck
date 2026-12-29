@@ -34,7 +34,7 @@
 //! ```
 
 use super::decode::READING;
-use super::film::{Film, FilmPiece, FilmShape};
+use super::film::{Film, FilmPiece, FilmShape, FilmSupport};
 use super::media::{
     About, Halt, KeyAsk, Media, PictureAsk, PictureInfo, PictureStream, Probe, SoundAsk,
     SoundInput, SoundStream, Stopper,
@@ -42,6 +42,7 @@ use super::media::{
 use super::sound::{SOUND_RATE, SoundMaker, SoundOut, frame_at};
 use super::take::{Part, Sound, Take, TakeKind, Tile};
 use super::write::{FileWriter, WriteAsk, Written};
+use crate::encoder::{AudioFileFormat, VideoCodec};
 use crate::error::RecorderError;
 use crate::manifest::TrackKind;
 use crate::pacing::FrameRate;
@@ -495,6 +496,7 @@ pub struct FakeFilm {
 struct Orders {
     asked: Vec<(WriteAsk, PathBuf)>,
     films: Vec<(FakeFilm, PathBuf)>,
+    support: FilmSupport,
     fails_at: Option<usize>,
     stops_at: Option<(usize, Halt)>,
     is_wrong: bool,
@@ -517,7 +519,14 @@ impl FakeWriter {
     pub fn new(media: &FakeMedia) -> Self {
         Self {
             media: media.clone(),
-            written: Arc::default(),
+            written: Arc::new(Mutex::new(Orders {
+                // Not everything, as on most computers.
+                support: FilmSupport {
+                    codecs: vec![VideoCodec::H264, VideoCodec::Av1],
+                    sounds: vec![AudioFileFormat::Mp3, AudioFileFormat::Flac],
+                },
+                ..Orders::default()
+            })),
         }
     }
 
@@ -649,6 +658,10 @@ impl FileWriter for FakeWriter {
             damage: has_gap.then(|| "File ended prematurely".to_owned()),
             ..Written::default()
         })
+    }
+
+    fn support(&self) -> Result<FilmSupport, RecorderError> {
+        Ok(self.written.lock().support.clone())
     }
 
     fn write_film(
