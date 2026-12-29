@@ -1,6 +1,6 @@
 //! The main window: title bar, sidebar and the open page.
 
-use super::{APP_ID, Shell, Slot, leaving};
+use super::{APP_ID, Shell, Slot, leaving, overlay};
 use crate::builtin_keys::{self, Where};
 use crate::pages::diagnostics::{DiagnosticsPage, Indicator};
 use crate::pages::shortcuts::{self, Welcome, WelcomeDone};
@@ -444,6 +444,7 @@ pub(super) fn options(cx: &App) -> WindowOptions {
 
 /// Opens the main window, or brings it to the front.
 pub(super) fn show(cx: &mut App) {
+    overlay::window_opens(cx);
     foreground::claim();
     match &cx.global::<Shell>().main {
         Slot::Closed => {}

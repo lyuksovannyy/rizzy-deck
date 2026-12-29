@@ -4,6 +4,7 @@
 //! A text is saved from here, as no file dialog can be open together with a window that closes when it loses
 //! the focus. The window closes for the dialog, and comes back if nothing was saved.
 
+use super::overlay::stack::Kind;
 use super::palette_window::{self, Popup};
 use super::{Shell, Slot};
 use crate::scan::{ScanEvent, ScanView, Session};
@@ -15,12 +16,13 @@ use gpui_kit::*;
 const SIZE: (f32, f32) = (640.0, 440.0);
 
 pub(super) const POPUP: Popup = Popup {
+    kind: Kind::Scan,
     name: "the scan result",
     title: "Rizzy Deck scan result",
     size: SIZE,
     slot: |shell| &mut shell.scan,
     build,
-    stays: None,
+    grows: None,
     moves: None,
 };
 

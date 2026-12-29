@@ -431,7 +431,10 @@ impl SongView {
         // that was meant for something else is no yes.
         let is_ours = self.focus.is_focused(window);
         if builtin_keys::CLOSE_SONG.pressed(key) {
-            self.stop(cx);
+            // One that is held down was for a window above this one, which is gone.
+            if !event.is_held {
+                self.stop(cx);
+            }
         } else if self.actions_key().pressed(key) && self.song().is_some() {
             self.current.dispatch_action(&ShowContextMenu, window, cx);
         } else if self.move_with(key, window, cx) {
