@@ -350,3 +350,71 @@ fn a_look_changes_a_small_picture_as_a_large_one() {
     let (_, mean) = difference(&of(large), &of(small));
     assert!(mean < 1.0, "{mean}");
 }
+
+#[test]
+fn a_turned_video_keeps_its_pixels_and_looks_as_it_is_shown() {
+    let own = CanvasSize::new(640, 360);
+    // Large patches, as the colors at an edge are between those of two pixels.
+    let mut data = Vec::new();
+    for (rows, width, steps) in [(360, 640, 80), (180, 640, 40)] {
+        for y in 0..rows {
+            data.extend((0..width).map(|x| match rows {
+                360 => 40 + (x / steps * 20 + y / steps * 5) as u8,
+                _ => 100 + (x % 2 * 40 + x / 2 / steps * 5 + y / steps * 7) as u8,
+            }));
+        }
+    }
+    let picture = VideoFrame::packed(640, 360, PixelFormat::Nv12, data, Duration::ZERO).unwrap();
+    let at = |x: usize, y: usize| picture.data()[y * 640 + x];
+    // The place of the first pixel of the result, before it was turned.
+    for (turns, is_flipped, (x, y)) in [
+        (1, false, (64, 359)),
+        (2, false, (639, 359)),
+        (-1, false, (639, 0)),
+        (0, true, (639, 0)),
+        // Turned first, and then mirrored as it is seen.
+        (1, true, (64, 0)),
+    ] {
+        let mut edit = Edit::default();
+        edit.change_track("Game", |track| {
+            // Turned to the side, what is cut off does not turn with it.
+            (track.crop.left, track.crop.bottom) = (0.1, 0.0);
+            track.turn_by(turns);
+            if is_flipped {
+                track.flip();
+            }
+        });
+        let canvas = video(own).canvas(&edit);
+        let is_on_side = turns % 2 != 0;
+        let wanted = if is_on_side { (360, 576) } else { (576, 360) };
+        assert_eq!((canvas.width, canvas.height), wanted);
+        let ask = DrawAsk {
+            video: video(own),
+            ..ask(&edit, canvas, SECOND)
+        };
+        let out = VideoDrawer::new().draw_nv12(&ask, &picture);
+        assert_eq!(out[0], at(x, y), "{turns} {is_flipped}");
+        let shown = VideoDrawer::new().draw(&ask, &picture).unwrap();
+        let saved = VideoFrame::packed(wanted.0, wanted.1, PixelFormat::Nv12, out, SECOND).unwrap();
+        let (most, mean) = difference(&shown, &saved);
+        assert!(mean < 1.0, "{turns} {is_flipped}: {mean}, {most} at most");
+    }
+}
+
+#[test]
+fn turning_and_mirroring_are_about_what_is_seen() {
+    let mut track = TrackEdit::default();
+    track.turn_by(1);
+    track.flip();
+    track.flip();
+    assert_eq!((track.turn, track.is_flipped), (1, false));
+    track.turn_by(-2);
+    assert_eq!(track.turn, 3);
+    track.turn_by(1);
+    assert!(track.is_seen_as_recorded());
+    // Mirrored, turned, mirrored again: turned the other way.
+    track.flip();
+    track.turn_by(1);
+    track.flip();
+    assert_eq!((track.turn, track.is_flipped), (3, false));
+}

@@ -16,8 +16,8 @@
 //!   played like the recording. [`save`] makes one, replaces one or the recording itself, or writes the files
 //!   somewhere else; [`write_file`] is the part of it that writes one file, whatever it belongs to.
 //!
-//! A single file of somebody else is a take as well ([`Take::of_file`]), and a picture in a format that needs ffmpeg is
-//! read by [`still()`].
+//! A single file of somebody else is a take as well ([`Take::of_file`]), which [`save_file`] saves with changes. A
+//! picture in a format that needs ffmpeg is read by [`still()`].
 //!
 //! ```text
 //! 2026-12-26 13-52-51/
@@ -81,6 +81,7 @@ mod plan;
 mod player;
 mod playing;
 mod preview;
+mod single;
 mod snap;
 mod sound;
 mod still;
@@ -111,6 +112,7 @@ pub use player::{
 pub use preview::{
     PREVIEW_PICTURES, PREVIEW_STEP, Preview, PreviewTile, cached_preview, forget_preview, preview,
 };
+pub use single::{ClipFormat, FileLoss, FileSave, save_file};
 pub use snap::{
     MIN_PLACE, PlaceHandle, SNAP_REACH, SnapGuides, SnapLines, grow_place, move_place, resize_place,
 };
@@ -124,6 +126,6 @@ pub use strip::KeyPictures;
 pub use take::{ALL_VOICES, FILE, MAX_SOUNDS, PROGRAM, Part, Sound, Take, TakeKind, Tile, inside};
 pub use view::{CustomLayout, CustomPlace, TakeView, TrackView, arrange, arrange_edited};
 pub use write::{
-    FfmpegWriter, FileSettings, FileWriter, KeptSound, SoundSettings, VideoSettings, Way, WriteAsk,
-    Written, extension_for, write_file,
+    FfmpegWriter, FileSettings, FileWriter, Foreign, KeptSound, SoundSettings, VideoSettings, Way,
+    WriteAsk, Written, extension_for, write_file,
 };

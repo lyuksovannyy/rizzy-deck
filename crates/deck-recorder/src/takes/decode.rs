@@ -77,7 +77,7 @@ const KEYS_WITHIN: [Duration; 3] = [
 const KEYS_LIMIT: Duration = Duration::from_secs(10);
 /// How much further back than it is to be sure of something in such a file: a second of a film and more is stored
 /// before the sound that belongs to it, and the other way round.
-const ROUGHLY: Duration = Duration::from_secs(2);
+pub(super) const ROUGHLY: Duration = Duration::from_secs(2);
 /// What a file may be and may open. It is a film or a sound itself, and no list of other files or of addresses under
 /// the name of one: ffmpeg would follow it. The formats are those of what the recorder writes and of all types in
 /// `deck_media::kind`.
@@ -116,8 +116,6 @@ type Stamp = (u64, Option<SystemTime>);
 struct Known {
     stamp: Stamp,
     probe: Probe,
-    /// It is a stream without a list of its key frames.
-    is_rough: bool,
 }
 
 impl fmt::Debug for FfmpegMedia {
@@ -158,11 +156,10 @@ impl FfmpegMedia {
         {
             return Ok(known.probe.clone());
         }
-        let (probe, is_rough) = self.look_into(file, stop)?;
+        let probe = self.look_into(file, stop)?;
         let known = Known {
             stamp,
             probe: probe.clone(),
-            is_rough,
         };
         self.known.lock().insert(file.to_owned(), known);
         Ok(probe)
@@ -171,7 +168,10 @@ impl FfmpegMedia {
     /// Whether ffmpeg only roughly goes to a time in this file. What the recorder writes is not like that, so a file
     /// that nobody has looked into counts as a good one.
     fn is_rough(&self, file: &Path) -> bool {
-        self.known.lock().get(file).is_some_and(|it| it.is_rough)
+        self.known
+            .lock()
+            .get(file)
+            .is_some_and(|it| it.probe.about.is_rough)
     }
 
     /// The timestamp to go to, so that the picture of this time comes out. `None` to read from the start.
@@ -198,7 +198,7 @@ impl FfmpegMedia {
         None
     }
 
-    fn look_into(&self, file: &Path, stop: &StopSwitch) -> Result<(Probe, bool), RecorderError> {
+    fn look_into(&self, file: &Path, stop: &StopSwitch) -> Result<Probe, RecorderError> {
         let what = READING.to_owned();
         let ask = |args, limit| {
             if stop.is_off() {
@@ -256,7 +256,7 @@ impl FfmpegMedia {
             damage,
             about: said.about,
         };
-        Ok((probe, said.is_rough))
+        Ok(probe)
     }
 }
 
@@ -341,17 +341,8 @@ fn strings<const N: usize>(args: [&str; N]) -> impl Iterator<Item = OsString> {
     args.map(OsString::from).into_iter()
 }
 
-/// Goes to the last key frame that is not later than this, in terms of the timestamps in the file. Before the
-/// start of a file nothing is found, and at its start there is nothing to look for.
-pub(super) fn seek_args(at: Duration, file_start: Duration) -> Vec<OsString> {
-    if at <= file_start {
-        return Vec::new();
-    }
-    go_to(at).collect()
-}
-
 /// Goes to this timestamp, or to what comes before it.
-fn go_to(timestamp: Duration) -> impl Iterator<Item = OsString> {
+pub(super) fn go_to(timestamp: Duration) -> impl Iterator<Item = OsString> {
     let args = strings(["-noaccurate_seek", "-seek_timestamp", "1", "-ss"]);
     args.chain([seconds(timestamp).into()])
 }
@@ -384,7 +375,7 @@ fn format_of(file: &Path) -> Option<&'static str> {
 }
 
 /// Opens a file whose timestamps count from `origin`.
-fn open_args(file: &Path, origin: Duration) -> impl Iterator<Item = OsString> {
+pub(super) fn open_args(file: &Path, origin: Duration) -> impl Iterator<Item = OsString> {
     let offset =
         (!origin.is_zero()).then(|| ["-itsoffset".into(), format!("-{}", seconds(origin))]);
     let offset = offset.into_iter().flatten().map(OsString::from);
@@ -566,8 +557,6 @@ struct Said {
     has_video: bool,
     start: Duration,
     end: Option<Duration>,
-    /// There is no list of its key frames.
-    is_rough: bool,
     about: About,
 }
 
@@ -589,7 +578,10 @@ impl Said {
         // Matroska files say when they end, others how long they are.
         let says_end = format.contains("matroska");
         let mut said = Self {
-            is_rough: format.contains("mpeg"),
+            about: About {
+                is_rough: format.contains("mpeg"),
+                ..About::default()
+            },
             ..Self::default()
         };
         let mut of = Of::File;
@@ -622,11 +614,15 @@ impl Said {
                     let is_hdr = line.contains("smpte2084") || line.contains("arib-std-b67");
                     said.about.is_hdr |= !said.has_video && is_hdr;
                     said.has_video = true;
+                } else {
+                    said.about.has_cover |= line.contains(": Video: ");
+                    said.about.has_subtitles |= line.contains(": Subtitle: ");
                 }
             } else if ["Chapter", "Program ", "Stream group"]
                 .iter()
                 .any(|start| line.starts_with(start))
             {
+                said.about.has_chapters |= line.starts_with("Chapter");
                 of = Of::Other;
             } else if let Some((name, value)) = line.split_once(": ") {
                 let (about, sound) = match of {

@@ -36,7 +36,8 @@
 
 use self::feed::Feed;
 use super::decode::{
-    Input, Running, SoundFormat, StopSwitch, TOLERANCE, WARM_UP, input, on_time, seconds, seek_args,
+    Input, Running, SoundFormat, StopSwitch, TOLERANCE, WARM_UP, go_to, input, on_time, open_args,
+    seconds,
 };
 use super::edit::{Edit, EditedVideo};
 use super::media::{Halt, Media, PictureInfo, Probe};
@@ -161,6 +162,23 @@ pub struct WriteAsk {
     pub chapters: Option<String>,
     /// How to encode it, if it has to be.
     pub settings: FileSettings,
+    /// What is special about it if the recorder did not write it.
+    pub foreign: Foreign,
+}
+
+/// What is special about a file of somebody else. By default nothing is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Foreign {
+    /// [`Part::origin`](super::Part::origin). All other times count from there.
+    pub origin: Duration,
+    /// [`About::is_rough`](super::About::is_rough).
+    pub is_rough: bool,
+    /// The new file has another format, so nothing of it is copied.
+    pub is_converted: bool,
+    /// The new file gets the cover, too.
+    pub keeps_cover: bool,
+    /// Only what everybody may know about the file is kept of what it says about itself, and not where it was made.
+    pub is_for_others: bool,
 }
 
 /// What has to be done to write a file.
@@ -243,10 +261,11 @@ impl WriteAsk {
         let is_changed = is_changed || self.is_drawn_on();
         let has_new_sound = self.sounds.iter().any(|sound| self.is_changed(sound));
         match (is_cut || is_changed, start.is_zero()) {
+            _ if self.foreign.is_converted => Way::Encode,
             (true, _) => Way::Encode,
             _ if has_new_sound && self.picture.is_some() => Way::EncodeSounds,
             _ if has_new_sound => Way::Encode,
-            (false, true) if self.has_all_sounds => Way::Keep,
+            (false, true) if self.has_all_sounds && !self.foreign.is_for_others => Way::Keep,
             (false, true) => Way::Move,
             // A file with only sound gets less silence at its start, and that is a part of the sound.
             (false, false) if self.picture.is_none() => Way::Encode,
@@ -300,6 +319,8 @@ pub struct Written {
     /// What could not be read of the old file, in the words of ffmpeg. That is missing in the new one: a video
     /// stands still there, and a sound is silent. Nobody should give up the old file for it.
     pub damage: Option<String>,
+    /// The new file has no cover, although one was to be [kept](Foreign::keeps_cover).
+    pub has_lost_cover: bool,
 }
 
 /// Does the work of a file that cannot be copied as it is. [`FfmpegWriter`] does it with ffmpeg.
@@ -613,8 +634,8 @@ impl FfmpegWriter {
 
     /// What ffmpeg says about a file.
     fn describe(&self, file: &Path) -> Option<String> {
-        let args = ["-loglevel", "info", "-i"].map(OsString::from);
-        let args = args.into_iter().chain([input(file)]);
+        let args = ["-loglevel", "info"].map(OsString::from);
+        let args = args.into_iter().chain(open_args(file, Duration::ZERO));
         let limit = Duration::from_secs(20);
         // It complains that nothing is to be written, and says what is in the file before.
         let said = self
@@ -622,6 +643,19 @@ impl FfmpegWriter {
             .ffmpeg()
             .ask("reading a sound", args, limit, |_| {});
         Some(said.ok()?.stderr)
+    }
+
+    /// What a file says about itself that everybody may know.
+    fn tags(&self, file: &Path) -> Result<Vec<(String, String)>, RecorderError> {
+        let args = ["-f", "ffmetadata", "pipe:1"].map(OsString::from);
+        let args = open_args(file, Duration::ZERO).chain(args);
+        let limit = Duration::from_secs(20);
+        let said =
+            self.encoders
+                .ffmpeg()
+                .ask("reading what a file is called", args, limit, |_| {})?;
+        // Without anything to write it complains, and there is nothing to keep then.
+        Ok(tags_for_others(&said.stdout))
     }
 
     /// The codec of an uncompressed sound, such as `pcm_s24le`.
@@ -648,7 +682,13 @@ fn finished(
         return Err(RecorderError::Closed);
     }
     let damage = damage(ask, &running);
-    failure.map_or(Ok(Some(Written { damage })), Err)
+    failure.map_or(
+        Ok(Some(Written {
+            damage,
+            ..Written::default()
+        })),
+        Err,
+    )
 }
 
 /// It leaves out what it cannot read, and the last picture before it is held: such a file is as long as it should be,
@@ -670,8 +710,13 @@ impl FileWriter for FfmpegWriter {
         progress: &mut dyn FnMut(f32),
     ) -> Result<Written, RecorderError> {
         let way = ask.way();
+        let tags = match ask.foreign.is_for_others {
+            true => Some(self.tags(&ask.file)?),
+            false => None,
+        };
+        let tags = tags.as_deref();
         if !matches!(way, Way::Encode | Way::EncodeSounds) {
-            return self.run(ask, move_args(ask, None, to), None, halt, progress);
+            return self.run(ask, move_args(ask, None, tags, to), None, halt, progress);
         }
         let mut ask = ask.clone();
         self.adapt_sound(&mut ask, to)?;
@@ -683,12 +728,12 @@ impl FileWriter for FfmpegWriter {
         let feed = Feed::new(ask, size, &formats, to)?;
         let feed = feed.as_ref();
         if way == Way::EncodeSounds {
-            return self.run(ask, move_args(ask, feed, to), feed, halt, progress);
+            return self.run(ask, move_args(ask, feed, tags, to), feed, halt, progress);
         }
         let Some(size) = ask.new_size() else {
             let is_wav = extension_of(to) == "wav" && ask.settings.sound.depth.is_none();
             let pcm = is_wav.then(|| self.pcm(&ask.file)).flatten();
-            let args = encode_args(ask, None, pcm.as_deref(), feed, to);
+            let args = encode_args(ask, None, pcm.as_deref(), feed, tags, to);
             return self.run(ask, args, feed, halt, progress);
         };
         let VideoSettings { codec, encoder, .. } = ask.settings.video;
@@ -698,7 +743,7 @@ impl FileWriter for FfmpegWriter {
             if halt.is_set() {
                 return Err(RecorderError::Closed);
             }
-            let args = encode_args(ask, Some(&encoder), None, feed, to);
+            let args = encode_args(ask, Some(&encoder), None, feed, tags, to);
             match self.run(ask, args, feed, halt, progress) {
                 Ok(written) => return Ok(written),
                 Err(error) => {
@@ -722,16 +767,92 @@ fn add(args: &mut Vec<OsString>, text: &str) {
     args.extend(text.split(' ').map(OsString::from));
 }
 
-/// The chapters, and what the file and its sounds are called.
-fn names(ask: &WriteAsk) -> String {
-    let chapters = if ask.chapters.is_some() { 1 } else { -1 };
-    let mut args = format!("-map_metadata 0 -map_chapters {chapters}");
-    for (n, KeptSound { stream, .. }) in ask.sounds.iter().enumerate() {
-        args += &format!(" -map_metadata:s:a:{n} 0:s:a:{stream}");
-        let is_first = if n == 0 { "default" } else { "0" };
-        args += &format!(" -disposition:a:{n} {is_first}");
+/// What a file for others may say about itself. A camera writes where it was, and what else it writes nobody knows.
+const FOR_OTHERS: [&str; 15] = [
+    "title",
+    "artist",
+    "album_artist",
+    "album",
+    "date",
+    "year",
+    "genre",
+    "track",
+    "disc",
+    "composer",
+    "performer",
+    "copyright",
+    "language",
+    "show",
+    "creation_time",
+];
+
+/// Those of [`FOR_OTHERS`] in ffmpeg's format for metadata.
+fn tags_for_others(text: &str) -> Vec<(String, String)> {
+    /// Longer ones are no names.
+    const MOST: usize = 1000;
+    let mut tags = Vec::new();
+    // The first line says what it is.
+    let mut chars = text.split_once('\n').map_or("", |(_, rest)| rest).chars();
+    let (mut name, mut words) = (None::<String>, String::new());
+    loop {
+        match chars.next() {
+            Some('\\') => words.extend(chars.next()),
+            Some('=') if name.is_none() => name = Some(std::mem::take(&mut words)),
+            // What is about the streams and the chapters.
+            Some('[') if name.is_none() && words.is_empty() => return tags,
+            end @ (Some('\n') | None) => {
+                let value = std::mem::take(&mut words);
+                if let Some(name) = name.take().map(|name| name.to_ascii_lowercase())
+                    && FOR_OTHERS.contains(&name.as_str())
+                    && value.len() <= MOST
+                {
+                    tags.push((name, value));
+                }
+                if end.is_none() {
+                    return tags;
+                }
+            }
+            Some(letter) => words.push(letter),
+        }
     }
-    args
+}
+
+/// The chapters, and what the file and its sounds are called. `tags` are all that the file may say about itself, or else
+/// it says the same as the old one.
+fn add_names(ask: &WriteAsk, tags: Option<&[(String, String)]>, args: &mut Vec<OsString>) {
+    let chapters = if ask.chapters.is_some() { 1 } else { -1 };
+    let from = if tags.is_some() { -1 } else { 0 };
+    add(
+        args,
+        &format!("-map_metadata {from} -map_chapters {chapters}"),
+    );
+    if tags.is_some() && ask.picture.is_some() {
+        add(args, "-map_metadata:s:v -1");
+    }
+    if let (None, None, [sound]) = (tags, ask.picture, &ask.sounds[..]) {
+        // Some formats keep the names of a song with its sound, and others with the file.
+        add(args, &format!("-map_metadata:g 0:s:a:{}", sound.stream));
+    }
+    for (name, value) in tags.into_iter().flatten() {
+        args.push("-metadata".into());
+        args.push(format!("{name}={value}").into());
+    }
+    for (n, KeptSound { stream, .. }) in ask.sounds.iter().enumerate() {
+        if tags.is_some() && ask.picture.is_none() {
+            add(args, &format!("-map_metadata:s:a:{n} -1"));
+        } else {
+            add(args, &format!("-map_metadata:s:a:{n} 0:s:a:{stream}"));
+        }
+        let is_first = if n == 0 { "default" } else { "0" };
+        add(args, &format!("-disposition:a:{n} {is_first}"));
+    }
+}
+
+/// The picture that belongs to a sound, as it is.
+fn add_cover(ask: &WriteAsk, args: &mut Vec<OsString>) {
+    if ask.foreign.keeps_cover && ask.picture.is_none() {
+        add(args, "-map 0:v:0 -c:v copy -disposition:v:0 attached_pic");
+    }
 }
 
 fn chapters_input(ask: &WriteAsk, args: &mut Vec<OsString>) {
@@ -753,14 +874,16 @@ fn container(to: &Path, codec: Option<VideoCodec>) -> &'static str {
 }
 
 /// The same packets at other times, but for the sounds that come from `feed`.
-fn move_args(ask: &WriteAsk, feed: Option<&Feed<'_>>, to: &Path) -> Vec<OsString> {
-    let start = ask.range().start;
+fn move_args(
+    ask: &WriteAsk,
+    feed: Option<&Feed<'_>>,
+    tags: Option<&[(String, String)]>,
+    to: &Path,
+) -> Vec<OsString> {
     let mut args = Vec::new();
-    if !start.is_zero() {
-        add(&mut args, &format!("-itsoffset -{}", seconds(start)));
-    }
-    add(&mut args, "-copyts -i");
-    args.push(input(&ask.file));
+    add(&mut args, "-copyts");
+    let start = ask.range().start + ask.foreign.origin;
+    args.extend(open_args(&ask.file, start));
     match feed {
         Some(feed) => feed.add_inputs(&mut args),
         None => chapters_input(ask, &mut args),
@@ -793,7 +916,7 @@ fn move_args(ask: &WriteAsk, feed: Option<&Feed<'_>>, to: &Path) -> Vec<OsString
             },
         );
     }
-    add(&mut args, &names(ask));
+    add_names(ask, tags, &mut args);
     if chains.is_empty() {
         add(&mut args, "-c copy");
     } else {
@@ -815,12 +938,24 @@ fn move_args(ask: &WriteAsk, feed: Option<&Feed<'_>>, to: &Path) -> Vec<OsString
     args
 }
 
+/// Opens the file to decode what is kept of it.
+fn add_file(ask: &WriteAsk, args: &mut Vec<OsString>) {
+    let begin = ask.origin().saturating_sub(WARM_UP);
+    // Where nobody can go to an exact place, all of it is read, or its first pictures would be missing.
+    if begin > ask.file_start && !ask.foreign.is_rough {
+        args.extend(go_to(begin + ask.foreign.origin));
+    }
+    add(args, "-copyts");
+    args.extend(open_args(&ask.file, ask.foreign.origin));
+}
+
 /// Decodes from before the start on, cuts exactly, and encodes. What is changed comes from `feed`.
 fn encode_args(
     ask: &WriteAsk,
     encoder: Option<&Encoder>,
     pcm: Option<&str>,
     feed: Option<&Feed<'_>>,
+    tags: Option<&[(String, String)]>,
     to: &Path,
 ) -> Vec<OsString> {
     let settings = &ask.settings;
@@ -831,10 +966,7 @@ fn encode_args(
             .flat_map(|encoder| encoder.device_args())
             .map(OsString::from),
     );
-    let begin = ask.origin().saturating_sub(WARM_UP);
-    args.extend(seek_args(begin, ask.file_start));
-    add(&mut args, "-copyts -i");
-    args.push(input(&ask.file));
+    add_file(ask, &mut args);
     match feed {
         Some(feed) => feed.add_inputs(&mut args),
         None => chapters_input(ask, &mut args),
@@ -891,7 +1023,8 @@ fn encode_args(
     args.push("-filter_complex".into());
     args.push(chains.join(";").into());
     args.extend(output);
-    add(&mut args, &names(ask));
+    add_names(ask, tags, &mut args);
+    add_cover(ask, &mut args);
     if !ask.sounds.is_empty() {
         args.extend(sound_args(
             &settings.sound,

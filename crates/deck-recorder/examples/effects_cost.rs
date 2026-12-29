@@ -8,9 +8,9 @@
 use deck_core::media::VideoFrame;
 use deck_recorder::takes::fake::{FakeSound, take};
 use deck_recorder::takes::{
-    DrawAsk, Edit, EditedVideo, FfmpegMedia, FfmpegWriter, FileSettings, Halt, KeptSound, Look,
-    Media as _, PictureAsk, PictureInfo, PlayView, Player, SOUND_RATE, Seek, SoundAsk, SoundChain,
-    SoundEdit, SoundInput, Take, VideoDrawer, WriteAsk, write_file,
+    DrawAsk, Edit, EditedVideo, FfmpegMedia, FfmpegWriter, FileSettings, Foreign, Halt, KeptSound,
+    Look, Media as _, PictureAsk, PictureInfo, PlayView, Player, SOUND_RATE, Seek, SoundAsk,
+    SoundChain, SoundEdit, SoundInput, Take, VideoDrawer, WriteAsk, write_file,
 };
 use deck_recorder::{
     CanvasSize, EncoderCatalog, EncoderPreference, Ffmpeg, FrameRate, RecorderSettings,
@@ -304,6 +304,7 @@ fn saving(
         length: LENGTH,
         chapters: None,
         settings,
+        foreign: Foreign::default(),
     };
     let write = |ask: &WriteAsk, to: &Path| -> Result<Duration> {
         let start = Instant::now();

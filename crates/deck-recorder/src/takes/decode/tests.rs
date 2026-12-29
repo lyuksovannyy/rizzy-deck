@@ -220,7 +220,7 @@ Stream mapping:";
     let said = Said::of(film).unwrap();
     // The name of the file says nothing about its format.
     assert_eq!(said.end, Some(Duration::from_micros(113_398_667)));
-    assert!(said.is_rough && said.has_video && said.about.is_hdr);
+    assert!(said.about.is_rough && said.has_video && said.about.is_hdr);
     assert_eq!(said.about.title.as_deref(), Some("The Lake: a film"));
     let sound = |title: Option<&str>, language: Option<&str>, is_default| AboutSound {
         title: title.map(Into::into),
@@ -240,7 +240,7 @@ Stream mapping:";
     let said = Said::of(song).unwrap();
     let about = (said.about.title.as_deref(), said.about.artist.as_deref());
     assert_eq!(about, (Some("Waves"), Some("Somebody")));
-    assert!(!said.is_rough);
+    assert!(!said.about.is_rough);
 
     for line in [
         "[vist#0:0/hevc @ 0x55] Decoding requested, but no decoder found for: hevc\nError",

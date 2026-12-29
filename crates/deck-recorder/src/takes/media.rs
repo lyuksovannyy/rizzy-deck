@@ -55,6 +55,14 @@ pub struct About {
     pub sounds: Vec<AboutSound>,
     /// Whether its colors are brighter than a usual screen shows them.
     pub is_hdr: bool,
+    /// Whether it has a picture that belongs to its sound, such as the cover of an album.
+    pub has_cover: bool,
+    /// Whether it has subtitles.
+    pub has_subtitles: bool,
+    /// Whether it has chapters.
+    pub has_chapters: bool,
+    /// Whether it has no list of its key frames, so that nobody can go to an exact place in it.
+    pub is_rough: bool,
 }
 
 /// What a file says about one of its sounds.

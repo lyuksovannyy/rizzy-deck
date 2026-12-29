@@ -12,7 +12,7 @@
 //! pictures are large.
 
 use super::super::decode::{
-    FfmpegSounds, Frames, Running, SoundFormat, WARM_UP, input, seek_args, sound_args,
+    FfmpegSounds, Frames, ROUGHLY, Running, SoundFormat, WARM_UP, input, sound_args,
 };
 use super::super::draw::{DrawAsk, VideoDrawer};
 use super::super::edit::{EditedVideo, SoundEdit};
@@ -20,7 +20,7 @@ use super::super::media::{Halt, SoundAsk, SoundInput, Stopper};
 use super::super::sound::{
     CHAIN_BLOCK, Limiter, SOUND_RATE, SoundChain, fade_sound, frame_at, run_in_from, time_of,
 };
-use super::{Kept, WriteAsk, add, damage, picture_format, reserve};
+use super::{Kept, WriteAsk, add, add_file, damage, picture_format, reserve};
 use crate::error::RecorderError;
 use crate::ffmpeg::Ffmpeg;
 use crate::mkv::{RawVideo, feed_block, feed_header};
@@ -227,12 +227,16 @@ impl<'a> Feed<'a> {
             Running::start(&mut command, what.clone())
         });
         let pictures = pictures.transpose()?;
+        let warm_up = match self.ask.foreign.is_rough {
+            true => WARM_UP + ROUGHLY,
+            false => WARM_UP,
+        };
         let sounds = self.sounds.chunks(self.together()).map(|sounds| {
             let sounds = sounds.iter().map(|sound| SoundInput {
                 file: self.ask.file.clone(),
                 stream: sound.stream,
                 file_start: self.ask.file_start,
-                origin: Duration::ZERO,
+                origin: self.ask.foreign.origin,
             });
             // As the player asks for them.
             let ask = SoundAsk {
@@ -240,7 +244,7 @@ impl<'a> Feed<'a> {
                 sounds: sounds.collect(),
             };
             let mut command = ffmpeg.command();
-            command.args(sound_args(&ask, WARM_UP, self.ask.picture.is_some()));
+            command.args(sound_args(&ask, warm_up, self.ask.picture.is_some()));
             Running::start(&mut command, what.clone()).map(FfmpegSounds::new)
         });
         Ok(Sources {
@@ -470,10 +474,8 @@ impl Making {
 impl Drawing<'_> {
     /// Lets an ffmpeg decode the pictures that are kept.
     fn args(&self, ask: &WriteAsk) -> Vec<OsString> {
-        let begin = ask.origin().saturating_sub(WARM_UP);
-        let mut args = seek_args(begin, ask.file_start);
-        add(&mut args, "-copyts -i");
-        args.push(input(&ask.file));
+        let mut args = Vec::new();
+        add_file(ask, &mut args);
         let (kept, format) = (self.kept.chain(ask), picture_format(self.read));
         add(&mut args, "-map 0:V:0 -vf");
         args.push(format!("{kept},{format}").into());

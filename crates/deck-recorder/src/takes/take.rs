@@ -719,11 +719,15 @@ impl Tile {
         sizes.max_by_key(|(width, height)| u64::from(*width) * u64::from(*height))
     }
 
-    /// The same after cropping.
+    /// The same after cropping and turning.
     pub fn size_with(&self, edit: &Edit) -> Option<(u32, u32)> {
         let (width, height) = self.size()?;
-        if edit.track(&self.id).crop.is_none() {
-            return Some((width, height));
+        let track = edit.track(&self.id);
+        if track.crop.is_none() {
+            return Some(match track.is_on_its_side() {
+                true => (height, width),
+                false => (width, height),
+            });
         }
         let video = EditedVideo {
             id: &self.id,
