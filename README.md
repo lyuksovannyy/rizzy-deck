@@ -339,7 +339,8 @@ for songs.
 3. Taking the mouse needs the `input` group; without it the menu's window takes the clicks, but a game that has
    locked the pointer still sees its motion. The menu opens at the pointer on KDE, Hyprland and X11, and in the
    middle of the screen on other Wayland desktops. Escape does not close a menu on Wayland, because only the
-   desktop sees the keyboard; a right click does.
+   desktop sees the keyboard, unless a window of
+   Rizzy Deck has it; a right click does.
 4. On Wayland it needs a compositor with `ext-data-control-v1` or `wlr-data-control-unstable-v1`, such as KDE
    Plasma, Sway or Hyprland; only the first one, on KDE, was tried. GNOME has neither, and the page says so. On
    KDE another clipboard manager usually has Super+V, which KDE calls Meta+V: the Clipboard page says how to free it.
@@ -545,6 +546,21 @@ recognized and a radial menu open above the other windows. They know of each oth
   stays beside them.
 - Escape closes the topmost one only, one with each press.
 - All of them close when the screen locks. The main window and the viewer stay.
+
+On Wayland with layers, which GNOME does not have, an empty overlay is always there over every screen. Where the desktop
+also says on which screen the pointer is (KDE Plasma and Hyprland; only the first was tried), radial menus appear in it:
+in a nested KDE session after about 0.01 s in place of 0.1 s. It lets every click through, never has the keyboard and is
+not drawn while it is empty. A menu has a window of its own, as everywhere else, while another of these windows is open,
+and where it needs the clicks because the mouse cannot be taken.
+
+The overlay may cost a game in full screen some performance, as the desktop has to look after one more surface in
+each of the game's pictures. Nobody has measured that yet. If a game suffers, switch the overlay off in `settings.toml`,
+as the settings screen does not have it, and start Rizzy Deck again:
+
+```toml
+[experimental]
+overlay_surface = false
+```
 
 ### Recognizing songs
 

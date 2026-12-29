@@ -10,6 +10,7 @@
 //!
 //! | System | How |
 //! |---|---|
+//! | Wayland with layers, while nothing else of ours is above the other windows | the surface that is always there: see `shell/overlay/host.rs`. The ring is on the screen some milliseconds after the shortcut in place of about 80. Not where the window has to take the mouse, nor where the desktop does not name the screen |
 //! | Wayland with layers (KDE Plasma, Hyprland, Sway, COSMIC) | a layer above everything, full screen windows included, without the keyboard and with an empty input region |
 //! | Wayland without (GNOME) | a normal window, which the desktop places and may focus |
 //! | X11, Windows, macOS | a popup that is not activated. Clicks do not pass through it. Not run on these yet |
@@ -18,6 +19,8 @@ use super::ring::{self, Face, Look, Motion};
 use crate::bridge;
 use crate::services::Services;
 use crate::services::radial::{Aimed, OpenMenu, Placement, RadialNews};
+#[cfg(target_os = "linux")]
+use crate::shell::overlay::host::{self, HostView};
 use crate::shell::overlay::{self, stack::Kind};
 use crate::shell::{APP_ID, screen_window};
 use crate::theme::Tokens;
@@ -48,7 +51,42 @@ enum Slot {
     Closed,
     /// The window is on its way, and what happened to the menu since.
     Opening(u64, Vec<RadialNews>),
-    Open(WindowHandle<OverlayView>),
+    Open(Place),
+}
+
+/// Where the ring is.
+#[derive(Clone)]
+enum Place {
+    /// In a window of its own.
+    Window(WindowHandle<OverlayView>),
+    /// In the surface that is always there. Only that keeps the ring, so that it ends with the surface.
+    #[cfg(target_os = "linux")]
+    Host(WindowHandle<HostView>, WeakEntity<OverlayView>),
+}
+
+impl Place {
+    fn follow(self, news: &RadialNews, cx: &mut App) {
+        match self {
+            // Fails when the desktop closed the window first.
+            Self::Window(window) => {
+                let _ = window.update(cx, |view, _, cx| view.follow(news, cx));
+            }
+            #[cfg(target_os = "linux")]
+            Self::Host(_, view) => {
+                let _ = view.update(cx, |view, cx| view.follow(news, cx));
+            }
+        }
+    }
+
+    fn close(self, cx: &mut App) {
+        match self {
+            Self::Window(window) => {
+                let _ = window.update(cx, |_, window, _| window.remove_window());
+            }
+            #[cfg(target_os = "linux")]
+            Self::Host(window, _) => host::clear(window, cx),
+        }
+    }
 }
 
 impl Global for Overlay {}
@@ -80,29 +118,30 @@ fn follow(news: RadialNews, cx: &mut App) {
         change => match &mut cx.global_mut::<Overlay>().0 {
             Slot::Closed => {}
             Slot::Opening(_, missed) => missed.push(change),
-            Slot::Open(window) => {
-                // Fails when the desktop closed the window first.
-                let _ = window
-                    .clone()
-                    .update(cx, |view, _, cx| view.follow(&change, cx));
-            }
+            Slot::Open(place) => place.clone().follow(&change, cx),
         },
     }
 }
 
 fn close(cx: &mut App) {
-    if let Slot::Open(window) = std::mem::take(&mut cx.global_mut::<Overlay>().0) {
-        let _ = window.update(cx, |_, window, _| window.remove_window());
+    if let Slot::Open(place) = std::mem::take(&mut cx.global_mut::<Overlay>().0) {
+        place.close(cx);
     }
 }
 
 fn open(menu: OpenMenu, cx: &mut App) {
     close(cx);
+    let asked = Instant::now();
     let session = menu.session;
+    #[cfg(target_os = "linux")]
+    if let Some(place) = open_in_host(&menu, asked, cx) {
+        cx.global_mut::<Overlay>().0 = Slot::Open(place);
+        return;
+    }
     cx.global_mut::<Overlay>().0 = Slot::Opening(session, Vec::new());
     cx.spawn(async move |cx| {
         for frame in cx.update(|cx| frames(&menu, cx)) {
-            let opened = cx.update(|cx| open_window(&menu, &frame, cx)).await;
+            let opened = cx.update(|cx| open_window(&menu, &frame, asked, cx)).await;
             let window = match opened {
                 Ok(window) => window,
                 Err(error) => {
@@ -115,13 +154,8 @@ fn open(menu: OpenMenu, cx: &mut App) {
                 match slot {
                     Slot::Opening(current, missed) if *current == session => {
                         let missed = std::mem::take(missed);
-                        *slot = Slot::Open(window);
-                        // The desktop may close it, for example with its screen. The mouse must
-                        // not stay with a menu that nobody sees. After a menu it says nothing new.
-                        let _ = window.update(cx, |_, _, cx| {
-                            cx.on_release(|view, cx| view.report(SessionEvent::FocusLost, cx))
-                                .detach();
-                        });
+                        *slot = Slot::Open(Place::Window(window));
+                        let _ = window.update(cx, |_, _, cx| end_with_the_view(cx));
                         for news in missed {
                             follow(news, cx);
                         }
@@ -146,6 +180,56 @@ fn open(menu: OpenMenu, cx: &mut App) {
         });
     })
     .detach();
+}
+
+/// The desktop may close the window, for example with its screen. The mouse must not stay with a menu that nobody
+/// sees. After a menu it says nothing new.
+fn end_with_the_view(cx: &mut Context<OverlayView>) {
+    cx.on_release(|view, cx| view.report(SessionEvent::FocusLost, cx))
+        .detach();
+}
+
+/// Draws the ring in the surface that is always there. `None` if that is not over the screen of the ring, if something
+/// else of ours is open, which would be above it, or if the ring needs the clicks. The desktop is only known to pass
+/// them on at once to a window that is new.
+#[cfg(target_os = "linux")]
+fn open_in_host(menu: &OpenMenu, asked: Instant, cx: &mut App) -> Option<Place> {
+    let screen = menu.placement.screen.as_ref()?;
+    if menu.needs_pointer || !overlay::is_alone(Kind::Ring, cx) {
+        return None;
+    }
+    let display = host::display_named(&screen.name, cx)?;
+    let reach = ring::reach(&menu.menu.appearance);
+    let view = OverlayView::of(menu, Some(center_on(&menu.placement, screen.bounds, reach)));
+    let placed = SessionEvent::Placed {
+        at_pointer: is_at_pointer(&menu.placement, screen.bounds, reach),
+    };
+    let mut drawn = None;
+    let window = host::put(display, cx, |window, cx| {
+        view.report(placed, cx);
+        log_first_frame(asked, window);
+        let view = cx.new(|cx| {
+            end_with_the_view(cx);
+            view
+        });
+        drawn = Some(view.downgrade());
+        view.into()
+    })?;
+    Some(Place::Host(window, drawn?))
+}
+
+fn log_first_frame(asked: Instant, window: &Window) {
+    let ms = move || asked.elapsed().as_secs_f64() * 1e3;
+    window.on_next_frame(move |window, _| {
+        let (size, first) = (window.viewport_size(), ms());
+        // By then the first one has gone to the desktop.
+        window.on_next_frame(move |_, _| {
+            log::debug!(
+                "the overlay was drawn after {first:.1} ms, the frame behind it after {:.1} ms, {size:?} large",
+                ms()
+            );
+        });
+    });
 }
 
 /// A window to try.
@@ -320,6 +404,7 @@ fn popup_frame(menu: &OpenMenu, reach: f64, cx: &App) -> Frame {
 fn open_window(
     menu: &OpenMenu,
     frame: &Frame,
+    asked: Instant,
     cx: &mut App,
 ) -> Task<Result<WindowHandle<OverlayView>>> {
     let options = WindowOptions {
@@ -348,12 +433,8 @@ fn open_window(
         at_pointer: frame.is_at_pointer,
     };
     view.report(placed, cx);
-    let asked = Instant::now();
     cx.open_window(options, move |window, cx| {
-        window.on_next_frame(move |window, _| {
-            let (size, delay) = (window.viewport_size(), asked.elapsed());
-            log::debug!("the overlay was drawn after {delay:?}, {size:?} large");
-        });
+        log_first_frame(asked, window);
         window.set_window_title("Rizzy Deck radial menu");
         if is_click_through {
             window.set_input_region(Some(&[]));

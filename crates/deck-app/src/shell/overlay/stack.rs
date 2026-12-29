@@ -143,6 +143,12 @@ impl Stack {
         }
     }
 
+    /// Whether nothing else is open.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub fn is_alone(&self, kind: Kind) -> bool {
+        self.open.iter().all(|other| *other == kind)
+    }
+
     fn is_open(&self, kind: Kind) -> bool {
         self.open.contains(&kind)
     }
@@ -179,11 +185,14 @@ mod tests {
         assert_eq!(stack.all(), [Clipboard, Songs]);
         assert_eq!(stack.opens(Ring), []);
         assert_eq!(stack.all(), [Ring, Clipboard, Songs]);
+        assert!(!stack.is_alone(Ring));
         stack.closed(Ring);
         assert_eq!(stack.top(), Some(Clipboard));
         stack.closed(Clipboard);
         stack.closed(Songs);
         assert_eq!(stack.top(), None);
+        stack.opens(Ring);
+        assert!(stack.is_alone(Ring));
     }
 
     #[test]

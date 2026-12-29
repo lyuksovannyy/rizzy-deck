@@ -1,10 +1,13 @@
 //! What the windows above the others do to each other: which closes for which, and whose Escape is whose.
 
 use deck_core::command::{Command, Invocation};
+use deck_core::flume;
 use deck_core::keys::Key;
 use deck_core::shortcut::Trigger;
 use deck_input::ActiveScreen;
-use deck_radial::{Activation, MenuId, RadialItem, RadialMenu};
+use deck_radial::capture::CaptureError;
+use deck_radial::capture::fake::FakePointer;
+use deck_radial::{Activation, Located, MenuId, Point, RadialItem, RadialMenu, Rect, Screen};
 use deck_songs::service::QUESTION_VERSION;
 use deck_songs::{SongSettings, fake};
 use gpui_kit::base::Root;
@@ -15,8 +18,9 @@ use rizzy_deck::emoji::EmojiPicker;
 use rizzy_deck::pages::radial::overlay::OverlayView;
 use rizzy_deck::palette::PaletteView;
 use rizzy_deck::services::headless::{Headless, settle};
-use rizzy_deck::services::{Backends, RECOGNIZE, Request};
-use rizzy_deck::shell::{AreaPicker, MainWindow};
+use rizzy_deck::services::{Backends, ExperimentalSettings, RECOGNIZE, Request};
+use rizzy_deck::shell::overlay::host::HostView;
+use rizzy_deck::shell::{AreaPicker, MainWindow, PretendLayers, show_overlay};
 use rizzy_deck::songs::SongView;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -67,7 +71,13 @@ impl<'a> Test<'a> {
     fn windows(&mut self) -> Vec<(&'static str, AnyWindowHandle)> {
         let mut all = Vec::new();
         for window in self.cx.windows() {
-            let name = if window.downcast::<OverlayView>().is_some() {
+            let name = if let Some(host) = window.downcast::<HostView>() {
+                match host.read_with(self.cx, |host, _| host.is_empty()) {
+                    Ok(true) => "host",
+                    Ok(false) => "host with a ring",
+                    Err(_) => continue,
+                }
+            } else if window.downcast::<OverlayView>().is_some() {
                 "ring"
             } else if window.downcast::<AreaPicker>().is_some() {
                 "area"
@@ -127,6 +137,37 @@ impl<'a> Test<'a> {
     fn recognize(&self) {
         let commands = &self.app.services.commands;
         commands.invoke(&Invocation::new(RECOGNIZE)).unwrap();
+    }
+
+    /// With the surface that is always there, on a desktop that says where the pointer is.
+    fn with_a_host(cx: &'a mut TestAppContext) -> Self {
+        let mut stage = Self::new(cx);
+        stage.know_the_pointer();
+        stage.cx.update(|cx| {
+            cx.set_global(PretendLayers);
+            show_overlay(cx);
+        });
+        stage.until(&["host"]);
+        stage
+    }
+
+    fn know_the_pointer(&self) {
+        self.app.radial.put_pointer(Some(Located {
+            pointer: Point::new(400.0, 300.0),
+            screen: Some(Screen {
+                name: "DP-1".into(),
+                bounds: Rect::new(0.0, 0.0, 1920.0, 1080.0),
+            }),
+        }));
+    }
+
+    fn mouse(&self) -> FakePointer {
+        self.app.radial.pointer().unwrap()
+    }
+
+    fn until_the_mouse_is_free(&mut self) {
+        let mouse = self.mouse();
+        settle(self.cx, "giving back the mouse", |_| !mouse.is_captured());
     }
 
     /// Escape, as this window gets it.
@@ -294,4 +335,127 @@ fn the_active_screen_is_known_where_the_desktop_tells() {
     };
     desktop.be_at(Some(screen.clone()));
     assert_eq!(app.services.input.active_screen(), Some(screen));
+}
+
+#[cfg(target_os = "linux")]
+#[gpui_kit::test]
+fn a_ring_is_drawn_in_the_surface_that_is_there(cx: &mut TestAppContext) {
+    let mut stage = Test::with_a_host(cx);
+    for _ in 0..2 {
+        stage.open_ring();
+        stage.until(&["host with a ring"]);
+        assert!(stage.mouse().is_captured());
+        stage.app.services.radial.cancel().unwrap();
+        stage.until(&["host"]);
+        stage.until_the_mouse_is_free();
+    }
+
+    // The palette goes for it as ever, and it goes for the lock screen.
+    stage.ask(Request::ShowPalette);
+    stage.until(&["host", "palette"]);
+    stage.open_ring();
+    stage.until(&["host with a ring"]);
+    let lock = stage.app.lock.clone();
+    settle(stage.cx, "locking the screen", |_| lock.lock());
+    stage.until(&["host"]);
+    stage.until_the_mouse_is_free();
+
+    // It is not one of the windows that are hidden.
+    stage.ask(Request::HideAll);
+    stage.until(&["host"]);
+}
+
+/// The desktop would keep the other card above the surface.
+#[cfg(target_os = "linux")]
+#[gpui_kit::test]
+fn above_another_card_a_ring_has_its_own_window(cx: &mut TestAppContext) {
+    let mut stage = Test::with_a_host(cx);
+    let gate = stage.app.songs.hold();
+    stage.recognize();
+    stage.until(&["host", "song"]);
+    stage.open_ring();
+    stage.until(&["host", "ring", "song"]);
+    stage.escape_in("song");
+    stage.until(&["host", "song"]);
+    stage.escape_in("song");
+    stage.until(&["host"]);
+    stage.open_ring();
+    stage.until(&["host with a ring"]);
+    // And a card that opens ends the ring.
+    stage.ask(Request::ToggleClipboard);
+    stage.until(&["clipboard", "host"]);
+    drop(gate);
+}
+
+/// The desktop is not known to give the pointer to a surface that begins to take it.
+#[cfg(target_os = "linux")]
+#[gpui_kit::test]
+fn a_ring_that_needs_the_clicks_has_its_own_window(cx: &mut TestAppContext) {
+    let mut stage = Test::with_a_host(cx);
+    let refused = CaptureError::NoMouse(Vec::new());
+    stage.mouse().fail_with(Some(refused));
+    stage.open_ring();
+    stage.until(&["host", "ring"]);
+    stage.app.services.radial.cancel().unwrap();
+    stage.until(&["host"]);
+}
+
+/// The mouse is taken at once, and the ring appears when the desktop has said where the pointer is.
+#[gpui_kit::test]
+fn a_ring_that_is_on_its_way_ends_when_the_screen_locks(cx: &mut TestAppContext) {
+    let mut stage = Test::new(cx);
+    let (answer, wait) = flume::bounded::<()>(0);
+    stage.app.radial.hold_pointer(Some(wait));
+    let (lock, mouse) = (stage.app.lock.clone(), stage.mouse());
+    settle(stage.cx, "listening to the lock screen", |_| lock.lock());
+    // Behind that.
+    stage.ask(Request::ShowWindow);
+    stage.until(&["main"]);
+    stage.open_ring();
+    settle(stage.cx, "taking the mouse", |_| mouse.is_captured());
+    let locked = Instant::now();
+    assert!(lock.lock());
+    stage.until_the_mouse_is_free();
+    let took = locked.elapsed();
+    // A ring that nobody uses gives it back by itself, but much later.
+    assert!(took < Duration::from_secs(5), "after {took:?}");
+    drop(answer);
+    stage.until(&["main"]);
+}
+
+/// As with its screen.
+#[cfg(target_os = "linux")]
+#[gpui_kit::test]
+fn a_ring_ends_with_its_surface_and_the_next_one_has_a_window(cx: &mut TestAppContext) {
+    let mut stage = Test::with_a_host(cx);
+    stage.open_ring();
+    stage.until(&["host with a ring"]);
+    let (_, window) = stage.windows()[0];
+    (stage.cx)
+        .update_window(window, |_, window, _| window.remove_window())
+        .unwrap();
+    stage.until(&[]);
+    stage.until_the_mouse_is_free();
+    // It works, and the surface is made anew.
+    stage.open_ring();
+    stage.until(&["host", "ring"]);
+    stage.app.services.radial.cancel().unwrap();
+    stage.until(&["host"]);
+    stage.open_ring();
+    stage.until(&["host with a ring"]);
+}
+
+#[cfg(target_os = "linux")]
+#[gpui_kit::test]
+fn the_surface_can_be_switched_off(cx: &mut TestAppContext) {
+    let mut stage = Test::new(cx);
+    stage.know_the_pointer();
+    let off = |settings: &mut ExperimentalSettings| settings.overlay_surface = false;
+    stage.app.services.settings.update(off).unwrap();
+    stage.cx.update(|cx| {
+        cx.set_global(PretendLayers);
+        show_overlay(cx);
+    });
+    stage.open_ring();
+    stage.until(&["ring"]);
 }

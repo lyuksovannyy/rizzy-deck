@@ -12,7 +12,7 @@ mod main_window;
 #[cfg(any(target_os = "macos", test))]
 mod menu;
 mod notices;
-pub(crate) mod overlay;
+pub mod overlay;
 mod palette_window;
 mod scan_window;
 pub(crate) mod screen_window;
@@ -162,6 +162,11 @@ pub fn install(requests: Receiver<Request>, cx: &mut App) {
         }
     })
     .detach();
+}
+
+/// Opens the overlay that is always there, where the desktop has such.
+pub fn show_overlay(cx: &mut App) {
+    overlay::start(cx);
 }
 
 /// Shows the tray icon, in the accent color.
@@ -548,11 +553,9 @@ fn end(cx: &mut App, how: fn(&mut App)) {
     cx.global_mut::<Shell>().is_ending = true;
     // GPUI's Wayland client panics when quitting itself has to close a window that holds a Native
     // Shell or composition surface (gpui-fast-linux 0.1.24), so they go first.
-    overlay::close_all(cx);
+    overlay::stop(cx);
     viewer_window::hide(cx);
     main_window::hide(cx);
-    // Fails when it does not run, and then no menu is open.
-    let _ = Services::global(cx).radial.cancel();
     cx.spawn(async move |cx| {
         cx.background_executor().timer(QUIT_DELAY).await;
         cx.update(how);

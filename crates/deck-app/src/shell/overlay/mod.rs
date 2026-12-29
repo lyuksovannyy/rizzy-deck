@@ -3,6 +3,8 @@
 //!
 //! It also keeps, for each of them, that what is typed is not read while it is there ([`OwnWindow`]).
 
+#[cfg(target_os = "linux")]
+pub mod host;
 pub(crate) mod stack;
 
 use super::{
@@ -54,6 +56,27 @@ pub(crate) fn opens(kind: Kind, cx: &mut App) {
     close_these(gone, cx);
 }
 
+/// Opens the surfaces that are always there, where the desktop has such.
+pub(super) fn start(cx: &mut App) {
+    #[cfg(target_os = "linux")]
+    host::start(cx);
+    #[cfg(not(target_os = "linux"))]
+    let _ = cx;
+}
+
+/// Closes everything for good.
+pub(super) fn stop(cx: &mut App) {
+    close_all(cx);
+    #[cfg(target_os = "linux")]
+    host::stop(cx);
+}
+
+/// Whether nothing else of ours is open, which the desktop would keep above the surface that is always there.
+#[cfg(target_os = "linux")]
+pub(crate) fn is_alone(kind: Kind, cx: &mut App) -> bool {
+    overlays(cx).stack.is_alone(kind)
+}
+
 /// A usual window opens, such as the main one.
 pub(super) fn window_opens(cx: &mut App) {
     let gone = overlays(cx).stack.window_opens();
@@ -64,6 +87,8 @@ pub(super) fn window_opens(cx: &mut App) {
 pub(super) fn close_all(cx: &mut App) {
     let gone = overlays(cx).stack.close_all();
     close_these(gone, cx);
+    // One that has the mouse already may still wait for its place on the screen, and nobody has heard of it here.
+    close(Kind::Ring, cx);
 }
 
 fn close_these(kinds: Vec<Kind>, cx: &mut App) {
