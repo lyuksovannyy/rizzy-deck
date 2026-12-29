@@ -830,9 +830,10 @@ until you allow it.
 ## Downloads and CI
 
 The workflow **Build** makes the files below. Start it on GitHub under Actions, Build, Run workflow, where you
-choose the systems, or with `gh workflow run build.yml`. The run lists its files with their sizes and SHA-256,
-and keeps them for download at the bottom of its page, each in a zip of GitHub's. A pushed tag such as
-`v0.1.0` starts it too and puts the files into a draft release; that part was not tried yet.
+choose the systems, or with `gh workflow run build.yml`. It first runs the [tests](#tests-on-github) on the chosen
+systems and builds only if they pass; the form can leave them out. The run lists its files with their sizes and
+SHA-256, and keeps them for download at the bottom of its page, each in a zip of GitHub's. A pushed tag starts it
+too: see [Making a release](#making-a-release).
 
 The names start with `rizzy-deck-<version>-<commit>`:
 
@@ -863,6 +864,19 @@ anyway; with Smart App Control on, it refuses. macOS refuses the first start: mo
 Applications, try to open it, then choose Open Anyway in System Settings under Privacy & Security. It also asks
 for every permission again after each new build. `scripts/build-appimage.sh` and `scripts/build-tarball.sh` make
 the Linux files on your own computer.
+
+### Making a release
+
+1. Set `version` in the root `Cargo.toml`, let cargo update `Cargo.lock` (`cargo check`), and bring both to `main`.
+2. Push a tag with that version: `git tag v0.1.0 && git push origin v0.1.0`. For a trial, `v0.1.0-rc1` is accepted
+   with the version 0.1.0, too. A tag with another version stops at once.
+3. Wait for the run of **Build** on the Actions page. It tests on all three systems, builds all files, and puts them
+   with `SHA256SUMS` into a **draft** release that only people with write access see. If a test or a build fails,
+   there is no draft. After a failure that was not the fault of the code, choose Re-run failed jobs.
+4. Open the draft under Releases, write what changed above the notes on unsigned files, try the files, and press
+   Publish release. For a trial, tick "Set as a pre-release" first.
+
+Nothing is published by itself. The run for a tag was not tried yet.
 
 ## Use
 
@@ -1005,9 +1019,18 @@ setup and install scripts with stand-ins. After a change of the dependencies, ru
 On Linux, `scripts/check-macos.sh` type-checks the code for macOS, and `cargo check --target
 x86_64-pc-windows-gnu` that for Windows.
 
-Pushing a branch starts no workflow. `.github/workflows` has one for Windows and one for macOS, which build and
-test there; run them by hand on the Actions page. Neither has been run yet. The third,
-[Build](#downloads-and-ci), makes the files for users.
+### Tests on GitHub
+
+Pushing a branch starts no workflow. **Tests** runs when you start it on the Actions page or with
+`gh workflow run tests.yml`, and as the first part of [Build](#downloads-and-ci):
+
+| Where | What |
+|---|---|
+| Ubuntu 24.04 | The format, the licenses of all dependencies, `scripts/test-notices.py`, `scripts/check-paths.sh`, `scripts/test-setup.sh` |
+| Ubuntu 24.04, macOS 15 on Apple silicon, Windows Server 2022 | Clippy with warnings as errors, and `cargo test --workspace` |
+
+macOS on Intel is built but not tested. Nor is anything tested there that needs a device, a display, input or the
+network, as said below.
 
 Tests that need a device, a display or the network are marked `#[ignore]`. **Some of them create a virtual
 keyboard and mouse and use them**, which types and clicks in whatever has the focus. Read the reason in the

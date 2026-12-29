@@ -2,7 +2,7 @@
 
 Windows 10 2004 or later, or Windows 11, on x64. Nobody has used it on Windows yet:
 `.github/workflows/build.yml` builds the program and the installer there and starts the program with
-`--version`, and `.github/workflows/windows.yml` runs the unit tests there. The second starts only by hand.
+`--version`, after `.github/workflows/tests.yml` has run the tests there.
 
 ## What to install
 

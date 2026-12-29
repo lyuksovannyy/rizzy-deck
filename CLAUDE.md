@@ -129,7 +129,12 @@ Rules for every view:
   `scripts/check-macos.sh clippy -p <crate>`. The script type-checks for macOS without Apple's SDK, with
   stand-ins for the C compiler and a target directory of its own; run it for the whole workspace
   (`scripts/check-macos.sh`) before a merge.
-- `.github/workflows/build.yml` builds the files for users (Linux archive and AppImage, macOS, Windows). It runs when started by hand and for pushed version tags `v*`, for which it also makes a draft release. `macos.yml` and `windows.yml`, which run the tests, start only by hand (`workflow_dispatch`). Do not add triggers for ordinary pushes or pull requests.
+- `.github/workflows/build.yml` first calls `tests.yml` and then builds the files for users (Linux archive and AppImage,
+  macOS, Windows). It runs when started by hand, where the form can leave the tests out, and for pushed version tags
+  `v*`, for which the tests always run and which also make a draft release: a person publishes it. `tests.yml` has the
+  format, the scripts' own checks, and clippy and all tests on Linux, macOS and Windows; it also starts by hand. Do not
+  add triggers for ordinary pushes or pull requests. A test that fails on one OS for a reason that takes longer gets
+  `#[cfg_attr(<OS>, ignore = "fails on <OS>: <reason>")]` and stays on for the others.
 - The files that the viewer shows are listed in `crates/deck-media/src/kind.rs`, and again in the launcher entry,
   `scripts/make-desktop-entry.sh`, `Info.plist`, `packaging/windows/associations.iss` and `scripts/setup.ps1`. A test
   (`crates/deck-app/src/system/associations/packaging.rs`) compares them. No package or script makes the program the

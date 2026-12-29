@@ -19,7 +19,7 @@ Applications, and offers ffmpeg, BlackHole, OBS Studio and the pages for the per
 | Type check, on Linux or Windows | `scripts/check-macos.sh`, or `scripts/check-macos.sh clippy -p <crate>` |
 | The application, on a Mac | `scripts/bundle-macos.sh`. The shaders are compiled at start (`runtime_shaders`), so the command line tools should do without Xcode: to be tried, as GitHub's Macs have Xcode. Their `python3` collects the notices of others into `Contents/Resources/licenses` |
 | The application, on GitHub | The workflow `Build`, under Actions, Build, Run workflow; also for pushed version tags. See [README.md](../README.md#downloads-and-ci) |
-| Tests | The workflow `macOS` on GitHub. It never runs by itself: start it under Actions, macOS, Run workflow |
+| Tests | The workflow `Tests` on GitHub, on Apple silicon. `Build` runs it first; alone, start it under Actions, Tests, Run workflow |
 
 The type check uses stand-ins for the C compiler that make empty files, in a target directory of its own.
 Never link from a directory that was used that way: `cargo clean --target aarch64-apple-darwin` first.
