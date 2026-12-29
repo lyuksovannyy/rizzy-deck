@@ -34,6 +34,7 @@ use std::time::Duration;
 type Outcome<T = ()> = Result<T, Box<dyn Error>>;
 
 const WINDOW: Size<Pixels> = size(px(960.0), px(640.0));
+const NARROW: Size<Pixels> = size(px(480.0), px(540.0));
 const SMALLEST: Size<Pixels> = size(px(360.0), px(260.0));
 
 /// An evening at a lake, as nobody has seen it.
@@ -292,13 +293,83 @@ fn main() -> Outcome {
     save(&mut cx, window, &out, "viewer-song")?;
     let window = open(&mut cx, &photo_of_phone)?;
     save(&mut cx, window, &out, "viewer-no-ffmpeg")?;
+    let shots = trip.join("edited");
+    std::fs::create_dir(&shots)?;
+    let photo = shots.join("Lake 7.jpg");
+    image::DynamicImage::from(landscape(3000, 1860))
+        .into_rgb8()
+        .save(&photo)?;
+    let window = open(&mut cx, &photo)?;
+    press(&mut cx, window, "e")?;
+    save(&mut cx, window, &out, "viewer-edit")?;
+    let window = open(&mut cx, &photo)?;
+    press(&mut cx, window, "e")?;
+    press(&mut cx, window, "c")?;
+    click(&mut cx, window, "shape", 4)?;
+    drag_corner(&mut cx, window)?;
+    save(&mut cx, window, &out, "viewer-crop")?;
+    let window = open_in(&mut cx, &photo, NARROW)?;
+    press(&mut cx, window, "e")?;
+    press(&mut cx, window, "c")?;
+    save(&mut cx, window, &out, "viewer-crop-narrow")?;
+    let window = open(&mut cx, &photo)?;
+    press(&mut cx, window, "e")?;
+    for _ in 0..2 {
+        press(&mut cx, window, "]")?;
+        press(&mut cx, window, rizzy_deck::mod_key!("s"))?;
+        // Something large is written.
+        for _ in 0..4 {
+            draw(&mut cx, window)?;
+        }
+    }
+    press(&mut cx, window, rizzy_deck::mod_key!("shift-s"))?;
+    // The question fades in by this clock.
+    cx.advance_clock(Duration::from_secs(1));
+    save(&mut cx, window, &out, "viewer-save-as")?;
+    let window = open(&mut cx, &photo)?;
+    cx.update_window(window, |_, window, cx| window.click("show-versions", cx))?;
+    press(&mut cx, window, "up")?;
+    save(&mut cx, window, &out, "viewer-versions")?;
+    let window = open(&mut cx, &photo)?;
+    press(&mut cx, window, "e")?;
+    right_click(&mut cx, window)?;
+    save(&mut cx, window, &out, "viewer-edit-menu")?;
     look(Theme::Light, Accent::Blue)?;
     cx.run_until_parked();
+    let window = open(&mut cx, &photo)?;
+    press(&mut cx, window, "e")?;
+    press(&mut cx, window, "c")?;
+    save(&mut cx, window, &out, "viewer-crop-light")?;
     let window = open(&mut cx, &ring)?;
     save(&mut cx, window, &out, "viewer-transparent-light")?;
     let window = open(&mut cx, &film)?;
     press(&mut cx, window, "space")?;
     save(&mut cx, window, &out, "viewer-film-light")
+}
+
+fn click(
+    cx: &mut HeadlessAppContext,
+    window: AnyWindowHandle,
+    id: &'static str,
+    at: usize,
+) -> Outcome {
+    cx.update_window(window, |_, window, cx| window.click((id, at), cx))?;
+    draw(cx, window)
+}
+
+/// Makes the crop smaller, and holds it.
+fn drag_corner(cx: &mut HeadlessAppContext, window: AnyWindowHandle) -> Outcome {
+    let corner = cx.update_window(window, |_, window, _| {
+        window.find("crop").bounds().bottom_right()
+    })?;
+    let to = corner - point(px(160.0), px(90.0));
+    let left = Some(MouseButton::Left);
+    cx.update_window(window, |_, window, cx| {
+        window.pointer_move(corner, None, cx);
+        window.pointer_down(corner, MouseButton::Left, cx);
+        window.pointer_move(to, left, cx);
+    })?;
+    draw(cx, window)
 }
 
 fn right_click(cx: &mut HeadlessAppContext, window: AnyWindowHandle) -> Outcome {

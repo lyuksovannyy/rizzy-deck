@@ -60,6 +60,8 @@ pub enum Where {
     TimelineEdge,
     /// In a window that shows a picture.
     Viewer,
+    /// There, while the picture is edited. The keys of the viewer work as well.
+    PictureEditor,
     /// On the page Radial Menus.
     Radial,
     /// On the edge of the panel there, which makes it wider.
@@ -110,7 +112,7 @@ impl Where {
             | Self::Editing
             | Self::OnText
             | Self::TimelineEdge => "Media",
-            Self::Viewer => "viewer",
+            Self::Viewer | Self::PictureEditor => "viewer",
             Self::Radial | Self::PanelEdge => "Radial Menus",
             Self::Ai => "AI",
             Self::Extensions => "Extensions",
@@ -335,8 +337,8 @@ builtin_keys! {
     SKIP_FORWARD: Player, "Right", "Forward 5 s";
     NUDGE_BACK: Player, "Shift+Left", "Back 1 s";
     NUDGE_FORWARD: Player, "Shift+Right", "Forward 1 s";
-    PREVIOUS_PICTURE: Player, "Comma", "Previous picture";
-    NEXT_PICTURE: Player, "Period", "Next picture";
+    PREVIOUS_PICTURE: Player, "Comma", "Previous frame";
+    NEXT_PICTURE: Player, "Period", "Next frame";
     GO_TO_START: Player, "Home", "Go to the start";
     GO_TO_END: Player, "End", "Go to the end";
     PREVIOUS_MARK: Player, "P", "Previous mark";
@@ -414,8 +416,8 @@ builtin_keys! {
     PLAY_ANIMATION: Viewer, "Space", "Play or pause";
     FIRST_FILE: Viewer, "Home", "First file";
     LAST_FILE: Viewer, "End", "Last file";
-    PREVIOUS_FRAME: Viewer, "Comma", "Previous picture";
-    NEXT_FRAME: Viewer, "Period", "Next picture";
+    PREVIOUS_FRAME: Viewer, "Comma", "Previous frame";
+    NEXT_FRAME: Viewer, "Period", "Next frame";
     LOOP_ANIMATION: Viewer, "L", "Loop";
     ENLARGE_PICTURE: Viewer, "Equal", "Zoom in";
     ENLARGE_PICTURE_TOO: Viewer, "Shift+Equal", "Zoom in";
@@ -430,8 +432,19 @@ builtin_keys! {
     COPY_FILE_PATH: Viewer, "Mod+Shift+C", "Copy path";
     OPEN_FILE: Viewer, "Mod+O", "Open file";
     SHOW_IN_FOLDER: Viewer, "Mod+Enter", "Show in folder";
+    RENAME_SHOWN: Viewer, "F2", "Rename";
+    DELETE_SHOWN: Viewer, "Delete", "Move to the trash";
+    UNDO_SHOWN: Viewer, "Mod+Z", "Undo";
     CLOSE_VIEWER: Viewer, "Mod+W", "Close window";
     LEAVE_VIEWER: Viewer, "Escape", "One step back";
+    EDIT_PICTURE: Viewer, "E", "Edit";
+    CROP_PICTURE: PictureEditor, "C", "Crop";
+    APPLY_CROP: PictureEditor, "Enter", "Apply the crop";
+    SAVE_PICTURE: PictureEditor, "Mod+S", "Save as a version";
+    SAVE_PICTURE_AS: PictureEditor, "Mod+Shift+S", "Save as";
+    UNDO_PICTURE: PictureEditor, "Mod+Z", "Undo";
+    REDO_PICTURE: PictureEditor, "Mod+Shift+Z", "Redo";
+    REDO_PICTURE_TOO: PictureEditor, "Mod+Y", "Redo";
 
     MOVE_ITEM_LEFT: Radial, "Alt+Left", "Move";
     MOVE_ITEM_RIGHT: Radial, "Alt+Right", "Move";
@@ -753,7 +766,7 @@ mod tests {
         let detail = describe(keys::parse("F2").unwrap(), None, ALL).unwrap();
         assert_eq!(
             detail.detail,
-            "In this app F2 was for Rename (Mixer, AI, Soundboard, Recorder, Media). Remove this \
+            "In this app F2 was for Rename (Mixer, AI, Soundboard, Recorder, Media, viewer). Remove this \
              shortcut or choose other keys to get it back."
         );
         assert_eq!(

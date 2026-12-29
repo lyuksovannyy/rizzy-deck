@@ -9,6 +9,7 @@
 //! [drawn](Area::drawn) up to the middle of it: there both have the same color, so that nothing shows between them.
 
 use image::RgbaImage;
+use serde::{Deserialize, Serialize};
 
 /// The longest side of a piece.
 pub const PIECE: u32 = 2048;
@@ -17,8 +18,21 @@ pub const PIECE: u32 = 2048;
 const SMALLEST: u32 = 128;
 
 /// How far a picture is turned, clockwise.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash, Serialize, Deserialize)]
+#[serde(from = "u8", into = "u8")]
 pub struct Turn(u8);
+
+impl From<u8> for Turn {
+    fn from(quarters: u8) -> Self {
+        Self(quarters % 4)
+    }
+}
+
+impl From<Turn> for u8 {
+    fn from(Turn(quarters): Turn) -> Self {
+        quarters
+    }
+}
 
 impl Turn {
     /// Not at all.
@@ -27,6 +41,11 @@ impl Turn {
     /// So many quarters, against the clock if negative.
     pub fn quarters(quarters: i32) -> Self {
         Self(quarters.rem_euclid(4) as u8)
+    }
+
+    /// What takes it back.
+    pub fn back(self) -> Self {
+        self.until(Self::NONE)
     }
 
     /// Both after each other.
@@ -49,7 +68,7 @@ impl Turn {
 }
 
 /// A part of a picture, in its pixels.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Area {
     /// The first column.
     pub x: u32,
@@ -80,7 +99,8 @@ impl Area {
         [left, top, right, bottom]
     }
 
-    fn turned(self, turn: Turn, (width, height): (u32, u32)) -> Self {
+    /// The same part once a picture of this size is turned.
+    pub fn turned(self, turn: Turn, (width, height): (u32, u32)) -> Self {
         let Self { x, y, .. } = self;
         let (right, bottom) = (width - x - self.width, height - y - self.height);
         let (x, y) = match turn.0 {

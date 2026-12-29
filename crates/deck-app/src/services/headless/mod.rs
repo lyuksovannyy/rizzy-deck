@@ -60,6 +60,7 @@
 //! | Recordings | Go to "recordings" in the folder of the test. They need ffmpeg |
 //! | Playing recordings | [`Headless::media`], files that the test makes up, and [`Headless::speaker`], whose time it moves. Neither ffmpeg nor a device |
 //! | Pictures that need ffmpeg | [`FakeStills`]: each is 60 x 40 pixels, until a test says what is wrong |
+//! | The trash | [`Headless::trash`], a folder of the test, which is missing if the test says so |
 //! | Saving edited recordings | [`Headless::writer`]. The folders, manifests and names are the real ones |
 //! | Sources of exchange rates | [`Headless::rates`], with made-up rates and a clock of their own |
 //! | Language models | No keys and no programs, so none is available |
@@ -79,7 +80,7 @@ mod songs;
 mod window;
 
 pub use editor::{FakeDesktop, FakeEditor};
-pub use fakes::{Answer, FakeCamera, FakeScreens, FakeSound, FakeStills};
+pub use fakes::{Answer, FakeCamera, FakeScreens, FakeSound, FakeStills, FakeTrash};
 pub use radial::FakeRadial;
 pub use reader::FakeReader;
 pub use songs::FakeSongs;
@@ -174,6 +175,8 @@ pub struct Headless {
     pub writer: FakeWriter,
     /// What the player of recordings plays into.
     pub speaker: takes::fake::FakeSound,
+    /// Where deleted files go.
+    pub trash: FakeTrash,
     /// Reads HEIC, AVIF and JPEG XL.
     pub stills: FakeStills,
     /// The virtual camera.
@@ -250,6 +253,7 @@ impl Headless {
             writer: FakeWriter::new(&media),
             media,
             speaker: takes::fake::FakeSound::default(),
+            trash: FakeTrash::new(folder.join("trash")),
             stills: FakeStills::default(),
             camera: FakeCamera::default(),
             radial: FakeRadial::default(),
@@ -310,6 +314,7 @@ impl Headless {
                 sound: self.speaker.maker(),
                 still: self.stills.maker(),
             }),
+            trash: Some(Arc::new(self.trash.clone())),
             camera: Some(Arc::new(self.camera.clone())),
             input: Some(Arc::new(move || {
                 Ok(Box::new(Simulator::new(typed.clone(), Duration::ZERO)))

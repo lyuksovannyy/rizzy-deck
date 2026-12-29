@@ -7,6 +7,9 @@
 //! | `picture` | Where the picture is on it, and drawing it |
 //! | `animation` | Which picture of an animation is shown |
 //! | `playing` | Videos and sounds, with the player of the recordings |
+//! | `edit` | Changing a picture and saving it |
+//! | `versions` | The list of versions beside the picture |
+//! | `files` | Deleting and renaming, and the way back |
 //! | `bar` | The buttons over the picture, which go when nobody needs them |
 //! | `menu`, `keys` | Everything that can be done, for the menu, the buttons and the keys |
 //! | `states` | What there is in place of a picture |
@@ -16,41 +19,53 @@
 
 mod animation;
 mod bar;
+mod edit;
+mod files;
 mod keys;
 mod menu;
 pub mod picture;
 mod playing;
 mod stage;
 mod states;
+mod versions;
 
 pub use bar::REST;
+pub use edit::EditAct;
+pub use edit::save::SaveAct;
 pub(crate) use keys::loop_hint;
 pub use menu::{Act, Goal};
 pub use picture::Zoom;
 pub(crate) use stage::drop_target;
 
-use crate::pages::media::press_for_file;
+use crate::pages::Page as _;
+use crate::pages::media::{MediaPage, TAKE_PART, press_for_file};
 use crate::scan;
 use crate::services::viewer::{
     Item, MOST_HELD, Ready, Shown, Stamp, ViewError, ViewJob, fits, png_of, prepare, stamp, turned,
 };
-use crate::services::{Request, ScanJob, ScanSource, Services, copy_text, sentence};
+use crate::services::{
+    Known, KnownVersion, Request, ScanJob, ScanSource, Services, copy_text, sentence,
+};
 use crate::shell;
 use crate::system::activation;
 use crate::theme::{ActiveTokens as _, text, u};
-use crate::ui::{EntryMenus as _, icon};
+use crate::ui::{EntryMenus as _, Named as _, icon};
 use animation::Playing;
 use bar::Bar;
 use deck_clipboard::content::{Content, PNG};
 use deck_clipboard::{Entry, Kind};
 use deck_media::folder;
 use deck_media::kind::{self, FileType};
-use deck_media::{PictureError, Source, Turn};
+use deck_media::save::is_same_file;
+use deck_media::{PictureError, Source, Turn, names};
 use deck_palette::open::OpenError;
+use deck_recorder::RecorderSettings;
 use deck_recorder::takes::Halt;
+use edit::Editing;
+use files::{UNDO_NOTE, WayBack};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::menu::DropdownMenu as _;
-use gpui_kit::component::{Sizable as _, TitleBar};
+use gpui_kit::component::{Disableable as _, Selectable as _, Sizable as _, TitleBar};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use keys::When;
@@ -61,6 +76,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
+use versions::VersionList;
 
 /// How long the last picture stays while the next one is read. After that it would look as if nothing happened.
 const PATIENCE: Duration = Duration::from_millis(300);
@@ -76,6 +92,14 @@ const MOST_AT_ONCE: usize = 2;
 pub enum ViewerEvent {
     /// The user is done with it.
     Close,
+}
+
+/// Something that is said for a while.
+struct Note {
+    words: SharedString,
+    /// What the button in it says and does, if there is one.
+    button: Option<(&'static str, Act)>,
+    _ends: Task<()>,
 }
 
 /// What is on the stage.
@@ -146,6 +170,24 @@ pub struct ViewerView {
     placement: Placement,
     /// The file that somebody wanted, until it is shown and remembered as such. Those that are gone through are not.
     asked: Option<PathBuf>,
+    /// What there is to know about the file that is shown, once somebody has looked.
+    known: Option<(PathBuf, Known)>,
+    looking: Option<Task<()>>,
+    /// What can be taken back, the last thing at the end.
+    ways: Vec<WayBack>,
+    /// A file is being deleted, renamed or brought back.
+    is_moving: bool,
+    /// What is changed about the picture, while that is done.
+    editing: Option<Editing>,
+    /// The file that is read to be edited, once it is known which, and the work.
+    beginning: Option<(Option<PathBuf>, Task<()>)>,
+    /// The picture is to be edited as soon as it is shown.
+    edits_next: Option<AnyWindowHandle>,
+    /// The versions of the file, the newest first.
+    versions: Vec<KnownVersion>,
+    list: VersionList,
+    /// Whether that list is to be seen.
+    has_list: bool,
     /// How the user has turned pictures while this window was open. Nothing of it is written to their files.
     turns: Vec<(Source, Turn)>,
 
@@ -160,7 +202,7 @@ pub struct ViewerView {
     listing: Option<Task<()>>,
 
     bar: Bar,
-    note: Option<(SharedString, Task<()>)>,
+    note: Option<Note>,
     is_full: bool,
     /// Whether files are dragged over the window.
     is_target: bool,
@@ -206,6 +248,16 @@ impl ViewerView {
             loops: false,
             placement: Placement::default(),
             asked: None,
+            known: None,
+            looking: None,
+            ways: Vec::new(),
+            is_moving: false,
+            editing: None,
+            beginning: None,
+            edits_next: None,
+            versions: Vec::new(),
+            list: VersionList::new(cx),
+            has_list: false,
             turns: Vec::new(),
             held: Vec::new(),
             running: Vec::new(),
@@ -265,6 +317,7 @@ impl ViewerView {
                 self.current = None;
                 self.shown = None;
                 self.state = State::Empty;
+                self.look_up(cx);
                 cx.notify();
             }
             [
@@ -350,12 +403,17 @@ impl ViewerView {
 
     /// Reads the folder again, and what has changed in it.
     fn look_again(&mut self, cx: &mut Context<Self>) {
+        // What is edited stays as it was read. Saving looks whether the file did.
+        if self.editing.is_some() {
+            return;
+        }
         let Some(current) = self.current.clone() else {
             return;
         };
         if let (Files::Folder(Some(_)), Some(file)) = (&self.files, current.source.file()) {
             self.list(file.to_owned(), cx);
         }
+        self.look_up(cx);
         let sources: Vec<_> = self.held.iter().map(|held| held.source.clone()).collect();
         let look = cx.background_spawn(async move {
             let stamps = sources.into_iter().map(|source| {
@@ -462,6 +520,10 @@ impl ViewerView {
 
     /// Lets go of what belongs to the file that was shown.
     fn leave(&mut self) {
+        // What was changed is kept when this is dropped.
+        self.editing = None;
+        self.beginning = None;
+        self.edits_next = None;
         self.playing = None;
         self.clip = None;
         self.turning = None;
@@ -479,6 +541,7 @@ impl ViewerView {
         self.held
             .retain(|held| held.ready.is_ok() || held.source != item.source);
         self.current = Some(item);
+        self.look_up(cx);
         self.wait(cx);
         self.show_held(cx);
         self.read_more(cx);
@@ -517,6 +580,10 @@ impl ViewerView {
 
     /// Reads what is wanted and not here, the current file first. Forgets what is far away.
     fn read_more(&mut self, cx: &mut Context<Self>) {
+        // Their memory is needed for that.
+        if self.editing.is_some() {
+            return;
+        }
         let wanted = [0, 1, -1].map(|by| match by {
             0 => self.current.clone(),
             by => self.neighbor(by),
@@ -655,6 +722,9 @@ impl ViewerView {
         }
         self.state = State::Picture;
         self.shown = Some(shown);
+        if let Some(window) = self.edits_next.take() {
+            self.begin_editing(window, cx);
+        }
         cx.notify();
     }
 
@@ -692,6 +762,9 @@ impl ViewerView {
 
     /// Turns the picture that is shown to where the user wants it, on a thread. Until then it stays as it is.
     fn turn_shown(&mut self, cx: &mut Context<Self>) {
+        if self.editing.is_some() {
+            return;
+        }
         let Some(source) = self.current.as_ref().map(|current| current.source.clone()) else {
             return;
         };
@@ -730,10 +803,27 @@ impl ViewerView {
 
     /// Does it, whoever asked for it.
     pub fn perform(&mut self, act: Act, window: &mut Window, cx: &mut Context<Self>) {
+        let is_editing = self.editing.is_some();
+        if is_editing && self.is_for_viewing(act) {
+            return;
+        }
         match act {
+            Act::Edit if matches!(self.state, State::Loading { .. }) => {
+                self.edits_next = Some(window.window_handle());
+            }
+            Act::Edit => self.begin_editing(window.window_handle(), cx),
+            Act::Editor(act) => self.perform_edit(act, window, cx),
+            Act::StopEditing => self.stop_editing(cx),
+            Act::Versions => {
+                self.has_list = !self.has_list && self.has_versions();
+                let list = self.has_list;
+                let focus = if list { &self.list.focus } else { &self.focus };
+                focus.focus(window, cx);
+                cx.notify();
+            }
             Act::Go(goal) => self.go(goal, cx),
             Act::Sideways(way) => {
-                if !self.pan_step((-way, 0), cx) {
+                if !self.pan_step((-way, 0), cx) && !is_editing {
                     let goal = if way > 0 { Goal::Next } else { Goal::Previous };
                     self.go(goal, cx);
                 }
@@ -742,6 +832,7 @@ impl ViewerView {
                 self.pan_step((0, way), cx);
             }
             Act::Open => self.choose(cx),
+            Act::Copy if is_editing => self.copy_edited(cx),
             Act::Copy => self.copy(cx),
             Act::CopyPath => {
                 if let Some(file) = self.file() {
@@ -750,6 +841,10 @@ impl ViewerView {
                 }
             }
             Act::ShowInFolder => self.show_in_folder(cx),
+            Act::Rename => self.ask_new_name(window, cx),
+            Act::Delete => self.delete(window, cx),
+            Act::Undo => self.take_back(window, cx),
+            Act::OpenInMedia => self.open_in_media(cx),
             Act::Read(wanted) => {
                 let entry = self.current.as_ref().and_then(|current| current.entry);
                 let source = match (entry, self.file()) {
@@ -762,6 +857,9 @@ impl ViewerView {
             Act::Zoom(is_larger) => self.zoom_step(is_larger, cx),
             Act::Fit => self.zoom_to(Zoom::Fit, cx),
             Act::FullSize => self.zoom_to(Zoom::At(1.0), cx),
+            Act::Turn(quarters) if is_editing => {
+                self.turn_edited(Turn::quarters(quarters.into()), cx);
+            }
             Act::Turn(quarters) => self.turn(Turn::quarters(quarters.into()), cx),
             Act::Again => {
                 if let Some(current) = self.current.clone() {
@@ -801,8 +899,19 @@ impl ViewerView {
                 self.wake_bar(cx);
             }
             Act::OpenDeck => Services::global(cx).request(Request::ShowWindow),
+            Act::Back if self.is_cropping() => {
+                self.perform_edit(EditAct::Cancel, window, cx);
+            }
+            Act::Back if self.has_list && self.has_versions() && !is_editing => {
+                self.perform(Act::Versions, window, cx);
+            }
             Act::Back if self.is_full => window.toggle_fullscreen(),
-            Act::Back | Act::Close => cx.emit(ViewerEvent::Close),
+            Act::Back if is_editing => self.stop_editing(cx),
+            Act::Back | Act::Close => {
+                // What is changed is written down now, and not when the window is gone.
+                self.editing = None;
+                cx.emit(ViewerEvent::Close);
+            }
         }
     }
 
@@ -872,6 +981,23 @@ impl ViewerView {
         shell::spawn_unseen(done, cx);
     }
 
+    /// The name of the folder of the recording that has the file, if the page Media lists it.
+    fn listed_recording(&self, cx: &App) -> Option<String> {
+        let folder = self.known()?.recording.as_ref()?;
+        let settings: RecorderSettings = Services::global(cx).settings.get();
+        let is_listed = is_same_file(folder.parent()?, &settings.output_folder());
+        is_listed.then(|| folder.file_name()?.to_str().map(str::to_owned))?
+    }
+
+    fn open_in_media(&mut self, cx: &mut Context<Self>) {
+        if let Some(name) = self.listed_recording(cx) {
+            Services::global(cx).request(Request::OpenAt {
+                page: MediaPage::ID.to_owned(),
+                part: format!("{TAKE_PART}{name}"),
+            });
+        }
+    }
+
     fn show_in_folder(&mut self, cx: &mut Context<Self>) {
         let Some(file) = self.file().map(Path::to_owned) else {
             return;
@@ -896,6 +1022,31 @@ impl ViewerView {
     }
 
     fn say_for(&mut self, words: impl Into<SharedString>, time: Duration, cx: &mut Context<Self>) {
+        self.put_note(words.into(), time, None, cx);
+    }
+
+    /// The same about something that can be taken back.
+    fn say_with_undo(&mut self, words: impl Into<SharedString>, cx: &mut Context<Self>) {
+        self.put_note(words.into(), UNDO_NOTE, Some(("Undo", Act::Undo)), cx);
+    }
+
+    /// The same with something else to do about it.
+    fn say_with(
+        &mut self,
+        words: impl Into<SharedString>,
+        button: (&'static str, Act),
+        cx: &mut Context<Self>,
+    ) {
+        self.put_note(words.into(), UNDO_NOTE, Some(button), cx);
+    }
+
+    fn put_note(
+        &mut self,
+        words: SharedString,
+        time: Duration,
+        button: Option<(&'static str, Act)>,
+        cx: &mut Context<Self>,
+    ) {
         let ends = cx.spawn(async move |this, cx| {
             cx.background_executor().timer(time).await;
             // Fails when the viewer is gone.
@@ -904,7 +1055,11 @@ impl ViewerView {
                 cx.notify();
             });
         });
-        self.note = Some((words.into(), ends));
+        self.note = Some(Note {
+            words,
+            button,
+            _ends: ends,
+        });
         cx.notify();
     }
 
@@ -927,6 +1082,24 @@ impl ViewerView {
         Some(current.source.name().into())
     }
 
+    /// What the window says that it shows: "photo v2.jpg", and what that is a version of.
+    pub fn title(&self) -> Option<SharedString> {
+        let name = self.name()?;
+        let known = self.known();
+        let has_draft = known.is_some_and(|known| known.has_draft);
+        let unsaved = has_draft.then_some(edit::UNSAVED);
+        let version = known.filter(|known| known.version.is_some());
+        let original = version.and_then(|known| known.doc.as_ref());
+        let original = original.map(|doc| names::shown(&doc.path.0));
+        let about = match (original, unsaved) {
+            (Some(original), Some(unsaved)) => format!("a version of {original}. {unsaved}"),
+            (Some(original), None) => format!("a version of {original}"),
+            (None, Some(unsaved)) => unsaved.to_owned(),
+            (None, None) => return Some(name),
+        };
+        Some(format!("{name} \u{2013} {about}").into())
+    }
+
     /// Whether this window is for these things, so that they need no other one.
     pub fn is_showing(&self, items: &[Item]) -> bool {
         match items {
@@ -938,13 +1111,14 @@ impl ViewerView {
 
     /// The size of the picture that is shown, in its own pixels.
     pub fn picture_size(&self) -> Option<(u32, u32)> {
-        let shown = self.shown.as_ref()?;
+        let shown = self.picture_seen()?;
         matches!(self.state, State::Picture).then_some(shown.size)
     }
 
     /// Whether something is being read, for this file or for its neighbors.
     pub fn is_reading(&self) -> bool {
-        !self.running.is_empty() || self.turning.is_some() || self.is_opening()
+        let is_reading = !self.running.is_empty() || self.turning.is_some() || self.is_opening();
+        is_reading || self.is_drawing_changes()
     }
 
     /// Whether the file that was asked for is still being read.
@@ -962,11 +1136,27 @@ impl ViewerView {
             return;
         }
         let is_ours = self.focus.is_focused(window);
-        // On a button Space presses that button, and nothing else.
-        if !is_ours && event.keystroke.key == "space" {
-            return;
+        // On a button these press that button, and nothing else.
+        if !is_ours && matches!(&*event.keystroke.key, "space" | "enter") {
+            let modifiers = event.keystroke.modifiers;
+            if !(modifiers.secondary(cx) || modifiers.control || modifiers.alt) {
+                return;
+            }
+        }
+        if self.is_in_fields(window, cx) {
+            let modifiers = event.keystroke.modifiers;
+            if crate::builtin_keys::LEAVE_VIEWER.pressed(&event.keystroke) {
+                self.focus.focus(window, cx);
+                cx.stop_propagation();
+                return;
+            }
+            // What is typed is for the field.
+            if !(modifiers.secondary(cx) || modifiers.control || modifiers.alt) {
+                return;
+            }
         }
         let now = match (&self.clip, &self.playing) {
+            _ if self.editing.is_some() => When::Editing,
             (Some(_), _) => When::Clip,
             (None, Some(playing)) if playing.moves() => When::Animation,
             _ => When::Still,
@@ -993,6 +1183,12 @@ impl ViewerView {
                 | Act::Copy
                 | Act::CopyPath
                 | Act::ShowInFolder
+                | Act::Rename
+                // Or a key that is held would delete the whole folder.
+                | Act::Delete
+                | Act::Undo
+                | Act::Edit
+                | Act::Editor(EditAct::Crop | EditAct::Apply | EditAct::Save(_))
                 | Act::Back
                 | Act::Close
         );
@@ -1002,8 +1198,10 @@ impl ViewerView {
     }
 
     fn render_title(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let editor = self.render_edit_buttons(cx);
+        let edited = self.render_edit_name(cx);
         let tokens = cx.tokens();
-        let name = self.name();
+        let name = self.title();
         let place = self.position().filter(|_| self.count() > 1);
         let place = place.map(|at| format!("{at} of {}", self.count()));
         let view = cx.entity();
@@ -1016,12 +1214,41 @@ impl ViewerView {
             .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, window, cx| {
                 menu::fill(&view, menu, window, cx)
             });
+        let is_editing = self.editing.is_some();
+        let edit = self.edit_offer().filter(|_| !is_editing).map(|offer| {
+            let act = offer.act;
+            let about = offer.why_not.clone();
+            Button::new("edit-picture")
+                .ghost()
+                .small()
+                .named(offer.title)
+                .disabled(offer.why_not.is_some())
+                .tooltip(about.unwrap_or_else(|| keys::hint("Edit", act, cx).into()))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.focus.focus(window, cx);
+                    this.perform(act, window, cx);
+                }))
+        });
+        let versions = (self.has_versions() && !is_editing).then(|| {
+            Button::new("show-versions")
+                .ghost()
+                .small()
+                .named("Versions")
+                .toggled(self.has_list)
+                .selected(self.has_list)
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.perform(Act::Versions, window, cx);
+                }))
+        });
         TitleBar::new()
-            .on_close_window(cx.listener(|_, _, _, cx| cx.emit(ViewerEvent::Close)))
+            .on_close_window(cx.listener(|this, _, window, cx| {
+                this.perform(Act::Close, window, cx);
+            }))
             .bg(tokens.window.opacity(0.0))
             .border_color(tokens.separator)
-            .child(
-                div()
+            .child(match edited {
+                Some(edited) => edited,
+                None => div()
                     .flex_1()
                     .min_w_0()
                     .flex()
@@ -1040,14 +1267,21 @@ impl ViewerView {
                             .flex_none()
                             .text_color(tokens.text_secondary)
                             .child(place)
-                    })),
-            )
+                    }))
+                    .into_any_element(),
+            })
             .child(
                 div()
                     .flex_none()
                     .px(u(4.0))
                     // The bar moves the window.
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .flex()
+                    .items_center()
+                    .gap(u(4.0))
+                    .children(versions)
+                    .children(edit)
+                    .children(editor)
                     .child(more),
             )
     }
@@ -1063,7 +1297,17 @@ impl Render for ViewerView {
             self.titled = Some(title);
         }
         let color = cx.tokens().text;
-        let stage = self.render_stage(window, cx);
+        let stage = self.render_stage(window, cx).into_any_element();
+        let is_editing = self.editing.is_some();
+        let panel = match self.render_edit_panel(window, cx) {
+            Some(panel) => Some(panel),
+            None if self.has_list && self.has_versions() => Some(self.render_versions(window, cx)),
+            None => None,
+        };
+        let stage = match panel {
+            Some(panel) => Self::beside(stage, panel, is_editing, window, cx),
+            None => stage,
+        };
         div()
             .id("viewer")
             .key_context("Viewer")
@@ -1097,7 +1341,9 @@ impl Render for ViewerView {
             .flex_col()
             .text_size(u(text::BODY))
             .text_color(color)
-            .when(!self.is_full, |this| this.child(self.render_title(cx)))
+            .when(!self.is_full || is_editing, |this| {
+                this.child(self.render_title(cx))
+            })
             .child(stage)
     }
 }

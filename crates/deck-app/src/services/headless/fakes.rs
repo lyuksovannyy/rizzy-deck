@@ -15,6 +15,7 @@ use deck_core::fs::{FsError, SetAside, load_json, save_json};
 use deck_core::media::{PixelFormat, SourceInfo, SourceKind, VideoFrame};
 use deck_core::paths::Paths;
 use deck_macros::{ActionError, Exit, RunningProgram};
+use deck_media::trash::{Trash, TrashError, Trashed};
 use deck_recorder::RecorderError;
 use deck_recorder::takes::{self, StillError};
 use deck_routing::{
@@ -27,8 +28,8 @@ use deck_vcam::{
     VcamError, VcamEvent, VcamStatus,
 };
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -1303,6 +1304,62 @@ impl FakeStills {
                     pixels: [90, 160, 200, 255].repeat((SIZE.0 * SIZE.1) as usize),
                 }),
             }
+        })
+    }
+}
+
+/// A trash that is a folder of the test. Clones share it.
+#[derive(Clone)]
+pub struct FakeTrash(Arc<TrashFolder>);
+
+struct TrashFolder {
+    folder: PathBuf,
+    count: AtomicUsize,
+    is_missing: AtomicBool,
+}
+
+impl FakeTrash {
+    pub(super) fn new(folder: PathBuf) -> Self {
+        Self(Arc::new(TrashFolder {
+            folder,
+            count: AtomicUsize::new(0),
+            is_missing: AtomicBool::new(false),
+        }))
+    }
+
+    /// Whether the drive has none from now on.
+    pub fn set_missing(&self, is_missing: bool) {
+        self.0.is_missing.store(is_missing, Ordering::SeqCst);
+    }
+
+    /// The contents of what is in it, in the order of its names, which begin with a number.
+    pub fn contents(&self) -> Vec<Vec<u8>> {
+        let Ok(files) = self.0.folder.read_dir() else {
+            return Vec::new();
+        };
+        let mut files: Vec<_> = files.flatten().map(|file| file.path()).collect();
+        files.sort();
+        files.iter().flat_map(std::fs::read).collect()
+    }
+}
+
+impl Trash for FakeTrash {
+    fn put(&self, file: &Path) -> Result<Trashed, TrashError> {
+        if self.0.is_missing.load(Ordering::SeqCst) {
+            return Err(TrashError::NoTrash);
+        }
+        if file.symlink_metadata().is_err() {
+            return Err(TrashError::Gone);
+        }
+        std::fs::create_dir_all(&self.0.folder)?;
+        let number = self.0.count.fetch_add(1, Ordering::SeqCst);
+        let name = file.file_name().unwrap_or_default().to_string_lossy();
+        let place = self.0.folder.join(format!("{number:04} {name}"));
+        std::fs::rename(file, &place)?;
+        Ok(Trashed {
+            original: file.to_owned(),
+            file: place,
+            note: None,
         })
     }
 }

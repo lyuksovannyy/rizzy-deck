@@ -46,6 +46,12 @@ pub enum PathsError {
     },
 }
 
+/// Where the applications of the user keep their data: `$XDG_DATA_HOME`, or what stands for it on this system. It is not
+/// ours, and `RIZZY_DECK_HOME` does not change it.
+pub fn data_home() -> Option<PathBuf> {
+    dirs::data_local_dir()
+}
+
 /// The application's directories. They are not created until something needs them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Paths {

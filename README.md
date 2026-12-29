@@ -106,12 +106,22 @@ Arch does not start on Debian 13 or Ubuntu 24.04. The script says so, and instal
   AVIF and JPEG XL, the usual videos (MP4, MOV, MKV, WebM, AVI, MPEG, WMV, FLV) and sounds (MP3, WAV, FLAC, Ogg,
   Opus, M4A, AAC, AIFF, WMA). Zoom with the wheel or `+` and `-`, drag to move, `0` fits the picture and `1` shows it
   in full size, `[` and `]` turn it for the eye only, `F` fills the screen, and in an animation Space stops and `,`
-  and `.` go through its pictures. A video or a sound plays at once and has the keys of the player for recordings,
-  `L` begins it anew at its end, and a film with several sounds lets you choose one. Nothing changes the file. Open
-  one with "Open File…" in the palette or on the page Media (Ctrl+O), "Open in Viewer" in the clipboard history
+  and `.` go through its frames, as they do in a video. A video or a sound plays at once and has the keys of the
+  player for recordings, `L` begins it anew at its end, and a film with several sounds lets you choose one. Page Up,
+  Page Down and the menu go to the other files there. None of this changes the file. Delete moves it to the trash and shows the next one, F2 renames it, and Ctrl+Z takes back what you deleted, for as
+  long as the window is open. A drive without a trash asks before a file is gone. The files of a recording are left
+  alone. Open one with "Open File…" in the palette or on the page Media (Ctrl+O), "Open in Viewer" in the clipboard history
   (Ctrl+O), by dropping it on the viewer or the main window, or with `rizzy-deck open`; a right click has the rest.
   If the deck is not running, `rizzy-deck open` starts the viewer alone: no tray icon, no shortcuts, no virtual audio
   devices. It ends with its last window, and "Open Rizzy Deck" in its menu starts the rest.
+- **Editing pictures**: "Edit" in the viewer, or `E`, crops, straightens, turns and flips a picture, changes its
+  brightness, contrast, saturation and size, and takes back every step. Ctrl+S saves a version beside the original,
+  such as "photo v2.jpg", and "Save as…" (Ctrl+Shift+S) a copy as PNG, JPEG, WebP, BMP or TIFF where you want it.
+  "Replace" in the menu puts the changed picture in the place of the file, whose old one goes to the trash and comes
+  back with Ctrl+Z. What you do not save is there again the next time. The list "Versions" shows them all, and a
+  version can be edited further from the pixels of the original. A photo that says where it was taken keeps that in
+  its versions and loses it with "Save as…"; a line beside the picture says so. Pictures that move cannot be edited
+  yet, nor those over 100 megapixels, and drawing on a picture is planned.
 - **Open with**: once it is installed, file managers list Rizzy Deck for the pictures, videos and sounds that the
   viewer shows. Nothing makes it the default by itself. "Default for pictures, videos and sounds" in the settings
   does that when you ask for it, for all of them or for one kind; on Windows the button opens the page of the system
@@ -240,6 +250,10 @@ Arch does not start on Debian 13 or Ubuntu 24.04. The script says so, and instal
 
 ![A photo in the viewer, with the buttons that go when the mouse rests](docs/screenshots/viewer.png)
 
+![A photo that is cropped, with the numbers and shapes beside it](docs/screenshots/viewer-crop.png)
+
+![The versions of a photo](docs/screenshots/viewer-versions.png)
+
 ![A video in the viewer, with its controls and a choice of its sounds](docs/screenshots/viewer-film.png)
 
 ![The files that were opened last, on the page Media](docs/screenshots/media-files.png)
@@ -277,6 +291,8 @@ for songs.
 | Viewer alone, while the deck is not running | Works in a nested KDE session (Wayland) with a sound server of its own: no virtual devices and no tray icon until the deck is wanted, and it ends with its last window; not tried in a real session | Not run | Not run |
 | Viewer: videos, sounds, HEIC, AVIF and JPEG XL | Partly: made-up files of each kind open, play and are gone through in it, read by the real ffmpeg 9.1, without a display and without sound; nobody has seen or heard it in a real window yet; needs ffmpeg | Not run, needs ffmpeg | Not run, needs ffmpeg |
 | Open with, and the button that makes it the default | Works in a Debian 13 container with its own X server: a double click in PCManFM opens the viewer alone, two files open in one window, the button makes it the default and removing it gives the files back; not tried on a full desktop such as GNOME or KDE Plasma | Not run; the installer wrote and removed its registry entries under Wine | Not run |
+| Viewer: deleting to the trash, bringing back and renaming | Partly: tested without a display in made-up folders, also with a second drive and its own trash that a test makes up; nobody has done it in a real window or looked for the files in a file manager yet | Not run | Not run |
+| Viewer: editing pictures, versions and replacing a file | Partly: tested without a display in made-up folders, with a trash of the test; nobody has edited a photo in a real window yet | Not run | Not run |
 | Viewer: recent files, and dropping a file on the main window | Partly: tested without a display, with made-up files and drops; not tried with a real file manager | Not run | Not run |
 | Fix Keyboard Layout: the selected text, and a text in the palette [9] | Partly: works on KDE (Wayland) in a nested session, with Kate, Firefox and GTK windows (Wayland and Xwayland), where the command was started from code and not with a shortcut; needs access to `/dev/uinput`, without which the palette copies the text. Not run on GNOME, Sway, Hyprland and X.Org | Not run | Not run, needs Accessibility |
 | Fix Keyboard Layout: what you just typed, off by default [10] | Partly: deleting and typing again works on KDE (Wayland) in a nested session, with Kate, Firefox and GTK windows (Wayland and Xwayland), where a pretended keyboard stood in for the real one. Reading a real keyboard, and stopping before the unlock password, were never run. KDE only; needs the group `input` and access to `/dev/uinput` | Not run | Not run, needs Accessibility, maybe Input Monitoring |

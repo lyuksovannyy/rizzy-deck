@@ -16,6 +16,7 @@ use deck_core::fs;
 use deck_core::paths::Paths;
 use deck_core::serde_json::json;
 use deck_core::settings::{Section, SettingDescriptor, SettingKind, SettingsStore};
+use deck_media::write::SaveChoice;
 use deck_media::{Kind, RecentFile, RecentFiles};
 use deck_palette::item::Section as Group;
 use deck_palette::matching::Field;
@@ -41,12 +42,15 @@ pub const REMEMBER_FILES: &str = "viewer.remember_files";
 pub struct ViewerSettings {
     /// Whether the files that were opened are listed. Without it the list is deleted.
     pub remember_files: bool,
+    /// How a picture was saved last with "Save as".
+    pub save_as: SaveChoice,
 }
 
 impl Default for ViewerSettings {
     fn default() -> Self {
         Self {
             remember_files: true,
+            save_as: SaveChoice::default(),
         }
     }
 }

@@ -166,13 +166,47 @@ fn replace(path: &Path, contents: &[u8]) -> io::Result<()> {
     }
     temp.as_file().sync_all()?;
     temp.persist(&target).map_err(|error| error.error)?;
-    // The rename itself is durable only once the directory is flushed. The file is already in
-    // place, so failing here would be a lie; some file systems refuse to sync a directory.
-    #[cfg(unix)]
-    if let Err(error) = std::fs::File::open(dir).and_then(|dir| dir.sync_all()) {
-        log::debug!("cannot sync {}: {error}", dir.display());
-    }
+    // The rename itself is durable only once the directory is flushed.
+    sync_folder(dir);
     Ok(())
+}
+
+/// Gives a finished file another name in the same file system, and never takes the name of something that is there:
+/// then the error is [`io::ErrorKind::AlreadyExists`]. After any error the file is where it was.
+///
+/// Where the system cannot do that in one step, the file has both names for a moment. On a drive that can do neither,
+/// this fails.
+pub fn place_new(file: &Path, target: &Path) -> io::Result<()> {
+    // Not a temporary file, whatever the type says: nothing here may delete it.
+    let mut file_now = tempfile::TempPath::try_from_path(file)?;
+    file_now.disable_cleanup(true);
+    let taken = match file_now.persist_noclobber(target) {
+        Ok(()) => {
+            sync_folder(parent(target));
+            return Ok(());
+        }
+        Err(error) => error.error,
+    };
+    // "a.PNG" for "a.png", where the system takes both for one name.
+    let is_itself = taken.kind() == io::ErrorKind::AlreadyExists
+        && !std::fs::symlink_metadata(target)?.is_symlink()
+        && !std::fs::symlink_metadata(file)?.is_symlink()
+        && std::fs::canonicalize(file)? == std::fs::canonicalize(target)?;
+    match is_itself && file != target {
+        true => std::fs::rename(file, target),
+        false => Err(taken),
+    }
+}
+
+/// Makes a change of names in a folder last. Failing would be a lie, as the change is there already; some file systems
+/// refuse to sync a folder.
+pub fn sync_folder(folder: &Path) {
+    #[cfg(unix)]
+    if let Err(error) = std::fs::File::open(folder).and_then(|dir| dir.sync_all()) {
+        log::debug!("a folder cannot be synced: {error}");
+    }
+    #[cfg(not(unix))]
+    let _ = folder;
 }
 
 fn read(path: &Path) -> Result<String, FsError> {
@@ -374,6 +408,41 @@ mod tests {
         write_atomic(&path, "second").unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "second");
         assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn a_name_that_is_taken_is_never_taken_over() {
+        let root = tempfile::tempdir().unwrap();
+        let at = |name: &str| root.path().join(name);
+        std::fs::write(at("a"), "a").unwrap();
+        std::fs::write(at("b"), "b").unwrap();
+        for (file, target) in [("a", "b"), ("a", "a")] {
+            let error = place_new(&at(file), &at(target)).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        }
+        assert!(place_new(&at("a"), &at("nowhere/a")).is_err());
+        assert!(place_new(&at("c"), &at("d")).is_err());
+        let read = |name: &str| std::fs::read_to_string(at(name)).unwrap();
+        assert_eq!((read("a"), read("b")), ("a".into(), "b".into()));
+        place_new(&at("a"), &at("c")).unwrap();
+        assert_eq!(read("c"), "a");
+        assert!(!at("a").exists());
+        assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_with_the_name_stays_as_well() {
+        let root = tempfile::tempdir().unwrap();
+        let at = |name: &str| root.path().join(name);
+        std::fs::write(at("a"), "a").unwrap();
+        std::os::unix::fs::symlink("a", at("link")).unwrap();
+        std::os::unix::fs::symlink("gone", at("dangling")).unwrap();
+        for target in ["link", "dangling"] {
+            assert!(place_new(&at("a"), &at(target)).is_err());
+            assert!(at(target).symlink_metadata().unwrap().is_symlink());
+        }
+        assert_eq!(std::fs::read_to_string(at("a")).unwrap(), "a");
     }
 
     #[test]
