@@ -36,6 +36,9 @@ pub fn render(source: &RgbaImage, size: (u32, u32), edit: &PictureEdit, part: Pa
     };
     let mut pixels = source.clone();
     edit.look.apply(&mut pixels);
+    for cover in &edit.covers {
+        cover.apply(&mut pixels, size);
+    }
     let mut pixels = turned(pixels, geometry.turn);
     if geometry.is_flipped {
         imageops::flip_horizontal_in_place(&mut pixels);
@@ -75,7 +78,17 @@ pub fn render(source: &RgbaImage, size: (u32, u32), edit: &PictureEdit, part: Pa
         true => cut.dimensions(),
         false => (of_copy(wanted.0, scale.0), of_copy(wanted.1, scale.1)),
     };
-    resized(cut, new)
+    let mut new = resized(cut, new);
+    if !edit.marks.is_empty() {
+        let places = geometry.places(size, part == Part::Frame);
+        let share = |own: u32, whole: u32| own as f32 / whole as f32;
+        let smaller = (share(new.width(), wanted.0), share(new.height(), wanted.1));
+        let places = places.then(smaller, (0.0, 0.0));
+        for mark in &edit.marks {
+            mark.draw(&mut new, &places);
+        }
+    }
+    new
 }
 
 fn turned(picture: RgbaImage, turn: Turn) -> RgbaImage {

@@ -4,6 +4,7 @@ use super::super::ViewerView;
 use super::super::keys::hint;
 use super::super::menu::Act;
 use super::crop::{Number, Shape};
+use super::marks::MarkFields;
 use super::save::{SaveAct, advice_for_version, lines};
 use super::{EditAct, Editing};
 use crate::pages::recorder::fields::{LINE, NumberField};
@@ -95,7 +96,8 @@ pub(super) struct Fields {
     sliders: [Entity<SliderState>; 4],
     crop: [NumberField; 4],
     size: [NumberField; 3],
-    scroll: ScrollHandle,
+    pub marks: MarkFields,
+    pub scroll: ScrollHandle,
     /// Keeps what has the keyboard in view.
     rows: FocusRows,
 }
@@ -149,6 +151,7 @@ impl Fields {
             sliders,
             crop,
             size,
+            marks: MarkFields::new(window, cx),
             scroll: ScrollHandle::new(),
             rows: FocusRows::default(),
         }
@@ -163,6 +166,7 @@ impl Fields {
                 slider.update(cx, |slider, cx| slider.set_value(value, window, cx));
             }
         }
+        self.marks.sync(editing, window, cx);
         let area = edit.geometry.area(editing.size());
         let numbers = [area.x, area.y, area.width, area.height];
         for (field, value) in self.crop.iter().zip(numbers) {
@@ -180,10 +184,11 @@ impl Fields {
     fn is_typed_in(&self, window: &Window, cx: &App) -> bool {
         let mut fields = self.crop.iter().chain(&self.size);
         fields.any(|field| field.state.focus_handle(cx).is_focused(window))
+            || self.marks.is_typed_in(window, cx)
     }
 }
 
-fn row(id: &'static str) -> Stateful<Div> {
+pub(super) fn row(id: &'static str) -> Stateful<Div> {
     div()
         .id(id)
         .w_full()
@@ -347,6 +352,9 @@ impl ViewerView {
         if let Some(editing) = &mut self.editing {
             fields.sync(editing, window, cx);
             editing.is_new = false;
+            if std::mem::take(&mut editing.marking.wants_typing) {
+                fields.marks.begin_typing(window, cx);
+            }
         }
         let editing = self.editing.as_ref()?;
         let parts = match &editing.cropping {
@@ -513,7 +521,10 @@ impl ViewerView {
                 this.perform(crop, window, cx);
             }));
         let first = row("cut").child(crop).children(self.render_turns(cx));
-        let mut parts = vec![first.into_any_element(), heading("Light and color", cx)];
+        let mut parts = vec![self.render_tools(cx), first.into_any_element()];
+        parts.extend(self.render_mark_controls(fields, window, cx));
+        parts.extend(self.render_things(fields, window, cx));
+        parts.push(heading("Light and color", cx));
         for control in Control::LOOK {
             parts.push(self.render_slider(control, fields, cx));
         }
@@ -522,7 +533,10 @@ impl ViewerView {
         }
         parts.push(heading("Size", cx));
         parts.extend(self.render_size(editing, fields, window, cx));
-        let advice = advice_for_version(&editing.source);
+        let advice = match editing.original {
+            Some(_) => advice_for_version(&editing.source),
+            None => Vec::new(),
+        };
         if !advice.is_empty() {
             parts.push(heading("When you save", cx));
             parts.push(lines("edit-advice", &advice, cx));
@@ -632,19 +646,28 @@ impl ViewerView {
 
     /// The way back, and what is edited.
     pub(in super::super) fn render_edit_name(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let editing = self.editing.as_ref()?;
         let tokens = cx.tokens();
-        let name = deck_media::names::shown(&editing.original);
-        let name = match editing.base {
-            Some(number) => format!("{name}, from v{number}"),
-            None => name,
+        let (name, size, has_file) = match (&self.editing, self.clip_title(cx)) {
+            (Some(editing), _) => {
+                let name = self.edited_name();
+                let name = match editing.base {
+                    Some(number) => format!("{name}, from v{number}"),
+                    None => name,
+                };
+                (name, editing.size_words(), editing.original.is_some())
+            }
+            (None, Some((name, length))) => (name, length, true),
+            (None, None) => return None,
         };
         let back = Button::new("stop-editing")
             .ghost()
             .small()
             .icon(icon("chevron-left", 14.0, tokens.text_secondary))
             .title("Back")
-            .tooltip("Back to the file. What is not saved is kept")
+            .tooltip(match has_file {
+                true => "Back to the file. What is not saved is kept",
+                false => "Back to the picture. Your changes are kept until you close the window",
+            })
             .on_click(cx.listener(|this, _, window, cx| {
                 this.focus.focus(window, cx);
                 this.perform(Act::StopEditing, window, cx);
@@ -657,11 +680,11 @@ impl ViewerView {
         let size = div()
             .id("edited-size")
             .role(Role::Status)
-            .aria_label(editing.size_words())
+            .aria_label(size.clone())
             .test_support()
             .flex_none()
             .text_color(tokens.text_secondary)
-            .child(editing.size_words());
+            .child(size);
         let name = div()
             .min_w_0()
             .truncate()
@@ -683,10 +706,14 @@ impl ViewerView {
 
     /// The buttons for one step back or forth, and for saving.
     pub(in super::super) fn render_edit_buttons(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let Some(editing) = &self.editing else {
+        if !self.is_editing() {
             return Vec::new();
+        }
+        let clip = self.clip.as_ref().filter(|_| self.clip_editing.is_some());
+        let (can_undo, can_redo) = match clip {
+            Some(clip) => clip.player.read(cx).can_undo(),
+            None => self.can_step(),
         };
-        let (can_undo, can_redo) = self.can_step();
         let (undo, redo) = (Act::Editor(EditAct::Undo), Act::Editor(EditAct::Redo));
         let step = |id, sign, title, act, can: bool, cx: &mut Context<Self>| {
             // The color of the icon is set, so the Kit does not dim it.
@@ -698,19 +725,40 @@ impl ViewerView {
         let undo = step("undo", "undo-2", "Undo", undo, can_undo, cx);
         let redo = step("redo", "redo-2", "Redo", redo, can_redo, cx);
         let offers = self.save_offers();
-        let Some(main) = offers.into_iter().find(|it| it.act == SaveAct::Version) else {
-            return Vec::new();
+        let main = offers.into_iter().find(|it| it.act == SaveAct::Version);
+        let (id, act, title, why_not) = match main {
+            Some(main) => {
+                let act = Act::Editor(EditAct::Save(SaveAct::Version));
+                ("save-version", act, main.title, main.why_not)
+            }
+            // A picture of the clipboard history goes back to the clipboard.
+            None => ("copy-edited", Act::Copy, "Copy".to_owned(), None),
         };
-        let act = Act::Editor(EditAct::Save(SaveAct::Version));
-        let title = match editing.is_saving {
-            true => "Saving\u{2026}".to_owned(),
-            false => main.title,
+        let is_saving = self.editing.as_ref().is_some_and(|it| it.is_saving);
+        let goes_on = self.clip_saving_words();
+        let stop = goes_on.is_some().then(|| {
+            let stop = Act::Editor(EditAct::StopSaving);
+            Button::new("stop-saving")
+                .ghost()
+                .small()
+                .title("Cancel")
+                .tooltip("Stops saving. Your changes stay")
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.focus.focus(window, cx);
+                    this.perform(stop, window, cx);
+                }))
+        });
+        let title = match (goes_on, is_saving) {
+            (Some(words), _) => words,
+            (None, true) => "Saving\u{2026}".to_owned(),
+            (None, false) => title,
         };
-        let is_off = main.why_not.is_some();
-        let about = main
-            .why_not
-            .unwrap_or_else(|| hint("Keeps the original as it is", act, cx));
-        let save = Button::new("save-version")
+        let is_off = why_not.is_some();
+        let about = why_not.unwrap_or_else(|| match act {
+            Act::Copy => hint("Copies the picture as it is now", act, cx),
+            act => hint("Keeps the original as it is", act, cx),
+        });
+        let save = Button::new(id)
             .primary()
             .small()
             .title(title)
@@ -740,16 +788,16 @@ impl ViewerView {
                     }))
                 })
             });
-        vec![
-            undo.into_any_element(),
-            redo.into_any_element(),
-            save.into_any_element(),
-            more.into_any_element(),
-        ]
+        let stop = stop.map(IntoElement::into_any_element);
+        [undo.into_any_element(), redo.into_any_element()]
+            .into_iter()
+            .chain(stop)
+            .chain([save.into_any_element(), more.into_any_element()])
+            .collect()
     }
 }
 
-fn heading(title: &'static str, cx: &App) -> AnyElement {
+pub(super) fn heading(title: &'static str, cx: &App) -> AnyElement {
     div()
         .pt(u(4.0))
         .text_size(u(text::SMALL))

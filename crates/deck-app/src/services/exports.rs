@@ -90,6 +90,8 @@ struct Entry {
     halt: Halt,
     /// The user does not want to wait for the recording.
     is_urgent: bool,
+    /// Whoever asked for it tells the user how it ended.
+    is_quiet: bool,
 }
 
 #[derive(Default)]
@@ -147,7 +149,18 @@ impl Exports {
         folder: impl Into<PathBuf>,
         work: ExportWork,
     ) -> ExportId {
-        self.push(title.into(), folder.into(), false, work)
+        self.push(title.into(), folder.into(), (false, false), work)
+    }
+
+    /// The same for something whose end the user hears of from whoever asked for it. It is forgotten when it is over.
+    /// `what` is the file, or the folder.
+    pub fn add_quietly(
+        &self,
+        title: impl Into<String>,
+        what: impl Into<PathBuf>,
+        work: ExportWork,
+    ) -> ExportId {
+        self.push(title.into(), what.into(), (false, true), work)
     }
 
     /// The same for something that [overwrites](Export::is_in_place) what it is made of.
@@ -157,14 +170,14 @@ impl Exports {
         folder: impl Into<PathBuf>,
         work: ExportWork,
     ) -> ExportId {
-        self.push(title.into(), folder.into(), true, work)
+        self.push(title.into(), folder.into(), (true, false), work)
     }
 
     fn push(
         &self,
         title: String,
         folder: PathBuf,
-        is_in_place: bool,
+        (is_in_place, is_quiet): (bool, bool),
         work: ExportWork,
     ) -> ExportId {
         let mut queue = lock(&self.0.queue);
@@ -185,6 +198,7 @@ impl Exports {
             work,
             halt: Halt::default(),
             is_urgent: false,
+            is_quiet,
         });
         self.set(&mut queue, id, state);
         self.work_on(&mut queue);
@@ -265,6 +279,10 @@ impl Exports {
                 _ => ExportState::Stopping,
             };
             self.set(&mut queue, id, state);
+            // Nobody else dismisses one that never began.
+            (queue.entries).retain(|entry| {
+                entry.export.id != id || !entry.is_quiet || !entry.export.state.is_over()
+            });
         }
     }
 
@@ -391,6 +409,7 @@ impl Exports {
             let mut queue = lock(&self.0.queue);
             self.tell(&mut queue, id, &state);
             self.set(&mut queue, id, state);
+            (queue.entries).retain(|entry| entry.export.id != id || !entry.is_quiet);
             let over = |entry: &Entry| entry.export.state.is_over();
             if queue.entries.iter().filter(|entry| over(entry)).count() > KEPT
                 && let Some(oldest) = queue.entries.iter().position(over)
@@ -401,7 +420,9 @@ impl Exports {
     }
 
     fn tell(&self, queue: &mut Queue, id: ExportId, state: &ExportState) {
-        let Some(entry) = queue.find(id) else { return };
+        let Some(entry) = queue.find(id).filter(|entry| !entry.is_quiet) else {
+            return;
+        };
         let title = &entry.export.title;
         let notice = match state {
             ExportState::Saved(Saved {

@@ -43,6 +43,10 @@ pub enum Act {
     Copy,
     CopyPath,
     ShowInFolder,
+    /// Saves the picture of a video that is shown now.
+    SaveFrame,
+    /// Puts a sound onto the soundboard.
+    AddToSoundboard,
     /// Asks for another name for the file.
     Rename,
     /// Moves the file into the trash.
@@ -102,7 +106,7 @@ impl Offer {
         }
     }
 
-    fn on(self, is_on: bool) -> Self {
+    pub(super) fn on(self, is_on: bool) -> Self {
         Self { is_on, ..self }
     }
 
@@ -117,6 +121,9 @@ impl Offer {
 impl ViewerView {
     /// What can be done now, in groups.
     pub(super) fn offers(&self, cx: &App) -> Vec<Vec<Offer>> {
+        if self.clip_editing.is_some() {
+            return self.offers_of_clip_editor(cx);
+        }
         if self.is_editing() {
             return self.offers_of_editor();
         }
@@ -133,6 +140,12 @@ impl ViewerView {
         }
         if has_picture || has_video {
             about.push(Offer::new("Copy", Act::Copy));
+        }
+        if has_video {
+            about.push(Offer::new("Save This Picture\u{2026}", Act::SaveFrame));
+        }
+        if self.can_be_on_board() {
+            about.push(Offer::new("Add to Soundboard", Act::AddToSoundboard));
         }
         if self.file().is_some() {
             about.push(Offer::new("Copy Path", Act::CopyPath));
@@ -268,22 +281,28 @@ impl ViewerView {
             true => "Leave Full Screen",
             false => "Full Screen",
         };
+        let has_file = self.file().is_some();
+        let back = match has_file {
+            true => "Back to the File",
+            false => "Back to the Picture",
+        };
         let stop = Offer {
             // Escape cancels the crop, or leaves the full screen, before it does this.
             key: key_of(Act::Back).filter(|_| !self.is_cropping() && !self.is_full),
-            ..Offer::new("Back to the File", Act::StopEditing)
+            ..Offer::new(back, Act::StopEditing)
         };
+        let mut about = vec![Offer::new("Copy", Act::Copy)];
+        if has_file {
+            about.push(Offer::new("Copy Path", Act::CopyPath));
+            about.push(Offer::new("Show in Folder", Act::ShowInFolder));
+        }
         vec![
             vec![
                 of_editor("Undo", EditAct::Undo).unless(nothing(can_undo)),
                 of_editor("Redo", EditAct::Redo).unless(nothing(can_redo)),
             ],
             crop.into_iter().chain(turns).collect(),
-            vec![
-                Offer::new("Copy", Act::Copy),
-                Offer::new("Copy Path", Act::CopyPath),
-                Offer::new("Show in Folder", Act::ShowInFolder),
-            ],
+            about,
             vec![
                 Offer::new("Fit", Act::Fit).on(zoom == Zoom::Fit),
                 Offer::new("100 %", Act::FullSize).on(zoom == Zoom::At(1.0)),
@@ -292,6 +311,14 @@ impl ViewerView {
             self.save_group(),
             vec![stop],
         ]
+    }
+
+    /// Whether it is a sound that the soundboard can take, by a name that it can be told.
+    fn can_be_on_board(&self) -> bool {
+        let clip = self.clip.as_ref();
+        let is_sound = clip.is_some_and(|clip| clip.kind == deck_media::kind::Kind::Sound);
+        let name = self.file().and_then(std::path::Path::to_str);
+        is_sound && matches!(self.state, State::Clip) && name.is_some()
     }
 
     /// Whether the scanner knows the format. What is in memory comes from the clipboard history, which it reads.
@@ -310,6 +337,31 @@ fn in_menu(title: &str) -> SharedString {
         first.to_uppercase() + rest
     });
     words.collect::<Vec<_>>().join(" ").into()
+}
+
+/// Adds something that can be done to a menu.
+pub(super) fn add(view: &Entity<ViewerView>, menu: PopupMenu, offer: Offer, cx: &App) -> PopupMenu {
+    let act = offer.act;
+    let key = offer.key.and_then(|key| key.shown(cx));
+    let item = keyed_item(offer.title, key)
+        .checked(offer.is_on)
+        .disabled(offer.why_not.is_some());
+    menu.item(does(view, item, move |view, window, cx| {
+        view.perform(act, window, cx);
+    }))
+}
+
+/// Fills the menu of the stage: with what can be done with the mark that is chosen, or with the picture.
+pub(super) fn fill_stage(
+    view: &Entity<ViewerView>,
+    menu: PopupMenu,
+    window: &mut Window,
+    cx: &mut Context<PopupMenu>,
+) -> PopupMenu {
+    match view.read(cx).offers_of_chosen().is_empty() {
+        true => fill(view, menu, window, cx),
+        false => super::edit::marks::fill(view, menu, window, cx),
+    }
 }
 
 /// Fills a menu with what can be done.
@@ -331,13 +383,7 @@ pub(super) fn fill(
         }
         for offer in group {
             let act = offer.act;
-            let key = offer.key.and_then(|key| key.shown(cx));
-            let item = keyed_item(offer.title, key)
-                .checked(offer.is_on)
-                .disabled(offer.why_not.is_some());
-            menu = menu.item(does(view, item, move |view, window, cx| {
-                view.perform(act, window, cx);
-            }));
+            menu = add(view, menu, offer, cx);
             if act == Act::Clip(Press::Mute) && !sounds.is_empty() {
                 let (view, sounds) = (view.clone(), sounds.clone());
                 menu = menu.submenu("Sound", window, cx, move |menu, _, _| {

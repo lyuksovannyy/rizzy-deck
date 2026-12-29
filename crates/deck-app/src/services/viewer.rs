@@ -13,7 +13,10 @@ use deck_media::levels::Area;
 use deck_media::picture::{self, MOST_DECODED, Opened, PictureError};
 use deck_media::{Levels, Source, Turn};
 use deck_recorder::RecorderError;
-use deck_recorder::takes::{Halt, Media, PictureAsk, StillError, still_size};
+use deck_recorder::takes::{
+    DrawAsk, Edit, EditedVideo, FILE, Halt, Media, PictureAsk, PictureInfo, StillError,
+    VideoDrawer, still_size,
+};
 use gpui_kit::RenderImage;
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -42,6 +45,8 @@ impl From<Source> for Item {
 pub struct ViewJob {
     /// What to look at.
     pub items: Vec<Item>,
+    /// Whether the first of them is to be edited at once.
+    pub edits: bool,
     /// The right to come to the front that another process was given; see [`crate::system::activation`].
     pub activation: Option<String>,
 }
@@ -53,6 +58,7 @@ impl ViewJob {
         let files = files.into_iter().filter(|file| known.insert(file.clone()));
         Self {
             items: files.map(|file| Source::File(file).into()).collect(),
+            edits: false,
             activation: None,
         }
     }
@@ -222,18 +228,49 @@ pub fn png_of(shown: &Shown) -> image::ImageResult<Vec<u8>> {
     Ok(png.into_inner())
 }
 
-/// The picture of a video that this asks for as a PNG file, turned like this. Blocks.
+/// A picture of a video in full size.
+pub struct PictureOfVideo {
+    /// What reads it.
+    pub media: Arc<dyn Media>,
+    /// Which one.
+    pub ask: PictureAsk,
+    /// How it is turned for the eye.
+    pub turn: Turn,
+    /// What is changed about the video, what its picture is like, and how long it is.
+    pub edit: Option<(Edit, PictureInfo, Duration)>,
+}
+
+/// This picture as a PNG file, as it is seen. Blocks.
 pub fn png_of_video(
-    media: &dyn Media,
-    ask: &PictureAsk,
-    turn: Turn,
+    whole: &PictureOfVideo,
 ) -> Result<Vec<u8>, Box<dyn std::error::Error + Send + Sync>> {
+    let PictureOfVideo {
+        media,
+        ask,
+        turn,
+        edit,
+    } = whole;
     let picture = media.pictures(ask)?.next()?;
-    let picture = picture.ok_or("there is no picture")?;
+    let mut picture = picture.ok_or("there is no picture")?;
+    if let Some((edit, info, length)) = edit {
+        let video = EditedVideo {
+            id: FILE,
+            picture: *info,
+        };
+        let how = DrawAsk {
+            edit,
+            video,
+            size: video.canvas(edit),
+            length: *length,
+            at: ask.at,
+        };
+        // A new one always draws.
+        picture = VideoDrawer::new().draw(&how, &picture).unwrap_or(picture);
+    }
     let picture = picture.convert_to(PixelFormat::Bgra8)?;
     let size = (picture.width(), picture.height());
     let pixels = picture.rows(0).flatten().copied().collect();
-    let shown = to_shown(Levels::cut_bgra(size, pixels).turned(turn, |it| it));
+    let shown = to_shown(Levels::cut_bgra(size, pixels).turned(*turn, |it| it));
     Ok(png_of(&shown)?)
 }
 

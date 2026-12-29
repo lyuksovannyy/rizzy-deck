@@ -168,8 +168,13 @@ impl<'a, P: Page> Hand<'a, P> {
     #[track_caller]
     fn check(&mut self, label: &str, step: f64) {
         let before = self.value(label);
-        self.turn(label, -1.0, Modifiers::default());
-        self.assert_value(label, before);
+        self.wait(LATER);
+        let at = self.slider(label).bounds().center();
+        // It scrolls a panel that has more than there is room for, away from the slider and back.
+        for notches in [-1.0, 1.0] {
+            self.turn_at(at, notches, Modifiers::default());
+            self.assert_value(label, before);
+        }
         self.turn(label, -1.0, ctrl());
         self.assert_value(label, before - step);
         self.turn(label, -2.0, ctrl());

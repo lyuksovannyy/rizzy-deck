@@ -6,7 +6,7 @@
 use super::edit::Edit;
 use super::media::{Halt, Media, PictureInfo};
 use super::take::{ALL_VOICES, PROGRAM, Part, Take, sound_id};
-use super::write::{FileSettings, KeptSound, Way, WriteAsk, extension_for};
+use super::write::{FileSettings, Foreign, KeptSound, Way, WriteAsk, extension_for};
 use crate::error::RecorderError;
 use crate::manifest::{
     Manifest, ManifestTrack, Mark, MarkEvent, Participant, ProgramFile, Span, TrackSource, chapters,
@@ -94,6 +94,7 @@ impl Plan {
                     length: take.length,
                     chapters: chapters.clone(),
                     settings: settings.clone(),
+                    foreign: Foreign::default(),
                 };
                 Ok((ask, probe.damage))
             };
@@ -118,6 +119,7 @@ impl Plan {
                     length: take.length,
                     chapters: None,
                     settings: settings.clone(),
+                    foreign: Foreign::default(),
                 };
                 Ok((ask, probe.damage))
             };

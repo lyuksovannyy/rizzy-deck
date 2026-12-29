@@ -3,6 +3,7 @@
 
 use super::edit::EditAct;
 use super::edit::save::SaveAct;
+use super::edit::tools::{MarkAct, Tool, act_of};
 use super::menu::{Act, Goal};
 use crate::builtin_keys::{self as all, BuiltinKey};
 use gpui_kit::{App, Keystroke};
@@ -18,6 +19,8 @@ pub enum When {
     Looking,
     /// While a picture is edited.
     Editing,
+    /// While a video or a sound is edited. All its other keys are those of the player.
+    EditingClip,
     /// While something stands still.
     Still,
     /// While a picture is shown, whether or not it moves, or is edited.
@@ -31,15 +34,17 @@ pub enum When {
 }
 
 impl When {
-    /// Whether keys of this kind work now, which is `Still`, `Animation`, `Clip` or `Editing`.
+    /// Whether keys of this kind work now, which is `Still`, `Animation`, `Clip`, `Editing` or `EditingClip`.
     fn is_on(self, now: Self) -> bool {
         match self {
             Self::Always => true,
-            Self::Viewing => now != Self::Editing,
+            Self::Viewing => !matches!(now, Self::Editing | Self::EditingClip),
             Self::Looking => matches!(now, Self::Still | Self::Animation),
-            Self::Picture => now != Self::Clip,
-            Self::Moving => matches!(now, Self::Animation | Self::Clip),
-            Self::Still | Self::Animation | Self::Clip | Self::Editing => self == now,
+            Self::Picture => !matches!(now, Self::Clip | Self::EditingClip),
+            Self::Moving => matches!(now, Self::Animation | Self::Clip | Self::EditingClip),
+            Self::Still | Self::Animation | Self::Clip | Self::Editing | Self::EditingClip => {
+                self == now
+            }
         }
     }
 }
@@ -78,9 +83,21 @@ pub const KEYS: &[(&BuiltinKey, When, Act)] = &[
     (&all::UNDO_SHOWN, When::Viewing, Act::Undo),
     (&all::CLOSE_VIEWER, When::Always, Act::Close),
     (&all::LEAVE_VIEWER, When::Always, Act::Back),
-    (&all::EDIT_PICTURE, When::Still, Act::Edit),
+    (&all::EDIT_PICTURE, When::Viewing, Act::Edit),
+    (&all::CROP_CLIP, When::EditingClip, Act::Editor(EditAct::Crop)),
     (&all::CROP_PICTURE, When::Editing, Act::Editor(EditAct::Crop)),
     (&all::APPLY_CROP, When::Editing, Act::Editor(EditAct::Apply)),
+    (&all::SELECT_MARK, When::Editing, act_of(Tool::Select)),
+    (&all::DRAW_ARROW, When::Editing, act_of(Tool::Arrow)),
+    (&all::DRAW_TEXT, When::Editing, act_of(Tool::Text)),
+    (&all::DRAW_RECTANGLE, When::Editing, act_of(Tool::Rectangle)),
+    (&all::DRAW_ELLIPSE, When::Editing, act_of(Tool::Ellipse)),
+    (&all::DRAW_LINE, When::Editing, act_of(Tool::Line)),
+    (&all::DRAW_WITH_PEN, When::Editing, act_of(Tool::Pen)),
+    (&all::COVER_PART, When::Editing, act_of(Tool::Cover)),
+    (&all::DUPLICATE_MARK, When::Editing, Act::Editor(EditAct::Mark(MarkAct::Duplicate))),
+    (&all::DELETE_MARK, When::Editing, Act::Editor(EditAct::Mark(MarkAct::Delete))),
+    (&all::DELETE_MARK_TOO, When::Editing, Act::Editor(EditAct::Mark(MarkAct::Delete))),
     (&all::SAVE_PICTURE, When::Editing, Act::Editor(EditAct::Save(SaveAct::Version))),
     (&all::SAVE_PICTURE_AS, When::Editing, Act::Editor(EditAct::Save(SaveAct::Elsewhere))),
     (&all::UNDO_PICTURE, When::Editing, Act::Editor(EditAct::Undo)),
@@ -131,7 +148,14 @@ mod tests {
     fn every_key_does_one_thing() {
         for (index, (key, when, _)) in KEYS.iter().enumerate() {
             let clash = KEYS[index + 1..].iter().find(|(other, at, _)| {
-                let mut all = [When::Still, When::Animation, When::Clip, When::Editing].into_iter();
+                let mut all = [
+                    When::Still,
+                    When::Animation,
+                    When::Clip,
+                    When::Editing,
+                    When::EditingClip,
+                ]
+                .into_iter();
                 let together = all.any(|now| when.is_on(now) && at.is_on(now));
                 together && other.shortcut() == key.shortcut()
             });
@@ -171,21 +195,29 @@ mod tests {
 
     #[test]
     fn the_viewer_has_the_keys_of_the_list_and_no_others() {
-        let is_ours = |key: &BuiltinKey| matches!(key.place, Where::Viewer | Where::PictureEditor);
+        let editors = [Where::PictureEditor, Where::ClipEditor];
+        let is_ours = |key: &BuiltinKey| key.place == Where::Viewer || editors.contains(&key.place);
         for key in all::ALL.iter().filter(|key| is_ours(key)) {
             assert!(KEYS.iter().any(|(own, ..)| own == key), "{}", key.keys);
         }
         for (key, when, _) in KEYS {
             assert!(is_ours(key));
-            let is_of_editor = key.place == Where::PictureEditor;
-            assert_eq!(is_of_editor, *when == When::Editing, "{}", key.keys);
+            let place = match when {
+                When::Editing => Where::PictureEditor,
+                When::EditingClip => Where::ClipEditor,
+                _ => Where::Viewer,
+            };
+            assert_eq!(key.place, place, "{}", key.keys);
         }
     }
 
     #[test]
     fn nothing_is_done_to_a_file_while_it_is_edited() {
         let editing = |key: &'static str| pressed(&Keystroke::parse(key).unwrap(), When::Editing);
-        for key in ["delete", "f2", "pagedown", "pageup", "home", "end", "space"] {
+        // It is about the mark that is chosen, and about nothing if there is none.
+        let delete = Act::Editor(EditAct::Mark(MarkAct::Delete));
+        assert_eq!(editing("delete"), Some(delete));
+        for key in ["f2", "pagedown", "pageup", "home", "end", "space"] {
             assert_eq!(editing(key), None, "{key}");
         }
         let undo = editing(crate::mod_key!("z"));

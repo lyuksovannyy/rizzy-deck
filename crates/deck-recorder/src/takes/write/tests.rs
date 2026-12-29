@@ -44,6 +44,7 @@ fn ask(file: impl Into<PathBuf>, picture: Option<PictureInfo>, trim: Range<u64>)
         length: 10 * SECOND,
         chapters: None,
         settings: settings(),
+        foreign: Foreign::default(),
     }
 }
 
@@ -51,9 +52,14 @@ fn video() -> Option<PictureInfo> {
     FakeFile::video(64, 48).picture
 }
 
+/// Without what every file may be, which is always the same.
 fn text(args: Vec<OsString>) -> String {
     let args: Vec<_> = args.iter().map(|arg| arg.to_string_lossy()).collect();
-    args.join(" ")
+    let args = args.join(" ");
+    let may_open = "-protocol_whitelist file,pipe -format_whitelist ";
+    let (before, after) = args.split_once(may_open).unwrap();
+    let (_, after) = after.split_once(' ').unwrap();
+    format!("{before}{after}")
 }
 
 #[test]
@@ -157,6 +163,7 @@ fn command_lines() {
         Some(&encoder(Backend::Software)),
         None,
         None,
+        None,
         Path::new("y.mkv"),
     ));
     let wanted = "-noaccurate_seek -seek_timestamp 1 -ss 0.016000 -copyts -i file:/a b/x.mkv \
@@ -182,6 +189,7 @@ fn command_lines() {
         Some(&encoder(Backend::Vaapi)),
         None,
         None,
+        None,
         Path::new("y.mp4"),
     ));
     assert!(args.starts_with("-init_hw_device vaapi=gpu:"), "{args}");
@@ -204,6 +212,7 @@ fn command_lines() {
         Some(&encoder(Backend::Software)),
         None,
         Some(&feed),
+        None,
         &to,
     ));
     let wanted = "chapters -f matroska -i pipe:0 -filter_complex [2:v:0]settb=AVTB,\
@@ -221,7 +230,7 @@ fn command_lines() {
     edit.change_track("Game/1", |track| track.sound.volume_db = 3.0);
     let formats = [48_000, 44_100].map(|rate| SoundFormat { rate, channels: 1 });
     let feed = Feed::new(&louder, None, &formats, &to).unwrap();
-    let args = text(move_args(&louder, feed.as_ref(), &to));
+    let args = text(move_args(&louder, feed.as_ref(), None, &to));
     let wanted = "-copyts -i file:/x.mkv -f matroska -i pipe:0 -filter_complex \
                   [1:a:0]aresample=async=1:min_hard_comp=0.01:first_pts=0,\
                   aresample=44100,pan=mono|c0=c0,asetnsamples=n=1024:p=0[a1] -map 0:V:0 -map 0:a:0 -map [a1]";
@@ -233,8 +242,8 @@ fn command_lines() {
 
     let mut moved = ask("/x.mkv", video(), 2000..10_000);
     moved.file_start = 3 * SECOND;
-    let args = text(move_args(&moved, None, Path::new("y.mkv")));
-    let wanted = "-itsoffset -2.000000 -copyts -i file:/x.mkv -map 0:V:0 -map 0:a:0";
+    let args = text(move_args(&moved, None, None, Path::new("y.mkv")));
+    let wanted = "-copyts -itsoffset -2.000000 -i file:/x.mkv -map 0:V:0 -map 0:a:0";
     assert!(
         args.starts_with(wanted) && args.contains("-c copy"),
         "{args}"
@@ -246,17 +255,67 @@ fn command_lines() {
         None,
         Some("pcm_s16le"),
         None,
+        None,
         Path::new("y.wav"),
     ));
     assert!(
         args.contains("-c:a pcm_s16le") && args.contains("-f wav"),
         "{args}"
     );
-    let args = text(encode_args(&sound, None, None, None, Path::new("y.flac")));
+    let args = text(encode_args(
+        &sound,
+        None,
+        None,
+        None,
+        None,
+        Path::new("y.flac"),
+    ));
     assert!(
         args.contains("-c:a flac") && !args.contains("sample_fmt"),
         "{args}"
     );
+}
+
+#[test]
+fn a_file_of_somebody_else_counts_from_its_own_start() {
+    let mut film = ask("/x.mp4", video(), 2000..5000);
+    film.foreign.origin = SECOND;
+    let encoder = Encoder {
+        backend: Backend::Software,
+        codec: VideoCodec::H264,
+        device: None,
+    };
+    let to = Path::new("y.mp4");
+    let args = |ask: &WriteAsk| text(encode_args(ask, Some(&encoder), None, None, None, to));
+    let wanted = "-noaccurate_seek -seek_timestamp 1 -ss 2.000000 -copyts -itsoffset -1.000000 -i";
+    assert!(args(&film).starts_with(wanted), "{}", args(&film));
+    // Where nobody can go to a place, it is read from the start.
+    film.foreign.is_rough = true;
+    let wanted = "-copyts -itsoffset -1.000000 -i";
+    assert!(args(&film).starts_with(wanted), "{}", args(&film));
+    film.foreign = Foreign {
+        is_for_others: true,
+        ..Foreign::default()
+    };
+    film.edit = Arc::default();
+    assert_eq!(film.way(), Way::Move, "it says too much about itself");
+    let tags = [("title".to_owned(), "A = B".to_owned())];
+    let args = text(move_args(&film, None, Some(&tags), to));
+    let wanted = "-map_metadata -1 -map_chapters -1 -map_metadata:s:v -1 -metadata title=A = B";
+    assert!(args.contains(wanted), "{args}");
+    film.foreign.is_converted = true;
+    assert_eq!(film.way(), Way::Encode);
+}
+
+#[test]
+fn only_what_everybody_may_know_is_for_others() {
+    let text = ";FFMETADATA1\ntitle=One\\=two\\\nthree\nlocation=+52.5+13.4/\nARTIST=\\#me\n\
+                com.apple.quicktime.make=Phone\n[STREAM]\ntitle=Video\n";
+    let tags = tags_for_others(text);
+    let tags: Vec<_> = tags.iter().map(|(a, b)| (&**a, &**b)).collect();
+    assert_eq!(tags, [("title", "One=two\nthree"), ("artist", "#me")]);
+    assert_eq!(tags_for_others(""), []);
+    assert_eq!(tags_for_others(";FFMETADATA1"), []);
 }
 
 #[test]
@@ -841,6 +900,14 @@ fn every_change_of_the_picture_is_in_the_file_as_it_was_shown() {
             "cropped",
             track(|track| (track.crop.left, track.crop.bottom) = (0.1234, 0.31)),
         ),
+        (
+            "turned",
+            track(|track| {
+                track.crop.left = 0.25;
+                track.turn_by(1);
+                track.flip();
+            }),
+        ),
         ("fades", fades),
         ("all", all),
     ] {
@@ -875,9 +942,11 @@ fn every_change_of_the_picture_is_in_the_file_as_it_was_shown() {
             println!(
                 "{name} at {old}: {mean:.2} apart, {most} at most, {without:.2} from the recorded"
             );
-            assert!(mean < 1.3, "{name} at {old}: {mean}, {most} at most");
+            // Between two colors a turned picture has other steps than one that is turned after they are made.
+            let bound = if name == "turned" { 1.8 } else { 1.3 };
+            assert!(mean < bound, "{name} at {old}: {mean}, {most} at most");
             let is_changed = match name {
-                "cropped" => false,
+                "cropped" | "turned" => false,
                 "fades" => old != 3000,
                 _ => true,
             };

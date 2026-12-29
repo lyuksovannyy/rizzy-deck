@@ -7,7 +7,7 @@ use crate::services::Services;
 use crate::services::viewer::{Item, ViewJob, measure};
 use crate::system::foreground;
 use crate::theme;
-use crate::viewer::{ViewerEvent, ViewerView, bring_to_front};
+use crate::viewer::{Act, ViewerEvent, ViewerView, bring_to_front};
 use deck_media::folder;
 use deck_recorder::takes::Halt;
 use gpui_kit::base::Root;
@@ -143,7 +143,11 @@ pub(super) fn show(job: ViewJob, cx: &mut App) {
     let asked = Instant::now();
     overlay::window_opens(cx);
     foreground::claim();
-    let ViewJob { items, activation } = job;
+    let ViewJob {
+        items,
+        edits,
+        activation,
+    } = job;
     let windows: Vec<_> = (cx.global::<Shell>().viewers.windows.iter())
         .map(|viewer| match viewer.window {
             Slot::Open(window) => Some(window),
@@ -153,10 +157,13 @@ pub(super) fn show(job: ViewJob, cx: &mut App) {
     for (at, window) in windows.into_iter().enumerate() {
         let is_it = match window {
             Some(window) => {
-                let found = with_view(window, cx, |view, window, _| {
+                let found = with_view(window, cx, |view, window, cx| {
                     let is_it = view.is_showing(&items);
                     if is_it {
                         bring_to_front(window, activation.as_deref());
+                        if edits {
+                            view.edit_when_shown(window, cx);
+                        }
                     }
                     is_it
                 });
@@ -205,7 +212,7 @@ pub(super) fn show(job: ViewJob, cx: &mut App) {
                 picture: picture.filter(|_| size.is_none()),
                 asked,
             };
-            open(id, items, activation, first, cx)
+            open(id, items, edits, activation, first, cx)
         });
         let opened = opened.await;
         cx.update(|cx| {
@@ -267,6 +274,7 @@ fn first_size(picture: Option<(u32, u32)>, scale: f32, cx: &App) -> Size<Pixels>
 fn open(
     id: u64,
     items: Vec<Item>,
+    edits: bool,
     activation: Option<String>,
     begins: First,
     cx: &mut App,
@@ -281,12 +289,23 @@ fn open(
     };
     cx.open_window(options, move |window, cx| {
         theme::follow_system(window);
+        let view = cx.new(|cx| {
+            let mut view = ViewerView::new(items, window, cx);
+            if edits {
+                view.edit_when_shown(window, cx);
+            }
+            view
+        });
+        let own = view.downgrade();
         window.on_window_should_close(cx, move |window, cx| {
-            close(id, window, cx);
+            // It may have something that is worth a question. Fails when it is gone.
+            let asked = own.update(cx, |view, cx| view.perform(Act::Close, window, cx));
+            if asked.is_err() {
+                close(id, window, cx);
+            }
             // It is on its way already.
             false
         });
-        let view = cx.new(|cx| ViewerView::new(items, window, cx));
         cx.subscribe(&view, {
             let handle = window.window_handle();
             move |_, event, cx| match event {

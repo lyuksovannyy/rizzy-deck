@@ -65,6 +65,11 @@ impl Animation {
         self.size
     }
 
+    /// Whether it is a GIF, the only one of them that can be edited.
+    pub fn is_gif(&self) -> bool {
+        self.format == ImageFormat::Gif
+    }
+
     /// How much memory it takes before it is played: that of its file.
     pub fn bytes(&self) -> usize {
         self.data.len()

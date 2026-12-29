@@ -156,18 +156,14 @@ pub(crate) fn text_margin(size: u32) -> u32 {
     (letter_size(size) as f32 * 0.15).ceil() as u32
 }
 
-/// Draws text on a transparent picture just large enough for it, or as wide as its lines may be.
-pub(crate) fn draw_text(source: &TextSource) -> Result<VideoFrame, SourceError> {
-    let mut fonts = FONTS.lock();
-    let (fonts, glyphs) = &mut *fonts;
+/// The lines of a text with letters of this size, and how much room they take, or as much as they may have.
+fn laid_out(source: &TextSource, size: f32, fonts: &mut FontSystem) -> Option<(Buffer, f32, f32)> {
     if fonts.db().is_empty() {
         // Shaping panics without any.
-        return Err(SourceError::Failed("no font is installed".to_owned()));
+        return None;
     }
-
-    let size = letter_size(source.size) as f32;
-    let mut buffer = Buffer::new(fonts, Metrics::relative(size, 1.25));
-    let mut buffer = buffer.borrow_with(fonts);
+    let mut whole = Buffer::new(fonts, Metrics::relative(size, 1.25));
+    let mut buffer = whole.borrow_with(fonts);
     let family = match source.font.trim() {
         "" => Family::SansSerif,
         name => Family::Name(name),
@@ -205,21 +201,65 @@ pub(crate) fn draw_text(source: &TextSource) -> Result<VideoFrame, SourceError> 
         let lines = buffer.layout_runs();
         lines.fold(0.0f32, |width, line| width.max(line.line_w))
     };
-    let width = longest(&mut buffer)
-        .ceil()
-        .clamp(1.0, MAX_IMAGE_SIDE as f32);
+    let width = longest(&mut buffer).ceil().max(1.0);
     // Lines are aligned within the width of the buffer, which has to be known for that.
     buffer.set_size(Some(limit.unwrap_or(width + 1.0)), None);
     buffer.shape_until_scroll(false);
     let bottom = |line: cosmic_text::LayoutRun<'_>| line.line_top + line.line_height;
     let height = buffer.layout_runs().map(bottom).fold(1.0f32, f32::max);
+    Some((whole, limit.unwrap_or(width + 1.0), height))
+}
+
+/// How much room a text takes with letters of this size, which is what counts here and not the one of `source`. Blocks
+/// for a second the first time, while the fonts of the system are looked for. `None` if there is no font.
+pub fn letters_room(source: &TextSource, size: f32) -> Option<(f32, f32)> {
+    let mut fonts = FONTS.lock();
+    let (_, width, height) = laid_out(source, size, &mut fonts.0)?;
+    Some((width, height))
+}
+
+/// Draws the letters of a text in this size, the whole of which takes [this much room](letters_room). `put` gets every
+/// pixel, counted from the upper left corner of the room, with its color and how much of it there is. Some are a little
+/// outside. False if there is no font.
+pub fn draw_letters(
+    source: &TextSource,
+    size: f32,
+    mut put: impl FnMut(i32, i32, [u8; 4]),
+) -> bool {
+    let mut fonts = FONTS.lock();
+    let Some((mut buffer, ..)) = laid_out(source, size, &mut fonts.0) else {
+        return false;
+    };
+    let Rgb { r, g, b } = source.color;
+    // The usual one keeps every letter in every size there ever was, and sizes change while they are dragged.
+    let mut glyphs = SwashCache::new();
+    let color = Color::rgb(r, g, b);
+    buffer.draw(&mut fonts.0, &mut glyphs, color, |x, y, w, h, color| {
+        for y in y..y + h as i32 {
+            for x in x..x + w as i32 {
+                put(x, y, [color.r(), color.g(), color.b(), color.a()]);
+            }
+        }
+    });
+    true
+}
+
+/// Draws text on a transparent picture just large enough for it, or as wide as its lines may be.
+pub(crate) fn draw_text(source: &TextSource) -> Result<VideoFrame, SourceError> {
+    let mut fonts = FONTS.lock();
+    let (fonts, glyphs) = &mut *fonts;
+    let size = letter_size(source.size) as f32;
+    let Some((mut buffer, width, height)) = laid_out(source, size, fonts) else {
+        return Err(SourceError::Failed("no font is installed".to_owned()));
+    };
     let margin = text_margin(source.size) as i32;
-    let width = limit.unwrap_or(width + 1.0).ceil() as i32 + 2 * margin;
-    let height = height.ceil().min(MAX_IMAGE_SIDE as f32) as i32 + 2 * margin;
+    let most = MAX_IMAGE_SIDE as f32;
+    let width = width.ceil().min(most + 1.0) as i32 + 2 * margin;
+    let height = height.ceil().min(most) as i32 + 2 * margin;
 
     let mut pixels = vec![0u8; width as usize * height as usize * 4];
     let Rgb { r, g, b } = source.color;
-    buffer.draw(glyphs, Color::rgb(r, g, b), |x, y, w, h, color| {
+    buffer.draw(fonts, glyphs, Color::rgb(r, g, b), |x, y, w, h, color| {
         let alpha = u16::from(color.a());
         let ink = [color.b(), color.g(), color.r(), 255]
             .map(|value| ((u16::from(value) * alpha + 127) / 255) as u8);
@@ -427,6 +467,35 @@ mod tests {
         std::fs::write(&path, photo).unwrap();
         let frame = open(&SourceSpec::Image { path }).unwrap();
         assert_eq!((frame.width(), frame.height()), (2, 6));
+    }
+
+    #[test]
+    #[ignore = "needs a font on the system"]
+    fn letters_take_the_room_that_was_said() {
+        let source = TextSource {
+            text: "Hello\nyou".to_owned(),
+            color: Rgb::new(1, 2, 3),
+            ..TextSource::default()
+        };
+        let (width, height) = letters_room(&source, 50.0).unwrap();
+        let (mut right, mut bottom) = (0, 0);
+        assert!(draw_letters(&source, 50.0, |x, y, [r, g, b, alpha]| {
+            if alpha > 100 {
+                assert_eq!([r, g, b], [1, 2, 3]);
+                (right, bottom) = (right.max(x), bottom.max(y));
+            }
+        }));
+        assert!(
+            (width * 0.8..width).contains(&(right as f32)),
+            "{right} of {width}"
+        );
+        assert!(
+            (height * 0.6..height).contains(&(bottom as f32)),
+            "{bottom} of {height}"
+        );
+        // Twice as large takes twice as much.
+        let (wide, high) = letters_room(&source, 100.0).unwrap();
+        assert!((wide - 2.0 * width).abs() < 4.0 && (high - 2.0 * height).abs() < 1.0);
     }
 
     #[test]

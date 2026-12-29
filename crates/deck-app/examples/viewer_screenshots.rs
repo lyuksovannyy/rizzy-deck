@@ -34,6 +34,7 @@ use std::time::Duration;
 type Outcome<T = ()> = Result<T, Box<dyn Error>>;
 
 const WINDOW: Size<Pixels> = size(px(960.0), px(640.0));
+const LARGE: Size<Pixels> = size(px(960.0), px(760.0));
 const NARROW: Size<Pixels> = size(px(480.0), px(540.0));
 const SMALLEST: Size<Pixels> = size(px(360.0), px(260.0));
 
@@ -248,6 +249,25 @@ fn main() -> Outcome {
     };
     headless.media.add(&song, of_song);
 
+    let moves = folder.path().join("Waves.gif");
+    let mut waves = Vec::new();
+    let mut encoder = image::codecs::gif::GifEncoder::new(&mut waves);
+    for _ in 0..2 {
+        encoder.encode_frame(image::Frame::new(landscape(48, 27)))?;
+    }
+    drop(encoder);
+    std::fs::write(&moves, waves)?;
+    let of_moves = FakeFile {
+        end: Duration::from_secs(20),
+        about: About {
+            is_gif: true,
+            is_see_through: true,
+            ..About::default()
+        },
+        ..FakeFile::video(480, 270)
+    };
+    headless.media.add(&moves, of_moves);
+
     let mut cx = HeadlessAppContext::with_platform(
         gpui_kit::platform::current_platform(true).text_system(),
         Arc::new(Assets),
@@ -289,6 +309,20 @@ fn main() -> Outcome {
     press(&mut cx, window, "space")?;
     right_click(&mut cx, window)?;
     save(&mut cx, window, &out, "viewer-film-menu")?;
+    let window = open_in(&mut cx, &film, LARGE)?;
+    press(&mut cx, window, "space")?;
+    press(&mut cx, window, "e")?;
+    for _ in 0..3 {
+        press(&mut cx, window, "shift-right")?;
+    }
+    press(&mut cx, window, "i")?;
+    press(&mut cx, window, "c")?;
+    save(&mut cx, window, &out, "viewer-edit-film")?;
+    let window = open_in(&mut cx, &moves, LARGE)?;
+    press(&mut cx, window, "e")?;
+    press(&mut cx, window, "c")?;
+    press(&mut cx, window, "space")?;
+    save(&mut cx, window, &out, "viewer-edit-gif")?;
     let window = open(&mut cx, &song)?;
     save(&mut cx, window, &out, "viewer-song")?;
     let window = open(&mut cx, &photo_of_phone)?;
@@ -334,6 +368,21 @@ fn main() -> Outcome {
     press(&mut cx, window, "e")?;
     right_click(&mut cx, window)?;
     save(&mut cx, window, &out, "viewer-edit-menu")?;
+    let marked = shots.join("Lake 8.jpg");
+    std::fs::copy(&photo, &marked)?;
+    let window = open(&mut cx, &marked)?;
+    press(&mut cx, window, "e")?;
+    for (key, from, to) in [
+        ("b", (0.12, 0.12), (0.34, 0.2)),
+        ("r", (0.55, 0.2), (0.8, 0.4)),
+        ("a", (0.3, 0.75), (0.53, 0.42)),
+        ("t", (0.27, 0.8), (0.27, 0.8)),
+    ] {
+        press(&mut cx, window, key)?;
+        drag_over(&mut cx, window, from, to)?;
+    }
+    cx.update_window(window, |_, window, cx| window.input("The way home", cx))?;
+    save(&mut cx, window, &out, "viewer-marks")?;
     look(Theme::Light, Accent::Blue)?;
     cx.run_until_parked();
     let window = open(&mut cx, &photo)?;
@@ -354,6 +403,24 @@ fn click(
     at: usize,
 ) -> Outcome {
     cx.update_window(window, |_, window, cx| window.click((id, at), cx))?;
+    draw(cx, window)
+}
+
+/// Drags from one place of the stage to another one, both as shares of it.
+fn drag_over(
+    cx: &mut HeadlessAppContext,
+    window: AnyWindowHandle,
+    from: (f32, f32),
+    to: (f32, f32),
+) -> Outcome {
+    let stage = cx.update_window(window, |_, window, _| window.find("stage").bounds())?;
+    let at = |(x, y)| stage.origin + point(stage.size.width * x, stage.size.height * y);
+    cx.update_window(window, |_, window, cx| {
+        window.pointer_move(at(from), None, cx);
+        window.pointer_down(at(from), MouseButton::Left, cx);
+        window.pointer_move(at(to), Some(MouseButton::Left), cx);
+        window.pointer_up(at(to), MouseButton::Left, cx);
+    })?;
     draw(cx, window)
 }
 

@@ -59,6 +59,13 @@ impl Playing {
         }
     }
 
+    /// Stands still, and reads no more.
+    pub fn hold(&mut self) {
+        self.is_on = false;
+        self.clock = None;
+        self.steps = None;
+    }
+
     /// Reads from this picture on.
     fn read_from(&mut self, index: usize) -> Result<(), PictureError> {
         self.kept.clear();
@@ -69,6 +76,10 @@ impl Playing {
         let steps = read_animation(self.animation.clone(), self.turn, index);
         self.steps = Some(steps.map_err(PictureError::Io)?);
         Ok(())
+    }
+
+    pub fn is_gif(&self) -> bool {
+        self.animation.is_gif()
     }
 
     /// Whether there is more than one picture, as far as that is known.

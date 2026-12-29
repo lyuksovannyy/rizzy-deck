@@ -723,8 +723,6 @@ fn the_menu_has_what_can_be_done(cx: &mut TestAppContext) {
     let menus = Menus(viewer.1);
     let mut moving = STILL.to_vec();
     moving.splice(11..11, ["Pause", "Loop"]);
-    // Not yet.
-    moving.retain(|title| *title != "Edit");
     moving.push("Open Rizzy Deck");
     menus.right_click(stage.cx, "stage");
     assert_eq!(menus.items(stage.cx), moving);
@@ -1232,6 +1230,8 @@ fn a_song_says_what_it_is(cx: &mut TestAppContext) {
         menus.items(stage.cx),
         [
             "Open File…",
+            "Edit",
+            "Add to Soundboard",
             "Copy Path",
             "Show in Folder",
             "Pause",
@@ -1293,7 +1293,9 @@ fn a_film_has_a_menu_and_a_choice_of_sounds(cx: &mut TestAppContext) {
         menus.items(stage.cx),
         [
             "Open File…",
+            "Edit",
             "Copy",
+            "Save This Picture…",
             "Copy Path",
             "Show in Folder",
             "Pause",
@@ -1625,6 +1627,7 @@ fn a_picture_of_the_clipboard_is_not_remembered(cx: &mut TestAppContext) {
     });
     stage.app.services.request(Request::View(ViewJob {
         items: vec![item],
+        edits: false,
         activation: None,
     }));
     stage.until("the viewer", |cx| views::<ViewerView>(cx).len() == 1);

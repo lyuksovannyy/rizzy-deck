@@ -86,6 +86,17 @@ pub fn write_beside(
     Ok(file)
 }
 
+/// An empty file beside `target` for somebody who writes files by their names, such as another program. It has this
+/// ending, and is gone if nobody gives it a name.
+pub fn empty_beside(target: &Path, ending: &str) -> Result<TempPath, SaveError> {
+    let file = tempfile::Builder::new()
+        .prefix(".rizzy-deck-")
+        .suffix(&format!(".{ending}"))
+        .tempfile_in(folder_of(target));
+    let without_path = |error: io::Error| read_only(error.kind().into());
+    Ok(file.map_err(without_path)?.into_temp_path())
+}
+
 /// Lets those read and write a new file who may do that with this one.
 fn permit_as(new: &Path, like: &Path) -> io::Result<()> {
     let permissions: Permissions = like.metadata()?.permissions();
@@ -202,9 +213,25 @@ impl Replacing<'_> {
 
     /// The same, but it ends at a step if `stop` says so.
     pub fn with_stops(&self, new: TempPath, stop: Stop<'_>) -> Result<Replaced, SaveError> {
+        self.prepare(&new, stop)?.finish(new, stop)
+    }
+
+    /// The same as [`Self::with`], but if it is refused before anything has changed, the new file comes back with the
+    /// error.
+    pub fn with_or_keep(&self, new: TempPath) -> Result<Replaced, (SaveError, Option<TempPath>)> {
+        let stop: Stop<'_> = &|_| Ok(());
+        match self.prepare(&new, stop) {
+            Ok(prepared) => prepared.finish(new, stop).map_err(|error| (error, None)),
+            Err(error) => Err((error, Some(new))),
+        }
+    }
+
+    /// Everything up to the point where the new file gets the name of the old one. If that is refused, the new file is
+    /// still there, and the user can be asked.
+    pub fn prepare(&self, new: &Path, stop: Stop<'_>) -> Result<Prepared, SaveError> {
         let target = std::fs::canonicalize(self.target)?;
-        permit_as(&new, &target)?;
-        let content = ContentId::whole(&new)?;
+        permit_as(new, &target)?;
+        let content = ContentId::whole(new)?;
         // As late as possible, since writing took a while.
         if let Some(expected) = self.expected
             && !expected.is_still(&target)?
@@ -217,6 +244,30 @@ impl Replacing<'_> {
             Err(TrashError::NoTrash) if self.may_lose => None,
             Err(error) => return Err(error.into()),
         };
+        Ok(Prepared {
+            target,
+            old,
+            content,
+        })
+    }
+}
+
+/// A file whose old content is safe, or may go.
+#[derive(Debug)]
+pub struct Prepared {
+    target: PathBuf,
+    old: Option<Trashed>,
+    content: ContentId,
+}
+
+impl Prepared {
+    /// Gives the new file the name of the old one.
+    pub fn finish(self, new: TempPath, stop: Stop<'_>) -> Result<Replaced, SaveError> {
+        let Self {
+            target,
+            old,
+            content,
+        } = self;
         let placed = stop(Step::Place).and_then(|()| {
             let placed = new.persist(&target);
             placed.map_err(|error| error.error)
@@ -266,15 +317,27 @@ impl Replaced {
     }
 }
 
-/// Puts a finished file where the user wants it, which may be read by those who may read `like`. If another file is
-/// there, it is replaced, and goes into the trash. `Ok(None)` if there was none.
+/// Puts a finished file where the user wants it, which may be read by those who may read `like`, or by the user
+/// alone. If another file is there, it is replaced, and goes into the trash. `Ok(None)` if there was none.
 pub fn save_elsewhere(
     new: TempPath,
     target: &Path,
-    like: &Path,
+    like: Option<&Path>,
     trash: &dyn Trash,
     may_lose: bool,
 ) -> Result<Option<Replaced>, SaveError> {
+    save_elsewhere_or_keep(new, target, like, trash, may_lose).map_err(|(error, _)| error)
+}
+
+/// The same, but if it is refused before anything has changed, the new file comes back with the error. It may have taken
+/// long to make, and the user may agree to something.
+pub fn save_elsewhere_or_keep(
+    new: TempPath,
+    target: &Path,
+    like: Option<&Path>,
+    trash: &dyn Trash,
+    may_lose: bool,
+) -> Result<Option<Replaced>, (SaveError, Option<TempPath>)> {
     if target.symlink_metadata().is_ok() {
         let replacing = Replacing {
             target,
@@ -282,15 +345,21 @@ pub fn save_elsewhere(
             trash,
             may_lose,
         };
-        return replacing.with(new).map(Some);
+        return replacing.with_or_keep(new).map(Some);
     }
-    match permit_as(&new, like) {
+    let permitted = match like.map_or(Ok(()), |like| permit_as(&new, like)) {
         // Without the original the picture can still be saved, for the user alone.
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        done => done?,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        done => done,
+    };
+    if let Err(error) = permitted {
+        return Err((error.into(), Some(new)));
     }
     // Another one may have come just now.
-    (new.persist_noclobber(target)).map_err(|error| read_only(error.error))?;
+    match new.persist_noclobber(target) {
+        Ok(()) => {}
+        Err(error) => return Err((read_only(error.error), Some(error.path))),
+    }
     sync_folder(folder_of(target));
     Ok(None)
 }
@@ -731,7 +800,7 @@ mod tests {
         let save = |trash: &dyn Trash, words: &str, may_lose| {
             let write = |file: &mut File| file.write_all(words.as_bytes());
             let new = write_beside(&at("b.png"), write, |_| Ok(())).unwrap();
-            save_elsewhere(new, &at("b.png"), &at("a.png"), trash, may_lose)
+            save_elsewhere(new, &at("b.png"), Some(&at("a.png")), trash, may_lose)
         };
         let read = || std::fs::read_to_string(at("b.png")).unwrap();
         assert!(save(&desk.moves, "one", false).unwrap().is_none());
@@ -761,5 +830,30 @@ mod tests {
             1,
             "nothing is left over"
         );
+    }
+
+    #[test]
+    fn what_took_long_to_make_comes_back_when_it_is_refused() {
+        let desk = desk();
+        let file = desk.file("film.mkv", "old");
+        let made = |text: &str| {
+            let new = empty_beside(&file, "mkv").unwrap();
+            assert_eq!(new.extension(), Some("mkv".as_ref()));
+            std::fs::write(&new, text).unwrap();
+            new
+        };
+        // There is no trash, and the user has not agreed to lose the old one.
+        let refused = save_elsewhere_or_keep(made("new"), &file, None, &NoTrash, false);
+        let (error, new) = refused.unwrap_err();
+        assert!(matches!(error, SaveError::NoTrash), "{error}");
+        assert_eq!(read(&file), "old");
+        let new = new.expect("the new one comes back");
+        assert_eq!(read(&new), "new");
+        save_elsewhere_or_keep(new, &file, None, &NoTrash, true).unwrap();
+        assert_eq!(read(&file), "new");
+        let other = desk.at("other.mkv");
+        save_elsewhere_or_keep(made("two"), &other, Some(&file), &NoTrash, false).unwrap();
+        drop(made("given up"));
+        assert_eq!(desk.names(), ["film.mkv", "other.mkv"]);
     }
 }

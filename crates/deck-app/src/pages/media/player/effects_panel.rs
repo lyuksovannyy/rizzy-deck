@@ -5,7 +5,6 @@ use super::actions::Entry;
 use super::effects::{By, Control, Target};
 use crate::builtin_keys as all;
 use crate::pages::recorder::fields::{LINE, NumberField, group};
-use crate::pages::recorder::studio::main_width;
 use crate::pages::recorder::text::track_kind;
 use crate::pages::recorder::widgets::{
     FocusRows, Lead, PANEL_INSET, Row, Titled as _, hint as advice, icon_button, reveal,
@@ -177,7 +176,7 @@ impl RecordingPlayer {
             effects.fields = Some(fields);
         }
         let shown = shown.into_iter();
-        if main_width(window) < NARROW {
+        if self.width(window) < NARROW {
             let list = self.render_targets(&scroll, window, cx);
             let both = div().flex().flex_col().gap(u(8.0)).child(list);
             return Self::scrolled("effects-panel", &scroll, both.children(shown))
@@ -228,7 +227,7 @@ impl RecordingPlayer {
         };
         let chosen = self.effect_target();
         let has_keys = focus.is_focused(window) && window.last_input_was_keyboard();
-        let width = main_width(window);
+        let width = self.width(window);
         let is_tight = (NARROW..TIGHT).contains(&width);
         let targets = self.targets().into_iter().enumerate();
         let rows = targets.map(|(index, target)| {
@@ -236,6 +235,7 @@ impl RecordingPlayer {
             let take = self.take.as_ref();
             let sign = match target {
                 Target::Whole => "clapperboard",
+                Target::Video(_) if self.session().is_none() => "film",
                 Target::Video(at) => take.map_or("video", |take| track_kind(take.tiles[at].kind).0),
                 Target::Sound(at) => {
                     take.map_or("volume-2", |take| track_kind(take.sounds[at].kind).0)
@@ -319,13 +319,26 @@ impl RecordingPlayer {
         let mut rows = vec![self.render_heading(target, cx)];
         let notes = self.effect_notes(target).into_iter();
         rows.extend(notes.map(|note| advice(note, cx)));
-        for control in Control::of(target) {
+        for control in self.controls_of(target) {
             let value = control.value(&self.edit, &id);
             let row = if let Some(slider) = fields.slider(*control, value, window, cx) {
                 self.render_slider(*control, &id, value, &slider, cx)
             } else if *control == Control::Crop {
                 fields.sync_crop(self.edit.track(&id).crop, is_new, window, cx);
-                self.render_crop(target, &id, fields, window, cx)
+                let row = self.render_crop(target, &id, fields, window, cx);
+                let is_wanted = self
+                    .effects_mut()
+                    .is_some_and(|effects| std::mem::take(&mut effects.wants_crop));
+                if is_wanted {
+                    let first = fields.crop[0].state.focus_handle(cx);
+                    cx.defer_in(window, move |_, window, cx| first.focus(window, cx));
+                }
+                match is_wanted {
+                    true => reveal(div().w_full().child(row), &fields.scroll).into_any_element(),
+                    false => row,
+                }
+            } else if *control == Control::Turn {
+                self.render_turn(&id, cx)
             } else {
                 self.render_choice(*control, &id, value > 0.0, cx)
             };
@@ -365,9 +378,10 @@ impl RecordingPlayer {
                     this.act(&offer.act, cx);
                 }
             }));
-        let include = (target != Target::Whole).then(|| {
+        let has_choice = self.session().is_some() || self.can_leave_out(target);
+        let include = (target != Target::Whole && has_choice).then(|| {
             let is_kept = self.is_kept(target);
-            let cannot = self.is_locked() || self.goes_with_video(target);
+            let cannot = !self.can_leave_out(target);
             div()
                 .flex_none()
                 .flex()
@@ -520,6 +534,34 @@ impl RecordingPlayer {
         Self::render_name(control, cx)
             .child(switch)
             .child(about)
+            .into_any_element()
+    }
+
+    fn render_turn(&self, id: &str, cx: &mut Context<Self>) -> AnyElement {
+        type Turning = fn(&mut RecordingPlayer, &str, &mut Context<RecordingPlayer>);
+        let ways: [(&str, &str, &str, Turning); 3] = [
+            ("turn-left", "rotate-ccw", "Turn left", |this, id, cx| {
+                this.turn_video(id, -1, cx);
+            }),
+            ("turn-right", "rotate-cw", "Turn right", |this, id, cx| {
+                this.turn_video(id, 1, cx);
+            }),
+            ("flip", "flip-horizontal-2", "Flip", |this, id, cx| {
+                this.flip_video(id, cx);
+            }),
+        ];
+        let is_locked = self.is_locked();
+        let buttons = ways.map(|(name, sign, title, act)| {
+            let id = id.to_owned();
+            icon_button(name, sign, title, cx)
+                .disabled(is_locked)
+                .on_click(cx.listener(move |this, _, _, cx| act(this, &id, cx)))
+        });
+        let reset = self.render_reset(Control::Turn, id, cx);
+        Self::render_name(Control::Turn, cx)
+            .children(buttons)
+            .child(div().flex_1())
+            .child(reset)
             .into_any_element()
     }
 

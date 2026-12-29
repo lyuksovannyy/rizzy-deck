@@ -10,7 +10,7 @@ use super::effects::{Effects, Tab};
 use super::keys::{Press, hint};
 use super::texts::Texts;
 use super::transport::precise;
-use super::{PlayerRequest, RecordingPlayer, Status};
+use super::{PlayerRequest, Playing, RecordingPlayer, Status};
 use crate::pages::recorder::text::{clock, sentence};
 use crate::pages::recorder::widgets::{Titled as _, icon_button};
 use crate::theme::{ActiveTokens as _, text, u};
@@ -195,24 +195,7 @@ impl RecordingPlayer {
             self.unsaved.base = true;
             self.unsaved.draft = true;
         }
-        let has_video = (self.original.as_ref()).is_some_and(|take| !take.tiles.is_empty());
-        let timeline = cx.new(|cx| Timeline::new(has_video, cx));
-        let _events = cx.subscribe(&timeline, |this, _, event, cx| this.on_timeline(*event, cx));
-        let menu = Self::bar_menu(cx);
-        timeline.update(cx, |timeline, _| timeline.set_bar_menu(menu));
-        self.arranging = None;
-        self.editing = Some(Editing {
-            history: History::default(),
-            timeline,
-            texts: Texts::new(cx),
-            effects: Effects::new(cx),
-            tab: Tab::default(),
-            moved: None,
-            has_step: false,
-            halt: Halt::default(),
-            _sounds: None,
-            _events,
-        });
+        self.set_up_editing(History::default(), cx);
         self.follow_lock(cx);
         if self.watched.take().is_some() {
             // What was seen of the version is at another time of the recording.
@@ -224,6 +207,28 @@ impl RecordingPlayer {
         }
         cx.emit(PlayerRequest::Changed);
         self.changed(cx);
+    }
+
+    /// Makes everything that is there while something is edited.
+    pub(super) fn set_up_editing(&mut self, history: History<Edit>, cx: &mut Context<Self>) {
+        let has_video = (self.original.as_ref()).is_some_and(|take| !take.tiles.is_empty());
+        let timeline = cx.new(|cx| Timeline::new(has_video, cx));
+        let _events = cx.subscribe(&timeline, |this, _, event, cx| this.on_timeline(*event, cx));
+        let menu = Self::bar_menu(cx);
+        timeline.update(cx, |timeline, _| timeline.set_bar_menu(menu));
+        self.arranging = None;
+        self.editing = Some(Editing {
+            history,
+            timeline,
+            texts: Texts::new(cx),
+            effects: Effects::new(cx),
+            tab: Tab::default(),
+            moved: None,
+            has_step: false,
+            halt: Halt::default(),
+            _sounds: None,
+            _events,
+        });
     }
 
     /// Goes back to watching what was edited.
@@ -300,7 +305,10 @@ impl RecordingPlayer {
     /// Whether nothing can be changed now: the files that every change counts from are being overwritten, and what
     /// is changed meanwhile would be for files that are gone.
     pub(super) fn is_locked(&self) -> bool {
-        self.is_locked || self.services.exports.is_overwriting(self.folder())
+        // Beside a file there may be a recording. What becomes of the file the viewer knows.
+        let is_overwritten =
+            || self.session().is_some() && self.services.exports.is_overwriting(self.folder());
+        self.is_locked || is_overwritten()
     }
 
     /// Locks or unlocks the timeline.
@@ -326,7 +334,12 @@ impl RecordingPlayer {
     pub(super) fn fill_timeline(&mut self, cx: &mut Context<Self>) {
         let marks = self.marks();
         let sounds = self.drawn_sounds();
-        let folder = self.folder().to_owned();
+        let is_file = self.session().is_none();
+        // One file is closed alone, and not with all others in its folder.
+        let folder = match &self.playing {
+            Playing::File(playing) => playing.file.clone(),
+            Playing::Recording(_) => self.folder().to_owned(),
+        };
         let (Some(editing), Some(take)) = (&mut self.editing, &self.take) else {
             return;
         };
@@ -353,7 +366,7 @@ impl RecordingPlayer {
             rows.extend(all);
             for (index, (_, part, is_own)) in sounds.into_iter().enumerate() {
                 let (playback, folder, halt) = (playback.clone(), folder.clone(), halt.clone());
-                let read = move || match is_own {
+                let read = move || match is_own && !is_file {
                     true => playback.waveform(&folder, &part.file, &halt),
                     false => playback.waveform_in_video(&folder, &part, length, &halt),
                 };

@@ -744,7 +744,12 @@ impl Worker {
         };
         let room = self.view.tiles.get(&tile).copied();
         let room = room.unwrap_or(CanvasSize::new(WIDTHS[0], WIDTHS[0]));
-        let (kept_x, kept_y) = kept(self.edit.track(&video.id).crop);
+        let track = self.edit.track(&video.id);
+        let room = match track.is_on_its_side() {
+            true => CanvasSize::new(room.height, room.width),
+            false => room,
+        };
+        let (kept_x, kept_y) = kept(track.crop);
         let shape = f64::from(width) / f64::from(height);
         let wanted = f64::from(room.width) / kept_x;
         let wanted = wanted.min(f64::from(room.height) / kept_y * shape);
@@ -897,6 +902,9 @@ impl Worker {
         if (width / height / own - 1.0).abs() >= 0.02 {
             // A file of another shape than the largest one has black borders.
             size.width = side(f64::from(size.height) * own * kept_x / kept_y);
+        }
+        if self.edit.track(video.id).is_on_its_side() {
+            size = CanvasSize::new(size.height, size.width);
         }
         let ask = DrawAsk {
             edit: &self.edit,

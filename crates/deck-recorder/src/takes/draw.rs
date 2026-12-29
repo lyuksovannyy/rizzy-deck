@@ -7,15 +7,17 @@
 //! A text is drawn as large as it is on the video itself. A smaller picture is made from that one, and so its lines
 //! break the same at any size.
 //!
-//! From the bottom to the top there are the picture with its [look](super::look), cropped, then the texts, and the
+//! From the bottom to the top there are the picture with its [look](super::look), cropped and turned, then the texts, and the
 //! black of a fade over all of it.
 
-use super::edit::{Edit, EditedVideo, KeptPart, Look, TextLayer};
+use super::edit::{Edit, EditedVideo, KeptPart, Look, TextLayer, TrackEdit};
 use super::look::Looks;
 use crate::builtin::{draw_text, solid, text_margin};
 use crate::compositor::{BufferPool, Compositor, Purpose, bgra_to_nv12};
+use crate::pacing::FrameRate;
 use crate::scene::{
-    CanvasSize, FitMode, ItemId, ItemSize, Position, Scene, SceneId, SceneItem, SourceSpec,
+    CanvasSize, FitMode, Flip, ItemId, ItemSize, Position, Rotation, Scene, SceneId, SceneItem,
+    SourceSpec,
 };
 use bytes::Bytes;
 use deck_core::color::Rgb;
@@ -175,7 +177,13 @@ impl VideoDrawer {
         }
         let looked = self.looks.apply(&drawn.look, picture);
         let size = drawn.size;
-        let below = cropped(&looked, ask.video, ask.edit, size, &self.pool);
+        let track = ask.edit.track(ask.video.id);
+        let own = match track.is_on_its_side() {
+            true => CanvasSize::new(size.height, size.width),
+            false => size,
+        };
+        let below = cropped(&looked, ask.video, ask.edit, own, &self.pool);
+        let below = below.map(|below| turned(below, own, &track, &self.pool));
         let areas = drawn.areas();
         let made = match below.filter(|_| drawn.fade >= 1.0) {
             Some(below) if areas.is_empty() => below,
@@ -199,6 +207,26 @@ impl VideoDrawer {
         };
         self.last_nv12 = Some((picture.clone(), drawn, made.clone()));
         made
+    }
+
+    /// Only the texts that are on a video at this time, over nothing: premultiplied BGRA of the size of `canvas`, which is
+    /// the video after cropping and turning. `None` if there is none.
+    pub(super) fn draw_texts(
+        &mut self,
+        edit: &Edit,
+        video: &str,
+        canvas: CanvasSize,
+        at: Duration,
+    ) -> Option<VideoFrame> {
+        let mut items = Vec::new();
+        self.add_texts(edit, video, canvas, at, &mut items);
+        if items.is_empty() {
+            return None;
+        }
+        let scene = edited(canvas, FrameRate::FPS_30, items);
+        let texts = &mut self.texts;
+        let get = |source: &SourceSpec| texts.get(source);
+        Some(self.compositor.render_over_nothing(&scene, canvas, at, get))
     }
 
     /// What the picture of this time is drawn from.
@@ -232,27 +260,42 @@ impl VideoDrawer {
         let DrawAsk { edit, video, .. } = ask;
         let canvas = video.canvas(edit);
         let (width, height) = (canvas.width as f32, canvas.height as f32);
+        let track = edit.track(video.id);
         let mut items = vec![SceneItem {
             id: ItemId::new("video"),
             crop: video.crop(edit),
+            flip: Flip {
+                horizontal: track.is_flipped,
+                vertical: false,
+            },
+            rotation: match track.turn % 4 {
+                1 => Rotation::Quarter,
+                2 => Rotation::Half,
+                3 => Rotation::ThreeQuarters,
+                _ => Rotation::None,
+            },
             // It has the shape of the canvas, but for the pixel of one with an odd size.
             fit: FitMode::Stretch,
             ..SceneItem::new(video_source(), 0.0, 0.0, width, height)
         }];
         // The time counts in pictures here as it does in the file. The player looks in between, too.
         let at = video.picture_time(ask.at);
+        self.add_texts(edit, video.id, canvas, at, &mut items);
+        edited(canvas, video.rate(), items)
+    }
+
+    fn add_texts(
+        &mut self,
+        edit: &Edit,
+        video: &str,
+        canvas: CanvasSize,
+        at: Duration,
+        items: &mut Vec<SceneItem>,
+    ) {
         self.texts.begin();
         self.boxes.clear();
-        for text in edit.texts_of(video.id).filter(|text| text.is_on(at)) {
-            self.add_text(text, canvas, &mut items);
-        }
-        Scene {
-            id: SceneId::new("edited"),
-            name: String::new(),
-            canvas,
-            fps: video.rate(),
-            background: Rgb::new(0, 0, 0),
-            items,
+        for text in edit.texts_of(video).filter(|text| text.is_on(at)) {
+            self.add_text(text, canvas, items);
         }
     }
 
@@ -306,6 +349,17 @@ impl VideoDrawer {
     }
 }
 
+fn edited(canvas: CanvasSize, fps: FrameRate, items: Vec<SceneItem>) -> Scene {
+    Scene {
+        id: SceneId::new("edited"),
+        name: String::new(),
+        canvas,
+        fps,
+        background: Rgb::new(0, 0, 0),
+        items,
+    }
+}
+
 /// The black over a scene that lets it fade. Colors are premultiplied, so this is the same as less light everywhere.
 fn black(scene: &Scene, amount: f32) -> SceneItem {
     let source = SourceSpec::Color {
@@ -350,6 +404,43 @@ fn cropped(
         out.extend_from_slice(&picture.data()[row * stride + x..][..wide]);
     }
     Some(pool.share(out))
+}
+
+/// The same picture in NV12 flipped and turned, with every pixel as it was. `size` is that before.
+fn turned(picture: Bytes, size: CanvasSize, track: &TrackEdit, pool: &BufferPool) -> Bytes {
+    if track.is_upright() {
+        return picture;
+    }
+    let mut out = pool.take();
+    out.clear();
+    let (width, height) = (size.width as usize, size.height as usize);
+    let (light, colors) = picture.split_at(width * height);
+    let mut turn = |plane: &[u8], width: usize, height: usize, bytes: usize| {
+        let (across, down) = match track.is_on_its_side() {
+            true => (height, width),
+            false => (width, height),
+        };
+        for y in 0..down {
+            for x in 0..across {
+                let (column, row) = match track.turn % 4 {
+                    1 => (y, height - 1 - x),
+                    2 => (width - 1 - x, height - 1 - y),
+                    3 => (width - 1 - y, x),
+                    _ => (x, y),
+                };
+                let column = match track.is_flipped {
+                    true => width - 1 - column,
+                    false => column,
+                };
+                let at = (row * width + column) * bytes;
+                out.extend_from_slice(&plane[at..at + bytes]);
+            }
+        }
+    };
+    turn(light, width, height, 1);
+    // Two by two pixels have one color, and its two values stay together.
+    turn(colors, width / 2, height / 2, 2);
+    pool.share(out)
 }
 
 /// Takes these columns and rows of a drawn picture over into one in NV12 of the same size.

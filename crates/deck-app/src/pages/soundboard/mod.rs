@@ -53,6 +53,7 @@ use keys::BoardKeys;
 use look::{Named as _, stop_mark};
 use outputs::{Outputs, Volumes};
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::time::Duration;
 
 /// The width of the page, in design pixels, below which there is one thing at a time.
@@ -124,6 +125,8 @@ pub struct SoundboardPage {
     renaming: Option<Renaming>,
     import: Option<Import>,
     import_news: Option<Task<()>>,
+    /// Files to add once the soundboard is there.
+    add_soon: Vec<PathBuf>,
     outputs: Outputs,
     volumes: Volumes,
     keys: BoardKeys,
@@ -145,6 +148,9 @@ pub struct SoundboardPage {
     visible: bool,
 }
 
+/// What the name of a part of the page begins with that adds a file to the open board.
+pub(crate) const ADD_PART: &str = "add/";
+
 impl Page for SoundboardPage {
     const ID: &'static str = "soundboard";
     const TITLE: &'static str = "Soundboard";
@@ -160,6 +166,17 @@ impl Page for SoundboardPage {
             builtin_keys::ADD_SOUNDS.bind(AddSounds, context, cx),
             builtin_keys::ADD_BOARD.bind(AddBoard, context, cx),
         ]);
+    }
+
+    /// The part [`ADD_PART`] and the path of a file adds that.
+    fn go_to(&mut self, part: &str, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(file) = part.strip_prefix(ADD_PART).map(PathBuf::from) else {
+            return;
+        };
+        match self.imports {
+            Some(_) => self.import(vec![file], cx),
+            None => self.add_soon.push(file),
+        }
     }
 
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -292,6 +309,7 @@ impl Page for SoundboardPage {
             renaming: None,
             import: None,
             import_news: None,
+            add_soon: Vec::new(),
             outputs: Outputs::look(&services),
             volumes: Volumes::new(cx),
             keys: BoardKeys::new(window, cx),
@@ -358,6 +376,8 @@ impl SoundboardPage {
                     }));
                     self.pad = Some(pad);
                     self.watch_player(cx);
+                    let files = std::mem::take(&mut self.add_soon);
+                    self.import(files, cx);
                 }
             }
             Err(error) => {

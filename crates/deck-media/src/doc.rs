@@ -91,6 +91,20 @@ impl ContentId {
 pub enum FileEdit {
     /// About a picture.
     Picture(PictureEdit),
+    /// About a film, a song or a picture that moves.
+    Timed(deck_recorder::takes::Edit),
+}
+
+impl From<PictureEdit> for FileEdit {
+    fn from(edit: PictureEdit) -> Self {
+        Self::Picture(edit)
+    }
+}
+
+impl From<deck_recorder::takes::Edit> for FileEdit {
+    fn from(edit: deck_recorder::takes::Edit) -> Self {
+        Self::Timed(edit)
+    }
 }
 
 impl FileEdit {
@@ -98,6 +112,16 @@ impl FileEdit {
     pub fn is_empty(&self) -> bool {
         match self {
             Self::Picture(edit) => edit.is_empty(),
+            Self::Timed(edit) => edit.is_empty(),
+        }
+    }
+
+    /// The oldest form of a document in which this can be. A program that does not know covers would leave them out,
+    /// and show what is below.
+    const fn schema(&self) -> u32 {
+        match self {
+            Self::Picture(edit) if edit.covers.is_empty() && edit.marks.is_empty() => 1,
+            Self::Picture(_) | Self::Timed(_) => 2,
         }
     }
 }
@@ -141,15 +165,15 @@ pub struct EditDoc {
 }
 
 impl EditDoc {
-    /// The form that this program writes.
-    pub const SCHEMA: u32 = 1;
+    /// The newest form that this program knows.
+    pub const SCHEMA: u32 = 2;
     /// The number of the first version.
     pub const FIRST: u32 = 2;
 
     /// For a file about which there was nothing.
     pub fn new(path: &Path, content: ContentId) -> Self {
         Self {
-            schema: Self::SCHEMA,
+            schema: 1,
             path: AnyPath(path.to_owned()),
             content,
             next_version: Self::FIRST,
@@ -162,6 +186,13 @@ impl EditDoc {
     /// Whether there is nothing in it that is worth a file.
     pub fn is_empty(&self) -> bool {
         self.versions.is_empty() && self.draft.is_none() && self.next_version <= Self::FIRST
+    }
+
+    /// The oldest form that has everything in it, so that an older program can read it if there is nothing new.
+    pub(crate) fn form(&self) -> u32 {
+        let edits = self.versions.iter().filter_map(|it| it.edit.as_ref());
+        let forms = edits.chain(&self.draft).map(FileEdit::schema);
+        forms.max().unwrap_or(1)
     }
 
     /// The version with this number.
@@ -291,5 +322,27 @@ mod tests {
         assert!(doc.versions[0].edit.is_none());
         assert_eq!(doc.draft, Some(brighter(0.1)));
         assert_eq!(doc.content, id("other", 7));
+    }
+
+    #[test]
+    fn an_edit_of_a_film_is_read_as_it_was_written() {
+        let edit = deck_recorder::takes::Edit {
+            start_ms: 1500,
+            end_ms: Some(4000),
+            ..Default::default()
+        };
+        let content = ContentId {
+            bytes: 9,
+            modified: None,
+            sha256: Some("one".to_owned()),
+        };
+        let mut doc = EditDoc::new(Path::new("/a.mkv"), content.clone());
+        doc.set_draft(&content, None, &edit.clone().into());
+        // A program that knows only pictures leaves it alone.
+        assert_eq!(doc.draft.as_ref().map(FileEdit::schema), Some(2));
+        let text = serde_json::to_string(&doc).unwrap();
+        let read: EditDoc = serde_json::from_str(&text).unwrap();
+        assert_eq!(read, doc);
+        assert_eq!(read.draft, Some(FileEdit::Timed(edit)));
     }
 }

@@ -320,7 +320,9 @@ impl MediaPage {
                     let player = cx.new(|cx| RecordingPlayer::new(services, session.clone(), cx));
                     cx.subscribe(&player, |this, _, request, cx| match request {
                         PlayerRequest::Open(file) => this.open_file(Some(file.clone()), cx),
-                        PlayerRequest::Changed | PlayerRequest::Failed(_) => cx.notify(),
+                        PlayerRequest::Changed
+                        | PlayerRequest::Failed(_)
+                        | PlayerRequest::SaveFile { .. } => cx.notify(),
                     })
                     .detach();
                     player

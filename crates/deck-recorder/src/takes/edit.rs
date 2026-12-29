@@ -63,12 +63,27 @@ pub struct TrackEdit {
     /// Not in what is saved. Everything is saved unless this says otherwise, also what is not shown or heard
     /// at first.
     pub is_left_out: bool,
-    /// What is cut off a video.
+    /// What is cut off a video, before it is turned.
     pub crop: Crop,
+    /// How many quarters a video is turned clockwise, from 0 to 3.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub turn: u8,
+    /// Whether left and right of a video change places, before it is turned.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub is_flipped: bool,
+    /// How large it becomes, in percent of its size, as [`Self::percent`] has it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub size: Option<u16>,
     /// How a video looks.
     pub look: Look,
     /// How a sound sounds.
     pub sound: SoundEdit,
+}
+
+// `serde` gives a reference.
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_zero(turn: &u8) -> bool {
+    *turn == 0
 }
 
 /// Effects on a video.
@@ -212,10 +227,7 @@ impl Edit {
             let end = Duration::from_millis(text.end_ms).min(range.end);
             Duration::from_millis(text.start_ms).max(range.start) < end
         });
-        has_text
-            || !track.crop.is_none()
-            || !track.look.is_none()
-            || self.fades(length).is_within(range)
+        has_text || !track.is_seen_as_recorded() || self.fades(length).is_within(range)
     }
 
     /// Whether anything of a sound is different within this time, likewise.
@@ -276,7 +288,42 @@ impl Fades {
 impl TrackEdit {
     /// The changes to a video, but whether it is saved.
     pub fn is_seen_as_recorded(&self) -> bool {
-        self.crop.is_none() && self.look.is_none()
+        self.crop.is_none() && self.look.is_none() && self.is_upright()
+    }
+
+    /// Whether a video is neither turned nor flipped.
+    pub fn is_upright(&self) -> bool {
+        self.turn.is_multiple_of(4) && !self.is_flipped
+    }
+
+    /// How large it becomes, in percent, from 1 to 100. Only [`save_file`](super::save_file) asks for it: whoever draws a
+    /// video is told a size.
+    pub fn percent(&self) -> u32 {
+        u32::from(self.size.unwrap_or(100)).clamp(1, 100)
+    }
+
+    /// Makes it as large as this many percent of its size.
+    pub fn set_percent(&mut self, percent: u16) {
+        self.size = (percent < 100).then_some(percent.max(1));
+    }
+
+    /// Whether a video lies on its side, so that its width is its height.
+    pub fn is_on_its_side(&self) -> bool {
+        !self.turn.is_multiple_of(2)
+    }
+
+    /// Turns a video as it is seen by so many quarters, clockwise.
+    pub fn turn_by(&mut self, quarters: i32) {
+        let turn = i32::from(self.turn % 4) + quarters;
+        // It is from 0 to 3.
+        self.turn = turn.rem_euclid(4) as u8;
+    }
+
+    /// Lets left and right of a video change places as it is seen.
+    pub fn flip(&mut self) {
+        // A picture that is mirrored after it was turned is one that was turned the other way after it was mirrored.
+        self.turn = (4 - self.turn % 4) % 4;
+        self.is_flipped = !self.is_flipped;
     }
 }
 
@@ -367,9 +414,13 @@ impl EditedVideo<'_> {
         }
     }
 
-    /// Its size after cropping, in its own pixels, as it is saved.
+    /// Its size after cropping and turning, in its own pixels, as it is saved.
     pub fn canvas(&self, edit: &Edit) -> CanvasSize {
-        self.kept(edit).size
+        let CanvasSize { width, height } = self.kept(edit).size;
+        match edit.track(self.id).is_on_its_side() {
+            true => CanvasSize::new(height, width),
+            false => CanvasSize::new(width, height),
+        }
     }
 
     /// Pictures per second.

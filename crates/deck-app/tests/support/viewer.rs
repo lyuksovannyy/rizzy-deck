@@ -362,3 +362,41 @@ pub fn manifest(folder: &std::path::Path, file: &str) {
     );
     std::fs::write(folder.join("manifest.json"), text).unwrap();
 }
+
+/// An animated WebP: two still ones, each within a frame.
+pub fn webp() -> Vec<u8> {
+    let chunk = |name: &[u8; 4], inside: &[u8]| {
+        let length = (inside.len() as u32).to_le_bytes();
+        let padding = vec![0; inside.len() % 2];
+        [&name[..], &length, inside, &padding].concat()
+    };
+    let small = |number: u32| number.to_le_bytes()[..3].to_vec();
+    let (width, height) = (small(39), small(29));
+    let frame = |red: u8| {
+        let picture = RgbaImage::from_pixel(40, 30, Rgba([red, 0, 0, 255]));
+        let mut still = std::io::Cursor::new(Vec::new());
+        let format = image::ImageFormat::WebP;
+        picture.write_to(&mut still, format).unwrap();
+        let still = still.into_inner();
+        // Behind the head of the file is the one chunk with its pixels.
+        let at = still.windows(4).position(|name| name == b"VP8L").unwrap();
+        let place = [
+            small(0),
+            small(0),
+            width.clone(),
+            height.clone(),
+            small(50),
+            vec![0],
+        ];
+        chunk(b"ANMF", &[place.concat(), still[at..].to_vec()].concat())
+    };
+    let about = [vec![0b10, 0, 0, 0], width.clone(), height.clone()].concat();
+    let inside = [
+        b"WEBP".to_vec(),
+        chunk(b"VP8X", &about),
+        chunk(b"ANIM", &[0; 6]),
+        frame(50),
+        frame(200),
+    ];
+    chunk(b"RIFF", &inside.concat())
+}

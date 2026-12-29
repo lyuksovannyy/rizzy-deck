@@ -62,6 +62,8 @@ pub enum Where {
     Viewer,
     /// There, while the picture is edited. The keys of the viewer work as well.
     PictureEditor,
+    /// There, while a video or a sound is edited. The other keys for that are those of the player on the page Media.
+    ClipEditor,
     /// On the page Radial Menus.
     Radial,
     /// On the edge of the panel there, which makes it wider.
@@ -112,7 +114,7 @@ impl Where {
             | Self::Editing
             | Self::OnText
             | Self::TimelineEdge => "Media",
-            Self::Viewer | Self::PictureEditor => "viewer",
+            Self::Viewer | Self::PictureEditor | Self::ClipEditor => "viewer",
             Self::Radial | Self::PanelEdge => "Radial Menus",
             Self::Ai => "AI",
             Self::Extensions => "Extensions",
@@ -439,7 +441,19 @@ builtin_keys! {
     LEAVE_VIEWER: Viewer, "Escape", "One step back";
     EDIT_PICTURE: Viewer, "E", "Edit";
     CROP_PICTURE: PictureEditor, "C", "Crop";
+    CROP_CLIP: ClipEditor, "C", "Crop";
     APPLY_CROP: PictureEditor, "Enter", "Apply the crop";
+    SELECT_MARK: PictureEditor, "V", "Select";
+    DRAW_ARROW: PictureEditor, "A", "Arrow";
+    DRAW_TEXT: PictureEditor, "T", "Text";
+    DRAW_RECTANGLE: PictureEditor, "R", "Rectangle";
+    DRAW_ELLIPSE: PictureEditor, "O", "Ellipse";
+    DRAW_LINE: PictureEditor, "L", "Line";
+    DRAW_WITH_PEN: PictureEditor, "P", "Pen";
+    COVER_PART: PictureEditor, "B", "Cover a part";
+    DUPLICATE_MARK: PictureEditor, "Mod+D", "Duplicate";
+    DELETE_MARK: PictureEditor, "Delete", "Delete";
+    DELETE_MARK_TOO: PictureEditor, "Backspace", "Delete";
     SAVE_PICTURE: PictureEditor, "Mod+S", "Save as a version";
     SAVE_PICTURE_AS: PictureEditor, "Mod+Shift+S", "Save as";
     UNDO_PICTURE: PictureEditor, "Mod+Z", "Undo";
@@ -499,6 +513,7 @@ builtin_keys! {
     // A picture is no link.
     VIEW_PICTURE: Clipboard, "Mod+O", "Open in the viewer";
     EDIT_TEXT: Clipboard, "Mod+E", "Edit text";
+    EDIT_COPIED_PICTURE: Clipboard, "Mod+E", "Edit a picture";
     READ_PICTURE: Clipboard, "Mod+Shift+T", "Copy the text of a picture";
     // Not with Q, with which macOS ends the session.
     SCAN_PICTURE: Clipboard, "Mod+Shift+S", "Scan the QR code of a picture";

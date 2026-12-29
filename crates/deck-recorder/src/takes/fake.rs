@@ -485,6 +485,8 @@ struct Orders {
     is_wrong: bool,
     has_gap_at: Option<usize>,
     takes: Duration,
+    /// [`FakeWriter::keep_start`].
+    keeps_start: bool,
 }
 
 /// Writes small files that are there, with a text in them, and tells a [`FakeMedia`] what they would hold.
@@ -529,6 +531,11 @@ impl FakeWriter {
     /// Lets it write files that are much too short, without an error.
     pub fn write_wrong(&self) {
         self.written.lock().is_wrong = true;
+    }
+
+    /// Lets every file begin like the one it was made of, for whoever looks what it is.
+    pub fn keep_start(&self) {
+        self.written.lock().keeps_start = true;
     }
 
     /// How long a file takes from now on.
@@ -581,6 +588,11 @@ impl FileWriter for FakeWriter {
         let Range { start, end } = ask.range();
         let (start, end) = (start.as_millis(), end.as_millis());
         let text = format!("{start} to {end} of {}", ask.file.display());
+        let mut text = text.into_bytes();
+        if self.written.lock().keeps_start {
+            let old = std::fs::read(&ask.file).unwrap_or_default();
+            text = [old, text].concat();
+        }
         let failed = RecorderError::io(format!("saving {}", to.display()));
         std::fs::write(to, text).map_err(failed)?;
         let picture = ask.picture.zip(ask.new_size());
@@ -602,6 +614,7 @@ impl FileWriter for FakeWriter {
         progress(1.0);
         Ok(Written {
             damage: has_gap.then(|| "File ended prematurely".to_owned()),
+            ..Written::default()
         })
     }
 }

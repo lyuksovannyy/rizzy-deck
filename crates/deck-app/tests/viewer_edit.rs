@@ -1,127 +1,23 @@
 //! Editing pictures in the viewer, with files and a trash of the test.
 
+#[path = "support/editor.rs"]
+mod editor;
 #[path = "support/menu.rs"]
 mod menu;
 #[path = "support/viewer.rs"]
 mod support;
 
+use deck_media::Turn;
 use deck_media::edit::{Geometry, PictureEdit};
 use deck_media::levels::Area;
 use deck_media::store::real_path;
-use deck_media::{EditDoc, Turn};
-use gpui_kit::test::{TestEventExt as _, TestQueryExt as _, TestWindowExt as _};
-use gpui_kit::{AppContext as _, MouseButton, Pixels, Point, TestAppContext, point, px, size};
+use gpui_kit::TestAppContext;
+use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
 use menu::Menus;
 use rizzy_deck::mod_key;
 use rizzy_deck::viewer::ViewerView;
 use std::path::{Path, PathBuf};
 use support::*;
-
-impl Stage<'_> {
-    /// One picture in a window with room for everything.
-    fn editor(&mut self, file: &Path) -> Viewer {
-        let viewer = self.open(&[file.to_owned()]);
-        (self.cx).simulate_window_resize(viewer.1, size(px(1000.0), px(900.0)));
-        self.until_known(&viewer);
-        self.edit(&viewer);
-        viewer
-    }
-
-    fn until_known(&mut self, viewer: &Viewer) {
-        // Until somebody has looked whether there is something to know about the file.
-        self.wait(SECOND / 10);
-        std::thread::sleep(SECOND / 50);
-        self.read(viewer);
-    }
-
-    fn edit(&mut self, viewer: &Viewer) {
-        self.act(viewer.1, |window, cx| window.press("e", cx));
-        self.until_editing(viewer);
-    }
-
-    fn until_editing(&mut self, viewer: &Viewer) {
-        let view = viewer.0.clone();
-        self.until("the editor", |cx| {
-            view.read_with(cx, |view, _| view.is_editing())
-        });
-        self.act(viewer.1, |_, _| {});
-        self.read(viewer);
-        self.act(viewer.1, |_, _| {});
-    }
-
-    /// Waits for a question with this button.
-    fn until_asked(&mut self, viewer: &Viewer, button: &'static str) {
-        let window = viewer.1;
-        self.until("the question", |cx| {
-            let found = cx.update_window(window, |_, window, cx| {
-                window.render_frame(cx);
-                window.try_find(button).is_some()
-            });
-            found.unwrap()
-        });
-    }
-
-    fn edited(&mut self, viewer: &Viewer) -> PictureEdit {
-        let edit = viewer.0.read_with(self.cx, |view, _| view.edit());
-        edit.expect("something is edited")
-    }
-
-    fn until_titled(&mut self, viewer: &Viewer, words: &str) {
-        let view = viewer.0.clone();
-        self.until(words, |cx| {
-            let title = view.read_with(cx, |view, _| view.title());
-            title.is_some_and(|title| title.contains(words))
-        });
-    }
-
-    fn doc(&self, name: &str) -> Option<EditDoc> {
-        let file = real_path(&self.path(name)).unwrap();
-        self.app.services.edits.store().get(&file).unwrap()
-    }
-
-    fn size_of(&self, name: &str) -> (u32, u32) {
-        image::image_dimensions(self.path(name)).unwrap()
-    }
-
-    /// Whether it can be pressed.
-    fn is_on(&mut self, viewer: &Viewer, id: &'static str) -> bool {
-        self.act(viewer.1, |window, _| {
-            window.find(id).disabled() != Some(true)
-        })
-    }
-
-    fn drag(&mut self, viewer: &Viewer, from: Point<Pixels>, by: (f32, f32)) {
-        for share in [0.0, 0.5, 1.0] {
-            let at = from + point(px(by.0 * share), px(by.1 * share));
-            self.act(viewer.1, |window, cx| {
-                if share == 0.0 {
-                    window.pointer_move(at, None, cx);
-                    window.pointer_down(at, MouseButton::Left, cx);
-                } else {
-                    window.pointer_move(at, Some(MouseButton::Left), cx);
-                }
-            });
-        }
-        let at = from + point(px(by.0), px(by.1));
-        self.act(viewer.1, |window, cx| {
-            window.pointer_up(at, MouseButton::Left, cx);
-        });
-        self.read(viewer);
-    }
-
-    fn type_into(&mut self, viewer: &Viewer, label: &str, text: &str) {
-        self.act(viewer.1, |window, cx| {
-            let fields = window.find_all_by_label(label);
-            let at = fields[0].bounds().center();
-            window.pointer_move(at, None, cx);
-            window.pointer_down(at, MouseButton::Left, cx);
-            window.pointer_up(at, MouseButton::Left, cx);
-            window.press(mod_key!("a"), cx);
-            window.input(text, cx);
-        });
-        self.read(viewer);
-    }
-}
 
 fn turned() -> PictureEdit {
     PictureEdit {
@@ -190,7 +86,7 @@ fn what_is_not_saved_is_there_again(cx: &mut TestAppContext) {
     let file = real_path(&files[0]).unwrap();
     stage.until("the draft", |_| {
         let doc = edits.store().get(&file).unwrap();
-        doc.unwrap().draft == Some(deck_media::FileEdit::Picture(edit))
+        doc.unwrap().draft == Some(deck_media::FileEdit::Picture(edit.clone()))
     });
     let viewer = stage.editor(&files[0]);
     assert_eq!(stage.edited(&viewer), edit);
@@ -591,11 +487,15 @@ fn other_changes_that_were_not_saved_are_one_step_back(cx: &mut TestAppContext) 
 #[gpui_kit::test]
 fn what_cannot_be_edited_says_why(cx: &mut TestAppContext) {
     let mut stage = Stage::new(cx);
-    let gif = stage.file("moves.gif", &gif(&[50, 50]));
-    let viewer = stage.open(&[gif]);
-    assert_eq!(stage.says(&viewer, "edit-picture"), None);
+    let moves = stage.file("moves.webp", &webp());
+    let viewer = stage.open(&[moves]);
+    stage.until_known(&viewer);
+    assert!(!stage.is_on(&viewer, "edit-picture"));
     stage.press(&viewer, "e");
-    assert!(!viewer.0.read_with(stage.cx, |view, _| view.is_editing()));
+    stage.until_said(
+        &viewer,
+        "Of the pictures that move, only GIFs can be edited.",
+    );
 
     let folder = stage.folder.path().join("recordings/2026-12-26 13-52-51");
     std::fs::create_dir_all(&folder).unwrap();
@@ -617,7 +517,7 @@ fn what_cannot_be_edited_says_why(cx: &mut TestAppContext) {
     let place = find(stage.folder.path(), "media/edits");
     let doc = place.read_dir().unwrap().next().unwrap().unwrap().path();
     let text = std::fs::read_to_string(&doc).unwrap();
-    let newer = text.replace("\"schema\": 1", "\"schema\": 2");
+    let newer = text.replace("\"schema\": 1", "\"schema\": 3");
     assert_ne!(text, newer);
     std::fs::write(&doc, &newer).unwrap();
     stage.act(viewer.1, |window, cx| window.press("e", cx));

@@ -259,6 +259,30 @@ impl Compositor {
         scene: &Scene,
         size: CanvasSize,
         pts: Duration,
+        frame_of: impl FnMut(&SourceSpec) -> Option<VideoFrame>,
+    ) -> VideoFrame {
+        let Rgb { r, g, b } = scene.background;
+        self.render_over([b, g, r, 255], scene, size, pts, frame_of)
+    }
+
+    /// The same without a background: what is not covered stays transparent, and the colors are premultiplied. `size` has
+    /// the shape of the canvas.
+    pub(crate) fn render_over_nothing(
+        &mut self,
+        scene: &Scene,
+        size: CanvasSize,
+        pts: Duration,
+        frame_of: impl FnMut(&SourceSpec) -> Option<VideoFrame>,
+    ) -> VideoFrame {
+        self.render_over([0; 4], scene, size, pts, frame_of)
+    }
+
+    fn render_over(
+        &mut self,
+        background: [u8; 4],
+        scene: &Scene,
+        size: CanvasSize,
+        pts: Duration,
         mut frame_of: impl FnMut(&SourceSpec) -> Option<VideoFrame>,
     ) -> VideoFrame {
         self.round += 1;
@@ -319,10 +343,9 @@ impl Compositor {
         let row_len = out_width * 4;
         let mut out = self.pool.take();
         out.resize(row_len * out_height, 0);
-        let Rgb { r, g, b } = scene.background;
         parallel_bands(self.purpose, &mut out, row_len, |first, band| {
             for (i, row) in band.chunks_exact_mut(row_len).enumerate() {
-                draw_row(row, first + i, &layers, &inside, [b, g, r, 255]);
+                draw_row(row, first + i, &layers, &inside, background);
             }
         });
         self.frame(out_width, out_height, out, pts)
