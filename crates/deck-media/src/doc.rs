@@ -100,6 +100,15 @@ impl FileEdit {
             Self::Picture(edit) => edit.is_empty(),
         }
     }
+
+    /// The oldest form of a document in which this can be. A program that does not know covers would leave them out,
+    /// and show what is below.
+    const fn schema(&self) -> u32 {
+        match self {
+            Self::Picture(edit) if edit.covers.is_empty() && edit.marks.is_empty() => 1,
+            Self::Picture(_) => 2,
+        }
+    }
 }
 
 /// A changed copy beside the original.
@@ -141,15 +150,15 @@ pub struct EditDoc {
 }
 
 impl EditDoc {
-    /// The form that this program writes.
-    pub const SCHEMA: u32 = 1;
+    /// The newest form that this program knows.
+    pub const SCHEMA: u32 = 2;
     /// The number of the first version.
     pub const FIRST: u32 = 2;
 
     /// For a file about which there was nothing.
     pub fn new(path: &Path, content: ContentId) -> Self {
         Self {
-            schema: Self::SCHEMA,
+            schema: 1,
             path: AnyPath(path.to_owned()),
             content,
             next_version: Self::FIRST,
@@ -162,6 +171,13 @@ impl EditDoc {
     /// Whether there is nothing in it that is worth a file.
     pub fn is_empty(&self) -> bool {
         self.versions.is_empty() && self.draft.is_none() && self.next_version <= Self::FIRST
+    }
+
+    /// The oldest form that has everything in it, so that an older program can read it if there is nothing new.
+    pub(crate) fn form(&self) -> u32 {
+        let edits = self.versions.iter().filter_map(|it| it.edit.as_ref());
+        let forms = edits.chain(&self.draft).map(FileEdit::schema);
+        forms.max().unwrap_or(1)
     }
 
     /// The version with this number.

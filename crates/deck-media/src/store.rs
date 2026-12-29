@@ -132,7 +132,11 @@ impl EditStore {
                 _ => {}
             }
         } else {
-            fs::save_json(&place, doc)?;
+            let doc = EditDoc {
+                schema: doc.form(),
+                ..doc.clone()
+            };
+            fs::save_json(&place, &doc)?;
         }
         if let Some(owners) = owners {
             owners.retain(|_, original| *original != doc.path.0);
@@ -328,7 +332,7 @@ mod tests {
             .update(&file, |doc| doc.draft = bright(0.25))
             .unwrap();
         let place = desk.store.place(&file);
-        let newer = r#"{ "schema": 2, "draft": { "hologram": 1 } }"#;
+        let newer = r#"{ "schema": 3, "draft": { "hologram": 1 } }"#;
         std::fs::write(&place, newer).unwrap();
         let doc = EditDoc::new(&file, ContentId::quick(&file).unwrap());
         assert!(matches!(desk.store.get(&file), Err(StoreError::Newer)));

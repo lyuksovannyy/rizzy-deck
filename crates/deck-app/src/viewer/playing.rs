@@ -234,7 +234,7 @@ impl ViewerView {
             return;
         };
         let png = cx.background_spawn(async move { png_of_video(&*media, &ask, turn) });
-        self.copy_png(png, cx);
+        self.copy_png(png, None, cx);
     }
 
     /// Turns the video for the eye.

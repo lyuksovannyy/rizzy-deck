@@ -117,8 +117,9 @@ pub enum SaveTo {
 /// A changed picture to be saved.
 #[derive(Clone)]
 pub struct SaveJob {
-    /// The file with the original pixels.
-    pub original: PathBuf,
+    /// The file with the original pixels. `None` for a picture that is in no file, which can only go
+    /// [elsewhere](SaveTo::Elsewhere). Nothing is kept about that one.
+    pub original: Option<PathBuf>,
     /// What was read from it.
     pub source: Arc<Original>,
     /// What is changed.
@@ -361,18 +362,20 @@ impl Edits {
 
     /// Makes the changed picture and saves it. Whatever goes wrong, no file is lost.
     pub fn save(&self, job: &SaveJob) -> Result<Saved, NotSaved> {
-        let SaveJob {
-            original, source, ..
-        } = job;
+        let source = &job.source;
+        let Some(original) = &job.original else {
+            return self.save_from_memory(job);
+        };
         let usual = |format| Output {
             format,
             quality: QUALITY,
             keep: Keep::All,
         };
-        let edit = FileEdit::Picture(job.edit);
+        let edit = FileEdit::Picture(job.edit.clone());
         let store = &self.0.store;
         // If it is not kept, saving says so later.
-        let _ = self.keep_draft(job.turn, original, &source.content, job.base, job.edit);
+        let own = job.edit.clone();
+        let _ = self.keep_draft(job.turn, original, &source.content, job.base, own);
         let (file, output, over) = match &job.to {
             SaveTo::Version => {
                 let output = usual(source.format());
@@ -431,7 +434,7 @@ impl Edits {
             problem: None,
         };
         let Some(over) = over else {
-            let replaced = save_elsewhere(new, &file, original, &*trash, job.may_lose)?;
+            let replaced = save_elsewhere(new, &file, Some(original), &*trash, job.may_lose)?;
             saved.replaced = replaced.map(|replaced| Undo {
                 replaced,
                 before: None,
@@ -460,6 +463,28 @@ impl Edits {
         };
         saved.replaced = Some(Undo { replaced, before });
         Ok(saved)
+    }
+
+    fn save_from_memory(&self, job: &SaveJob) -> Result<Saved, NotSaved> {
+        let SaveTo::Elsewhere { file, output } = &job.to else {
+            return Err(NotSaved::Gone);
+        };
+        if recording_of(file).is_some() {
+            return Err(NotSaved::OfRecording);
+        }
+        let new = self.make(job, file, *output)?;
+        let replaced = save_elsewhere(new, file, None, &*self.trash(), job.may_lose)?;
+        Ok(Saved {
+            file: file.clone(),
+            format: output.format,
+            number: None,
+            replaced: replaced.map(|replaced| Undo {
+                replaced,
+                before: None,
+            }),
+            is_in_place: false,
+            problem: None,
+        })
     }
 
     /// Writes the changed picture beside where it goes.

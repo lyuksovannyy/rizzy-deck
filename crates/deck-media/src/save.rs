@@ -266,12 +266,12 @@ impl Replaced {
     }
 }
 
-/// Puts a finished file where the user wants it, which may be read by those who may read `like`. If another file is
+/// Puts a finished file where the user wants it, which may be read by those who may read `like`, or by the user alone. If another file is
 /// there, it is replaced, and goes into the trash. `Ok(None)` if there was none.
 pub fn save_elsewhere(
     new: TempPath,
     target: &Path,
-    like: &Path,
+    like: Option<&Path>,
     trash: &dyn Trash,
     may_lose: bool,
 ) -> Result<Option<Replaced>, SaveError> {
@@ -284,7 +284,7 @@ pub fn save_elsewhere(
         };
         return replacing.with(new).map(Some);
     }
-    match permit_as(&new, like) {
+    match like.map_or(Ok(()), |like| permit_as(&new, like)) {
         // Without the original the picture can still be saved, for the user alone.
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         done => done?,
@@ -731,7 +731,7 @@ mod tests {
         let save = |trash: &dyn Trash, words: &str, may_lose| {
             let write = |file: &mut File| file.write_all(words.as_bytes());
             let new = write_beside(&at("b.png"), write, |_| Ok(())).unwrap();
-            save_elsewhere(new, &at("b.png"), &at("a.png"), trash, may_lose)
+            save_elsewhere(new, &at("b.png"), Some(&at("a.png")), trash, may_lose)
         };
         let read = || std::fs::read_to_string(at("b.png")).unwrap();
         assert!(save(&desk.moves, "one", false).unwrap().is_none());

@@ -334,6 +334,21 @@ fn main() -> Outcome {
     press(&mut cx, window, "e")?;
     right_click(&mut cx, window)?;
     save(&mut cx, window, &out, "viewer-edit-menu")?;
+    let marked = shots.join("Lake 8.jpg");
+    std::fs::copy(&photo, &marked)?;
+    let window = open(&mut cx, &marked)?;
+    press(&mut cx, window, "e")?;
+    for (key, from, to) in [
+        ("b", (0.12, 0.12), (0.34, 0.2)),
+        ("r", (0.55, 0.2), (0.8, 0.4)),
+        ("a", (0.3, 0.75), (0.53, 0.42)),
+        ("t", (0.27, 0.8), (0.27, 0.8)),
+    ] {
+        press(&mut cx, window, key)?;
+        drag_over(&mut cx, window, from, to)?;
+    }
+    cx.update_window(window, |_, window, cx| window.input("The way home", cx))?;
+    save(&mut cx, window, &out, "viewer-marks")?;
     look(Theme::Light, Accent::Blue)?;
     cx.run_until_parked();
     let window = open(&mut cx, &photo)?;
@@ -354,6 +369,24 @@ fn click(
     at: usize,
 ) -> Outcome {
     cx.update_window(window, |_, window, cx| window.click((id, at), cx))?;
+    draw(cx, window)
+}
+
+/// Drags from one place of the stage to another one, both as shares of it.
+fn drag_over(
+    cx: &mut HeadlessAppContext,
+    window: AnyWindowHandle,
+    from: (f32, f32),
+    to: (f32, f32),
+) -> Outcome {
+    let stage = cx.update_window(window, |_, window, _| window.find("stage").bounds())?;
+    let at = |(x, y)| stage.origin + point(stage.size.width * x, stage.size.height * y);
+    cx.update_window(window, |_, window, cx| {
+        window.pointer_move(at(from), None, cx);
+        window.pointer_down(at(from), MouseButton::Left, cx);
+        window.pointer_move(at(to), Some(MouseButton::Left), cx);
+        window.pointer_up(at(to), MouseButton::Left, cx);
+    })?;
     draw(cx, window)
 }
 

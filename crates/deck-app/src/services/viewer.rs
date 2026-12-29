@@ -42,6 +42,8 @@ impl From<Source> for Item {
 pub struct ViewJob {
     /// What to look at.
     pub items: Vec<Item>,
+    /// Whether the first of them is to be edited at once.
+    pub edits: bool,
     /// The right to come to the front that another process was given; see [`crate::system::activation`].
     pub activation: Option<String>,
 }
@@ -53,6 +55,7 @@ impl ViewJob {
         let files = files.into_iter().filter(|file| known.insert(file.clone()));
         Self {
             items: files.map(|file| Source::File(file).into()).collect(),
+            edits: false,
             activation: None,
         }
     }

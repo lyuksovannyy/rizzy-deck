@@ -1625,6 +1625,7 @@ fn a_picture_of_the_clipboard_is_not_remembered(cx: &mut TestAppContext) {
     });
     stage.app.services.request(Request::View(ViewJob {
         items: vec![item],
+        edits: false,
         activation: None,
     }));
     stage.until("the viewer", |cx| views::<ViewerView>(cx).len() == 1);

@@ -121,7 +121,14 @@ Arch does not start on Debian 13 or Ubuntu 24.04. The script says so, and instal
   back with Ctrl+Z. What you do not save is there again the next time. The list "Versions" shows them all, and a
   version can be edited further from the pixels of the original. A photo that says where it was taken keeps that in
   its versions and loses it with "Save as…"; a line beside the picture says so. Pictures that move cannot be edited
-  yet, nor those over 100 megapixels, and drawing on a picture is planned.
+  yet, nor those over 100 megapixels.
+- **Marks and covers on pictures**: while a picture is edited, `A` draws an arrow, `L` a line, `R` a rectangle, `O` an
+  ellipse, `P` with a pen, and `T` puts a text on it. Shift keeps lines straight and boxes square. What you drew can
+  still be moved, resized, colored, copied (Ctrl+D) and deleted, on the picture or in the list beside it, and stays on
+  what it is about when the picture is cropped or turned. `B` covers a part with one color. What is below is not in
+  the saved file, neither in its pixels nor in the small preview that photos have inside; the original still has it.
+  "Edit Picture" in the clipboard history (Ctrl+E) does all this with a picture you copied, and Copy puts the new one
+  on the clipboard. If you covered something, it offers to remove the original from the history.
 - **Open with**: once it is installed, file managers list Rizzy Deck for the pictures, videos and sounds that the
   viewer shows. Nothing makes it the default by itself. "Default for pictures, videos and sounds" in the settings
   does that when you ask for it, for all of them or for one kind; on Windows the button opens the page of the system
@@ -252,6 +259,8 @@ Arch does not start on Debian 13 or Ubuntu 24.04. The script says so, and instal
 
 ![A photo that is cropped, with the numbers and shapes beside it](docs/screenshots/viewer-crop.png)
 
+![A photo with an arrow, a rectangle, a text and a covered part, and the list of them beside it](docs/screenshots/viewer-marks.png)
+
 ![The versions of a photo](docs/screenshots/viewer-versions.png)
 
 ![A video in the viewer, with its controls and a choice of its sounds](docs/screenshots/viewer-film.png)
@@ -293,6 +302,7 @@ for songs.
 | Open with, and the button that makes it the default | Works in a Debian 13 container with its own X server: a double click in PCManFM opens the viewer alone, two files open in one window, the button makes it the default and removing it gives the files back; not tried on a full desktop such as GNOME or KDE Plasma | Not run; the installer wrote and removed its registry entries under Wine | Not run |
 | Viewer: deleting to the trash, bringing back and renaming | Partly: tested without a display in made-up folders, also with a second drive and its own trash that a test makes up; nobody has done it in a real window or looked for the files in a file manager yet | Not run | Not run |
 | Viewer: editing pictures, versions and replacing a file | Partly: tested without a display in made-up folders, with a trash of the test; nobody has edited a photo in a real window yet | Not run | Not run |
+| Viewer: marks and covers, and editing pictures of the clipboard history | Partly: tested without a display, with a clipboard of the test | Not run | Not run |
 | Viewer: recent files, and dropping a file on the main window | Partly: tested without a display, with made-up files and drops; not tried with a real file manager | Not run | Not run |
 | Fix Keyboard Layout: the selected text, and a text in the palette [9] | Partly: works on KDE (Wayland) in a nested session, with Kate, Firefox and GTK windows (Wayland and Xwayland), where the command was started from code and not with a shortcut; needs access to `/dev/uinput`, without which the palette copies the text. Not run on GNOME, Sway, Hyprland and X.Org | Not run | Not run, needs Accessibility |
 | Fix Keyboard Layout: what you just typed, off by default [10] | Partly: deleting and typing again works on KDE (Wayland) in a nested session, with Kate, Firefox and GTK windows (Wayland and Xwayland), where a pretended keyboard stood in for the real one. Reading a real keyboard, and stopping before the unlock password, were never run. KDE only; needs the group `input` and access to `/dev/uinput` | Not run | Not run, needs Accessibility, maybe Input Monitoring |

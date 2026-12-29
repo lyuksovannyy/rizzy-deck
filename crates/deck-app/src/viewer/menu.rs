@@ -268,22 +268,28 @@ impl ViewerView {
             true => "Leave Full Screen",
             false => "Full Screen",
         };
+        let has_file = self.file().is_some();
+        let back = match has_file {
+            true => "Back to the File",
+            false => "Back to the Picture",
+        };
         let stop = Offer {
             // Escape cancels the crop, or leaves the full screen, before it does this.
             key: key_of(Act::Back).filter(|_| !self.is_cropping() && !self.is_full),
-            ..Offer::new("Back to the File", Act::StopEditing)
+            ..Offer::new(back, Act::StopEditing)
         };
+        let mut about = vec![Offer::new("Copy", Act::Copy)];
+        if has_file {
+            about.push(Offer::new("Copy Path", Act::CopyPath));
+            about.push(Offer::new("Show in Folder", Act::ShowInFolder));
+        }
         vec![
             vec![
                 of_editor("Undo", EditAct::Undo).unless(nothing(can_undo)),
                 of_editor("Redo", EditAct::Redo).unless(nothing(can_redo)),
             ],
             crop.into_iter().chain(turns).collect(),
-            vec![
-                Offer::new("Copy", Act::Copy),
-                Offer::new("Copy Path", Act::CopyPath),
-                Offer::new("Show in Folder", Act::ShowInFolder),
-            ],
+            about,
             vec![
                 Offer::new("Fit", Act::Fit).on(zoom == Zoom::Fit),
                 Offer::new("100 %", Act::FullSize).on(zoom == Zoom::At(1.0)),
@@ -312,6 +318,31 @@ fn in_menu(title: &str) -> SharedString {
     words.collect::<Vec<_>>().join(" ").into()
 }
 
+/// Adds something that can be done to a menu.
+pub(super) fn add(view: &Entity<ViewerView>, menu: PopupMenu, offer: Offer, cx: &App) -> PopupMenu {
+    let act = offer.act;
+    let key = offer.key.and_then(|key| key.shown(cx));
+    let item = keyed_item(offer.title, key)
+        .checked(offer.is_on)
+        .disabled(offer.why_not.is_some());
+    menu.item(does(view, item, move |view, window, cx| {
+        view.perform(act, window, cx);
+    }))
+}
+
+/// Fills the menu of the stage: with what can be done with the mark that is chosen, or with the picture.
+pub(super) fn fill_stage(
+    view: &Entity<ViewerView>,
+    menu: PopupMenu,
+    window: &mut Window,
+    cx: &mut Context<PopupMenu>,
+) -> PopupMenu {
+    match view.read(cx).offers_of_chosen().is_empty() {
+        true => fill(view, menu, window, cx),
+        false => super::edit::marks::fill(view, menu, window, cx),
+    }
+}
+
 /// Fills a menu with what can be done.
 pub(super) fn fill(
     view: &Entity<ViewerView>,
@@ -331,13 +362,7 @@ pub(super) fn fill(
         }
         for offer in group {
             let act = offer.act;
-            let key = offer.key.and_then(|key| key.shown(cx));
-            let item = keyed_item(offer.title, key)
-                .checked(offer.is_on)
-                .disabled(offer.why_not.is_some());
-            menu = menu.item(does(view, item, move |view, window, cx| {
-                view.perform(act, window, cx);
-            }));
+            menu = add(view, menu, offer, cx);
             if act == Act::Clip(Press::Mute) && !sounds.is_empty() {
                 let (view, sounds) = (view.clone(), sounds.clone());
                 menu = menu.submenu("Sound", window, cx, move |menu, _, _| {

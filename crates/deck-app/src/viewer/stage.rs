@@ -158,7 +158,7 @@ impl ViewerView {
     fn on_press(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         self.focus.focus(window, cx);
         self.wake_bar(cx);
-        if self.grab_crop(event.position) {
+        if self.grab_crop(event.position) || self.grab_mark(event, cx) {
             return cx.notify();
         }
         if event.click_count == 2 {
@@ -170,7 +170,7 @@ impl ViewerView {
     }
 
     fn on_drag(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
-        if self.drag_crop(event, cx) {
+        if self.drag_crop(event, cx) || self.drag_mark(event, cx) {
             return;
         }
         let Some(from) = self.dragged else {
@@ -234,6 +234,8 @@ impl ViewerView {
     ) -> impl IntoElement + use<> {
         self.draw_changes(cx);
         let crop = self.render_crop(cx);
+        let chosen = self.render_chosen(cx);
+        let is_drawing = self.is_drawing();
         let is_larger = self.is_larger() && crop.is_none();
         // The end of a drag outside of the window is not told.
         let is_target = self.is_target && cx.has_active_drag();
@@ -262,6 +264,7 @@ impl ViewerView {
                 Some(_) => this.cursor_grabbing(),
                 None => this.cursor_grab(),
             })
+            .when(is_drawing, |this| this.cursor_crosshair())
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_press))
             .on_mouse_down(
                 MouseButton::Middle,
@@ -278,6 +281,7 @@ impl ViewerView {
                 cx.listener(|this, _, _, cx| {
                     this.dragged = None;
                     this.drop_crop();
+                    this.drop_mark(cx);
                     cx.notify();
                 }),
             )
@@ -287,6 +291,7 @@ impl ViewerView {
             }))
             .child(drawing)
             .children(crop)
+            .children(chosen)
             .children(self.render_clip(cx))
             .children(state)
             .child(
@@ -306,8 +311,11 @@ impl ViewerView {
             .entry_menu_of(
                 cx.weak_entity(),
                 Some(&self.menu_focus),
-                |view, window, cx| view.focus.focus(window, cx),
-                menu::fill,
+                |view, window, cx| {
+                    view.focus.focus(window, cx);
+                    view.choose_at(window.mouse_position(), cx);
+                },
+                menu::fill_stage,
             )
     }
 

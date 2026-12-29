@@ -3,6 +3,7 @@
 
 use super::edit::EditAct;
 use super::edit::save::SaveAct;
+use super::edit::tools::{MarkAct, Tool, act_of};
 use super::menu::{Act, Goal};
 use crate::builtin_keys::{self as all, BuiltinKey};
 use gpui_kit::{App, Keystroke};
@@ -81,6 +82,17 @@ pub const KEYS: &[(&BuiltinKey, When, Act)] = &[
     (&all::EDIT_PICTURE, When::Still, Act::Edit),
     (&all::CROP_PICTURE, When::Editing, Act::Editor(EditAct::Crop)),
     (&all::APPLY_CROP, When::Editing, Act::Editor(EditAct::Apply)),
+    (&all::SELECT_MARK, When::Editing, act_of(Tool::Select)),
+    (&all::DRAW_ARROW, When::Editing, act_of(Tool::Arrow)),
+    (&all::DRAW_TEXT, When::Editing, act_of(Tool::Text)),
+    (&all::DRAW_RECTANGLE, When::Editing, act_of(Tool::Rectangle)),
+    (&all::DRAW_ELLIPSE, When::Editing, act_of(Tool::Ellipse)),
+    (&all::DRAW_LINE, When::Editing, act_of(Tool::Line)),
+    (&all::DRAW_WITH_PEN, When::Editing, act_of(Tool::Pen)),
+    (&all::COVER_PART, When::Editing, act_of(Tool::Cover)),
+    (&all::DUPLICATE_MARK, When::Editing, Act::Editor(EditAct::Mark(MarkAct::Duplicate))),
+    (&all::DELETE_MARK, When::Editing, Act::Editor(EditAct::Mark(MarkAct::Delete))),
+    (&all::DELETE_MARK_TOO, When::Editing, Act::Editor(EditAct::Mark(MarkAct::Delete))),
     (&all::SAVE_PICTURE, When::Editing, Act::Editor(EditAct::Save(SaveAct::Version))),
     (&all::SAVE_PICTURE_AS, When::Editing, Act::Editor(EditAct::Save(SaveAct::Elsewhere))),
     (&all::UNDO_PICTURE, When::Editing, Act::Editor(EditAct::Undo)),
@@ -185,7 +197,10 @@ mod tests {
     #[test]
     fn nothing_is_done_to_a_file_while_it_is_edited() {
         let editing = |key: &'static str| pressed(&Keystroke::parse(key).unwrap(), When::Editing);
-        for key in ["delete", "f2", "pagedown", "pageup", "home", "end", "space"] {
+        // It is about the mark that is chosen, and about nothing if there is none.
+        let delete = Act::Editor(EditAct::Mark(MarkAct::Delete));
+        assert_eq!(editing("delete"), Some(delete));
+        for key in ["f2", "pagedown", "pageup", "home", "end", "space"] {
             assert_eq!(editing(key), None, "{key}");
         }
         let undo = editing(crate::mod_key!("z"));

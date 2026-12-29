@@ -176,17 +176,35 @@ impl Original {
     /// Reads a file to edit it. A format that another program reads is [`PictureError::NotHere`]; see
     /// [`of_pixels`](Self::of_pixels).
     pub fn open(file: &Path) -> Result<Self, EditError> {
-        let source = Source::File(file.to_owned());
+        Self::read(Source::File(file.to_owned()))
+    }
+
+    /// The same for something that need not be in a file.
+    pub fn read(source: Source) -> Result<Self, EditError> {
         if let Some(size) = picture::measure(&source) {
             check_size(size)?;
         }
         // Before the pixels, so that a change in between is noticed.
-        let content = ContentId::whole(file).map_err(PictureError::from)?;
+        let content = match &source {
+            Source::File(file) => ContentId::whole(file).map_err(PictureError::from)?,
+            // Nothing is kept about it.
+            Source::Memory { data, .. } => ContentId {
+                bytes: data.len() as u64,
+                modified: None,
+                sha256: None,
+            },
+        };
         let opened = picture::open(&source, Turn::NONE)?;
         let Opened::Still(levels) = opened else {
             return Err(EditError::Moves);
         };
-        let notes = read_notes(file)?;
+        let notes = match &source {
+            Source::File(file) => {
+                let data = std::fs::read(file).map_err(PictureError::from)?;
+                read_notes(&data, file)?
+            }
+            Source::Memory { name, data } => read_notes(data, Path::new(name))?,
+        };
         Self::of_levels(&levels, content, notes)
     }
 
@@ -233,9 +251,9 @@ fn is_transparent(pixels: &RgbaImage) -> bool {
     pixels.as_chunks::<4>().0.iter().any(|pixel| pixel[3] < 255)
 }
 
-fn read_notes(file: &Path) -> Result<Notes, PictureError> {
-    let data = std::fs::read(file)?;
-    let found = kind::of(&data[..data.len().min(HEAD)], file).ok_or(PictureError::Unknown)?;
+/// `name` counts only if the contents do not say what they are.
+fn read_notes(data: &[u8], name: &Path) -> Result<Notes, PictureError> {
+    let found = kind::of(&data[..data.len().min(HEAD)], name).ok_or(PictureError::Unknown)?;
     let mut notes = Notes {
         format_name: found.name,
         pages: 1,
@@ -246,11 +264,11 @@ fn read_notes(file: &Path) -> Result<Notes, PictureError> {
     };
     notes.format = Format::of(format).filter(|_| found.kind == Kind::Picture);
     if format == ImageFormat::Tiff {
-        notes.pages = pages(&data);
+        notes.pages = pages(data);
         // The decoder does not give it.
-        notes.exif = Exif::read(&data);
+        notes.exif = Exif::read(data);
     }
-    let mut decoder = ImageReader::with_format(Cursor::new(&data), format).into_decoder()?;
+    let mut decoder = ImageReader::with_format(Cursor::new(data), format).into_decoder()?;
     let color = decoder.color_type();
     notes.is_deep = color.bytes_per_pixel() > color.channel_count();
     // What cannot be read here is lost, but no reason not to edit the picture.

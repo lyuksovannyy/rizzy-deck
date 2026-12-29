@@ -3,14 +3,18 @@
 //! | Module | What it has |
 //! |---|---|
 //! | `crop` | Choosing what is left of the picture, with the mouse and in numbers |
+//! | `tools` | Drawing on the picture and covering parts of it, with the mouse |
+//! | `marks` | The controls for that, and the list of what is on the picture |
 //! | `panel` | The controls beside the picture |
 //! | `save` | Saving as a version, in place of the file or somewhere else |
 //!
 //! What is not saved is written down half a second after each change, so leaving never asks.
 
 pub(super) mod crop;
+pub(super) mod marks;
 mod panel;
 pub(super) mod save;
+pub(super) mod tools;
 
 use super::menu::Act;
 use super::picture::{Placement, size_of};
@@ -19,20 +23,22 @@ use crate::services::viewer::{Shown, to_shown};
 use crate::services::{Edits, Playback, Services, StillFailed, sentence};
 use crate::ui::{Act as Then, History, choose};
 use crop::Cropping;
-use deck_media::edit::{Look, MOST_EDITED, Part, PictureEdit, halved, render};
+use deck_media::edit::{Look, MOST_EDITED, Part, PictureEdit, Shape, halved, render};
 use deck_media::names::highest_version;
 use deck_media::picture::MOST_DECODED;
 use deck_media::write::{EditError, Original};
-use deck_media::{EditDoc, FileEdit, Levels, PictureError, StoreError, Turn};
+use deck_media::{EditDoc, FileEdit, Levels, PictureError, Source, StoreError, Turn};
 use deck_recorder::takes::Halt;
 use gpui_kit::*;
 use image::RgbaImage;
 use panel::Fields;
 use std::cell::RefCell;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use tools::{MarkAct, Marking, Tool};
 
 /// How long after a change it is written down.
 const KEEP_AFTER: Duration = Duration::from_millis(500);
@@ -54,13 +60,19 @@ pub enum EditAct {
     Cancel,
     /// Lets left and right change places.
     Flip,
+    /// What a drag on the picture does from now on.
+    Tool(Tool),
+    /// Something with the mark or the cover that is chosen.
+    Mark(MarkAct),
+    /// Removes the picture that is edited from the clipboard history.
+    RemoveOriginal,
     Undo,
     Redo,
     Save(save::SaveAct),
 }
 
 /// What the picture on the stage was made of.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 struct Drawn {
     edit: PictureEdit,
     part: Part,
@@ -70,8 +82,9 @@ struct Drawn {
 
 /// What is changed about a picture.
 pub(super) struct Editing {
-    /// The file whose pixels are changed. It need not be the one that was shown: that may be a version of it.
-    pub original: PathBuf,
+    /// The file whose pixels are changed. It need not be the one that was shown: that may be a version of it. `None`
+    /// for a picture of the clipboard history, about which nothing is written down.
+    pub original: Option<PathBuf>,
     source: Arc<Original>,
     /// Each half as large as the one before. The first one is half of the original.
     copies: Arc<Vec<RgbaImage>>,
@@ -86,6 +99,7 @@ pub(super) struct Editing {
     /// What the pointer drags, whose changes are one step until it lets go.
     held: Option<&'static str>,
     pub cropping: Option<Cropping>,
+    pub marking: Marking,
     /// Shows the light and the colors of the original.
     is_comparing: bool,
     /// Whether the width and the height change together.
@@ -101,14 +115,29 @@ pub(super) struct Editing {
     is_saving: bool,
     /// Nothing can be changed, as the pixels that it counts from are about to be others.
     is_replacing: bool,
+    /// What was copied or saved last of a picture that is in no file.
+    copied: Option<PictureEdit>,
     /// The file that was saved last, which is shown afterwards.
     pub result: Option<PathBuf>,
+}
+
+/// What was changed about a picture that is in no file.
+pub(super) struct DrawnOn {
+    source: Source,
+    edit: PictureEdit,
+    copied: Option<PictureEdit>,
+}
+
+impl DrawnOn {
+    fn is_lost(&self) -> bool {
+        !self.edit.is_empty() && self.copied.as_ref() != Some(&self.edit)
+    }
 }
 
 /// Writes down what is not saved yet.
 struct Keeper {
     edits: Edits,
-    original: PathBuf,
+    original: Option<PathBuf>,
     source: Arc<Original>,
     /// What is still to be written.
     pending: Option<Pending>,
@@ -126,7 +155,7 @@ impl Keeper {
     fn take(&mut self) -> Option<impl FnOnce() -> Result<(), StoreError> + Send + use<>> {
         self.soon = None;
         let Pending { turn, base, edit } = self.pending.take()?;
-        let (edits, original) = (self.edits.clone(), self.original.clone());
+        let (edits, original) = (self.edits.clone(), self.original.clone()?);
         let (source, busy) = (self.source.clone(), self.edits.begin());
         Some(move || {
             let _busy = busy;
@@ -162,7 +191,9 @@ impl Editing {
     /// The edit as it is seen, with a crop that is still being chosen.
     pub fn now(&self) -> PictureEdit {
         let cropping = self.cropping.as_ref();
-        cropping.map_or(self.edit, |cropping| cropping.edit)
+        cropping
+            .map_or(&self.edit, |cropping| &cropping.edit)
+            .clone()
     }
 
     /// Whether something is changed that is not saved.
@@ -179,7 +210,8 @@ impl Editing {
         let size = self.size();
         if self.cropping.is_some() {
             (edit.geometry.crop, edit.geometry.size) = (None, None);
-            return (edit, Part::Frame, edit.geometry.frame(size), 1.0);
+            let frame = edit.geometry.frame(size);
+            return (edit, Part::Frame, frame, 1.0);
         }
         let (area, full) = (edit.geometry.area(size), edit.geometry.size(size));
         let across = full.0 as f32 / area.width as f32;
@@ -205,8 +237,8 @@ impl Editing {
             copy += 1;
         }
         let exact = Drawn { edit, part, copy };
-        if let Some(drawn) = self.drawn
-            && (drawn.edit, drawn.part) == (edit, part)
+        if let Some(drawn) = &self.drawn
+            && (&drawn.edit, drawn.part) == (&exact.edit, part)
         {
             return (drawn.copy > copy).then_some(exact);
         }
@@ -241,6 +273,7 @@ impl Editing {
         }
         let source = begun.source;
         let area = begun.edit.geometry.area(source.pixels.dimensions());
+        let marking = Marking::new(source.pixels.dimensions());
         let is_locked = begun.edit.geometry.size.is_none_or(|(width, height)| {
             let wanted = f64::from(width) * f64::from(area.height) / f64::from(area.width);
             (wanted - f64::from(height)).abs() <= 1.0
@@ -263,6 +296,7 @@ impl Editing {
             history,
             held: None,
             cropping: None,
+            marking,
             is_comparing: false,
             is_locked,
             shown: None,
@@ -272,6 +306,7 @@ impl Editing {
             is_new: true,
             is_saving: false,
             is_replacing: false,
+            copied: None,
             result: None,
         }
     }
@@ -279,7 +314,7 @@ impl Editing {
 
 /// What was read to begin an edit.
 struct Begun {
-    original: PathBuf,
+    original: Option<PathBuf>,
     source: Arc<Original>,
     copies: Arc<Vec<RgbaImage>>,
     next: u32,
@@ -326,7 +361,7 @@ fn too_large((width, height): (u32, u32)) -> String {
 
 fn of_picture(edit: &FileEdit) -> PictureEdit {
     let FileEdit::Picture(edit) = edit;
-    *edit
+    edit.clone()
 }
 
 fn read(file: &Path, playback: &Playback, halt: &Halt) -> Result<Original, NotBegun> {
@@ -343,6 +378,31 @@ fn read(file: &Path, playback: &Playback, halt: &Halt) -> Result<Original, NotBe
     .map_err(NotBegun::Edit)
 }
 
+/// The smaller and smaller ones.
+fn copies_of(source: &Original) -> Vec<RgbaImage> {
+    let mut copies: Vec<RgbaImage> = Vec::new();
+    while let Some(half) = halved(copies.last().unwrap_or(&source.pixels)) {
+        copies.push(half);
+    }
+    copies
+}
+
+/// The same as [`begin`] for a picture that is in no file.
+fn begin_in_memory(source: Source) -> Result<Begun, NotBegun> {
+    let source = Original::read(source).map_err(NotBegun::Edit)?;
+    Ok(Begun {
+        original: None,
+        copies: Arc::new(copies_of(&source)),
+        source: Arc::new(source),
+        next: EditDoc::FIRST,
+        base: None,
+        edit: PictureEdit::default(),
+        saved: PictureEdit::default(),
+        kept: None,
+        is_outdated: false,
+    })
+}
+
 /// Reads what an edit needs. Blocks.
 fn begin(
     original: PathBuf,
@@ -352,10 +412,7 @@ fn begin(
     halt: &Halt,
 ) -> Result<Begun, NotBegun> {
     let source = read(&original, playback, halt)?;
-    let mut copies: Vec<RgbaImage> = Vec::new();
-    while let Some(half) = halved(copies.last().unwrap_or(&source.pixels)) {
-        copies.push(half);
-    }
+    let copies = copies_of(&source);
     let draft = doc.as_ref().and_then(|doc| doc.draft.as_ref());
     let draft = draft.map(of_picture);
     let is_outdated = draft.is_some()
@@ -381,7 +438,7 @@ fn begin(
     Ok(Begun {
         next: known.max(highest.map_or(0, |number| number + 1)),
         saved: edit_of(base).unwrap_or_default(),
-        original,
+        original: Some(original),
         source: Arc::new(source),
         copies: Arc::new(copies),
         base,
@@ -404,9 +461,6 @@ impl ViewerView {
         let Some(shown) = self.shown.as_ref().filter(|_| is_still) else {
             return Err(());
         };
-        if self.file().is_none() {
-            return Err(());
-        }
         if let Some(why) = self.why_not_touch() {
             return Ok(Some(why.to_owned()));
         }
@@ -424,7 +478,8 @@ impl ViewerView {
 
     /// The file whose pixels are changed here.
     fn edited(&self) -> Option<&PathBuf> {
-        let edited = self.editing.as_ref().map(|editing| &editing.original);
+        let edited = self.editing.as_ref();
+        let edited = edited.and_then(|editing| editing.original.as_ref());
         edited.or(self.beginning.as_ref().and_then(|(file, _)| file.as_ref()))
     }
 
@@ -440,10 +495,37 @@ impl ViewerView {
         let Some(current) = self.current.clone() else {
             return;
         };
-        let Some(file) = self.file().map(Path::to_owned) else {
-            return;
-        };
         self.note = None;
+        let Some(file) = self.file().map(Path::to_owned) else {
+            let source = current.source.clone();
+            let read = cx.background_spawn(async move { begin_in_memory(source) });
+            let work = cx.spawn(async move |this, cx| {
+                let begun = read.await;
+                // Fails when the viewer is gone.
+                let _ = this.update(cx, |this, cx| {
+                    this.beginning = None;
+                    cx.notify();
+                    match begun {
+                        _ if this.current.as_ref() != Some(&current) => {}
+                        Ok(mut begun) => {
+                            let kept = this.drawn_on.take();
+                            let kept = kept.filter(|kept| kept.source == current.source);
+                            let (edit, copied) = kept
+                                .map(|kept| (kept.edit, kept.copied))
+                                .unwrap_or_default();
+                            begun.edit = edit;
+                            this.start_editing(begun, cx);
+                            if let Some(editing) = &mut this.editing {
+                                editing.copied = copied;
+                            }
+                        }
+                        Err(why) => this.say_for(why.words(), LONG_NOTE, cx),
+                    }
+                });
+            });
+            self.beginning = Some((None, work));
+            return cx.notify();
+        };
         let services = Services::global(cx).clone();
         let (edits, playback) = (services.edits.clone(), services.playback.clone());
         let look = cx.background_spawn(async move {
@@ -544,7 +626,10 @@ impl ViewerView {
                 }
                 // Fails when the viewer is gone.
                 let _ = view.update(cx, |view, cx| {
-                    let is_it = |file: &Path| deck_media::save::is_same_file(file, &begun.original);
+                    let is_it = |file: &Path| {
+                        let original = begun.original.as_ref();
+                        original.is_some_and(|it| deck_media::save::is_same_file(file, it))
+                    };
                     if view.editing.is_none() && view.file().is_some_and(is_it) {
                         view.start_editing(begun, cx);
                         // It counts from the new pixels, or is gone, from now on.
@@ -593,9 +678,30 @@ impl ViewerView {
         cx.notify();
     }
 
+    /// Remembers what is changed about a picture that is in no file, for as long as the window is there.
+    pub(super) fn keep_drawing(&mut self) {
+        let current = self.current.as_ref();
+        let editing = self.editing.as_ref();
+        let editing = editing.filter(|editing| editing.original.is_none());
+        if let (Some(editing), Some(current)) = (editing, current) {
+            self.drawn_on = Some(DrawnOn {
+                source: current.source.clone(),
+                edit: editing.now(),
+                copied: editing.copied.clone(),
+            });
+        }
+    }
+
+    /// Whether closing the window would lose that.
+    pub(super) fn would_lose_drawing(&mut self) -> bool {
+        self.keep_drawing();
+        self.drawn_on.as_ref().is_some_and(DrawnOn::is_lost)
+    }
+
     /// Goes back to looking at the file, or at what was saved last. What is not saved is kept.
     pub(super) fn stop_editing(&mut self, cx: &mut Context<Self>) {
         self.finish_crop(true, cx);
+        self.keep_drawing();
         let Some(mut editing) = self.editing.take() else {
             return;
         };
@@ -648,7 +754,7 @@ impl ViewerView {
             Some(cropping) => (&mut cropping.edit, &mut cropping.history),
             None => (&mut editing.edit, &mut editing.history),
         };
-        let before = *edit;
+        let before = edit.clone();
         change(edit, size);
         if *edit != before {
             editing.is_comparing = false;
@@ -686,11 +792,14 @@ impl ViewerView {
         let Some(other) = other else {
             return;
         };
+        let geometry = other.geometry;
         *edit = other;
         editing.held = None;
         if let Some(cropping) = &mut editing.cropping {
-            cropping.level = other.geometry;
+            cropping.level = geometry;
         }
+        // At its place there may be another one now.
+        editing.marking.chosen = None;
         editing.is_new = true;
         self.keep_soon(cx);
     }
@@ -713,6 +822,9 @@ impl ViewerView {
         let Some(editing) = &mut self.editing else {
             return;
         };
+        if editing.original.is_none() {
+            return;
+        }
         editing.keeper.pending = Some(Pending {
             turn: editing.keeper.edits.take_turn(),
             base: editing.base,
@@ -753,6 +865,9 @@ impl ViewerView {
                 self.change("", cx, |edit, size| edit.geometry.flip(size));
                 self.reshaped(false);
             }
+            EditAct::Tool(tool) => self.take_tool(tool, cx),
+            EditAct::Mark(act) => self.act_on_mark(act, cx),
+            EditAct::RemoveOriginal => self.remove_original(cx),
             EditAct::Undo => self.step(true, cx),
             EditAct::Redo => self.step(false, cx),
             EditAct::Save(act) => self.save_with(act, window, cx),
@@ -806,7 +921,20 @@ impl ViewerView {
             editing.copies.clone(),
             editing.size(),
         );
+        let known: HashSet<_> = editing.marking.rooms.keys().cloned().collect();
+        let own = next.clone();
         let work = cx.background_spawn(async move {
+            let next = own;
+            // How much room a text takes is known only with its letters.
+            let words = next.edit.marks.iter().filter_map(|mark| match &mark.shape {
+                Shape::Text(words) => Some(words),
+                _ => None,
+            });
+            let rooms = words.map(|words| ((words.text.clone(), words.bold), words));
+            let rooms = rooms.filter(|(key, _)| !known.contains(key));
+            let rooms: Vec<_> = rooms
+                .filter_map(|(key, words)| Some((key, words.room()?)))
+                .collect();
             let from = match next.copy {
                 0 => &source.pixels,
                 copy => &copies[copy - 1],
@@ -814,13 +942,14 @@ impl ViewerView {
             let mut levels = Levels::cut(render(from, size, &next.edit, next.part));
             // It stands for the whole picture.
             levels.size = full;
-            Arc::new(to_shown(levels))
+            (Arc::new(to_shown(levels)), rooms)
         });
         editing.drawing = Some(cx.spawn(async move |this, cx| {
-            let shown = work.await;
+            let (shown, rooms) = work.await;
             // Fails when the viewer is gone.
             let _ = this.update(cx, |this, cx| {
                 if let Some(editing) = &mut this.editing {
+                    editing.marking.keep_rooms(rooms, &next.edit);
                     editing.shown = Some(shown);
                     editing.drawn = Some(next);
                     editing.drawing = None;

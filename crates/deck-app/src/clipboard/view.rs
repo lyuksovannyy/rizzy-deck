@@ -1029,9 +1029,10 @@ impl HistoryView {
                     Err(error) => self.fail(&unopened(error)),
                 }
             }
-            Act::View => {
+            Act::View | Act::EditPicture => {
                 if let [entry] = &targets[..] {
-                    crate::viewer::open_entry(entry.clone(), cx);
+                    let edits = matches!(act, Act::EditPicture);
+                    crate::viewer::open_entry(entry.clone(), edits, cx);
                     // The keyboard goes to the viewer.
                     if self.mode == Mode::Popup {
                         cx.emit(HistoryEvent::Dismiss);

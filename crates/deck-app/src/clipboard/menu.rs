@@ -28,6 +28,8 @@ pub enum Act {
     OpenLink,
     /// Shows a picture in a window of its own.
     View,
+    /// The same, to draw on it or to cover a part of it.
+    EditPicture,
     /// Lets the user change the text.
     EditText(EntryId),
     /// Lets the user write a note.
@@ -252,6 +254,8 @@ impl Situation<'_> {
             if is_picture(entry) {
                 items
                     .push(Item::new(Act::View, "Open in Viewer").keys(&builtin_keys::VIEW_PICTURE));
+                let edit = Item::new(Act::EditPicture, "Edit Picture");
+                items.push(edit.keys(&builtin_keys::EDIT_COPIED_PICTURE));
                 let scan = |wanted, title| Item::new(Act::Scan(wanted), title);
                 items.push(
                     scan(Wanted::Text, "Copy Text from Picture").keys(&builtin_keys::READ_PICTURE),

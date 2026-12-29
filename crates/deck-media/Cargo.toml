@@ -7,6 +7,8 @@ license.workspace = true
 
 [dependencies]
 deck-core = { path = "../deck-core" }
+# Draws text, and knows what can be changed about videos.
+deck-recorder = { path = "../deck-recorder" }
 image = { version = "0.25", default-features = false, features = [
     "bmp",
     "gif",

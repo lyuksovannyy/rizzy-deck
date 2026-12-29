@@ -216,9 +216,9 @@ fn typed(area: Area, number: Number, value: u32, frame: (u32, u32), ratio: Optio
 impl Cropping {
     fn new(edit: PictureEdit) -> Self {
         Self {
+            level: edit.geometry,
             edit,
             history: History::default(),
-            level: edit.geometry,
             shape: Shape::Free,
             drag: None,
         }
@@ -263,7 +263,7 @@ impl ViewerView {
 
     pub(super) fn begin_crop(&mut self, cx: &mut Context<Self>) {
         if let Some(editing) = &mut self.editing {
-            editing.cropping = Some(Cropping::new(editing.edit));
+            editing.cropping = Some(Cropping::new(editing.edit.clone()));
             editing.is_comparing = false;
             editing.is_new = true;
             // All of it has to be seen.
@@ -622,7 +622,7 @@ mod tests {
             .set_crop(Some(area(150, 100, 100, 100)), FRAME);
         edit.geometry.set_straighten(20.0, FRAME);
         let start = edit.geometry.area(FRAME);
-        let cropping = Cropping::new(edit);
+        let cropping = Cropping::new(edit.clone());
         let grip = corner(1, 1);
         let new = cropping.reached(FRAME, |share| {
             let by = (500.0 * share, 500.0 * share);
