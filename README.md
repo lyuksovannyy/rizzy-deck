@@ -340,7 +340,7 @@ for songs.
 | Being the system microphone: calls hear effects and sounds with nothing to choose [5] | Works on PipeWire, tested in a session of its own | Not run, needs a driver such as VB-CABLE | Not run, needs a driver such as BlackHole |
 | Muting the microphone mutes the voice, and calls still hear sounds [8] | Works on PipeWire, tested in a session of its own; not yet tried with the microphone key of a desktop or in a call | Not run; only with the mute of Rizzy Deck | Not run; only with the mute of Rizzy Deck |
 | Virtual microphone, output for streaming software | Works on PipeWire | Not run, needs a driver such as VB-CABLE | Not run, needs a driver such as BlackHole |
-| Moving an application to a mixer channel | Works on PipeWire | Not run, needs a cable of VB-CABLE for each channel | Not run, macOS 14.6 or later |
+| Moving an application to a mixer channel | Works on PipeWire | Not run, needs a virtual cable for each channel | Not run, macOS 14.6 or later |
 | Rules for a launcher and what it starts | Works on PipeWire, tested in a session of its own with a script as the launcher; not tried with a game of Steam, Proton or a Flatpak | Not run; by the parents and the folder of a program | Not run; mostly by the folder of a program |
 | Rules that come with Rizzy Deck, for launchers, browsers, music and calls | Works on PipeWire, tested in a session of its own with made-up applications; the names of most programs were only looked up | Not run; the names were only looked up | Not run; the names were only looked up |
 | Routes: the sound of an application or device into an application's microphone, a virtual microphone or another output | Works on PipeWire, tested in a session of its own | Not run; an application is copied to an output or a virtual cable | Not run, macOS 14.6 or later for applications; needs a virtual device to be a microphone |
@@ -707,7 +707,7 @@ Deck; to remove a language, delete its file there. Nothing in the system is chan
 | For | Needed |
 |---|---|
 | Recording, playing recordings, videos and sounds in the viewer, HEIC, AVIF and JPEG XL | `ffmpeg` 5.1 or later in the `PATH` or beside the program: `winget install Gyan.FFmpeg` |
-| Virtual microphone and channels | a virtual audio driver such as VB-CABLE or VoiceMeeter |
+| Virtual microphone and channels | a virtual cable for each, such as [VB-CABLE](https://vb-audio.com/Cable/) in pack 46 or later with its packs A+B and C+D, or an output and an input of another product that you mark as a cable; [how to set it up](docs/windows.md#virtual-cables) |
 | Virtual camera | Windows 11 and the camera component, which the installer or "Register camera" in the recorder registers, or an installed OBS Studio |
 
 Windows reads text in the languages whose packs with "Optical character recognition" are installed; the page Scan

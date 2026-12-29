@@ -23,11 +23,59 @@ start it.
 | For | Install | Without it |
 |---|---|---|
 | Recording, instant replay | FFmpeg 5.1 or later: `winget install Gyan.FFmpeg` | The recorder shows its picture but does not record |
-| Being the microphone of other programs, moving programs between channels | [VB-CABLE](https://vb-audio.com/Cable/), one cable for each virtual device. The A+B and C+D packs add more | The mixer hears microphones, the whole desktop and single programs, but other programs do not hear it |
+| Being the microphone of other programs, moving programs between channels | A virtual cable for each virtual device, such as [VB-CABLE](https://vb-audio.com/Cable/); see [Virtual cables](#virtual-cables) | The mixer hears microphones, the whole desktop and single programs, but other programs do not hear it |
 | The virtual camera on Windows 11 | The camera component. The installer registers it; otherwise press "Register camera" in the recorder, under Output | No camera called Rizzy Deck Camera |
 | The virtual camera on Windows 10 | [OBS Studio](https://obsproject.com/download), which need not run | No virtual camera |
 | Cameras as sources, on the N editions only | The Media Feature Pack: Settings > System > Optional features | Displays and windows can be captured, cameras cannot |
 | AI through a command-line tool | That tool, such as `claude` or `codex` | The HTTP providers work |
+
+## Virtual cables
+
+Windows lets no program create an audio device, so each virtual device of the deck needs a cable: a driver with an
+output and an input, where what is played to the output comes out of the input. One is needed for the virtual
+microphone, one for the stream output, one for each mixer channel that programs are moved into, and one for some
+routes. App Router, Apps, lists the cables with what uses them, and says how many are missing. The deck downloads
+and installs none.
+
+**Which.** These are found by themselves:
+
+- [VB-CABLE](https://vb-audio.com/Cable/), which is one cable, its packs A+B and C+D with two each, and Hi-Fi Cable.
+  Take the pack with the highest number, 46 or later (driver 3.5.2.0). The page also still offers pack 43 from 2015;
+  with a driver before 3.5 the App Router suggests the current one. Remove the old driver with its own setup and
+  restart before you install the new one.
+- Virtual Audio Cable by Eugene Muzychenko, and the devices of Steam Remote Play.
+
+**Another product.** Choose its output and its input under App Router, Apps, Virtual cables, and press "Mark as a
+cable". The pair is then used like a known cable, for routes as well. What is played to the output has to come out
+of the input by itself.
+
+**VoiceMeeter** is recognized and not used by itself, as its devices carry sound only while it runs, and its own
+settings decide what is heard where. When you have set it up so that its input arrives at its output, press "Use as a
+cable" in the same list.
+
+**Without conversion.** VB-CABLE passes sound unchanged when three rates are the same, and the mixer runs at 48000 Hz:
+
+1. Settings > System > Sound > CABLE Input > Format: 2 channels, 48000 Hz.
+2. The same for CABLE Output, in the list of inputs.
+3. In the control panel of the cable (`VBCABLE_ControlPanel.exe`, in the unpacked archive and in the folder of its
+   installation): Internal SR 48000 Hz. Run it as administrator, or the choice is lost with the next start.
+
+The deck sees the first two and says when one of them is different, in the App Router and at the device in the
+Mixer. It cannot see the third.
+
+**Less delay.** The cable starts with a buffer of 7168 samples, which is about 149 ms at 48000 Hz. Its control panel
+changes that at once, in the menu for the latency or by typing the value:
+
+1. Let everything run that uses the cable, and look at the statistics there: b128, b256, b512 and so on count the
+   sizes of the blocks that programs use. The cable needs three times the largest: 1536 samples for blocks of 512.
+2. Go down one step, for example to 4096 samples (85 ms), and talk and play something for some minutes, with a game
+   or whatever else keeps the computer busy.
+3. If all is well, go on with the next step: 2048 samples are 43 ms, 1536 are 32 ms.
+
+A counter that turns red in the control panel means that the value is too low. That sounds like clicks, crackling or
+short gaps, first while the computer is busy, or like nothing at all. Then go back up one step.
+The Mixer counts such dropouts when it is the deck's end of the cable that runs dry: the device gets a mark, and "Device
+details" in its menu has the numbers. Those in the program at the other end are only to be heard there.
 
 ## Sound of the computer
 
@@ -134,6 +182,14 @@ One pass on Windows 10 and one on Windows 11, as unit tests cannot tell:
    and the soundboard, and neither themselves nor a video that plays. The recording has all of it.
    A program moved to a channel with a second cable is heard once in the headphones, and once in the
    recording after the Desktop channel was muted.
+   - Under App Router, Apps, the list of virtual cables has the right names, users and count, with one cable and with
+     the A+B pack. Setting CABLE Output to 44100 Hz shows the advice within two seconds, there and in the Mixer, and
+     setting it back takes it away. An old driver (pack 43) shows its version and the current pack; the current one
+     shows nothing.
+   - Another product, or VoiceMeeter, marked as a cable is the microphone, the stream output and the cable of a route.
+   - The threads of the audio devices run with raised priority: in Process Explorer, `rizzy-deck.exe` > Threads, those
+     have a priority above 15 while the mixer runs, and the log has no line "audio callbacks run without raised
+     priority". With the computer busy, "Device details" counts no dropouts.
 6. The system microphone: with the mixer on, Sound > Input shows the cable, for calls too, and Discord set to
    "Default" hears the soundboard. Another microphone picked there is recorded by the mixer within a second, and
    the cable is the default again. After quitting, and after ending the program in the Task Manager and starting
