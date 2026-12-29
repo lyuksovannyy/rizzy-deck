@@ -101,6 +101,11 @@ pub fn key_of(act: Act) -> Option<&'static BuiltinKey> {
     Some(key)
 }
 
+/// What the first key that does this is said to do, for a button and a menu that have the same.
+pub fn title_of(act: Act) -> &'static str {
+    key_of(act).map_or("", |key| key.title)
+}
+
 /// The tooltip of the button for beginning anew, which the player has.
 pub fn loop_hint(cx: &App) -> String {
     hint("Loop", Act::Loop, cx)

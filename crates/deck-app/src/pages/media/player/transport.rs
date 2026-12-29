@@ -1,7 +1,7 @@
 //! The time, the buttons for playing, the layout and the volume.
 
 use super::RecordingPlayer;
-use super::keys::{Press, hint};
+use super::keys::{Press, hint, title_of};
 use crate::pages::recorder::text::clock;
 use crate::pages::recorder::widgets::{Titled as _, icon_button};
 use crate::theme::{ActiveTokens as _, text, u};
@@ -93,20 +93,12 @@ impl RecordingPlayer {
         let play = button("play", sign, title, Press::Play, cx);
         let mut steps = Vec::new();
         if has_video {
-            steps.push(button(
-                "step-back",
-                "step-back",
-                "Previous picture",
-                Press::Step(-1),
-                cx,
-            ));
-            steps.push(button(
-                "step-forward",
-                "step-forward",
-                "Next picture",
-                Press::Step(1),
-                cx,
-            ));
+            for (sign, press) in [
+                ("step-back", Press::Step(-1)),
+                ("step-forward", Press::Step(1)),
+            ] {
+                steps.push(button(sign, sign, title_of(press), press, cx));
+            }
         }
         let mute = button("mute", volume_sign, volume_title, Press::Mute, cx);
         let is_file = self.session().is_none();

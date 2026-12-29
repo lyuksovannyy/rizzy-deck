@@ -177,6 +177,11 @@ pub fn key_of(press: Press) -> Option<&'static BuiltinKey> {
     Some(row.key)
 }
 
+/// What the first key that does this is said to do, for a button and a menu that have the same.
+pub fn title_of(press: Press) -> &'static str {
+    key_of(press).map_or("", |key| key.title)
+}
+
 /// A title with the key that does the same, for a tooltip: "Mute (M)".
 pub fn hint(title: &str, press: Press, cx: &App) -> String {
     match key_of(press).and_then(|key| key.hint(cx)) {

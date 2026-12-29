@@ -1069,6 +1069,28 @@ fn a_film_plays_among_the_pictures(cx: &mut TestAppContext) {
     stage.until_player("one picture", &player, |it| !it.position().is_zero());
     let (_, step) = stage.now(&player);
     assert!(step < 0.05, "{step}");
+    // The buttons beside the one for playing are for that, and pause it. Those before it are for the files.
+    let labels = ["previous", "next", "step-back", "step-forward"];
+    let labels = labels.map(|id| stage.says(&viewer, id).unwrap());
+    let expected = ["Previous file", "Next file", "Previous frame", "Next frame"];
+    assert_eq!(labels, expected);
+    stage.press(&viewer, "space");
+    stage.until_player("playing", &player, |it| it.is_playing());
+    stage.click(&viewer, "step-forward");
+    stage.until_player("a pause", &player, |it| !it.is_playing());
+    let (_, before) = stage.now(&player);
+    let menus = Menus(viewer.1);
+    menus.take(stage.cx, "stage", "Next Frame");
+    stage.until_player("the next frame", &player, |it| {
+        it.position().as_secs_f64() > before
+    });
+    let (_, after) = stage.now(&player);
+    assert!(after - before < 0.05, "{before} {after}");
+    menus.take(stage.cx, "stage", "Previous Frame");
+    stage.until_player("the frame before", &player, |it| {
+        it.position().as_secs_f64() < after
+    });
+    assert_eq!(stage.at(&viewer).0, "b.mkv");
     // The controls are those of the player with a few of the viewer around them.
     for id in [
         "viewer-bar",
@@ -1215,6 +1237,8 @@ fn a_song_says_what_it_is(cx: &mut TestAppContext) {
             "Pause",
             "Loop",
             "Mute",
+            "Previous File",
+            "Next File",
             "Full Screen",
             "Rename…",
             "Move to Trash",
@@ -1230,8 +1254,15 @@ fn a_song_says_what_it_is(cx: &mut TestAppContext) {
     let viewer = stage.open(&[song]);
     stage.player(&viewer);
     assert!(!has_turn(&mut stage, &viewer));
+    assert_eq!(stage.says(&viewer, "step-forward"), None);
+    assert_eq!(stage.says(&viewer, "next").unwrap(), "Next file");
     let film = stage.media("04.mp4", FakeFile::video(640, 360));
     let viewer = stage.open(&[film]);
+    stage.player(&viewer);
+    let menus = Menus(viewer.1);
+    menus.take(stage.cx, "stage", "Previous File");
+    assert_ne!(stage.at(&viewer).0, "04.mp4");
+    stage.press(&viewer, "pagedown");
     stage.player(&viewer);
     assert!(has_turn(&mut stage, &viewer));
 }
@@ -1269,6 +1300,8 @@ fn a_film_has_a_menu_and_a_choice_of_sounds(cx: &mut TestAppContext) {
             "Loop",
             "Mute",
             "Sound",
+            "Previous Frame",
+            "Next Frame",
             "Turn Left",
             "Turn Right",
             "Full Screen",

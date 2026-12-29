@@ -1,11 +1,11 @@
 //! What can be done in the viewer: the same for its keys, its buttons and its menu.
 
 use super::edit::EditAct;
-use super::keys::key_of;
+use super::keys::{key_of, title_of};
 use super::picture::Zoom;
 use super::{State, ViewerView};
 use crate::builtin_keys::BuiltinKey;
-use crate::pages::media::{Press, key_of as key_of_player};
+use crate::pages::media::{Press, key_of as key_of_player, title_of as title_of_player};
 use crate::services::viewer::can_be_scanned;
 use crate::shell::Wanted;
 use crate::ui::{does, keyed_item};
@@ -175,6 +175,20 @@ impl ViewerView {
                 Offer::new("Loop", Act::Loop).on(player.is_looping()),
                 of_player("Mute", Press::Mute).on(player.is_muted()),
             ]);
+            if has_video {
+                let step = |press| Offer {
+                    title: in_menu(title_of_player(press)),
+                    ..of_player("", press)
+                };
+                groups.push([-1, 1].map(|by| step(Press::Step(by))).into());
+            }
+            if self.count() > 1 {
+                let go = |goal| {
+                    let act = Act::Go(goal);
+                    Offer::new(in_menu(title_of(act)), act)
+                };
+                groups.push([Goal::Previous, Goal::Next].map(go).into());
+            }
         }
         if has_video {
             groups.push(vec![
@@ -287,6 +301,15 @@ impl ViewerView {
             None => self.current.as_ref().is_some_and(|it| it.entry.is_some()),
         }
     }
+}
+
+/// The title of a button as menus write it: "Next frame" is "Next Frame" there.
+fn in_menu(title: &str) -> SharedString {
+    let words = title.split(' ').map(|word| {
+        let (first, rest) = word.split_at(word.chars().next().map_or(0, char::len_utf8));
+        first.to_uppercase() + rest
+    });
+    words.collect::<Vec<_>>().join(" ").into()
 }
 
 /// Fills a menu with what can be done.

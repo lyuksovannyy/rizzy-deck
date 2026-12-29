@@ -1,6 +1,6 @@
 //! The bar over the picture. It goes when nobody needs it.
 
-use super::keys::hint;
+use super::keys::{hint, title_of};
 use super::menu::Act;
 use super::picture::Zoom;
 use super::playing::{NEXT, TURN};
@@ -192,11 +192,11 @@ impl ViewerView {
 
     fn buttons(
         &self,
-        all: [(&'static str, &'static str, &'static str, Act); 2],
+        all: [(&'static str, &'static str, Act); 2],
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
-        let button = |(id, sign, title, act)| {
-            let button = self.bar_button(id, sign, title, act, cx);
+        let button = |(id, sign, act)| {
+            let button = self.bar_button(id, sign, title_of(act), act, cx);
             button.into_any_element()
         };
         all.map(button).into()

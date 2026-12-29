@@ -14,7 +14,7 @@ pub mod timeline;
 mod versions;
 
 pub use self::files::FilesView;
-pub use self::player::keys::{Press, key_of};
+pub use self::player::keys::{Press, key_of, title_of};
 pub(crate) use self::player::press_for_file;
 pub use self::player::{Around, PlayerRequest, RecordingPlayer};
 use self::recordings::Recordings;

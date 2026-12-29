@@ -106,9 +106,9 @@ Arch does not start on Debian 13 or Ubuntu 24.04. The script says so, and instal
   AVIF and JPEG XL, the usual videos (MP4, MOV, MKV, WebM, AVI, MPEG, WMV, FLV) and sounds (MP3, WAV, FLAC, Ogg,
   Opus, M4A, AAC, AIFF, WMA). Zoom with the wheel or `+` and `-`, drag to move, `0` fits the picture and `1` shows it
   in full size, `[` and `]` turn it for the eye only, `F` fills the screen, and in an animation Space stops and `,`
-  and `.` go through its pictures. A video or a sound plays at once and has the keys of the player for recordings,
-  `L` begins it anew at its end, and a film with several sounds lets you choose one. None of this changes the file.
-  Delete moves it to the trash and shows the next one, F2 renames it, and Ctrl+Z takes back what you deleted, for as
+  and `.` go through its frames, as they do in a video. A video or a sound plays at once and has the keys of the
+  player for recordings, `L` begins it anew at its end, and a film with several sounds lets you choose one. Page Up,
+  Page Down and the menu go to the other files there. None of this changes the file. Delete moves it to the trash and shows the next one, F2 renames it, and Ctrl+Z takes back what you deleted, for as
   long as the window is open. A drive without a trash asks before a file is gone. The files of a recording are left
   alone. Open one with "Open File…" in the palette or on the page Media (Ctrl+O), "Open in Viewer" in the clipboard history
   (Ctrl+O), by dropping it on the viewer or the main window, or with `rizzy-deck open`; a right click has the rest.

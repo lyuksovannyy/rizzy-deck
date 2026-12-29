@@ -337,8 +337,8 @@ builtin_keys! {
     SKIP_FORWARD: Player, "Right", "Forward 5 s";
     NUDGE_BACK: Player, "Shift+Left", "Back 1 s";
     NUDGE_FORWARD: Player, "Shift+Right", "Forward 1 s";
-    PREVIOUS_PICTURE: Player, "Comma", "Previous picture";
-    NEXT_PICTURE: Player, "Period", "Next picture";
+    PREVIOUS_PICTURE: Player, "Comma", "Previous frame";
+    NEXT_PICTURE: Player, "Period", "Next frame";
     GO_TO_START: Player, "Home", "Go to the start";
     GO_TO_END: Player, "End", "Go to the end";
     PREVIOUS_MARK: Player, "P", "Previous mark";
@@ -416,8 +416,8 @@ builtin_keys! {
     PLAY_ANIMATION: Viewer, "Space", "Play or pause";
     FIRST_FILE: Viewer, "Home", "First file";
     LAST_FILE: Viewer, "End", "Last file";
-    PREVIOUS_FRAME: Viewer, "Comma", "Previous picture";
-    NEXT_FRAME: Viewer, "Period", "Next picture";
+    PREVIOUS_FRAME: Viewer, "Comma", "Previous frame";
+    NEXT_FRAME: Viewer, "Period", "Next frame";
     LOOP_ANIMATION: Viewer, "L", "Loop";
     ENLARGE_PICTURE: Viewer, "Equal", "Zoom in";
     ENLARGE_PICTURE_TOO: Viewer, "Shift+Equal", "Zoom in";
