@@ -7,6 +7,9 @@
 //! crates/deck-input/tests/nested.sh "$CARGO_TARGET_DIR/debug/examples/song_session" the-folder
 //! ```
 //!
+//! `env -u WAYLAND_DISPLAY` in front of the program makes it one of X11 in that session, and more than one screen
+//! comes from `DECK_TEST_KWIN="--output-count 2 --scale 1.25"`.
+//!
 //! No input device is made and no key is sent: clicks and keys are handed to the window inside of the process.
 //! It never runs on a desktop that somebody uses, as the pictures would be of their screen.
 
@@ -46,7 +49,7 @@ mod session {
     pub fn main() {
         let is = |name: &str, wanted: &str| std::env::var(name).is_ok_and(|value| value == wanted);
         assert!(
-            is("DECK_NESTED", "1") && is("WAYLAND_DISPLAY", "wayland-deck"),
+            is("DECK_NESTED", "1") && (is("WAYLAND_DISPLAY", "wayland-deck") || is_x11()),
             "run this through crates/deck-input/tests/nested.sh only"
         );
         let argument = std::env::args().nth(1).expect("a folder for the pictures");
@@ -54,6 +57,11 @@ mod session {
             "--other" => other(),
             folder => session(PathBuf::from(folder)),
         }
+    }
+
+    /// Without a Wayland of its own, it is a window of the X server in that session.
+    fn is_x11() -> bool {
+        std::env::var_os("WAYLAND_DISPLAY").is_none()
     }
 
     /// Another program.
@@ -214,6 +222,24 @@ mod session {
         look(capture, out.join("2-sources.png"), cx).await;
         act(|window, cx| window.press("escape", cx), cx);
 
+        if is_x11() {
+            // There the window manager would do it, with the real pointer.
+            for key in ["alt-right"; 12].into_iter().chain(["alt-down"; 40]) {
+                window
+                    .update(cx, |_, window, cx| window.press(key, cx))
+                    .unwrap();
+                cx.background_executor()
+                    .timer(Duration::from_millis(30))
+                    .await;
+            }
+            look(capture, out.join("2-dragged.png"), cx).await;
+        } else {
+            drag(window, capture, out, cx).await;
+        }
+        act(|window, cx| window.click("song-source", cx), cx);
+        look(capture, out.join("2-sources-below.png"), cx).await;
+        act(|window, cx| window.press("escape", cx), cx);
+
         // A program that starts takes the keyboard.
         let _other = Ended::start();
         cx.background_executor().timer(SETTLE).await;
@@ -245,6 +271,81 @@ mod session {
         act(|window, cx| window.press("escape", cx), cx);
         cx.background_executor().timer(SETTLE).await;
         tell("after Escape", cx);
+    }
+
+    fn pointer(window: AnyWindowHandle, event: PlatformInput, cx: &mut AsyncApp) {
+        let sent = window.update(cx, |_, window, cx| window.dispatch_event(event, cx));
+        sent.unwrap();
+    }
+
+    /// Drags the bar down to the lower edge as a mouse with 125 reports in a second would, and says how far behind
+    /// the pointer it is drawn.
+    async fn drag(window: AnyWindowHandle, capture: &Arc<Capture>, out: &Path, cx: &mut AsyncApp) {
+        const STEPS: usize = 125;
+        let status = |cx: &mut AsyncApp| {
+            let find = |window: &mut Window| window.try_find("song-status").map(|it| it.bounds());
+            window.update(cx, |_, window, _| find(window)).unwrap()
+        };
+        let from = status(cx).expect("the bar").center();
+        let way = point(px(300.0), px(560.0));
+        let at = |step: usize| from + way * (step as f32 / STEPS as f32);
+        let moved = |position| {
+            PlatformInput::MouseMove(MouseMoveEvent {
+                position,
+                pressed_button: Some(MouseButton::Left),
+                modifiers: Default::default(),
+            })
+        };
+        let down = MouseDownEvent {
+            position: from,
+            click_count: 1,
+            ..Default::default()
+        };
+        pointer(window, PlatformInput::MouseDown(down), cx);
+        let mut frames = Vec::new();
+        let mut last = Instant::now();
+        let mut shown = from;
+        let mut behind: Vec<f32> = Vec::new();
+        for step in 1..=STEPS {
+            pointer(window, moved(at(step)), cx);
+            cx.background_executor()
+                .timer(Duration::from_millis(8))
+                .await;
+            let now = status(cx).expect("the bar").center();
+            if now != shown {
+                frames.push(last.elapsed());
+                (last, shown) = (Instant::now(), now);
+            }
+            // Before it comes to the edge.
+            if step < STEPS * 7 / 10 {
+                behind.push((at(step).y - now.y).into());
+            }
+            // Taking a picture holds everything up, so it is not measured.
+            if step == STEPS * 7 / 10 {
+                let still = still(capture, cx).await;
+                save(&still, &out.join("2-dragged-half.png"));
+                last = Instant::now();
+            }
+        }
+        frames.sort();
+        println!(
+            "dragged: {} pictures, one after {:?} in the middle and {:?} at most",
+            frames.len(),
+            frames[frames.len() / 2],
+            frames[frames.len() - 1]
+        );
+        println!(
+            "the bar was {:.1} px behind the pointer at most, which goes {:.1} px in a report",
+            behind.iter().copied().fold(0.0, f32::max),
+            f32::from(way.y) / STEPS as f32
+        );
+        let up = MouseUpEvent {
+            position: at(STEPS),
+            click_count: 1,
+            ..Default::default()
+        };
+        pointer(window, PlatformInput::MouseUp(up), cx);
+        look(capture, out.join("2-dragged.png"), cx).await;
     }
 
     /// A made-up cover.

@@ -99,7 +99,7 @@ wayland-backend = { version = "0.3", features = ["client_system"] }
 wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "staging"] }
 # Asks the window manager to keep a window above the others; see src/system/native_window.rs.
-x11rb = "0.13"
+x11rb = { version = "0.13", features = ["randr"] }
 # Asks KWin for its version.
 zbus = "5.19"
 # GPUI makes the ids of Wayland displays from their names with it.
@@ -131,6 +131,7 @@ objc2-app-kit = { version = "0.3", features = [
     "NSImage",
     "NSImageRep",
     "NSResponder",
+    "NSScreen",
     "NSView",
     "NSWindow",
     "NSWorkspace",

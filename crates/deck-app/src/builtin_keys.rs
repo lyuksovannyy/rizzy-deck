@@ -550,6 +550,10 @@ builtin_keys! {
     LISTEN_AGAIN: Songs, "Mod+R", "Recognize a song", "songs.recognize";
     SONG_ACTIONS: Songs, "Mod+K", "Show actions";
     CLOSE_SONG: Songs, "Escape", "Close";
+    MOVE_SONG_WINDOW_LEFT: Songs, "Alt+Left", "Move the window";
+    MOVE_SONG_WINDOW_RIGHT: Songs, "Alt+Right", "Move the window";
+    MOVE_SONG_WINDOW_UP: Songs, "Alt+Up", "Move the window";
+    MOVE_SONG_WINDOW_DOWN: Songs, "Alt+Down", "Move the window";
     // On the page, where Mod+K opens the palette.
     SONG_PAGE_ACTIONS: Songs, "Mod+.", "Show actions";
     SEARCH_SONGS: Songs, "Mod+F", "Search";

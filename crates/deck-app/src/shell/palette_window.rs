@@ -54,6 +54,9 @@ pub(super) struct Popup {
     /// For a window that stays open and above the others when it loses the focus: the size, in design
     /// pixels, that it can grow to.
     pub stays: Option<(f32, f32)>,
+    /// For a window that the user can move. Where windows are layers, which nothing can move, it gets one as
+    /// large as the screen, and this tells its view to draw itself somewhere in it.
+    pub moves: Option<fn(&Root, &Window, &mut App)>,
 }
 
 impl Popup {
@@ -85,6 +88,7 @@ const PALETTE: Popup = Popup {
     slot: |shell| &mut shell.palette,
     build,
     stays: None,
+    moves: None,
 };
 
 /// Opens the palette unless it is open.
@@ -118,6 +122,10 @@ pub(super) fn show_popup(popup: Popup, cx: &mut App) {
     cx.spawn(async move |cx| {
         let kinds = cx.update(|cx| window_kinds(cx));
         for kind in kinds {
+            let kind = match popup.moves {
+                Some(_) => over_the_screen(kind),
+                None => kind,
+            };
             let opened = cx.update(|cx| open(popup, kind.clone(), cx)).await;
             match opened {
                 Ok(window) => {
@@ -349,6 +357,32 @@ pub(super) fn window_kinds(cx: &App) -> Vec<WindowKind> {
     vec![WindowKind::LayerShell(layer), WindowKind::Normal]
 }
 
+/// Makes a layer as large as what the panels leave free of the screen.
+#[cfg(target_os = "linux")]
+fn over_the_screen(kind: WindowKind) -> WindowKind {
+    use gpui_kit::layer_shell::{Anchor, LayerShellOptions};
+
+    match kind {
+        WindowKind::LayerShell(options) => WindowKind::LayerShell(LayerShellOptions {
+            anchor: Anchor::all(),
+            ..options
+        }),
+        kind => kind,
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn over_the_screen(kind: WindowKind) -> WindowKind {
+    kind
+}
+
+/// For tests, whose windows are never layers: a window that would be one over the whole screen is treated as
+/// such, on the pretended display.
+#[derive(Default)]
+pub struct PretendLayers;
+
+impl Global for PretendLayers {}
+
 /// The size of a window with this one of its content, in design pixels: with the shadow, and not larger than
 /// the display.
 fn outer_size(content: (f32, f32), cx: &App) -> Size<Pixels> {
@@ -362,13 +396,21 @@ fn open(popup: Popup, kind: WindowKind, cx: &mut App) -> Task<Result<WindowHandl
         let largest = WindowBounds::centered(None, outer_size(largest, cx), cx);
         bounds.origin.y = largest.get_bounds().origin.y;
     }
+    let is_layer = is_layer(&kind);
+    let is_pretended = cx.has_global::<PretendLayers>();
+    let ground = popup.moves.filter(|_| is_layer || is_pretended);
+    if ground.is_some() {
+        // Anchored to every edge and without a size of its own, it gets that of the screen.
+        let display = cx.primary_display().filter(|_| is_pretended);
+        bounds = display.map_or(Bounds::default(), |display| display.bounds());
+    }
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         titlebar: None,
         focus: true,
         show: true,
         kind,
-        is_movable: false,
+        is_movable: popup.moves.is_some(),
         is_resizable: false,
         is_minimizable: false,
         window_background: theme::window_background(cx),
@@ -376,12 +418,14 @@ fn open(popup: Popup, kind: WindowKind, cx: &mut App) -> Task<Result<WindowHandl
         window_decorations: Some(WindowDecorations::Client),
         ..Default::default()
     };
-    let is_layer = is_layer(&options.kind);
     cx.open_window(options, move |window, cx| {
         window.set_window_title(popup.title);
         native_window::round_corners(window, radius::PANEL);
         theme::follow_system(window);
         let root = (popup.build)(window, cx);
+        if let Some(ground) = ground {
+            root.update(cx, |root, cx| ground(root, window, cx));
+        }
         root.update(cx, |root, cx| {
             if is_layer {
                 theme::Frame::set_layer(root, cx);

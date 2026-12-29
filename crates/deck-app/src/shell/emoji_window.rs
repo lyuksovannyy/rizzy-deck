@@ -17,6 +17,7 @@ pub(super) const POPUP: Popup = Popup {
     slot: |shell| &mut shell.emoji,
     build,
     stays: None,
+    moves: None,
 };
 
 /// Opens the picker, or leads the open one to where `start` says.

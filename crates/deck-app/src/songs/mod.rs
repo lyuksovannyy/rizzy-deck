@@ -10,6 +10,8 @@
 
 pub(crate) mod actions;
 mod morph;
+mod moving;
+mod place;
 mod render;
 mod source;
 mod view;

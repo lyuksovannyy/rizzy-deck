@@ -20,7 +20,8 @@
 //! | Windows | yes, a topmost window. A game in exclusive full screen covers it. Not run yet |
 //! | macOS | yes, a panel on the level of popups, on every space. Not run yet |
 //!
-//! It cannot be moved, as a layer has no way for that.
+//! It is moved with the mouse or with Alt and the arrow keys, and opens where it was the last time on that screen.
+//! How that is done on each system is in `songs::place`.
 
 use super::palette_window::{self, Popup};
 use super::{Shell, Slot};
@@ -37,7 +38,15 @@ pub(super) const POPUP: Popup = Popup {
     slot: |shell| &mut shell.songs,
     build,
     stays: Some(songs::CARD),
+    moves: Some(put_on_layer),
 };
+
+/// See [`Popup::moves`].
+fn put_on_layer(root: &Root, window: &Window, cx: &mut App) {
+    if let Ok(view) = root.view().clone().downcast::<SongView>() {
+        view.update(cx, |view, cx| view.put_on_layer(root, window, cx));
+    }
+}
 
 /// Opens the window unless it is open. It shows whatever is going on.
 pub fn show_songs(cx: &mut App) {
@@ -78,7 +87,10 @@ fn build(window: &mut Window, cx: &mut App) -> Entity<Root> {
         SongEvent::ListenAgain => {}
     })
     .detach();
-    view.update(cx, |view, cx| view.focus(window, cx));
+    view.update(cx, |view, cx| {
+        view.focus(window, cx);
+        view.open_in_place(window, cx);
+    });
     if *view.read(cx).state() == SongState::Idle {
         // Given up while it was opening, and it goes as soon as it is there.
         cx.defer(hide);

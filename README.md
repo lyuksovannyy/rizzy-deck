@@ -152,7 +152,9 @@ Arch does not start on Debian 13 or Ubuntu 24.04. The script says so, and instal
   title, artist, album, year and cover, and open the song in Spotify, SoundCloud, YouTube Music, YouTube, Apple
   Music or Deezer. More sites can be switched on, and your own added, in the settings. The page Songs keeps what was
   recognized. The window is a small bar while it listens and grows into the result; it stays above the other
-  windows until you close it. Shazam does not offer this to other programs, so the app asks you before the first time; see
+  windows until you close it. Drag it anywhere, or move it with Alt and the arrow keys: it opens there again on that
+  screen (not on GNOME, which does not tell where windows are), and a double click on its top puts it back to the
+  middle. Shazam does not offer this to other programs, so the app asks you before the first time; see
   [Recognizing songs](#recognizing-songs).
 - **Mixer**: channels from devices, applications and the soundboard, with separate volumes for what you hear
   and what others hear. What you hear, what the stream gets and what calls get stand at the left of the

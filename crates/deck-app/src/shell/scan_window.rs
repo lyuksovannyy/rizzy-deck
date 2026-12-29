@@ -21,6 +21,7 @@ pub(super) const POPUP: Popup = Popup {
     slot: |shell| &mut shell.scan,
     build,
     stays: None,
+    moves: None,
 };
 
 /// What waits for the window that is opening.
