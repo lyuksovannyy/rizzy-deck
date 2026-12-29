@@ -18,6 +18,7 @@ mod panel;
 pub(super) mod save;
 pub(super) mod tools;
 
+use super::animation::Playing;
 use super::menu::Act;
 use super::picture::{Placement, size_of};
 use super::{LONG_NOTE, State, ViewerView, bring_to_front};
@@ -50,6 +51,8 @@ const QUICK: u64 = 4_000_000;
 
 /// Why a file that a newer version of the application has edited is left alone.
 pub(super) const OF_NEWER: &str = "A newer version of the app has edited this file.";
+/// Why pictures that move are left alone.
+const OTHER_ANIMATION: &str = "Of the pictures that move, only GIFs can be edited.";
 const ELSEWHERE: &str = "This file is being edited in another window.";
 
 /// Something the user does while editing.
@@ -72,6 +75,8 @@ pub enum EditAct {
     Undo,
     Redo,
     Save(save::SaveAct),
+    /// Asks where a film of the GIF goes, in place of a new GIF.
+    AsFilm,
     /// Gives up the save that goes on, of a video or a sound.
     StopSaving,
 }
@@ -369,7 +374,7 @@ impl NotBegun {
         match self {
             Self::Because(why) => why.clone(),
             Self::Edit(EditError::TooLarge { width, height }) => too_large((*width, *height)),
-            Self::Edit(EditError::Moves) => "Pictures that move can't be edited yet.".to_owned(),
+            Self::Edit(EditError::Moves) => OTHER_ANIMATION.to_owned(),
             Self::File(error) => {
                 let why = sentence(&error.to_string());
                 format!("The file can't be edited. {why}")
@@ -572,11 +577,18 @@ impl Global for Editors {}
 impl ViewerView {
     /// Why the current picture cannot be edited, if somebody would expect that. `Err` if nobody would.
     pub(super) fn why_not_edit(&self) -> Result<Option<String>, ()> {
-        let is_still = matches!(self.state, State::Picture) && self.playing.is_none();
+        let playing = self.playing.as_ref().filter(|playing| playing.moves());
+        let is_still = matches!(self.state, State::Picture) && playing.is_none();
         let shown = self.shown.as_ref().filter(|_| is_still);
         let is_clip = matches!(self.state, State::Clip) && self.clip.is_some();
-        if shown.is_none() && !is_clip {
+        if shown.is_none() && !is_clip && playing.is_none() {
             return Err(());
+        }
+        if playing.is_some_and(|playing| !playing.is_gif()) {
+            return Ok(Some(OTHER_ANIMATION.to_owned()));
+        }
+        if playing.is_some() && self.file().is_none() {
+            return Ok(Some("Only a GIF in a file can be edited.".to_owned()));
         }
         if let Some(why) = self.why_not_touch() {
             return Ok(Some(why.to_owned()));
@@ -660,7 +672,8 @@ impl ViewerView {
                 error => not_edited(&error),
             })
         });
-        let is_clip = self.clip.is_some();
+        // A GIF is changed as a video is.
+        let is_clip = self.clip.is_some() || self.playing.as_ref().is_some_and(Playing::moves);
         let halt = Halt::default();
         let stops = StopsReading(halt.clone());
         let work = cx.spawn(async move |this, cx| {
@@ -1011,7 +1024,7 @@ impl ViewerView {
             EditAct::Undo => self.step(true, cx),
             EditAct::Redo => self.step(false, cx),
             EditAct::Save(act) => self.save_with(act, window, cx),
-            EditAct::StopSaving => {}
+            EditAct::StopSaving | EditAct::AsFilm => {}
         }
     }
 

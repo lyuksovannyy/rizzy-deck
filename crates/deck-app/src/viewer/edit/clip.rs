@@ -1,10 +1,11 @@
-//! Editing a video or a sound: the [player of the recordings](RecordingPlayer) has the timeline and everything that can
+//! Editing a video, a sound or a GIF: the [player of the recordings](RecordingPlayer) has the timeline and everything that can
 //! be changed. This begins and ends it, writes down what is not saved, and saves.
+//!
+//! A GIF is on the stage as a picture that moves until it is edited, and again after that.
 //!
 //! As with a picture, the changes count from the original, which is played while a version of it is edited.
 
 use super::super::menu::{Act, Offer};
-use super::super::playing::Clip;
 use super::super::{LONG_NOTE, ViewerView};
 use super::save::{SaveAct, SaveOffer, lines};
 use super::{Began, EditAct, Keeper, Pending};
@@ -12,22 +13,25 @@ use crate::bridge;
 use crate::pages::media::{Press, RecordingPlayer, key_of as key_of_player, precise};
 use crate::services::viewer::png_of_video;
 use crate::services::{
-    ClipEnd, ClipJob, ClipTo, Export, ExportId, ExportState, Level, NotSaved, Notice, Services,
-    ViewerSettings, sentence,
+    ClipEnd, ClipJob, ClipTo, Export, ExportId, ExportState, Level, NotSaved, Notice,
+    PlaybackError, Services, ViewerSettings, sentence,
 };
 use crate::shell;
 use crate::theme::{ActiveTokens as _, text, u};
-use crate::ui::{Segmented, confirm, percent};
+use crate::ui::{Named as _, Segmented, confirm, percent};
 use deck_media::kind::Kind;
 use deck_media::save::{SaveError, save_elsewhere, write_beside};
 use deck_media::write::SaveChoice;
 use deck_media::{AnyPath, ContentId, FileEdit, Source, names};
+use deck_recorder::RecorderError;
 use deck_recorder::takes::{About, ClipFormat, Edit, FileLoss, SaveProgress};
-use gpui_kit::component::WindowExt as _;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::{Sizable as _, WindowExt as _};
 use gpui_kit::*;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 const IS_SAVING: &str = "Wait until the last save is finished";
 const NOTHING: &str = "Nothing is changed";
@@ -148,10 +152,11 @@ impl ViewerView {
     }
 
     pub(super) fn start_editing_clip(&mut self, begun: ClipBegun, cx: &mut Context<Self>) {
-        let Some(Clip { kind, player, .. }) = &self.clip else {
-            return;
+        let kind = match &self.clip {
+            Some(clip) => clip.kind,
+            None if self.playing.is_some() => Kind::Animation,
+            None => return,
         };
-        let (kind, mut player) = (*kind, player.clone());
         let ClipBegun {
             original,
             content,
@@ -165,16 +170,24 @@ impl ViewerView {
         let quarters = turn.map_or(0, |turn| i32::from(u8::from(turn)));
         self.turns
             .retain(|(source, _)| Some(source) != current.as_ref());
-        if is_original {
-            player.update(cx, |player, cx| {
-                player.set_turn(deck_media::Turn::NONE, cx);
-            });
-        } else {
-            // The changes count from the original, which is another file than the one that was played.
-            self.clip = Some(self.play_file(original.clone(), kind, deck_media::Turn::NONE, cx));
-            if let Some(clip) = &self.clip {
-                player = clip.player.clone();
+        let old = self.clip.as_ref().filter(|_| is_original);
+        let player = match old {
+            Some(clip) => {
+                let player = clip.player.clone();
+                player.update(cx, |player, cx| {
+                    player.set_turn(deck_media::Turn::NONE, cx);
+                });
+                player
             }
+            None => {
+                // The changes count from the original, which is another file than the one that was played.
+                let clip = self.play_file(original.clone(), kind, deck_media::Turn::NONE, cx);
+                self.clip.insert(clip).player.clone()
+            }
+        };
+        // A GIF stands still until the player has it.
+        if let Some(playing) = &mut self.playing {
+            playing.hold();
         }
         let services = Services::global(cx).clone();
         let events = services.exports.events();
@@ -203,7 +216,7 @@ impl ViewerView {
         self.has_list = false;
         player.update(cx, |player, cx| {
             player.edit_file(began.edit, began.kept, cx);
-            if quarters != 0 && kind == Kind::Video {
+            if quarters != 0 && kind != Kind::Sound {
                 player.turn_file(quarters, cx);
             }
         });
@@ -259,7 +272,7 @@ impl ViewerView {
         let result = editing.result.take();
         match (result, &self.clip) {
             (Some(file), _) => self.show_beside(Source::File(file).into(), cx),
-            (None, Some(clip)) if is_original => {
+            (None, Some(clip)) if is_original && clip.kind != Kind::Animation => {
                 clip.player.update(cx, RecordingPlayer::stop_editing_file);
             }
             _ => {
@@ -269,6 +282,16 @@ impl ViewerView {
             }
         }
         self.look_again(cx);
+    }
+
+    /// The player cannot have the GIF, which can still be looked at.
+    pub(in super::super) fn gif_not_edited(&mut self, words: String, cx: &mut Context<Self>) {
+        let Some(current) = self.current.clone() else {
+            return;
+        };
+        // What was changed is kept when what is edited is dropped.
+        self.go_to(current, cx);
+        self.say_for(words, LONG_NOTE, cx);
     }
 
     /// What is changed about a video or a sound, for tests.
@@ -293,6 +316,7 @@ impl ViewerView {
             EditAct::Flip => return player.update(cx, |player, cx| player.flip_file(cx)),
             EditAct::Save(act) => return self.save_clip_with(act, window, cx),
             EditAct::StopSaving => return self.stop_saving_clip(cx),
+            EditAct::AsFilm => return self.ask_how_clip(Some(ClipFormat::Mp4), window, cx),
             // These are about pictures.
             EditAct::Apply
             | EditAct::Cancel
@@ -346,10 +370,11 @@ impl ViewerView {
                 of_editor("Flip", EditAct::Flip),
             ]);
         }
-        groups.push(vec![
-            of_player(play, Press::Play),
-            of_player("Mute", Press::Mute).on(player.is_muted()),
-        ]);
+        let mut plays = vec![of_player(play, Press::Play)];
+        if !player.is_gif() {
+            plays.push(of_player("Mute", Press::Mute).on(player.is_muted()));
+        }
+        groups.push(plays);
         let mut about = Vec::new();
         if has_video {
             about.push(Offer::new("Copy", Act::Copy));
@@ -436,7 +461,7 @@ impl ViewerView {
         };
         match act {
             SaveAct::Version => self.save_clip_to(ClipTo::Version, format, window, cx),
-            SaveAct::Elsewhere => self.ask_how_clip(window, cx),
+            SaveAct::Elsewhere => self.ask_how_clip(None, window, cx),
             SaveAct::InPlace => {
                 let about = self.clip_player().map(|it| it.read(cx).about().clone());
                 let lost = lost_words(&about.unwrap_or_default(), format);
@@ -717,7 +742,13 @@ impl ViewerView {
 
     // Somewhere else
 
-    fn ask_how_clip(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Asks for the format, beginning with `wanted`.
+    fn ask_how_clip(
+        &mut self,
+        wanted: Option<ClipFormat>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(format) = self.format_of_version(cx) else {
             return;
         };
@@ -727,6 +758,7 @@ impl ViewerView {
         let player = player.read(cx);
         let formats = match format {
             ClipFormat::Sound(_) => ClipFormat::SOUNDS.to_vec(),
+            ClipFormat::Gif => ClipFormat::GIFS.to_vec(),
             _ => ClipFormat::FILMS.to_vec(),
         };
         // An Ogg file goes on as Opus, which is what is in it.
@@ -734,9 +766,10 @@ impl ViewerView {
             true => format,
             false => formats[2.min(formats.len() - 1)],
         };
+        let format = wanted.unwrap_or(format);
         let form = SaveClipAs {
             about: player.about().clone(),
-            length: precise(player.new_length()),
+            length: player.new_length(),
             formats,
             format,
         };
@@ -872,7 +905,11 @@ impl ViewerView {
     // Drawing
 
     /// The time with the ends of what is kept, and everything that is changed, below the video.
-    pub(in super::super) fn render_clip_editor(&self, cx: &App) -> Vec<AnyElement> {
+    pub(in super::super) fn render_clip_editor(
+        &self,
+        view: &Entity<Self>,
+        cx: &App,
+    ) -> Vec<AnyElement> {
         let Some(player) = self.clip_player() else {
             return Vec::new();
         };
@@ -884,8 +921,33 @@ impl ViewerView {
         {
             advice.extend(other_format(&editing.original, format));
             advice.extend(lost_words(player.about(), format));
+            if format == ClipFormat::Gif && player.about().is_see_through {
+                advice.push(SEE_THROUGH.to_owned());
+            }
         }
         let advice = (!advice.is_empty()).then(|| lines("clip-advice", &advice, cx));
+        let is_long = player.is_gif() && player.new_length() > LONG_GIF;
+        let film = is_long.then(|| {
+            let view = view.clone();
+            let button = Button::new("use-mp4")
+                .ghost()
+                .small()
+                .named("Use MP4")
+                .tooltip("Save it as an MP4 file")
+                .on_click(move |_, window, cx| {
+                    view.update(cx, |view, cx| {
+                        view.focus.focus(window, cx);
+                        view.perform(Act::Editor(EditAct::AsFilm), window, cx);
+                    });
+                });
+            let words = lines("long-gif", &[TOO_LONG.to_owned()], cx);
+            div()
+                .flex()
+                .items_center()
+                .gap(u(8.0))
+                .child(words)
+                .child(button)
+        });
         let below = div()
             .flex_none()
             .w_full()
@@ -897,7 +959,8 @@ impl ViewerView {
             .border_t_1()
             .border_color(tokens.separator)
             .child(player.transport_view())
-            .children(advice);
+            .children(advice)
+            .children(film);
         // Its height is a part of that of the window, so nothing may be around it.
         let panel = player.panel_view();
         let below = below.into_any_element();
@@ -913,7 +976,13 @@ impl ViewerView {
             None => name,
         };
         let player = self.clip_player()?;
-        Some((name, precise(player.read(cx).new_length())))
+        let player = player.read(cx);
+        let length = precise(player.new_length());
+        let about = match player.new_gif_size() {
+            Some(size) => format!("{length}, {} \u{d7} {}", size.width, size.height),
+            None => length,
+        };
+        Some((name, about))
     }
 
     /// Whether the file that is edited is being replaced, for tests.
@@ -926,6 +995,23 @@ impl ViewerView {
 /// What is said about a file of which something could not be read.
 const DAMAGED: &str = "The original is damaged, so a part of it is missing.";
 
+/// Why a GIF cannot be edited, although it is seen.
+pub(in super::super) fn no_gif(error: &PlaybackError) -> String {
+    match error {
+        PlaybackError::Recorder(RecorderError::FfmpegMissing { hint }) => {
+            format!("Editing a GIF needs ffmpeg. {hint}")
+        }
+        error => format!("The GIF can't be edited. {}", sentence(&error.to_string())),
+    }
+}
+
+/// What is said about a GIF that is transparent somewhere, below the player and before a film is made of it.
+const SEE_THROUGH: &str = "What is transparent looks white here. It stays transparent in the file.";
+const NOT_SEE_THROUGH: &str = "What is transparent becomes white.";
+/// A longer GIF is better a film.
+const LONG_GIF: Duration = Duration::from_secs(15);
+const TOO_LONG: &str = "A GIF this long gets very large. MP4 is much smaller.";
+
 fn stem_of(file: &Path) -> String {
     let stem = file.file_stem().unwrap_or_default();
     stem.to_string_lossy().into_owned()
@@ -934,7 +1020,7 @@ fn stem_of(file: &Path) -> String {
 /// The question in which format a copy is saved.
 struct SaveClipAs {
     about: About,
-    length: String,
+    length: Duration,
     formats: Vec<ClipFormat>,
     format: ClipFormat,
 }
@@ -960,7 +1046,12 @@ impl Render for SaveClipAs {
             }
         });
         let mut advice = lost_words(&self.about, self.format);
-        if !matches!(self.format, ClipFormat::Sound(_)) {
+        if self.about.is_gif {
+            advice.extend(match self.format {
+                ClipFormat::Gif => (self.length > LONG_GIF).then(|| TOO_LONG.to_owned()),
+                _ => (self.about.is_see_through).then(|| NOT_SEE_THROUGH.to_owned()),
+            });
+        } else if !matches!(self.format, ClipFormat::Sound(_)) {
             advice.push("Where it was filmed is removed.".to_owned());
         }
         let advice = (!advice.is_empty()).then(|| lines("save-advice", &advice, cx));
@@ -972,7 +1063,7 @@ impl Render for SaveClipAs {
             .child(row("Format", format.into_any_element()))
             .child(row(
                 "Length",
-                div().child(self.length.clone()).into_any_element(),
+                div().child(precise(self.length)).into_any_element(),
             ))
             .children(advice)
     }

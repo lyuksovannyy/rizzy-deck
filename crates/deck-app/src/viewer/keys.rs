@@ -23,8 +23,6 @@ pub enum When {
     EditingClip,
     /// While something stands still.
     Still,
-    /// While something is looked at or played that can be edited.
-    Standing,
     /// While a picture is shown, whether or not it moves, or is edited.
     Picture,
     /// While a picture moves.
@@ -43,7 +41,6 @@ impl When {
             Self::Viewing => !matches!(now, Self::Editing | Self::EditingClip),
             Self::Looking => matches!(now, Self::Still | Self::Animation),
             Self::Picture => !matches!(now, Self::Clip | Self::EditingClip),
-            Self::Standing => matches!(now, Self::Still | Self::Clip),
             Self::Moving => matches!(now, Self::Animation | Self::Clip | Self::EditingClip),
             Self::Still | Self::Animation | Self::Clip | Self::Editing | Self::EditingClip => {
                 self == now
@@ -86,7 +83,7 @@ pub const KEYS: &[(&BuiltinKey, When, Act)] = &[
     (&all::UNDO_SHOWN, When::Viewing, Act::Undo),
     (&all::CLOSE_VIEWER, When::Always, Act::Close),
     (&all::LEAVE_VIEWER, When::Always, Act::Back),
-    (&all::EDIT_PICTURE, When::Standing, Act::Edit),
+    (&all::EDIT_PICTURE, When::Viewing, Act::Edit),
     (&all::CROP_CLIP, When::EditingClip, Act::Editor(EditAct::Crop)),
     (&all::CROP_PICTURE, When::Editing, Act::Editor(EditAct::Crop)),
     (&all::APPLY_CROP, When::Editing, Act::Editor(EditAct::Apply)),

@@ -1,4 +1,4 @@
-//! Editing videos and sounds in the viewer, with files, a trash and stand-ins for ffmpeg of the test.
+//! Editing videos, sounds and GIFs in the viewer, with files, a trash and stand-ins for ffmpeg of the test.
 
 #[path = "support/editor.rs"]
 mod editor;
@@ -8,12 +8,14 @@ mod menu;
 mod support;
 
 use deck_media::FileEdit;
+use deck_recorder::FrameRate;
 use deck_recorder::takes::fake::FakeFile;
-use deck_recorder::takes::{About, Edit, FILE, WriteAsk};
+use deck_recorder::takes::{About, Edit, FILE, PictureInfo, WriteAsk};
 use gpui_kit::test::{TestEventExt as _, TestQueryExt as _, TestWindowExt as _};
-use gpui_kit::{MouseButton, TestAppContext};
+use gpui_kit::{App, MouseButton, TestAppContext};
 use menu::Menus;
 use rizzy_deck::mod_key;
+use rizzy_deck::viewer::ViewerView;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use support::*;
@@ -462,4 +464,162 @@ fn a_sound_is_added_to_the_soundboard(cx: &mut TestAppContext) {
     });
     // The file stays where it is.
     assert_eq!(stage.names(), ["Horn.wav"]);
+}
+
+/// What the player is told about a GIF with ten pictures per second.
+fn moving(seconds: u64) -> FakeFile {
+    let mut file = FakeFile::video(40, 30);
+    file.picture = file.picture.map(|picture| PictureInfo {
+        fps: FrameRate::new(10, 1),
+        ..picture
+    });
+    file.end = Duration::from_secs(seconds);
+    file.about = About {
+        is_gif: true,
+        is_see_through: true,
+        ..About::default()
+    };
+    file
+}
+
+/// The sizes of the pictures of a GIF, the red of their first pixels, and how long they are seen.
+fn pictures_of(file: &Path) -> Vec<((u32, u32), u8, u32)> {
+    use image::AnimationDecoder as _;
+    let data = std::io::BufReader::new(std::fs::File::open(file).unwrap());
+    let frames = image::codecs::gif::GifDecoder::new(data).unwrap();
+    let frames = frames.into_frames().map(Result::unwrap);
+    let about = |frame: image::Frame| {
+        let picture = frame.buffer();
+        let red = picture.get_pixel(0, 0).0[0];
+        let time = frame.delay().numer_denom_ms();
+        (picture.dimensions(), red, time.0 / time.1)
+    };
+    frames.map(about).collect()
+}
+
+impl Stage<'_> {
+    fn gif(&self, name: &str, times: &[u32]) -> PathBuf {
+        let file = self.file(name, &gif(times));
+        let seconds = times.iter().sum::<u32>() / 1000;
+        self.app.media.add(file.clone(), moving(seconds.into()));
+        file
+    }
+
+    fn gif_editor(&mut self, file: &Path) -> Viewer {
+        let viewer = self.open(&[file.to_owned()]);
+        let room = gpui_kit::size(gpui_kit::px(1000.0), gpui_kit::px(900.0));
+        self.cx.simulate_window_resize(viewer.1, room);
+        self.until_moving(&viewer);
+        self.edit(&viewer);
+        self.until_loaded(&viewer);
+        viewer
+    }
+
+    /// The GIF is on the stage as a picture that moves.
+    fn until_moving(&mut self, viewer: &Viewer) {
+        self.until("a picture that moves", |cx| {
+            let view = |view: &ViewerView, _: &App| view.playing().is_some() && !view.is_editing();
+            viewer.0.read_with(cx, view)
+        });
+        self.until_known(viewer);
+    }
+}
+
+#[gpui_kit::test]
+fn a_gif_is_trimmed_turned_and_made_smaller(cx: &mut TestAppContext) {
+    let mut stage = Stage::new(cx);
+    let file = stage.gif("moves.gif", &[1000, 300, 1700, 1000]);
+    let before = std::fs::read(&file).unwrap();
+    let viewer = stage.gif_editor(&file);
+    let advice = stage.says(&viewer, "clip-advice").unwrap();
+    assert!(
+        advice.contains("It stays transparent in the file."),
+        "{advice}"
+    );
+    let menus = Menus(viewer.1);
+    menus.right_click(stage.cx, "stage");
+    let offers = menus.items(stage.cx);
+    assert!(!offers.contains(&"Mute".to_owned()));
+    for there in ["Start Here", "Add Text", "Crop", "Turn Left", "Save as v2"] {
+        assert!(offers.contains(&there.to_owned()), "{there}: {offers:?}");
+    }
+    stage.press(&viewer, "escape");
+    // It has no light, no fades and no sounds.
+    stage.press(&viewer, "c");
+    stage.act(viewer.1, |window, _| {
+        assert!(window.try_find("value-size").is_some());
+        for not in ["value-brightness", "value-blur", "value-fadein"] {
+            assert!(window.try_find(not).is_none(), "{not}");
+        }
+    });
+    stage.go_to(&viewer, 1);
+    stage.press(&viewer, "i");
+    stage.press(&viewer, "]");
+    let size = stage.says(&viewer, "edited-size").unwrap();
+    assert_eq!(size, "0:03.00, 30 × 40");
+    stage.press(&viewer, mod_key!("s"));
+    stage.until_said(&viewer, "Saved “moves v2.gif”");
+    let version = stage.path("moves v2.gif");
+    let side = (30, 40);
+    let wanted = [(side, 60, 300), (side, 120, 1700), (side, 180, 1000)];
+    assert_eq!(pictures_of(&version), wanted);
+    assert_eq!(std::fs::read(&file).unwrap(), before);
+    assert!(stage.asked().is_empty(), "without ffmpeg");
+
+    // It moves on the stage again, and the version is edited from the original.
+    stage.app.media.add(version.clone(), moving(3));
+    stage.press(&viewer, "escape");
+    stage.until_named(&viewer, "moves v2.gif");
+    stage.until_moving(&viewer);
+    stage.edit(&viewer);
+    stage.until_loaded(&viewer);
+    let edit = stage.clip(&viewer);
+    assert_eq!((edit.start_ms, edit.track(FILE).turn), (1000, 1));
+    stage.press(&viewer, "x");
+    let menus = Menus(viewer.1);
+    menus.take(stage.cx, "stage", "Replace “moves v2.gif”");
+    stage.until_moving(&viewer);
+    assert_eq!(pictures_of(&version).len(), 4);
+    assert_eq!(stage.app.trash.contents().len(), 1);
+}
+
+#[gpui_kit::test]
+fn a_long_gif_is_better_a_film(cx: &mut TestAppContext) {
+    let mut stage = Stage::new(cx);
+    let short = stage.gif("short.gif", &[1000, 1000]);
+    let viewer = stage.gif_editor(&short);
+    assert_eq!(stage.says(&viewer, "long-gif"), None);
+    let file = stage.gif("long.gif", &[8000, 8000, 8000]);
+    let viewer = stage.gif_editor(&file);
+    let words = stage.says(&viewer, "long-gif").unwrap();
+    assert_eq!(
+        words,
+        "A GIF this long gets very large. MP4 is much smaller."
+    );
+    stage.click(&viewer, "use-mp4");
+    stage.until_asked(&viewer, "save-format");
+    let advice = stage.says(&viewer, "save-advice").unwrap();
+    assert_eq!(advice, "What is transparent becomes white.");
+    stage.click(&viewer, "ok");
+    stage.until("the dialog", |cx| cx.did_prompt_for_new_path());
+    let copy = stage.path("film");
+    stage.cx.simulate_new_path_selection(|_| Some(copy));
+    stage.until_said(&viewer, "Saved “film.mp4”");
+    assert_eq!(stage.asked().len(), 1);
+}
+
+#[gpui_kit::test]
+fn a_gif_that_the_player_cannot_have_is_still_seen(cx: &mut TestAppContext) {
+    let mut stage = Stage::new(cx);
+    let file = stage.gif("moves.gif", &[1000, 1000]);
+    let broken = FakeFile {
+        broken: Some("it has the wrong end".into()),
+        ..moving(2)
+    };
+    stage.app.media.add(file.clone(), broken);
+    let viewer = stage.open(&[file]);
+    stage.until_moving(&viewer);
+    stage.press(&viewer, "e");
+    stage.until_said(&viewer, "The GIF can't be edited.");
+    stage.until_moving(&viewer);
 }

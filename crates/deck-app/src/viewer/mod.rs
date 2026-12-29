@@ -1406,7 +1406,7 @@ impl Render for ViewerView {
             });
         }
         let stage = self.render_stage(window, cx).into_any_element();
-        let below = self.render_clip_editor(cx);
+        let below = self.render_clip_editor(&cx.entity(), cx);
         let is_editing = self.is_editing();
         let panel = match self.render_edit_panel(window, cx) {
             Some(panel) => Some(panel),

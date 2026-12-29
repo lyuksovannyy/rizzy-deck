@@ -487,11 +487,15 @@ fn other_changes_that_were_not_saved_are_one_step_back(cx: &mut TestAppContext) 
 #[gpui_kit::test]
 fn what_cannot_be_edited_says_why(cx: &mut TestAppContext) {
     let mut stage = Stage::new(cx);
-    let gif = stage.file("moves.gif", &gif(&[50, 50]));
-    let viewer = stage.open(&[gif]);
-    assert_eq!(stage.says(&viewer, "edit-picture"), None);
+    let moves = stage.file("moves.webp", &webp());
+    let viewer = stage.open(&[moves]);
+    stage.until_known(&viewer);
+    assert!(!stage.is_on(&viewer, "edit-picture"));
     stage.press(&viewer, "e");
-    assert!(!viewer.0.read_with(stage.cx, |view, _| view.is_editing()));
+    stage.until_said(
+        &viewer,
+        "Of the pictures that move, only GIFs can be edited.",
+    );
 
     let folder = stage.folder.path().join("recordings/2026-12-26 13-52-51");
     std::fs::create_dir_all(&folder).unwrap();

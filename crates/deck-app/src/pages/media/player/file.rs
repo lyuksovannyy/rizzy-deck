@@ -16,7 +16,7 @@ use crate::viewer::loop_hint;
 use deck_core::flume;
 use deck_media::Turn;
 use deck_recorder::takes::{
-    About, Edit, EditedVideo, FILE, Halt, PictureAsk, ProblemWith, StageRect, TrackView,
+    About, Edit, EditedVideo, FILE, Halt, PictureAsk, ProblemWith, StageRect, TrackView, gif_size,
 };
 use deck_recorder::{CanvasSize, FrameRate};
 use gpui_kit::base::TestSupportExt as _;
@@ -237,8 +237,22 @@ impl RecordingPlayer {
             has_subtitles: false,
             has_chapters: false,
             is_rough: false,
+            is_gif: false,
+            is_see_through: false,
         };
         self.file().map_or(NOTHING, |playing| &playing.about)
+    }
+
+    /// Whether it is a GIF, which has less to change than a video.
+    pub fn is_gif(&self) -> bool {
+        self.about().is_gif
+    }
+
+    /// The size that a GIF gets with the changes. `None` for everything else, and as long as it is not known.
+    pub fn new_gif_size(&self) -> Option<CanvasSize> {
+        let part = self.take.as_ref()?.tiles.first()?.parts.first()?;
+        let picture = part.picture.filter(|_| self.is_gif())?;
+        Some(gif_size(&self.edit, picture))
     }
 
     /// Why nothing of the video is seen, although the file was read.

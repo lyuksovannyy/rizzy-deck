@@ -4,12 +4,13 @@
 //! What was there before stays until there is a picture, as with pictures. A video begins at once, and pauses while
 //! nobody can see the window. A sound goes on.
 
+use super::edit::clip::no_gif;
 use super::edit::save::SaveAct;
 use super::menu::{Act, Goal};
 use super::{State, ViewerView};
 use crate::pages::media::{Around, PlayerRequest, Press, RecordingPlayer};
-use crate::services::Services;
 use crate::services::viewer::{ViewError, png_of_video};
+use crate::services::{Services, sentence};
 use crate::theme::{ActiveTokens as _, text, u};
 use crate::ui::icon;
 use deck_media::kind::Kind;
@@ -33,7 +34,7 @@ pub(super) struct Clip {
 impl Clip {
     /// Whether there is something to see.
     pub fn has_video(&self, cx: &App) -> bool {
-        self.kind == Kind::Video && !self.player.read(cx).is_only_sound()
+        self.kind != Kind::Sound && !self.player.read(cx).is_only_sound()
     }
 }
 
@@ -67,12 +68,16 @@ impl ViewerView {
             let around = view.update(cx, |view, cx| view.buttons_around(has_video, cx));
             around.unwrap_or_default()
         });
-        let how = (turn, self.loops);
+        // As it does while it is looked at.
+        let how = (turn, self.loops || kind == Kind::Animation);
         let focus = self.focus.clone();
         let player = cx.new(|cx| RecordingPlayer::of_file(services, file, how, focus, around, cx));
         let events = [
             cx.observe(&player, |this, _, cx| this.follow_clip(cx)),
             cx.subscribe(&player, move |this, _, request, cx| match request {
+                PlayerRequest::Failed(error) if kind == Kind::Animation => {
+                    this.gif_not_edited(no_gif(error), cx);
+                }
                 PlayerRequest::Failed(error) => {
                     // What was changed is kept when this is dropped.
                     this.clip_editing = None;
@@ -102,17 +107,24 @@ impl ViewerView {
         let Some(clip) = &self.clip else {
             return;
         };
-        self.loops = clip.player.read(cx).is_looping();
+        if clip.kind != Kind::Animation {
+            self.loops = clip.player.read(cx).is_looping();
+        }
         self.follow_clip_edit(cx);
         let Some(clip) = &self.clip else {
             return;
         };
         let player = clip.player.read(cx);
         if let Some(why) = player.why_no_picture() {
+            if clip.kind == Kind::Animation {
+                let why = sentence(&why);
+                return self.gif_not_edited(format!("The GIF can't be edited. {why}"), cx);
+            }
             return self.fail(Arc::new(ViewError::NoPictures(why)), cx);
         }
         if player.has_begun() && !matches!(self.state, State::Clip) {
             self.state = State::Clip;
+            self.playing = None;
             self.shown = None;
             self.late = None;
         }
@@ -133,7 +145,7 @@ impl ViewerView {
                     }
                 });
             }
-        } else if clip.kind == Kind::Video {
+        } else if clip.kind != Kind::Sound {
             clip.waits |= clip.player.update(cx, RecordingPlayer::pause);
         }
     }

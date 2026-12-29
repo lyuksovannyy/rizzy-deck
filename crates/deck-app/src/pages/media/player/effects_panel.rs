@@ -319,7 +319,7 @@ impl RecordingPlayer {
         let mut rows = vec![self.render_heading(target, cx)];
         let notes = self.effect_notes(target).into_iter();
         rows.extend(notes.map(|note| advice(note, cx)));
-        for control in Control::of(target) {
+        for control in self.controls_of(target) {
             let value = control.value(&self.edit, &id);
             let row = if let Some(slider) = fields.slider(*control, value, window, cx) {
                 self.render_slider(*control, &id, value, &slider, cx)

@@ -46,6 +46,7 @@ pub enum Control {
     Blur,
     Crop,
     Turn,
+    Size,
     Volume,
     ReduceNoise,
     EvenVolume,
@@ -61,11 +62,14 @@ impl Control {
         Self::Crop,
         Self::Turn,
     ];
+    /// A GIF has no light between two pictures, and no more colors than it needs.
+    const GIF: [Self; 3] = [Self::Crop, Self::Turn, Self::Size];
     const SOUND: [Self; 3] = [Self::Volume, Self::ReduceNoise, Self::EvenVolume];
 
     /// Everything that can be set about this.
-    pub const fn of(target: Target) -> &'static [Self] {
+    pub const fn of(target: Target, is_gif: bool) -> &'static [Self] {
         match target {
+            Target::Video(_) if is_gif => &Self::GIF,
             Target::Whole => &Self::WHOLE,
             Target::Video(_) => &Self::VIDEO,
             Target::Sound(_) => &Self::SOUND,
@@ -82,6 +86,7 @@ impl Control {
             Self::Blur => "Blur",
             Self::Crop => "Crop",
             Self::Turn => "Turn",
+            Self::Size => "Size",
             Self::Volume => "Volume",
             Self::ReduceNoise => "Reduce noise",
             Self::EvenVolume => "Even out volume",
@@ -94,6 +99,7 @@ impl Control {
             Self::FadeIn | Self::FadeOut => Some((0.0, 10.0, 0.1)),
             Self::Brightness | Self::Contrast | Self::Saturation => Some((-100.0, 100.0, 1.0)),
             Self::Blur => Some((0.0, 100.0, 1.0)),
+            Self::Size => Some((10.0, 100.0, 5.0)),
             Self::Volume => Some((SILENT_DB, MAX_DB, 0.5)),
             Self::Crop | Self::Turn | Self::ReduceNoise | Self::EvenVolume => None,
         }
@@ -104,6 +110,14 @@ impl Control {
         match self {
             Self::FadeIn | Self::FadeOut => 0.1,
             _ => 1.0,
+        }
+    }
+
+    /// What it is set to if nothing is changed.
+    pub const fn unchanged(self) -> f32 {
+        match self {
+            Self::Size => 100.0,
+            _ => 0.0,
         }
     }
 
@@ -118,6 +132,7 @@ impl Control {
             Self::Contrast => track.look.contrast * 100.0,
             Self::Saturation => track.look.saturation * 100.0,
             Self::Blur => track.look.blur * 100.0,
+            Self::Size => track.percent() as f32,
             Self::Volume => track.sound.volume_db,
             Self::Crop => is_on(!track.crop.is_none()),
             Self::Turn => is_on(!track.is_upright()),
@@ -138,6 +153,9 @@ impl Control {
             Self::Contrast => edit.change_track(id, |track| track.look.contrast = part),
             Self::Saturation => edit.change_track(id, |track| track.look.saturation = part),
             Self::Blur => edit.change_track(id, |track| track.look.blur = part.max(0.0)),
+            Self::Size => edit.change_track(id, |track| {
+                track.set_percent(value.clamp(1.0, 100.0).round() as u16);
+            }),
             Self::Volume => edit.change_track(id, |track| {
                 track.sound.volume_db = value.clamp(SILENT_DB, MAX_DB);
             }),
@@ -154,7 +172,7 @@ impl Control {
     }
 
     pub fn is_changed(self, edit: &Edit, id: &str) -> bool {
-        self.value(edit, id) != 0.0
+        self.value(edit, id) != self.unchanged()
     }
 
     /// A value as the user reads it.
@@ -163,7 +181,7 @@ impl Control {
             Self::FadeIn | Self::FadeOut if value <= 0.0 => "Off".to_owned(),
             Self::FadeIn | Self::FadeOut => format!("{value:.1} s"),
             Self::Volume => decibels(value),
-            Self::Blur => percent(f64::from(value) / 100.0),
+            Self::Blur | Self::Size => percent(f64::from(value) / 100.0),
             _ => {
                 let value = value.round() + 0.0;
                 let sign = if value > 0.0 { "+" } else { "" };
@@ -239,11 +257,9 @@ impl RecordingPlayer {
         let (videos, sounds) = take.map_or((0, 0), |take| (take.tiles.len(), take.sounds.len()));
         let videos = (0..videos).map(Target::Video);
         let sounds = (0..sounds).map(Target::Sound);
-        [Target::Whole]
-            .into_iter()
-            .chain(videos)
-            .chain(sounds)
-            .collect()
+        // Its fades are those of a video and of sounds.
+        let whole = (!self.is_gif()).then_some(Target::Whole);
+        whole.into_iter().chain(videos).chain(sounds).collect()
     }
 
     /// What the controls are about: what was chosen, or else the video that is seen best.
@@ -311,7 +327,7 @@ impl RecordingPlayer {
         let now = all
             .iter()
             .position(|target| Some(*target) == self.effect_target());
-        // The whole is always there.
+        // There is at least one.
         let to = now
             .unwrap_or(0)
             .saturating_add_signed(by)
@@ -353,7 +369,7 @@ impl RecordingPlayer {
 
     pub(super) fn reset_control(&mut self, control: Control, id: &str, cx: &mut Context<Self>) {
         let mut edit = self.edit.clone();
-        control.set(&mut edit, id, 0.0);
+        control.set(&mut edit, id, control.unchanged());
         self.change_edit(edit, "", cx);
     }
 
@@ -392,10 +408,15 @@ impl RecordingPlayer {
         self.change_edit(edit, "", cx);
     }
 
+    /// Everything that can be set about it.
+    pub(super) fn controls_of(&self, target: Target) -> &'static [Control] {
+        Control::of(target, self.is_gif())
+    }
+
     /// Whether anything but its presence is changed about it.
     pub(super) fn has_effects(&self, target: Target) -> bool {
         let id = self.target_id(target);
-        let mut controls = Control::of(target).iter();
+        let mut controls = self.controls_of(target).iter();
         controls.any(|control| control.is_changed(&self.edit, &id))
     }
 
@@ -406,8 +427,8 @@ impl RecordingPlayer {
 
     fn without_effects(&self, edit: &mut Edit, target: Target) {
         let id = self.target_id(target);
-        for control in Control::of(target) {
-            control.set(edit, &id, 0.0);
+        for control in self.controls_of(target) {
+            control.set(edit, &id, control.unchanged());
         }
     }
 
@@ -571,7 +592,7 @@ impl RecordingPlayer {
             return "Not saved".to_owned();
         }
         let id = self.target_id(target);
-        let changed = Control::of(target).iter();
+        let changed = self.controls_of(target).iter();
         let changed = changed.filter(|control| control.is_changed(&self.edit, &id));
         let words: Vec<_> = changed.map(|control| control.title()).collect();
         words.join(", ")
@@ -605,18 +626,24 @@ mod tests {
     #[test]
     fn every_control_sets_what_it_shows_and_takes_it_back() {
         let targets = [Target::Whole, Target::Video(0), Target::Sound(0)];
-        for control in targets.into_iter().flat_map(Control::of) {
+        let all = targets.into_iter().flat_map(|it| Control::of(it, false));
+        for control in all.chain(Control::of(Target::Video(0), true)) {
             let mut edit = Edit::default();
             assert!(!control.is_changed(&edit, "a"));
-            let value = control.range().map_or(1.0, |(_, most, _)| most);
+            let value = match control {
+                Control::Size => 50.0,
+                _ => control.range().map_or(1.0, |(_, most, _)| most),
+            };
             if *control == Control::Crop {
                 edit.change_track("a", |track| track.crop.left = 0.2);
+            } else if *control == Control::Turn {
+                edit.change_track("a", |track| track.turn_by(1));
             } else {
                 control.set(&mut edit, "a", value);
             }
             assert_eq!(control.value(&edit, "a"), value, "{control:?}");
             assert!(control.is_changed(&edit, "a") && !edit.is_empty());
-            control.set(&mut edit, "a", 0.0);
+            control.set(&mut edit, "a", control.unchanged());
             assert!(edit.is_empty(), "{control:?}");
         }
     }
