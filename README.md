@@ -331,6 +331,8 @@ for songs.
 | Recognizing songs through Shazam [12] | Partly: one request of a test program with a sound file was answered by Shazam. In the app everything is tested with a pretended Shazam and without a display, the window also on KDE (Wayland) in a nested session, and listening in a sound session of its own. **Nobody has recognized a song in the app yet**, seen a real cover there or opened a song in a browser | Not run | Not run, macOS 14.6 or later for what you hear |
 | Songs: the page, the history and the music providers | Not run in a real window; tested without a display | Not run | Not run |
 | App Router as a page of its own | Not run in a real window; tested without a display | Not run | Not run |
+| Delay, clock and dropouts of each device, in the Mixer | Not run in a real window; tested without a display | Not run | Not run |
+| Virtual cables: the list, what they convert, and pairs that you mark | Not needed, as devices are created; tested without a display | Not run | Not run |
 | Rules below their device, changed in place | Not run in a real window; tested without a display | Not run | Not run |
 | One level and mute for all routes, in the Mixer | Works on PipeWire, tested in a session of its own; the strip for it was not run in a real window | Not run | Not run |
 | Effects on all routes, from the strip App Router | Works on PipeWire, tested in a session of its own; not run in a real window | Not run | Not run |

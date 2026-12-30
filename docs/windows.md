@@ -34,8 +34,9 @@ start it.
 Windows lets no program create an audio device, so each virtual device of the deck needs a cable: a driver with an
 output and an input, where what is played to the output comes out of the input. One is needed for the virtual
 microphone, one for the stream output, one for each mixer channel that programs are moved into, and one for some
-routes. App Router, Apps, lists the cables with what uses them, and says how many are missing. The deck downloads
-and installs none.
+routes. App Router, Apps, lists the cables with what uses them, and says how many are missing. The microphone, the
+stream output and routes take a free cable by themselves; for a channel, choose the output of one in the row of the
+channel there. The deck downloads and installs none.
 
 **Which.** These are found by themselves:
 
@@ -66,11 +67,15 @@ Mixer. It cannot see the third.
 **Less delay.** The cable starts with a buffer of 7168 samples, which is about 149 ms at 48000 Hz. Its control panel
 changes that at once, in the menu for the latency or by typing the value:
 
-1. Let everything run that uses the cable, and look at the statistics there: b128, b256, b512 and so on count the
-   sizes of the blocks that programs use. The cable needs three times the largest: 1536 samples for blocks of 512.
+1. Let everything run that uses the cable, and look at the statistics there. Each counter is for blocks from its
+   number of samples up to the next one: b256 counts those of 256 to 511. The cable needs three times the largest
+   block, so take the last counter that goes up, and three times the number of the next one: 3 x 512 = 1536 samples
+   if that is b256, and 3 x 1024 = 3072 if it is b512. If the last counter of all goes up, the blocks may be of any
+   size: leave the buffer as it is.
 2. Go down one step, for example to 4096 samples (85 ms), and talk and play something for some minutes, with a game
    or whatever else keeps the computer busy.
-3. If all is well, go on with the next step: 2048 samples are 43 ms, 1536 are 32 ms.
+3. If all is well, go on with the next step, but not below what the first point says: 2048 samples are 43 ms, 1536
+   are 32 ms.
 
 A counter that turns red in the control panel means that the value is too low. That sounds like clicks, crackling or
 short gaps, first while the computer is busy, or like nothing at all. Then go back up one step.
@@ -182,10 +187,10 @@ One pass on Windows 10 and one on Windows 11, as unit tests cannot tell:
    and the soundboard, and neither themselves nor a video that plays. The recording has all of it.
    A program moved to a channel with a second cable is heard once in the headphones, and once in the
    recording after the Desktop channel was muted.
-   - Under App Router, Apps, the list of virtual cables has the right names, users and count, with one cable and with
-     the A+B pack. Setting CABLE Output to 44100 Hz shows the advice within two seconds, there and in the Mixer, and
-     setting it back takes it away. An old driver (pack 43) shows its version and the current pack; the current one
-     shows nothing.
+   - Under App Router, Apps, the list of virtual cables has the right names, users (routes, too) and count, with one
+     cable and with the A+B pack. Setting CABLE Output to 44100 Hz shows the advice within two seconds, there and in
+     the Mixer, and setting it back takes it away. An old driver (pack 43) shows its version and the current pack;
+     the current one shows nothing.
    - Another product, or VoiceMeeter, marked as a cable is the microphone, the stream output and the cable of a route.
    - The threads of the audio devices run with raised priority: in Process Explorer, `rizzy-deck.exe` > Threads, those
      have a priority above 15 while the mixer runs, and the log has no line "audio callbacks run without raised

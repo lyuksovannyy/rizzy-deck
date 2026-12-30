@@ -691,20 +691,30 @@ function Invoke-Tesseract {
 
 function Invoke-Cable {
     $script:step = "the virtual audio cable"
-    Write-Title "VB-CABLE, a virtual microphone"
-    $cable = Get-CimInstance Win32_SoundDevice -ErrorAction SilentlyContinue |
-        Where-Object { $_.Name -match "VB-Audio|VB-CABLE|VoiceMeeter" }
-    if ($cable) {
-        Say "  There is one already: $(($cable | ForEach-Object Name) -join ', ')"
+    Write-Title "VB-CABLE, a virtual audio cable"
+    $settings = "VB-CABLE: set both of its ends to 48000 Hz, and lower its buffer for less delay. How: docs\windows.md, ""Virtual cables""."
+    $names = @(Get-CimInstance Win32_SoundDevice -ErrorAction SilentlyContinue | ForEach-Object Name)
+    $cables = @($names | Where-Object { $_ -match "VB-Audio|VB-CABLE|Virtual Audio Cable" -and $_ -notmatch "VoiceMeeter" })
+    if ($cables) {
+        Say "  There is one already: $($cables -join ', ')"
+        Say "  App Router, Apps, says whether there are enough, and when a driver is old."
+        if ($cables -match "VB-Audio Virtual Cable") { $script:notes += $settings }
         return
     }
+    if ($names -match "VoiceMeeter") {
+        Say "  VoiceMeeter is there. Its devices carry sound only while it runs, as you set it up, so they are"
+        Say "  used after you say so: App Router, Apps, Virtual cables. A cable needs nothing else."
+    }
     Say "  Calls hear effects and sounds through this audio driver, and programs are moved to channels of"
-    Say "  the mixer with it. winget does not have it: download it from its page, unpack it, run the setup"
-    Say "  as an administrator, because it is a driver, and restart. Its uninstaller is the same program."
+    Say "  the mixer with it. winget does not have it: download the pack with the highest number (46 or later,"
+    Say "  not 43 from 2015) from its page, unpack it, run the setup as an administrator, because it is a driver,"
+    Say "  and restart. Its uninstaller is the same program. It is one cable; its packs A+B and C+D add two each."
+    Say "  Any other product does as well: mark its output and its input as a cable under App Router, Apps."
     if (Read-Answer "Open https://vb-audio.com/Cable/ in the browser?" $false) {
         Say "  > Start-Process https://vb-audio.com/Cable/"
         if (-not $DryRun) { Start-Process "https://vb-audio.com/Cable/" }
         $script:undo += "VB-CABLE, if you installed it: run its setup as an administrator again and choose Remove Driver"
+        $script:notes += $settings
     } else {
         $script:skipped += "VB-CABLE: other programs do not hear the mixer"
     }
