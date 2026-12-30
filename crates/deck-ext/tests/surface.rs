@@ -112,6 +112,10 @@ fn host(root: &tempfile::TempDir) -> ExtensionHost {
 /// One test and one app: Native Shell sends to the main thread through a queue it ties to the first
 /// GPUI app of the process, so views in a second app would hear nothing.
 #[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "fails on macOS: GPUI wants the main thread there, and tests run on others"
+)]
 fn surfaces() {
     let mut cx = HeadlessAppContext::with_platform(
         gpui_kit::platform::current_platform(true).text_system(),

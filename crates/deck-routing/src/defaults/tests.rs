@@ -274,7 +274,9 @@ fn a_launcher_takes_what_it_starts_and_its_own_sound() {
         (4, "Discord", 30),
         (5, "Minecraft", 41),
     ] {
-        stage.play(id, name, name).app.process_id = Some(process);
+        // On Windows, "Minecraft" is the program of another launcher.
+        let binary = if id == 5 { "java" } else { name };
+        stage.play(id, name, binary).app.process_id = Some(process);
     }
     let game = |rule| (Some("game"), by(rule));
     for stream in [1, 2, 3] {

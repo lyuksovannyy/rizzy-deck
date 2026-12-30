@@ -363,7 +363,8 @@ mod tests {
         library.import(&board, sound, ImportMode::Copy).unwrap();
         let real = library.export_board(&board, root).unwrap().path;
         for linked in [SOUNDS, MANIFEST] {
-            let evil = root.join(format!("{linked}.soundboard"));
+            // Not the name of the real one in capitals, which is the same file on macOS.
+            let evil = root.join(format!("evil {linked}.soundboard"));
             fs::create_dir(&evil).unwrap();
             for part in [SOUNDS, MANIFEST] {
                 if part == linked {

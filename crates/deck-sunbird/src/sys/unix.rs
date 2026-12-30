@@ -754,8 +754,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let endpoint = Endpoint::new(dir.path().join("sock"));
         let listener = Listener::bind(&endpoint).unwrap();
+        // Zero is the shortest queue on Linux, and the longest one on macOS.
+        let shortest = i32::from(cfg!(target_os = "macos"));
         // SAFETY: an open socket; makes the queue as short as it can be.
-        check(unsafe { libc::listen(listener.socket.as_raw_fd(), 0) }).unwrap();
+        check(unsafe { libc::listen(listener.socket.as_raw_fd(), shortest) }).unwrap();
         let start = Instant::now();
         let mut waiting = Vec::new();
         let error = loop {

@@ -132,6 +132,12 @@ struct Files {
     asked: Vec<Asked>,
 }
 
+/// The folder for temporary files has several names on macOS and Windows, and the app may ask by another one than
+/// the test has given.
+fn one_name(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned())
+}
+
 /// Files that a test makes up. Clones share them. A file changed with [`Self::add`] is another one for
 /// streams that are opened afterwards.
 #[derive(Clone, Default)]
@@ -147,7 +153,7 @@ impl FakeMedia {
         let sounds = take.sounds.iter().flat_map(|sound| &sound.parts);
         for part in sounds {
             let mut files = media.files.lock();
-            let file = files.known.entry(part.file.clone()).or_insert(FakeFile {
+            let file = files.known.entry(one_name(&part.file)).or_insert(FakeFile {
                 start: part.file_start,
                 end: take.length,
                 ..FakeFile::sound()
@@ -156,7 +162,10 @@ impl FakeMedia {
         }
         for part in take.tiles.iter().flat_map(|tile| &tile.parts) {
             let mut files = media.files.lock();
-            let sounds = files.known.get(&part.file).map_or(0, |file| file.sounds);
+            let sounds = files
+                .known
+                .get(&one_name(&part.file))
+                .map_or(0, |file| file.sounds);
             let file = FakeFile {
                 picture: part.picture.or(FakeFile::video(1280, 720).picture),
                 sounds,
@@ -164,19 +173,20 @@ impl FakeMedia {
                 end: take.length,
                 ..FakeFile::sound()
             };
-            files.known.insert(part.file.clone(), file);
+            files.known.insert(one_name(&part.file), file);
         }
         media
     }
 
     /// Adds a file, or changes it.
     pub fn add(&self, path: impl Into<PathBuf>, file: FakeFile) {
-        self.files.lock().known.insert(path.into(), file);
+        let path = one_name(&path.into());
+        self.files.lock().known.insert(path, file);
     }
 
     /// Changes a file that is there.
     pub fn change(&self, path: &Path, change: impl FnOnce(&mut FakeFile)) {
-        if let Some(file) = self.files.lock().known.get_mut(path) {
+        if let Some(file) = self.files.lock().known.get_mut(&one_name(path)) {
             change(file);
         }
     }
@@ -198,7 +208,7 @@ impl FakeMedia {
 
     fn file(&self, path: &Path) -> Result<FakeFile, RecorderError> {
         let files = self.files.lock();
-        let file = files.known.get(path).or(files.others.as_ref());
+        let file = files.known.get(&one_name(path)).or(files.others.as_ref());
         let Some(file) = file.cloned() else {
             let missing = std::io::Error::from(std::io::ErrorKind::NotFound);
             return Err(RecorderError::io(path.display().to_string())(missing));

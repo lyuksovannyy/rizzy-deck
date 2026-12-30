@@ -102,6 +102,14 @@ fn what_is_copied_is_kept_once_with_the_newest_on_top() {
     assert_eq!(events.drain().filter(|e| *e == Event::Changed).count(), 3);
 }
 
+/// Paths as this system writes them.
+fn as_here(paths: &str) -> String {
+    match cfg!(windows) {
+        true => paths.replace('/', "\\"),
+        false => paths.to_owned(),
+    }
+}
+
 #[test]
 fn every_format_comes_back_as_it_was() {
     let setup = Setup::new(Config::default());
@@ -142,8 +150,11 @@ fn every_format_comes_back_as_it_was() {
     let thumbnail = image::load_from_memory(&thumbnail).unwrap();
     assert_eq!((thumbnail.width(), thumbnail.height()), (640, 160));
     assert_eq!(content(0).files(), files.files());
-    assert_eq!(list[0].text, "/tmp/a b\n/tmp/c");
-    assert_eq!(content(0).plain_text().unwrap(), "/tmp/a b\n/tmp/c");
+    assert_eq!(list[0].text, as_here("/tmp/a b\n/tmp/c"));
+    assert_eq!(
+        content(0).plain_text().unwrap(),
+        as_here("/tmp/a b\n/tmp/c")
+    );
 }
 
 #[test]
@@ -733,7 +744,7 @@ fn entries_are_merged_in_the_given_order() {
     let list = setup.list();
     setup.engine.merge(&[list[1].id, list[0].id], "\n").unwrap();
     assert_eq!(setup.list()[0].kind, Kind::Files);
-    assert_eq!(setup.texts()[0], "/a\n/b\n/c");
+    assert_eq!(setup.texts()[0], as_here("/a\n/b\n/c"));
 }
 
 #[test]

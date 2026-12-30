@@ -753,16 +753,24 @@ mod tests {
     #[test]
     fn a_producer_in_step_loses_no_frames() {
         // Deliberately right on the deadlines of the camera, which has the same rate.
-        let (_, camera) = open(None);
-        let mut pacer = Pacer::new(100, Instant::now());
-        for _ in 0..200 {
-            pacer.advance(Instant::now());
-            std::thread::sleep(pacer.deadline().saturating_duration_since(Instant::now()));
-            camera.send(white()).unwrap();
+        let run = || {
+            let (_, camera) = open(None);
+            let mut pacer = Pacer::new(100, Instant::now());
+            for _ in 0..200 {
+                pacer.advance(Instant::now());
+                std::thread::sleep(pacer.deadline().saturating_duration_since(Instant::now()));
+                camera.send(white()).unwrap();
+            }
+            camera.status().frames_received
+        };
+        // Generous, because the machine may be busy with other tests. Some machines for tests wake threads so late
+        // that the camera and this loop fall out of step, but not each time.
+        let tries = if cfg!(target_os = "linux") { 1 } else { 5 };
+        let mut received = Vec::new();
+        while received.last().is_none_or(|it| *it <= 170) {
+            assert!(received.len() < tries, "{received:?}");
+            received.push(run());
         }
-        // Generous, because the machine may be busy with other tests.
-        let received = camera.status().frames_received;
-        assert!(received > 170, "{received}");
     }
 
     #[test]

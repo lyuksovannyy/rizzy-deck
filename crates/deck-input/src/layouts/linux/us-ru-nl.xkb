@@ -1658,7 +1658,7 @@ xkb_symbols "pc_us_ru_2_nl_3_inet(evdev)" {
 	key <AC02>               {
 		symbols[1]= [               s,               S ],
 		symbols[2]= [   Cyrillic_yeru,   Cyrillic_YERU ],
-		symbols[3]= [               s,               S,          ssharp,          SSHARP ]
+		symbols[3]= [               s,               S,          ssharp,           U1E9E ]
 	};
 	key <AC03>               {
 		symbols[1]= [               d,               D ],

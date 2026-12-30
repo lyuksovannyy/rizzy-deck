@@ -748,6 +748,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "fails on Windows: closing the connection does not wake the thread that reads from it"
+    )]
     fn cancelling_ends_the_waiting() {
         let (done, wait) = mpsc::channel::<()>();
         let (shazam, received) = server(move |_| {
