@@ -22,6 +22,7 @@ mod actions;
 mod editing;
 pub mod effects;
 mod effects_panel;
+mod exporting;
 mod file;
 pub mod keys;
 mod saving;
@@ -33,6 +34,7 @@ mod transport;
 
 pub use self::editing::Soon;
 pub(super) use self::editing::length_of;
+pub(super) use self::exporting::EXPORT;
 pub(crate) use self::file::press_for_file;
 pub use self::file::{Around, SoundOfFile};
 pub(super) use self::saving::progress_words;
@@ -41,7 +43,6 @@ pub(crate) use self::transport::precise;
 use self::editing::Editing;
 use self::file::FileInPlayer;
 use self::keys::{Press, When};
-use self::saving::SaveAct;
 use self::stage::Arranging;
 use self::texts::TextAct;
 use super::library::Session;
@@ -305,8 +306,6 @@ pub struct RecordingPlayer {
     editing: Option<Editing>,
     /// The recording is being overwritten, or was and has not been read again.
     is_locked: bool,
-    /// The changes that are being saved.
-    on_its_way: Option<Edit>,
     /// What to do once the recording is read.
     soon: Option<Soon>,
     open: Option<Open>,
@@ -435,7 +434,6 @@ impl RecordingPlayer {
             edit: Edit::default(),
             editing: None,
             is_locked: false,
-            on_its_way: None,
             soon: None,
             open: None,
             state: PlayerState::default(),
@@ -687,8 +685,8 @@ impl RecordingPlayer {
                 if let Playing::File(_) = self.playing {
                     cx.emit(PlayerRequest::Failed(Arc::new(error)));
                 }
-                if self.soon.take() == Some(Soon::SaveAs) {
-                    self.refuse_copy();
+                if self.soon.take() == Some(Soon::Export) {
+                    self.refuse_export();
                 }
             }
         }
@@ -1004,9 +1002,9 @@ impl RecordingPlayer {
         }
         match self.soon.take() {
             Some(Soon::Edit(base)) => self.ask_to_edit(base, window, cx),
-            Some(Soon::SaveAs) => {
-                if !self.save_with(SaveAct::Elsewhere, window, cx) {
-                    self.refuse_copy();
+            Some(Soon::Export) => {
+                if !self.ask_to_export(window, cx) {
+                    self.refuse_export();
                 }
             }
             None => {}
@@ -1016,8 +1014,8 @@ impl RecordingPlayer {
     /// Does this as soon as the recording is read.
     pub fn ask_for(&mut self, what: Soon, window: &mut Window, cx: &mut Context<Self>) {
         if self.has_failed() {
-            if what == Soon::SaveAs {
-                self.refuse_copy();
+            if what == Soon::Export {
+                self.refuse_export();
             }
             return;
         }
@@ -1302,8 +1300,8 @@ impl RecordingPlayer {
                 };
                 self.act_on_text(&id, act, cx);
             }
-            Press::SaveVersion => return self.save_with(SaveAct::Version, window, cx),
-            Press::SaveAs => return self.save_with(SaveAct::Elsewhere, window, cx),
+            // Nothing is ever saved over a recording or beside it.
+            Press::SaveVersion | Press::SaveAs => return self.ask_to_export(window, cx),
         }
         true
     }
@@ -1489,7 +1487,7 @@ impl Render for RecordingPlayer {
         let tokens = cx.tokens().clone();
         let name = self.title();
         let mut notes = self.render_notes(cx);
-        notes.extend(self.render_saves(cx));
+        notes.extend(self.render_exports(cx));
         let edit_bar = self.render_edit_bar(cx);
         let bar = self.render_arrange_bar(cx);
         // One in the place of the other, so that the stage keeps its size and nothing jumps.

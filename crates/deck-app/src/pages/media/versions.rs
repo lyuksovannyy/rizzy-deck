@@ -3,7 +3,7 @@
 
 use super::MediaPage;
 use super::library::Session;
-use super::player::{Soon, length_of, progress_words};
+use super::player::{EXPORT, Soon, length_of, progress_words};
 use super::recordings::Row;
 use crate::builtin_keys::{self, BuiltinKey};
 use crate::pages::hand_over;
@@ -301,7 +301,7 @@ impl MediaPage {
         if self.services.exports.is_saving(&session.folder) {
             self.services.notify.error(
                 "The version was not deleted",
-                "Something of this recording is being saved. Try again when that is finished.",
+                "This recording is being exported. Try again when that is finished.",
             );
             return;
         }
@@ -542,7 +542,7 @@ pub(super) fn version_menu(
     let player = player.filter(|player| player.version() == Some(number));
     let is_playing = player.is_some_and(|player| player.is_playing());
     let is_saving = this.services.exports.is_saving(&session.folder);
-    let can_copy = this.can_copy(&session.folder, Some(number), cx);
+    let can_export = this.can_export(&session.folder, Some(number), cx);
     // Keys work on the row of what is shown, and not on the button.
     let key = |key: &'static BuiltinKey| key.shown(cx).filter(|_| is_row);
     let menu = match is_row {
@@ -575,13 +575,13 @@ pub(super) fn version_menu(
     ))
     .item(
         item(
-            PopupMenuItem::new("Save as\u{2026}"),
+            PopupMenuItem::new(EXPORT),
             |page, session, version, window, cx| {
                 let (folder, number) = (&session.folder, Some(version.number));
-                page.ask_player(folder, number, Soon::SaveAs, window, cx);
+                page.ask_player(folder, number, Soon::Export, window, cx);
             },
         )
-        .disabled(!can_copy),
+        .disabled(!can_export),
     )
     .item(item(
         PopupMenuItem::new("Show in folder"),

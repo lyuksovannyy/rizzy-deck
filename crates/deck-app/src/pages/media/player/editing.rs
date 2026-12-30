@@ -3,7 +3,7 @@
 //!
 //! What is changed is an [`Edit`], which always counts from the files of the recording, also while a version is
 //! edited. So those files are played here, and never a version. The edit is kept beside the recording as its draft
-//! with every change; it becomes something of its own when it is [saved](super::saving).
+//! with every change; a film is made of it when it is [exported](super::exporting).
 
 use super::super::timeline::{Edge, Sound, Timeline, TimelineEvent, Times};
 use super::effects::{Effects, Tab};
@@ -14,7 +14,7 @@ use super::{PlayerRequest, Playing, RecordingPlayer, Status};
 use crate::pages::recorder::text::{clock, sentence};
 use crate::pages::recorder::widgets::{Titled as _, icon_button};
 use crate::theme::{ActiveTokens as _, text, u};
-use crate::ui::{DISABLED, History, Left, Unsaved, wheel};
+use crate::ui::{Act as UiAct, DISABLED, History, Left, Unsaved, choose, wheel};
 use deck_recorder::takes::{Edit, Halt, Part, Seek};
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -79,7 +79,7 @@ impl Editing {
 pub enum Soon {
     /// Edit this version, or the recording.
     Edit(Option<u32>),
-    SaveAs,
+    Export,
 }
 
 impl RecordingPlayer {
@@ -112,14 +112,10 @@ impl RecordingPlayer {
             .unwrap_or_default()
     }
 
-    /// Whether something is changed that no version has, and that is not being saved either.
-    pub fn is_unsaved(&self) -> bool {
+    /// Whether something is changed about what is edited that no version has.
+    pub fn is_changed(&self) -> bool {
         let mut versions = self.edits.versions.iter();
-        // Also once it is saved, until the file is read that says so. Whoever quits when it is saved would be asked
-        // about it again.
-        let is_on_its_way = self.on_its_way.as_ref() == Some(&self.edit);
-        !is_on_its_way
-            && self.edit != self.saved_edit()
+        self.edit != self.saved_edit()
             && !versions.any(|version| version.edit.as_ref() == Some(&self.edit))
     }
 
@@ -155,20 +151,35 @@ impl RecordingPlayer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let would_lose = !self.is_editing() && self.edits.base != base && self.is_unsaved();
+        let would_lose = !self.is_editing() && self.edits.base != base && self.is_changed();
         if self.store.is_none() || !would_lose {
             self.begin_editing(base, cx);
             return;
         }
         let player = cx.weak_entity();
-        let question = self.question(cx);
-        question.ask(window, cx, move |_: Left, window, cx| {
+        let what = match self.edits.base {
+            Some(base) => self.title_of(base),
+            None => "the original".to_owned(),
+        };
+        let text = format!(
+            "There are changes to {what}, and only one of them can have some at a time. Export them first to keep them."
+        );
+        let discard: UiAct = std::rc::Rc::new(move |window, cx| {
             // Fails when the player is gone.
             let _ = player.update(cx, |player, cx| {
                 player.begin_editing(base, cx);
                 player.focus.focus(window, cx);
             });
         });
+        let discard = ("Discard them".into(), discard);
+        choose(
+            format!("Discard the changes to {what}?"),
+            text,
+            discard,
+            None,
+            window,
+            cx,
+        );
     }
 
     /// The same without a question. What was changed before and is for something else is gone.
@@ -189,14 +200,13 @@ impl RecordingPlayer {
             // The files it was made of are gone. Its button and its menu say so.
             return;
         }
-        if self.edits.base != base || !self.is_unsaved() {
+        if self.edits.base != base || !self.is_changed() {
             self.edits.base = base;
             self.edit = self.saved_edit();
             self.unsaved.base = true;
             self.unsaved.draft = true;
         }
         self.set_up_editing(History::default(), cx);
-        self.follow_lock(cx);
         if self.watched.take().is_some() {
             // What was seen of the version is at another time of the recording.
             let start = self.edit.range(Duration::MAX).start;
@@ -265,55 +275,37 @@ impl RecordingPlayer {
 
     /// What would be lost if the player went now.
     pub fn unsaved(&self, cx: &mut Context<Self>) -> Option<Unsaved> {
-        (self.is_editing() && self.is_unsaved()).then(|| self.question(cx))
+        // What is kept with the recording is there again the next time.
+        let is_lost = self.is_editing() && self.is_changed() && !self.keeps_changes();
+        is_lost.then(|| self.question(cx))
     }
 
-    /// What becomes of the changes.
+    /// What becomes of the changes to a recording that nothing is kept with.
     fn question(&self, cx: &mut Context<Self>) -> Unsaved {
-        let title = self.title();
-        let what = match self.edits.base {
-            Some(base) => format!("{} of \u{201c}{title}\u{201d}", self.title_of(base)),
-            None => format!("\u{201c}{title}\u{201d}"),
-        };
-        let keeps =
-            !self.is_read_only && (self.store.as_ref()).is_some_and(|store| store.keeps_edits());
-        let text = match keeps {
-            true => format!("The changes to {what} are not saved yet."),
-            false => format!(
-                "The changes to {what} are not kept with it. Use \u{201c}Save as\u{2026}\u{201d} to save a copy."
-            ),
-        };
+        let text = format!(
+            "The changes to \u{201c}{}\u{201d} are not kept with it. Export makes a file of it with them.",
+            self.title()
+        );
         let player = cx.weak_entity();
-        let discarded = player.clone();
-        let can_save = self.why_not_kept().or(self.why_not_now()).is_none();
         Unsaved {
             text: text.into(),
-            save: can_save.then(|| {
-                let title = SharedString::from(self.version_offer().title);
-                let save: crate::ui::Act = std::rc::Rc::new(move |_, cx| {
-                    // Fails when the player is gone, as below.
-                    let _ = player.update(cx, |player, cx| player.save_version(cx));
-                });
-                (title, save)
-            }),
+            // The export asks where it goes.
+            save: None,
             discard: std::rc::Rc::new(move |_, cx| {
-                let _ = discarded.update(cx, |player, cx| player.discard(cx));
+                // Fails when the player is gone.
+                let _ = player.update(cx, |player, cx| player.discard(cx));
             }),
         }
     }
 
-    /// Whether nothing can be changed now: the files that every change counts from are being overwritten, and what
-    /// is changed meanwhile would be for files that are gone.
+    /// Whether nothing can be changed now: the file that every change counts from is being overwritten, and what
+    /// is changed meanwhile would be for one that is gone. That is never so for a recording.
     pub(super) fn is_locked(&self) -> bool {
-        // Beside a file there may be a recording. What becomes of the file the viewer knows.
-        let is_overwritten =
-            || self.session().is_some() && self.services.exports.is_overwriting(self.folder());
-        self.is_locked || is_overwritten()
+        self.is_locked
     }
 
     /// Locks or unlocks the timeline.
     pub(super) fn follow_lock(&mut self, cx: &mut Context<Self>) {
-        self.is_locked = self.is_locked();
         let is_locked = self.is_locked;
         if let Some(editing) = &self.editing {
             let timeline = editing.timeline.clone();
@@ -627,7 +619,7 @@ impl RecordingPlayer {
 
     // Drawing
 
-    /// What is edited, undoing, saving, and the way out.
+    /// What is edited, undoing, exporting, and the way out.
     pub(super) fn render_edit_bar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let editing = self.editing.as_ref()?;
         let tokens = cx.tokens();
@@ -638,14 +630,12 @@ impl RecordingPlayer {
         let is_locked = self.is_locked();
         let state = if is_locked {
             "Being saved. It cannot be changed until then"
-        } else if self.is_unsaved() {
-            "Not saved yet"
-        } else if self.is_saving() {
-            "Being saved"
         } else if self.edit == Edit::default() {
             "Nothing is changed"
+        } else if self.keeps_changes() {
+            "The recording stays as it is. Your changes are kept beside it"
         } else {
-            "Saved"
+            "Your changes are not kept. Export makes a file with them"
         };
         let step = |id: &'static str, sign, title: &'static str, press: Press, can: bool| {
             icon_button(id, sign, title, cx)
@@ -704,7 +694,7 @@ impl RecordingPlayer {
                     .child(undo.on_click(cx.listener(|this, _, _, cx| this.undo(false, cx))))
                     .child(redo.on_click(cx.listener(|this, _, _, cx| this.undo(true, cx)))),
             )
-            .child(self.render_save_button(cx))
+            .child(self.render_export_button(cx))
             .child(
                 Button::new("end-editing")
                     .outline()
@@ -809,7 +799,7 @@ impl RecordingPlayer {
 
     /// The note about changes from another time that no version has.
     pub(super) fn has_leftover(&self) -> bool {
-        !self.is_editing() && self.status == Status::Ready && self.is_unsaved() && !self.is_saving()
+        !self.is_editing() && self.status == Status::Ready && self.is_changed()
     }
 
     /// What a version is called.

@@ -25,7 +25,7 @@ use gpui_kit::base::Root;
 use gpui_kit::test::{TestEventExt as _, TestQueryExt as _, TestWindowExt as _};
 use gpui_kit::{
     AnyWindowHandle, App, AppContext as _, Entity, HeadlessAppContext, Modifiers, MouseButton,
-    Pixels, Role, Size, Window, point, px, size,
+    Pixels, Size, Window, point, px, size,
 };
 use rizzy_deck::assets::Assets;
 use rizzy_deck::pages::media::MediaPage;
@@ -41,7 +41,7 @@ use std::error::Error;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use support::{Made, write};
+use support::{Made, write, write_version};
 
 const WINDOW: Size<Pixels> = size(px(1080.0), px(720.0));
 const LARGE: Size<Pixels> = size(px(1720.0), px(1000.0));
@@ -216,6 +216,9 @@ fn main() -> Result<()> {
         ("gone", 77, &gone),
     ] {
         write(&own.join(name), now - hours * 3_600_000, made);
+    }
+    for seconds in [95..412, 95..260] {
+        write_version(&own.join("one"), seconds);
     }
     std::fs::remove_file(own.join("gone/Left Screen.mkv"))?;
 
@@ -392,8 +395,10 @@ fn editor(shots: &mut Shots<'_>, own: &Path) -> Result<()> {
             }
         }
     };
-    let click = |id: &'static str| {
-        move |window: &mut Window, cx: &mut App, _: &Entity<RecordingPlayer>| window.click(id, cx)
+    // The encoders are tried meanwhile.
+    let encoders = |window: &mut Window, cx: &mut App, _: &Entity<RecordingPlayer>| {
+        std::thread::sleep(Duration::from_millis(500));
+        window.render_frame(cx);
     };
     shots.steps("player-edit", WINDOW, 0, vec![Box::new(edit)])?;
     shots.steps(
@@ -412,18 +417,19 @@ fn editor(shots: &mut Shots<'_>, own: &Path) -> Result<()> {
             Box::new(keys(&["=", "=", "="])),
         ],
     )?;
-    for (name, key) in [
-        ("player-save-menu", None),
-        ("player-unsaved", Some("escape")),
-    ] {
-        let last: Step = match key {
-            Some(key) => {
-                Box::new(move |window: &mut Window, cx: &mut App, _: &_| window.press(key, cx))
-            }
-            None => Box::new(click("save-menu")),
-        };
-        shots.steps(name, WINDOW, 0, vec![Box::new(edit), Box::new(trim), last])?;
-    }
+    let ask: Step = Box::new(keys(&["ctrl-s"]));
+    shots.steps(
+        "player-export",
+        WINDOW,
+        0,
+        vec![Box::new(edit), Box::new(trim), ask, Box::new(encoders)],
+    )?;
+    shots.steps(
+        "player-kept",
+        WINDOW,
+        0,
+        vec![Box::new(edit), Box::new(trim), Box::new(keys(&["escape"]))],
+    )?;
     for (name, size) in [
         ("player-trim-smallest", SMALLEST),
         ("player-trim-stacked", size(px(820.0), px(900.0))),
@@ -436,58 +442,32 @@ fn editor(shots: &mut Shots<'_>, own: &Path) -> Result<()> {
 
     // Something that is written takes a while.
     shots.app.writer.take_time(Duration::from_secs(4));
-    let save: Vec<Step> = vec![Box::new(edit), Box::new(trim), Box::new(keys(&["ctrl-s"]))];
-    shots.steps("player-saving", WINDOW, 0, save)?;
-    let finish = |shots: &mut Shots<'_>| {
-        while shots.app.services.exports.is_busy() {
-            settle_closed(&mut shots.cx);
-        }
-    };
-    finish(shots);
-    shots.app.writer.take_time(Duration::ZERO);
-    let shorter = |window: &mut Window, cx: &mut App, player: &Entity<RecordingPlayer>| {
-        let keys = [Press::Skip(40), Press::SetStart];
-        presses(window, cx, player, &keys);
-    };
-    let save: Vec<Step> = vec![
+    let export: Vec<Step> = vec![
         Box::new(edit),
-        Box::new(shorter),
+        Box::new(trim),
         Box::new(keys(&["ctrl-s"])),
-        Box::new(|_, _, _| std::thread::sleep(Duration::from_millis(500))),
-        Box::new(keys(&["escape"])),
+        Box::new(encoders),
+        Box::new(keys(&["enter"])),
     ];
-    shots.steps("player-versions", WINDOW, 0, save)?;
-    finish(shots);
+    shots.steps("player-exporting", WINDOW, 0, export)?;
+    while shots.app.services.exports.is_busy() {
+        settle_closed(&mut shots.cx);
+    }
+    shots.app.writer.take_time(Duration::ZERO);
+    shots.steps("player-versions", WINDOW, 1, vec![])?;
     let menu = |window: &mut Window, cx: &mut App, _: &Entity<RecordingPlayer>| {
         window.right_click(("version", 2_u32), cx);
     };
-    shots.steps("player-version-menu", WINDOW, 0, vec![Box::new(menu)])?;
+    shots.steps("player-version-menu", WINDOW, 1, vec![Box::new(menu)])?;
     let chosen = |window: &mut Window, cx: &mut App, _: &Entity<RecordingPlayer>| {
         window.click(("version", 3_u32), cx);
     };
     shots.steps(
         "player-version-delete",
         WINDOW,
-        0,
+        1,
         vec![Box::new(chosen), Box::new(keys(&["delete"]))],
     )?;
-    let replace = |window: &mut Window, cx: &mut App, _: &Entity<RecordingPlayer>| {
-        let elements = window.elements().into_iter();
-        let mut items = elements.filter(|item| item.role() == Some(Role::MenuItem));
-        let item = items.find(|item| item.label().is_some_and(|label| label.contains("in place")));
-        if let Some(at) = item.map(|item| item.bounds().center()) {
-            window.pointer_move(at, None, cx);
-            window.pointer_down(at, MouseButton::Left, cx);
-            window.pointer_up(at, MouseButton::Left, cx);
-        }
-    };
-    let steps: Vec<Step> = vec![
-        Box::new(edit),
-        Box::new(trim),
-        Box::new(click("save-menu")),
-        Box::new(replace),
-    ];
-    shots.steps("player-replace", WINDOW, 0, steps)?;
     shots.steps("player-versions-smallest", SMALLEST, usize::MAX, vec![])?;
     shots.look(Theme::Light, 1.0)?;
     shots.steps(

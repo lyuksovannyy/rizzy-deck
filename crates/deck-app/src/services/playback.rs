@@ -9,7 +9,7 @@
 //! - [`Playback::open`] plays it.
 //! - [`Playback::still`] reads a picture in a format that needs ffmpeg.
 //! - [`Playback::preview`] makes the small moving pictures of the list, a few at a time.
-//! - [`Playback::save`] writes an edited recording, as one of the [`Exports`].
+//! - [`Playback::export`] makes one file of a recording, as one of the [`Exports`].
 
 pub(super) mod clips;
 mod output;
@@ -27,12 +27,15 @@ use deck_core::flume::Sender;
 use deck_core::paths::Paths;
 use deck_core::settings::{Section, SettingDescriptor, SettingsStore};
 use deck_recorder::takes::{
-    About, Arrangement, Edit, EditsFile, FfmpegMedia, FfmpegWriter, FileSettings, FileWriter, Halt,
-    LayoutMode, Media, OnPictures, Part, Player, SOUND_RATE, SaveEnd, SaveJob, SaveNews,
-    SaveProgress, SaveTo, SoundAsk, SoundInput, SoundMaker, Still, StillError, Take, TakeKind,
-    TakeStore, TakeView, VERSIONS_FOLDER, save,
+    About, Arrangement, Edit, EditsFile, FfmpegMedia, FfmpegWriter, FileWriter, FilmFormat,
+    FilmSave, FilmSupport, Halt, LayoutMode, Media, OnPictures, Part, Player, SOUND_RATE,
+    SaveProgress, SoundAsk, SoundInput, SoundMaker, Still, StillError, Take, TakeKind, TakeStore,
+    TakeView, VERSIONS_FOLDER, save_film,
 };
-use deck_recorder::{EncoderCatalog, Ffmpeg, Manifest, RecorderError, RecorderSettings};
+use deck_recorder::{
+    AudioFileFormat, EncoderCatalog, Ffmpeg, Manifest, Quality, RecorderError, RecorderSettings,
+    VideoCodec,
+};
 use deck_soundboard::Waveform;
 use previews::Previews;
 use reading::Reading;
@@ -449,53 +452,35 @@ impl Playback {
         is_closed
     }
 
-    /// Saves an edited recording in the background, with the formats and qualities that are set for recording.
-    /// `title` says what it is, for the user. See [`Exports`] for how it goes on.
-    ///
-    /// Before the new files of a [`SaveTo::InPlace`] take their places, all that has files of the recording open
-    /// is ended ([`Self::close_files`]). So open the recording again when the save is over, however it ended:
-    /// its [`TakeStore`], its manifest and its player.
-    pub fn save(&self, title: impl Into<String>, job: SaveJob) -> ExportId {
-        let folder = job.store.folder().to_owned();
-        let settings: RecorderSettings = self.0.settings.get();
-        let settings = FileSettings::from(&settings);
-        let is_in_place = matches!(job.to, SaveTo::InPlace { version: None });
+    /// Exports a recording in the background, as one file in this folder. `title` says what it is, for the user. See
+    /// [`Exports`] for how it goes on. The recording is only read, so it can be watched and edited meanwhile.
+    pub fn export(
+        &self,
+        title: impl Into<String>,
+        job: FilmSave,
+        folder: PathBuf,
+        name: String,
+    ) -> ExportId {
+        let own = job.store.folder().to_owned();
         // It is in the queue that this has, so it must not keep it.
         let this = Arc::downgrade(&self.0);
         let work: ExportWork =
             Arc::new(move |halt: &Halt, progress: &mut dyn FnMut(SaveProgress)| {
                 let this = Self(this.upgrade().ok_or(RecorderError::Closed)?);
-                let folder = job.store.folder();
-                // A version becomes what is edited only if the draft on the disk is what it was made of.
-                this.finish_views(Some(folder), CLOSE_LIMIT);
-                if this.is_written(folder) {
+                if this.is_written(job.store.folder()) {
                     return Err(PlaybackError::StillWritten);
                 }
                 let system = this.system()?;
                 let (media, writer) = ((system.media)()?, (system.writer)()?);
-                let mut news = |news| match news {
-                    SaveNews::Progress(now) => progress(now),
-                    SaveNews::Replacing => {
-                        let changed = match job.to {
-                            SaveTo::InPlace {
-                                version: Some(number),
-                            } => folder.join(VERSIONS_FOLDER).join(format!("v{number}")),
-                            _ => folder.to_owned(),
-                        };
-                        this.close_files(&changed);
-                    }
-                };
-                let end = save(&*media, &*writer, &settings, &job, halt, &mut news)?;
-                if is_in_place && matches!(end, SaveEnd::Saved(_)) {
-                    // To try them again would be about files that are gone.
-                    this.0.exports.forget_failed(folder);
-                }
-                Ok(end)
+                let to = (&*folder, &*name);
+                Ok(save_film(&media, &*writer, &job, to, halt, progress)?)
             });
-        match is_in_place {
-            true => self.0.exports.add_in_place(title, folder, work),
-            false => self.0.exports.add(title, folder, work),
-        }
+        self.0.exports.add(title, own, work)
+    }
+
+    /// What a recording can be exported as on this computer. Blocks for up to a few seconds the first time.
+    pub fn film_support(&self) -> Result<FilmSupport, PlaybackError> {
+        Ok((self.system()?.writer)()?.support()?)
     }
 
     /// Deletes a version for good, after closing its files. Returns the edits of the recording as they are then.
@@ -556,9 +541,32 @@ pub struct PlaybackSettings {
     pub volume: f32,
     /// Whether the player is silent, with the volume kept.
     pub is_muted: bool,
-    /// The folder that something was last saved in with "Save as".
+    /// The folder that something was last exported to.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub save_folder: Option<PathBuf>,
+    /// What it became.
+    #[serde(skip_serializing_if = "is_usual")]
+    pub export: ExportChoice,
+}
+
+/// How a recording was last exported. What is not chosen yet is as the recorder has it.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ExportChoice {
+    /// The format of one with pictures.
+    pub film: FilmFormat,
+    /// The format of one without any.
+    pub sound: AudioFileFormat,
+    /// How its pictures are encoded.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub codec: Option<VideoCodec>,
+    /// How good they are.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quality: Option<Quality>,
+}
+
+fn is_usual(choice: &ExportChoice) -> bool {
+    *choice == ExportChoice::default()
 }
 
 impl Default for PlaybackSettings {
@@ -569,6 +577,7 @@ impl Default for PlaybackSettings {
             volume: 1.0,
             is_muted: false,
             save_folder: None,
+            export: ExportChoice::default(),
         }
     }
 }
@@ -587,6 +596,7 @@ mod tests {
     use crate::services::ExportState;
     use crate::services::headless::Headless;
     use deck_recorder::takes::Edit;
+    use deck_recorder::takes::FileSettings;
     use deck_recorder::takes::fake::{FakeFile, take};
     use deck_recorder::takes::{Placed, StageRect, StageSize};
 
@@ -619,6 +629,12 @@ mod tests {
             volume: 0.5,
             is_muted: true,
             save_folder: Some("/films".into()),
+            export: ExportChoice {
+                film: FilmFormat::Mov,
+                sound: AudioFileFormat::Mp3,
+                codec: Some(VideoCodec::Hevc),
+                quality: Some(Quality::Small),
+            },
         };
         store.set(&changed).unwrap();
         assert_eq!(store.get::<PlaybackSettings>(), changed);
@@ -731,18 +747,21 @@ mod tests {
         ));
     }
 
-    /// A recording with this trim, to be saved.
-    fn job(folder: &Path, end_ms: u64, to: SaveTo) -> SaveJob {
+    /// A recording with this trim, to be exported.
+    fn job(folder: &Path, end_ms: u64) -> FilmSave {
         let manifest = Manifest::load(folder).unwrap();
-        SaveJob {
+        FilmSave {
             store: TakeStore::open(folder, false).store,
-            copied: None,
             take: Arc::new(Take::load(folder, &manifest).unwrap()),
             edit: Arc::new(Edit {
                 end_ms: Some(end_ms),
                 ..Edit::default()
             }),
-            to,
+            view: TakeView::default(),
+            usual: (LayoutMode::Spiral, None),
+            format: FilmFormat::Mp4,
+            rate: deck_recorder::FrameRate::FPS_30,
+            settings: FileSettings::from(&RecorderSettings::default()),
         }
     }
 
@@ -758,88 +777,83 @@ mod tests {
         }
     }
 
+    /// The names of everything in a folder.
+    fn names_in(folder: &Path) -> Vec<String> {
+        let all = std::fs::read_dir(folder).unwrap();
+        let all = all.map(|entry| entry.unwrap().file_name().into_string().unwrap());
+        let mut all: Vec<_> = all.collect();
+        all.sort();
+        all
+    }
+
     #[test]
-    fn an_edited_recording_is_saved_in_the_background() {
+    fn a_recording_is_exported_in_the_background_and_stays_as_it_is() {
         let folder = tempfile::tempdir().unwrap();
         let app = Headless::start(folder.path()).unwrap();
         let recording = folder.path().join("take");
         write_recording(&recording);
+        let films = folder.path().join("films");
+        std::fs::create_dir(&films).unwrap();
         app.media.set_others(FakeFile {
             sounds: 1,
             end: Duration::from_secs(65),
             ..FakeFile::video(1920, 1080)
         });
         let playback = &app.services.playback;
-        let id = playback.save("Version 2", job(&recording, 9000, SaveTo::NewVersion));
-        let state = over(&app, id);
-        assert!(matches!(&state, ExportState::Saved(saved) if saved.version == Some(2)));
-
-        // A version is loaded and played like the recording.
-        let opened = TakeStore::open(&recording, false);
-        let (place, manifest) = opened.store.version(&opened.edits.versions[0]).unwrap();
-        let play = |folder: &Path, manifest: &Manifest| {
-            let loaded = playback.load(folder, manifest, &Halt::default()).unwrap();
-            let take = Arc::new(loaded.take);
-            assert!(take.length <= Duration::from_secs(65));
-            playback.open(loaded.media, take, Box::new(|_| {})).unwrap()
-        };
-        let version = play(&place, &manifest);
-        let original = play(&recording, &Manifest::load(&recording).unwrap());
-
-        // One that fails can be tried again until the recording itself is another one.
-        app.writer.fail_at(app.writer.asked().len() + 1);
-        let failed = playback.save("Version 3", job(&recording, 5000, SaveTo::NewVersion));
-        assert!(matches!(over(&app, failed), ExportState::Failed(_)));
+        let manifest = Manifest::load(&recording).unwrap();
+        let loaded = playback.load(&recording, &manifest, &Halt::default());
+        let loaded = loaded.unwrap();
+        let take = Arc::new(loaded.take);
+        let player = playback.open(loaded.media, take, Box::new(|_| {})).unwrap();
+        app.writer.fail_at(1);
+        let export = |end| playback.export("It", job(&recording, end), films.clone(), "It".into());
+        let id = export(1000);
+        assert!(matches!(over(&app, id), ExportState::Failed(_)));
+        assert!(names_in(&films).is_empty());
         app.writer.repair();
-
-        // Only what is replaced is closed.
-        let to = SaveTo::InPlace { version: Some(2) };
-        let id = playback.save("Version 2", job(&recording, 8000, to));
-        assert!(matches!(over(&app, id), ExportState::Saved(_)));
-        assert!(version.ended().is_disconnected() && !original.ended().is_disconnected());
-        assert!(app.services.exports.get(failed).is_some());
-        let to = SaveTo::InPlace { version: None };
-        let id = playback.save("The recording", job(&recording, 7000, to));
-        assert!(matches!(over(&app, id), ExportState::Saved(_)));
-        assert!(original.ended().is_disconnected());
-        assert!(app.services.exports.get(failed).is_none());
-        assert_eq!(Manifest::load(&recording).unwrap().duration_ms, 7000);
-
-        let store = TakeStore::open(&recording, false).store;
-        let edits = playback.delete_version(&store, 2).unwrap().unwrap();
-        assert!(edits.versions.is_empty() && !recording.join(VERSIONS_FOLDER).exists());
+        app.services.exports.try_again(id);
+        let state = over(&app, id);
+        let ExportState::Saved(saved) = state else {
+            panic!("{state:?}");
+        };
+        assert_eq!(saved.files, [films.join("It.mp4")]);
+        assert_eq!(saved.version, None);
+        // Nothing is written over, and nothing is closed for it.
+        assert!(matches!(over(&app, export(500)), ExportState::Saved(_)));
+        assert_eq!(names_in(&films), ["It (2).mp4", "It.mp4"]);
+        assert!(!player.ended().is_disconnected());
+        assert_eq!(names_in(&recording), ["manifest.json", "program.mkv"]);
+        assert_eq!(app.writer.films()[1].0.pictures.len(), 30);
     }
 
     #[test]
-    fn quitting_leaves_nothing_of_what_is_being_saved() {
+    fn quitting_leaves_nothing_of_what_is_being_exported() {
         let folder = tempfile::tempdir().unwrap();
         let app = Headless::start(folder.path()).unwrap();
         let recording = folder.path().join("take");
         write_recording(&recording);
+        let films = folder.path().join("films");
+        std::fs::create_dir(&films).unwrap();
         app.media.set_others(FakeFile {
             end: Duration::from_secs(65),
             ..FakeFile::video(1920, 1080)
         });
         app.writer.take_time(Duration::from_secs(600));
         let services = &app.services;
-        let to = SaveTo::InPlace { version: None };
-        let id = services.playback.save("It", job(&recording, 9000, to));
+        let job = job(&recording, 500);
+        let id = services
+            .playback
+            .export("It", job, films.clone(), "It".into());
         let end = Instant::now() + Duration::from_secs(30);
-        while app.writer.asked().is_empty() {
-            assert!(Instant::now() < end, "nothing is saved");
+        while app.writer.films().is_empty() {
+            assert!(Instant::now() < end, "nothing is exported");
             std::thread::sleep(Duration::from_millis(1));
         }
         assert!(services.exports.is_saving(&recording) && services.exports.is_busy());
         services.shutdown();
         assert!(matches!(over(&app, id), ExportState::Cancelled));
-        let left = std::fs::read_dir(&recording).unwrap();
-        let mut left: Vec<_> = left.map(|entry| entry.unwrap().file_name()).collect();
-        left.sort();
-        assert_eq!(left, ["manifest.json", "program.mkv"]);
-        assert_eq!(
-            std::fs::read(recording.join("program.mkv")).unwrap(),
-            [0; 100]
-        );
+        assert!(names_in(&films).is_empty());
+        assert_eq!(names_in(&recording), ["manifest.json", "program.mkv"]);
     }
 
     #[test]

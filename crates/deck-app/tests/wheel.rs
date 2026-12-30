@@ -913,33 +913,6 @@ fn the_timeline_zooms_and_its_ends_go_by_a_picture(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-fn nothing_turns_while_the_original_is_overwritten(cx: &mut TestAppContext) {
-    let folder = tempfile::tempdir().unwrap();
-    let mut app = Headless::prepare(folder.path()).unwrap();
-    let mut hand = player(folder.path(), &mut app, cx);
-    hand.edit();
-    hand.turn("Start", 5.0, ctrl());
-    let label = "Volume of Music";
-    hand.turn(label, -3.0, ctrl());
-    app.writer.take_time(Duration::from_secs(600));
-    hand.act(|window, cx| window.click("save-menu", cx));
-    hand.click_label("Save in place, over the original\u{2026}");
-    hand.click_label("Overwrite the original");
-    let path = folder.path().join("recordings").join("one");
-    settle(hand.cx, "the writer", |_| {
-        app.services.exports.is_overwriting(&path) && !app.writer.asked().is_empty()
-    });
-    let before = hand.ask(|player| player.edit().clone());
-    hand.turn(label, -1.0, ctrl());
-    hand.assert_value(label, -3.0);
-    hand.turn("Start", 1.0, ctrl());
-    hand.click_label("Effects");
-    hand.turn("Brightness", 1.0, ctrl());
-    hand.assert_value("Brightness", 0.0);
-    assert_eq!(hand.ask(|player| player.edit().clone()), before);
-}
-
-#[gpui_kit::test]
 fn the_player_goes_by_a_second_a_decibel_and_a_percent(cx: &mut TestAppContext) {
     let folder = tempfile::tempdir().unwrap();
     let mut app = Headless::prepare(folder.path()).unwrap();

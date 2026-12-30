@@ -524,27 +524,6 @@ fn a_font_that_is_not_there_is_named(cx: &mut TestAppContext) {
     assert!(!test.has_label(cx, note));
 }
 
-#[gpui_kit::test]
-fn only_the_video_of_a_text_is_drawn_on(cx: &mut TestAppContext) {
-    let test = open(cx);
-    test.add(cx, "Hello");
-    test.press(cx, &["ctrl-s"]);
-    settle(cx, "the save", |cx| {
-        test.act(cx, |_, _| {});
-        !test.app.services.exports.is_busy() && !test.edits("one").versions.is_empty()
-    });
-    let asked = test.app.writer.asked();
-    let drawn: Vec<_> = (asked.iter())
-        .filter(|(ask, _)| ask.is_drawn_on())
-        .map(|(ask, _)| ask.video.as_str())
-        .collect();
-    assert_eq!(drawn, ["Wide"]);
-    assert_eq!(
-        test.edits("one").versions[0].edit.as_ref().unwrap().texts,
-        test.texts(cx)
-    );
-}
-
 /// A new text stands in the middle, where it snaps: the first bit of a slow drag changes nothing.
 #[gpui_kit::test]
 fn a_drag_that_begins_slowly_is_one_step_too(cx: &mut TestAppContext) {

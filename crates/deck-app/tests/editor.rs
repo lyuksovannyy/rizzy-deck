@@ -1,22 +1,21 @@
-//! Trims made-up recordings, saves versions of them and goes on with those: with keys, clicks and drags on a window
+//! Trims made-up recordings, exports them, and goes on with versions of them: with keys, clicks and drags on a window
 //! that is laid out but not shown. Folders and lists of versions are real; the videos are written by a stand-in.
 
 #[path = "support/player.rs"]
 mod support;
 
 use deck_core::serde_json::{self, Value};
-use deck_recorder::Manifest;
+use deck_recorder::VideoCodec;
 use deck_recorder::takes::fake::FakeFile;
-use deck_recorder::takes::{EDITS_FILE, Edit, EditsFile};
+use deck_recorder::takes::{EDITS_FILE, Edit, EditsFile, FilmFormat};
 use gpui_kit::test::{TestEventExt as _, TestQueryExt as _, TestWindowExt as _};
-use gpui_kit::{
-    Entity, Modifiers, MouseButton, Pixels, Point, Role, TestAppContext, point, px, size,
-};
+use gpui_kit::{Entity, Modifiers, MouseButton, Pixels, Point, TestAppContext, point, px, size};
 use rizzy_deck::pages::media::player::RecordingPlayer;
 use rizzy_deck::pages::media::timeline::Timeline;
+use rizzy_deck::services::PlaybackSettings;
 use rizzy_deck::services::headless::settle;
-use std::time::{Duration, Instant};
-use support::{Made, Test, split, write};
+use std::time::Duration;
+use support::{Made, Test, names_in, split, write, write_version};
 
 const SECOND: Duration = Duration::from_secs(1);
 
@@ -35,7 +34,6 @@ trait Editing {
     fn exactly(&self, cx: &mut TestAppContext, millis: u64);
     fn edits(&self, name: &str) -> EditsFile;
     fn state(&self, cx: &mut TestAppContext) -> String;
-    fn saved(&self, cx: &mut TestAppContext, name: &str, count: usize);
     fn versions(&self, cx: &mut TestAppContext) -> Vec<String>;
     fn timeline(&self, cx: &mut TestAppContext, share: f32) -> Point<Pixels>;
     fn drag_to(&self, cx: &mut TestAppContext, id: &str, to: Point<Pixels>, modifiers: Modifiers);
@@ -90,17 +88,6 @@ impl Editing for Test {
 
     fn state(&self, cx: &mut TestAppContext) -> String {
         self.label(cx, "edit-state")
-    }
-
-    /// Until the recording has so many versions, in the file and in the list, and nothing is saved any more.
-    fn saved(&self, cx: &mut TestAppContext, name: &str, count: usize) {
-        settle(cx, "the save", |cx| {
-            self.act(cx, |_, _| {});
-            let known = self.ask(cx, |player| player.versions().map(<[_]>::len));
-            !self.app.services.exports.is_busy() && known == Some(count)
-        });
-        assert_eq!(self.edits(name).versions.len(), count);
-        self.wait(cx);
     }
 
     /// The rows of the versions from the top.
@@ -163,6 +150,28 @@ fn open(cx: &mut TestAppContext) -> Test {
     Test::open(cx, &[("one", split()), ("two", split())])
 }
 
+/// The same, with versions of the first one that have only these seconds of it.
+fn open_with(cx: &mut TestAppContext, versions: &[(u64, u64)]) -> Test {
+    let folder = tempfile::tempdir().unwrap();
+    for (name, created) in [("one", 1000), ("two", 999)] {
+        write(
+            &folder.path().join("recordings").join(name),
+            created,
+            &split(),
+        );
+    }
+    for (start, end) in versions {
+        write_version(&folder.path().join("recordings/one"), *start..*end);
+    }
+    let test = Test::open_folder(cx, folder, |backends| backends);
+    test.wait(cx);
+    assert_eq!(test.versions(cx).len(), versions.len());
+    test
+}
+
+const KEPT: &str = "The recording stays as it is. Your changes are kept beside it";
+const NOTHING_CHANGED: &str = "Nothing is changed";
+
 fn is_editing(test: &Test, cx: &TestAppContext) -> bool {
     test.ask(cx, RecordingPlayer::is_editing)
 }
@@ -178,13 +187,13 @@ fn the_ends_are_set_with_keys_and_undone(cx: &mut TestAppContext) {
 
     test.edit(cx);
     assert!(test.has_label(cx, "Editing the original"));
-    assert_eq!(test.state(cx), "Nothing is changed");
+    assert_eq!(test.state(cx), NOTHING_CHANGED);
     test.press(cx, &["shift-right", "."]);
     test.exactly(cx, 1017);
     test.press(cx, &["i"]);
     // To the millisecond in which that picture begins.
     assert_eq!(test.trim(cx), (1016, None));
-    assert_eq!(test.state(cx), "Not saved yet");
+    assert_eq!(test.state(cx), KEPT);
     assert_eq!(
         test.label(cx, "trim-times"),
         "Start 0:01.01  \u{b7}  End 0:10.00  \u{b7}  Length 0:08.98"
@@ -363,37 +372,14 @@ fn a_look_from_nearer_shows_less_time(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-fn a_version_is_saved_beside_the_recording_and_played(cx: &mut TestAppContext) {
-    let test = open(cx);
-    test.edit(cx);
-    test.set(cx, 2, 6);
-    assert!(test.has_label(cx, "Save as v2"));
-    test.press(cx, &["ctrl-s"]);
-    test.saved(cx, "one", 1);
-    // It goes on with the new version.
-    assert!(test.has_label(cx, "Editing v2"));
-    assert_eq!(test.state(cx), "Saved");
+fn versions_from_before_are_played_and_edited(cx: &mut TestAppContext) {
+    let test = open_with(cx, &[(2, 6), (3, 6)]);
     let rows = test.versions(cx);
-    assert!(rows[0].starts_with("v2, 0:04  \u{b7}  "), "{rows:?}");
-    let original = std::fs::read(test.path("one").join("Wide.mkv")).unwrap();
-    assert!(
-        original.iter().all(|byte| *byte == 0),
-        "nobody wrote into it"
-    );
-
-    // Another one from there, and then out, which needs no question.
-    test.set(cx, 3, 6);
-    test.click(cx, "save-version");
-    test.saved(cx, "one", 2);
-    test.press(cx, &["escape"]);
-    test.wait(cx);
-    assert!(!is_editing(&test, cx) && !test.has_label(cx, "Save your changes?"));
-    assert_eq!(test.ask(cx, RecordingPlayer::version), Some(3));
-    assert_eq!(test.ask(cx, RecordingPlayer::duration), 3 * SECOND);
-    assert_eq!(test.versions(cx).len(), 2);
+    assert!(rows[1].starts_with("v2, 0:04  \u{b7}  "), "{rows:?}");
 
     // The arrow keys go through them, the newest first, and then on to the next recording.
     test.click_version(cx, 3);
+    assert_eq!(test.ask(cx, RecordingPlayer::duration), 3 * SECOND);
     test.press(cx, &["down"]);
     test.wait(cx);
     assert_eq!(test.ask(cx, RecordingPlayer::version), Some(2));
@@ -427,213 +413,176 @@ fn a_version_is_saved_beside_the_recording_and_played(cx: &mut TestAppContext) {
     );
 }
 
+/// The user's wish: a recording has no Save at all, only Export.
 #[gpui_kit::test]
-fn the_original_is_overwritten_only_after_a_question(cx: &mut TestAppContext) {
-    let test = open(cx);
+fn a_recording_is_only_exported_and_never_saved(cx: &mut TestAppContext) {
+    let test = open_with(cx, &[(2, 6)]);
+    let own = names_in(&test.path("one"));
+    let assert_no_save = |cx: &mut TestAppContext| {
+        for id in ["save-version", "save-menu", "save-copy", "save-as"] {
+            assert!(!test.has(cx, id), "{id}");
+        }
+        let words = test.words(cx);
+        let mut saves = words.iter().filter(|word| {
+            word.starts_with("Save") || word.starts_with("Replace") || word.contains("in place")
+        });
+        assert_eq!(saves.next(), None);
+    };
+    assert_no_save(cx);
     test.edit(cx);
     test.set(cx, 2, 6);
-    test.press(cx, &["ctrl-s"]);
-    test.saved(cx, "one", 1);
-    test.press(cx, &["escape"]);
-    // The header has the row of the original.
-    test.choose(cx, 0);
-    assert_eq!(test.ask(cx, RecordingPlayer::version), None);
-    test.edit(cx);
-    test.set(cx, 1, 9);
-    let ways = [
-        "Save as v3",
-        "Save in place, over the original\u{2026}",
-        "Save as\u{2026}",
+    assert_no_save(cx);
+    assert!(test.has_label(cx, "Export\u{2026}"));
+    // The button, both keys, and the menus of the recording and of a version ask the same.
+    let ask: [&dyn Fn(&mut TestAppContext); 5] = [
+        &|cx| test.click(cx, "export"),
+        &|cx| test.press(cx, &["ctrl-s"]),
+        &|cx| test.press(cx, &["ctrl-shift-s"]),
+        &|cx| {
+            let row = test.row(cx, 0);
+            test.right_click(cx, row);
+            assert_no_save(cx);
+            test.click_label(cx, "Export\u{2026}");
+        },
+        &|cx| {
+            test.act(cx, |window, cx| window.right_click(("version", 2_u32), cx));
+            test.act(cx, |_, _| {});
+            assert_no_save(cx);
+            test.click_label(cx, "Export\u{2026}");
+        },
     ];
-    test.click(cx, "save-menu");
-    assert_eq!(test.menu(cx), ways);
-    test.click_label(cx, ways[1]);
-    assert!(test.has_label(cx, "Overwrite the original recording?"));
-    let words = test.words(cx).join("\n");
-    assert!(
-        words.contains("The original files are overwritten"),
-        "{words}"
-    );
-    assert!(words.contains("This cannot be undone."), "{words}");
-    test.press(cx, &["escape"]);
-    assert!(!test.app.services.exports.is_busy());
-    assert_eq!(
-        Manifest::load(&test.path("one")).unwrap().duration_ms,
-        10_000
-    );
-
-    test.click(cx, "save-menu");
-    test.click_label(cx, ways[1]);
-    test.click_label(cx, "Overwrite the original");
-    settle(cx, "the new files", |cx| {
-        test.act(cx, |_, _| {});
-        Manifest::load(&test.path("one")).unwrap().duration_ms == 8000
-            && test.ask(cx, RecordingPlayer::duration) == 8 * SECOND
-    });
-    test.wait(cx);
-    assert!(!is_editing(&test, cx), "it is what was wanted now");
-    assert_eq!(test.trim(cx), (0, None));
-    assert!(!test.path("one").join(".saving").exists());
-    assert_eq!(test.versions(cx).len(), 1);
-    // What the version was made of is gone, so it is only played.
-    test.click_version(cx, 2);
-    assert_eq!(test.ask(cx, RecordingPlayer::duration), 4 * SECOND);
-    test.give_keys(cx);
-    test.press(cx, &["e"]);
-    assert!(!is_editing(&test, cx));
-    // The recording is edited as before.
-    test.choose(cx, 0);
-    test.edit(cx);
-    assert!(test.has_label(cx, "Save as v3"));
+    for (index, ask) in ask.iter().enumerate() {
+        ask(cx);
+        settle(cx, &format!("question {index}"), |cx| {
+            test.act(cx, |_, _| {});
+            test.has(cx, "export-form")
+        });
+        test.press(cx, &["escape"]);
+        assert!(!test.has(cx, "export-form"), "{index}");
+        test.wait(cx);
+        test.give_keys(cx);
+    }
+    assert!(test.app.services.exports.list().is_empty());
+    test.save(cx);
+    assert_eq!(names_in(&test.path("one")), own);
+    assert_eq!(test.edits("one").versions.len(), 1);
 }
 
 #[gpui_kit::test]
-fn a_version_is_overwritten_and_the_original_is_not(cx: &mut TestAppContext) {
-    let test = open(cx);
+fn an_export_is_one_file_where_the_user_says(cx: &mut TestAppContext) {
+    let test = open_with(cx, &[(2, 3)]);
     test.edit(cx);
-    test.set(cx, 2, 6);
+    test.set(cx, 2, 4);
     test.press(cx, &["ctrl-s"]);
-    test.saved(cx, "one", 1);
-    test.set(cx, 4, 6);
-    test.click(cx, "save-menu");
-    test.click_label(cx, "Save in place, over v2\u{2026}");
-    assert!(test.has_label(cx, "Overwrite v2?"));
-    test.click_label(cx, "Overwrite v2");
-    settle(cx, "the new files", |cx| {
-        test.act(cx, |_, _| {});
-        !test.app.services.exports.is_busy() && test.edits("one").versions[0].duration_ms == 2000
-    });
-    settle(cx, "the row", |cx| {
-        test.versions(cx)[0].starts_with("v2, 0:02")
-    });
-    assert_eq!(test.state(cx), "Saved");
-    assert_eq!(
-        Manifest::load(&test.path("one")).unwrap().duration_ms,
-        10_000
-    );
-}
-
-#[gpui_kit::test]
-fn a_copy_goes_where_the_user_says(cx: &mut TestAppContext) {
-    let test = open(cx);
-    test.edit(cx);
-    test.set(cx, 2, 6);
-    test.press(cx, &["ctrl-shift-s"]);
-    assert!(test.has_label(cx, "Save as"));
+    settle(cx, "the question", |cx| test.has(cx, "export-form"));
     // The name is selected, so typing replaces it.
     test.press(cx, &["backspace", "enter"]);
-    assert!(test.has(cx, "copy-name"), "it needs a name");
-    test.act(cx, |window, cx| window.input("Trip", cx));
-    let place = test.folder.path().join("films");
-    std::fs::create_dir(&place).unwrap();
-    test.click(cx, "choose-folder");
-    let chosen = place.clone();
-    cx.simulate_path_prompt_response(move |_| Some(vec![chosen]));
-    cx.run_until_parked();
-    test.click_label(cx, "Save");
-    settle(cx, "the copy", |_| place.join("Trip").is_dir());
-    let mut files: Vec<_> = std::fs::read_dir(place.join("Trip"))
-        .unwrap()
-        .map(|file| file.unwrap().file_name().into_string().unwrap())
-        .collect();
-    files.sort();
-    assert_eq!(
-        files,
-        [
-            "Left.mkv",
-            "Microphone.flac",
-            "Music.flac",
-            "Right.mkv",
-            "Wide.mkv"
-        ]
-    );
-    // It is no version, so the changes are still to be saved.
-    settle(cx, "the end", |_| !test.app.services.exports.is_busy());
-    assert_eq!(test.state(cx), "Not saved yet");
-    assert!(!test.path("one").join("versions").exists());
+    assert!(test.has(cx, "export-name"), "it needs a name");
+    settle(cx, "the encoders", |cx| {
+        test.act(cx, |_, _| {});
+        !test.has_label(cx, "Trying which encoders work\u{2026}")
+    });
+    // Only what can really be written is there: this computer has no encoder for HEVC.
+    test.click(cx, "export-codec");
+    let codecs = [VideoCodec::H264, VideoCodec::Av1].map(VideoCodec::name);
+    assert_eq!(test.menu(cx), codecs);
+    test.click_label(cx, codecs[1]);
+    test.click(cx, "export-format");
+    assert_eq!(test.menu(cx), ["MP4", "MOV", "MKV"]);
+    test.click_label(cx, "MKV");
+    assert!(test.has_label(cx, "Frame rate: 60 fps, as recorded"));
+    let films = test.films();
+    test.click(cx, "export-name");
+    test.export_to(cx, "Trip", &films);
+    test.exported(cx);
+    assert_eq!(names_in(&films), ["Trip.mkv"]);
+    let made = test.app.writer.films();
+    // Three videos of the recording in one, at its own rate, and what is kept of it.
+    assert_eq!(made.len(), 1);
+    assert_eq!(made[0].0.pictures.len(), 2 * 60);
+    assert_eq!(test.state(cx), KEPT);
     let is_there = test
         .player(cx)
         .read_with(cx, |player, _| player.focus_handle());
     test.act(cx, |window, _| assert!(is_there.is_focused(window)));
 
-    // A version is copied as it is, from its own files.
+    // The next one begins with the same choice, and with another name nothing is overwritten.
     test.press(cx, &["ctrl-s"]);
-    test.saved(cx, "one", 1);
+    settle(cx, "the question", |cx| test.has(cx, "export-form"));
+    test.act(cx, |window, cx| {
+        window.press("ctrl-a", cx);
+        window.input("Trip", cx);
+    });
+    test.press(cx, &["enter"]);
+    test.exported(cx);
+    assert_eq!(names_in(&films), ["Trip (2).mkv", "Trip.mkv"]);
+    let settings: PlaybackSettings = test.app.services.settings.get();
+    assert_eq!(settings.export.film, FilmFormat::Mkv);
+    assert_eq!(settings.export.codec, Some(VideoCodec::Av1));
+
+    // A version is exported as it is.
     test.press(cx, &["escape"]);
     test.wait(cx);
-    let written = test.app.writer.asked().len();
     test.act(cx, |window, cx| window.right_click(("version", 2_u32), cx));
     test.act(cx, |_, _| {});
-    test.click_label(cx, "Save as\u{2026}");
-    settle(cx, "the question", |cx| test.has(cx, "copy-name"));
+    test.click_label(cx, "Export\u{2026}");
+    settle(cx, "the question", |cx| test.has(cx, "export-form"));
     test.press(cx, &["enter"]);
-    settle(cx, "the copy", |_| {
-        std::fs::read_dir(&place).unwrap().count() == 2 && !test.app.services.exports.is_busy()
-    });
-    assert!(place.join("one v2").is_dir(), "the folder is remembered");
-    assert_eq!(
-        test.app.writer.asked().len(),
-        written,
-        "nothing is encoded again"
-    );
+    test.exported(cx);
+    assert!(names_in(&films).contains(&"one v2.mkv".to_owned()));
+    assert_eq!(test.app.writer.films()[2].0.pictures.len(), 60);
+    assert!(test.app.writer.asked().is_empty(), "no other file is made");
 }
 
 #[gpui_kit::test]
-fn a_save_is_followed_and_cancelled_and_tried_again(cx: &mut TestAppContext) {
+fn an_export_is_followed_and_cancelled_and_tried_again(cx: &mut TestAppContext) {
     let test = open(cx);
     test.edit(cx);
     test.set(cx, 2, 6);
+    let films = test.films();
     test.app.writer.take_time(Duration::from_secs(600));
     test.press(cx, &["ctrl-s"]);
+    test.export_to(cx, "Trip", &films);
     let has =
         |cx: &mut TestAppContext, part: &str| test.words(cx).iter().any(|word| word.contains(part));
-    settle(cx, "the progress", |cx| has(cx, "Saving: 1"));
-    assert_eq!(test.state(cx), "Being saved");
-    // One at a time, and nothing is lost by leaving.
-    test.press(cx, &["ctrl-s"]);
-    assert_eq!(test.app.services.exports.list().len(), 1);
+    settle(cx, "the progress", |cx| has(cx, "Exporting: "));
+    // It can be changed meanwhile, which changes nothing about what is exported.
+    test.press(cx, &["x"]);
+    assert_eq!(test.trim(cx), (0, None));
+    test.press(cx, &["ctrl-z"]);
     test.click_label(cx, "Cancel");
     settle(cx, "the end", |cx| {
-        !has(cx, "Saving") && !has(cx, "Stopping")
+        !has(cx, "Exporting") && !has(cx, "Stopping")
     });
-    assert_eq!(test.state(cx), "Not saved yet");
-    assert!(!test.path("one").join("versions").exists());
+    assert!(names_in(&films).is_empty());
 
     test.app.writer.take_time(Duration::ZERO);
-    let next = test.app.writer.asked().len() + 2;
+    let next = test.app.writer.films().len() + 1;
     test.app.writer.fail_at(next);
     test.press(cx, &["ctrl-s"]);
+    test.export_to(cx, "Trip", &films);
     settle(cx, "the problem", |cx| {
-        has(cx, "Not saved: v2 of Recording")
+        has(cx, "Not exported: \u{201c}Trip\u{201d}")
     });
     assert!(has(cx, "no space left"));
-    assert!(!test.path("one").join("versions").exists());
+    assert!(names_in(&films).is_empty());
     test.app.writer.repair();
     test.click_label(cx, "Try again");
-    test.saved(cx, "one", 1);
-    assert_eq!(test.state(cx), "Saved");
-    assert!(!has(cx, "Not saved: v2"));
+    test.exported(cx);
+    assert_eq!(names_in(&films), ["Trip.mp4"]);
+    assert!(!has(cx, "Not exported"));
 }
 
 #[gpui_kit::test]
 fn versions_are_renamed_and_deleted(cx: &mut TestAppContext) {
-    let test = open(cx);
-    test.edit(cx);
-    test.set(cx, 2, 6);
-    test.press(cx, &["ctrl-s"]);
-    test.saved(cx, "one", 1);
-    test.set(cx, 3, 6);
-    test.press(cx, &["ctrl-s"]);
-    test.saved(cx, "one", 2);
-    test.press(cx, &["escape"]);
-    test.wait(cx);
+    let test = open_with(cx, &[(2, 6), (3, 6)]);
 
     test.click_version(cx, 2);
     let all = [
         "Play",
         "Edit this version",
         "Rename\u{2026}",
-        "Save as\u{2026}",
+        "Export\u{2026}",
         "Show in folder",
         "Delete version\u{2026}",
     ];
@@ -698,19 +647,20 @@ fn versions_are_renamed_and_deleted(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-fn a_recording_that_is_being_saved_can_be_deleted(cx: &mut TestAppContext) {
+fn a_recording_that_is_being_exported_can_be_deleted(cx: &mut TestAppContext) {
     let test = open(cx);
     test.edit(cx);
     test.set(cx, 2, 6);
     test.app.writer.take_time(Duration::from_secs(600));
     test.press(cx, &["ctrl-s"]);
-    settle(cx, "the writer", |_| !test.app.writer.asked().is_empty());
+    test.export_to(cx, "Trip", &test.films());
+    settle(cx, "the writer", |_| !test.app.writer.films().is_empty());
     let row = test.row(cx, 0);
     test.right_click(cx, row);
     test.click_label(cx, "Delete recording\u{2026}");
     let words = test.words(cx).join("\n");
     assert!(
-        words.contains("What is being saved of it is given up."),
+        words.contains("What is being exported of it is given up."),
         "{words}"
     );
     test.click_label(cx, "Delete recording");
@@ -720,127 +670,53 @@ fn a_recording_that_is_being_saved_can_be_deleted(cx: &mut TestAppContext) {
     assert!(!test.app.services.exports.is_busy());
 }
 
-const QUESTION: &str = "Save your changes?";
-
 #[gpui_kit::test]
-fn unsaved_changes_are_asked_about(cx: &mut TestAppContext) {
+fn changes_are_kept_without_a_question(cx: &mut TestAppContext) {
     let test = open(cx);
     test.edit(cx);
-    // Without a change nobody asks.
     test.press(cx, &["e"]);
-    assert!(!is_editing(&test, cx) && !test.has_label(cx, QUESTION));
+    assert!(!is_editing(&test, cx) && !test.has(cx, "kept-changes"));
     test.edit(cx);
     test.set(cx, 2, 6);
 
-    // Every way out.
+    // Out of it, and what is played is the recording as it is, with a word about what is kept.
     test.press(cx, &["escape"]);
-    assert!(test.has_label(cx, QUESTION));
-    test.press(cx, &["escape"]);
-    assert!(is_editing(&test, cx) && !test.has_label(cx, QUESTION));
-    let second = test.row(cx, 1);
-    test.act(cx, |window, cx| {
-        window.pointer_down(second, MouseButton::Left, cx);
-        window.pointer_up(second, MouseButton::Left, cx);
-    });
-    assert!(test.has_label(cx, QUESTION));
-    test.click(cx, "stay");
-    assert_eq!(test.shown(cx), "one");
+    assert!(!is_editing(&test, cx) && test.has(cx, "kept-changes"));
+    test.click(cx, "go-on-editing");
     assert_eq!(test.trim(cx), (2000, Some(6000)));
-    // A right click asks nothing, and selects nothing either.
-    test.right_click(cx, second);
-    assert!(!test.has_label(cx, QUESTION) && !test.menu(cx).is_empty());
-    assert_eq!(test.shown(cx), "one");
-    // The player has a button of this name, too.
-    test.act(cx, |window, cx| {
-        let mut all = window.elements().into_iter();
-        let item = all.find(|element| {
-            element.role() == Some(Role::MenuItem) && element.label() == Some("Play")
-        });
-        let at = item.unwrap().bounds().center();
-        window.pointer_move(at, None, cx);
-        window.pointer_down(at, MouseButton::Left, cx);
-        window.pointer_up(at, MouseButton::Left, cx);
-    });
-    assert!(test.has_label(cx, QUESTION));
-
-    test.click_label(cx, "Don\u{2019}t save");
+    // On to another recording, and back.
+    test.choose(cx, 1);
     assert_eq!(test.shown(cx), "two");
-    test.wait(cx);
-    assert!(
-        test.ask(cx, RecordingPlayer::is_playing),
-        "that was asked for"
-    );
     test.save(cx);
-    assert_eq!(test.edits("one").draft, Edit::default());
+    assert_eq!(test.edits("one").draft.start_ms, 2000);
+    test.choose(cx, 0);
+    assert!(test.has(cx, "kept-changes"));
+    test.edit(cx);
+    assert_eq!(test.trim(cx), (2000, Some(6000)));
 
     // Another page is no way out: everything is as it was afterwards.
-    test.choose(cx, 0);
-    test.edit(cx);
-    test.set(cx, 2, 6);
     test.leave(cx);
     test.act(cx, |_, _| {});
     test.come_back(cx);
     test.wait(cx);
-    assert!(is_editing(&test, cx) && !test.has_label(cx, QUESTION));
+    assert!(is_editing(&test, cx));
     assert_eq!(test.trim(cx), (2000, Some(6000)));
-
-    // Saving, with Enter.
-    test.act(cx, |window, cx| {
-        window.pointer_down(second, MouseButton::Left, cx);
-        window.pointer_up(second, MouseButton::Left, cx);
-    });
-    test.press(cx, &["enter"]);
-    settle(cx, "the version", |_| {
-        !test.app.services.exports.is_busy() && test.edits("one").versions.len() == 1
-    });
-    assert_eq!(test.shown(cx), "two");
-    settle(cx, "the row", |cx| {
-        test.words(cx)
-            .iter()
-            .any(|word| word.ends_with("2 versions"))
-    });
 }
 
 #[gpui_kit::test]
-fn what_was_saved_just_now_is_not_unsaved(cx: &mut TestAppContext) {
+fn quitting_keeps_the_changes(cx: &mut TestAppContext) {
     let test = open(cx);
     test.edit(cx);
     test.set(cx, 2, 6);
-    assert!(test.ask(cx, RecordingPlayer::is_unsaved));
-    test.press(cx, &["ctrl-s"]);
-    // Nothing runs here meanwhile, so the player has not heard yet that it is saved.
-    let until = Instant::now() + Duration::from_secs(20);
-    while test.app.services.exports.is_busy() {
-        assert!(Instant::now() < until, "it is not saved");
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    assert!(!test.ask(cx, RecordingPlayer::is_unsaved));
-    test.saved(cx, "one", 1);
-    assert!(!test.ask(cx, RecordingPlayer::is_unsaved));
-}
-
-#[gpui_kit::test]
-fn the_window_does_not_close_over_unsaved_changes(cx: &mut TestAppContext) {
-    let test = open(cx);
-    test.edit(cx);
-    test.set(cx, 2, 6);
-    for key in ["ctrl-w", "ctrl-q"] {
-        test.press(cx, &[key]);
-        settle(cx, "the question", |cx| test.has_label(cx, QUESTION));
-        test.click(cx, "stay");
-        assert!(is_editing(&test, cx), "{key}");
-    }
-    // It ends once it is saved, and not before.
-    test.app.writer.take_time(Duration::from_millis(300));
     test.press(cx, &["ctrl-q"]);
-    settle(cx, "the question", |cx| test.has_label(cx, QUESTION));
-    test.click(cx, "save-first");
     settle(cx, "the end", |cx| {
         cx.executor().advance_clock(Duration::from_millis(100));
         cx.windows().is_empty()
     });
-    assert!(!test.app.services.exports.is_busy());
-    assert_eq!(test.edits("one").versions.len(), 1);
+    // The page is kept by the test, so only the end of the application is left.
+    cx.quit();
+    let draft = test.edits("one").draft;
+    assert_eq!((draft.start_ms, draft.end_ms), (2000, Some(6000)));
 }
 
 #[gpui_kit::test]
@@ -850,7 +726,8 @@ fn quitting_asks_about_what_is_being_saved(cx: &mut TestAppContext) {
     test.set(cx, 2, 6);
     test.app.writer.take_time(Duration::from_secs(600));
     test.press(cx, &["ctrl-s"]);
-    settle(cx, "the writer", |_| !test.app.writer.asked().is_empty());
+    test.export_to(cx, "Trip", &test.films());
+    settle(cx, "the writer", |_| !test.app.writer.films().is_empty());
     let question = "Something is still being saved";
     test.press(cx, &["ctrl-q"]);
     settle(cx, "the question", |cx| test.has_label(cx, question));
@@ -871,10 +748,11 @@ fn quitting_asks_about_what_is_being_saved(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert!(
         !cx.windows().is_empty(),
-        "nobody wanted it to end without the version"
+        "nobody wanted it to end without the film"
     );
 
     test.press(cx, &["ctrl-s"]);
+    test.export_to(cx, "Trip", &test.films());
     settle(cx, "the save", |_| test.app.services.exports.is_busy());
     test.press(cx, &["ctrl-q"]);
     settle(cx, "the question", |cx| test.has_label(cx, question));
@@ -886,7 +764,7 @@ fn quitting_asks_about_what_is_being_saved(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-fn what_was_not_saved_last_time_is_still_there(cx: &mut TestAppContext) {
+fn what_was_changed_last_time_is_still_there(cx: &mut TestAppContext) {
     let folder = tempfile::tempdir().unwrap();
     let one = folder.path().join("recordings/one");
     write(&one, 1000, &split());
@@ -900,46 +778,40 @@ fn what_was_not_saved_last_time_is_still_there(cx: &mut TestAppContext) {
     std::fs::write(one.join(EDITS_FILE), serde_json::to_string(&edits).unwrap()).unwrap();
     let test = Test::open_folder(cx, folder, |backends| backends);
     test.wait(cx);
-    assert!(!is_editing(&test, cx) && test.has(cx, "unsaved-changes"));
+    assert!(!is_editing(&test, cx) && test.has(cx, "kept-changes"));
     test.give_keys(cx);
     test.press(cx, &["end"]);
     test.press(cx, &["home"]);
     test.at(cx, 0);
     test.click(cx, "go-on-editing");
-    assert!(!test.has(cx, "unsaved-changes"));
+    assert!(!test.has(cx, "kept-changes"));
     assert_eq!(test.trim(cx), (2000, None));
     test.press(cx, &["home"]);
     test.at(cx, 2000);
     test.press(cx, &["escape"]);
-    test.click(cx, "leave");
-    assert!(!test.has(cx, "unsaved-changes") && !is_editing(&test, cx));
+    assert!(test.has(cx, "kept-changes") && !is_editing(&test, cx));
+    test.click(cx, "discard-changes");
+    assert!(!test.has(cx, "kept-changes"));
     test.save(cx);
     assert_eq!(test.edits("one").draft, Edit::default());
 }
 
 #[gpui_kit::test]
 fn a_narrow_window_has_everything_too(cx: &mut TestAppContext) {
-    let test = open(cx);
+    let test = open_with(cx, &[(2, 6)]);
     cx.simulate_window_resize(test.window, size(px(620.0), px(1300.0)));
     test.click_first_row(cx);
     test.edit(cx);
     test.set(cx, 2, 6);
     let list = test.bounds(cx, "recordings");
-    for id in [
-        "timeline",
-        "edit-bar",
-        "save-version",
-        "end-editing",
-        "zoom-in",
-    ] {
+    for id in ["timeline", "edit-bar", "export", "end-editing", "zoom-in"] {
         let bounds = test.bounds(cx, id);
         assert!(
             bounds.left() >= list.left() && bounds.right() <= list.right(),
             "{id}"
         );
     }
-    test.press(cx, &["ctrl-s"]);
-    test.saved(cx, "one", 1);
+    test.press(cx, &["ctrl-z", "ctrl-z", "escape"]);
     // The recording's own row closes it, so the original is in the list as well.
     let rows = test.versions(cx);
     assert!(rows[1].starts_with("Original, 0:10"), "{rows:?}");
@@ -952,12 +824,10 @@ fn a_narrow_window_has_everything_too(cx: &mut TestAppContext) {
     test.click_version(cx, 2);
     assert_eq!(test.ask(cx, RecordingPlayer::duration), 4 * SECOND);
 
-    // Closing the row is a way out, too.
+    // Closing the row is a way out, too, and asks nothing.
     test.edit(cx);
     test.press(cx, &["x"]);
     test.click_first_row(cx);
-    assert!(test.has_label(cx, QUESTION));
-    test.click(cx, "leave");
     test.page
         .read_with(cx, |page, _| assert!(page.recording_player().is_none()));
 }
@@ -1027,14 +897,9 @@ fn an_edge_out_of_view_keeps_the_keys(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn the_row_and_its_original_have_a_keyboard_each(cx: &mut TestAppContext) {
-    let test = open(cx);
+    let test = open_with(cx, &[(2, 6)]);
     cx.simulate_window_resize(test.window, size(px(620.0), px(1300.0)));
     test.click_first_row(cx);
-    test.edit(cx);
-    test.set(cx, 2, 6);
-    test.press(cx, &["ctrl-s"]);
-    test.saved(cx, "one", 1);
-    test.press(cx, &["escape"]);
     test.wait(cx);
     // The arrows go through the versions and end at the original.
     test.click_version(cx, 2);
@@ -1054,20 +919,15 @@ fn the_row_and_its_original_have_a_keyboard_each(cx: &mut TestAppContext) {
 
 /// A version with a trim, and a recording that is open with changes from another time that count for the original.
 fn with_leftover(cx: &mut TestAppContext) -> Test {
-    let test = open(cx);
-    test.edit(cx);
-    test.set(cx, 2, 6);
-    test.press(cx, &["ctrl-s"]);
-    test.saved(cx, "one", 1);
-    test.press(cx, &["escape"]);
+    let test = open_with(cx, &[(2, 6)]);
     test.choose(cx, 1);
     test.save(cx);
     let mut edits = test.edits("one");
-    (edits.base, edits.draft.start_ms) = (None, 4000);
+    (edits.base, edits.draft.start_ms, edits.draft.end_ms) = (None, 4000, Some(6000));
     let file = test.path("one").join(EDITS_FILE);
     std::fs::write(file, serde_json::to_string(&edits).unwrap()).unwrap();
     test.choose(cx, 0);
-    assert!(test.has(cx, "unsaved-changes"));
+    assert!(test.has(cx, "kept-changes"));
     test
 }
 
@@ -1075,29 +935,26 @@ fn with_leftover(cx: &mut TestAppContext) -> Test {
 fn changes_from_another_time_are_asked_about_before_something_else_is_edited(
     cx: &mut TestAppContext,
 ) {
+    const QUESTION: &str = "Discard the changes to the original?";
     let test = with_leftover(cx);
     test.click_version(cx, 2);
     test.give_keys(cx);
     test.press(cx, &["e"]);
     assert!(test.has_label(cx, QUESTION) && !is_editing(&test, cx));
-    test.click(cx, "stay");
-    assert!(!is_editing(&test, cx) && test.has(cx, "unsaved-changes"));
+    test.press(cx, &["escape"]);
+    assert!(!is_editing(&test, cx) && test.has(cx, "kept-changes"));
     assert_eq!(test.trim(cx), (4000, Some(6000)));
     // The menu of the version asks as well.
     test.act(cx, |window, cx| window.right_click(("version", 2_u32), cx));
     test.act(cx, |_, _| {});
     test.click_label(cx, "Edit this version");
     assert!(test.has_label(cx, QUESTION));
-    test.click(cx, "save-first");
+    test.click_label(cx, "Discard them");
     settle(cx, "the editor", |cx| is_editing(&test, cx));
-    test.saved(cx, "one", 2);
-    // They are a version now, and this is the one that was asked for.
     assert!(test.has_label(cx, "Editing v2"));
     assert_eq!(test.trim(cx), (2000, Some(6000)));
     test.save(cx);
     let edits = test.edits("one");
-    let new = edits.version(3).unwrap().edit.clone().unwrap();
-    assert_eq!((new.start_ms, new.end_ms), (4000, Some(6000)));
     assert_eq!((edits.base, edits.draft.start_ms), (Some(2), 2000));
 }
 
@@ -1106,156 +963,61 @@ fn what_is_for_the_same_is_gone_on_with(cx: &mut TestAppContext) {
     let test = with_leftover(cx);
     test.give_keys(cx);
     test.press(cx, &["e"]);
-    assert!(is_editing(&test, cx) && !test.has_label(cx, QUESTION));
+    assert!(is_editing(&test, cx) && !test.has_label(cx, "Discard them"));
     assert_eq!(test.trim(cx), (4000, Some(6000)));
 }
 
 #[gpui_kit::test]
-fn nothing_is_changed_while_the_original_is_overwritten(cx: &mut TestAppContext) {
-    let test = open(cx);
-    test.edit(cx);
-    test.set(cx, 2, 6);
-    let replace = |cx: &mut TestAppContext| {
-        test.click(cx, "save-menu");
-        test.click_label(cx, "Save in place, over the original\u{2026}");
-        test.click_label(cx, "Overwrite the original");
-    };
-    let writes = |cx: &mut TestAppContext| {
-        settle(cx, "the writer", |_| {
-            test.app.services.exports.is_overwriting(&test.path("one"))
-                && !test.app.writer.asked().is_empty()
-        });
-    };
-    let trimmed = (2000, Some(6000));
-    test.app.writer.take_time(Duration::from_secs(600));
-    replace(cx);
-    writes(cx);
-    assert!(
-        test.state(cx)
-            .starts_with("Being saved. It cannot be changed")
-    );
-    test.press(cx, &["home", "shift-right", "i", "o", "x", "ctrl-z"]);
-    assert_eq!(test.trim(cx), trimmed);
-    let to = test.timeline(cx, 0.8);
-    test.drag_to(cx, "trim-end", to, Modifiers::alt());
-    test.press(cx, &["left"]);
-    assert_eq!(test.trim(cx), trimmed);
-    let mut disabled = Vec::new();
-    test.act(cx, |window, _| {
-        for id in ["undo", "redo", "set-start", "set-end", "clear-trim"] {
-            disabled.push(window.find(id).disabled());
-        }
-    });
-    assert_eq!(disabled, [Some(true); 5]);
-
-    // Nothing has changed after Cancel, and it can go on.
-    test.click_label(cx, "Cancel");
-    settle(cx, "the end", |cx| test.state(cx) == "Not saved yet");
-    settle(cx, "the keys", |cx| {
-        test.give_keys(cx);
-        test.press(cx, &["x"]);
-        test.trim(cx) == (0, None)
-    });
-    test.press(cx, &["ctrl-z"]);
-    assert_eq!(test.trim(cx), trimmed);
-
-    // After it failed, what is saved is what is seen then, and that is asked about again.
-    test.app.writer.take_time(Duration::ZERO);
-    test.app.writer.fail_at(test.app.writer.asked().len() + 1);
-    replace(cx);
-    settle(cx, "the problem", |cx| test.has_label(cx, "Try again"));
-    settle(cx, "the change", |cx| {
-        test.act(cx, |_, _| {});
-        test.state(cx) == "Not saved yet"
-    });
-    test.app.writer.repair();
-    test.set(cx, 1, 9);
-    test.click_label(cx, "Try again");
-    test.click_label(cx, "Overwrite the original");
-    settle(cx, "the new files", |cx| {
-        test.act(cx, |_, _| {});
-        Manifest::load(&test.path("one")).unwrap().duration_ms == 8000
-            && test.ask(cx, RecordingPlayer::duration) == 8 * SECOND
-    });
-    test.wait(cx);
-    // And the new recording is changed as any other.
-    test.edit(cx);
-    test.press(cx, &["shift-right", "i"]);
-    assert_eq!(test.trim(cx), (1000, None));
-}
-
-#[gpui_kit::test]
-fn a_deleted_version_leaves_nothing_to_be_saved(cx: &mut TestAppContext) {
-    let test = open(cx);
+fn a_deleted_version_leaves_no_changes(cx: &mut TestAppContext) {
+    let test = open_with(cx, &[(2, 6), (3, 6)]);
     let delete = |cx: &mut TestAppContext, number: u32| {
+        let left = test.versions(cx).len() - 1;
         test.act(cx, |window, cx| window.right_click(("version", number), cx));
         test.act(cx, |_, _| {});
         test.click_label(cx, "Delete version\u{2026}");
         test.click_label(cx, "Delete version");
-        settle(cx, "the list", |cx| test.versions(cx).is_empty());
+        settle(cx, "the list", |cx| test.versions(cx).len() == left);
         test.wait(cx);
     };
-    test.edit(cx);
-    test.set(cx, 2, 6);
-    test.press(cx, &["ctrl-s"]);
-    test.saved(cx, "one", 1);
-    test.press(cx, &["escape"]);
-    test.wait(cx);
+    test.click_version(cx, 2);
     delete(cx, 2);
-    assert!(!test.has(cx, "unsaved-changes"));
+    assert!(!test.has(cx, "kept-changes"));
+
+    // The same while it is edited.
+    test.click_version(cx, 3);
+    test.edit(cx);
+    assert!(test.has_label(cx, "Editing v3"));
+    delete(cx, 3);
+    assert!(!is_editing(&test, cx) && !test.has(cx, "kept-changes"));
     test.edit(cx);
     assert!(test.has_label(cx, "Editing the original"));
     assert_eq!(test.trim(cx), (0, None));
-
-    // The same while it is edited.
-    test.set(cx, 2, 6);
-    test.press(cx, &["ctrl-s"]);
-    test.saved(cx, "one", 1);
-    assert!(test.has_label(cx, "Editing v3"));
-    delete(cx, 3);
-    assert!(!is_editing(&test, cx) && !test.has(cx, "unsaved-changes"));
     test.save(cx);
     let edits = test.edits("one");
     assert_eq!((edits.base, edits.draft), (None, Edit::default()));
 }
 
 #[gpui_kit::test]
-fn a_copy_is_offered_only_where_it_can_be_made(cx: &mut TestAppContext) {
-    let test = open(cx);
-    test.edit(cx);
-    test.set(cx, 2, 6);
-    test.press(cx, &["ctrl-s"]);
-    test.saved(cx, "one", 1);
-    let can_copy = |cx: &mut TestAppContext, version: Option<u32>| {
-        match version {
-            Some(number) => {
-                test.act(cx, |window, cx| window.right_click(("version", number), cx));
-                test.act(cx, |_, _| {});
-            }
-            None => {
-                let row = test.row(cx, 0);
-                test.right_click(cx, row);
-            }
-        }
-        let mut found = None;
-        test.act(cx, |window, _| {
-            let mut all = window.elements().into_iter();
-            let item = all.find(|element| {
-                element.role() == Some(Role::MenuItem) && element.label() == Some("Save as\u{2026}")
-            });
-            found = Some(item.unwrap().disabled() != Some(true));
-        });
-        test.press(cx, &["escape"]);
-        found.unwrap()
+fn nothing_left_cannot_be_exported(cx: &mut TestAppContext) {
+    let made = Made {
+        videos: &[("Wide", (1920, 1080))],
+        ..Made::default()
     };
-    assert!(can_copy(cx, Some(2)) && can_copy(cx, None));
+    let test = Test::open(cx, &[("one", made)]);
     test.edit(cx);
-    test.set(cx, 3, 6);
-    test.app.writer.take_time(Duration::from_secs(600));
+    let can = |cx: &mut TestAppContext| {
+        let mut can = None;
+        test.act(cx, |window, _| {
+            can = Some(window.find("export").disabled() != Some(true));
+        });
+        can.unwrap()
+    };
+    assert!(can(cx));
+    test.click_label(cx, "Effects");
+    test.act(cx, |window, cx| window.click(("effect", 1_usize), cx));
+    test.click(cx, "include");
+    assert!(!can(cx));
+    test.give_keys(cx);
     test.press(cx, &["ctrl-s"]);
-    settle(cx, "the save", |_| test.app.services.exports.is_busy());
-    assert!(!can_copy(cx, Some(2)) && !can_copy(cx, None));
-    test.click_label(cx, "Cancel");
-    settle(cx, "the end", |_| !test.app.services.exports.is_busy());
-    assert!(can_copy(cx, Some(2)) && can_copy(cx, None));
+    assert!(!test.has(cx, "export-form"));
 }

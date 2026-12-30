@@ -360,7 +360,7 @@ builtin_keys! {
     FULL_SCREEN: Player, "F", "Full screen";
     STEP_BACK: Player, "Escape", "One step back";
     EDIT_RECORDING: Player, "E", "Edit";
-    SAVE_COPY: Player, "Mod+Shift+S", "Save as";
+    SAVE_COPY: Player, "Mod+Shift+S", "Save as, or export a recording";
     MOVE_VIDEO_LEFT: Arranging, "Left", "Move";
     MOVE_VIDEO_RIGHT: Arranging, "Right", "Move";
     MOVE_VIDEO_UP: Arranging, "Up", "Move";
@@ -375,7 +375,7 @@ builtin_keys! {
     SET_START: Editing, "I", "Set the start here";
     SET_END: Editing, "O", "Set the end here";
     CLEAR_TRIM: Editing, "X", "Clear the trim";
-    SAVE_VERSION: Editing, "Mod+S", "Save as a version";
+    SAVE_VERSION: Editing, "Mod+S", "Save as a version, or export a recording";
     UNDO_EDIT: Editing, "Mod+Z", "Undo";
     REDO_EDIT: Editing, "Mod+Shift+Z", "Redo";
     REDO_EDIT_TOO: Editing, "Mod+Y", "Redo";
@@ -454,8 +454,8 @@ builtin_keys! {
     DUPLICATE_MARK: PictureEditor, "Mod+D", "Duplicate";
     DELETE_MARK: PictureEditor, "Delete", "Delete";
     DELETE_MARK_TOO: PictureEditor, "Backspace", "Delete";
-    SAVE_PICTURE: PictureEditor, "Mod+S", "Save as a version";
-    SAVE_PICTURE_AS: PictureEditor, "Mod+Shift+S", "Save as";
+    SAVE_PICTURE: PictureEditor, "Mod+S", "Save as a version, or export a recording";
+    SAVE_PICTURE_AS: PictureEditor, "Mod+Shift+S", "Save as, or export a recording";
     UNDO_PICTURE: PictureEditor, "Mod+Z", "Undo";
     REDO_PICTURE: PictureEditor, "Mod+Shift+Z", "Redo";
     REDO_PICTURE_TOO: PictureEditor, "Mod+Y", "Redo";

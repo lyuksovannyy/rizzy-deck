@@ -1,6 +1,5 @@
 //! Small pieces that several parts of the page are made of.
 
-use super::RecorderPage;
 use crate::services::copy_text;
 use crate::theme::{ActiveTokens as _, radius, text, u};
 use crate::ui::{DISABLED, ROW_INSET, SteadyTooltip as _, icon};
@@ -119,13 +118,13 @@ pub fn control_size(window: &Window) -> Size {
 }
 
 /// A button that shows a value and opens a menu with the others.
-pub fn choice<T: Clone + PartialEq + 'static>(
+pub fn choice<V: 'static, T: Clone + PartialEq + 'static>(
     id: impl Into<ElementId>,
     label: impl Into<SharedString>,
     options: Vec<(T, SharedString)>,
     current: &T,
-    set: impl Fn(&mut RecorderPage, T, &mut Context<RecorderPage>) + Clone + 'static,
-    cx: &Context<RecorderPage>,
+    set: impl Fn(&mut V, T, &mut Context<V>) + Clone + 'static,
+    cx: &Context<V>,
 ) -> AnyElement {
     let options = options
         .into_iter()
@@ -135,13 +134,13 @@ pub fn choice<T: Clone + PartialEq + 'static>(
 
 /// A [`choice`] in which an option can have the reason why it cannot be chosen here. It is in the list
 /// all the same, with that reason.
-pub fn choice_with<T: Clone + PartialEq + 'static>(
+pub fn choice_with<V: 'static, T: Clone + PartialEq + 'static>(
     id: impl Into<ElementId>,
     label: impl Into<SharedString>,
     options: Vec<(T, SharedString, Option<SharedString>)>,
     current: &T,
-    set: impl Fn(&mut RecorderPage, T, &mut Context<RecorderPage>) + Clone + 'static,
-    cx: &Context<RecorderPage>,
+    set: impl Fn(&mut V, T, &mut Context<V>) + Clone + 'static,
+    cx: &Context<V>,
 ) -> AnyElement {
     let page = cx.weak_entity();
     let label = label.into();

@@ -478,17 +478,6 @@ impl RecordingPlayer {
         !is_needed && !self.is_locked() && !self.goes_with_video(target)
     }
 
-    /// Whether anything is saved. A sound without its video is none.
-    pub(super) fn keeps_something(&self) -> bool {
-        let take = self.original.as_ref().or(self.take.as_ref());
-        take.is_none_or(|take| {
-            let videos = take.tiles.iter().map(|tile| &tile.id);
-            let own = take.sounds.iter().filter(|sound| sound.in_tile.is_none());
-            let mut all = videos.chain(own.map(|sound| &sound.id));
-            all.any(|id| self.edit.is_kept(id, None))
-        })
-    }
-
     pub(super) fn keep_or_leave(&mut self, target: Target, cx: &mut Context<Self>) {
         let id = self.target_id(target);
         if id.is_empty() {

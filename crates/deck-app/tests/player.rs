@@ -814,7 +814,7 @@ fn a_right_click_opens_the_actions_of_a_recording(cx: &mut TestAppContext) {
         "Play",
         "Open folder",
         "Edit",
-        "Save as\u{2026}",
+        "Export\u{2026}",
         "Show in folder",
         "Delete recording\u{2026}",
     ];

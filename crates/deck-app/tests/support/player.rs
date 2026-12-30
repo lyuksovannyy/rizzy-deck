@@ -13,13 +13,14 @@ use gpui_kit::{
     AnyWindowHandle, App, AppContext as _, Bounds, Entity, Modifiers, MouseButton, Pixels, Point,
     Role, TestAppContext, Window, point, px, size,
 };
-pub use playing::{Made, write};
+#[allow(unused_imports, reason = "each user needs a part of it")]
+pub use playing::{Made, write, write_version};
 use rizzy_deck::pages::media::MediaPage;
 use rizzy_deck::pages::media::player::RecordingPlayer;
 use rizzy_deck::pages::recorder::RecorderPage;
 use rizzy_deck::services::headless::{Headless, settle};
 use rizzy_deck::services::{Backends, PlaybackSettings};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tempfile::TempDir;
 
@@ -36,6 +37,15 @@ pub fn split<'a>() -> Made<'a> {
         marks: &[2, 6],
         ..Made::default()
     }
+}
+
+/// The names in a folder.
+pub fn names_in(folder: &Path) -> Vec<String> {
+    let all = std::fs::read_dir(folder).unwrap();
+    let all = all.map(|entry| entry.unwrap().file_name().into_string().unwrap());
+    let mut all: Vec<_> = all.collect();
+    all.sort();
+    all
 }
 
 /// The page with made-up recordings.
@@ -87,6 +97,40 @@ impl Test {
 
     pub fn path(&self, name: &str) -> PathBuf {
         self.folder.path().join("recordings").join(name)
+    }
+
+    /// Answers the question what an export becomes: a file of this name in this folder.
+    pub fn export_to(&self, cx: &mut TestAppContext, name: &str, folder: &Path) {
+        // The first look at what can be written takes a moment.
+        settle(cx, "the question", |cx| {
+            self.act(cx, |_, _| {});
+            self.has(cx, "export-form") && !self.has_label(cx, "Trying which encoders work\u{2026}")
+        });
+        self.act(cx, |window, cx| {
+            window.press("ctrl-a", cx);
+            window.input(name, cx);
+        });
+        self.click(cx, "choose-folder");
+        let chosen = folder.to_owned();
+        cx.simulate_path_prompt_response(move |_| Some(vec![chosen]));
+        cx.run_until_parked();
+        self.press(cx, &["enter"]);
+        assert!(!self.has(cx, "export-form"));
+    }
+
+    /// Until nothing is exported any more.
+    pub fn exported(&self, cx: &mut TestAppContext) {
+        settle(cx, "the export", |cx| {
+            self.act(cx, |_, _| {});
+            !self.app.services.exports.is_busy()
+        });
+    }
+
+    /// Where exports go in the tests.
+    pub fn films(&self) -> PathBuf {
+        let films = self.folder.path().join("films");
+        std::fs::create_dir_all(&films).unwrap();
+        films
     }
 
     /// Goes to another page.

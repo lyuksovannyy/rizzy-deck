@@ -1,8 +1,8 @@
 //! Saving edited media in the background: one file or set of files after the other, as each takes what the
 //! computer has.
 //!
-//! It knows nothing about recordings. [`Exports::add`] takes any work; [`Playback::save`](super::Playback::save)
-//! makes one of an edited recording.
+//! It knows nothing about recordings. [`Exports::add`] takes any work; [`Playback::export`](super::Playback::export)
+//! makes one of a recording.
 //!
 //! - A save waits for the ones before it, and while something is being recorded, which needs the encoders
 //!   more. The user can start it all the same ([`Exports::start_now`]).
@@ -77,9 +77,6 @@ pub struct Export {
     pub title: String,
     /// The folder of what is saved, which is not to be deleted meanwhile.
     pub folder: PathBuf,
-    /// Whether it overwrites the very files that changes count from, so that nothing more may be changed until it
-    /// is over.
-    pub is_in_place: bool,
     /// How it is doing.
     pub state: ExportState,
 }
@@ -149,7 +146,7 @@ impl Exports {
         folder: impl Into<PathBuf>,
         work: ExportWork,
     ) -> ExportId {
-        self.push(title.into(), folder.into(), (false, false), work)
+        self.push(title.into(), folder.into(), false, work)
     }
 
     /// The same for something whose end the user hears of from whoever asked for it. It is forgotten when it is over.
@@ -160,26 +157,10 @@ impl Exports {
         what: impl Into<PathBuf>,
         work: ExportWork,
     ) -> ExportId {
-        self.push(title.into(), what.into(), (false, true), work)
+        self.push(title.into(), what.into(), true, work)
     }
 
-    /// The same for something that [overwrites](Export::is_in_place) what it is made of.
-    pub fn add_in_place(
-        &self,
-        title: impl Into<String>,
-        folder: impl Into<PathBuf>,
-        work: ExportWork,
-    ) -> ExportId {
-        self.push(title.into(), folder.into(), (true, false), work)
-    }
-
-    fn push(
-        &self,
-        title: String,
-        folder: PathBuf,
-        (is_in_place, is_quiet): (bool, bool),
-        work: ExportWork,
-    ) -> ExportId {
+    fn push(&self, title: String, folder: PathBuf, is_quiet: bool, work: ExportWork) -> ExportId {
         let mut queue = lock(&self.0.queue);
         queue.last_id += 1;
         let id = ExportId(queue.last_id);
@@ -192,7 +173,6 @@ impl Exports {
                 id,
                 title,
                 folder,
-                is_in_place,
                 state: state.clone(),
             },
             work,
@@ -239,24 +219,6 @@ impl Exports {
     /// Whether something in this folder is being saved or waits for it.
     pub fn is_saving(&self, folder: &Path) -> bool {
         lock(&self.0.queue).has(folder)
-    }
-
-    /// Whether the files in this folder are being overwritten, or will be.
-    pub fn is_overwriting(&self, folder: &Path) -> bool {
-        let queue = lock(&self.0.queue);
-        let mut open = queue.entries.iter().map(|entry| &entry.export);
-        open.any(|export| export.is_in_place && export.folder == folder && !export.state.is_over())
-    }
-
-    /// Forgets those of this folder that failed or were cancelled: what they were to be made of is not there any
-    /// more.
-    pub(super) fn forget_failed(&self, folder: &Path) {
-        let is_failed = |export: &Export| {
-            let state = &export.state;
-            export.folder == folder
-                && matches!(state, ExportState::Failed(_) | ExportState::Cancelled)
-        };
-        (lock(&self.0.queue).entries).retain(|entry| !is_failed(&entry.export));
     }
 
     /// Gives one up. One that is running ends in a moment, unless its files are getting their places already.
@@ -666,20 +628,6 @@ mod tests {
             "{}",
             notice.body
         );
-    }
-
-    #[test]
-    fn it_is_known_what_is_overwritten() {
-        let rig = rig();
-        let (work, go) = slow();
-        let id = rig.exports.add_in_place("Original", "/a", work);
-        let is_overwriting = |folder: &str| rig.exports.is_overwriting(Path::new(folder));
-        assert!(is_overwriting("/a") && !is_overwriting("/b"));
-        go.send(()).unwrap();
-        rig.until(id, "is saved", ExportState::is_over);
-        assert!(!is_overwriting("/a"));
-        rig.exports.add("Version 2", "/a", slow().0);
-        assert!(!is_overwriting("/a"));
     }
 
     #[test]

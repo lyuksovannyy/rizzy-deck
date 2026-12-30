@@ -3,7 +3,7 @@
 use super::MediaPage;
 use super::library::{Session, Sessions, delete};
 use super::moving::MovingPreviews;
-use super::player::{PlayerRequest, RecordingPlayer, Soon, Standing, length_of};
+use super::player::{EXPORT, PlayerRequest, RecordingPlayer, Soon, Standing, length_of};
 use super::versions::version_menu;
 use crate::builtin_keys;
 use crate::pages::recorder::RecorderPage;
@@ -189,7 +189,7 @@ impl MediaPage {
             }
         }
         if self.services.exports.is_saving(&session.folder) {
-            text.push_str(" What is being saved of it is given up.");
+            text.push_str(" What is being exported of it is given up.");
         }
         let (page, folder) = (cx.weak_entity(), session.folder.clone());
         confirm(
@@ -764,7 +764,7 @@ impl MediaPage {
             false => header.into_any_element(),
         };
         let is_busy = self.is_busy(&session.folder);
-        let can_copy = self.can_copy(&session.folder, None, cx);
+        let can_export = self.can_export(&session.folder, None, cx);
         let row = div()
             .id(SharedString::from(format!(
                 "recording-{}",
@@ -794,7 +794,7 @@ impl MediaPage {
                     menu,
                     &menu_page,
                     &menu_session,
-                    (is_busy, can_copy),
+                    (is_busy, can_export),
                     Some(row),
                 )
             });
@@ -928,7 +928,7 @@ impl MediaPage {
                 .disabled(why_not.is_some() || self.is_busy(&session.folder))
                 .tooltip(match why_not {
                     Some(why_not) => why_not.to_owned(),
-                    None => format!("Trim it, and save versions{hint}"),
+                    None => format!("Trim it and change how it looks and sounds{hint}"),
                 })
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.edit_recording(&folder, number, window, cx);
@@ -951,27 +951,25 @@ impl MediaPage {
         actions.push(button.into_any_element());
         let (page, listed) = (cx.weak_entity(), session.clone());
         let is_busy = self.is_busy(&session.folder);
-        let can_copy = self.can_copy(&session.folder, number, cx);
+        let can_export = self.can_export(&session.folder, number, cx);
         let more = icon_button("recording-menu", "ellipsis", "More", cx).dropdown_menu_with_anchor(
             Anchor::TopRight,
             move |menu, _, cx| match (&version, page.upgrade()) {
                 (Some(version), Some(page)) => {
                     version_menu(menu, &page, &listed, version, false, cx)
                 }
-                _ => actions_menu(menu, &page, &listed, (is_busy, can_copy), None),
+                _ => actions_menu(menu, &page, &listed, (is_busy, can_export), None),
             },
         );
         actions.push(more.into_any_element());
         actions
     }
 
-    /// Whether a copy of a recording or a version can be made now: as the player says, if it has it.
-    pub(super) fn can_copy(&self, folder: &Path, version: Option<u32>, cx: &App) -> bool {
+    /// Whether a recording or a version can be exported now: as the player says, if it has it.
+    pub(super) fn can_export(&self, folder: &Path, version: Option<u32>, cx: &App) -> bool {
         let player = self.player_of(folder, cx);
         let player = player.filter(|player| player.version() == version);
-        !self.is_busy(folder)
-            && !self.services.exports.is_saving(folder)
-            && player.is_none_or(|player| player.why_not_copy().is_none())
+        !self.is_busy(folder) && player.is_none_or(|player| player.why_not_export().is_none())
     }
 
     /// The player, if it has this recording.
@@ -1030,13 +1028,13 @@ struct RowMenu {
     plays_with_key: bool,
 }
 
-/// The menu of a recording, for the button and for the row. `is_busy` while its files are written, and `can_copy` as
-/// [`MediaPage::can_copy`] says.
+/// The menu of a recording, for the button and for the row. `is_busy` while its files are written, and `can_export` as
+/// [`MediaPage::can_export`] says.
 fn actions_menu(
     menu: PopupMenu,
     page: &WeakEntity<MediaPage>,
     session: &Session,
-    (is_busy, can_copy): (bool, bool),
+    (is_busy, can_export): (bool, bool),
     row: Option<RowMenu>,
 ) -> PopupMenu {
     type Run = fn(&mut MediaPage, &Session, &mut Window, &mut Context<MediaPage>);
@@ -1070,13 +1068,10 @@ fn actions_menu(
         }
         None => menu,
     };
-    let copy = item(
-        PopupMenuItem::new("Save as\u{2026}"),
-        |page, session, window, cx| {
-            page.ask_player(&session.folder, None, Soon::SaveAs, window, cx);
-        },
-    );
-    menu.item(copy.disabled(!can_copy))
+    let export = item(PopupMenuItem::new(EXPORT), |page, session, window, cx| {
+        page.ask_player(&session.folder, None, Soon::Export, window, cx);
+    });
+    menu.item(export.disabled(!can_export))
         .item(item(
             PopupMenuItem::new("Show in folder"),
             |page, session, _, cx| page.reveal(session, cx),
@@ -1111,8 +1106,8 @@ pub(super) fn original_menu(
         plays_with_key: true,
     };
     let is_busy = this.is_busy(&session.folder);
-    let can_copy = this.can_copy(&session.folder, None, cx);
-    let state = (is_busy, can_copy);
+    let can_export = this.can_export(&session.folder, None, cx);
+    let state = (is_busy, can_export);
     actions_menu(menu, &page.downgrade(), session, state, Some(row))
 }
 
@@ -1129,7 +1124,7 @@ fn render_owner(session: &Session, cx: &App) -> Option<AnyElement> {
             .child(
                 "Made by the Discord call recorder. Delete it there. Your own arrangement, which \
                  videos and sounds are on and how loud, and what you edit are not kept for it. Use \
-                 \u{201c}Save as\u{2026}\u{201d} for a copy.",
+                 \u{201c}Export\u{2026}\u{201d} for a file of it.",
             )
             .into_any_element()
     })

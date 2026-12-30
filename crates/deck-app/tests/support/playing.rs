@@ -1,8 +1,14 @@
 //! Made-up recordings for the tests and the pictures of the player.
 
 use deck_core::serde_json::{Value, json};
-use deck_recorder::MANIFEST_FILE;
+use deck_recorder::takes::fake::{FakeFile, FakeMedia, FakeWriter};
+use deck_recorder::takes::{
+    Edit, FileSettings, Halt, SaveEnd, SaveJob, SaveTo, Take, TakeStore, save,
+};
+use deck_recorder::{MANIFEST_FILE, Manifest, RecorderSettings};
+use std::ops::Range;
 use std::path::Path;
+use std::sync::Arc;
 
 /// What a recording is made of.
 pub struct Made<'a> {
@@ -90,4 +96,33 @@ pub fn write(folder: &Path, created_unix_ms: u64, made: &Made<'_>) {
         "participants": people,
     });
     std::fs::write(folder.join(MANIFEST_FILE), manifest.to_string()).unwrap();
+}
+
+/// Makes a version of a recording that has only these seconds of it. The program made them itself before it could
+/// export, so there are some.
+#[allow(dead_code, reason = "each user needs a part of it")]
+pub fn write_version(folder: &Path, seconds: Range<u64>) {
+    let manifest = Manifest::load(folder).unwrap();
+    let take = Take::load(folder, &manifest).unwrap();
+    let media = FakeMedia::of(&take);
+    media.set_others(FakeFile {
+        sounds: 1,
+        ..FakeFile::video(1920, 1080)
+    });
+    let edit = Edit {
+        start_ms: seconds.start * 1000,
+        end_ms: Some(seconds.end * 1000),
+        ..Edit::default()
+    };
+    let job = SaveJob {
+        store: TakeStore::open(folder, false).store,
+        copied: None,
+        take: Arc::new(take),
+        edit: Arc::new(edit),
+        to: SaveTo::NewVersion,
+    };
+    let settings = FileSettings::from(&RecorderSettings::default());
+    let (writer, halt) = (FakeWriter::new(&media), Halt::default());
+    let end = save(&media, &writer, &settings, &job, &halt, &mut |_| {}).unwrap();
+    assert!(matches!(end, SaveEnd::Saved(_)));
 }

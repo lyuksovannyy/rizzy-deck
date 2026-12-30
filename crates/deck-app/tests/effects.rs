@@ -6,8 +6,7 @@ mod menu;
 #[path = "support/player.rs"]
 mod support;
 
-use deck_core::serde_json;
-use deck_recorder::takes::{EDITS_FILE, Edit, EditsFile, TrackEdit};
+use deck_recorder::takes::{Edit, TrackEdit};
 use gpui_kit::test::{TestEventExt as _, TestQueryExt as _, TestWindowExt as _};
 use gpui_kit::{Bounds, ElementId, MouseButton, TestAppContext, point, px, size};
 use menu::Menus;
@@ -30,7 +29,6 @@ trait Effects {
     fn target(&self, cx: &TestAppContext) -> Option<Target>;
     fn slide(&self, cx: &mut TestAppContext, label: &str, by: &[f32]);
     fn type_number(&self, cx: &mut TestAppContext, label: &str, value: &str);
-    fn is_saved(&self, cx: &mut TestAppContext) -> EditsFile;
 }
 
 impl Effects for Test {
@@ -83,21 +81,6 @@ impl Effects for Test {
         self.click_label(cx, label);
         self.press(cx, &["ctrl-a"]);
         self.act(cx, |window, cx| window.input(value, cx));
-    }
-
-    /// Saves a version, and says what is written beside the recording then.
-    fn is_saved(&self, cx: &mut TestAppContext) -> EditsFile {
-        self.press(cx, &["ctrl-s"]);
-        let read = || {
-            let text = std::fs::read_to_string(self.path("one").join(EDITS_FILE)).ok()?;
-            serde_json::from_str::<EditsFile>(&text).ok()
-        };
-        settle(cx, "the save", |cx| {
-            self.act(cx, |_, _| {});
-            let is_there = read().is_some_and(|edits| !edits.versions.is_empty());
-            !self.app.services.exports.is_busy() && is_there
-        });
-        read().unwrap()
     }
 }
 
@@ -246,12 +229,12 @@ fn fades_are_for_everything(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-fn what_is_left_out_is_not_saved(cx: &mut TestAppContext) {
+fn what_is_left_out_is_not_exported(cx: &mut TestAppContext) {
     let test = open(cx);
-    test.choose_row(cx, LEFT);
-    test.click(cx, "include");
-    test.choose_row(cx, MUSIC);
-    test.click(cx, "include");
+    for row in [LEFT, MUSIC] {
+        test.choose_row(cx, row);
+        test.click(cx, "include");
+    }
     assert!(test.track(cx, "Left").is_left_out && test.track(cx, "Music").is_left_out);
     // It is still there to be looked at, and says what becomes of it.
     assert_eq!(test.names(cx).len(), 3);
@@ -260,56 +243,26 @@ fn what_is_left_out_is_not_saved(cx: &mut TestAppContext) {
     test.slide(cx, "Contrast", &[0.5, 0.6]);
     test.click(cx, "reset-all-effects");
     assert!(test.track(cx, "Left").is_left_out);
+    test.choose_row(cx, 3);
+    test.click(cx, "include");
     test.give_keys(cx);
-    let edits = test.is_saved(cx);
-    // Every file of the version, wherever it is in its folder.
-    let mut files = Vec::new();
-    let mut folders = vec![test.path("one").join(&edits.versions[0].folder)];
-    while let Some(folder) = folders.pop() {
-        for entry in std::fs::read_dir(folder).unwrap() {
-            let path = entry.unwrap().path();
-            match path.is_dir() {
-                true => folders.push(path),
-                false => files.push(path.display().to_string()),
-            }
-        }
-    }
-    let has = |name: &str| files.iter().any(|file| file.contains(name));
-    for kept in ["Wide", "Right", "Microphone"] {
-        assert!(has(kept), "{kept} is not in {files:?}");
-    }
-    assert!(!has("Left") && !has("Music"), "{files:?}");
-    let edit = edits.versions[0].edit.as_ref().unwrap();
-    assert!(edit.track("Left").is_left_out);
+    test.press(cx, &["ctrl-s"]);
+    test.export_to(cx, "Trip", &test.films());
+    test.exported(cx);
+    // One video is left, and it is as large as it is.
+    let shape = test.app.writer.films()[0].0.shape.clone();
+    let size = shape.pictures.unwrap().0;
+    assert_eq!((size.width, size.height), (3440, 1440));
+    assert!(shape.has_sound, "the microphone is left");
 
-    // With nothing left there is nothing to save.
-    for row in [WIDE, 3, MICROPHONE] {
+    // With nothing left there is nothing to export.
+    for row in [WIDE, MICROPHONE] {
         test.choose_row(cx, row);
         test.click(cx, "include");
     }
     test.give_keys(cx);
     test.press(cx, &["ctrl-s"]);
-    assert!(!test.app.services.exports.is_busy());
-}
-
-#[gpui_kit::test]
-fn every_effect_goes_to_its_own_file(cx: &mut TestAppContext) {
-    let test = open(cx);
-    test.choose_row(cx, LEFT);
-    test.slide(cx, "Blur", &[0.0, 0.5]);
-    test.choose_row(cx, MUSIC);
-    test.click(cx, "evenvolume");
-    test.give_keys(cx);
-    test.is_saved(cx);
-    let asked = test.app.writer.asked();
-    let mut changed: Vec<_> = (asked.iter())
-        .filter(|(ask, _)| {
-            ask.is_drawn_on() || ask.sounds.iter().any(|sound| ask.is_changed(sound))
-        })
-        .filter_map(|(ask, _)| ask.file.file_name()?.to_str())
-        .collect();
-    changed.sort_unstable();
-    assert_eq!(changed, ["Left.mkv", "Music.flac"]);
+    assert!(!test.has(cx, "export-form"));
 }
 
 #[gpui_kit::test]
