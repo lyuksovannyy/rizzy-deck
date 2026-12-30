@@ -284,8 +284,8 @@ impl DeviceStatus {
         does(this, item, |this, _, cx| this.open(cx))
     }
 
-    /// Opens the details.
-    fn open(&mut self, cx: &mut Context<Self>) {
+    /// Opens the details, if a device runs.
+    pub fn open(&mut self, cx: &mut Context<Self>) {
         self.open = self.is_known();
         cx.notify();
     }

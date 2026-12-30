@@ -7,21 +7,23 @@
 //! The services are the application's own. The audio devices and the applications that play are
 //! made up: the inputs produce tones that rise and fall, and the outputs swallow what they get.
 //! With `ONLY=channels,app-router-routes` it renders only those pictures, though it goes through all states.
-//! With `--routes` it renders only the view of the routes, with `--rules` only that of the applications, and with `--measure` it prints what a frame
+//! With `--cables` it renders only the virtual cables and the details of a device, with `--routes` it renders only the view of the routes, with `--rules` only that of the applications, and with `--measure` it prints what a frame
 //! costs with twelve channels instead.
 
 #[path = "../tests/support/sound.rs"]
 mod sound;
 
-use deck_audio::{ChannelConfig, DeviceSelection, Meter, Meters, MixId, SourceConfig};
+use deck_audio::{ChannelConfig, DeviceSelection, Endpoint, Meter, Meters, MixId, SourceConfig};
 use deck_core::accent::Accent;
+use deck_core::media::AudioFormat;
 use deck_core::settings::{Appearance, Theme};
 use deck_dsp::{ChainSlot, CompressorParams, EffectConfig, EffectKind, EqBand, ParametricEqParams};
 use deck_palette::apps::{App, Launch};
 use deck_palette::open::CommandLine;
 use deck_routing::{
-    AppRef, AudioRoute, DeckSound, DeviceRef, Direction, MatchField, RouteDestination, RouteDevice,
-    RouteMode, RouteSource, RoutingBackend as _, RoutingConfig, RoutingRule, RuleOwner,
+    AppRef, AudioRoute, CablePair, DeckSound, DeviceRef, Direction, MatchField, RouteDestination,
+    RouteDevice, RouteMode, RouteSource, RoutingBackend as _, RoutingConfig, RoutingRule,
+    RuleOwner,
 };
 use gpui_kit::base::Root;
 use gpui_kit::{
@@ -238,8 +240,9 @@ fn main() -> Result<()> {
     let measured = arguments.iter().any(|argument| argument == "--measure");
     let only_routes = arguments.iter().any(|argument| argument == "--routes");
     let only_rules = arguments.iter().any(|argument| argument == "--rules");
+    let only_cables = arguments.iter().any(|argument| argument == "--cables");
     let is_option = |argument: &std::ffi::OsString| {
-        ["--measure", "--routes", "--rules"]
+        ["--measure", "--routes", "--rules", "--cables"]
             .iter()
             .any(|option| argument == option)
     };
@@ -254,6 +257,12 @@ fn main() -> Result<()> {
     let folder = tempfile::tempdir()?;
     if measured {
         return measure(folder.path(), &out);
+    }
+    if !only_routes && !only_rules {
+        cables(&folder.path().join("cables"), &out)?;
+    }
+    if only_cables {
+        return Ok(());
     }
     if !only_routes {
         rules(&folder.path().join("rules"), &out)?;
@@ -425,6 +434,62 @@ fn voice_changer(studio: &mut Studio) -> Result<()> {
 }
 
 /// The applications and the rules on the page App Router.
+/// Windows, where the devices of the deck are cables of other products: one that is known and converts, one
+/// that the user has marked, VoiceMeeter, and one that is gone. Then the details of an output that breaks up.
+fn cables(folder: &Path, out: &Path) -> Result<()> {
+    let system = FakeSound::default();
+    system.forbid_devices();
+    let input = "CABLE Input (VB-Audio Virtual Cable)";
+    let input = system.plug_in_output("cable-input", input);
+    system.set_format(input, AudioFormat::new(44_100, 2));
+    system.plug_in_microphone("cable-output", "CABLE Output (VB-Audio Virtual Cable)");
+    system.plug_in_output("vm-in", "Voicemeeter Input (VB-Audio Voicemeeter VAIO)");
+    system.plug_in_microphone("vm-out", "Voicemeeter Output (VB-Audio Voicemeeter VAIO)");
+    system.plug_in_output("play", "Line Out (Other Cable)");
+    system.plug_in_microphone("record", "Line In (Other Cable)");
+    let mut studio = Studio::with(folder, out, &system, || Ok(Box::new(FakeAudio)))?;
+    let pair = |output: &str, input: &str| CablePair {
+        output: output.into(),
+        input: input.into(),
+    };
+    (studio.app.services.settings).update(|routing: &mut RoutingConfig| {
+        routing.marked_cables = vec![
+            pair("Line Out (Other Cable)", "Line In (Other Cable)"),
+            pair("Virtual Out", "Virtual In"),
+        ];
+        let music = DeviceRef::Channel("music".into());
+        routing.rules = vec![RoutingRule::playback("Spotify", music)];
+    })?;
+    for (size, name) in [
+        (size(WINDOW.width, px(1240.0)), "app-router-cables"),
+        (size(px(406.0), px(1640.0)), "app-router-narrow-cables"),
+    ] {
+        let (page, window) = studio.window_at::<AppRouterPage>(size)?;
+        page.update(&mut studio.cx, |page, cx| page.show(View::Apps, cx));
+        studio.shoot(window, name)?;
+        studio.close(window)?;
+    }
+    let (page, window) = studio.window(WINDOW)?;
+    studio.wait(Duration::from_millis(500));
+    let mixer = studio.app.services.audio.mixer()?;
+    let mut status = mixer.stream_status(Endpoint::Mix(MixId::Monitor));
+    let channels = page.read_with(&studio.cx, |page, _| page.channels().clone());
+    channels.update(&mut studio.cx, |channels, cx| {
+        channels.set_live(false, cx);
+        let monitor = channels.masters()[0].read(cx).status().clone();
+        monitor.update(cx, |view, cx| {
+            let start = Instant::now();
+            for second in 0..2 {
+                status.underruns += 5;
+                view.show(&status, &[], start + Duration::from_secs(second), cx);
+            }
+            view.open(cx);
+        });
+    });
+    studio.shoot(window, "device-details")?;
+    studio.close(window)
+}
+
 fn rules(folder: &Path, out: &Path) -> Result<()> {
     let system = FakeSound::with_links();
     let mut studio = Studio::with(folder, out, &system, || {
