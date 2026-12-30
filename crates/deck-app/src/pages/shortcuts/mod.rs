@@ -773,7 +773,7 @@ fn contains(text: &str, query: &str) -> bool {
 }
 
 fn matches(command: &Command, shortcut: Option<Shortcut>, query: &str) -> bool {
-    let keys = shortcut.map(|shortcut| shortcut.display_for(Platform::current()));
+    let keys = shortcut.map(|shortcut| keys_in_words(shortcut, Platform::current()));
     let text = format!(
         "{} {} {} {}",
         command.title,
@@ -789,8 +789,17 @@ fn owned_text(info: &BindingInfo) -> String {
         BindingId::Owned { owner, .. } => owner_title(owner),
         BindingId::Command(_) => String::new(),
     };
-    let keys = info.shortcut.display_for(Platform::current());
+    let keys = keys_in_words(info.shortcut, Platform::current());
     format!("{} {place} {keys}", info.title)
+}
+
+/// The keys as they are shown and, where those are signs that nobody can type into the search, in words.
+fn keys_in_words(shortcut: Shortcut, platform: Platform) -> String {
+    let shown = shortcut.display_for(platform);
+    match platform {
+        Platform::MacOs => format!("{shown} {}", shortcut.to_string().replace("Meta", "Cmd")),
+        Platform::Linux | Platform::Windows => shown,
+    }
 }
 
 /// What the group of a feature's shortcuts is called.
