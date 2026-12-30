@@ -12,6 +12,8 @@
 mod memory;
 mod ring;
 
+#[cfg(all(test, windows))]
+pub(crate) use memory::make_room_for_tests;
 pub(crate) use memory::{Blank, Protected};
 pub(crate) use ring::{RingReader, RingWriter, ring};
 

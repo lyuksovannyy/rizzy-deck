@@ -308,7 +308,11 @@ fn is_shortcut_key(key: Key) -> bool {
 /// Whether a shortcut leaves the text alone, even if it is not one of the deck: with Meta it belongs to
 /// the desktop, and with Ctrl+Alt nothing edits. On macOS Meta is the key that copies and pastes.
 fn is_harmless(key: Key, modifiers: Modifiers, platform: Platform) -> bool {
-    let desktop = modifiers.meta() && platform != Platform::MacOs;
+    let desktop = match platform {
+        // Switches the layout, and writes nothing.
+        Platform::MacOs => key == Key::Space && modifiers == Modifiers::CTRL,
+        _ => modifiers.meta(),
+    };
     is_shortcut_key(key) || desktop || modifiers.contains(Modifiers::CTRL.union(Modifiers::ALT))
 }
 
@@ -537,6 +541,9 @@ mod tests {
             assert!(harmless(Key::Space, Modifiers::META, platform));
         }
         assert!(!harmless(Key::V, Modifiers::META, Platform::MacOs));
+        assert!(harmless(Key::Space, Modifiers::CTRL, Platform::MacOs));
+        assert!(!harmless(Key::V, Modifiers::CTRL, Platform::MacOs));
+        assert!(!harmless(Key::Space, Modifiers::CTRL, Platform::Linux));
         assert!(!harmless(Key::V, Modifiers::CTRL, Platform::Linux));
         assert!(!harmless(Key::V, Modifiers::ALT, Platform::Linux));
         assert!(harmless(Key::F5, Modifiers::NONE, Platform::MacOs));
@@ -552,7 +559,7 @@ mod tests {
     fn a_switch_of_the_layout_gives_it_back() {
         let mut desk = Desk::new();
         desk.type_ab();
-        desk.tap(&[Key::MetaLeft, Key::Space]);
+        desk.tap(&crate::tests::NEXT_LAYOUT);
         desk.buffer.layout_changed(&mut desk.memory.live, desk.now);
         desk.layout = 1;
         desk.levels.set_layout(1);

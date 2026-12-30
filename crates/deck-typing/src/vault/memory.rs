@@ -192,6 +192,20 @@ mod pages {
     }
 }
 
+/// Lets this process lock more memory. By default that is a few pages, enough for one reader but not for one in
+/// each of many tests at the same time.
+#[cfg(all(test, windows))]
+pub(crate) fn make_room_for_tests() {
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        const MIB: usize = 1024 * 1024;
+        // SAFETY: the handle of this process is always valid, and nothing else is passed.
+        let is_done = unsafe { SetProcessWorkingSetSize(GetCurrentProcess(), 16 * MIB, 256 * MIB) };
+        assert!(is_done != 0, "{}", std::io::Error::last_os_error());
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

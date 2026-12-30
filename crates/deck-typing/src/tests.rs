@@ -68,6 +68,12 @@ fn keys_of(text: &str) -> Vec<(Key, bool)> {
     text.chars().map(key).collect()
 }
 
+/// The keys that take the next layout.
+pub(crate) const NEXT_LAYOUT: [Key; 2] = match cfg!(target_os = "macos") {
+    true => [Key::ControlLeft, Key::Space],
+    false => [Key::MetaLeft, Key::Space],
+};
+
 /// What a fix with so many Backspaces and these keys sends.
 fn events(erase: usize, text: &str) -> Vec<SimulatedEvent> {
     let tap = |key| {
@@ -102,6 +108,8 @@ impl Desk {
     }
 
     fn closed(layouts: Vec<Layout>) -> Self {
+        #[cfg(windows)]
+        crate::vault::make_room_for_tests();
         let keyboard = FakeSource::new();
         let layouts = FakeLayouts::new(layouts);
         let own = OwnInput::default();
@@ -270,7 +278,7 @@ fn only_the_last_word_and_back_again() {
 fn a_switch_by_hand_is_taken_over() {
     let desk = Desk::new();
     desk.type_text("ghbdtn ");
-    desk.tap(&[Key::MetaLeft, Key::Space]);
+    desk.tap(&NEXT_LAYOUT);
     desk.select_layout(1);
     desk.pass(100);
     desk.type_text("vbh");
@@ -280,7 +288,7 @@ fn a_switch_by_hand_is_taken_over() {
 
     let desk = Desk::new();
     desk.type_text("ghbdtn");
-    desk.tap(&[Key::MetaLeft, Key::Space]);
+    desk.tap(&NEXT_LAYOUT);
     desk.select_layout(1);
     assert!(is_fixed(&desk.fix(), "ru"));
     assert_eq!(desk.sent(), events(6, "ghbdtn"));
@@ -1544,7 +1552,7 @@ fn a_switch_of_the_layout_by_hand_stops_it() {
     // With the keys that the fix waits for, when the layout had been switched by hand already.
     let desk = Desk::new();
     desk.type_text("ghbdtn");
-    desk.tap(&[Key::MetaLeft, Key::Space]);
+    desk.tap(&NEXT_LAYOUT);
     desk.select_layout(1);
     desk.pass(100);
     let mut request = Desk::request("a");
