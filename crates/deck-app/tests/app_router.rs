@@ -31,6 +31,7 @@ use rizzy_deck::shell::MainWindow;
 use sound::RoutesAudio;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 fn start(folder: &Path) -> (Headless, FakeSound) {
     start_with(folder, |_| {})
@@ -1383,6 +1384,15 @@ fn a_pair_is_marked_as_a_cable_and_used(cx: &mut TestAppContext) {
     // One is there and two are needed.
     assert!(stage.shows(cx, "missing-cables"));
     let entry = ("marked-cable-entry", 0_usize);
+    // What is above it changes with the devices, and it moves until that is over.
+    let mut last = (None, Instant::now());
+    settle(cx, "a list that stands still", |cx| {
+        let place = stage.act(cx, |window, _| window.find(entry).bounds());
+        if last.0 != Some(place) {
+            last = (Some(place), Instant::now());
+        }
+        last.1.elapsed() > Duration::from_millis(500)
+    });
     menus.check(cx, entry, &["Remove mark"]);
     menus.take(cx, entry, "Remove mark");
     assert_eq!(stage.config().marked_cables, []);
