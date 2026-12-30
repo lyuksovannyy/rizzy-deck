@@ -62,24 +62,28 @@ pub fn cable_ends(services: &Services) -> Vec<CableEnd> {
 struct Dropouts {
     device: Option<DeviceId>,
     total: u64,
+    /// The last look.
+    seen: Option<Instant>,
     recent: VecDeque<(Instant, u64)>,
 }
 
 impl Dropouts {
     /// Takes the number since the stream was opened, and returns that of the last minute. What was before
-    /// the first look is not known to be recent.
+    /// the first look is not known to be recent, and neither is what came while nobody looked for longer.
     fn follow(&mut self, device: &DeviceId, total: u64, now: Instant) -> u64 {
         if self.device.as_ref() != Some(device) {
             *self = Self {
                 device: Some(device.clone()),
                 total,
-                recent: VecDeque::new(),
+                ..Self::default()
             };
         }
         // The stream was opened again if there are fewer than before.
         let new = total.checked_sub(self.total).unwrap_or(total);
         self.total = total;
-        if new > 0 {
+        let before = self.seen.replace(now);
+        let is_recent = before.is_some_and(|at| now.saturating_duration_since(at) < RECENT);
+        if new > 0 && is_recent {
             self.recent.push_back((now, new));
         }
         (self.recent).retain(|(at, _)| now.saturating_duration_since(*at) < RECENT);
@@ -450,6 +454,9 @@ mod tests {
         assert_eq!(dropouts.follow(&cable, 1, at(63)), 3);
         assert_eq!(dropouts.follow(&other, 7, at(64)), 0);
         assert_eq!(dropouts.follow(&other, 7, at(200)), 0);
+        // The page was not open for an hour.
+        assert_eq!(dropouts.follow(&other, 50, at(3800)), 0);
+        assert_eq!(dropouts.follow(&other, 51, at(3801)), 1);
     }
 
     #[test]
