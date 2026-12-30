@@ -22,6 +22,15 @@ const CHANNELS: [(&str, &str, f32); 5] = [
 const NAMESPACE: &str = "rizzy_deck";
 const BLOCK: Duration = Duration::from_millis(10);
 
+/// The input that hears what plays in the output `name`, as each system calls it: a monitor of PulseAudio on
+/// Linux, and elsewhere something whose id ends with the name.
+fn heard_in(name: &str) -> DeviceId {
+    DeviceId::new(match cfg!(target_os = "linux") {
+        true => format!("pulseaudio:{name}.monitor"),
+        false => format!("test:tap/{name}"),
+    })
+}
+
 /// A microphone, an interface and two outputs. The inputs produce a tone that rises and falls.
 #[derive(Default)]
 pub struct FakeAudio;
@@ -86,11 +95,20 @@ impl Backend for FakeAudio {
         ];
         // What applications play into the channels comes back from these.
         devices.extend(CHANNELS.map(|(id, name, _)| DeviceInfo {
-            id: DeviceId::new(format!("pulseaudio:{NAMESPACE}.channel.{id}.monitor")),
+            id: heard_in(&format!("{NAMESPACE}.channel.{id}")),
             name: format!("Monitor of Rizzy Deck: {name}"),
             is_loopback: true,
             ..device("", "", Direction::Input, false)
         }));
+        if cfg!(not(target_os = "linux")) {
+            // One for everything that plays.
+            devices.push(DeviceInfo {
+                id: DeviceId::new(deck_audio::DESKTOP_SOUND),
+                name: "Desktop".into(),
+                is_loopback: true,
+                ..device("", "", Direction::Input, false)
+            });
+        }
         Ok(DeviceList(devices))
     }
 
@@ -111,7 +129,7 @@ impl Backend for FakeAudio {
         let frames = (rate * BLOCK.as_secs_f32()) as usize;
         let channel = CHANNELS
             .iter()
-            .position(|(channel, ..)| id.as_str().contains(&format!(".{channel}.")));
+            .position(|(channel, ..)| id.as_str().contains(&format!(".channel.{channel}")));
         let loudness = channel.map_or(1.0, |index| CHANNELS[index].2);
         let slow = 1.3 + channel.unwrap_or_default() as f32 * 0.4;
         let mut time = 0usize;
@@ -173,14 +191,14 @@ impl Backend for RoutesAudio {
             .iter()
             .flat_map(|route| [(*route).to_owned(), format!("{route}.effects")]);
         for route in outputs {
-            let id = format!("pulseaudio:{NAMESPACE}.route.{route}");
+            let node = format!("{NAMESPACE}.route.{route}");
             devices.0.push(DeviceInfo {
-                id: DeviceId::new(&id),
+                id: DeviceId::new(format!("pulseaudio:{node}")),
                 name: format!("Rizzy Deck Route: {route}"),
                 ..device("", "", Direction::Output, false)
             });
             devices.0.push(DeviceInfo {
-                id: DeviceId::new(format!("{id}.monitor")),
+                id: heard_in(&node),
                 name: format!("Monitor of Rizzy Deck Route: {route}"),
                 is_loopback: true,
                 ..device("", "", Direction::Input, false)

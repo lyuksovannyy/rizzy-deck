@@ -353,6 +353,11 @@ fn a_covered_password_is_not_in_the_new_entry(cx: &mut TestAppContext) {
     stage.until_closed(&viewer);
     stage.click(&viewer, "copy-edited");
     stage.until_said(&viewer, "The original is still in the clipboard history.");
+    if !cfg!(target_os = "linux") {
+        // The toolkit copies it there, and the system tells the history of it.
+        let copied = stage.toolkit_copied().unwrap();
+        stage.app.clipboard.copy(Content::new().with(PNG, copied));
+    }
     stage.until("the new entry", |_| engine.snapshot().entries.len() == 2);
     let new = engine.snapshot().entries[0].clone();
     let new = engine.image(&new).unwrap().unwrap();

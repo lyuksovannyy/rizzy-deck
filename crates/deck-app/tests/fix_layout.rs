@@ -682,7 +682,12 @@ fn the_palette_fixes_what_was_typed_below_it(cx: &mut TestAppContext) {
     let (test, editor) = start_reading(cx);
     let typing = test.app.services.typing.clone();
     type_greeting(&test);
-    tap(&test, &[Key::MetaLeft, Key::Space]);
+    // The shortcut of the palette, which has other keys on macOS.
+    let modifiers: &[Key] = match cfg!(target_os = "macos") {
+        true => &[Key::AltLeft, Key::Space],
+        false => &[Key::MetaLeft, Key::Space],
+    };
+    tap(&test, modifiers);
     test.app.services.request(Request::ShowPalette);
     let (view, window) = wait_for_palette(cx);
     get_keyboard(cx, window);

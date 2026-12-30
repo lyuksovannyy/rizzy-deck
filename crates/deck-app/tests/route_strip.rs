@@ -146,6 +146,10 @@ fn heard_by_the_call(graph: &Graph) -> bool {
 /// A mixer from before there was such a channel gets one behind the soundboard, and nothing else in it
 /// changes. Then the place is the user's.
 #[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "for Linux: the mixer of the test knows its channels by the names of PulseAudio"
+)]
 fn an_older_mixer_gets_the_channel_once() {
     let folder = tempfile::tempdir().unwrap();
     let paths = Paths::with_root(folder.path());
@@ -818,6 +822,9 @@ impl Stage {
     }
 }
 
+/// The channel behind that of the routes. A new mixer on Windows has one more than the others.
+const BEHIND_IT: &str = if cfg!(windows) { "Desktop" } else { "Game" };
+
 /// Behind the soundboard, with one fader of its own and nothing that is about the mixes.
 #[gpui_kit::test]
 fn the_strip_stands_behind_the_soundboard(cx: &mut TestAppContext) {
@@ -827,7 +834,7 @@ fn the_strip_stands_behind_the_soundboard(cx: &mut TestAppContext) {
     let stage = show(app, cx);
     assert_eq!(
         stage.order(cx)[..4],
-        ["Microphone", "Soundboard", "App Router", "Game"]
+        ["Microphone", "Soundboard", "App Router", BEHIND_IT]
     );
     stage.settle_line(cx, "1 route");
     for (id, is_there) in [
@@ -1116,20 +1123,32 @@ fn it_is_moved_like_the_others(cx: &mut TestAppContext) {
     assert_eq!(stage.focused(cx).as_deref(), Some("Soundboard"));
     stage.press(cx, &["alt-right"]);
     let first = |cx: &mut TestAppContext| stage.order(cx)[..4].join(", ");
-    assert_eq!(first(cx), "Microphone, App Router, Soundboard, Game");
+    assert_eq!(
+        first(cx),
+        format!("Microphone, App Router, Soundboard, {BEHIND_IT}")
+    );
     stage.press(cx, &["left"]);
     assert_eq!(stage.focused(cx).as_deref(), Some("App Router"));
     stage.press(cx, &["alt-left"]);
-    assert_eq!(first(cx), "App Router, Microphone, Soundboard, Game");
+    assert_eq!(
+        first(cx),
+        format!("App Router, Microphone, Soundboard, {BEHIND_IT}")
+    );
     assert_eq!(stage.focused(cx).as_deref(), Some("App Router"));
     stage.press(cx, &["alt-left"]);
     assert_eq!(stage.place(), 0);
 
     // Its strip lies on its side with the others.
     stage.resize(cx, 600.0, 1400.0);
-    assert_eq!(first(cx), "App Router, Microphone, Soundboard, Game");
+    assert_eq!(
+        first(cx),
+        format!("App Router, Microphone, Soundboard, {BEHIND_IT}")
+    );
     stage.press(cx, &["alt-down", "down"]);
-    assert_eq!(first(cx), "Microphone, App Router, Soundboard, Game");
+    assert_eq!(
+        first(cx),
+        format!("Microphone, App Router, Soundboard, {BEHIND_IT}")
+    );
     assert_eq!(stage.focused(cx).as_deref(), Some("Soundboard"));
 }
 
@@ -1152,13 +1171,16 @@ fn a_hidden_strip_comes_back(cx: &mut TestAppContext) {
     menus.take(cx, strip, "Hide from the Mixer");
     assert!(stage.channel().hidden && stage.channel().muted);
     assert!(stage.router(cx).is_none());
-    assert_eq!(stage.focused(cx).as_deref(), Some("Game"));
+    assert_eq!(stage.focused(cx).as_deref(), Some(BEHIND_IT));
     eventually_bus(&sound, 1.0, true);
     let shown = stage.order(cx);
-    assert_eq!(shown[..3], ["Microphone", "Soundboard", "Game"]);
+    assert_eq!(shown[..3], ["Microphone", "Soundboard", BEHIND_IT]);
     // One step on the page, whatever is hidden between them.
     stage.press(cx, &["alt-left"]);
-    assert_eq!(stage.order(cx)[..3], ["Microphone", "Game", "Soundboard"]);
+    assert_eq!(
+        stage.order(cx)[..3],
+        ["Microphone", BEHIND_IT, "Soundboard"]
+    );
 
     // A link to it leads to the page alone.
     let link = |part: String| {

@@ -31,6 +31,7 @@ use rizzy_deck::pages::mixer::MixerPage;
 use rizzy_deck::pages::recorder::{RecorderPage, Tab};
 use rizzy_deck::services::headless::{FakeSound, Headless, settle};
 use rizzy_deck::services::{AudioSettings, Backends, CameraScene, PluginState, ServiceId};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 use support::{discord, recording, start, start_with_calls, with_discord, with_plugin};
@@ -910,7 +911,7 @@ fn without_the_plugin_it_says_what_building_it_needs(cx: &mut TestAppContext) {
     assert!(!test.has(cx, "install-plugin"));
     test.click(cx, "plugin-help");
     settle(cx, "the page", |_| !test.app.opened.list().is_empty());
-    assert!(test.app.opened.list()[0].ends_with("/sunbird-plugin/README.md"));
+    assert!(Path::new(&test.app.opened.list()[0]).ends_with("sunbird-plugin/README.md"));
 }
 
 #[gpui_kit::test]
@@ -940,6 +941,27 @@ fn a_new_recording_has_the_sound_of_the_desktop(cx: &mut TestAppContext) {
     assert_eq!(tracks(), ["Microphone", "Desktop Audio"]);
 }
 
+/// The mixer of a new Windows has a channel with the sound of the desktop, which leaves nothing to copy.
+fn without_desktop_channel(app: &Headless) {
+    if !cfg!(windows) {
+        return;
+    }
+    let mixer = app.services.audio.mixer().unwrap();
+    let until = std::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let channels = mixer.config().channels;
+        if let Some(desktop) = channels.iter().find(|channel| channel.name == "Desktop") {
+            mixer.remove_channel(desktop.id).unwrap();
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < until,
+            "there is no such channel"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
 /// The level of the desktop's sound is taken from a copy, for which the players are linked to another
 /// output. Nothing else may happen to them, whichever tab or page is open.
 #[gpui_kit::test]
@@ -955,6 +977,7 @@ fn looking_at_the_sound_leaves_the_players_alone(cx: &mut TestAppContext) {
             ..backends
         },
     );
+    without_desktop_channel(&test.app);
     let mut setup = test.recorder().setup();
     setup.audio = vec![
         AudioTrackSpec::new("mixer:stream", "Stream Mix"),
@@ -1022,6 +1045,7 @@ fn the_copy_goes_after_the_sound_was_looked_at(cx: &mut TestAppContext) {
             ..backends
         },
     );
+    without_desktop_channel(&test.app);
     let mut setup = test.recorder().setup();
     setup.audio = vec![AudioTrackSpec::new("mixer:desktop", "Desktop Audio")];
     test.recorder().set_setup(setup);
@@ -1287,9 +1311,18 @@ fn recordings_are_listed_opened_and_deleted(cx: &mut TestAppContext) {
     settle(cx, "the videos and sounds", |cx| test.has(cx, "tracks"));
     test.act(cx, |window, cx| window.click(("file", 3usize), cx));
     let opened = test.app.opened.list();
-    assert!(opened[0].ends_with("evening/program.mkv"), "{opened:?}");
-    assert!(opened[1].ends_with("evening/program.mkv"), "{opened:?}");
-    assert!(opened[2].ends_with("evening/0.mka"), "{opened:?}");
+    assert!(
+        Path::new(&opened[0]).ends_with("evening/program.mkv"),
+        "{opened:?}"
+    );
+    assert!(
+        Path::new(&opened[1]).ends_with("evening/program.mkv"),
+        "{opened:?}"
+    );
+    assert!(
+        Path::new(&opened[2]).ends_with("evening/0.mka"),
+        "{opened:?}"
+    );
 
     let delete = |cx: &mut TestAppContext| {
         test.click(cx, "recording-menu");
@@ -2686,14 +2719,15 @@ fn applications_are_listed_while_they_play(cx: &mut TestAppContext) {
             ..backends
         },
     );
+    // Windows records a program by its file, and has the name of that.
+    let row = |app: &str| match cfg!(windows) {
+        true => format!("split-mixer:app:{}", app.to_lowercase()),
+        false => format!("split-mixer:app:{app}"),
+    };
     test.mode(cx, RecorderMode::Split);
-    settle(cx, "the first", |cx| {
-        test.has(cx, "split-mixer:app:Spotify")
-    });
+    settle(cx, "the first", |cx| test.has(cx, &row("Spotify")));
     sound.play("Celeste");
-    settle(cx, "the second", |cx| {
-        test.has(cx, "split-mixer:app:Celeste")
-    });
+    settle(cx, "the second", |cx| test.has(cx, &row("Celeste")));
     test.click(cx, "rule-apps");
     assert!(test.recorder().setup().split.rules.apps);
 }
@@ -2912,8 +2946,11 @@ fn a_split_recording_is_one_entry_with_all_its_files(_: &mut TestAppContext) {
     test.act(cx, |window, cx| window.click(("file", 1usize), cx));
     test.click(cx, "open-recording");
     let opened = test.app.opened.list();
-    assert!(opened[0].ends_with("split/1.mka"), "{opened:?}");
-    assert!(opened[1].ends_with("recordings/split"), "{opened:?}");
+    assert!(Path::new(&opened[0]).ends_with("split/1.mka"), "{opened:?}");
+    assert!(
+        Path::new(&opened[1]).ends_with("recordings/split"),
+        "{opened:?}"
+    );
 }
 
 /// A rule finds a window that was opened while only the replay runs, with nobody asking for the list.

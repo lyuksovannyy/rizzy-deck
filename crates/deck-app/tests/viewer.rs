@@ -442,6 +442,10 @@ fn what_is_left_is_not_read_to_its_end(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "for Linux: elsewhere the system keeps what is copied, and the toolkit says nothing about it"
+)]
 fn what_was_copied_outlives_the_viewer_alone(cx: &mut TestAppContext) {
     let mut stage = Stage::alone(cx, |_| {});
     let files = stage.pictures(&[("a.png", 400)]);
@@ -491,6 +495,10 @@ fn what_was_copied_outlives_the_viewer_alone(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "for Linux: elsewhere the system keeps what is copied, and the toolkit says nothing about it"
+)]
 fn a_picture_that_is_not_copied_is_not_called_so(cx: &mut TestAppContext) {
     let mut stage = Stage::alone(cx, |_| {});
     let files = stage.pictures(&[("a.png", 400)]);

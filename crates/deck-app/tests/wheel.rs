@@ -20,6 +20,7 @@ use gpui_kit::{
     Window, point, px, size,
 };
 use playing::Made;
+use rizzy_deck::mod_key;
 use rizzy_deck::pages::Page;
 use rizzy_deck::pages::app_router::AppRouterPage;
 use rizzy_deck::pages::media::MediaPage;
@@ -126,7 +127,14 @@ impl<'a, P: Page> Hand<'a, P> {
     }
 
     /// Turns the wheel by a number of notches at a point, in one event, as Linux and Windows tell it.
+    /// macOS does not say how many lines a notch has, so there each one is an event.
     fn turn_at(&mut self, at: Point<Pixels>, notches: f32, modifiers: Modifiers) {
+        if cfg!(target_os = "macos") && notches.abs() > 1.0 {
+            for _ in 0..notches.abs() as usize {
+                self.turn_at(at, notches.signum(), modifiers);
+            }
+            return;
+        }
         let lines = notches * NOTCH;
         let lines = match modifiers.shift {
             true => point(lines, 0.0),
@@ -714,7 +722,7 @@ fn the_effects_on_a_recording_go_by_what_they_show(cx: &mut TestAppContext) {
     }
     hand.assert_value("Contrast", 1.0);
     hand.wait(LATER);
-    hand.press(&["ctrl-z"]);
+    hand.press(&[mod_key!("z")]);
     hand.assert_value("Contrast", -2.0);
 
     hand.act(|window, cx| window.click(("effect", 0_usize), cx));
@@ -743,7 +751,7 @@ fn the_effects_on_a_recording_go_by_what_they_show(cx: &mut TestAppContext) {
     hand.turn(label, -2.0, ctrl_shift());
     assert!((volume(&hand) + 2.2).abs() < 1e-4, "{}", volume(&hand));
     hand.wait(LATER);
-    hand.press(&["ctrl-z"]);
+    hand.press(&[mod_key!("z")]);
     hand.turn(label, -1.0, ctrl());
     assert_eq!(volume(&hand), -3.0);
     assert_eq!(
@@ -774,9 +782,9 @@ fn a_turn_after_a_key_is_a_step_of_its_own(cx: &mut TestAppContext) {
     }
     hand.assert_value("Contrast", 4.0);
     hand.wait(LATER);
-    hand.press(&["ctrl-z"]);
+    hand.press(&[mod_key!("z")]);
     hand.assert_value("Contrast", 2.0);
-    hand.press(&["ctrl-z"]);
+    hand.press(&[mod_key!("z")]);
     hand.assert_value("Contrast", 0.0);
 
     // Steps with the keys are still undone together, but not with the turn after them.
@@ -798,9 +806,9 @@ fn a_turn_after_a_key_is_a_step_of_its_own(cx: &mut TestAppContext) {
     hand.scroll_still(at, notch, ctrl());
     hand.assert_value("Contrast", pressed + 1.0);
     hand.wait(LATER);
-    hand.press(&["ctrl-z"]);
+    hand.press(&[mod_key!("z")]);
     hand.assert_value("Contrast", pressed);
-    hand.press(&["ctrl-z"]);
+    hand.press(&[mod_key!("z")]);
     hand.assert_value("Contrast", clicked);
 
     // The same on an end of the timeline.
@@ -820,9 +828,9 @@ fn a_turn_after_a_key_is_a_step_of_its_own(cx: &mut TestAppContext) {
     hand.scroll_still(start, notch, ctrl());
     assert_ne!(hand.trim(), pressed);
     hand.wait(LATER);
-    hand.press(&["ctrl-z"]);
+    hand.press(&[mod_key!("z")]);
     assert_eq!(hand.trim(), pressed);
-    hand.press(&["ctrl-z"]);
+    hand.press(&[mod_key!("z")]);
     assert_eq!(hand.trim(), clicked);
 }
 
@@ -872,7 +880,7 @@ fn the_timeline_zooms_and_its_ends_go_by_a_picture(cx: &mut TestAppContext) {
     }
     assert_eq!(hand.trim(), (33, Some(9966)), "ten tenths");
     hand.wait(LATER);
-    hand.press(&["ctrl-z", "ctrl-z"]);
+    hand.press(&[mod_key!("z"), mod_key!("z")]);
     assert_eq!(hand.trim(), (33, None));
 
     // Seen closely, the end goes away from under the pointer and is still what is turned.
@@ -892,7 +900,7 @@ fn the_timeline_zooms_and_its_ends_go_by_a_picture(cx: &mut TestAppContext) {
     assert!(moved.left() > start.right(), "{start:?} {moved:?}");
     // All of it is one step back, and then the wheel is free again.
     hand.wait(LATER);
-    hand.press(&["ctrl-z"]);
+    hand.press(&[mod_key!("z")]);
     assert_eq!(hand.trim(), (33, None));
     hand.turn_at(middle, -1.0, ctrl());
     assert_ne!(hand.seen(), near);

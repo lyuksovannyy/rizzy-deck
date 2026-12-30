@@ -156,7 +156,11 @@ impl Menus {
     #[track_caller]
     pub fn check_field(self, cx: &mut TestAppContext, field: &'static str) {
         self.right_click(cx, field);
-        self.is_open_with(cx, &["Cut", "Copy", "Paste", "Select All"]);
+        // Elsewhere the menu of a field is one of the system, which is not in the window.
+        match cfg!(target_os = "linux") {
+            true => self.is_open_with(cx, &["Cut", "Copy", "Paste", "Select All"]),
+            false => assert_eq!(self.items(cx), [""; 0], "nor that of the entry"),
+        }
         let focused = self.act(cx, |window, _| {
             let field = window.try_find(field);
             field.and_then(|field| field.focused())

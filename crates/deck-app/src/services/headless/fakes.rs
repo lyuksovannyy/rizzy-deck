@@ -907,6 +907,12 @@ impl FakeSound {
         stream
     }
 
+    /// Gives an application the id by which its system knows it, such as "com.example.App".
+    pub fn set_app_id(&self, stream: NodeId, id: &str) {
+        // Fails only if the stream has ended.
+        let _ = self.edit(stream, |node| node.app.app_id = Some(id.to_owned()));
+    }
+
     /// The same with one that records.
     pub fn record_as(&self, name: &str, binary: &str) -> NodeId {
         let stream = self.record(name);

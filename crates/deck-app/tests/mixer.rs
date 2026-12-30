@@ -16,6 +16,7 @@ use gpui_kit::{
     Pixels, Point, TestAppContext, Window, point, px, size,
 };
 use menu::Menus;
+use rizzy_deck::mod_key;
 use rizzy_deck::pages::Page as _;
 use rizzy_deck::pages::mixer::MixerPage;
 use rizzy_deck::pages::mixer::effects::EffectsView;
@@ -384,7 +385,7 @@ fn channels_are_added_renamed_moved_and_removed(cx: &mut TestAppContext) {
 
     press(cx, window, &["f2"]);
     act(cx, window, |window, cx| {
-        window.press("ctrl-a", cx);
+        window.press(mod_key!("a"), cx);
         window.input("Talk", cx);
     });
     press(cx, window, &["enter"]);
@@ -2235,6 +2236,12 @@ fn the_desktop_can_be_recorded(cx: &mut TestAppContext) {
     let folder = tempfile::tempdir().unwrap();
     let mixer = open(folder.path(), cx);
     let services = mixer.services().clone();
+    if cfg!(windows) {
+        // A new mixer has a channel for it there, and then it is no source of its own.
+        assert_eq!(services.audio.desktop_source(), None);
+        let id = mixer.id("Desktop");
+        services.audio.mixer().unwrap().remove_channel(id).unwrap();
+    }
     let desktop = services.audio.desktop_source().unwrap();
     let listed = services.media.sources().into_iter();
     let found = listed.into_iter().find(|source| source.info.id == desktop);

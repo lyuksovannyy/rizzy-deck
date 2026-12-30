@@ -18,6 +18,7 @@ use gpui_kit::base::Root;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AnyWindowHandle, App, AppContext as _, Entity, TestAppContext, Window, px, size};
 use menu::Menus;
+use rizzy_deck::mod_key;
 use rizzy_deck::pages::app_router::apps::{AppStreams, Reason};
 use rizzy_deck::pages::app_router::{AppRouterPage, View};
 use rizzy_deck::pages::diagnostics::DiagnosticsPage;
@@ -208,7 +209,7 @@ fn a_key_adds_a_route_where_routes_are(cx: &mut TestAppContext) {
     let folder = tempfile::tempdir().unwrap();
     let stage = Stage::open(cx, folder.path());
     stage.wait_for(cx, "add-first-route");
-    stage.press(cx, "ctrl-n");
+    stage.press(cx, mod_key!("n"));
     assert!(stage.has_editor(cx));
     let editor = |cx: &TestAppContext| {
         let routes = stage.page.read_with(cx, |page, _| page.routes().clone());
@@ -216,14 +217,14 @@ fn a_key_adds_a_route_where_routes_are(cx: &mut TestAppContext) {
     };
     // What is being made is not thrown away.
     let first = editor(cx);
-    stage.press(cx, "ctrl-n");
+    stage.press(cx, mod_key!("n"));
     stage.go_to(cx, "routes/add");
     assert_eq!(editor(cx), first);
     stage.press(cx, "escape");
     assert!(!stage.has_editor(cx));
 
     stage.go_to(cx, "apps");
-    stage.press(cx, "ctrl-n");
+    stage.press(cx, mod_key!("n"));
     stage.go_to(cx, "routes");
     assert!(!stage.has_editor(cx));
 }
@@ -665,7 +666,7 @@ fn a_rule_is_made_where_it_belongs(cx: &mut TestAppContext) {
     apps.stage.sound.play("Celeste");
     apps.wait_for(cx, "Celeste", |_| true);
     // The keyboard is at no device, so it is for the first one.
-    apps.stage.press(cx, "ctrl-n");
+    apps.stage.press(cx, mod_key!("n"));
     assert!(apps.has_focus(cx, "rule-name"));
     assert_eq!(apps.label(cx, "rule-matches"), None);
     apps.click(cx, "rule-save");
@@ -676,7 +677,7 @@ fn a_rule_is_made_where_it_belongs(cx: &mut TestAppContext) {
         Some("Matches now: Celeste")
     );
     // What was typed stays when another one is wanted.
-    apps.stage.press(cx, "ctrl-n");
+    apps.stage.press(cx, mod_key!("n"));
     apps.click(cx, "device-game");
     assert!(apps.stage.shows(cx, "rule-editor"));
     apps.click(cx, "device-system");
@@ -1188,10 +1189,12 @@ fn default_rules_are_changed_like_others(cx: &mut TestAppContext) {
     press(cx, &["enter", "end"]);
     apps.stage.act(cx, |window, cx| window.input("*", cx));
     press(cx, &["enter"]);
-    assert_eq!(
-        apps.rules(),
-        [RoutingRule::playback("Spotify*", channel("browser"))]
-    );
+    let mut expected = RoutingRule::playback("Spotify*", channel("browser"));
+    if cfg!(windows) {
+        // The default goes by the program there.
+        expected.field = deck_routing::MatchField::Binary;
+    }
+    assert_eq!(apps.rules(), [expected]);
     assert!(apps.has_focus(cx, ("rule", 0_usize)));
     assert!(apps.defaults().off.contains("music.spotify"));
 
@@ -1221,7 +1224,11 @@ fn a_rule_of_the_user_goes_before_a_default(cx: &mut TestAppContext) {
     let apps = Apps::open(cx, folder.path(), rules);
     apps.set_defaults(cx, Some(true));
     for app in ["Spotify", "Brave", "Alarm"] {
-        apps.stage.sound.play(app);
+        let stream = apps.stage.sound.play(app);
+        if app == "Brave" && cfg!(target_os = "macos") {
+            // That is all the defaults go by there.
+            apps.stage.sound.set_app_id(stream, "com.brave.Browser");
+        }
     }
     let at = |cx: &mut TestAppContext, name: &str, device: &str| {
         let app = apps.wait_for(cx, name, |app| app.device == Some(channel(device)));

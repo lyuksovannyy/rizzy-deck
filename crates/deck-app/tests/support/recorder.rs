@@ -39,9 +39,21 @@ pub fn start_with_calls(folder: &Path, change: impl FnOnce(Backends) -> Backends
     app
 }
 
+/// Where the Discord of this test is.
+fn endpoint(folder: &Path) -> Endpoint {
+    match folder.file_name() {
+        // Only a pipe has an address there.
+        Some(name) if cfg!(windows) => {
+            let name = name.to_string_lossy();
+            Endpoint::new(format!(r"\\.\pipe\rizzy-deck-recorder-{name}"))
+        }
+        _ => Endpoint::new(folder.join("sunbird.sock")),
+    }
+}
+
 /// A Discord with the plugin, for [`with_discord`].
 pub fn discord(folder: &Path) -> Server {
-    let endpoint = Endpoint::new(folder.join("sunbird.sock"));
+    let endpoint = endpoint(folder);
     let config = ServerConfig {
         endpoint,
         plugin: "1.0".into(),
@@ -68,7 +80,7 @@ pub fn with_plugin(folder: &Path, has_library: bool) -> impl FnOnce(Backends) ->
 
 /// Connects to that Discord.
 pub fn with_discord(folder: &Path) -> impl FnOnce(Backends) -> Backends + use<> {
-    let endpoint = Endpoint::new(folder.join("sunbird.sock"));
+    let endpoint = endpoint(folder);
     move |backends| Backends {
         discord: Some(Arc::new(move || {
             Receiver::start(ReceiverConfig {

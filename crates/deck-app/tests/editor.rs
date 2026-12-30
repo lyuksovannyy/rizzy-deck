@@ -12,6 +12,7 @@ use gpui_kit::test::{TestEventExt as _, TestQueryExt as _, TestWindowExt as _};
 use gpui_kit::{
     Entity, Modifiers, MouseButton, Pixels, Point, Role, TestAppContext, point, px, size,
 };
+use rizzy_deck::mod_key;
 use rizzy_deck::pages::media::player::RecordingPlayer;
 use rizzy_deck::pages::media::timeline::Timeline;
 use rizzy_deck::services::headless::settle;
@@ -173,7 +174,7 @@ fn the_ends_are_set_with_keys_and_undone(cx: &mut TestAppContext) {
     test.wait(cx);
     // Its own keys do nothing before.
     test.give_keys(cx);
-    test.press(cx, &["i", "o", "x", "ctrl-s"]);
+    test.press(cx, &["i", "o", "x", mod_key!("s")]);
     assert!(!test.has(cx, "timeline") && test.trim(cx) == (0, None));
 
     test.edit(cx);
@@ -205,13 +206,13 @@ fn the_ends_are_set_with_keys_and_undone(cx: &mut TestAppContext) {
     test.press(cx, &["n"]);
     test.exactly(cx, 2000);
 
-    test.press(cx, &["ctrl-z"]);
+    test.press(cx, &[mod_key!("z")]);
     assert_eq!(test.trim(cx), (1016, None));
-    test.press(cx, &["ctrl-z"]);
+    test.press(cx, &[mod_key!("z")]);
     assert_eq!(test.trim(cx), (0, None));
-    test.press(cx, &["ctrl-z"]);
+    test.press(cx, &[mod_key!("z")]);
     assert_eq!(test.trim(cx), (0, None), "there is nothing more");
-    test.press(cx, &["ctrl-shift-z", "ctrl-y"]);
+    test.press(cx, &[mod_key!("shift-z"), mod_key!("y")]);
     assert_eq!(test.trim(cx), (1016, Some(9016)));
     test.press(cx, &["x"]);
     assert_eq!(test.trim(cx), (0, None));
@@ -257,11 +258,11 @@ fn an_edge_is_dragged_and_jumps_to_marks(cx: &mut TestAppContext) {
 
     // Each drag is one step, however far it went.
     test.give_keys(cx);
-    test.press(cx, &["ctrl-z"]);
+    test.press(cx, &[mod_key!("z")]);
     assert_eq!(test.trim(cx), (start, end));
-    test.press(cx, &["ctrl-z", "ctrl-z"]);
+    test.press(cx, &[mod_key!("z"), mod_key!("z")]);
     assert_eq!(test.trim(cx), (2000, None));
-    test.press(cx, &["ctrl-z"]);
+    test.press(cx, &[mod_key!("z")]);
     assert_eq!(test.trim(cx), (0, None));
 }
 
@@ -368,7 +369,7 @@ fn a_version_is_saved_beside_the_recording_and_played(cx: &mut TestAppContext) {
     test.edit(cx);
     test.set(cx, 2, 6);
     assert!(test.has_label(cx, "Save as v2"));
-    test.press(cx, &["ctrl-s"]);
+    test.press(cx, &[mod_key!("s")]);
     test.saved(cx, "one", 1);
     // It goes on with the new version.
     assert!(test.has_label(cx, "Editing v2"));
@@ -432,7 +433,7 @@ fn the_original_is_overwritten_only_after_a_question(cx: &mut TestAppContext) {
     let test = open(cx);
     test.edit(cx);
     test.set(cx, 2, 6);
-    test.press(cx, &["ctrl-s"]);
+    test.press(cx, &[mod_key!("s")]);
     test.saved(cx, "one", 1);
     test.press(cx, &["escape"]);
     // The header has the row of the original.
@@ -492,7 +493,7 @@ fn a_version_is_overwritten_and_the_original_is_not(cx: &mut TestAppContext) {
     let test = open(cx);
     test.edit(cx);
     test.set(cx, 2, 6);
-    test.press(cx, &["ctrl-s"]);
+    test.press(cx, &[mod_key!("s")]);
     test.saved(cx, "one", 1);
     test.set(cx, 4, 6);
     test.click(cx, "save-menu");
@@ -518,7 +519,7 @@ fn a_copy_goes_where_the_user_says(cx: &mut TestAppContext) {
     let test = open(cx);
     test.edit(cx);
     test.set(cx, 2, 6);
-    test.press(cx, &["ctrl-shift-s"]);
+    test.press(cx, &[mod_key!("shift-s")]);
     assert!(test.has_label(cx, "Save as"));
     // The name is selected, so typing replaces it.
     test.press(cx, &["backspace", "enter"]);
@@ -557,7 +558,7 @@ fn a_copy_goes_where_the_user_says(cx: &mut TestAppContext) {
     test.act(cx, |window, _| assert!(is_there.is_focused(window)));
 
     // A version is copied as it is, from its own files.
-    test.press(cx, &["ctrl-s"]);
+    test.press(cx, &[mod_key!("s")]);
     test.saved(cx, "one", 1);
     test.press(cx, &["escape"]);
     test.wait(cx);
@@ -584,13 +585,13 @@ fn a_save_is_followed_and_cancelled_and_tried_again(cx: &mut TestAppContext) {
     test.edit(cx);
     test.set(cx, 2, 6);
     test.app.writer.take_time(Duration::from_secs(600));
-    test.press(cx, &["ctrl-s"]);
+    test.press(cx, &[mod_key!("s")]);
     let has =
         |cx: &mut TestAppContext, part: &str| test.words(cx).iter().any(|word| word.contains(part));
     settle(cx, "the progress", |cx| has(cx, "Saving: 1"));
     assert_eq!(test.state(cx), "Being saved");
     // One at a time, and nothing is lost by leaving.
-    test.press(cx, &["ctrl-s"]);
+    test.press(cx, &[mod_key!("s")]);
     assert_eq!(test.app.services.exports.list().len(), 1);
     test.click_label(cx, "Cancel");
     settle(cx, "the end", |cx| {
@@ -602,7 +603,7 @@ fn a_save_is_followed_and_cancelled_and_tried_again(cx: &mut TestAppContext) {
     test.app.writer.take_time(Duration::ZERO);
     let next = test.app.writer.asked().len() + 2;
     test.app.writer.fail_at(next);
-    test.press(cx, &["ctrl-s"]);
+    test.press(cx, &[mod_key!("s")]);
     settle(cx, "the problem", |cx| {
         has(cx, "Not saved: v2 of Recording")
     });
@@ -620,10 +621,10 @@ fn versions_are_renamed_and_deleted(cx: &mut TestAppContext) {
     let test = open(cx);
     test.edit(cx);
     test.set(cx, 2, 6);
-    test.press(cx, &["ctrl-s"]);
+    test.press(cx, &[mod_key!("s")]);
     test.saved(cx, "one", 1);
     test.set(cx, 3, 6);
-    test.press(cx, &["ctrl-s"]);
+    test.press(cx, &[mod_key!("s")]);
     test.saved(cx, "one", 2);
     test.press(cx, &["escape"]);
     test.wait(cx);
@@ -658,7 +659,7 @@ fn versions_are_renamed_and_deleted(cx: &mut TestAppContext) {
     test.press(cx, &["f2"]);
     assert!(test.has_label(cx, "Rename v2"));
     test.act(cx, |window, cx| {
-        window.press("ctrl-a", cx);
+        window.press(mod_key!("a"), cx);
         window.input("Short", cx);
         window.press("enter", cx);
     });
@@ -703,7 +704,7 @@ fn a_recording_that_is_being_saved_can_be_deleted(cx: &mut TestAppContext) {
     test.edit(cx);
     test.set(cx, 2, 6);
     test.app.writer.take_time(Duration::from_secs(600));
-    test.press(cx, &["ctrl-s"]);
+    test.press(cx, &[mod_key!("s")]);
     settle(cx, "the writer", |_| !test.app.writer.asked().is_empty());
     let row = test.row(cx, 0);
     test.right_click(cx, row);
@@ -807,7 +808,7 @@ fn what_was_saved_just_now_is_not_unsaved(cx: &mut TestAppContext) {
     test.edit(cx);
     test.set(cx, 2, 6);
     assert!(test.ask(cx, RecordingPlayer::is_unsaved));
-    test.press(cx, &["ctrl-s"]);
+    test.press(cx, &[mod_key!("s")]);
     // Nothing runs here meanwhile, so the player has not heard yet that it is saved.
     let until = Instant::now() + Duration::from_secs(20);
     while test.app.services.exports.is_busy() {
@@ -824,7 +825,7 @@ fn the_window_does_not_close_over_unsaved_changes(cx: &mut TestAppContext) {
     let test = open(cx);
     test.edit(cx);
     test.set(cx, 2, 6);
-    for key in ["ctrl-w", "ctrl-q"] {
+    for key in [mod_key!("w"), mod_key!("q")] {
         test.press(cx, &[key]);
         settle(cx, "the question", |cx| test.has_label(cx, QUESTION));
         test.click(cx, "stay");
@@ -832,7 +833,7 @@ fn the_window_does_not_close_over_unsaved_changes(cx: &mut TestAppContext) {
     }
     // It ends once it is saved, and not before.
     test.app.writer.take_time(Duration::from_millis(300));
-    test.press(cx, &["ctrl-q"]);
+    test.press(cx, &[mod_key!("q")]);
     settle(cx, "the question", |cx| test.has_label(cx, QUESTION));
     test.click(cx, "save-first");
     settle(cx, "the end", |cx| {
@@ -849,10 +850,10 @@ fn quitting_asks_about_what_is_being_saved(cx: &mut TestAppContext) {
     test.edit(cx);
     test.set(cx, 2, 6);
     test.app.writer.take_time(Duration::from_secs(600));
-    test.press(cx, &["ctrl-s"]);
+    test.press(cx, &[mod_key!("s")]);
     settle(cx, "the writer", |_| !test.app.writer.asked().is_empty());
     let question = "Something is still being saved";
-    test.press(cx, &["ctrl-q"]);
+    test.press(cx, &[mod_key!("q")]);
     settle(cx, "the question", |cx| test.has_label(cx, question));
     let words = test.words(cx).join("\n");
     assert!(
@@ -862,7 +863,7 @@ fn quitting_asks_about_what_is_being_saved(cx: &mut TestAppContext) {
     test.click(cx, "stay");
     assert!(test.app.services.exports.is_busy() && !cx.windows().is_empty());
     // It fails while the application waits for it, so that stays.
-    test.press(cx, &["ctrl-q"]);
+    test.press(cx, &[mod_key!("q")]);
     settle(cx, "the question", |cx| test.has_label(cx, question));
     test.click(cx, "save-first");
     test.click_label(cx, "Cancel");
@@ -874,9 +875,9 @@ fn quitting_asks_about_what_is_being_saved(cx: &mut TestAppContext) {
         "nobody wanted it to end without the version"
     );
 
-    test.press(cx, &["ctrl-s"]);
+    test.press(cx, &[mod_key!("s")]);
     settle(cx, "the save", |_| test.app.services.exports.is_busy());
-    test.press(cx, &["ctrl-q"]);
+    test.press(cx, &[mod_key!("q")]);
     settle(cx, "the question", |cx| test.has_label(cx, question));
     test.click(cx, "leave");
     settle(cx, "the end", |cx| {
@@ -938,7 +939,7 @@ fn a_narrow_window_has_everything_too(cx: &mut TestAppContext) {
             "{id}"
         );
     }
-    test.press(cx, &["ctrl-s"]);
+    test.press(cx, &[mod_key!("s")]);
     test.saved(cx, "one", 1);
     // The recording's own row closes it, so the original is in the list as well.
     let rows = test.versions(cx);
@@ -1013,7 +1014,7 @@ fn an_edge_out_of_view_keeps_the_keys(cx: &mut TestAppContext) {
 
     test.press(cx, &["space"]);
     assert!(test.ask(cx, RecordingPlayer::is_playing));
-    test.press(cx, &["space", "ctrl-z"]);
+    test.press(cx, &["space", mod_key!("z")]);
     assert!(!test.ask(cx, RecordingPlayer::is_playing));
     // Its own keys, too, and they bring it back.
     test.press(cx, &["shift-right"]);
@@ -1032,7 +1033,7 @@ fn the_row_and_its_original_have_a_keyboard_each(cx: &mut TestAppContext) {
     test.click_first_row(cx);
     test.edit(cx);
     test.set(cx, 2, 6);
-    test.press(cx, &["ctrl-s"]);
+    test.press(cx, &[mod_key!("s")]);
     test.saved(cx, "one", 1);
     test.press(cx, &["escape"]);
     test.wait(cx);
@@ -1057,7 +1058,7 @@ fn with_leftover(cx: &mut TestAppContext) -> Test {
     let test = open(cx);
     test.edit(cx);
     test.set(cx, 2, 6);
-    test.press(cx, &["ctrl-s"]);
+    test.press(cx, &[mod_key!("s")]);
     test.saved(cx, "one", 1);
     test.press(cx, &["escape"]);
     test.choose(cx, 1);
@@ -1134,7 +1135,7 @@ fn nothing_is_changed_while_the_original_is_overwritten(cx: &mut TestAppContext)
         test.state(cx)
             .starts_with("Being saved. It cannot be changed")
     );
-    test.press(cx, &["home", "shift-right", "i", "o", "x", "ctrl-z"]);
+    test.press(cx, &["home", "shift-right", "i", "o", "x", mod_key!("z")]);
     assert_eq!(test.trim(cx), trimmed);
     let to = test.timeline(cx, 0.8);
     test.drag_to(cx, "trim-end", to, Modifiers::alt());
@@ -1156,7 +1157,7 @@ fn nothing_is_changed_while_the_original_is_overwritten(cx: &mut TestAppContext)
         test.press(cx, &["x"]);
         test.trim(cx) == (0, None)
     });
-    test.press(cx, &["ctrl-z"]);
+    test.press(cx, &[mod_key!("z")]);
     assert_eq!(test.trim(cx), trimmed);
 
     // After it failed, what is saved is what is seen then, and that is asked about again.
@@ -1197,7 +1198,7 @@ fn a_deleted_version_leaves_nothing_to_be_saved(cx: &mut TestAppContext) {
     };
     test.edit(cx);
     test.set(cx, 2, 6);
-    test.press(cx, &["ctrl-s"]);
+    test.press(cx, &[mod_key!("s")]);
     test.saved(cx, "one", 1);
     test.press(cx, &["escape"]);
     test.wait(cx);
@@ -1209,7 +1210,7 @@ fn a_deleted_version_leaves_nothing_to_be_saved(cx: &mut TestAppContext) {
 
     // The same while it is edited.
     test.set(cx, 2, 6);
-    test.press(cx, &["ctrl-s"]);
+    test.press(cx, &[mod_key!("s")]);
     test.saved(cx, "one", 1);
     assert!(test.has_label(cx, "Editing v3"));
     delete(cx, 3);
@@ -1224,7 +1225,7 @@ fn a_copy_is_offered_only_where_it_can_be_made(cx: &mut TestAppContext) {
     let test = open(cx);
     test.edit(cx);
     test.set(cx, 2, 6);
-    test.press(cx, &["ctrl-s"]);
+    test.press(cx, &[mod_key!("s")]);
     test.saved(cx, "one", 1);
     let can_copy = |cx: &mut TestAppContext, version: Option<u32>| {
         match version {
@@ -1252,7 +1253,7 @@ fn a_copy_is_offered_only_where_it_can_be_made(cx: &mut TestAppContext) {
     test.edit(cx);
     test.set(cx, 3, 6);
     test.app.writer.take_time(Duration::from_secs(600));
-    test.press(cx, &["ctrl-s"]);
+    test.press(cx, &[mod_key!("s")]);
     settle(cx, "the save", |_| test.app.services.exports.is_busy());
     assert!(!can_copy(cx, Some(2)) && !can_copy(cx, None));
     test.click_label(cx, "Cancel");

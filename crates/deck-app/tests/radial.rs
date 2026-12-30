@@ -21,6 +21,7 @@ use gpui_kit::component::slider::{SliderEvent, SliderValue};
 use gpui_kit::test::{ClickOptions, TestWindowExt as _};
 use gpui_kit::{AnyWindowHandle, App, AppContext as _, Entity, TestAppContext, Window};
 use menu::Menus;
+use rizzy_deck::mod_key;
 use rizzy_deck::pages::radial::overlay::OverlayView;
 use rizzy_deck::pages::radial::{Panel, RadialPage as Editor};
 use rizzy_deck::services::headless::{Headless, settle};
@@ -171,13 +172,25 @@ fn a_slow_capture_changes_nothing() {
     hand.delay(Duration::from_millis(250));
 
     // Brushed over the keys while the hand was moving.
-    app.keys.press(&binding);
-    std::thread::sleep(Duration::from_millis(15));
-    hand.send(PointerEvent::Moved(Point::new(0.0, -90.0)));
-    std::thread::sleep(Duration::from_millis(15));
-    app.keys.release(&binding);
-    soon("the end of the first", || hand.counts() == (1, 1));
-    assert_eq!(invoked(&app), []);
+    let mut rounds = 0;
+    loop {
+        rounds += 1;
+        let pressed = Instant::now();
+        app.keys.press(&binding);
+        std::thread::sleep(Duration::from_millis(15));
+        hand.send(PointerEvent::Moved(Point::new(0.0, -90.0)));
+        std::thread::sleep(Duration::from_millis(15));
+        app.keys.release(&binding);
+        // A computer with much to do sleeps longer than it was asked to, and then this was no brush.
+        let is_brush = pressed.elapsed() < Duration::from_millis(80);
+        soon("the end of the first", || hand.counts() == (rounds, rounds));
+        let invoked = invoked(&app);
+        if is_brush {
+            assert_eq!(invoked, []);
+            break;
+        }
+        assert!(rounds < 20, "the computer is too slow for this");
+    }
 
     // A flick, over before the mouse was taken.
     app.keys.press(&binding);
@@ -185,7 +198,10 @@ fn a_slow_capture_changes_nothing() {
     hand.send(PointerEvent::Moved(Point::new(0.0, -90.0)));
     std::thread::sleep(HOLD);
     app.keys.release(&binding);
-    soon("the end of the second", || hand.counts() == (2, 2));
+    let rounds = rounds + 1;
+    soon("the end of the second", || {
+        hand.counts() == (rounds, rounds)
+    });
     let request = app.requests.recv_timeout(PATIENCE).unwrap();
     assert_eq!(picked(request), Some(Invocation::new("test.one")));
 }
@@ -655,7 +671,7 @@ impl<'a> Hand<'a> {
     fn write(&mut self, field: &'static str, text: &str) {
         self.act(|window, cx| {
             window.click(field, cx);
-            window.press("ctrl-a", cx);
+            window.press(mod_key!("a"), cx);
             window.input(text, cx);
             window.press("enter", cx);
         });
@@ -841,7 +857,7 @@ fn a_menu_opens_in_place_of_the_list_and_back(cx: &mut TestAppContext) {
         let name = if by_mouse { "Third one" } else { "Second one" };
         hand.act(|window, cx| {
             window.click("Name", cx);
-            window.press("ctrl-a", cx);
+            window.press(mod_key!("a"), cx);
             window.input(name, cx);
         });
         for is_open in [true, false] {
@@ -1188,8 +1204,13 @@ fn a_long_shortcut_stays_in_the_column(cx: &mut TestAppContext) {
         app.services.radial.library().menus[0].shortcut == Some(long)
     });
     hand.act(|_, _| {});
-    // All of the keys can be read, in two lines.
-    assert_eq!(field(&mut hand), 56.0);
+    // All of the keys can be read, in two lines. The signs of macOS fit into one.
+    let expected = if cfg!(target_os = "macos") {
+        32.0
+    } else {
+        56.0
+    };
+    assert_eq!(field(&mut hand), expected);
 }
 
 #[gpui_kit::test]

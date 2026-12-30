@@ -284,7 +284,7 @@ fn what_plays_is_heard_with_the_mixer_off_and_no_output_is_opened() {
     let samples = listen(sound.as_mut(), Duration::from_secs(1));
     assert_eq!(samples.len(), 1);
     assert!(samples[0].duration() > Duration::from_millis(500));
-    assert!(samples[0].level() > -30.0);
+    assert!(samples[0].level() > -30.0, "{} dB", samples[0].level());
     drop(sound);
     assert_eq!(computer.open_now(), [], "it closes with the listener");
 

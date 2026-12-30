@@ -14,6 +14,7 @@ use gpui_kit::{
     Bounds, ElementId, Modifiers, MouseButton, Pixels, Point, TestAppContext, point, px, size,
 };
 use menu::Menus;
+use rizzy_deck::mod_key;
 use rizzy_deck::pages::media::player::RecordingPlayer;
 use rizzy_deck::services::headless::settle;
 use std::time::Duration;
@@ -161,7 +162,7 @@ impl Texts for Test {
     /// Types a number into the field with this name.
     fn set_number(&self, cx: &mut TestAppContext, label: &str, value: &str) {
         self.click_label(cx, label);
-        self.press(cx, &["ctrl-a"]);
+        self.press(cx, &[mod_key!("a")]);
         self.type_in(cx, value);
     }
 
@@ -209,11 +210,11 @@ fn a_text_is_added_typed_and_undone(cx: &mut TestAppContext) {
     assert!(test.chosen(cx).is_none() && test.ask(cx, RecordingPlayer::is_editing));
 
     // What was typed at once is one step.
-    test.press(cx, &["ctrl-z"]);
+    test.press(cx, &[mod_key!("z")]);
     assert_eq!(test.words(cx), ["Text"]);
-    test.press(cx, &["ctrl-z"]);
+    test.press(cx, &[mod_key!("z")]);
     assert!(test.texts(cx).is_empty());
-    test.press(cx, &["ctrl-shift-z", "ctrl-shift-z"]);
+    test.press(cx, &[mod_key!("shift-z"), mod_key!("shift-z")]);
     assert_eq!(test.words(cx), ["to x it\nmore"]);
 
     test.save(cx);
@@ -232,7 +233,8 @@ fn near_the_end_a_text_ends_with_the_recording(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn a_text_is_moved_on_its_video(cx: &mut TestAppContext) {
     let test = open(cx);
-    test.add(cx, "Hello");
+    // So long that only its middle is near a line, in any font.
+    test.add(cx, "Hello, all of you out there");
     let before = test.boxed(cx, 0);
     let place = test.place(cx, "Wide");
     let start = test.texts(cx).remove(0);
@@ -253,9 +255,9 @@ fn a_text_is_moved_on_its_video(cx: &mut TestAppContext) {
     assert_eq!(test.texts(cx)[0].x, 0.5);
 
     // Each drag is one step.
-    test.press(cx, &["ctrl-z"]);
+    test.press(cx, &[mod_key!("z")]);
     assert_eq!(test.texts(cx)[0], moved);
-    test.press(cx, &["ctrl-z"]);
+    test.press(cx, &[mod_key!("z")]);
     assert_eq!(test.texts(cx)[0], start);
 
     // One that Escape gives up is none.
@@ -279,7 +281,7 @@ fn a_text_is_moved_on_its_video(cx: &mut TestAppContext) {
     assert!((now.y - moved.y - down).abs() < 1e-5, "{}", now.y);
     // The time stands still, and it is one step.
     assert_eq!(test.position(cx), Duration::ZERO);
-    test.press(cx, &["ctrl-z"]);
+    test.press(cx, &[mod_key!("z")]);
     assert_eq!(test.texts(cx)[0], moved);
 }
 
@@ -313,7 +315,7 @@ fn corners_change_the_letters_and_sides_the_lines(cx: &mut TestAppContext) {
     assert!(narrow.wrap > 0.0 && narrow.height == larger.height);
     let wrapped = test.boxed(cx, 0);
     assert!(wrapped.size.height > after.size.height * 1.5, "{wrapped:?}");
-    test.press(cx, &["ctrl-z", "ctrl-z"]);
+    test.press(cx, &[mod_key!("z"), mod_key!("z")]);
     assert_eq!(test.texts(cx)[0], start);
 }
 
@@ -397,9 +399,9 @@ fn times_are_set_with_keys_and_the_bar(cx: &mut TestAppContext) {
     assert!(times(cx).1.abs_diff(moved.1 + 2000) < 40);
     // Each drag is one step.
     test.give_keys(cx);
-    test.press(cx, &["ctrl-z"]);
+    test.press(cx, &[mod_key!("z")]);
     assert_eq!(times(cx), moved);
-    test.press(cx, &["ctrl-z"]);
+    test.press(cx, &[mod_key!("z")]);
     assert_eq!(times(cx), (start, end));
 
     // Trimming leaves it alone.
@@ -444,7 +446,7 @@ fn the_list_orders_copies_and_deletes(cx: &mut TestAppContext) {
     assert_eq!(test.words(cx), ["two", "one", "three"]);
     test.press(cx, &["alt-down", "alt-down"]);
     assert_eq!(test.words(cx), ["one", "two", "three"]);
-    test.press(cx, &["ctrl-d"]);
+    test.press(cx, &[mod_key!("d")]);
     assert_eq!(test.words(cx), ["one", "one", "two", "three"]);
     let texts = test.texts(cx);
     assert_ne!(texts[0].id, texts[1].id);
@@ -457,7 +459,7 @@ fn the_list_orders_copies_and_deletes(cx: &mut TestAppContext) {
     test.click_on(cx, ("delete-text", 2_usize));
     assert_eq!(test.words(cx), ["one", "two"]);
     // It stays usable with keys after that.
-    test.press(cx, &["ctrl-z", "ctrl-z"]);
+    test.press(cx, &[mod_key!("z"), mod_key!("z")]);
     assert_eq!(test.words(cx), ["one", "one", "two", "three"]);
 }
 
@@ -528,7 +530,7 @@ fn a_font_that_is_not_there_is_named(cx: &mut TestAppContext) {
 fn only_the_video_of_a_text_is_drawn_on(cx: &mut TestAppContext) {
     let test = open(cx);
     test.add(cx, "Hello");
-    test.press(cx, &["ctrl-s"]);
+    test.press(cx, &[mod_key!("s")]);
     settle(cx, "the save", |cx| {
         test.act(cx, |_, _| {});
         !test.app.services.exports.is_busy() && !test.edits("one").versions.is_empty()
@@ -549,7 +551,8 @@ fn only_the_video_of_a_text_is_drawn_on(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn a_drag_that_begins_slowly_is_one_step_too(cx: &mut TestAppContext) {
     let test = open(cx);
-    test.add(cx, "Hello");
+    // So long that only its middle is near a line, in any font.
+    test.add(cx, "Hello, all of you out there");
     let start = test.texts(cx);
     let slowly = |cx: &mut TestAppContext, is_let_go: bool| {
         let from = test.boxed(cx, 0).center();
@@ -574,7 +577,7 @@ fn a_drag_that_begins_slowly_is_one_step_too(cx: &mut TestAppContext) {
         }
     };
     slowly(cx, true);
-    test.press(cx, &["ctrl-z"]);
+    test.press(cx, &[mod_key!("z")]);
     assert_eq!(test.texts(cx), start);
     slowly(cx, false);
     test.press(cx, &["escape"]);
@@ -594,7 +597,7 @@ fn undoing_lets_go_of_what_is_held(cx: &mut TestAppContext) {
     let left = Some(MouseButton::Left);
     let from = test.boxed(cx, 0).center();
     test.pull(cx, from, (50.0, -50.0), Modifiers::alt(), false);
-    test.press(cx, &["ctrl-z"]);
+    test.press(cx, &[mod_key!("z")]);
     assert_eq!(test.texts(cx), start);
     test.act(cx, |window, cx| {
         window.pointer_move(from + point(px(70.0), px(-70.0)), left, cx);
@@ -609,28 +612,28 @@ fn undoing_lets_go_of_what_is_held(cx: &mut TestAppContext) {
     // A bar goes on in a step of its own, and so does an end of the recording.
     let bar = test.place_of(cx, ("timeline-bar", 0_usize)).unwrap();
     test.pull(cx, bar.center(), (100.0, 0.0), Modifiers::alt(), false);
-    test.press(cx, &["ctrl-z"]);
+    test.press(cx, &[mod_key!("z")]);
     assert_eq!(test.texts(cx), start);
     test.act(cx, |window, cx| {
         window.pointer_move(bar.center() + point(px(160.0), px(0.0)), left, cx);
         window.pointer_up(bar.center(), MouseButton::Left, cx);
     });
     assert_ne!(test.texts(cx), start);
-    test.press(cx, &["ctrl-z"]);
+    test.press(cx, &[mod_key!("z")]);
     assert_eq!(test.texts(cx), start);
     let line = test.bounds(cx, "timeline");
     let edge = point(line.right() - px(8.0), line.top() + px(40.0));
     test.pull(cx, edge, (-100.0, 0.0), Modifiers::alt(), false);
     let end = |cx: &TestAppContext| test.ask(cx, |player| player.edit().end_ms);
     assert!(end(cx).is_some());
-    test.press(cx, &["ctrl-z"]);
+    test.press(cx, &[mod_key!("z")]);
     assert!(end(cx).is_none());
     test.act(cx, |window, cx| {
         window.pointer_move(edge - point(px(200.0), px(0.0)), left, cx);
         window.pointer_up(edge, MouseButton::Left, cx);
     });
     assert!(end(cx).is_some());
-    test.press(cx, &["ctrl-z"]);
+    test.press(cx, &[mod_key!("z")]);
     assert!(end(cx).is_none());
     assert_eq!(test.texts(cx), start);
 }

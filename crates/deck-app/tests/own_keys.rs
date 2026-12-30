@@ -3,6 +3,8 @@
 
 use deck_core::flume;
 use deck_core::keys::{Key, Modifiers, MouseButton};
+use deck_core::platform::Platform;
+use deck_core::shortcut::Shortcut;
 use deck_hotkeys::BindingState;
 use deck_hotkeys::testing::{FakeDesktop, Profile};
 use deck_input::{Backend, Point, Rect, Simulator};
@@ -300,6 +302,9 @@ fn while_held_the_release_actions_run_once() {
             // For KDE a key is pressed once, whoever does it, and the second press ends the first.
             // Where nothing lifts the shortcut and nothing merges the keyboards, it is the same.
             let ends_early = !matches!(profile, Profile::Gnome | Profile::X11);
+            if ends_early {
+                stage.wait_for("the early end", || stage.count(Key::B) == 1);
+            }
             assert_eq!(stage.count(Key::B), usize::from(ends_early), "{about}");
             stage.desktop.user(Key::F13, false);
             stage.wait_for("the end", || stage.count(Key::B) == 1);
@@ -605,7 +610,9 @@ fn on_x11_the_editor_says_that_the_own_key_passes_and_starts_nothing(
 #[gpui_kit::test]
 fn on_gnome_the_editor_says_that_the_desktop_keeps_the_key(cx: &mut gpui_kit::TestAppContext) {
     let (_stage, editor) = edited(cx, Profile::Gnome, |_| ());
-    says(cx, &editor, [&[OWN_KEPT], &[KEPT], &[]]);
+    let keys = "Super+F13".parse::<Shortcut>().unwrap();
+    let own_kept = OWN_KEPT.replace("Super+F13", &keys.display_for(Platform::current()));
+    says(cx, &editor, [&[&own_kept], &[KEPT], &[]]);
 }
 
 #[gpui_kit::test]

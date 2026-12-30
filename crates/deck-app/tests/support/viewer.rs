@@ -8,7 +8,8 @@ use gpui_kit::base::Root;
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{
-    AnyWindowHandle, App, AppContext as _, Entity, ScrollDelta, TestAppContext, Window,
+    AnyWindowHandle, App, AppContext as _, ClipboardEntry, Entity, ScrollDelta, TestAppContext,
+    Window,
 };
 use image::codecs::gif::GifEncoder;
 use image::{Delay, Frame, Rgba, RgbaImage};
@@ -169,6 +170,10 @@ impl<'a> Stage<'a> {
 
     /// Opens files, and waits for what they show.
     pub fn open(&mut self, files: &[PathBuf]) -> Viewer {
+        if cfg!(windows) {
+            // Those that come together get one window there.
+            std::thread::sleep(Duration::from_millis(300));
+        }
         let before = views::<ViewerView>(self.cx).len();
         self.ask(files);
         self.until("the viewer", |cx| views::<ViewerView>(cx).len() > before);
@@ -245,12 +250,22 @@ impl<'a> Stage<'a> {
         self.read(viewer);
     }
 
+    pub fn toolkit_copied(&mut self) -> Option<Vec<u8>> {
+        toolkit_copied(self.cx)
+    }
+
     /// The size of the picture that other programs get now.
     pub fn copied(&mut self) -> (u32, u32) {
+        let mut copied = None;
         let clipboard = self.app.clipboard.clone();
-        self.until("the picture", |_| clipboard.paste().get(PNG).is_some());
-        let copied = clipboard.paste();
-        let copied = image::load_from_memory(copied.get(PNG).unwrap()).unwrap();
+        self.until("the picture", |cx| {
+            copied = match cfg!(target_os = "linux") {
+                true => clipboard.paste().get(PNG).map(|png| png.to_vec()),
+                false => toolkit_copied(cx),
+            };
+            copied.is_some()
+        });
+        let copied = image::load_from_memory(&copied.unwrap()).unwrap();
         (copied.width(), copied.height())
     }
 
@@ -278,6 +293,16 @@ impl<'a> Stage<'a> {
         self.cx.executor().advance_clock(time);
         self.cx.run_until_parked();
     }
+}
+
+/// The picture that the toolkit has handed to the system, as it does everywhere but on Linux; see
+/// `services::copying`.
+fn toolkit_copied(cx: &TestAppContext) -> Option<Vec<u8>> {
+    let item = cx.read_from_clipboard()?;
+    item.entries().iter().find_map(|entry| match entry {
+        ClipboardEntry::Image(image) => Some(image.bytes.clone()),
+        _ => None,
+    })
 }
 
 pub fn png(width: u32, height: u32) -> Vec<u8> {

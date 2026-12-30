@@ -145,7 +145,8 @@ pub(super) fn show_popup(popup: Popup, cx: &mut App) {
 /// stay on top of everything, as it closes when it loses the focus. One that stays anyway has a button to
 /// close it.
 fn bring_to_front(popup: Popup, window: WindowHandle<Root>, cx: &mut App) {
-    if !cfg!(windows) {
+    // Nothing is in front of the other programs in a test, whose windows are not real.
+    if !cfg!(windows) || cfg!(any(test, feature = "test-support")) {
         return;
     }
     cx.spawn(async move |cx| {

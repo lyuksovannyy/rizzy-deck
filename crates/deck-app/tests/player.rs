@@ -4,6 +4,8 @@
 #[path = "support/player.rs"]
 mod support;
 
+use deck_core::platform::Platform;
+use deck_core::shortcut::Shortcut;
 use deck_recorder::RecorderError;
 use deck_recorder::takes::fake::{Asked, FakeFile};
 use deck_recorder::takes::{LayoutMode, StageRect, VIEW_FILE};
@@ -18,6 +20,7 @@ use rizzy_deck::services::headless::settle;
 use rizzy_deck::services::{
     Backends, Diagnostic, PlaybackSettings, PlaybackSystem, ServiceId, SilentOutput,
 };
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -462,9 +465,11 @@ fn one_video_can_be_shown_alone(cx: &mut TestAppContext) {
     test.click(cx, "video-Right");
     assert_eq!(test.names(cx), ["Right"]);
     assert!(test.place(cx, "Right").width > small.width * 1.5);
+    let escape = "Escape".parse::<Shortcut>().unwrap();
+    let escape = escape.display_for(Platform::current());
     assert_eq!(
         test.label(cx, "stage-alone"),
-        "Only Right is shown. Esc shows all."
+        format!("Only Right is shown. {escape} shows all.")
     );
     test.wait(cx);
     test.press(cx, &["escape"]);
@@ -525,7 +530,10 @@ fn videos_and_sounds_are_turned_on_and_off(cx: &mut TestAppContext) {
     // The files are opened with another program.
     test.click_label(cx, "Open the file of Left");
     let opened = test.app.opened.list();
-    assert!(opened[0].ends_with("one/Left.mkv"), "{opened:?}");
+    assert!(
+        Path::new(&opened[0]).ends_with("one/Left.mkv"),
+        "{opened:?}"
+    );
 }
 
 #[gpui_kit::test]
@@ -969,7 +977,10 @@ fn a_right_click_opens_the_actions_of_a_video(cx: &mut TestAppContext) {
     test.right_click(cx, at);
     test.click_label(cx, "Open file");
     let opened = test.app.opened.list();
-    assert!(opened[0].ends_with("one/Music.flac"), "{opened:?}");
+    assert!(
+        Path::new(&opened[0]).ends_with("one/Music.flac"),
+        "{opened:?}"
+    );
 }
 
 #[gpui_kit::test]

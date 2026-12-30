@@ -11,6 +11,7 @@ use deck_recorder::takes::{EDITS_FILE, Edit, EditsFile, TrackEdit};
 use gpui_kit::test::{TestEventExt as _, TestQueryExt as _, TestWindowExt as _};
 use gpui_kit::{Bounds, ElementId, MouseButton, TestAppContext, point, px, size};
 use menu::Menus;
+use rizzy_deck::mod_key;
 use rizzy_deck::pages::media::player::effects::Target;
 use rizzy_deck::services::headless::settle;
 use std::time::Duration;
@@ -81,13 +82,13 @@ impl Effects for Test {
 
     fn type_number(&self, cx: &mut TestAppContext, label: &str, value: &str) {
         self.click_label(cx, label);
-        self.press(cx, &["ctrl-a"]);
+        self.press(cx, &[mod_key!("a")]);
         self.act(cx, |window, cx| window.input(value, cx));
     }
 
     /// Saves a version, and says what is written beside the recording then.
     fn is_saved(&self, cx: &mut TestAppContext) -> EditsFile {
-        self.press(cx, &["ctrl-s"]);
+        self.press(cx, &[mod_key!("s")]);
         let read = || {
             let text = std::fs::read_to_string(self.path("one").join(EDITS_FILE)).ok()?;
             serde_json::from_str::<EditsFile>(&text).ok()
@@ -130,12 +131,12 @@ fn a_look_is_set_with_sliders_and_each_drag_is_one_step(cx: &mut TestAppContext)
     assert!(test.track(cx, "Left").look.is_none());
 
     test.give_keys(cx);
-    test.press(cx, &["ctrl-z"]);
+    test.press(cx, &[mod_key!("z")]);
     assert_eq!(test.track(cx, "Wide").look, look);
-    test.press(cx, &["ctrl-z"]);
+    test.press(cx, &[mod_key!("z")]);
     assert!(test.edit_of(cx).is_empty());
     assert_eq!(test.label(cx, "value-brightness"), "0");
-    test.press(cx, &["ctrl-shift-z", "ctrl-shift-z"]);
+    test.press(cx, &[mod_key!("shift-z"), mod_key!("shift-z")]);
     assert!(test.track(cx, "Wide").look.blur > 0.2);
 
     // One is taken back, then all of this video.
@@ -146,7 +147,7 @@ fn a_look_is_set_with_sliders_and_each_drag_is_one_step(cx: &mut TestAppContext)
     test.click(cx, "reset-effects");
     assert!(test.edit_of(cx).is_empty());
     test.give_keys(cx);
-    test.press(cx, &["ctrl-z"]);
+    test.press(cx, &[mod_key!("z")]);
     assert_eq!(test.track(cx, "Wide").look, left);
 }
 
@@ -185,7 +186,7 @@ fn a_cropped_video_is_laid_out_by_what_is_left(cx: &mut TestAppContext) {
     assert!((test.track(cx, "Wide").crop.right - 0.7).abs() < 1e-4);
     // Letters and numbers there are no keys of the player, and Escape goes back to it.
     assert!(test.ask(cx, |player| player.alone().is_none()));
-    test.press(cx, &["escape", "ctrl-z", "ctrl-z"]);
+    test.press(cx, &["escape", mod_key!("z"), mod_key!("z")]);
     assert!(test.edit_of(cx).is_empty() && test.ask(cx, |player| player.is_editing()));
     assert!((shape(&test, cx) - before).abs() < 0.01);
 }
@@ -213,7 +214,10 @@ fn sounds_have_their_own(cx: &mut TestAppContext) {
         0.0
     );
     test.give_keys(cx);
-    test.press(cx, &["ctrl-z", "ctrl-z", "ctrl-z", "ctrl-z"]);
+    test.press(
+        cx,
+        &[mod_key!("z"), mod_key!("z"), mod_key!("z"), mod_key!("z")],
+    );
     assert!(test.edit_of(cx).is_empty());
     // While it is watched it is the other way round.
     test.press(cx, &["e"]);
@@ -288,7 +292,7 @@ fn what_is_left_out_is_not_saved(cx: &mut TestAppContext) {
         test.click(cx, "include");
     }
     test.give_keys(cx);
-    test.press(cx, &["ctrl-s"]);
+    test.press(cx, &[mod_key!("s")]);
     assert!(!test.app.services.exports.is_busy());
 }
 
@@ -456,7 +460,7 @@ fn the_keys_in_the_list_leave_texts_alone(cx: &mut TestAppContext) {
     assert!(selected(&test, cx));
     test.click_label(cx, "Effects");
     // Tab goes there without choosing anything.
-    let keys = ["delete", "backspace", "enter", "ctrl-d", "alt-up"];
+    let keys = ["delete", "backspace", "enter", mod_key!("d"), "alt-up"];
     for _ in 0..40 {
         test.press(cx, &["tab"]);
         let mut is_there = false;

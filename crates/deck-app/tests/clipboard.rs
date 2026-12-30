@@ -12,6 +12,7 @@ use gpui_kit::{
     ModifiersChangedEvent, PlatformInput, ScrollDelta, TestAppContext, Window, point, px, size,
 };
 use rizzy_deck::clipboard::{HistoryView, Mode};
+use rizzy_deck::mod_key;
 use rizzy_deck::pages::clipboard::{ClipboardPage, View};
 use rizzy_deck::services::headless::{Headless, settle};
 use rizzy_deck::services::{ClipboardSettings, Delivery, Request, ServiceError, ServiceId};
@@ -184,9 +185,9 @@ fn a_number_picks_an_entry(cx: &mut TestAppContext) {
     let (_folder, app, _) = start(cx);
     copy(&app, &["a", "b", "c"]);
     let (_, window) = open(&app, cx);
-    press(cx, window, &["ctrl-9"]);
+    press(cx, window, &[mod_key!("9")]);
     assert!(popup(cx).is_some(), "there is no ninth");
-    press(cx, window, &["ctrl-3"]);
+    press(cx, window, &[mod_key!("3")]);
     settle(cx, "closing the popup", |cx| popup(cx).is_none());
     arrives(&app, "a");
 }
@@ -205,8 +206,9 @@ fn an_entry_waits_until_the_modifiers_are_up(cx: &mut TestAppContext) {
             window.dispatch_event(PlatformInput::ModifiersChanged(event), cx);
         });
     };
-    hold(cx, Modifiers::control());
-    press(cx, window, &["ctrl-2"]);
+    let main = cx.update(|cx| Modifiers::secondary_key(cx));
+    hold(cx, main);
+    press(cx, window, &[mod_key!("2")]);
     assert!(popup(cx).is_some(), "Ctrl is still down");
     hold(cx, Modifiers::default());
     settle(cx, "closing the popup", |cx| popup(cx).is_none());
@@ -234,11 +236,11 @@ fn entries_are_pinned_moved_and_removed_with_keys(cx: &mut TestAppContext) {
     let (_folder, app, engine) = start(cx);
     copy(&app, &["a", "b", "c"]);
     let (view, window) = open(&app, cx);
-    press(cx, window, &["ctrl-p"]);
+    press(cx, window, &[mod_key!("p")]);
     settle(cx, "pinning", |cx| shown(cx, &view).0[0] == "c");
     assert_eq!(history(&engine).0, ["c"]);
     // The next of the others, which is "b".
-    press(cx, window, &["down", "ctrl-p"]);
+    press(cx, window, &["down", mod_key!("p")]);
     settle(cx, "pinning", |_| history(&engine).0.len() == 2);
     let before = history(&engine).0;
     settle(cx, "showing it", |cx| shown(cx, &view).0[..2] == before);
@@ -255,7 +257,7 @@ fn entries_are_pinned_moved_and_removed_with_keys(cx: &mut TestAppContext) {
     assert_eq!(history(&engine).0, turned);
     press(cx, window, &["delete"]);
     assert_eq!(history(&engine).0.len(), 1);
-    press(cx, window, &["ctrl-z"]);
+    press(cx, window, &[mod_key!("z")]);
     assert_eq!(history(&engine).0, turned);
 }
 
@@ -264,7 +266,7 @@ fn several_entries_are_merged_and_pasted_as_one(cx: &mut TestAppContext) {
     let (_folder, app, engine) = start(cx);
     copy(&app, &["one", "two", "three"]);
     let (_, window) = open(&app, cx);
-    press(cx, window, &["shift-down", "ctrl-m"]);
+    press(cx, window, &["shift-down", mod_key!("m")]);
     assert_eq!(history(&engine).1[0], "three\ntwo");
     press(cx, window, &["escape"]);
     settle(cx, "closing the popup", |cx| popup(cx).is_none());
@@ -279,7 +281,7 @@ fn the_actions_have_ways_to_change_the_text(cx: &mut TestAppContext) {
     let formatted = Content::text("Hello there").with(HTML, *b"<b>Hello there</b>");
     app.clipboard.copy(formatted);
     let (_, window) = open(&app, cx);
-    press(cx, window, &["ctrl-k"]);
+    press(cx, window, &[mod_key!("k")]);
     act(cx, window, |window, _| {
         assert_eq!(window.find("clipboard-menu").focused(), Some(true));
     });
@@ -288,14 +290,14 @@ fn the_actions_have_ways_to_change_the_text(cx: &mut TestAppContext) {
         assert!(window.try_find("clipboard-menu").is_none());
     });
     // The first of the ways is plain text.
-    press(cx, window, &["ctrl-l", "enter"]);
+    press(cx, window, &[mod_key!("l"), "enter"]);
     arrives(&app, "Hello there");
     settle(cx, "delivering", |_| {
         app.clipboard.paste().get(HTML).is_none()
     });
     settle(cx, "closing the popup", |cx| popup(cx).is_none());
     let (_, window) = open(&app, cx);
-    press(cx, window, &["ctrl-l", "down", "down", "enter"]);
+    press(cx, window, &[mod_key!("l"), "down", "down", "enter"]);
     arrives(&app, "HELLO THERE");
 }
 
@@ -304,15 +306,15 @@ fn a_text_and_its_note_can_be_edited(cx: &mut TestAppContext) {
     let (_folder, app, engine) = start(cx);
     copy(&app, &["teh word"]);
     let (view, window) = open(&app, cx);
-    press(cx, window, &["ctrl-e", "ctrl-a"]);
+    press(cx, window, &[mod_key!("e"), mod_key!("a")]);
     typed(cx, window, "the word");
-    press(cx, window, &["ctrl-enter"]);
+    press(cx, window, &[mod_key!("enter")]);
     assert_eq!(history(&engine).1, ["the word"]);
-    press(cx, window, &["ctrl-t"]);
+    press(cx, window, &[mod_key!("t")]);
     typed(cx, window, "spelling");
     press(cx, window, &["enter"]);
     assert_eq!(engine.snapshot().entries[0].note, "spelling");
-    press(cx, window, &["ctrl-t"]);
+    press(cx, window, &[mod_key!("t")]);
     typed(cx, window, "not kept");
     press(cx, window, &["escape"]);
     assert_eq!(engine.snapshot().entries[0].note, "spelling");
@@ -336,15 +338,15 @@ fn a_kind_can_be_shown_alone(cx: &mut TestAppContext) {
         })
     };
     for kind in Kind::ALL {
-        press(cx, window, &["ctrl-i"]);
+        press(cx, window, &[mod_key!("i")]);
         assert_eq!(kinds(cx), [kind]);
     }
-    press(cx, window, &["ctrl-shift-i"]);
+    press(cx, window, &[mod_key!("shift-i")]);
     assert_eq!(kinds(cx), [Kind::Files]);
-    press(cx, window, &["ctrl-i", "ctrl-i"]);
+    press(cx, window, &[mod_key!("i"), mod_key!("i")]);
     assert_eq!(kinds(cx).len(), 5);
     // From the list of actions, by its first letter.
-    press(cx, window, &["ctrl-k", "ctrl-shift-f"]);
+    press(cx, window, &[mod_key!("k"), mod_key!("shift-f")]);
     typed_keys(cx, window, &["l"]);
     press(cx, window, &["enter"]);
     assert_eq!(kinds(cx), [Kind::Link]);
@@ -368,7 +370,7 @@ fn a_link_opens_in_the_browser(cx: &mut TestAppContext) {
     let (_folder, app, _) = start(cx);
     copy(&app, &["www.example.com"]);
     let (_, window) = open(&app, cx);
-    press(cx, window, &["ctrl-o"]);
+    press(cx, window, &[mod_key!("o")]);
     settle(cx, "closing the popup", |cx| popup(cx).is_none());
     assert!(app.opened.list()[0].contains("https://www.example.com"));
 }
@@ -380,7 +382,7 @@ fn a_link_that_does_not_open_is_not_shown(cx: &mut TestAppContext) {
     app.opened.refuse();
     copy(&app, &["https://me:hunter2@example.com"]);
     let (_, window) = open(&app, cx);
-    press(cx, window, &["ctrl-o"]);
+    press(cx, window, &[mod_key!("o")]);
     act(cx, window, |window, _| {
         let notice = window.find("clipboard-message");
         let said = notice.label().unwrap_or_default();
@@ -402,11 +404,11 @@ fn unwanted_secrets_and_what_is_copied_during_a_pause_are_not_there(cx: &mut Tes
     copy_secret(&app, "hunter2");
     let (view, window) = open(&app, cx);
     // Until it is resumed.
-    press(cx, window, &["ctrl-shift-p", "enter"]);
+    press(cx, window, &[mod_key!("shift-p"), "enter"]);
     assert!(engine.status().paused.is_some());
     copy(&app, &["private"]);
     assert_eq!(shown(cx, &view).0, ["kept"]);
-    press(cx, window, &["ctrl-shift-p"]);
+    press(cx, window, &[mod_key!("shift-p")]);
     copy(&app, &["public"]);
     settle(cx, "recording", |cx| {
         shown(cx, &view).0 == ["public", "kept"]
@@ -420,9 +422,9 @@ fn clearing_asks_first_and_keeps_what_is_pinned(cx: &mut TestAppContext) {
     let id = engine.snapshot().entries[2].id;
     engine.set_pinned(&[id], true);
     let (_, window) = open(&app, cx);
-    press(cx, window, &["ctrl-shift-delete", "escape", "escape"]);
+    press(cx, window, &[mod_key!("shift-delete"), "escape", "escape"]);
     assert_eq!(history(&engine).1.len(), 2);
-    press(cx, window, &["ctrl-shift-delete", "enter"]);
+    press(cx, window, &[mod_key!("shift-delete"), "enter"]);
     assert_eq!(history(&engine), (vec!["pinned".into()], vec![]));
 }
 
@@ -458,7 +460,7 @@ fn the_page_copies_without_closing_anything(cx: &mut TestAppContext) {
         assert!(window.try_find("clipboard-message").is_some());
     });
     // Escape takes the search back, and leaves the page alone.
-    press(cx, window, &["ctrl-f"]);
+    press(cx, window, &[mod_key!("f")]);
     typed(cx, window, "b");
     assert_eq!(shown(cx, &view).0, ["b"]);
     press(cx, window, &["escape"]);
@@ -594,16 +596,16 @@ fn the_keys_of_the_actions_work_while_they_are_shown(cx: &mut TestAppContext) {
             window.try_find("clipboard-menu").is_some()
         })
     };
-    press(cx, window, &["ctrl-k"]);
+    press(cx, window, &[mod_key!("k")]);
     assert!(menu_is_open(cx));
-    press(cx, window, &["ctrl-p"]);
+    press(cx, window, &[mod_key!("p")]);
     assert_eq!(history(&engine).0, ["b"]);
     assert!(!menu_is_open(cx));
-    press(cx, window, &["ctrl-k", "delete"]);
+    press(cx, window, &[mod_key!("k"), "delete"]);
     assert!(history(&engine).0.is_empty());
-    press(cx, window, &["ctrl-z"]);
+    press(cx, window, &[mod_key!("z")]);
     // In the ways to change the text these keys mean nothing.
-    press(cx, window, &["ctrl-k", "ctrl-l", "ctrl-p"]);
+    press(cx, window, &[mod_key!("k"), mod_key!("l"), mod_key!("p")]);
     assert_eq!(history(&engine).0, ["b"]);
     assert!(menu_is_open(cx));
     // The letters find an action: "UPPERCASE", and not "URL-Encoded".
@@ -629,7 +631,7 @@ fn a_long_text_is_scrolled_with_the_keys_and_to_what_was_found(cx: &mut TestAppC
     press(cx, window, &["alt-pagedown"]);
     let first = offset(cx);
     assert!(first < px(-100.0), "{first:?}");
-    press(cx, window, &["ctrl-k", "alt-pagedown"]);
+    press(cx, window, &[mod_key!("k"), "alt-pagedown"]);
     assert!(offset(cx) < first);
     press(cx, window, &["alt-pageup", "alt-pageup", "alt-pageup"]);
     assert_eq!(offset(cx), px(0.0));
@@ -637,7 +639,7 @@ fn a_long_text_is_scrolled_with_the_keys_and_to_what_was_found(cx: &mut TestAppC
     typed(cx, window, "needle");
     act(cx, window, |_, _| ());
     assert!(offset(cx) < px(-6000.0), "{:?}", offset(cx));
-    press(cx, window, &["ctrl-a"]);
+    press(cx, window, &[mod_key!("a")]);
     typed(cx, window, "many");
     act(cx, window, |_, _| ());
     assert_eq!(offset(cx), px(0.0));
@@ -717,7 +719,7 @@ fn an_undo_and_the_editor_have_their_keys_in_the_footer(cx: &mut TestAppContext)
     press(cx, window, &["delete"]);
     act(cx, window, |window, cx| window.click("undo-removal", cx));
     assert_eq!(history(&engine).1, ["rich", "a"]);
-    press(cx, window, &["ctrl-e"]);
+    press(cx, window, &[mod_key!("e")]);
     act(cx, window, |window, _| {
         assert!(window.try_find("clipboard-actions").is_none());
         assert!(window.try_find("cancel-edit").is_some());
@@ -742,14 +744,14 @@ fn on_the_page_the_palette_keeps_its_keys(cx: &mut TestAppContext) {
             window.try_find("clipboard-menu").is_some()
         })
     };
-    press(cx, window, &["ctrl-k"]);
+    press(cx, window, &[mod_key!("k")]);
     assert!(!has_menu(cx));
-    press(cx, window, &["ctrl-."]);
+    press(cx, window, &[mod_key!(".")]);
     assert!(has_menu(cx));
-    press(cx, window, &["ctrl-."]);
+    press(cx, window, &[mod_key!(".")]);
     assert!(!has_menu(cx));
     // From the search field, too, where the Kit has a use for them.
-    press(cx, window, &["ctrl-f", "ctrl-."]);
+    press(cx, window, &[mod_key!("f"), mod_key!(".")]);
     assert!(has_menu(cx));
 }
 
@@ -758,7 +760,7 @@ fn a_color_is_pasted_in_another_notation(cx: &mut TestAppContext) {
     let (_folder, app, _) = start(cx);
     copy(&app, &["rgba(17, 17, 19, 0.5)"]);
     let (_, window) = open(&app, cx);
-    press(cx, window, &["ctrl-l", "enter"]);
+    press(cx, window, &[mod_key!("l"), "enter"]);
     arrives(&app, "#11111380");
 }
 
@@ -767,7 +769,7 @@ fn a_filter_that_hides_the_result_can_be_taken_away(cx: &mut TestAppContext) {
     let (_folder, app, _) = start(cx);
     copy(&app, &["https://example.com", "zebra"]);
     let (view, window) = open(&app, cx);
-    press(cx, window, &["ctrl-i", "ctrl-i"]);
+    press(cx, window, &[mod_key!("i"), mod_key!("i")]);
     typed(cx, window, "zebra");
     assert!(shown(cx, &view).0.is_empty());
     act(cx, window, |window, cx| window.click("all-kinds", cx));
@@ -906,11 +908,11 @@ fn a_right_click_opens_the_actions_of_an_entry_at_the_pointer(cx: &mut TestAppCo
 
     // The keys work in it: the ones that are shown, and going to an action.
     right_click(cx, window, 2);
-    press(cx, window, &["ctrl-p"]);
+    press(cx, window, &[mod_key!("p")]);
     assert_eq!(history(&engine).0, ["a"]);
     assert!(!has_menu(cx, window));
     right_click(cx, window, 1);
-    press(cx, window, &["ctrl-l"]);
+    press(cx, window, &[mod_key!("l")]);
     assert!(has_menu(cx, window), "the ways to change the text");
     press(cx, window, &["escape"]);
     assert!(has_menu(cx, window), "back to the actions");
@@ -935,7 +937,7 @@ fn a_right_click_works_on_the_page_and_keeps_what_is_marked(cx: &mut TestAppCont
     act(cx, window, |window, cx| window.click(("entry", 0usize), cx));
     press(cx, window, &["shift-down"]);
     right_click(cx, window, 0);
-    press(cx, window, &["ctrl-p"]);
+    press(cx, window, &[mod_key!("p")]);
     assert_eq!(history(&engine).0.len(), 2, "for both of them");
 }
 
@@ -958,35 +960,35 @@ fn a_password_is_hidden_until_the_user_asks_for_it(cx: &mut TestAppContext) {
     // From the actions, and with the keys that they show.
     right_click(cx, window, 0);
     assert!(!is_shown(cx));
-    press(cx, window, &["ctrl-r"]);
+    press(cx, window, &[mod_key!("r")]);
     assert!(is_shown(cx));
-    press(cx, window, &["ctrl-r"]);
+    press(cx, window, &[mod_key!("r")]);
     assert!(!is_shown(cx));
     // Going on hides it.
-    press(cx, window, &["ctrl-r"]);
+    press(cx, window, &[mod_key!("r")]);
     assert!(is_shown(cx));
     press(cx, window, &["down"]);
     assert!(!is_shown(cx));
     press(cx, window, &["up"]);
     assert!(!is_shown(cx));
     // So does marking everything.
-    press(cx, window, &["ctrl-r"]);
+    press(cx, window, &[mod_key!("r")]);
     assert!(is_shown(cx));
-    press(cx, window, &["ctrl-a"]);
+    press(cx, window, &[mod_key!("a")]);
     assert!(!is_shown(cx));
     press(cx, window, &["down", "up"]);
     // So does the end of the window.
-    press(cx, window, &["ctrl-r", "escape"]);
+    press(cx, window, &[mod_key!("r"), "escape"]);
     settle(cx, "closing the popup", |cx| popup(cx).is_none());
     let (view, window) = open(&app, cx);
     assert!(!label(cx, window, 0).contains("hunter2"));
     // No search finds it, and it cannot be edited.
     typed(cx, window, "hunter2");
     assert!(shown(cx, &view).0.is_empty());
-    press(cx, window, &["ctrl-a"]);
+    press(cx, window, &[mod_key!("a")]);
     typed(cx, window, "plain");
     assert_eq!(shown(cx, &view).0, ["plain"]);
-    press(cx, window, &["ctrl-a", "backspace", "ctrl-e"]);
+    press(cx, window, &[mod_key!("a"), "backspace", mod_key!("e")]);
     act(cx, window, |window, _| {
         assert!(window.try_find("cancel-edit").is_none());
     });
@@ -1009,7 +1011,11 @@ fn a_changed_password_is_still_marked(cx: &mut TestAppContext) {
     copy(&app, &["plain"]);
     let (_, window) = open(&app, cx);
     // UPPERCASE, and then together with another entry.
-    press(cx, window, &["down", "ctrl-l", "down", "down", "enter"]);
+    press(
+        cx,
+        window,
+        &["down", mod_key!("l"), "down", "down", "enter"],
+    );
     arrives(&app, "HUNTER2");
     assert!(app.clipboard.puts().last().unwrap().passing);
     settle(cx, "closing the popup", |cx| popup(cx).is_none());
@@ -1040,9 +1046,9 @@ fn sensitive_parts_of_a_text_are_hidden_and_pasted(cx: &mut TestAppContext) {
     assert_eq!(shown(cx, &view).0.len(), 1);
     assert!(is_hidden(&texts(cx)));
     assert!(!label(cx, window, 0).contains("maria"));
-    press(cx, window, &["ctrl-r"]);
+    press(cx, window, &[mod_key!("r")]);
     assert!(is_clear(&texts(cx)));
-    press(cx, window, &["ctrl-r"]);
+    press(cx, window, &[mod_key!("r")]);
     assert!(is_hidden(&texts(cx)));
 
     // The setting applies at once, and only to these.
@@ -1053,7 +1059,7 @@ fn sensitive_parts_of_a_text_are_hidden_and_pasted(cx: &mut TestAppContext) {
     settle(cx, "showing it", |cx| {
         is_clear(&view.read_with(cx, |view, _| view.readable()))
     });
-    press(cx, window, &["ctrl-a", "backspace"]);
+    press(cx, window, &[mod_key!("a"), "backspace"]);
     assert!(!texts(cx).iter().any(|text| text.contains("hunter2")));
     typed(cx, window, "maria");
     press(cx, window, &["enter"]);
@@ -1066,7 +1072,7 @@ fn leaving_the_page_hides_a_password_again(cx: &mut TestAppContext) {
     copy_secret(&app, "hunter2");
     let (page, window) = app.open_page::<ClipboardPage>(cx);
     act(cx, window, |window, cx| window.click(("entry", 0usize), cx));
-    press(cx, window, &["ctrl-r"]);
+    press(cx, window, &[mod_key!("r")]);
     assert!(label(cx, window, 0).contains("hunter2"));
     page.update(cx, |page, cx| page.open(View::Settings, cx));
     page.update(cx, |page, cx| page.open(View::History, cx));

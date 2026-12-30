@@ -17,6 +17,7 @@ use gpui_kit::{
     AnyWindowHandle, App, AppContext as _, Entity, Focusable as _, TestAppContext, Window, px, size,
 };
 use menu::Menus;
+use rizzy_deck::mod_key;
 use rizzy_deck::pages::extensions::ExtensionsPage;
 use rizzy_deck::palette::PaletteView;
 use rizzy_deck::services::headless::{Headless, settle};
@@ -272,7 +273,7 @@ fn what_changed_after_the_review_is_not_enabled(cx: &mut TestAppContext) {
     assert!(f.is_on(cx, "extension-color-tools"));
     f.press(cx, "down");
     assert!(f.is_on(cx, "developer"));
-    f.press(cx, "ctrl-o");
+    f.press(cx, mod_key!("o"));
     assert!(cx.did_prompt_for_paths());
 }
 
@@ -386,7 +387,7 @@ fn an_installation_does_not_stay_behind_a_page(cx: &mut TestAppContext) {
     let f = Fixture::open(cx);
     let folder = f.extension("demo", json!({}));
     f.click(cx, "open-main");
-    f.press(cx, "ctrl-o");
+    f.press(cx, mod_key!("o"));
     assert!(cx.did_prompt_for_paths());
     cx.simulate_path_prompt_response(move |_| Some(vec![folder]));
     settle(cx, "the review", |cx| f.has(cx, "accept"));

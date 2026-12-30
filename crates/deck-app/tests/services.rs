@@ -556,7 +556,15 @@ fn make_old(folder: &std::path::Path) {
             std::fs::write(&path, old).unwrap();
         }
         if name == "soundboard" {
-            std::fs::rename(&path, path.with_file_name("soundpad")).unwrap();
+            // Windows does not rename a folder while somebody has a file of it open, such as a virus scanner.
+            let until = std::time::Instant::now() + Duration::from_secs(20);
+            while let Err(error) = std::fs::rename(&path, path.with_file_name("soundpad")) {
+                assert!(
+                    cfg!(windows) && std::time::Instant::now() < until,
+                    "{error}"
+                );
+                std::thread::sleep(Duration::from_millis(50));
+            }
         }
     }
 }
