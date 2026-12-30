@@ -224,8 +224,9 @@ Arch does not start on Debian 13 or Ubuntu 24.04. The script says so, and instal
   switch, on its card in split mode or in its row under "Separate files", and in the menu of a right click. A
   frame that is the same as the one before is then left out of its file, to the last pixel: a clock that ticks,
   a cursor that blinks or a pointer that moves is a change. The file has an uneven frame rate, which some players
-  and editors handle badly. There is no such switch for cameras, whose noise is new in every frame, and
-  the video of a scene always has all frames.
+  and editors handle badly. Leave it off for a picture that moves most of the time: nothing is saved there, and
+  the software encoders make a larger file, as they cannot look ahead. There is no such switch for cameras, whose
+  noise is new in every frame, and the video of a scene always has all frames.
   On Wayland the desktop asks which screen or window it may show, once for each, and only after you press a
   button for it. A source you close that question for, or stop sharing, is marked "Not shared" and stays empty,
   also after a restart, until you press "Ask again". Quitting while the question is open counts as closing it.
