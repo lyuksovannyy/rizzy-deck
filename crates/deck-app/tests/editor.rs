@@ -150,7 +150,23 @@ fn open(cx: &mut TestAppContext) -> Test {
     Test::open(cx, &[("one", split()), ("two", split())])
 }
 
-/// The same, with versions of the first one that have only these seconds of it.
+/// One with small videos, which are put together quickly.
+fn open_small(cx: &mut TestAppContext) -> Test {
+    Test::open(cx, &[("one", small()), ("two", small())])
+}
+
+fn small<'a>() -> Made<'a> {
+    Made {
+        videos: &[
+            ("Wide", (640, 360)),
+            ("Left", (640, 360)),
+            ("Right", (640, 360)),
+        ],
+        ..split()
+    }
+}
+
+/// Such recordings, with versions of the first one that have only these seconds of it.
 fn open_with(cx: &mut TestAppContext, versions: &[(u64, u64)]) -> Test {
     let folder = tempfile::tempdir().unwrap();
     for (name, created) in [("one", 1000), ("two", 999)] {
@@ -472,7 +488,7 @@ fn a_recording_is_only_exported_and_never_saved(cx: &mut TestAppContext) {
 fn an_export_is_one_file_where_the_user_says(cx: &mut TestAppContext) {
     let test = open_with(cx, &[(2, 3)]);
     test.edit(cx);
-    test.set(cx, 2, 4);
+    test.set(cx, 2, 3);
     test.press(cx, &["ctrl-s"]);
     settle(cx, "the question", |cx| test.has(cx, "export-form"));
     // The name is selected, so typing replaces it.
@@ -499,7 +515,7 @@ fn an_export_is_one_file_where_the_user_says(cx: &mut TestAppContext) {
     let made = test.app.writer.films();
     // Three videos of the recording in one, at its own rate, and what is kept of it.
     assert_eq!(made.len(), 1);
-    assert_eq!(made[0].0.pictures.len(), 2 * 60);
+    assert_eq!(made[0].0.pictures.len(), 60);
     assert_eq!(test.state(cx), KEPT);
     let is_there = test
         .player(cx)
@@ -536,9 +552,9 @@ fn an_export_is_one_file_where_the_user_says(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn an_export_is_followed_and_cancelled_and_tried_again(cx: &mut TestAppContext) {
-    let test = open(cx);
+    let test = open_small(cx);
     test.edit(cx);
-    test.set(cx, 2, 6);
+    test.set(cx, 2, 3);
     let films = test.films();
     test.app.writer.take_time(Duration::from_secs(600));
     test.press(cx, &["ctrl-s"]);
@@ -648,9 +664,9 @@ fn versions_are_renamed_and_deleted(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn a_recording_that_is_being_exported_can_be_deleted(cx: &mut TestAppContext) {
-    let test = open(cx);
+    let test = open_small(cx);
     test.edit(cx);
-    test.set(cx, 2, 6);
+    test.set(cx, 2, 3);
     test.app.writer.take_time(Duration::from_secs(600));
     test.press(cx, &["ctrl-s"]);
     test.export_to(cx, "Trip", &test.films());
@@ -721,9 +737,9 @@ fn quitting_keeps_the_changes(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn quitting_asks_about_what_is_being_saved(cx: &mut TestAppContext) {
-    let test = open(cx);
+    let test = open_small(cx);
     test.edit(cx);
-    test.set(cx, 2, 6);
+    test.set(cx, 2, 3);
     test.app.writer.take_time(Duration::from_secs(600));
     test.press(cx, &["ctrl-s"]);
     test.export_to(cx, "Trip", &test.films());

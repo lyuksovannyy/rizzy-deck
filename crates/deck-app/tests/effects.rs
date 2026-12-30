@@ -246,7 +246,8 @@ fn what_is_left_out_is_not_exported(cx: &mut TestAppContext) {
     test.choose_row(cx, 3);
     test.click(cx, "include");
     test.give_keys(cx);
-    test.press(cx, &["ctrl-s"]);
+    // The last second is enough.
+    test.press(cx, &["end", "shift-left", "i", "ctrl-s"]);
     test.export_to(cx, "Trip", &test.films());
     test.exported(cx);
     // One video is left, and it is as large as it is.
