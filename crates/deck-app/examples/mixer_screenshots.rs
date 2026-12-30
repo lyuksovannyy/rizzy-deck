@@ -433,7 +433,6 @@ fn voice_changer(studio: &mut Studio) -> Result<()> {
     Ok(())
 }
 
-/// The applications and the rules on the page App Router.
 /// Windows, where the devices of the deck are cables of other products: one that is known and converts, one
 /// that the user has marked, VoiceMeeter, and one that is gone. Then the details of an output that breaks up.
 fn cables(folder: &Path, out: &Path) -> Result<()> {
@@ -490,6 +489,7 @@ fn cables(folder: &Path, out: &Path) -> Result<()> {
     studio.close(window)
 }
 
+/// The applications and the rules on the page App Router.
 fn rules(folder: &Path, out: &Path) -> Result<()> {
     let system = FakeSound::with_links();
     let mut studio = Studio::with(folder, out, &system, || {

@@ -355,8 +355,8 @@ fn format_advice(
 /// Since this version the driver of VB-CABLE passes sound unchanged when all rates are the same.
 const GOOD_DRIVER: [u32; 2] = [3, 5];
 
-/// Suggests the current driver of VB-CABLE instead of an old one. The other cables of VB-Audio count their
-/// versions apart, so nothing is said about them.
+/// Suggests the current driver of VB-CABLE instead of an old one. The packs A+B and C+D and Hi-Fi Cable have
+/// drivers and downloads of their own, and nothing is said about them.
 fn driver_advice(node: &Node) -> Option<String> {
     let description = node.description.to_lowercase();
     let version = node.driver_version.as_deref()?.trim();

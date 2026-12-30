@@ -488,8 +488,9 @@ impl RoutingBackend for CoreAudio {
         {
             notes.push(
                 "For a virtual microphone or a stream output, install BlackHole (brew install \
-                 blackhole-2ch). macOS cannot create audio devices for other programs without a \
-                 driver, and each of them needs a device of its own."
+                 blackhole-2ch), or mark the output and the input of another product as a cable. macOS \
+                 cannot create audio devices for other programs without a driver, and each of them \
+                 needs a device of its own."
                     .to_owned(),
             );
         }
