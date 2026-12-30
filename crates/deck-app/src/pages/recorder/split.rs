@@ -1232,7 +1232,7 @@ impl RecorderPage {
             let app = Some(pick.about.clone());
             let app = app.filter(|app| !app.is_empty() && pick.group() != Group::Screens);
             let skips = self.skips_unchanged(&pick.source) && is_on;
-            let skips = skips.then(|| "skips unchanged frames".to_owned());
+            let skips = skips.then(|| "only changes".to_owned());
             let facts = [app, size, own_rate, skips];
             let facts: Vec<String> = facts.into_iter().flatten().collect();
             facts.join(", ")

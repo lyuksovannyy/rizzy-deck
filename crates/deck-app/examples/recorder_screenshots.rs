@@ -597,6 +597,7 @@ fn split(shots: &mut Shots, recorder: &RecorderHandle) -> Result<()> {
         },
         ..setup.split
     };
+    setup.set_skips_unchanged(&screen, true);
     recorder.set_setup(setup);
     shots.take("recorder-split", WINDOW, |_, _| {})?;
     shots.take("recorder-split-end", WINDOW, |_, _| {})?;
