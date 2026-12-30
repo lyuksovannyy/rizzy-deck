@@ -747,7 +747,10 @@ impl Apps {
             // The problem stands below, where it has room.
             _ if problem.is_some() => String::new(),
             Some(node) if !can_create && self.is_converted(node) => {
-                format!("Uses {}, which converts the sound: see below", node.label())
+                format!(
+                    "Converts the sound, see Virtual cables. Uses {}",
+                    node.label()
+                )
             }
             Some(node) if !can_create => format!("Uses {}", node.label()),
             Some(_) => purpose.to_owned(),

@@ -232,9 +232,7 @@ impl Apps {
         let row = ListRow::new(("cable", at), title);
         let row = match pair {
             Some(pair) => self.with_removal(at, row, text, pair, cx),
-            None => {
-                (self.with_note(row.icon("cable").role(Role::ListItem), text)).into_any_element()
-            }
+            None => (row.icon("cable").role(Role::ListItem).detail(text)).into_any_element(),
         };
         let format = cable.format_advice(graph, AudioFormat::STEREO_48K);
         let driver = cable.driver_advice(graph);
@@ -277,7 +275,7 @@ impl Apps {
         div()
             .id(("marked-cable-entry", at))
             .test_support()
-            .child(self.with_note(row, text))
+            .child(row.detail(text))
             .entry_menu_of(
                 cx.weak_entity(),
                 None,
@@ -319,7 +317,7 @@ impl Apps {
         let text = "Not used: it carries sound only while VoiceMeeter runs, as set up there";
         let row = div()
             .id(("offered-cable-entry", at))
-            .child(self.with_note(row, text.into()))
+            .child(row.detail(text))
             .entry_menu_of(
                 cx.weak_entity(),
                 None,
