@@ -1371,7 +1371,7 @@ fn a_pair_is_marked_as_a_cable_and_used(cx: &mut TestAppContext) {
         output: "Play".into(),
         input: "Record".into(),
     };
-    assert_eq!(stage.config().marked_cables, [pair]);
+    assert_eq!(stage.config().marked_cables, std::slice::from_ref(&pair));
     let microphone = |direction| {
         let node = (stage.services().routing).resolve(&DeviceRef::Microphone, direction);
         node.map(|node| node.name)
@@ -1383,7 +1383,17 @@ fn a_pair_is_marked_as_a_cable_and_used(cx: &mut TestAppContext) {
 
     // One is there and two are needed.
     assert!(stage.shows(cx, "missing-cables"));
-    let entry = ("marked-cable-entry", 0_usize);
+    // Before it stands one in the settings that is gone, which is shown below it.
+    let gone = CablePair {
+        output: "Gone Out".into(),
+        input: "Gone In".into(),
+    };
+    let add = |config: &mut RoutingConfig| config.marked_cables.insert(0, gone);
+    stage.services().settings.update(add).unwrap();
+    let entry = ("marked-cable-entry", 1_usize);
+    settle(cx, "both pairs", |cx| {
+        stage.act(cx, |window, _| window.try_find(entry).is_some())
+    });
     // What is above it changes with the devices, and it moves until that is over.
     let mut last = (None, Instant::now());
     settle(cx, "a list that stands still", |cx| {
@@ -1393,12 +1403,73 @@ fn a_pair_is_marked_as_a_cable_and_used(cx: &mut TestAppContext) {
         }
         last.1.elapsed() > Duration::from_millis(500)
     });
-    menus.check(cx, entry, &["Remove mark"]);
-    menus.take(cx, entry, "Remove mark");
+    let entries = [("marked-cable-entry", 0_usize), entry];
+    for entry in entries {
+        menus.check(cx, entry, &["Remove mark"]);
+    }
+    menus.take(cx, entries[0], "Remove mark");
+    assert_eq!(stage.config().marked_cables, [pair]);
+    // The other one with the keyboard alone, which gets to the button at its end.
+    let is_reached = (0..200).any(|_| {
+        stage.press(cx, "tab");
+        stage.press(cx, "shift-f10");
+        let items = menus.items(cx);
+        if !items.is_empty() {
+            stage.press(cx, "escape");
+        }
+        items == ["Remove mark"]
+    });
+    assert!(is_reached);
+    menus.check_keys(cx, &["Remove mark"]);
+    for key in ["shift-f10", "down", "enter"] {
+        stage.press(cx, key);
+    }
     assert_eq!(stage.config().marked_cables, []);
     settle(cx, "the end of the microphone", |_| {
         microphone(Direction::Playback).is_none()
     });
+}
+
+/// VoiceMeeter carries sound only as it is set up, so the user says that it is a cable.
+#[gpui_kit::test]
+fn voicemeeter_is_used_after_the_user_says_so(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let (output, input) = (
+        "Voicemeeter Input (VB-Audio Voicemeeter VAIO)",
+        "Voicemeeter Output (VB-Audio Voicemeeter VAIO)",
+    );
+    let stage = Stage::open_with(cx, folder.path(), |sound| {
+        sound.forbid_devices();
+        sound.plug_in_output("vm-in", output);
+        sound.plug_in_microphone("vm-out", input);
+    });
+    let alone = |config: &mut RoutingConfig| {
+        config.default_rules.enabled = Some(false);
+        config.channels.clear();
+    };
+    stage.services().settings.update(alone).unwrap();
+    stage.go_to(cx, "apps");
+    cx.simulate_window_resize(stage.window, size(px(1080.0), px(2400.0)));
+    let entry = ("offered-cable-entry", 0_usize);
+    let shows =
+        |cx: &mut TestAppContext| stage.act(cx, |window, _| window.try_find(entry).is_some());
+    settle(cx, "the offer", shows);
+    let microphone = || {
+        let routing = &stage.services().routing;
+        let node = routing.resolve(&DeviceRef::Microphone, Direction::Playback);
+        node.map(|node| node.name)
+    };
+    assert_eq!(microphone(), None);
+    Menus(stage.window).take(cx, entry, "Use as a cable");
+    let pair = CablePair {
+        output: output.into(),
+        input: input.into(),
+    };
+    assert_eq!(stage.config().marked_cables, [pair]);
+    settle(cx, "the microphone", |_| {
+        microphone().as_deref() == Some("vm-in")
+    });
+    settle(cx, "the end of the offer", |cx| !shows(cx));
 }
 
 /// Where the system creates the devices, nobody needs to know of cables.

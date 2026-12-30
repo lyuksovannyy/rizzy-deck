@@ -433,6 +433,7 @@ impl Inner {
                     status.state = self.route_state(&graph, &id, &need, state);
                     status.warning = need.warning;
                     status.microphone = need.microphone;
+                    status.cables = need.cables;
                     let is_metered = self.backend.capabilities().port_links;
                     let bus = need.last.filter(|_| is_metered);
                     status.bus = bus.and_then(|bus| Some(graph.node(bus)?.name.clone()));
@@ -574,6 +575,7 @@ impl Inner {
                 status.state = RouteState::Active;
                 status.warning = need.warning;
                 status.microphone = need.microphone;
+                status.cables = need.cables;
             }
             Some(Err(Stop::Failed(error))) => return Err(error),
             Some(Err(Stop::Waiting(what))) => status.state = RouteState::Waiting(what),

@@ -66,6 +66,29 @@ fn ends_text(output: &str, input: &str) -> String {
     format!("{output} \u{2192} {input}")
 }
 
+/// What people call a device that the settings name, which may be by its internal name.
+fn label_of<'a>(graph: &'a Graph, direction: Direction, name: &'a str) -> &'a str {
+    graph.device(direction, name).map_or(name, Node::label)
+}
+
+/// What a cable is used for: the deck's devices that it stands in for, and routes.
+fn users_of(known: &Known, config: &RoutingConfig, cable: &VirtualCable) -> Vec<String> {
+    let nodes = known.nodes.iter();
+    // The microphone is there twice, once for each side.
+    let nodes = nodes.filter(|(device, _)| **device != DeckDevice::Microphone);
+    let of_cable = nodes.filter(|(_, node)| cable.sink == Some(node.id));
+    let devices = of_cable.filter_map(|(device, _)| {
+        let name = name_in(config, &known.graph, &device.reference()?);
+        Some(name.to_string())
+    });
+    let routes = config.routes.iter().filter(|route| {
+        let taken = known.routes.get(&route.id).into_iter().flatten();
+        taken.into_iter().any(|sink| cable.sink == Some(*sink))
+    });
+    let routes = routes.map(|route| format!("the route \u{201c}{}\u{201d}", route.title(config)));
+    devices.chain(routes).collect()
+}
+
 impl Apps {
     /// Whether the sound of the device that stands for one of the deck's is converted on its way.
     pub(super) fn is_converted(&self, node: &Node) -> bool {
@@ -93,28 +116,18 @@ impl Apps {
         });
     }
 
-    /// The deck's devices that a cable stands in for.
-    fn users_of(&self, cable: &VirtualCable) -> Vec<String> {
-        let nodes = self.known.nodes.iter();
-        // The microphone is there twice, once for each side.
-        let nodes = nodes.filter(|(device, _)| **device != DeckDevice::Microphone);
-        let of_cable = nodes.filter(|(_, node)| cable.sink == Some(node.id));
-        of_cable
-            .filter_map(|(device, _)| {
-                let name = name_in(&self.config, &self.known.graph, &device.reference()?);
-                Some(name.to_string())
-            })
-            .collect()
-    }
-
-    /// The pair in the settings that a cable comes from.
-    fn pair_of(&self, cable: &VirtualCable) -> Option<&CablePair> {
+    /// The pair in the settings that a cable comes from, and its place there.
+    fn pair_of(&self, cable: &VirtualCable) -> Option<(usize, &CablePair)> {
         let id = |direction, name: &str| Some(self.known.graph.device(direction, name)?.id);
-        self.config.marked_cables.iter().find(|pair| {
-            cable.is_marked
-                && id(Direction::Playback, &pair.output) == cable.sink
-                && id(Direction::Recording, &pair.input) == cable.source
-        })
+        self.config
+            .marked_cables
+            .iter()
+            .enumerate()
+            .find(|(_, pair)| {
+                cable.is_marked
+                    && id(Direction::Playback, &pair.output) == cable.sink
+                    && id(Direction::Recording, &pair.input) == cable.source
+            })
     }
 
     /// The section, where cables are needed or were marked.
@@ -132,10 +145,10 @@ impl Apps {
         if let Some(missing) = self.config.missing_cables(graph, capabilities) {
             rows.push(self.render_missing(&missing, cx));
         }
-        let mut shown: Vec<&CablePair> = Vec::new();
+        let mut shown: Vec<usize> = Vec::new();
         for (at, cable) in cables.iter().filter(|cable| cable.is_usable()).enumerate() {
             let pair = self.pair_of(cable);
-            shown.extend(pair);
+            shown.extend(pair.map(|(place, _)| place));
             rows.push(self.render_cable(at, cable, pair, cx));
         }
         for (at, cable) in offered(&cables).enumerate() {
@@ -143,15 +156,17 @@ impl Apps {
         }
         // Those that are gone, or have an end that another one has already.
         let rest = self.config.marked_cables.iter().enumerate();
-        for (at, pair) in rest.filter(|(_, pair)| !shown.contains(pair)) {
-            let row = ListRow::new(("marked-cable", at), ends_text(&pair.output, &pair.input));
+        for (at, pair) in rest.filter(|(at, _)| !shown.contains(at)) {
+            let output = label_of(graph, Direction::Playback, &pair.output);
+            let input = label_of(graph, Direction::Recording, &pair.input);
+            let row = ListRow::new(("marked-cable", at), ends_text(output, input));
             let is_there = graph.device(Direction::Playback, &pair.output).is_some()
                 && graph.device(Direction::Recording, &pair.input).is_some();
             let text = match is_there {
                 true => "Marked by you, and not needed: a cable above has these ends",
                 false => "Marked by you, not connected",
             };
-            rows.push(self.with_removal(at, row, text.into(), pair, cx));
+            rows.push(self.with_removal(row, text.into(), (at, pair), cx));
         }
         rows.push(self.render_draft(&cables, cx));
         rows
@@ -209,7 +224,7 @@ impl Apps {
         &self,
         at: usize,
         cable: &VirtualCable,
-        pair: Option<&CablePair>,
+        pair: Option<(usize, &CablePair)>,
         cx: &Context<Self>,
     ) -> AnyElement {
         let graph = &self.known.graph;
@@ -217,7 +232,7 @@ impl Apps {
             let node = end.and_then(|end| graph.node(end));
             node.map(Node::label).unwrap_or_default()
         };
-        let users = self.users_of(cable);
+        let users = users_of(&self.known, &self.config, cable);
         let mut words = vec![match users.is_empty() {
             true => "Free".to_owned(),
             false => format!("Used by {}", users.join(", ")),
@@ -231,7 +246,7 @@ impl Apps {
         let title = ends_text(label(cable.sink), label(cable.source));
         let row = ListRow::new(("cable", at), title);
         let row = match pair {
-            Some(pair) => self.with_removal(at, row, text, pair, cx),
+            Some(pair) => self.with_removal(row, text, pair, cx),
             None => (row.icon("cable").role(Role::ListItem).detail(text)).into_any_element(),
         };
         let format = cable.format_advice(graph, AudioFormat::STEREO_48K);
@@ -257,13 +272,13 @@ impl Apps {
             .into_any_element()
     }
 
-    /// A pair of the user's, which the button at its end and its menu take away.
+    /// A pair of the user's with its place in the settings, which the button at its end and its menu take
+    /// away.
     fn with_removal(
         &self,
-        at: usize,
         row: ListRow,
         text: String,
-        pair: &CablePair,
+        (at, pair): (usize, &CablePair),
         cx: &Context<Self>,
     ) -> AnyElement {
         const REMOVE: &str = "Remove mark";
@@ -317,6 +332,7 @@ impl Apps {
         let text = "Not used: it carries sound only while VoiceMeeter runs, as set up there";
         let row = div()
             .id(("offered-cable-entry", at))
+            .test_support()
             .child(row.detail(text))
             .entry_menu_of(
                 cx.weak_entity(),
@@ -336,7 +352,10 @@ impl Apps {
     /// Two devices to choose, and the button that makes them a cable.
     fn render_draft(&self, cables: &[VirtualCable], cx: &Context<Self>) -> AnyElement {
         let end = |id: &'static str, label: &'static str, direction, chosen: &Option<String>| {
-            let shown = chosen.clone().unwrap_or_else(|| label.to_owned());
+            let shown = match chosen {
+                Some(name) => label_of(&self.known.graph, direction, name).to_owned(),
+                None => label.to_owned(),
+            };
             let color = match chosen {
                 Some(_) => cx.tokens().text,
                 None => cx.tokens().text_tertiary,
@@ -431,7 +450,7 @@ mod tests {
     use super::*;
     use crate::pages::app_router::apps::tests::node;
     use core::prelude::v1::test;
-    use deck_routing::NodeClass;
+    use deck_routing::{AudioRoute, NodeClass, RouteDestination, RouteDevice, RouteSource};
 
     #[test]
     fn a_device_is_named_as_people_see_it_unless_two_look_the_same() {
@@ -443,6 +462,46 @@ mod tests {
         }
         let name = |id| setting_of(&graph, &graph.nodes[&NodeId(id)], Direction::Playback);
         assert_eq!([1, 2, 3].map(name), ["a", "b", "Other"]);
+    }
+
+    #[test]
+    fn a_cable_says_what_uses_it() {
+        let call = |id: &str, name: &str| {
+            let source = RouteSource::Input {
+                device: RouteDevice::default(),
+            };
+            let destination = RouteDestination::Microphone {
+                name: "Call".into(),
+            };
+            let mut route = AudioRoute::new(id, source, destination);
+            route.name = name.into();
+            route
+        };
+        let config = RoutingConfig {
+            routes: vec![call("1", "Guitar"), call("2", "Elsewhere")],
+            ..RoutingConfig::default()
+        };
+        let sink = node(1, "play", "Play", NodeClass::Sink);
+        let mut known = Known::default();
+        let cable = VirtualCable {
+            product: None,
+            is_marked: true,
+            sink: Some(sink.id),
+            source: Some(NodeId(2)),
+            description: "Record".into(),
+        };
+        assert_eq!(users_of(&known, &config, &cable), [""; 0]);
+        known.routes = [
+            ("1".to_owned(), vec![NodeId(9), sink.id]),
+            ("2".to_owned(), vec![NodeId(9)]),
+        ]
+        .into();
+        assert_eq!(
+            users_of(&known, &config, &cable),
+            ["the route \u{201c}Guitar\u{201d}"]
+        );
+        known.nodes.insert(DeckDevice::Stream, sink);
+        assert_eq!(users_of(&known, &config, &cable).len(), 2);
     }
 
     #[test]

@@ -83,6 +83,8 @@ pub(crate) struct Need {
     pub warning: Option<String>,
     /// What applications call the virtual microphone it plays into.
     pub microphone: Option<String>,
+    /// The outputs of the installed cables that it takes.
+    pub cables: Vec<NodeId>,
 }
 
 impl Need {
@@ -941,9 +943,10 @@ impl Planner<'_> {
                 let cable = cable.ok_or_else(|| no_cable(world, "a virtual microphone"))?;
                 need.destinations = cable.source.into_iter().collect();
                 need.microphone = Some(cable.description.clone());
-                cable
-                    .sink
-                    .ok_or_else(|| no_cable(world, "a virtual microphone"))?
+                let sink = cable.sink;
+                let sink = sink.ok_or_else(|| no_cable(world, "a virtual microphone"))?;
+                need.cables.push(sink);
+                sink
             }
             RouteDestination::App {
                 app,
@@ -963,6 +966,7 @@ impl Planner<'_> {
                 let cable = cable.ok_or_else(|| no_cable(world, what))?;
                 let ends = cable.sink.zip(cable.source);
                 let (sink, microphone) = ends.ok_or_else(|| no_cable(world, what))?;
+                need.cables.push(sink);
                 for stream in &listeners {
                     if self.takes(*stream, microphone) {
                         need.moves.push(PlannedRoute {
@@ -1034,6 +1038,7 @@ impl Planner<'_> {
                     let aside = self.cable(&format!("aside:{}", route.id), None);
                     let aside = aside.and_then(|cable| cable.sink);
                     let aside = aside.ok_or_else(|| no_cable(world, what))?;
+                    need.cables.push(aside);
                     for stream in &source.nodes {
                         if self.takes(*stream, aside) {
                             need.moves.push(PlannedRoute {

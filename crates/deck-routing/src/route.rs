@@ -53,7 +53,7 @@ mod plan;
 
 use crate::config::{DeckDevice, RoutingConfig};
 use crate::error::{Result, RoutingError};
-use crate::graph::{Direction, Node, level_to_linear};
+use crate::graph::{Direction, Node, NodeId, level_to_linear};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::fmt;
 use std::str::FromStr;
@@ -594,6 +594,8 @@ pub struct RouteStatus {
     pub bus: Option<String>,
     /// What applications call the virtual microphone, if that is the destination.
     pub microphone: Option<String>,
+    /// The outputs of the installed virtual cables that it takes, where devices cannot be created.
+    pub cables: Vec<NodeId>,
 }
 
 /// Something that a [`CarryJob`] records.

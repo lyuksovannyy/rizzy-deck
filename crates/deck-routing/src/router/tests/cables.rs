@@ -62,10 +62,11 @@ fn marked_pairs_are_used_like_known_cables() {
     let fake = Fake::with(windows());
     fake.add("Game", NodeClass::PlaybackStream);
     fake.add("Call", NodeClass::RecordingStream);
-    for name in ["One", "Two", "Three"] {
-        fake.add(&format!("{name} Play"), NodeClass::Sink);
+    let names = ["One", "Two", "Three", "Four"];
+    let outputs = names.map(|name| {
         fake.add(&format!("{name} Record"), NodeClass::Source);
-    }
+        fake.add(&format!("{name} Play"), NodeClass::Sink)
+    });
     let (router, _) = quiet(&fake);
     router.set_config(RoutingConfig {
         routes: vec![into_call("1")],
@@ -78,7 +79,7 @@ fn marked_pairs_are_used_like_known_cables() {
     assert!(matches!(state(&router), RouteState::Failed(_)));
 
     let errors = reconfigure(&router, |config| {
-        config.marked_cables = ["One", "Two", "Three"]
+        config.marked_cables = names
             .map(|name| pair(&format!("{name} Play"), &format!("{name} Record")))
             .into();
     });
@@ -101,6 +102,12 @@ fn marked_pairs_are_used_like_known_cables() {
         routes::after(&fake, "Three Record"),
         BTreeSet::from(["Call".to_owned()])
     );
+    let taken = || router.route_statuses()["1"].cables.clone();
+    assert_eq!(taken(), outputs[2..3]);
+    // The game is moved into another one, where nobody hears it.
+    let errors = reconfigure(&router, |config| config.routes[0].keep_audible = false);
+    assert_eq!(errors, []);
+    assert_eq!(taken(), outputs[2..]);
 }
 
 #[test]

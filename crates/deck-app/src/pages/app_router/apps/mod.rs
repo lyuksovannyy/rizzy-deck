@@ -16,6 +16,7 @@ use crate::ui::{
     EmptyState, EntryMenu as _, ListRow, Removed, SectionHeader, UndoBar, Weight, does, page_action,
 };
 use deck_audio::DeviceSelection;
+use deck_core::media::AudioFormat;
 use deck_routing::{
     Capabilities, DeckDevice, DeviceRef, Direction, Graph, MatchField, MovedBy, Node, NodeId,
     RouteMode, RoutingConfig, RoutingRule, RuleKind, RuleOwner, StreamFamilies, Subject,
@@ -122,6 +123,8 @@ struct Known {
     /// The rules that decide, and what else does.
     why: BTreeMap<NodeId, RuleOwner>,
     moved: BTreeMap<NodeId, MovedBy>,
+    /// The outputs of the cables that a route takes, by its id.
+    routes: BTreeMap<String, Vec<NodeId>>,
     /// The output of the mixer that feeds the virtual microphone.
     feed: Option<DeviceSelection>,
 }
@@ -154,6 +157,10 @@ impl Known {
                 families: router.families(),
                 why: router.why(),
                 moved: router.moved(),
+                routes: (router.route_statuses().into_iter())
+                    .filter(|(_, status)| !status.cables.is_empty())
+                    .map(|(id, status)| (id, status.cables))
+                    .collect(),
                 feed: None,
             }
         });
@@ -168,6 +175,26 @@ impl Known {
                 .map(|device| DeviceSelection::Id(device.id.clone()));
         }
         known
+    }
+
+    /// Whether nothing is new about the devices that is shown: their names, what makes a cable sound worse,
+    /// and what stands for which of the deck's.
+    fn has_same_devices(&self, other: &Self) -> bool {
+        type Look<'a> = (NodeId, &'a str, Option<AudioFormat>, Option<&'a str>);
+        fn looks(known: &Known) -> impl Iterator<Item = Look<'_>> {
+            let directions = [Direction::Playback, Direction::Recording].into_iter();
+            let devices = directions.flat_map(|direction| known.graph.devices(direction));
+            devices.map(|node| {
+                let driver = node.driver_version.as_deref();
+                (node.id, node.label(), node.format, driver)
+            })
+        }
+        fn places(known: &Known) -> impl Iterator<Item = (&DeckDevice, NodeId)> {
+            known.nodes.iter().map(|(device, node)| (device, node.id))
+        }
+        looks(self).eq(looks(other))
+            && places(self).eq(places(other))
+            && self.routes == other.routes
     }
 
     /// The device that a node is, as a rule says it.
@@ -628,14 +655,6 @@ impl Apps {
         let old = std::mem::replace(&mut self.known, known);
         let streams = self.collect();
         let states = tile::states(&self.known, &self.config);
-        let names = |known: &Known| -> Vec<(NodeId, String)> {
-            let devices = [Direction::Playback, Direction::Recording].into_iter();
-            devices
-                .flat_map(|direction| known.graph.devices(direction))
-                .map(|node| (node.id, node.label().to_owned()))
-                .collect()
-        };
-        let present = |known: &Known| -> Vec<DeckDevice> { known.nodes.keys().cloned().collect() };
         if !self.is_known
             || self.streams != streams
             || self.states != states
@@ -643,8 +662,7 @@ impl Apps {
             || old.ours != self.known.ours
             || old.capabilities != self.known.capabilities
             || old.feed != self.known.feed
-            || present(&old) != present(&self.known)
-            || names(&old) != names(&self.known)
+            || !old.has_same_devices(&self.known)
         {
             self.is_known = true;
             self.streams = streams;
@@ -1265,6 +1283,37 @@ mod tests {
         let mut apps = collect(known, config, name_of);
         assert_eq!(apps.len(), 1);
         apps.remove(0)
+    }
+
+    /// Otherwise the page is not drawn again, and says what was before.
+    #[test]
+    fn what_is_said_of_a_cable_is_news() {
+        let with = |change: &dyn Fn(&mut Node)| {
+            let mut cable = node(2, "play", "Play", NodeClass::Sink);
+            change(&mut cable);
+            let nodes = [(DeckDevice::Stream, cable.clone())].into();
+            Known {
+                graph: Arc::new(graph([cable, node(3, "other", "Other", NodeClass::Sink)])),
+                nodes,
+                ..Known::default()
+            }
+        };
+        let old = with(&|_| {});
+        assert!(old.has_same_devices(&with(&|_| {})));
+        // The level is not shown.
+        assert!(old.has_same_devices(&with(&|node| node.priority = 7)));
+        let format = AudioFormat::STEREO_48K;
+        assert!(!old.has_same_devices(&with(&|node| node.format = Some(format))));
+        let version = || Some("3.3.1.7".to_owned());
+        assert!(!old.has_same_devices(&with(&|node| node.driver_version = version())));
+        // Another one takes its place, and a route takes one.
+        let mut other = with(&|_| {});
+        let place = other.nodes.get_mut(&DeckDevice::Stream).unwrap();
+        place.id = NodeId(3);
+        assert!(!old.has_same_devices(&other));
+        let mut routed = with(&|_| {});
+        routed.routes = [("1".to_owned(), vec![NodeId(2)])].into();
+        assert!(!old.has_same_devices(&routed));
     }
 
     #[test]
